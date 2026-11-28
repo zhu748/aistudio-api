@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, BeforeValidator
+from pydantic import AfterValidator, ValidatorFunctionWrapHandler, WrapValidator
 
 from aistudio_api.api.keepalive import keepalive_response
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
@@ -82,24 +82,27 @@ def _check_content_media(content: object, path: str, turn: int | None = None) ->
                 )
 
 
-def _check_native_media(body: object, *, count: bool = False) -> object:
-    """Check only direct Content.parts before GeminiPart drops unsupported fields."""
+def _validate_native_body(
+    body: object, validate: ValidatorFunctionWrapHandler, *, count: bool = False
+) -> object:
+    """Check unsupported native fields at their protocol-defined locations."""
     if not isinstance(body, dict):
-        return body
+        return validate(body)
     contents = body.get("contents")
     contents_path = "contents"
     generation = body
     prefix = ""
+    wrapper = None
     if count:
         # Count consumes top-level contents if present, otherwise the wrapped
         # contents, plus the wrapped system instruction in either case.
-        key = (
+        wrapper = (
             "generateContentRequest"
             if "generateContentRequest" in body
             else "generate_content_request"
         )
-        generation = body.get(key)
-        prefix = f"{key}."
+        generation = body.get(wrapper)
+        prefix = f"{wrapper}."
         if not contents and isinstance(generation, dict):
             contents = generation.get("contents")
             contents_path = prefix + "contents"
@@ -113,7 +116,24 @@ def _check_native_media(body: object, *, count: bool = False) -> object:
             else "system_instruction"
         )
         _check_content_media(generation.get(key), prefix + key)
-    return body
+        key = "cachedContent" if "cachedContent" in generation else "cached_content"
+        ref = generation.get(key)
+        if isinstance(ref, str) and ref.strip():
+            # Preserve existing body/schema errors without exposing a resource
+            # name when Pydantic includes the enclosing input in such an error.
+            inline = {
+                k: v
+                for k, v in generation.items()
+                if k not in ("cachedContent", "cached_content")
+            }
+            validate({**body, wrapper: inline} if wrapper else inline)
+            raise HTTPException(
+                400,
+                f"{prefix}{key} is not supported: the proxy cannot load stored "
+                "prompt context. Send the history in contents and any system instruction in "
+                "systemInstruction inline instead",
+            )
+    return validate(body)
 
 
 def _check_native_response_schema(
@@ -137,11 +157,11 @@ def _check_native_response_schema(
 
 _NativeGenerate = Annotated[
     GeminiGenerateContentRequest,
-    BeforeValidator(_check_native_media),
     AfterValidator(_check_native_response_schema),
+    WrapValidator(_validate_native_body),
 ]
 _NativeCount = Annotated[
-    GeminiCountTokensRequest, BeforeValidator(partial(_check_native_media, count=True))
+    GeminiCountTokensRequest, WrapValidator(partial(_validate_native_body, count=True))
 ]
 
 
