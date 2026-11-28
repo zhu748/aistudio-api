@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -37,6 +38,7 @@ from aistudio_api.infrastructure.gateway.wire_codec import (
     encode_request_body,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import parse_text_output
+from aistudio_api.infrastructure.gateway.wire_spec import WIRE_FINAL_FINISH_REASONS
 from aistudio_api.infrastructure.gateway.wire_types import AistudioContent
 from aistudio_api.infrastructure.request_context import current_request
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
@@ -99,6 +101,51 @@ def _apply_function_name_restore(
             original = mapping.get(str(call.get("name") or ""))
             if original is not None:
                 call["name"] = original
+
+
+_GENERATION_ARRAY = re.compile(r"\s*(?:\)\]\}'\s*)?(\[)")
+_NON_WHITESPACE = re.compile(r"\S")
+_FRAME_DECODER = json.JSONDecoder()
+
+
+def _has_candidate_outcome(output: ModelOutput) -> bool:
+    return any(
+        candidate.has_content
+        or candidate.thinking
+        or candidate.reasoning_images
+        or candidate.finish_reason in WIRE_FINAL_FINISH_REASONS
+        for candidate in output.candidates
+    )
+
+
+def _has_wire_opening_record(raw: str, start: int) -> bool:
+    """Don't let line recovery discard a login/diagnostic before an example row."""
+    newline = raw.find("\n", start)
+    if newline < 0 or _NON_WHITESPACE.search(raw, newline) is None:
+        return True  # One record; the normal parser must still confirm its candidate.
+    end = _FRAME_DECODER.raw_decode(raw, start)[1]
+    next_token = _NON_WHITESPACE.search(raw, end)
+    if next_token is None:
+        return True  # One pretty-printed document.
+    if raw.find("\n", end, next_token.start()) < 0:
+        return False
+    first = parse_text_output(raw[start:end])
+    return bool(first.usage or first.response_id or _has_candidate_outcome(first))
+
+
+def _parse_login_marked_generation(raw_text: str) -> ModelOutput:
+    """Only generation arrays, never HTML/login objects, can outweigh a marker."""
+    if frame := _GENERATION_ARRAY.match(raw_text):
+        try:
+            if _has_wire_opening_record(raw_text, frame.start(1)):
+                output = parse_text_output(raw_text)
+                if _has_candidate_outcome(output):
+                    return output
+        except (TransportError, ValueError, RecursionError):
+            # No usable wire result. Preserve the original login classification
+            # for malformed marker-bearing bodies, including bad Unicode escapes.
+            pass
+    raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
 
 
 class AIStudioClient:
@@ -422,10 +469,11 @@ class AIStudioClient:
         if not raw_text.strip():
             raise TransportError("empty 200 body (connection truncated)")
         if is_login_redirect_payload(raw_text):
-            raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
+            output = _parse_login_marked_generation(raw_text)
+        elif is_html_payload(raw_text):
             raise TransportError("upstream returned HTML error page on HTTP 200")
-        output = parse_text_output(raw_text)
+        else:
+            output = parse_text_output(raw_text)
         if not (output.candidates or output.usage or output.response_id) and (
             error := classify_standalone_error(raw_text)
         ):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 from collections.abc import AsyncGenerator, Callable
 
 from aistudio_api.domain.errors import (
@@ -21,6 +22,7 @@ from aistudio_api.infrastructure.gateway.session import (
     GatewaySession,
 )
 from aistudio_api.infrastructure.gateway.stream_parser import (
+    XSSI_PREFIX,
     IncrementalJSONStreamParser,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import (
@@ -29,6 +31,7 @@ from aistudio_api.infrastructure.gateway.wire_parser import (
     parse_response_chunk,
 )
 from aistudio_api.infrastructure.gateway.wire_spec import (
+    WIRE_FINAL_FINISH_REASONS,
     WIRE_FINISH_REASON_CONTINUING,
     WIRE_FINISH_REASON_STOP,
 )
@@ -36,6 +39,10 @@ from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("streaming")
+
+# Outer response, batch, then chunk. The incremental parser can also find
+# arrays inside HTML or error envelopes; those are not model stream frames.
+_WIRE_STREAM_START = re.compile(r"\s*\[\s*\[\s*\[")
 
 
 def _summarize_error_body(raw_response: str, limit: int = 500) -> str:
@@ -290,7 +297,14 @@ class StreamingGateway:
                 "stream ended before any data arrived (connection truncated)"
             )
         if not emitted_any_chunk and head_sample:
-            if is_login_redirect_payload(head_sample):
+            # A closed model frame can terminate without producing a Part.
+            # Its diagnostic text alone is not evidence of a login redirect.
+            if is_login_redirect_payload(head_sample) and (
+                latest_finish_reason not in WIRE_FINAL_FINISH_REASONS
+                or not _WIRE_STREAM_START.match(
+                    head_sample.lstrip().removeprefix(XSSI_PREFIX)
+                )
+            ):
                 raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
             if is_html_payload(head_sample):
                 raise TransportError("upstream returned HTML error page on HTTP 200")

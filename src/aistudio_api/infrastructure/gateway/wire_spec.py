@@ -143,3 +143,5 @@ class JspbArray(list):
 
 WIRE_FINISH_REASON_STOP = 1
 WIRE_FINISH_REASON_CONTINUING = 22
+# Documented final reasons, excluding the unspecified and continuation states.
+WIRE_FINAL_FINISH_REASONS = range(WIRE_FINISH_REASON_STOP, 19)
