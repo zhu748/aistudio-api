@@ -155,10 +155,24 @@ def _check_native_response_schema(
     return req
 
 
+def _check_native_candidate_count(
+    req: GeminiGenerateContentRequest,
+) -> GeminiGenerateContentRequest:
+    config = req.generationConfig
+    count = config.candidateCount if config is not None else None
+    if type(count) is int and count > 1:
+        raise HTTPException(
+            400, "generationConfig.candidateCount: this proxy supports only 1 candidate"
+        )
+    return req
+
+
 _NativeGenerate = Annotated[
     GeminiGenerateContentRequest,
     AfterValidator(_check_native_response_schema),
     WrapValidator(_validate_native_body),
+    # Outside the wrapper so earlier media, schema and cached-content errors win.
+    AfterValidator(_check_native_candidate_count),
 ]
 _NativeCount = Annotated[
     GeminiCountTokensRequest, WrapValidator(partial(_validate_native_body, count=True))

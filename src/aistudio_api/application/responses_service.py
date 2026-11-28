@@ -481,6 +481,15 @@ async def responses_to_gemini_request(
             _check_user_media(item.get("content"), index)
         elif item_type == "reasoning":
             _check_reasoning_replay(item, index)
+        elif item_type == "compaction":
+            # This ciphertext represents earlier conversation, not a Gemini signature.
+            encrypted = _as_str(item.get("encrypted_content"))
+            if encrypted and not encrypted.isspace():
+                raise ValueError(
+                    f"input[{index}].encrypted_content (compaction) is not supported; "
+                    "send the full uncompressed history, or provide a plain-text recap "
+                    "if you accept the loss of detail"
+                )
         if item_type in ("custom_tool_call", "custom_tool_call_output"):
             raise ValueError(
                 f"input[{index}].type ({item_type}) is not supported; "

@@ -179,6 +179,13 @@ class GeminiTool(BaseModel):
 class GeminiGenerationConfig(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
+    # Validation only. Keep the input uncoerced: legacy placeholders are ignored.
+    candidateCount: object | None = Field(
+        default=None,
+        validation_alias=AliasChoices("candidateCount", "candidate_count"),
+        exclude=True,
+        repr=False,
+    )
     stopSequences: list[str] | None = Field(
         default=None, validation_alias=AliasChoices("stopSequences", "stop_sequences")
     )

@@ -110,19 +110,46 @@ def atomic_write_text(
     _atomic_write_text(Path(path).absolute(), text, private=private)
 
 
-def extract_outer_json(raw: str) -> list[object]:
-    stripped = raw.strip()
-    if not stripped:
+_OUTER_JSON_DECODER = json.JSONDecoder()
+_NON_WHITESPACE = re.compile(r"\S")
+
+
+def _complete_outer_document(raw: str, start: int) -> list[object] | None:
+    value, end = _OUTER_JSON_DECODER.raw_decode(raw, start)
+    if end == len(raw) or _NON_WHITESPACE.search(raw, end) is None:
+        return [value]
+    # Release the partial decode before retrying line-by-line.
+    return None
+
+
+def _read_outer_frame(raw: str) -> list[object] | None:
+    # Match str.strip()/lstrip() whitespace, not just JSON's four separators.
+    first = _NON_WHITESPACE.search(raw)
+    if first is None:
         return []
+    start = first.start()
+    if raw.startswith(")]}'", start):
+        first = _NON_WHITESPACE.search(raw, start + 4)
+        if first is None:
+            return []
+        start = first.start()
 
-    if stripped.startswith(")]}'"):
-        stripped = stripped[4:].lstrip()
-
+    # Like json.loads -> JSONDecoder.decode, keep two calls above raw_decode:
+    # the stdlib scanner's recursion limit can depend on Python frame depth.
     try:
-        return [json.loads(stripped)]
+        return _complete_outer_document(raw, start)
     except json.JSONDecodeError:
-        pass
+        return None
 
+
+def extract_outer_json(raw: str) -> list[object]:
+    document = _read_outer_frame(raw)
+    if document is not None:
+        return document
+
+    # Keep the newline recovery separate from the single-document fast path.
+    # Strip framing before splitting so padding does not create empty rows.
+    stripped = raw.strip().removeprefix(")]}'").lstrip()
     results = []
     for line in stripped.split("\n"):
         line = line.strip()
