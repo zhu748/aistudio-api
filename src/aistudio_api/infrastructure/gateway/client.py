@@ -14,6 +14,7 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     TransportError,
     classify_error,
+    classify_generation_error,
     classify_standalone_error,
     is_html_payload,
     is_login_redirect_payload,
@@ -411,7 +412,9 @@ class AIStudioClient:
             ctx=effective_prep.ctx,
         )
         if status != 200:
-            raise classify_error(status, raw.decode("utf-8", errors="replace"))
+            raise classify_generation_error(
+                status, raw.decode("utf-8", errors="replace")
+            )
         try:
             raw_text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:

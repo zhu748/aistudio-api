@@ -148,6 +148,21 @@ def classify_error(
     return _classify_parsed_error(status, body, content_type, grpc_code, msg)
 
 
+def classify_generation_html_error(status: int, body: str) -> RequestError | None:
+    """An actual HTTP failure is not a broken transport. Never echo its page."""
+    if 400 <= status <= 599 and status not in (401, 403, 429) and is_html_payload(body):
+        return RequestError(status, "上游返回 HTML 错误页")
+    return None
+
+
+def classify_generation_error(status: int, body: str) -> AistudioError | TransportError:
+    """Classify a generation response on paths that already recognize login pages."""
+    page = classify_generation_html_error(status, body)
+    if page is not None and not is_login_redirect_payload(body):
+        return page
+    return classify_error(status, body)
+
+
 def classify_standalone_error(body: str) -> AistudioError | TransportError | None:
     """A success-status generation may contain a complete Google error instead.
 

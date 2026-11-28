@@ -11,6 +11,8 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     TransportError,
     classify_error,
+    classify_generation_error,
+    classify_generation_html_error,
     is_html_payload,
     is_login_redirect_payload,
 )
@@ -271,17 +273,18 @@ class StreamingGateway:
                 "stream ended before HTTP response status arrived (connection failed)"
             )
         if status_code != 200:
-            detail = _summarize_error_body(raw_response)
             if (
                 status_code in (401, 403, 429)
                 or "[,[" in raw_response
                 or "[null,[" in raw_response
                 or raw_response.lstrip().startswith("[,")
             ):
-                raise classify_error(status_code, raw_response)
-            if detail:
-                raise RequestError(status_code, detail)
-            raise RequestError(status_code, "")
+                raise classify_generation_error(status_code, raw_response)
+            # Unstructured stream failures use their HTTP status, not a guess
+            # about login state or RPC retryability from arbitrary page text.
+            if page := classify_generation_html_error(status_code, raw_response):
+                raise page
+            raise RequestError(status_code, _summarize_error_body(raw_response))
         if not has_received_chunks:
             raise TransportError(
                 "stream ended before any data arrived (connection truncated)"

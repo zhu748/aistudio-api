@@ -144,8 +144,15 @@ def _shrink_media_payloads(content: object) -> object:
 _CJK_CHAR_CLASS = "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
 # 显式写出首字符以保留 re 的字符集查找快路径；随后一次替换整段 CJK，而非逐字替换。
 _CJK_RUN_RE = re.compile(_CJK_CHAR_CLASS + _CJK_CHAR_CLASS + "*+")
+_ESTIMATE_CHUNK_CHARS = 32_768
 # ASCII 折算除数（按 Claude Code 真实流量对照 Gemini promptTokenCount 校准，见 _estimate_tokens）
 _ASCII_CHARS_PER_TOKEN = 3.5
+
+
+def _count_ascii_and_cjk(text: str) -> tuple[int, int]:
+    ascii_chars = len(text.encode("ascii", errors="ignore"))
+    cjk_chars = len(text) - len(_CJK_RUN_RE.sub("", text))
+    return ascii_chars, cjk_chars
 
 
 def _estimate_tokens(text: str) -> int:
@@ -162,13 +169,25 @@ def _estimate_tokens(text: str) -> int:
     promptTokenCount，4.0 分别低估 16% / 11%，3.5 时偏差在 ±2% 内。
     计数全部下沉到 C 层（P6）：逐字符 Python 循环在数 MB 文本上会
     占满 CPU 数秒——纯 ASCII 直接取长度，混合文本用 encode-ignore 计数
-    ASCII，用正则整段移除 CJK 后的长度差计数 CJK。
+    ASCII，用正则整段移除 CJK 后的长度差计数 CJK。长混合文本按字符分块，
+    限制替换过程中暂存的非 CJK 片段；只累加字符数，最后统一折算。
     """
     total = len(text)
     if text.isascii():
         return int(total / _ASCII_CHARS_PER_TOKEN + 0.5)
-    ascii_chars = len(text.encode("ascii", errors="ignore"))
-    cjk_chars = total - len(_CJK_RUN_RE.sub("", text))
+    # 请求序列化总是内建 str；直接传入的 str 子类保持原有的不切片语义。
+    if total <= _ESTIMATE_CHUNK_CHARS or type(text) is not str:
+        ascii_chars, cjk_chars = _count_ascii_and_cjk(text)
+    else:
+        ascii_chars = cjk_chars = 0
+        for start in range(0, total, _ESTIMATE_CHUNK_CHARS):
+            chunk = text[start : start + _ESTIMATE_CHUNK_CHARS]
+            if chunk.isascii():
+                ascii_chars += len(chunk)
+            else:
+                chunk_ascii, chunk_cjk = _count_ascii_and_cjk(chunk)
+                ascii_chars += chunk_ascii
+                cjk_chars += chunk_cjk
     other_chars = max(0, (total - ascii_chars) - cjk_chars)
     weighted = ascii_chars / _ASCII_CHARS_PER_TOKEN + cjk_chars + other_chars / 1.5
     return int(weighted + 0.5)

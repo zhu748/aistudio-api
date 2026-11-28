@@ -899,12 +899,10 @@ class ModelTurnHistory:
                         # signature at all (client echoed a thought signature but
                         # stripped the tool signature). Sibling calls keep the
                         # exact shape the client sent, as observed turns do. The
-                        # turn is bound into the prefix together with the exact
-                        # signatures the client echoed: later turns stay
-                        # lookup-able/cacheable (a restart no longer freezes the
-                        # session until compaction), while a different signature
-                        # under the same visible text still cannot unlock
-                        # anything.
+                        # exact echoed signatures and thought text both belong
+                        # in the prefix for subsequent turns. The old key
+                        # omitted thought text, so even a turn with no thoughts
+                        # must use the new key rather than consult the old one.
                         fc_parts = [
                             part for part in parts if part.function_call is not None
                         ]
@@ -925,7 +923,7 @@ class ModelTurnHistory:
                         previous = _hash(
                             [
                                 previous,
-                                "unobserved",
+                                "explicit_sig_unobserved_v2",
                                 calls,
                                 [
                                     part.thought_signature
@@ -933,6 +931,7 @@ class ModelTurnHistory:
                                     if part.thought_signature
                                     and part.thought_signature != SKIP_THOUGHT_SIGNATURE
                                 ],
+                                _hash("".join(thoughts)) if thoughts else None,
                             ]
                         )
                         if trace is not None:
