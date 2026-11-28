@@ -430,13 +430,10 @@ class ResponsesToolMetadata:
             return cls([], "auto")
 
 
-@media_session()
-async def responses_to_gemini_request(
+def preflight_responses_input(
     req: OpenAIResponsesRequest,
-) -> tuple[GeminiGenerateContentRequest, str]:
-    """OpenAI Responses 请求 → (Gemini 请求, 解析后的模型名)。"""
-    trace = set_trace_protocol("responses")
-    resolved_model = resolve_compat_model(req.model, channel="openai")
+) -> tuple[dict[str, str | None], set[str], set[str]]:
+    """Check unsupported state/history and index call owners without converting media."""
     if req.previous_response_id:
         raise ValueError(
             "previous_response_id is not supported; send the complete conversation in input"
@@ -450,11 +447,6 @@ async def responses_to_gemini_request(
         raise ValueError(
             "prompt.id is not supported; send the rendered template inline using instructions and input"
         )
-    if req.parallel_tool_calls is False:
-        # 该传输不支持强制串行；兼容层接受并告警（与 Chat Completions 一致）。
-        logger.warning("parallel_tool_calls=false 无法在上游强制串行，已忽略该提示")
-    contents: list[GeminiContent] = []
-    system_texts: list[str] = [req.instructions] if req.instructions else []
     tool_name_by_call_id: dict[str, str | None] = {}
 
     # Check unsupported history before converting any earlier media.
@@ -513,6 +505,29 @@ async def responses_to_gemini_request(
 
     if req.input is None and not req.instructions:
         raise ValueError("input is required when instructions is empty")
+    if req.background is True:
+        raise ValueError(
+            "background=true is not supported; omit background or set it to false "
+            "to run inline (use stream=true for live output)"
+        )
+    return tool_name_by_call_id, unfinished_call_ids, qualified_call_names
+
+
+@media_session()
+async def responses_to_gemini_request(
+    req: OpenAIResponsesRequest,
+) -> tuple[GeminiGenerateContentRequest, str]:
+    """OpenAI Responses 请求 → (Gemini 请求, 解析后的模型名)。"""
+    trace = set_trace_protocol("responses")
+    resolved_model = resolve_compat_model(req.model, channel="openai")
+    tool_name_by_call_id, unfinished_call_ids, qualified_call_names = (
+        preflight_responses_input(req)
+    )
+    if req.parallel_tool_calls is False:
+        # 该传输不支持强制串行；兼容层接受并告警（与 Chat Completions 一致）。
+        logger.warning("parallel_tool_calls=false 无法在上游强制串行，已忽略该提示")
+    contents: list[GeminiContent] = []
+    system_texts: list[str] = [req.instructions] if req.instructions else []
 
     if isinstance(req.input, str):
         if req.input:
@@ -1619,6 +1634,7 @@ __all__ = [
     "ResponsesToolMetadata",
     "build_responses_object",
     "build_responses_preparation_failure",
+    "preflight_responses_input",
     "responses_stream_adapter",
     "responses_to_gemini_request",
 ]

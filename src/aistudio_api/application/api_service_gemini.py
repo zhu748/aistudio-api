@@ -1771,6 +1771,8 @@ def _build_gemini_streaming_response(
                         buffered_frame = buffered_resp.model_dump(
                             mode="json", exclude_none=True
                         )
+                        # Only the dumped frame is needed while the client is writing.
+                        del output, buffered_resp
                         if sdk_terminal and (
                             not buffered_has_output
                             or state.final_finish_reason != "STOP"
@@ -1942,6 +1944,18 @@ def _build_gemini_streaming_response(
     return GeminiStreamResponse(stream_response())
 
 
+def _has_named_count_declaration(request: GeminiGenerateContentRequest) -> bool:
+    for tool in request.tools or ():
+        for declaration in tool.functionDeclarations or ():
+            # Generation also prefers a nested function object. Inspect the name
+            # without encoding the schema or coercing malformed values to strings.
+            function = declaration.get("function")
+            name = (function if isinstance(function, dict) else declaration).get("name")
+            if isinstance(name, str) and name.strip():
+                return True
+    return False
+
+
 async def handle_gemini_count_tokens(
     model_path: str,
     req: GeminiCountTokensRequest,
@@ -1955,12 +1969,13 @@ async def handle_gemini_count_tokens(
     clean_model = sanitize_model_path(model_path)
     effective_contents = req.contents
     system_instruction = None
-    if req.generateContentRequest is not None:
+    wrapped = req.generateContentRequest
+    if wrapped is not None:
         if not effective_contents:
-            effective_contents = req.generateContentRequest.contents
+            effective_contents = wrapped.contents
         # generateContentRequest 形态携带的系统提示也计入 token 统计
         # （丢弃会让计数偏小，与 generateContent 实际消耗不一致）。
-        system_instruction = req.generateContentRequest.systemInstruction
+        system_instruction = wrapped.systemInstruction
     if not effective_contents:
         raise HTTPException(
             400, detail={"message": "contents is required", "type": "bad_request"}
@@ -1969,6 +1984,23 @@ async def handle_gemini_count_tokens(
     normalized_req = GeminiGenerateContentRequest(
         contents=effective_contents, systemInstruction=system_instruction
     )
+    if wrapped is not None and _has_named_count_declaration(wrapped):
+        # CountTokens has no declaration slot. Keep existing inline-content
+        # errors first, but do not select an account or send a partial count.
+        try:
+            normalize_gemini_request(normalized_req, clean_model)
+        except ValueError as exc:
+            raise HTTPException(
+                400, detail={"message": str(exc), "type": "bad_request"}
+            ) from exc
+        raise HTTPException(
+            400,
+            detail={
+                "message": "This gateway cannot count generateContentRequest.tools.functionDeclarations. "
+                "Omit the declarations to count only contents and systemInstruction.",
+                "type": "bad_request",
+            },
+        )
 
     count_attempts = max(2, get_max_retries())
     for attempt in range(count_attempts):

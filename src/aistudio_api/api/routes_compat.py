@@ -56,6 +56,7 @@ from aistudio_api.application.responses_service import (
     ResponsesToolMetadata,
     build_responses_object,
     build_responses_preparation_failure,
+    preflight_responses_input,
     responses_stream_adapter,
     responses_to_gemini_request,
 )
@@ -302,6 +303,16 @@ async def openai_responses(
     if observation is not None:
         observation.requested_model = req.model
         observation.is_stream = req.stream
+
+    if req.background is True:
+        # There is no background job to retrieve or resume. Preserve earlier
+        # input errors, but never commit inline keepalives for this request.
+        try:
+            preflight_responses_input(req)
+        except ValueError as exc:
+            raise HTTPException(
+                400, detail={"message": str(exc), "type": "bad_request"}
+            ) from exc
 
     def register_failure(handler: Callable[[str], list[str]]) -> None:
         http_request.state.stream_failure = handler

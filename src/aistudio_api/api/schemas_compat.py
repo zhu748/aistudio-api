@@ -109,6 +109,8 @@ class OpenAIResponsesRequest(BaseModel):
     text: dict[str, object] | None = None
     metadata: dict[str, object] | None = None
     store: bool | None = None
+    # Only literal JSON true requests a background job. Do not coerce placeholders.
+    background: object | None = None
     previous_response_id: str | None = None
     # Reject real conversation references during conversion; malformed optional
     # placeholders remain ignored as they were before this field was inspected.
