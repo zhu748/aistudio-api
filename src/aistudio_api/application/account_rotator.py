@@ -7,7 +7,7 @@ import contextvars
 import json
 import threading
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -155,7 +155,18 @@ class AccountModelDailyStats:
     drip_mode: bool = False
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        # Flushes snapshot every model under the stats lock. Plain counters need
+        # no recursive copy; keep asdict semantics for extensions and mutable values.
+        if type(self) is not AccountModelDailyStats:
+            return asdict(self)
+        result: dict[str, object] = {}
+        for name in _MODEL_DAILY_STAT_FIELDS:
+            value = getattr(self, name)
+            kind = type(value)
+            if kind is not int and kind is not float and kind is not bool:
+                return asdict(self)
+            result[name] = value
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> AccountModelDailyStats:
@@ -188,6 +199,9 @@ class AccountModelDailyStats:
             cooldown_until=_as_float(data.get("cooldown_until")),
             drip_mode=bool(data.get("drip_mode")),
         )
+
+
+_MODEL_DAILY_STAT_FIELDS = tuple(f.name for f in fields(AccountModelDailyStats))
 
 
 @dataclass

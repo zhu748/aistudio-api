@@ -14,6 +14,7 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     TransportError,
     classify_error,
+    classify_standalone_error,
     is_html_payload,
     is_login_redirect_payload,
 )
@@ -421,6 +422,11 @@ class AIStudioClient:
             raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
         if is_html_payload(raw_text):
             raise TransportError("upstream returned HTML error page on HTTP 200")
+        output = parse_text_output(raw_text)
+        if not (output.candidates or output.usage or output.response_id) and (
+            error := classify_standalone_error(raw_text)
+        ):
+            raise error
         # 真实页面行为：GenerateContent 发出 2.2s 后补一次 CountTokens
         if effective_prep.url.rstrip("/").endswith("/GenerateContent"):
             scheduler = getattr(
@@ -432,7 +438,6 @@ class AIStudioClient:
                     model,
                     effective_prep.page_prompt,
                 )
-        output = parse_text_output(raw_text)
         output.model = model
         if function_name_restore:
             # 换回截短前的原名：签名缓存 remember/下游协议层全部以客户端

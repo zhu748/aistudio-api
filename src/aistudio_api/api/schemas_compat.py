@@ -153,3 +153,9 @@ class ClaudeMessagesRequest(BaseModel):
     # 兼容个别网关把它塞进 thinking.effort 的变体（compat_claude 一并归一化）。
     output_config: dict[str, object] | None = None
     metadata: dict[str, object] | None = None
+
+
+class ClaudeMessagesCreateRequest(ClaudeMessagesRequest):
+    # Only generation negotiates server-held history. Previously ignored
+    # placeholders must still pass validation, including null and false.
+    thread: object | None = None

@@ -145,6 +145,52 @@ def classify_error(
     if is_login_redirect_payload(body):
         return SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
     grpc_code, msg = parse_upstream_grpc_error(body)
+    return _classify_parsed_error(status, body, content_type, grpc_code, msg)
+
+
+def classify_standalone_error(body: str) -> AistudioError | TransportError | None:
+    """A success-status generation may contain a complete Google error instead.
+
+    Never look for a code/message pair inside generated Parts, meters, or an
+    arbitrary wrapper. The caller checks for login/HTML and parses the normal
+    response first; do not use the tolerant non-200 error parser here.
+    """
+    text = body.lstrip().removeprefix(")]}'").lstrip()
+    if not text.startswith(("{", "[")):
+        return None
+    try:
+        root = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        isinstance(root, dict)
+        and len(root) == 1
+        and isinstance(error := root.get("error"), dict)
+    ):
+        code, msg = error.get("code"), error.get("message")
+    elif (
+        isinstance(root, list)
+        and len(root) == 2
+        and root[0] is None
+        and isinstance(pair := root[1], list)
+        and len(pair) == 2
+    ):
+        code, msg = pair
+    else:
+        return None
+    if (
+        type(code) is int
+        and (400 <= code <= 599 or (code in GRPC_CODE_TO_HTTP and code != 2))
+        and isinstance(msg, str)
+        and msg.strip()
+    ):
+        return _classify_parsed_error(200, body, "", code, msg)
+    return None
+
+
+def _classify_parsed_error(
+    status: int, body: str, content_type: str, grpc_code: int | None, msg: str
+) -> AistudioError | TransportError:
     clean_msg = msg or body[:200]
     if grpc_code in (8, 429) or status == 429:
         return UsageLimitExceeded(f"配额耗尽: {clean_msg}")

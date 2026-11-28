@@ -30,6 +30,7 @@ from aistudio_api.api.keepalive import (
 )
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas_compat import (
+    ClaudeMessagesCreateRequest,
     ClaudeMessagesRequest,
     OpenAIChatCompletionRequest,
     OpenAIResponsesRequest,
@@ -383,7 +384,7 @@ async def openai_responses(
 
 @router.post("/v1/messages")
 async def claude_messages(
-    req: ClaudeMessagesRequest,
+    req: ClaudeMessagesCreateRequest,
     http_request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
@@ -404,6 +405,32 @@ async def claude_messages(
     if observation is not None:
         observation.requested_model = req.model
         observation.is_stream = req.stream
+
+    thread = req.thread
+    if isinstance(thread, dict) and (
+        thread.get("type") == "create"
+        or (
+            thread.get("type") == "continue"
+            and isinstance(previous := thread.get("previous_message_id"), str)
+            and previous.strip()
+        )
+    ):
+        # The SDK will retry with its full local history only for this HTTP
+        # error. Negotiate before keepalives commit 200 or preparation starts.
+        return JSONResponse(
+            status_code=400,
+            content={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Message threads are not supported. Send the full conversation without 'thread'.",
+                    "details": {
+                        "error_code": "thread_unsupported_request",
+                        "unsupported": ["thread"],
+                    },
+                },
+            },
+        )
 
     async def respond():
         try:
