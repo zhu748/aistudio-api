@@ -1949,9 +1949,8 @@ async def handle_gemini_count_tokens(
 ) -> dict[str, int]:
     """Gemini ``:countTokens`` 处理器：转发到上游 CountTokens 真实端点。
 
-    上游无需 WAA snapshot（逆向验证 2026-11），失败分类与 generateContent
-    一致。CountTokens 不消耗生成配额，因此不进入 403 阶梯重试/账号轮换
-    复杂链路，仅在鉴权失败时切换一次账号重试。
+    上游无需 WAA snapshot（逆向验证 2026-11）。CountTokens 不消耗生成配额，
+    只在鉴权失败时尝试切号；计数限流和无有效响应不触发网关重试。
     """
     clean_model = sanitize_model_path(model_path)
     effective_contents = req.contents
@@ -2028,11 +2027,32 @@ async def handle_gemini_count_tokens(
                 400,
                 detail={"message": str(exc), "type": "bad_request"},
             ) from exc
-        except RequestError as exc:
-            clean_msg = clean_upstream_error_message(str(exc))
+        except UsageLimitExceeded as exc:
+            # A bare 429 can also carry an unstructured upstream page in str(exc).
             raise HTTPException(
-                exc.status if exc.status > 0 else 400,
-                detail={"message": clean_msg, "type": "bad_request"},
+                429,
+                detail={
+                    "message": "Upstream CountTokens rate limit reached.",
+                    "type": "rate_limit_exceeded",
+                },
+            ) from exc
+        except (RequestError, TransportError) as exc:
+            if isinstance(exc, RequestError) and not 200 <= exc.status < 400:
+                raise HTTPException(
+                    exc.status if exc.status > 0 else 400,
+                    detail={
+                        "message": clean_upstream_error_message(str(exc)),
+                        "type": "bad_request",
+                    },
+                ) from exc
+            # No count was decoded. Forwarding a 204/304 with a JSON error body
+            # breaks HTTP framing; the exception text may also contain the raw reply.
+            raise HTTPException(
+                502,
+                detail={
+                    "message": "Upstream CountTokens did not return a usable response.",
+                    "type": "upstream_error",
+                },
             ) from exc
         except AistudioError as exc:
             raise HTTPException(

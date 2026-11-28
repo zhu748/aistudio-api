@@ -289,6 +289,14 @@ class IncrementalJSONStreamParser:
 
     def finish(self) -> Generator[list[object], None, None]:
         """流结束：把缓冲区里最后一个不完整的分块修复后交出去，防止丢字/丢finish/丢usage。"""
+        suffix = ""
+        if self.in_string and self._containers[:3] == ["[", "[", "["]:
+            # The first two arrays wrap the chunk and are not buffered. Only
+            # keep its unfinished string and the bounded stack of inner closers.
+            suffix = '"' + "".join(
+                "]" if opener == "[" else "}"
+                for opener in reversed(self._containers[2:])
+            )
         fragment = ""
         if self.chunk_start is not None:
             fragment = self.buffer[self.chunk_start :]
@@ -310,7 +318,14 @@ class IncrementalJSONStreamParser:
         # Generic repair can discard partial elements; check the actual wire
         # after trimming only an ambiguous pair prefix at the physical EOF.
         validate_json_surrogates(fragment)
-        repaired = _repair_truncated_json(fragment)
+        # For an ordinary open string, let the JSON decoder consume the joined
+        # fragment instead of rebuilding long text one character at a time.
+        try:
+            repaired = json.loads(fragment + suffix) if suffix else None
+        except ValueError:
+            repaired = None
+        if repaired is None:
+            repaired = _repair_truncated_json(fragment)
         if not isinstance(repaired, list):
             return
         if parse_chunk_usage(repaired):

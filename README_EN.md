@@ -559,6 +559,10 @@ Text is enough for display, not for the next request. Append the full model repl
 - **Claude Messages (`/v1/messages`):** Use the whole `message.content` array as the assistant message's content. Keep the block order, each thinking block's `signature`, and the complete `tool_use` blocks. In the following user message, match each `tool_result.tool_use_id` to the original `tool_use.id`.
 - **Native Gemini (`/v1beta`):** Append the selected candidate's full `content` to `contents`, keeping all Parts in order, even empty-text Parts. Leave `thought` and `thoughtSignature` on their original Parts. Then append a user turn with a matching `functionResponse` for each call, using its name and its ID if present. Do not replay just `.text` or `.function_calls`.
 
+**Python SDK streaming with automatic function calling:** In offline tests with Python functions passed as tools, both sync and async `models.generate_content_stream` in `google-genai` 1.68.0 could send only the last parallel call and its result on the next request. If text followed the calls, the SDK could skip that request entirely. Version 3.6.1 completed the same cases and kept both calls.
+
+If you must stay on 1.68.0, use non-streaming `models.generate_content`. If you need streaming, disable automatic function calling, collect every Part of the selected candidate in arrival order, and keep each signature on its original Part. Return the actual tool result for each call, explicitly copying the original call ID if present. Do not substitute a placeholder at the gateway for a signature the client omitted.
+
 If an SDK or middleware filters unknown fields, retain the original response JSON and check the JSON actually sent on the next request. Do not rely on a cache to recover signatures in a fresh session or after rewriting history. Requests with tool calls or results in their history skip anti-truncation injection.
 
 ---

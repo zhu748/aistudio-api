@@ -729,6 +729,10 @@ if response.function_calls:
 - **Claude Messages（`/v1/messages`）**：将完整的 `message.content` 作为上一条 assistant 消息的内容，保留块顺序、`thinking` 块的 `signature` 和完整的 `tool_use` 块。下一条 user 消息中的 `tool_result.tool_use_id` 对应原 `tool_use.id`。
 - **原生 Gemini（`/v1beta`）**：将选中候选项的完整 `content` 追加到 `contents`，按原顺序保留所有 Part，包括空文本 Part；`thought` 和 `thoughtSignature` 都留在所属 Part 上。再追加包含对应 `functionResponse` 的 user 轮，使用原调用的名称和 ID（若有）。不要只回传 `.text` 或 `.function_calls`。
 
+**Python SDK 的流式自动工具调用：** 在离线测试中，把 Python 函数作为工具交给 `google-genai` 1.68.0 时，同步和异步的 `models.generate_content_stream` 都可能在下一轮只发回最后一个并行调用及其结果；如果调用之后还有文本，SDK 可能根本不发下一轮请求。3.6.1 在相同用例中均完成了下一轮，并保留了两个调用。
+
+如果必须使用 1.68.0，可以改用非流式的 `models.generate_content`。如需保留流式输出，请关闭自动工具调用，按接收顺序收齐选中候选项的所有 Part，保留各自的原签名；为每个调用返回实际工具结果，原调用有 ID 时显式填入该 ID。不要让网关用占位签名代替客户端漏传的原签名。
+
 如果 SDK 或中间件会过滤未知字段，请保留原始响应 JSON，并检查下一轮实际发出的 JSON。不要指望缓存能在新会话中或历史被改写后找回签名；含工具调用或结果的历史不会触发抗截断注入。
 
 ---
