@@ -31,6 +31,7 @@ from aistudio_api.infrastructure.utils.logger import _mask_json_value, get_dump_
 from aistudio_api.infrastructure.utils.redaction import redact_text
 from aistudio_api.infrastructure.utils.upstream_dump import (
     clear_upstream_snapshots,
+    matches_model_exchange,
     read_upstream_snapshot_preview,
     upstream_snapshot_stats,
 )
@@ -251,8 +252,8 @@ async def request_upstream_exchange(
 
     成功与失败请求均可能存在快照。重试场景下同一 request_id 会同时
     留下失败现场（``<id>.upstream.json``）与最终成功快照
-    （``<id>.upstream.ok.json``）：按请求记录自身的成败选择优先级，
-    展示「最后一次尝试」的形态。download=1 时以 attachment 形式
+    （``<id>.upstream.ok.json``）：优先展示与最后一次模型调用标记匹配的快照。
+    未采集到匹配快照时仍可查看保留的交换记录。download=1 时以 attachment 形式
     返回 JSON 文件（文件名 ``<request_id>.upstream.json``），用于
     离线排查与共享。大请求的页面预览只读取请求体开头。
     """
@@ -262,7 +263,7 @@ async def request_upstream_exchange(
     if record is None:
         raise HTTPException(404, "请求记录不存在或已过保留期")
 
-    # 最终成功的请求优先展示成功快照；最终失败的优先错误现场。
+    # Local HTTP status only defines the legacy / unmatched fallback order.
     final_status = record.get("status_code")
     record_success = isinstance(final_status, int) and 200 <= final_status < 300
     order = (
@@ -271,20 +272,50 @@ async def request_upstream_exchange(
         else (".upstream.json", ".upstream.ok.json")
     )
 
-    def read() -> dict[str, object] | BinaryIO:
+    ordinal = record.get("last_model_exchange")
+    marker = f"{request_id}:{ordinal}" if type(ordinal) is int and ordinal > 0 else None
+    fallback_note = "保留的交换快照未确认对应最后一次模型调用。"
+
+    def read() -> dict[str, object] | tuple[BinaryIO, bool]:
         dump_dir = get_dump_dir()
-        for suffix in order:
-            target = dump_dir / f"{request_id}{suffix}"
-            try:
-                source = target.open("rb")
-                if download:
-                    return source
-                with source:
-                    return read_upstream_snapshot_preview(
+        unreadable_fallback = False
+        # Try an exact match first, then keep the historical file/preview order.
+        for target in (marker, None) if marker else (None,):
+            for suffix in order:
+                source = None
+                matched = False
+                try:
+                    source = (dump_dir / f"{request_id}{suffix}").open("rb")
+                    if target is not None:
+                        matched = matches_model_exchange(source, target)
+                        if not matched:
+                            continue
+                    fallback = marker is not None and not matched
+                    if download:
+                        # The response owns this same file even if its path is replaced.
+                        selected, source = source, None
+                        return selected, fallback
+                    preview = read_upstream_snapshot_preview(
                         source, legacy_max_bytes=settings.dump_max_bytes * 4 + 65536
                     )
-            except (OSError, ValueError):
-                continue
+                    if fallback:
+                        preview["note"] = (
+                            str(preview.get("note") or "") + " " + fallback_note
+                        ).strip()
+                    return preview
+                except (OSError, ValueError):
+                    if matched:
+                        return {
+                            "available": False,
+                            "note": "最后一次模型调用的快照暂时无法预览。",
+                        }
+                    if source is not None and marker and target is None:
+                        unreadable_fallback = True
+                finally:
+                    if source is not None:
+                        source.close()
+        if unreadable_fallback:
+            return {"available": False, "note": "快照暂时无法预览。" + fallback_note}
         return {
             "available": False,
             "note": "此请求无上游交换快照（成功快照超保留条数被淘汰，或辅助 RPC 成功形态不采集）。",
@@ -299,6 +330,8 @@ async def request_upstream_exchange(
             media_type="application/json",
         )
 
+    snapshot, fallback = snapshot
+
     async def chunks() -> AsyncIterator[bytes]:
         # Opening the file before streaming keeps the selected attempt stable
         # if retention cleanup or a retry replaces the path mid-download.
@@ -312,6 +345,7 @@ async def request_upstream_exchange(
         headers={
             "Content-Disposition": f'attachment; filename="{request_id}.upstream.json"',
             "Content-Length": str(os.fstat(snapshot.fileno()).st_size),
+            **({"X-AIStudio-Snapshot-Match": "fallback"} if fallback else {}),
         },
         background=BackgroundTask(snapshot.close),
     )

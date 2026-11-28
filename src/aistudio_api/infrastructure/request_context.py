@@ -45,6 +45,7 @@ class RequestContext:
     first_byte_ms: float | None = None
     status_code: int = 0
     thought_signature: dict[str, object] | None = None
+    last_model_exchange: int = 0
 
 
 # 每请求都会调 record_requested_parameters：两组白名单集合提到模块级，
@@ -180,7 +181,7 @@ def active_request_count() -> int:
 _SNAPSHOT_FIELDS = tuple(
     field_info.name
     for field_info in fields(RequestContext)
-    if field_info.name != "started_monotonic"
+    if field_info.name not in {"started_monotonic", "last_model_exchange"}
 )
 _SNAPSHOT_SHALLOW = frozenset(
     {"usage", "attempts", "events", "request_parameters", "effective_parameters"}
@@ -200,6 +201,8 @@ def request_snapshot(
             if isinstance(value, dict)
             else value
         )
+    if not running and context.last_model_exchange > 0:
+        snapshot["last_model_exchange"] = context.last_model_exchange
     snapshot["result"] = "running" if running else context.result
     snapshot["elapsed_ms"] = round(
         (time.perf_counter() - context.started_monotonic) * 1000, 2

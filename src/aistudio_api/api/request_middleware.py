@@ -432,10 +432,13 @@ class RequestMiddleware:
                 observer.request_body_complete = not message.get("more_body", False)
                 if model_call and not context.requested_model:
                     if observer.received_bytes <= 65536:
-                        observer.metadata_body.extend(body)
-                        if not message.get("more_body", False):
+                        # Use a complete single chunk directly. A fragmented
+                        # metadata copy is needed only until the final chunk.
+                        if observer.metadata_body or not observer.request_body_complete:
+                            observer.metadata_body.extend(body)
+                        if observer.request_body_complete:
                             try:
-                                metadata = json.loads(observer.metadata_body)
+                                metadata = json.loads(observer.metadata_body or body)
                                 if isinstance(metadata, dict) and isinstance(
                                     metadata.get("model"), str
                                 ):
@@ -445,6 +448,8 @@ class RequestMiddleware:
                                     context.model = context.requested_model
                             except (ValueError, UnicodeDecodeError):
                                 pass
+                            finally:
+                                observer.metadata_body.clear()
                     elif observer.metadata_body:
                         # 超过 64KB 阈值：对已收到的前缀（补当前块前 4KB，
                         # 避免 "model" 键名跨块截断）做一次轻量正则嗅探，

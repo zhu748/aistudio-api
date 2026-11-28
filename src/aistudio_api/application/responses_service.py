@@ -321,6 +321,25 @@ def _tool_output_payload(
     return {"result": "\n".join(t for t in texts if t)}, media
 
 
+def _check_reasoning_replay(item: dict[str, object], input_index: int) -> None:
+    # An external reasoning_text block is not a summary or a signed Gemini thought.
+    # Leave summaries (including an explicitly signed empty one) on their usual path.
+    if item.get("status") != "completed" or item.get("summary") != []:
+        return
+    content = item.get("content")
+    if not isinstance(content, list):
+        return
+    for index, part in enumerate(content):
+        if not isinstance(part, dict) or part.get("type") != "reasoning_text":
+            continue
+        text = _as_str(part.get("text"))
+        if text and not text.isspace():
+            raise ValueError(
+                f"input[{input_index}].content[{index}].text (reasoning_text) is not supported; "
+                "replay with the original provider, or omit this reasoning item only if you accept losing its content"
+            )
+
+
 def _reasoning_summary_text(item: dict[str, object]) -> str:
     """Responses reasoning item 的 summary 文本拼接（summary_text 条目）。"""
     summary = item.get("summary")
@@ -460,6 +479,8 @@ async def responses_to_gemini_request(
             and _as_str(item.get("role")).strip().lower() == "user"
         ):
             _check_user_media(item.get("content"), index)
+        elif item_type == "reasoning":
+            _check_reasoning_replay(item, index)
         if item_type in ("custom_tool_call", "custom_tool_call_output"):
             raise ValueError(
                 f"input[{index}].type ({item_type}) is not supported; "
