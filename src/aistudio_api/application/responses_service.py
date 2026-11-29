@@ -1585,6 +1585,9 @@ async def responses_stream_adapter(
                             )
                         for event in emitter.boundary("function_call"):
                             yield event
+                            # The sender consumed this string; its bytes may
+                            # still be in flight when the next close is encoded.
+                            del event
                         for event in emitter.function_call(
                             call_id,
                             name,
@@ -1609,6 +1612,7 @@ async def responses_stream_adapter(
                         if data:
                             for event in emitter.boundary("message"):
                                 yield event
+                                del event
                             for event in emitter.text_delta(
                                 f"\n\n![image](data:{mime};base64,{data})"
                             ):
@@ -1631,6 +1635,7 @@ async def responses_stream_adapter(
                                     )
                                 for event in emitter.boundary("reasoning", signature):
                                     yield event
+                                    del event
                                 for event in emitter.reasoning_delta(text):
                                     yield event
                             elif (
@@ -1650,6 +1655,7 @@ async def responses_stream_adapter(
                                 )
                             for event in emitter.boundary("message"):
                                 yield event
+                                del event
                             for event in emitter.text_delta(text):
                                 yield event
                         elif raw_sig and (trace := get_signature_trace()) is not None:

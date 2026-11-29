@@ -564,6 +564,8 @@ Text is enough for display, not for the next request. Append the full model repl
 
 If you must stay on 1.68.0, use non-streaming `models.generate_content`. If you need streaming, disable automatic function calling, collect every Part of the selected candidate in arrival order, and keep each signature on its original Part. Return the actual tool result for each call, explicitly copying the original call ID if present. Do not substitute a placeholder at the gateway for a signature the client omitted.
 
+**Manual tool results in Python Chat ([`google-genai` 1.68.0](https://github.com/googleapis/python-genai/blob/v1.68.0/google/genai/chats.py)):** Save the `FunctionResponse` Part you send with `chat.send_message_stream`. In local sync and async tests, `chat.get_history()` showed both the tool result and the partial reply after we fully consumed a stream ending in `MAX_TOKENS`. Before sending anything else, check `chat.get_history(curated=True)`, the history used for the next request. It can omit both, so a new text turn can carry the original signed call without its result. Resend the saved Part once as the next input only if the result is absent and this history still ends with the same completed, signed call. Keep its ID, name and payload unchanged. Do not rerun the tool or replay the partial reply or the default history. If the result is present, as in the `STOP` tests, do not resend it.
+
 If an SDK or middleware filters unknown fields, retain the original response JSON and check the JSON actually sent on the next request. Do not rely on a cache to recover signatures in a fresh session or after rewriting history. Requests with tool calls or results in their history skip anti-truncation injection.
 
 ---

@@ -734,6 +734,8 @@ if response.function_calls:
 
 如果必须使用 1.68.0，可以改用非流式的 `models.generate_content`。如需保留流式输出，请关闭自动工具调用，按接收顺序收齐选中候选项的所有 Part，保留各自的原签名；为每个调用返回实际工具结果，原调用有 ID 时显式填入该 ID。不要让网关用占位签名代替客户端漏传的原签名。
 
+**Python Chat 手动提交工具结果（[`google-genai` 1.68.0](https://github.com/googleapis/python-genai/blob/v1.68.0/google/genai/chats.py)）：** 保存传给 `chat.send_message_stream` 的 `FunctionResponse` Part。本地同步和异步测试中，读完以 `MAX_TOKENS` 结束的响应流后，`chat.get_history()` 里既有工具结果，也有未完成的回复。发送下一条消息前，先检查 `chat.get_history(curated=True)`：下一次请求用的是这份历史，其中可能两项都没有。此时直接发送新文本，会带上原调用及其签名，却不会带上结果。仅当结果缺失且这份历史仍以同一个已完成的带签名调用结尾时，才把保存的 Part 作为下一条输入原样重发一次，保持 ID、名称和结果内容不变。不要重新执行工具，也不要回放未完成的回复或默认历史。若结果已在这份历史中（如 `STOP` 测试用例），不要重发。
+
 如果 SDK 或中间件会过滤未知字段，请保留原始响应 JSON，并检查下一轮实际发出的 JSON。不要指望缓存能在新会话中或历史被改写后找回签名；含工具调用或结果的历史不会触发抗截断注入。
 
 ---
