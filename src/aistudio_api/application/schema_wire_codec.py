@@ -12,6 +12,7 @@ import copy
 import json
 import math
 import re
+from typing import Literal
 
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray, SchemaIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
@@ -167,8 +168,42 @@ def _encode_schema_combiners(
 
 # GenAI Schema.ref names one child of the root defs map (JSON Pointer escapes).
 _NATIVE_DEF_REF = re.compile(r"#/defs/(?:[^~/]|~[01])+")
+# The existing resolver unescapes JSON Pointer tokens, not URI percent escapes.
+_JSON_DEF_REF = re.compile(r"#/\$defs/(?:[^~/%\ud800-\udfff]|~[01])+")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_MAX_DESCRIBED_ENUM_MEMBERS = 256  # Literal enum members aren't expansion nodes.
 _UNION_PRIMITIVES = frozenset({"string", "integer", "number", "boolean"})
 _NULLABLE_TYPES = _UNION_PRIMITIVES | {"object", "array"}
+
+
+def _describes_string_enum(
+    reference: str, target: object, siblings: dict[str, object]
+) -> bool:
+    """Only a field annotation on a plain, directly referenced string enum."""
+    desc = siblings.get("description")
+    if (
+        len(siblings) != 1
+        or not isinstance(desc, str)
+        or not desc
+        or desc.isspace()
+        or _SURROGATE.search(desc)
+        or not _JSON_DEF_REF.fullmatch(reference)
+        or not isinstance(target, dict)
+        or target.get("type") != "string"
+        or not target.keys() <= {"type", "enum", "title", "description"}
+        or target.get("description", desc) != desc
+    ):
+        return False
+    title = target.get("title", "")
+    values = target.get("enum")
+    return (
+        isinstance(title, str)
+        and not _SURROGATE.search(title)
+        and isinstance(values, list)
+        and 0 < len(values) <= _MAX_DESCRIBED_ENUM_MEMBERS
+        and all(isinstance(v, str) and v and not _SURROGATE.search(v) for v in values)
+        and len(set(values)) == len(values)
+    )
 
 
 def _plain_primitive_union(schema: dict[str, object], members: list[object]) -> bool:
@@ -290,6 +325,7 @@ def _resolve_schema(
         typed: bool,
         *,
         ref_siblings: bool = False,
+        enum_ref_scope: Literal["schema", "property"] | None = None,
     ) -> object:
         nonlocal expand
         reserve(depth)
@@ -340,14 +376,25 @@ def _resolve_schema(
                 target = target[key]
             if typed_ref and not isinstance(target, dict):
                 raise ValueError("Gemini Schema.ref must resolve to a schema object")
-            resolved = expand(target, (*refs, reference), depth + 1, typed_ref)
+            resolved = expand(
+                target,
+                (*refs, reference),
+                depth + 1,
+                typed_ref,
+                enum_ref_scope="schema" if enum_ref_scope and not siblings else None,
+            )
             if siblings:
-                return {
-                    "allOf": [
-                        resolved,
-                        expand(siblings, refs, depth + 1, False, ref_siblings=True),
-                    ]
-                }
+                rest = expand(siblings, refs, depth + 1, False, ref_siblings=True)
+                if (
+                    enum_ref_scope == "property"
+                    and isinstance(resolved, dict)
+                    and _describes_string_enum(reference, target, siblings)
+                ):
+                    # Both original nodes have been charged. The annotation
+                    # belongs on this fresh enum, not on a synthetic OBJECT.
+                    resolved["description"] = siblings["description"]
+                    return resolved
+                return {"allOf": [resolved, rest]}
             return resolved
         result: dict[str, object] = {}
         for key, value in node.items():
@@ -377,6 +424,12 @@ def _resolve_schema(
                         refs,
                         depth + 1,
                         typed and key == "properties" and isinstance(child, dict),
+                        enum_ref_scope="property"
+                        if enum_ref_scope
+                        and key == "properties"
+                        and isinstance(name, str)
+                        and name
+                        else None,
                     )
                     for name, child in value.items()
                 }
@@ -408,7 +461,15 @@ def _resolve_schema(
                     )
                     or (key in ("anyOf", "any_of") and isinstance(value, list))
                 )
-                result[key] = expand(value, refs, depth + 1, typed_child)
+                result[key] = expand(
+                    value,
+                    refs,
+                    depth + 1,
+                    typed_child,
+                    enum_ref_scope="schema"
+                    if enum_ref_scope and key == "items" and isinstance(value, dict)
+                    else None,
+                )
             else:
                 # Literal data and property names can themselves contain '$ref'.
                 result[key] = value
@@ -418,7 +479,15 @@ def _resolve_schema(
         return result
 
     try:
-        resolved = expand(schema, (), 0, native_schema)
+        # Enter only ordinary JSON Schema positions. Combiners, ref siblings
+        # and projected fallback shapes retain their existing interpretation.
+        resolved = expand(
+            schema,
+            (),
+            0,
+            native_schema,
+            enum_ref_scope=None if native_schema or fallback_shape else "schema",
+        )
     finally:
         # The recursive closure captures itself and the request schema.
         del expand
