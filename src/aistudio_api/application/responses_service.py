@@ -88,6 +88,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("compat.responses")
 _STANDARD_BASE64 = re.compile(r"[A-Za-z0-9+/]++={0,2}")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _UNFINISHED_TOOL_ITEM_STATUSES = ("incomplete", "in_progress")
 
 # Responses reasoning.effort → Gemini reasoningEffort：统一走
@@ -129,6 +130,25 @@ def _item_id(prefix: str) -> str:
 
 def _call_id() -> str:
     return f"call_{secrets.token_hex(12)}"
+
+
+def copy_responses_metadata(value: dict[str, object] | None) -> dict[str, str] | None:
+    """Copy only a complete, bounded tag set for this request's Response objects."""
+    if not value or len(value) > 16:
+        return None
+    tags: dict[str, str] = {}
+    for key, tag in value.items():
+        # Lengths are in characters. A lone surrogate cannot be sent as UTF-8.
+        if (
+            len(key) > 64
+            or not isinstance(tag, str)
+            or len(tag) > 512
+            or _SURROGATE.search(key)
+            or _SURROGATE.search(tag)
+        ):
+            return None
+        tags[key] = tag
+    return tags
 
 
 # ---------------------------------------------------------------------------
@@ -857,6 +877,7 @@ def _base_response(
     incomplete_reason: str | None = None,
     created_at: int | None = None,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> dict[str, object]:
     # tools / tool_choice / parallel_tool_calls 为 openai-python 类型模型
     # 必填字段：流式宽松构造不报错，但 model_validate 严格校验的客户端
@@ -872,6 +893,8 @@ def _base_response(
         "tool_choice": tool_metadata.choice if tool_metadata is not None else "auto",
         "tools": tool_metadata.tools if tool_metadata is not None else [],
     }
+    if metadata is not None:
+        payload["metadata"] = metadata
     if incomplete_reason is not None:
         payload["incomplete_details"] = {"reason": incomplete_reason}
     if usage is not None:
@@ -910,6 +933,7 @@ def build_responses_object(
     *,
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Gemini 完整响应 → Responses ``response`` 对象（非流式）。"""
     finish_reason_raw: str | None = None
@@ -938,6 +962,7 @@ def build_responses_object(
         usage=usage,
         incomplete_reason=incomplete_reason,
         tool_metadata=tool_metadata,
+        metadata=metadata,
     )
 
 
@@ -957,11 +982,13 @@ class _ResponsesStreamEmitter:
         *,
         include_encrypted_reasoning: bool = False,
         tool_metadata: ResponsesToolMetadata | None = None,
+        metadata: dict[str, str] | None = None,
     ) -> None:
         self.response_id = response_id
         self.requested_model = requested_model
         self.delivery = delivery
         self.tool_metadata = tool_metadata
+        self.metadata = metadata
         self.include_encrypted_reasoning = include_encrypted_reasoning
         self.created_at = int(time.time())
         self.seq = -1  # 首事件自增后为 0，与 SDK 从 0 递增一致
@@ -1013,6 +1040,7 @@ class _ResponsesStreamEmitter:
             incomplete_reason=incomplete_reason,
             created_at=self.created_at,
             tool_metadata=self.tool_metadata,
+            metadata=self.metadata,
         )
 
     def created(self) -> str:
@@ -1394,7 +1422,10 @@ class _ResponsesStreamEmitter:
         if not sent.begin_failure():
             return []
         emitter = _ResponsesStreamEmitter(
-            self.response_id, self.requested_model, tool_metadata=self.tool_metadata
+            self.response_id,
+            self.requested_model,
+            tool_metadata=self.tool_metadata,
+            metadata=self.metadata,
         )
         emitter.created_at = self.created_at
         emitter.seq = sent.sequence
@@ -1473,10 +1504,15 @@ def build_responses_preparation_failure(
     register_failure: Callable[[Callable[[str], list[str]]], None],
     delivery: ResponsesStreamDelivery | None,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> list[str]:
     """Open and fail a Responses stream whose HTTP headers are already sent."""
     emitter = _ResponsesStreamEmitter(
-        _response_id(), requested_model, delivery, tool_metadata=tool_metadata
+        _response_id(),
+        requested_model,
+        delivery,
+        tool_metadata=tool_metadata,
+        metadata=metadata,
     )
     register_failure(emitter.timeout_error)
     return [emitter.created(), *emitter.error(message, code)]
@@ -1490,6 +1526,7 @@ async def responses_stream_adapter(
     delivery: ResponsesStreamDelivery | None = None,
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Gemini SSE → OpenAI Responses 语义事件流。"""
     response_id = _response_id()
@@ -1499,6 +1536,7 @@ async def responses_stream_adapter(
         delivery,
         include_encrypted_reasoning=include_encrypted_reasoning,
         tool_metadata=tool_metadata,
+        metadata=metadata,
     )
     async with _stream_adapter_lifecycle(
         source, emitter.timeout_error, register_failure
@@ -1654,6 +1692,7 @@ __all__ = [
     "ResponsesToolMetadata",
     "build_responses_object",
     "build_responses_preparation_failure",
+    "copy_responses_metadata",
     "preflight_responses_input",
     "responses_stream_adapter",
     "responses_to_gemini_request",
