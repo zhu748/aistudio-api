@@ -282,4 +282,5 @@ async def stream_generate_content(
         anti_truncation=_parse_anti_truncation_header(http_request),
         sdk_terminal=_needs_sdk_terminal_part(http_request),
         migrate_history=True,
+        mark_native_terminal=getattr(http_request.state, "mark_native_terminal", None),
     )

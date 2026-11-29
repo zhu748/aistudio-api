@@ -88,6 +88,30 @@ def _claude_document_text(source: dict[str, object]) -> str | None:
     return None
 
 
+def _claude_tool_document_chunks(
+    document: dict[str, object], source: dict[str, object]
+) -> list[str]:
+    """Read a content-source result only if the entire document is plain text."""
+    chunks = source.get("content")
+    if (
+        document.keys() != {"type", "source"}
+        or source.keys() != {"type", "content"}
+        or not isinstance(chunks, list)
+    ):
+        return []
+    texts: list[str] = []
+    for chunk in chunks:
+        if (
+            not isinstance(chunk, dict)
+            or chunk.keys() != {"type", "text"}
+            or chunk.get("type") != "text"
+            or not isinstance(text := chunk.get("text"), str)
+        ):
+            return []
+        texts.append(text)
+    return texts
+
+
 def _reject_unsupported_user_block(
     block: object, message_index: int, block_index: int, item_index: int | None = None
 ) -> None:
@@ -278,6 +302,8 @@ async def _claude_blocks_to_parts(
                         text = _claude_document_text(source)
                         if text is not None:
                             texts.append(text)
+                        elif source.get("type") == "content":
+                            texts.extend(_claude_tool_document_chunks(item, source))
                         elif (
                             source.get("type") == "base64"
                             and source.get("media_type") == "application/pdf"

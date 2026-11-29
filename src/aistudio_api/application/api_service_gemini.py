@@ -8,7 +8,7 @@ import json
 import random
 import re
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from typing import Any, cast
@@ -779,6 +779,7 @@ async def handle_gemini_generate_content(
     sdk_terminal: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
+    mark_native_terminal: Callable[[bytes], bytes] | None = None,
 ):
     observation = current_request.get()
     if observation is not None:
@@ -825,6 +826,7 @@ async def handle_gemini_generate_content(
             sdk_terminal=sdk_terminal,
             migrate_history=migrate_history,
             include_start_usage=include_start_usage,
+            mark_native_terminal=mark_native_terminal,
         )
 
     last_error: Exception | None = None
@@ -1255,10 +1257,16 @@ class GeminiStreamResponse(HeartbeatStreamingResponse):
     # comments. Empty SSE blocks keep bytes flowing without producing SDK chunks.
     heartbeat = b"\n\n"
 
-    def __init__(self, frames: AsyncGenerator[dict[str, object], None]) -> None:
+    def __init__(
+        self,
+        frames: AsyncGenerator[dict[str, object], None],
+        *,
+        mark_native_terminal: Callable[[bytes], bytes] | None = None,
+    ) -> None:
         self.frames = frames
+        charset = self.charset
 
-        async def encode() -> AsyncGenerator[str, None]:
+        async def encode() -> AsyncGenerator[str | bytes, None]:
             saw_error = False
             try:
                 async for frame in frames:
@@ -1266,13 +1274,12 @@ class GeminiStreamResponse(HeartbeatStreamingResponse):
                         saw_error = True
                     else:
                         candidates = frame.get("candidates")
-                        if isinstance(candidates, list) and candidates:
-                            first = candidates[0]
-                            content = (
-                                first.get("content")
-                                if isinstance(first, dict)
-                                else None
-                            )
+                        if (
+                            isinstance(candidates, list)
+                            and candidates
+                            and isinstance(first := candidates[0], dict)
+                        ):
+                            content = first.get("content")
                             parts = (
                                 content.get("parts")
                                 if isinstance(content, dict)
@@ -1280,6 +1287,16 @@ class GeminiStreamResponse(HeartbeatStreamingResponse):
                             )
                             if isinstance(parts, list) and parts:
                                 record_native_gemini_parts(parts)
+                                if mark_native_terminal is not None and first.get(
+                                    "finishReason"
+                                ):
+                                    # SDK and buffered terminals can contain a
+                                    # whole image. Encode once and register these
+                                    # exact bytes, not the nested content or text.
+                                    yield mark_native_terminal(
+                                        _encode_sse(frame).encode(charset)
+                                    )
+                                    continue
                     if (
                         isinstance(frame, _GeminiFailureFrame)
                         and frame.native_diagnostic is not None
@@ -1700,6 +1717,7 @@ def _build_gemini_streaming_response(
     sdk_terminal: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
+    mark_native_terminal: Callable[[bytes], bytes] | None = None,
 ) -> GeminiStreamResponse:
     """构建 Gemini 流式响应（暴露结构化 frames 供适配层消费）。"""
 
@@ -1941,7 +1959,9 @@ def _build_gemini_streaming_response(
                 with contextlib.suppress(Exception):
                     _record_stream_disconnect(normalized, state, serving_account_id)
 
-    return GeminiStreamResponse(stream_response())
+    return GeminiStreamResponse(
+        stream_response(), mark_native_terminal=mark_native_terminal
+    )
 
 
 def _has_named_count_declaration(request: GeminiGenerateContentRequest) -> bool:
