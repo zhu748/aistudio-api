@@ -426,6 +426,30 @@ def _claude_system_parts(system: object) -> list[GeminiPart]:
     return parts
 
 
+def _claude_forced_tool_name(choice: dict[str, object]) -> str:
+    # The declaration filter compares original names exactly, before wire aliases.
+    return _as_str(choice.get("name")) if choice.get("type") == "tool" else ""
+
+
+def _check_strict_tool_declarations(req: ClaudeMessagesRequest) -> None:
+    """Do not promise schema-constrained input for a tool the model can call."""
+    choice = req.tool_choice or {}
+    if not req.tools or choice.get("type") == "none":
+        return
+    selected = _claude_forced_tool_name(choice)
+    for index, tool in enumerate(req.tools):
+        if tool.get("strict") is not True or tool.get("type") not in (None, "custom"):
+            continue
+        name = _as_str(tool.get("name"))
+        if not name or name.isspace() or (selected and name != selected):
+            continue
+        schema = tool.get("input_schema")
+        if isinstance(schema, dict) and schema.get("type") == "object":
+            raise ValueError(
+                f"tools[{index}].strict: strict tool input validation is not supported"
+            )
+
+
 def _claude_tools_to_gemini(
     tools: list[dict[str, object]] | None,
 ) -> list[GeminiTool] | None:
@@ -478,15 +502,13 @@ def _claude_tool_choice_to_config(
         return {"functionCallingConfig": {"mode": "ANY"}}
     if choice_type == "none":
         return {"functionCallingConfig": {"mode": "NONE"}}
-    if choice_type == "tool":
-        name = _as_str(tool_choice.get("name"))
-        if name:
-            return {
-                "functionCallingConfig": {
-                    "mode": "ANY",
-                    "allowedFunctionNames": [name],
-                }
+    if name := _claude_forced_tool_name(tool_choice):
+        return {
+            "functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": [name],
             }
+        }
     return None
 
 
@@ -615,6 +637,8 @@ async def claude_to_gemini_request(
                     "continue with the original provider, or supply only the visible "
                     "transcript if you intend to omit that history"
                 )
+
+    _check_strict_tool_declarations(req)
 
     for message in req.messages:
         message_role = message.role.strip().lower()

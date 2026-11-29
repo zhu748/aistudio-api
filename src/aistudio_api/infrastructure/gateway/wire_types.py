@@ -17,6 +17,21 @@ from .wire_spec import GenerationConfigIndex, JspbArray, PartIndex
 _STANDARD_B64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 
+def _inline_b64_translation_table() -> bytes:
+    # Translate the compact ASCII alphabet; NUL marks an invalid input byte.
+    table = bytearray(128)
+    for code in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=":
+        table[code] = code
+    table[ord("-")] = ord("+")
+    table[ord("_")] = ord("/")
+    return bytes(table)
+
+
+_INLINE_B64_TABLE = _inline_b64_translation_table()
+# str.split() also recognizes the four ASCII separators U+001C through U+001F.
+_INLINE_B64_WHITESPACE = tuple(chr(i) for i in range(128) if chr(i).isspace())
+
+
 def _normalize_standard_base64(value: str, *, pad_standard: bool = False) -> str:
     """归一化 URL-safe（可选补 padding 的标准）Base64 到标准字母表。
 
@@ -52,6 +67,23 @@ def _normalize_standard_base64(value: str, *, pad_standard: bool = False) -> str
 
 def _normalize_inline_base64(value: str) -> str:
     """The GenAI SDK serializes even a one-byte Blob with the URL-safe alphabet."""
+    if (
+        type(value) is str
+        and (size := len(value)) >= 32_768
+        and size % 4 == 0
+        and value.isascii()
+        and ("-" in value or "_" in value)
+        and not any(ws in value for ws in _INLINE_B64_WHITESPACE)
+    ):
+        # One output buffer for a compact SDK photo. Inputs with whitespace
+        # or missing padding still use the general split/padding policy.
+        normalized = value.translate(_INLINE_B64_TABLE)
+        pad = normalized.find("=")
+        if "\0" not in normalized and (
+            pad in (-1, size - 1) or (pad == size - 2 and normalized[-1] == "=")
+        ):
+            return normalized
+        del normalized  # Do not retain a failed full-size copy during fallback.
     if len(value) >= 16:
         return _normalize_standard_base64(value)
     if "-" not in value and "_" not in value:
