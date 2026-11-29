@@ -85,7 +85,7 @@ class SSEEventBuffer:
 
 
 class StopSequenceBuffer:
-    """Keep only a suffix which could become a stop sequence in the next frame."""
+    """Stop at the first completion; retain only a possibly matching suffix."""
 
     def __init__(self, sequences: list[str] | None) -> None:
         self.sequences = [value for value in sequences or [] if value]
@@ -109,17 +109,19 @@ class StopSequenceBuffer:
         if self.hit is not None:
             return ""
         text = self.pending + text
-        matches: list[tuple[int, str]] = []
+        best: tuple[int, int] | None = None
         for value in self.sequences:
-            # 单次 find：原先 ``if value in text`` + ``text.find(value)``
-            # 对同一序列做两次 C 级扫描，序列数多时每帧翻倍浪费。
-            index = text.find(value)
-            if index >= 0:
-                matches.append((index, value))
-        if matches:
-            index, self.hit = min(matches, key=lambda match: match[0])
+            start = text.find(value)
+            if start >= 0:
+                # The first completion must win even inside a single frame.
+                # Compare exclusive end, then start. An exact tie keeps the
+                # first declaration.
+                position = (start + len(value), start)
+                if best is None or position < best:
+                    best, self.hit = position, value
+        if best is not None:
             self.pending = ""
-            return text[:index]
+            return text[: best[1]]
         hold = 0
         if not final:
             for value, prefix in self._prefixes:
