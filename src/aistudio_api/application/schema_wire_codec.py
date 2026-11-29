@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray, SchemaIndex
@@ -167,6 +168,7 @@ def _encode_schema_combiners(
 # GenAI Schema.ref names one child of the root defs map (JSON Pointer escapes).
 _NATIVE_DEF_REF = re.compile(r"#/defs/(?:[^~/]|~[01])+")
 _UNION_PRIMITIVES = frozenset({"string", "integer", "number", "boolean"})
+_NULLABLE_TYPES = _UNION_PRIMITIVES | {"object", "array"}
 
 
 def _plain_primitive_union(schema: dict[str, object], members: list[object]) -> bool:
@@ -179,6 +181,90 @@ def _plain_primitive_union(schema: dict[str, object], members: list[object]) -> 
             for key, v in schema.items()
         )
     )
+
+
+def _supported_nullable_branch(node: object, *, scalar_only: bool = False) -> bool:
+    """Recognize a scalar or a single container of supported scalar schemas."""
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("type")
+    if not isinstance(kind, str) or kind not in (
+        _UNION_PRIMITIVES if scalar_only else _NULLABLE_TYPES
+    ):
+        return False
+    for key, value in node.items():
+        match kind, key:
+            case _, "type":
+                continue
+            case (_, "title" | "description") | ("string", "pattern"):
+                valid = isinstance(value, str)
+            case ("integer" | "number", "minimum" | "maximum"):
+                valid = type(value) is int or (
+                    isinstance(value, float) and math.isfinite(value)
+                )
+            case (
+                ("string", "minLength" | "maxLength")
+                | ("array", "minItems" | "maxItems")
+                | ("object", "minProperties" | "maxProperties")
+            ):
+                valid = type(value) is int and value >= 0
+            case "array", "items":
+                valid = _supported_nullable_branch(value, scalar_only=True)
+            case "object", "properties":
+                valid = isinstance(value, dict) and all(
+                    isinstance(n, str)
+                    and n
+                    and _supported_nullable_branch(v, scalar_only=True)
+                    for n, v in value.items()
+                )
+            case "object", "required":
+                props = node.get("properties", {})
+                valid = (
+                    isinstance(value, list)
+                    and isinstance(props, dict)
+                    and len(value) <= len(props)
+                    and all(isinstance(n, str) and n and n in props for n in value)
+                    and len(set(value)) == len(value)
+                )
+            case "object", "additionalProperties":
+                valid = value is False  # Already the default for a closed wire object.
+            case _:
+                return False
+        if not valid:
+            return False
+    return True
+
+
+def _collapse_nullable_anyof(
+    source: dict[str, object], resolved: dict[str, object]
+) -> dict[str, object]:
+    # A ref may supply the concrete type, but never infer the null alternative
+    # from a projection: it must have been exactly {"type":"null"} in the input.
+    original, branches = source["anyOf"], resolved["anyOf"]
+    if (
+        len(source) > 3  # Only anyOf, title and description can qualify.
+        or not isinstance(original, list)
+        or len(original) != 2
+        or not isinstance(branches, list)
+    ):
+        return resolved
+    if original[0] == {"type": "null"}:
+        concrete = branches[1]
+    elif original[1] == {"type": "null"}:
+        concrete = branches[0]
+    else:
+        return resolved
+    annotations = {key: v for key, v in source.items() if key != "anyOf"}
+    if not isinstance(concrete, dict) or any(
+        key not in ("title", "description")
+        or not isinstance(v, str)
+        or concrete.get(key, v) != v
+        for key, v in annotations.items()
+    ):
+        return resolved
+    if not _supported_nullable_branch(concrete):
+        return resolved
+    return {**concrete, **annotations, "nullable": True}
 
 
 def _resolve_schema(
@@ -326,6 +412,9 @@ def _resolve_schema(
             else:
                 # Literal data and property names can themselves contain '$ref'.
                 result[key] = value
+        if "anyOf" in node and not (native_schema or ref_siblings or fallback_shape):
+            # Resolve and charge both original alternatives before projecting.
+            return _collapse_nullable_anyof(node, result)
         return result
 
     try:

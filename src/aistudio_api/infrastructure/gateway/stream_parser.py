@@ -282,6 +282,7 @@ class IncrementalJSONStreamParser:
                         if not isinstance(repaired, list):
                             raise
                         parsed = repaired
+                    del chunk  # Do not retain the joined wire row across the yield.
                     if isinstance(parsed, list):
                         yield parsed
         if start is not None:
