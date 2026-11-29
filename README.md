@@ -578,6 +578,7 @@ curl http://localhost:8080/v1/messages \
 
 - `model` 填 `claude-*` 家族名会自动映射到 `config.yaml` 中 `compat.claude.default_model`（也可直接填 Gemini 模型名）；
 - 流式返回完整 Claude 事件序列（`message_start` / `content_block_delta` / `message_delta` / `message_stop`），思考链走 thinking 块；
+- 支持顶层 `system` 字段；若 `messages` 中含有 `role: "system"` 的消息，网关会拒绝请求，不会将其转为用户消息；
 - 工具（`tools` / `tool_choice`）、`thinking.budget_tokens`（自动换算为 Gemini 思考等级）、图片 / PDF 输入、`stop_sequences` 均已支持。Claude Messages 不支持二进制图片输出，适配层会返回简短文本提示；如需图片原始数据，请使用原生 Gemini 端点；
 - 用户消息中直接附带的纯文本文档和内联 PDF 可照常使用，但不支持结构化引用：在这些文档上设置 `citations.enabled: true`，或回传带有 `char_location` / `page_location` 文档引用的助手文本块时，网关会拒绝请求，不会静默丢弃引用位置；
 - `POST /v1/messages/count_tokens` 提供粗略 token 估算，`GET /v1/models` 在携带 `anthropic-version` 头时返回 Claude 格式。
@@ -727,6 +728,7 @@ if response.function_calls:
 
 - **OpenAI Chat（`/v1/chat/completions`）**：把完整的 `completion.choices[0].message` 追加到 `messages`，包括返回的思考字段和全部 `tool_calls`。若某个调用带有 `extra_content.google.thought_signature`，把它留在该调用上。每个结果用一条 `role: "tool"` 消息，其 `tool_call_id` 对应该调用的 `id`。
 - **OpenAI Responses（`/v1/responses`）**：把 `response.output` 中的各项逐项追加到已有的 `input` 历史（`history.extend(response.output)`），保留独立的 `reasoning`、`message` 和 `function_call` 项。再为每个调用追加 `function_call_output`，使用该调用的 `call_id`，而不是输出项的 `id`。请求可选填 `"include": ["reasoning.encrypted_content"]`；若返回 `encrypted_content`，它属于对应的 `reasoning` 项，不能替代 `function_call` 项自身的 `extra_content.google.thought_signature`。本网关不支持用 `previous_response_id` 代替完整历史。
+  下一轮若要沿用顶层指令，需在 `input` 之外再次传入 `instructions`。`response.instructions` 只原样返回本次请求显式传入的非空字符串，最多 16,384 个 UTF-8 字节。若未返回该字段，请使用自己保留的原文：超长指令仍会发送给上游，只是不在响应中回显。内联的 system 和 developer 消息仍应保留在 `input` 历史中。
 - **Claude Messages（`/v1/messages`）**：将完整的 `message.content` 作为上一条 assistant 消息的内容，保留块顺序、`thinking` 块的 `signature` 和完整的 `tool_use` 块。下一条 user 消息中的 `tool_result.tool_use_id` 对应原 `tool_use.id`。
 - **原生 Gemini（`/v1beta`）**：将选中候选项的完整 `content` 追加到 `contents`，按原顺序保留所有 Part，包括空文本 Part；`thought` 和 `thoughtSignature` 都留在所属 Part 上。再追加包含对应 `functionResponse` 的 user 轮，使用原调用的名称和 ID（若有）。不要只回传 `.text` 或 `.function_calls`。
 

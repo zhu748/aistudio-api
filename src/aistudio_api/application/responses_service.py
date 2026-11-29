@@ -92,6 +92,7 @@ logger = get_logger("compat.responses")
 _STANDARD_BASE64 = re.compile(r"[A-Za-z0-9+/]++={0,2}")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _UNFINISHED_TOOL_ITEM_STATUSES = ("incomplete", "in_progress")
+_MAX_INSTRUCTION_RECEIPT_BYTES = 16_384
 
 # Responses reasoning.effort → Gemini reasoningEffort：统一走
 # normalize_reasoning_effort_word（与 chat completions 侧同一套词表，
@@ -132,6 +133,23 @@ def _item_id(prefix: str) -> str:
 
 def _call_id() -> str:
     return f"call_{secrets.token_hex(12)}"
+
+
+def responses_instruction_receipt(req: OpenAIResponsesRequest) -> str | None:
+    """Return only bounded, explicitly supplied top-level text, never a merged prompt."""
+    value = req.instructions
+    if (
+        "instructions" not in req.model_fields_set
+        or not isinstance(value, str)
+        or not 0 < len(value) <= _MAX_INSTRUCTION_RECEIPT_BYTES
+    ):
+        return None
+    # The character check bounds this temporary even for oversized UTF-8 input.
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+    return value if size <= _MAX_INSTRUCTION_RECEIPT_BYTES else None
 
 
 def copy_responses_metadata(value: dict[str, object] | None) -> dict[str, str] | None:
@@ -869,6 +887,7 @@ def _base_response(
     created_at: int | None = None,
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> dict[str, object]:
     # tools / tool_choice / parallel_tool_calls 为 openai-python 类型模型
     # 必填字段：流式宽松构造不报错，但 model_validate 严格校验的客户端
@@ -886,6 +905,8 @@ def _base_response(
     }
     if metadata is not None:
         payload["metadata"] = metadata
+    if instruction_receipt is not None:
+        payload["instructions"] = instruction_receipt
     if incomplete_reason is not None:
         payload["incomplete_details"] = {"reason": incomplete_reason}
     if usage is not None:
@@ -925,6 +946,7 @@ def build_responses_object(
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> dict[str, object]:
     """Gemini 完整响应 → Responses ``response`` 对象（非流式）。"""
     finish_reason_raw: str | None = None
@@ -954,6 +976,7 @@ def build_responses_object(
         incomplete_reason=incomplete_reason,
         tool_metadata=tool_metadata,
         metadata=metadata,
+        instruction_receipt=instruction_receipt,
     )
 
 
@@ -974,12 +997,14 @@ class _ResponsesStreamEmitter:
         include_encrypted_reasoning: bool = False,
         tool_metadata: ResponsesToolMetadata | None = None,
         metadata: dict[str, str] | None = None,
+        instruction_receipt: str | None = None,
     ) -> None:
         self.response_id = response_id
         self.requested_model = requested_model
         self.delivery = delivery
         self.tool_metadata = tool_metadata
         self.metadata = metadata
+        self.instruction_receipt = instruction_receipt
         self.include_encrypted_reasoning = include_encrypted_reasoning
         self.created_at = int(time.time())
         self.seq = -1  # 首事件自增后为 0，与 SDK 从 0 递增一致
@@ -1032,6 +1057,7 @@ class _ResponsesStreamEmitter:
             created_at=self.created_at,
             tool_metadata=self.tool_metadata,
             metadata=self.metadata,
+            instruction_receipt=self.instruction_receipt,
         )
 
     def created(self) -> str:
@@ -1417,6 +1443,7 @@ class _ResponsesStreamEmitter:
             self.requested_model,
             tool_metadata=self.tool_metadata,
             metadata=self.metadata.copy() if self.metadata is not None else None,
+            instruction_receipt=self.instruction_receipt,
         )
         emitter.created_at = self.created_at
         emitter.seq = sent.sequence
@@ -1502,6 +1529,7 @@ def build_responses_preparation_failure(
     delivery: ResponsesStreamDelivery | None,
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> list[str]:
     """Open and fail a Responses stream whose HTTP headers are already sent."""
     emitter = _ResponsesStreamEmitter(
@@ -1510,6 +1538,7 @@ def build_responses_preparation_failure(
         delivery,
         tool_metadata=tool_metadata,
         metadata=metadata,
+        instruction_receipt=instruction_receipt,
     )
     register_failure(emitter.timeout_error)
     return [emitter.created(), *emitter.error(message, code)]
@@ -1524,6 +1553,7 @@ async def responses_stream_adapter(
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Gemini SSE → OpenAI Responses 语义事件流。"""
     response_id = _response_id()
@@ -1534,6 +1564,7 @@ async def responses_stream_adapter(
         include_encrypted_reasoning=include_encrypted_reasoning,
         tool_metadata=tool_metadata,
         metadata=metadata,
+        instruction_receipt=instruction_receipt,
     )
     async with _stream_adapter_lifecycle(
         source, emitter.timeout_error, register_failure
@@ -1697,6 +1728,7 @@ __all__ = [
     "build_responses_preparation_failure",
     "copy_responses_metadata",
     "preflight_responses_input",
+    "responses_instruction_receipt",
     "responses_stream_adapter",
     "responses_to_gemini_request",
 ]

@@ -63,6 +63,7 @@ from aistudio_api.application.responses_service import (
     build_responses_preparation_failure,
     copy_responses_metadata,
     preflight_responses_input,
+    responses_instruction_receipt,
     responses_stream_adapter,
     responses_to_gemini_request,
 )
@@ -345,6 +346,7 @@ async def openai_responses(
     # history or attachments. Release the raw tool fields once converted.
     model = req.model
     metadata = copy_responses_metadata(req.metadata)
+    instruction_receipt = responses_instruction_receipt(req)
     unprepared_tools = req.tools, req.tool_choice
     tool_metadata: ResponsesToolMetadata | None = None
 
@@ -358,6 +360,7 @@ async def openai_responses(
             tool_metadata=tool_metadata
             or ResponsesToolMetadata.before_conversion(*unprepared_tools),
             metadata=metadata,
+            instruction_receipt=instruction_receipt,
         )
 
     async def respond():
@@ -405,6 +408,7 @@ async def openai_responses(
                         include_encrypted_reasoning=include_encrypted_reasoning,
                         tool_metadata=tool_metadata,
                         metadata=metadata,
+                        instruction_receipt=instruction_receipt,
                     ),
                     media_type="text/event-stream",
                     headers=_STREAM_HEADERS,
@@ -417,6 +421,7 @@ async def openai_responses(
                     include_encrypted_reasoning=include_encrypted_reasoning,
                     tool_metadata=tool_metadata,
                     metadata=metadata,
+                    instruction_receipt=instruction_receipt,
                 )
             )
         raise HTTPException(

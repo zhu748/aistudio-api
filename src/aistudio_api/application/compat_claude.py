@@ -577,9 +577,14 @@ async def claude_to_gemini_request(
     contents: list[GeminiContent] = []
     tool_name_by_id: dict[str, str | None] = {}
 
-    # Validate unsupported user blocks and assistant history before *any* media
+    # Validate roles, user blocks and assistant history before *any* media
     # fetch or charge. Also index tool_use owners for later tool_result blocks.
     for message_index, message in enumerate(req.messages):
+        if message.role == "system":
+            raise ValueError(
+                f"messages[{message_index}].role: in-conversation system messages "
+                "are not supported"
+            )
         if not isinstance(message.content, list):
             continue
         message_role = message.role.strip().lower()
