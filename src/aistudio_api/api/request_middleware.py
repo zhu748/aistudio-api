@@ -910,6 +910,10 @@ class RequestMiddleware:
                 if responses_call:
                     scope["state"].pop("responses_accept_event", None)
                 if model_call and admitted:
+                    # Idle connections can outlive the request with a copy of
+                    # its context. Only the compact trace is useful after persistence.
+                    if (trace := get_signature_trace()) is not None:
+                        trace.clear_inbound_sources()
                     # 大请求收尾后归还 glibc 堆碎片（小内存容器 RSS 高水位
                     # 治理，详见 _release_allocator_memory）；放行务落账之后。
                     _release_allocator_memory(

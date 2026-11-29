@@ -292,6 +292,10 @@ class ThoughtSignatureTrace:
             "client_native" if self.protocol == "gemini" else f"client_{self.protocol}"
         )
 
+    def clear_inbound_sources(self) -> None:
+        """Release tagged Parts after request teardown, retaining the diagnostic summary."""
+        self._inbound_sources.clear()
+
     def record_client_drop(
         self,
         *,

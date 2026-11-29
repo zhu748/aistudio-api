@@ -14,7 +14,10 @@ from pydantic import (
     Field,
     PrivateAttr,
     field_validator,
+    model_validator,
 )
+
+from aistudio_api.infrastructure.gateway.wire_types import CODE_RESULT_TAGS
 
 
 class GeminiInlineData(BaseModel):
@@ -96,8 +99,14 @@ class GeminiExecutableCode(BaseModel):
 
 class GeminiCodeExecutionResult(BaseModel):
     outcome: str
-    output: str
+    output: str | None = None
     id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_status_only(self) -> GeminiCodeExecutionResult:
+        if self.output is None and self.outcome not in CODE_RESULT_TAGS:
+            raise ValueError("A status-only code result requires a known outcome")
+        return self
 
 
 class GeminiPart(BaseModel):

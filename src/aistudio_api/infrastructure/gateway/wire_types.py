@@ -145,6 +145,24 @@ class ImageOutputType(IntEnum):
     IMAGE = 2
 
 
+CODE_RESULT_OUTCOMES = {
+    1: "OUTCOME_OK",
+    2: "OUTCOME_FAILED",
+    3: "OUTCOME_DEADLINE_EXCEEDED",
+}
+CODE_RESULT_TAGS = {name: tag for tag, name in CODE_RESULT_OUTCOMES.items()}
+
+
+def status_only_code_outcome(record: list[object]) -> str | None:
+    """A known outcome alone is data, but an unspecified or malformed tag is not."""
+    if not 1 <= len(record) <= 3 or (len(record) > 1 and record[1] is not None):
+        return None
+    if len(record) == 3 and not (isinstance(record[2], str) and record[2]):
+        return None
+    tag = record[0]
+    return CODE_RESULT_OUTCOMES.get(tag) if type(tag) is int else None
+
+
 @dataclass(frozen=True)
 class AistudioThinkingConfig:
     level: ThinkingLevel | None = None
@@ -378,7 +396,7 @@ class AistudioPart:
     function_call: tuple[str, object] | tuple[str, object, str] | None = None
     function_response: tuple[str, object] | tuple[str, object, str] | None = None
     executable_code: tuple[str, str] | None = None
-    code_execution_result: tuple[str, str] | None = None
+    code_execution_result: tuple[str, str | None] | None = None
     # Optional third wire fields; callers still unpack the payloads as pairs.
     executable_code_id: str | None = field(default=None, kw_only=True)
     code_execution_result_id: str | None = field(default=None, kw_only=True)
@@ -471,17 +489,16 @@ class AistudioPart:
                 if len(self.code_execution_result) > 1
                 else ""
             )
-            outcome_map = {
-                "OUTCOME_OK": 1,
-                "OUTCOME_FAILED": 2,
-                "OUTCOME_DEADLINE_EXCEEDED": 3,
-            }
+            if output is None and outcome not in CODE_RESULT_TAGS:
+                raise ValueError("A status-only code result requires a known outcome")
             outcome_code = (
-                outcome_map.get(str(outcome).upper(), 1)
+                CODE_RESULT_TAGS.get(str(outcome).upper(), 1)
                 if isinstance(outcome, str)
                 else int(outcome)
             )
-            result_wire: list[object] = [outcome_code, output]
+            result_wire: list[object] = [outcome_code]
+            if output is not None or self.code_execution_result_id:
+                result_wire.append(output)
             if self.code_execution_result_id:
                 result_wire.append(self.code_execution_result_id)
             wire[PartIndex.CODE_RESULT] = result_wire

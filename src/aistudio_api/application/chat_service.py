@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from aistudio_api.api.schemas import (
+        GeminiCodeExecutionResult,
         GeminiContent,
         GeminiFunctionResponse,
         GeminiGenerateContentRequest,
@@ -40,6 +41,7 @@ from aistudio_api.infrastructure.gateway.model_defaults import (
 )
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_types import (
+    CODE_RESULT_TAGS,
     AistudioContent,
     AistudioImageOutputMode,
     AistudioPart,
@@ -581,7 +583,8 @@ def _assistant_prefix(contents: list[AistudioContent]) -> str:
                 )
             elif part.code_execution_result is not None:
                 _, output = part.code_execution_result
-                block("```text\n" + (output or "").removesuffix("\n") + "\n```")
+                if output is not None:
+                    block("```text\n" + output.removesuffix("\n") + "\n```")
     return "".join(chunks)
 
 
@@ -746,6 +749,15 @@ def _match_pending_calls(
     return owners
 
 
+def _strip_code_result_signature(result: GeminiCodeExecutionResult) -> bool:
+    # An SDK echo cannot distinguish [status] from a padded [status, null].
+    return (
+        result.output is None
+        or result.id is not None
+        or result.outcome.upper() not in CODE_RESULT_TAGS
+    )
+
+
 def _convert_part(
     part: GeminiPart, result_owner: _ToolOwner | None = None
 ) -> list[AistudioPart]:
@@ -863,11 +875,7 @@ def _convert_part(
     if (result := part.codeExecutionResult) is not None:
         native.code_execution_result = (result.outcome, result.output)
         native.code_execution_result_id = result.id or None
-        if result.id is not None or result.outcome.upper() not in (
-            "OUTCOME_OK",
-            "OUTCOME_FAILED",
-            "OUTCOME_DEADLINE_EXCEEDED",
-        ):
+        if _strip_code_result_signature(result):
             native.thought_signature = None
     return [native] if native.text is not None or not _is_hollow_part(native) else []
 
@@ -943,15 +951,7 @@ def _normalize_contents(req: GeminiGenerateContentRequest) -> list[AistudioConte
                 elif (
                     (res := part.codeExecutionResult) is not None
                     and part.thoughtSignature
-                    and (
-                        res.id is not None
-                        or res.outcome.upper()
-                        not in (
-                            "OUTCOME_OK",
-                            "OUTCOME_FAILED",
-                            "OUTCOME_DEADLINE_EXCEEDED",
-                        )
-                    )
+                    and _strip_code_result_signature(res)
                 ):
                     stripped_note = "lossy_code_result_stripped"
                 fc = part.functionCall
