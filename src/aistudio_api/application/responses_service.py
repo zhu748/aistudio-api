@@ -482,6 +482,19 @@ def preflight_responses_input(
                     "send the full uncompressed history, or provide a plain-text recap "
                     "if you accept the loss of detail"
                 )
+        elif (
+            item_type == "file_search_call"
+            and item.get("status") == "completed"
+            and isinstance(results := item.get("results"), list)
+        ):
+            for result_index, result in enumerate(results):
+                text = _as_str(_as_dict(result).get("text"))
+                if text and not text.isspace():
+                    raise ValueError(
+                        f"input[{index}].results[{result_index}].text (file_search_call) is not supported; "
+                        "replace the file_search_call item with the retrieved passages you need "
+                        "in a user message using input_text"
+                    )
         if item_type in ("custom_tool_call", "custom_tool_call_output"):
             raise ValueError(
                 f"input[{index}].type ({item_type}) is not supported; "
