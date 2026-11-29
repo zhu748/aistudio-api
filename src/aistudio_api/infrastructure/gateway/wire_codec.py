@@ -591,6 +591,10 @@ class AistudioWireCodec:
                     lang_str,
                     str(parsed.executable_code[1]),
                 )
+                if len(parsed.executable_code) > 2 and isinstance(
+                    record_id := parsed.executable_code[2], str
+                ):
+                    part.executable_code_id = record_id or None
             if (
                 isinstance(parsed.code_execution_result, str)
                 and parsed.code_execution_result
@@ -618,6 +622,10 @@ class AistudioWireCodec:
                     outcome_str,
                     str(parsed.code_execution_result[1]),
                 )
+                if len(parsed.code_execution_result) > 2 and isinstance(
+                    record_id := parsed.code_execution_result[2], str
+                ):
+                    part.code_execution_result_id = record_id or None
 
         # Text and structural payloads occupy independent slots. Preserve the
         # absence of a text slot as well as an explicitly empty signature part.

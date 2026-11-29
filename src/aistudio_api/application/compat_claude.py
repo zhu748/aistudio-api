@@ -1332,6 +1332,8 @@ async def claude_stream_adapter(
                             signature=raw_sig,
                             reason=reason,
                         )
+                # The next source frame can be idle after this event was sent.
+                event = None
         except Exception as exc:
             logger.warning("Claude 流式转换异常: %s", exc)
             record_result(

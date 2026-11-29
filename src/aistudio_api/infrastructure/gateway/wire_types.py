@@ -379,6 +379,9 @@ class AistudioPart:
     function_response: tuple[str, object] | tuple[str, object, str] | None = None
     executable_code: tuple[str, str] | None = None
     code_execution_result: tuple[str, str] | None = None
+    # Optional third wire fields; callers still unpack the payloads as pairs.
+    executable_code_id: str | None = field(default=None, kw_only=True)
+    code_execution_result_id: str | None = field(default=None, kw_only=True)
     thought_signature: str | None = None
     thought: bool = False
     raw_wire: list[object] | None = field(default=None, repr=False)
@@ -455,7 +458,10 @@ class AistudioPart:
             lang = self.executable_code[0]
             code = self.executable_code[1] if len(self.executable_code) > 1 else ""
             lang_code = 1 if str(lang).upper() in ("1", "PYTHON") else 0
-            wire[PartIndex.EXECUTABLE_CODE] = [lang_code, code]
+            code_wire: list[object] = [lang_code, code]
+            if self.executable_code_id:
+                code_wire.append(self.executable_code_id)
+            wire[PartIndex.EXECUTABLE_CODE] = code_wire
         # 一条上游 part 常同时带代码与执行结果（下标 8/9），必须分别写入，
         # 用 if/return 串联会丢掉后半部分。
         if self.code_execution_result:
@@ -475,7 +481,10 @@ class AistudioPart:
                 if isinstance(outcome, str)
                 else int(outcome)
             )
-            wire[PartIndex.CODE_RESULT] = [outcome_code, output]
+            result_wire: list[object] = [outcome_code, output]
+            if self.code_execution_result_id:
+                result_wire.append(self.code_execution_result_id)
+            wire[PartIndex.CODE_RESULT] = result_wire
         if self.text is not None:
             # All other fields have already had their chance to populate wire.
             if not wire:

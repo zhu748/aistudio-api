@@ -852,6 +852,8 @@ def _convert_part(
         native._compat_name_rewritten = fc._compat_name_rewritten
     if (code := part.executableCode) is not None:
         native.executable_code = (code.language, code.code)
+        # Forward correlation IDs without changing which signatures are retained.
+        native.executable_code_id = code.id or None
         if code.id is not None or code.language.upper() not in (
             "PYTHON",
             "1",
@@ -860,12 +862,12 @@ def _convert_part(
             native.thought_signature = None
     if (result := part.codeExecutionResult) is not None:
         native.code_execution_result = (result.outcome, result.output)
+        native.code_execution_result_id = result.id or None
         if result.id is not None or result.outcome.upper() not in (
             "OUTCOME_OK",
             "OUTCOME_FAILED",
             "OUTCOME_DEADLINE_EXCEEDED",
         ):
-            # The typed wire encoder does not carry code IDs or other outcomes.
             native.thought_signature = None
     return [native] if native.text is not None or not _is_hollow_part(native) else []
 

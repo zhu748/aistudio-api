@@ -1519,6 +1519,7 @@ async def responses_stream_adapter(
                     message = _as_str(error_obj.get("message")) or "Upstream error"
                     for event in emitter.error(message, code):
                         yield event
+                        del event
                     return
                 candidate = _frame_candidate(frame)
                 finish = _as_str(candidate.get("finishReason"))
@@ -1629,6 +1630,9 @@ async def responses_stream_adapter(
                             signature=raw_sig,
                             reason=reason,
                         )
+                # Retain the output snapshot, not its last sent SSE encoding,
+                # while waiting for the next source frame.
+                event = None
         except Exception as exc:
             logger.warning("Responses 流式转换异常: %s", exc)
             record_result(
@@ -1636,9 +1640,12 @@ async def responses_stream_adapter(
             )
             for event in emitter.error(f"{type(exc).__name__}: {exc}"):
                 yield event
+                del event
             return
         for event in emitter.finish():
             yield event
+            # The next close event may serialize the entire output again.
+            del event
         if (trace := get_signature_trace()) is not None:
             trace.emit_inbound_log()
 
