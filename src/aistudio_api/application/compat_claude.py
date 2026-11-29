@@ -125,11 +125,19 @@ def _reject_unsupported_user_block(
         file_id = _as_str(source.get("file_id"))
         if not file_id or file_id.isspace():
             return
+    elif kind == "tool_reference" and item_index is not None:
+        tool_name = _as_str(block.get("tool_name"))
+        if not tool_name or tool_name.isspace():
+            return
     elif kind != "search_result":
         return
     path = f"messages[{message_index}].content[{block_index}]"
     if item_index is not None:
         path += f".content[{item_index}]"
+    if kind == "tool_reference":
+        raise ValueError(
+            f"{path}: tool_reference is not supported in tool_result content"
+        )
     if kind == "search_result":
         raise ValueError(
             f"{path}: search_result is not supported; use plain text only if "

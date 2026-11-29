@@ -1283,45 +1283,41 @@ class GeminiStreamResponse(HeartbeatStreamingResponse):
         self.frames = frames
         charset = self.charset
 
+        def encode_content(frame: dict[str, object]) -> str | bytes:
+            # Keep candidate and Part references out of the suspended iterator.
+            candidates = frame.get("candidates")
+            if (
+                isinstance(candidates, list)
+                and candidates
+                and isinstance(first := candidates[0], dict)
+            ):
+                content = first.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if isinstance(parts, list) and parts:
+                    record_native_gemini_parts(parts)
+                    if mark_native_terminal is not None and first.get("finishReason"):
+                        # Encode once and register the exact bytes the sender gets.
+                        return mark_native_terminal(_encode_sse(frame).encode(charset))
+            return _encode_sse(frame)
+
         async def encode() -> AsyncGenerator[str | bytes, None]:
             saw_error = False
             try:
                 async for frame in frames:
                     if isinstance(frame, _GeminiFailureFrame) or "error" in frame:
                         saw_error = True
-                    else:
-                        candidates = frame.get("candidates")
                         if (
-                            isinstance(candidates, list)
-                            and candidates
-                            and isinstance(first := candidates[0], dict)
+                            isinstance(frame, _GeminiFailureFrame)
+                            and frame.native_diagnostic is not None
                         ):
-                            content = first.get("content")
-                            parts = (
-                                content.get("parts")
-                                if isinstance(content, dict)
-                                else None
+                            yield _encode_sse(
+                                _content_frame([{"text": frame.native_diagnostic}])
                             )
-                            if isinstance(parts, list) and parts:
-                                record_native_gemini_parts(parts)
-                                if mark_native_terminal is not None and first.get(
-                                    "finishReason"
-                                ):
-                                    # SDK and buffered terminals can contain a
-                                    # whole image. Encode once and register these
-                                    # exact bytes, not the nested content or text.
-                                    yield mark_native_terminal(
-                                        _encode_sse(frame).encode(charset)
-                                    )
-                                    continue
-                    if (
-                        isinstance(frame, _GeminiFailureFrame)
-                        and frame.native_diagnostic is not None
-                    ):
-                        yield _encode_sse(
-                            _content_frame([{"text": frame.native_diagnostic}])
-                        )
-                    yield _encode_sse(frame)
+                        yield _encode_sse(frame)
+                    else:
+                        yield encode_content(frame)
+                    # The write returned; the next frame may take arbitrarily long.
+                    del frame
                 if not saw_error and (trace := get_signature_trace()) is not None:
                     trace.emit_inbound_log()
             finally:
@@ -1857,6 +1853,8 @@ def _build_gemini_streaming_response(
                                     continue
                             has_yielded_any = True
                             yield frame
+                            # Keep the unsent SDK tail, not this accepted frame.
+                            del frame
                         auth_manager.current_prepared = None
                         stream_completed = True
                         break
