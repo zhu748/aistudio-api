@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -147,6 +148,8 @@ _CJK_CHAR_CLASS = "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\
 # 显式写出首字符以保留 re 的字符集查找快路径；随后一次替换整段 CJK，而非逐字替换。
 _CJK_RUN_RE = re.compile(_CJK_CHAR_CLASS + _CJK_CHAR_CLASS + "*+")
 _ESTIMATE_CHUNK_CHARS = 32_768
+_LONG_COUNT_TURN_CHARS = 8_192
+_MIN_SPLIT_HISTORY_CHARS = 32_768
 # ASCII 折算除数（按 Claude Code 真实流量对照 Gemini promptTokenCount 校准，见 _estimate_tokens）
 _ASCII_CHARS_PER_TOKEN = 3.5
 
@@ -161,7 +164,7 @@ def _estimate_tokens(text: str) -> int:
     """按字符类别加权估算 token 数（不依赖外部 tokenizer）。
 
     经验折算（与主流 BPE 分词器偏差在 ±20% 内）：
-    - ASCII 及拉丁字母：约 3.5 字符 / token
+    - ASCII：约 3.5 字符 / token
     - CJK（含日文假名、韩文）：约 1 字符 / token
     - 其它非 ASCII（emoji、带变音符的拉丁字母等）：约 1.5 字符 / token
 
@@ -174,9 +177,14 @@ def _estimate_tokens(text: str) -> int:
     ASCII，用正则整段移除 CJK 后的长度差计数 CJK。长混合文本按字符分块，
     限制替换过程中暂存的非 CJK 片段；只累加字符数，最后统一折算。
     """
+    return _weighted_tokens(*_token_char_counts(text))
+
+
+def _token_char_counts(text: str) -> tuple[int, int, int]:
+    """Count ASCII, CJK and other characters without unbounded regex temporaries."""
     total = len(text)
     if text.isascii():
-        return int(total / _ASCII_CHARS_PER_TOKEN + 0.5)
+        return total, 0, 0
     # 请求序列化总是内建 str；直接传入的 str 子类保持原有的不切片语义。
     if total <= _ESTIMATE_CHUNK_CHARS or type(text) is not str:
         ascii_chars, cjk_chars = _count_ascii_and_cjk(text)
@@ -190,7 +198,10 @@ def _estimate_tokens(text: str) -> int:
                 chunk_ascii, chunk_cjk = _count_ascii_and_cjk(chunk)
                 ascii_chars += chunk_ascii
                 cjk_chars += chunk_cjk
-    other_chars = max(0, (total - ascii_chars) - cjk_chars)
+    return ascii_chars, cjk_chars, max(0, (total - ascii_chars) - cjk_chars)
+
+
+def _weighted_tokens(ascii_chars: int, cjk_chars: int, other_chars: int) -> int:
     weighted = ascii_chars / _ASCII_CHARS_PER_TOKEN + cjk_chars + other_chars / 1.5
     return int(weighted + 0.5)
 
@@ -526,6 +537,52 @@ async def claude_messages(
     return await keepalive_response(respond, http_request, stream=req.stream)
 
 
+def _estimate_claude_input(req: ClaudeMessagesRequest) -> int:
+    try:
+        system, tools = req.system, req.tools
+        messages: list[dict[str, object]] = []
+        long_turns = long_chars = 0
+        for msg in req.messages:
+            role, content = msg.role, _shrink_media_payloads(msg.content)
+            messages.append({"role": role, "content": content})
+            if (
+                type(content) is str
+                and (size := len(content)) >= _LONG_COUNT_TURN_CHARS
+            ):
+                long_turns += 1
+                long_chars += size
+    except (TypeError, ValueError):
+        return _estimate_tokens(str(req.messages))
+
+    # Only split histories dominated by several long, plain-text turns. Small
+    # turns and tool schemas with many fields keep the encoder's single C pass.
+    if long_turns >= 2 and long_chars >= max(
+        _MIN_SPLIT_HISTORY_CHARS, len(messages) * _LONG_COUNT_TURN_CHARS
+    ):
+        parts: Iterable[object] = chain((system, tools), messages)
+        # All syntax outside these values is ASCII under json.dumps' defaults.
+        ascii_chars = len('{"system": , "tools": , "messages": []}') + 2 * (
+            len(messages) - 1
+        )
+    else:
+        parts = ({"system": system, "tools": tools, "messages": messages},)
+        ascii_chars = 0
+
+    cjk_chars = other_chars = 0
+    for part in parts:
+        try:
+            serialized = json.dumps(part, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            # Match the whole-payload fallback, discarding any earlier counts.
+            return _estimate_tokens(str(req.messages))
+        ascii_part, cjk_part, other_part = _token_char_counts(serialized)
+        del serialized  # Don't hold this turn while encoding the next one.
+        ascii_chars += ascii_part
+        cjk_chars += cjk_part
+        other_chars += other_part
+    return _weighted_tokens(ascii_chars, cjk_chars, other_chars)
+
+
 @router.post("/v1/messages/count_tokens")
 async def claude_count_tokens(req: ClaudeMessagesRequest):
     """Claude token 计数端点：按字符类别加权估算。
@@ -535,22 +592,7 @@ async def claude_count_tokens(req: ClaudeMessagesRequest):
     改为显式分类计数：ASCII 约 4 字符/token，CJK 等宽字符约 1 字符/token，
     其它非 ASCII 按 1.5 字符/token 折算，比转义长度启发式更贴近 BPE 实际。
     """
-    try:
-        payload = {
-            "system": req.system,
-            # tools 声明同样计入 input_tokens（Claude 官方口径）：Claude
-            # Code 依赖本端点预判上下文余量，漏计会在工具多时系统性低估
-            "tools": req.tools,
-            "messages": [
-                {"role": m.role, "content": _shrink_media_payloads(m.content)}
-                for m in req.messages
-            ],
-        }
-        serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        serialized = str(req.messages)
-    estimate = max(1, _estimate_tokens(serialized))
-    return JSONResponse(content={"input_tokens": estimate})
+    return JSONResponse(content={"input_tokens": max(1, _estimate_claude_input(req))})
 
 
 @router.get("/v1/models")

@@ -166,6 +166,19 @@ def _encode_schema_combiners(
 
 # GenAI Schema.ref names one child of the root defs map (JSON Pointer escapes).
 _NATIVE_DEF_REF = re.compile(r"#/defs/(?:[^~/]|~[01])+")
+_UNION_PRIMITIVES = frozenset({"string", "integer", "number", "boolean"})
+
+
+def _plain_primitive_union(schema: dict[str, object], members: list[object]) -> bool:
+    return (
+        2 <= len(members) <= len(_UNION_PRIMITIVES)
+        and all(isinstance(t, str) and t in _UNION_PRIMITIVES for t in members)
+        and len(set(members)) == len(members)
+        and all(
+            key == "type" or (key in ("title", "description") and isinstance(v, str))
+            for key, v in schema.items()
+        )
+    )
 
 
 def _resolve_schema(
@@ -173,15 +186,27 @@ def _resolve_schema(
     *,
     native_schema: bool,
     define_native_required: bool = False,
+    fallback_shape: bool = False,
 ) -> dict[str, object]:
     """Expand local references once, under the same budget in either dialect."""
     remaining = 10_000
 
-    def expand(node: object, refs: tuple[str, ...], depth: int, typed: bool) -> object:
-        nonlocal expand, remaining
-        remaining -= 1
+    def reserve(depth: int, count: int = 1) -> None:
+        nonlocal remaining
+        remaining -= count
         if depth > 64 or remaining < 0:
             raise ValueError("JSON Schema expansion exceeds complexity limit")
+
+    def expand(
+        node: object,
+        refs: tuple[str, ...],
+        depth: int,
+        typed: bool,
+        *,
+        ref_siblings: bool = False,
+    ) -> object:
+        nonlocal expand
+        reserve(depth)
         if isinstance(node, list):
             return [
                 expand(item, refs, depth + 1, typed and isinstance(item, dict))
@@ -231,10 +256,26 @@ def _resolve_schema(
                 raise ValueError("Gemini Schema.ref must resolve to a schema object")
             resolved = expand(target, (*refs, reference), depth + 1, typed_ref)
             if siblings:
-                return {"allOf": [resolved, expand(siblings, refs, depth + 1, False)]}
+                return {
+                    "allOf": [
+                        resolved,
+                        expand(siblings, refs, depth + 1, False, ref_siblings=True),
+                    ]
+                }
             return resolved
         result: dict[str, object] = {}
         for key, value in node.items():
+            if (
+                key == "type"
+                and isinstance(value, list)
+                and not (native_schema or ref_siblings or fallback_shape)
+                and _plain_primitive_union(node, value)
+            ):
+                # JSON Schema's type array is shorthand for anyOf. Charge the
+                # list and its terminal schema nodes just like the written form.
+                reserve(depth + 2, 1 + len(value))
+                result["anyOf"] = [{"type": member} for member in value]
+                continue
             if key in ("$defs", "definitions") or (
                 typed and node is schema and key == "defs"
             ):
@@ -742,6 +783,20 @@ def _compact_schema_json(schema: object) -> str:
     return json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
 
 
+def _encode_fallback_shape(schema: dict[str, object]) -> list[object]:
+    try:
+        # Shape projection can strip constraints from a type array. It isn't
+        # evidence that the original node contained only plain alternatives.
+        return _encode_schema_to_wire(
+            _resolve_schema(
+                _tool_schema_shape(schema), native_schema=False, fallback_shape=True
+            )
+        )
+    except ValueError:
+        # The shape still exceeds the budget; callers attach the original JSON.
+        return encode_schema_to_wire({"type": "object"})
+
+
 def _encode_tool_parameters(
     schema: dict[str, object], *, strict: bool, native_schema: bool = False
 ) -> tuple[list[object], str | None]:
@@ -769,18 +824,7 @@ def _encode_tool_parameters(
         )
     except ValueError:
         encoding_failed = True
-        try:
-            parameters = encode_schema_to_wire(
-                _tool_schema_shape(normalized), include_required=True
-            )
-        except ValueError:
-            # shape 仍编码失败（复杂度超限的深嵌套 schema：shape 保留全部
-            # 递归层级，与原 schema 同超限）：降级为仅声明 object 类型的
-            # 最小 wire——完整 schema 原文已随降级附加到 description，
-            # 不再让整轮请求 400（docstring 承诺的彻底降级链）。
-            parameters = encode_schema_to_wire(
-                {"type": "object"}, include_required=True
-            )
+        parameters = _encode_fallback_shape(normalized)
     if (
         encoding_failed
         or strict
@@ -805,12 +849,7 @@ def encode_response_schema_to_wire(
         wire = encode_schema_to_wire(schema, native_schema=native_schema)
     except ValueError:
         encoding_failed = True
-        try:
-            wire = encode_schema_to_wire(_tool_schema_shape(schema))
-        except ValueError:
-            # 同 _encode_tool_parameters：shape 仍超限时彻底降级为仅声明
-            # object 类型的最小 wire，完整 schema 附加到根 description。
-            wire = encode_schema_to_wire({"type": "object"})
+        wire = _encode_fallback_shape(schema)
     if (
         encoding_failed
         or _schema_has_lossy_keys(schema, response=True)
