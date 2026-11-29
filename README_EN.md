@@ -346,6 +346,7 @@ compat:
 
 - Gemini model names (including `-at` / `-at-stream` anti-truncation variants) pass through unchanged;
 - The compatibility layer shares the same account pool, model catalog, API keys, and paid-model gating as the native `/v1beta` endpoints.
+- OpenAI Chat Completions and Responses accept `strict: true` on function tools for SDK compatibility; the gateway passes the schema constraints it can represent to Gemini as guidance and does not guarantee that tool names or arguments match the declaration. Check the name and validate arguments before executing a tool: in `openai-python` 3.60.0, `.parse()` rejects invalid arguments on the client for tools declared with a Pydantic helper, but may only decode JSON for a handwritten strict declaration.
 
 ---
 

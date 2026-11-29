@@ -817,9 +817,11 @@ class _ResponsesOutputBuilder:
                 self._append("message", text)
         inline = getattr(part, "inlineData", None)
         if inline is not None:
-            self._append(
-                "message", f"\n\n![image](data:{inline.mimeType};base64,{inline.data})"
-            )
+            # Format before changing items, but keep the payload separate until _flush.
+            prefix = f"\n\n![image](data:{inline.mimeType};base64,"
+            data = f"{inline.data}"
+            self._append("message", prefix)
+            self._buffer.extend((data, ")"))
         if code := _code_text(
             getattr(part, "executableCode", None),
             getattr(part, "codeExecutionResult", None),

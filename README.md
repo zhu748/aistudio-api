@@ -474,6 +474,7 @@ compat:
 - 兼容层与原生 `/v1beta` 共享同一账号池、模型目录、鉴权 Key 与付费模型门控；
 - 多模态图片 / 音频 / 文档：远程 URL 由服务端代下载，内联 base64 与远程下载统一受 20MB 原始字节上限（超限返回 400）；`count_tokens` 估算不计入 base64 媒体数据；
 - 工具调用只转换自定义函数工具（OpenAI `type: function` / Claude 无 type 或 `type: custom`），`web_search` 等服务端工具类型会被跳过而非误声明为函数；
+- OpenAI Chat Completions 和 Responses 接受函数工具声明中的 `strict: true` 以兼容 SDK；网关把可表达的 schema 约束作为提示传给 Gemini，不保证返回的工具名和参数符合声明。执行工具前请核对名称并校验参数：在 `openai-python` 3.60.0 中，用 Pydantic 辅助函数声明工具时，`.parse()` 会在客户端校验参数并对不合规的值报错；手写严格模式声明时，它可能只解析 JSON。
 - **上游请求头指纹剥离**：所有出站请求头在网关边界按白名单重建（`transport.strip_to_aistudio_fingerprint`），仅保留 AI Studio 真实浏览器指纹头集（Content-Type / Origin / Referer / UA / Sec-Fetch-* / X-Goog-* / X-AIStudio-* / 凭据头）。客户端应用的任何请求头（SDK 指纹 `x-stainless-*`、`anthropic-version`、代理头、追踪头等）一律剥除，绝不透传上游，避免客户端指纹混入逆向指纹特征。
 
 ## API 调用示例
