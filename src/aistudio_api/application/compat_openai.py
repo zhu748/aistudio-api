@@ -11,15 +11,17 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Callable
+from collections import Counter
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator
+from dataclasses import dataclass
 
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas import (
     GeminiContent,
-    GeminiFunctionCall,
     GeminiFunctionResponse,
     GeminiGenerateContentRequest,
     GeminiGenerationConfig,
@@ -32,6 +34,7 @@ from aistudio_api.application.compat_errors import (
     _GEMINI_TO_OPENAI_FINISH,
     _OPENAI_ERROR_TYPE,
 )
+from aistudio_api.application.compat_result_owners import index_call_name, result_part
 from aistudio_api.application.compat_shared import (
     _as_dict,
     _as_int,
@@ -43,6 +46,8 @@ from aistudio_api.application.compat_shared import (
     _file_block_to_part,
     _frame_candidate,
     _frame_parts,
+    _has_inline_file_source,
+    _history_call_part,
     _is_signed_empty_thought,
     _iter_gemini_sse_frames,
     _iter_response_parts,
@@ -60,7 +65,9 @@ from aistudio_api.application.stream_utils import (
     part_payload_signature,
 )
 from aistudio_api.domain.tool_signatures import (
+    SKIP_THOUGHT_SIGNATURE,
     remember_function_signature as _remember_function_signature,
+    tool_history_text,
     valid_thought_signature,
 )
 from aistudio_api.infrastructure.request_context import record_result
@@ -93,20 +100,50 @@ def _openai_content_text(content: object) -> str:
     return ""
 
 
-def _openai_tool_arguments(raw: object) -> dict[str, object] | list[object]:
-    """OpenAI tool_calls function.arguments（JSON 字符串）→ 参数对象。"""
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, list):
-        return raw
+def _check_user_file_references(content: object, message_index: int) -> None:
+    """Check file sources without resolving IDs, converting media or charging bytes."""
+    if not isinstance(content, list):
+        return
+    for index, item in enumerate(content):
+        if not isinstance(item, dict) or item.get("type") != "file":
+            continue
+        file_obj = _as_dict(item.get("file"))
+        if not _as_str(file_obj.get("file_id")).strip():
+            continue
+        if _has_inline_file_source(file_obj.get("file_data")):
+            continue
+        raise ValueError(
+            f"messages[{message_index}].content[{index}].file.file_id is not supported "
+            "for Chat Completions; use file.file_data with an inline base64 data URL"
+        )
+
+
+def _openai_history_call(
+    raw_name: object,
+    raw: object,
+    call_id: str,
+    signature: str | None,
+    source: str,
+    trace: ThoughtSignatureTrace | None,
+    *,
+    responses: bool = False,
+) -> GeminiPart:
+    """Preserve each API's argument fallback without treating it as a signed echo."""
+    parsed = raw
+    malformed_json = False
     if isinstance(raw, str) and raw.strip():
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
-            return {}
-        if isinstance(parsed, (dict, list)):
-            return parsed
-    return {}
+            malformed_json = True
+    # Chat also accepts array arguments; Responses has always required an
+    # object and preserves malformed JSON text in a raw_arguments wrapper.
+    exact = isinstance(parsed, dict) or (not responses and isinstance(parsed, list))
+    if not exact:
+        parsed = {"raw_arguments": raw} if responses and malformed_json else {}
+    return _history_call_part(
+        raw_name, parsed, call_id, signature, source, trace, args_rewritten=not exact
+    )
 
 
 async def _openai_parts_from_content(content: object) -> list[GeminiPart]:
@@ -154,6 +191,61 @@ async def _openai_parts_from_content(content: object) -> list[GeminiPart]:
                 parts.append(GeminiPart(text=refusal))
         else:
             logger.debug("忽略不支持的 OpenAI content 块类型: %s", block_type)
+    return parts
+
+
+def _history_refusal(value: object) -> str | None:
+    """An already-written explanation is plain history, not a finish reason."""
+    return value if isinstance(value, str) and value and not value.isspace() else None
+
+
+async def _assistant_visible_parts(
+    content: str | list[dict[str, object]] | None, raw_refusal: object
+) -> list[GeminiPart]:
+    scalar = _history_refusal(raw_refusal)
+    parts: list[GeminiPart] = []
+    if isinstance(content, str):
+        if content:
+            parts.append(GeminiPart(text=content))
+    elif isinstance(content, list):
+        texts: list[str] = []
+        images: list[GeminiPart] = []
+
+        def flush() -> None:
+            # Keep the existing blank-line join and text-before-images order
+            # for ordinary blocks; an explicit refusal separates these runs.
+            if text := "\n\n".join(texts):
+                parts.append(GeminiPart(text=text))
+            parts.extend(images)
+            texts.clear()
+            images.clear()
+
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "text":
+                text = item.get("text")
+                if isinstance(text, str):
+                    texts.append(text)
+                    if text == scalar:
+                        scalar = None
+            elif kind == "refusal":
+                if explanation := _history_refusal(item.get("refusal")):
+                    flush()
+                    parts.append(GeminiPart(text=explanation))
+            elif kind == "image_url":
+                url = _as_str(_as_dict(item.get("image_url")).get("url")).strip()
+                if url:
+                    try:
+                        images.append(await _media_part_from_url(url))
+                    except Exception as e:
+                        logger.debug("assistant 历史图片块转换失败，已跳过: %s", e)
+        flush()
+    # Some clients echo the same refusal as both visible content and a scalar.
+    # Suppress only an exact mirror, never a distinct explanation.
+    if scalar is not None and all(part.text != scalar for part in parts):
+        parts.append(GeminiPart(text=scalar))
     return parts
 
 
@@ -235,6 +327,8 @@ def _openai_tools_to_gemini(
 
 def _openai_tool_choice_to_config(
     tool_choice: str | dict[str, object] | None,
+    *,
+    chat: bool = False,
 ) -> dict[str, object] | None:
     if tool_choice is None:
         return None
@@ -260,15 +354,32 @@ def _openai_tool_choice_to_config(
         elif choice_type == "none":
             return {"functionCallingConfig": {"mode": "NONE"}}
         elif choice_type == "allowed_tools":
-            # OpenAI 2025 新形态：限定可调用工具子集 → AUTO + allowedFunctionNames
-            # （Gemini AUTO 模式下同样生效）；原先落入 None 静默降级 AUTO，
-            # 限定集外的工具也会被模型调用。
+            # Chat nests this envelope; Responses and older Chat clients use
+            # the flat form. The wire can restrict declarations, not force a call.
             names: list[str] = []
             raw_tools = tool_choice.get("tools")
+            nested_chat = chat and "allowed_tools" in tool_choice
+            if nested_chat:
+                if "tools" in tool_choice:
+                    raise ValueError(
+                        "tool_choice cannot mix flat and nested allowed_tools"
+                    )
+                allowed = _as_dict(tool_choice.get("allowed_tools"))
+                if allowed.get("mode") not in ("auto", "required"):
+                    raise ValueError(
+                        "tool_choice.allowed_tools.mode must be auto or required"
+                    )
+                raw_tools = allowed.get("tools")
             if not isinstance(raw_tools, list):
+                if nested_chat:
+                    raise ValueError("tool_choice.allowed_tools.tools must be a list")
                 return None
             for entry in raw_tools:
-                if isinstance(entry, dict):
+                if nested_chat:
+                    if not isinstance(entry, dict) or entry.get("type") != "function":
+                        continue
+                    name = _as_str(_as_dict(entry.get("function")).get("name"))
+                elif isinstance(entry, dict):
                     fn = _as_dict(entry.get("function"))
                     name = _as_str(fn.get("name")) or _as_str(entry.get("name"))
                 else:
@@ -282,6 +393,10 @@ def _openai_tool_choice_to_config(
                         "allowedFunctionNames": names,
                     }
                 }
+            if nested_chat:
+                raise ValueError(
+                    "tool_choice.allowed_tools.tools must include a supported function"
+                )
             return None
         elif choice_type in ("auto", "any", "required"):
             mode_map = {"auto": "AUTO", "any": "ANY", "required": "ANY"}
@@ -312,15 +427,49 @@ def _openai_response_format_to_config(
     return {}
 
 
+def _opaque_detail_bytes(value: object) -> bytes | None:
+    # Validate the original spelling, before normalizing padding or alphabet.
+    if (
+        not isinstance(value, str)
+        or value == SKIP_THOUGHT_SIGNATURE
+        or not valid_thought_signature(value)
+    ):
+        return None
+    return base64.b64decode(
+        value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
+    )
+
+
+def _encrypted_detail_signature(data: str, *, is_google_fmt: bool) -> str | None:
+    """Read one opaque value, whether raw or in our self-identifying envelope."""
+    raw = _opaque_detail_bytes(data)
+    if raw is None:
+        return None
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        envelope = None
+    if isinstance(envelope, dict) and "aistudio_thought_signature" in envelope:
+        # Invalid envelope contents are not raw Google signature bytes. The
+        # normal envelope reader returns None for both absent and empty fields.
+        raw = _opaque_detail_bytes(envelope["aistudio_thought_signature"])
+    elif not is_google_fmt:
+        return None
+    return base64.b64encode(raw).decode("ascii") if raw else None
+
+
 def _parse_openai_reasoning_details(
     details: list[dict[str, object]],
     *,
-    tool_call_ids: set[str],
+    tool_call_counts: Counter[str],
     trace: ThoughtSignatureTrace | None,
+    scalar_present: bool,
 ) -> tuple[list[tuple[str, str | None, str]], dict[str, str]]:
     """Extract Google-compatible thought parts and tool-call signatures from reasoning_details."""
     thoughts: list[tuple[str, str | None, str]] = []
-    tool_sigs: dict[str, str] = {}
+    # None marks a conflict for the rest of this message, even if one of the
+    # values is repeated later. Keep at most one value per candidate owner.
+    tool_sigs: dict[str, str | None] = {}
     for entry in details:
         if not isinstance(entry, dict):
             continue
@@ -328,21 +477,29 @@ def _parse_openai_reasoning_details(
         fmt = _as_str(entry.get("format")).strip().lower()
         is_google_fmt = not fmt or "google" in fmt or "gemini" in fmt
         if entry_type in ("reasoning.text", "reasoning.summary"):
-            text = (
-                _as_str(entry.get("text"))
-                if entry_type == "reasoning.text"
-                else _as_str(entry.get("summary"))
-            )
+            text = entry.get("text" if entry_type == "reasoning.text" else "summary")
+            if not isinstance(text, str):
+                continue  # Missing, null or non-text is not a signed empty string.
             raw_sig = _as_str(entry.get("signature"))
             sig: str | None = None
             source = ""
             if raw_sig:
                 decoded = decode_signature_envelope(raw_sig)
-                if decoded:
+                if scalar_present:
+                    # Overriding an existing display value requires a scoped
+                    # opaque value, not just bytes from an unspecified format.
+                    candidate = decoded or (
+                        raw_sig if fmt == "google-gemini-v1" else None
+                    )
+                    if candidate != SKIP_THOUGHT_SIGNATURE and valid_thought_signature(
+                        candidate
+                    ):
+                        sig = candidate
+                elif decoded:
                     sig = decoded
-                    source = "client_reasoning_details"
                 elif is_google_fmt and valid_thought_signature(raw_sig):
                     sig = raw_sig
+                if sig:
                     source = "client_reasoning_details"
                 elif trace is not None:
                     trace.record_client_drop(
@@ -357,13 +514,10 @@ def _parse_openai_reasoning_details(
             data = _as_str(entry.get("data"))
             if not data:
                 continue
-            decoded = decode_signature_envelope(data)
-            candidate_sig: str | None = None
-            if decoded:
-                candidate_sig = decoded
-            elif is_google_fmt and valid_thought_signature(data):
-                candidate_sig = data
-            else:
+            candidate_sig = _encrypted_detail_signature(
+                data, is_google_fmt=is_google_fmt
+            )
+            if candidate_sig is None:
                 if trace is not None:
                     trace.record_client_drop(
                         carrier="thought",
@@ -373,12 +527,16 @@ def _parse_openai_reasoning_details(
                         note="foreign_reasoning_details_ignored",
                     )
                 continue
-            entry_id = _as_str(entry.get("id"))
-            if entry_id and entry_id in tool_call_ids:
-                tool_sigs.setdefault(entry_id, candidate_sig)
-            elif _is_signed_empty_thought("", candidate_sig):
-                thoughts.append(("", candidate_sig, "client_reasoning_details"))
-    return thoughts, tool_sigs
+            entry_id = entry.get("id")
+            if entry_id is None or entry_id == "":
+                if not scalar_present:
+                    thoughts.append(("", candidate_sig, "client_reasoning_details"))
+                continue
+            if not isinstance(entry_id, str) or tool_call_counts[entry_id] != 1:
+                continue
+            if tool_sigs.setdefault(entry_id, candidate_sig) != candidate_sig:
+                tool_sigs[entry_id] = None
+    return thoughts, {k: v for k, v in tool_sigs.items() if v is not None}
 
 
 @media_session()
@@ -397,21 +555,33 @@ async def openai_to_gemini_request(
         logger.warning("parallel_tool_calls=false 无法在上游强制串行，已忽略该提示")
     contents: list[GeminiContent] = []
     system_texts: list[str] = []
-    tool_name_by_id: dict[str, str] = {}
+    tool_name_by_id: dict[str, str | None] = {}
 
-    # 第一遍：先扫全部 assistant 消息建 tool_call_id → 函数名映射。
-    # 与 Claude 侧一致的两遍扫描：容忍客户端把 tool 结果放在对应
-    # assistant 消息之前（裁剪/乱序历史），避免函数名回退 "unknown"
-    # 透传给上游 functionResponse 导致上游报错。
-    for message in req.messages:
-        if message.role.strip().lower() != "assistant":
+    # Check unsupported history before media conversion. Index function names
+    # in the same pass so results can precede their calls.
+    for index, message in enumerate(req.messages):
+        role = message.role.strip().lower()
+        if role == "user":
+            _check_user_file_references(message.content, index)
+        if role != "assistant":
             continue
-        for tool_call in message.tool_calls or []:
+        for call_index, tool_call in enumerate(message.tool_calls or []):
+            if tool_call.get("type") == "custom":
+                raise ValueError(
+                    f"messages[{index}].tool_calls[{call_index}].type (custom) is not supported; "
+                    "use function tool calls with JSON arguments or send the call and result as plain text"
+                )
             function = _as_dict(tool_call.get("function"))
             call_id = _as_str(tool_call.get("id"))
             name = _as_str(function.get("name"))
-            if call_id and name:
-                tool_name_by_id.setdefault(call_id, name)
+            index_call_name(tool_name_by_id, call_id, name)
+        audio_id = message.audio.get("id") if isinstance(message.audio, dict) else None
+        if isinstance(audio_id, str) and audio_id and not audio_id.isspace():
+            raise ValueError(
+                f"messages[{index}].audio.id is not supported for Chat Completions; "
+                "send the transcript as assistant text or provide base64-encoded "
+                "audio bytes in a user input_audio content block"
+            )
 
     for message in req.messages:
         role = message.role.strip().lower()
@@ -419,7 +589,8 @@ async def openai_to_gemini_request(
             system_texts.append(_openai_content_text(message.content))
             continue
         if role == "assistant":
-            parts: list[GeminiPart] = []
+            turn = GeminiContent(role="model", parts=[])
+            parts = turn.parts
             # Read reasoning history and echoed signatures from message-level
             # carriers (extra_content, provider_specific_fields, top-level aliases)
             # as well as OpenRouter/Cline reasoning_details.
@@ -431,19 +602,6 @@ async def openai_to_gemini_request(
                     "thoughtSignature": message.thoughtSignature,
                 }
             )
-            msg_tool_call_ids = {
-                _as_str(tc.get("id"))
-                for tc in (message.tool_calls or [])
-                if _as_str(tc.get("id"))
-            }
-            detail_thoughts: list[tuple[str, str | None, str]] = []
-            detail_tool_sigs: dict[str, str] = {}
-            if message.reasoning_details:
-                detail_thoughts, detail_tool_sigs = _parse_openai_reasoning_details(
-                    message.reasoning_details,
-                    tool_call_ids=msg_tool_call_ids,
-                    trace=trace,
-                )
             reasoning_text = message.reasoning_content
             if not reasoning_text and not _is_signed_empty_thought(
                 reasoning_text, reasoning_signature
@@ -451,10 +609,30 @@ async def openai_to_gemini_request(
                 reasoning_text = (
                     message.reasoning if isinstance(message.reasoning, str) else None
                 )
-            if reasoning_text is not None and (
-                reasoning_text
-                or _is_signed_empty_thought(reasoning_text, reasoning_signature)
-            ):
+            scalar_present = bool(reasoning_text) or _is_signed_empty_thought(
+                reasoning_text, reasoning_signature
+            )
+            detail_thoughts: list[tuple[str, str | None, str]] = []
+            detail_tool_sigs: dict[str, str] = {}
+            if message.reasoning_details:
+                detail_thoughts, detail_tool_sigs = _parse_openai_reasoning_details(
+                    message.reasoning_details,
+                    tool_call_counts=Counter(
+                        _as_str(tc.get("id")) for tc in message.tool_calls or []
+                    ),
+                    trace=trace,
+                    scalar_present=scalar_present,
+                )
+            # Some clients echo both original reasoning Parts and a flattened
+            # display string. Only substitute original, scoped detail owners
+            # for an unsigned scalar when their texts are its exact mirror.
+            detail_mirror = (
+                scalar_present
+                and any(sig for _, sig, _ in detail_thoughts)
+                and not valid_thought_signature(reasoning_signature)
+                and "".join(text for text, _, _ in detail_thoughts) == reasoning_text
+            )
+            if scalar_present and not detail_mirror:
                 thought_part = GeminiPart(
                     text=reasoning_text,
                     thought=True,
@@ -464,6 +642,13 @@ async def openai_to_gemini_request(
                     trace.tag_inbound_source(thought_part, reasoning_sig_source)
                 parts.append(thought_part)
             elif detail_thoughts:
+                if detail_mirror and reasoning_signature and trace is not None:
+                    trace.record_client_drop(
+                        carrier="thought",
+                        raw_signature=reasoning_signature,
+                        source=reasoning_sig_source,
+                        note="invalid_base64",
+                    )
                 for dt_text, dt_sig, dt_source in detail_thoughts:
                     thought_part = GeminiPart(
                         text=dt_text,
@@ -473,68 +658,60 @@ async def openai_to_gemini_request(
                     if trace is not None and dt_source:
                         trace.tag_inbound_source(thought_part, dt_source)
                     parts.append(thought_part)
-            text = _openai_content_text(message.content)
-            if text:
-                parts.append(GeminiPart(text=text))
-            # assistant 历史中的图片（图片输出模型回传的多模态对话）保留：
-            # 丢弃会让模型丢失自己上一轮产出的图片上下文（与 Claude 侧对齐）。
-            if isinstance(message.content, list):
-                for item in message.content:
-                    if not isinstance(item, dict) or item.get("type") != "image_url":
-                        continue
-                    image_url = _as_dict(item.get("image_url"))
-                    url = _as_str(image_url.get("url")).strip()
-                    if url:
-                        try:
-                            media_part = await _media_part_from_url(url)
-                        except Exception as e:
-                            logger.debug("assistant 历史图片块转换失败，已跳过: %s", e)
-                            continue
-                        parts.append(media_part)
+            parts.extend(
+                await _assistant_visible_parts(message.content, message.refusal)
+            )
+            # Old calls have no ID. Modern calls take precedence on the wire,
+            # but a valid old name still matters when matching this turn's results.
+            if isinstance(message.function_call, dict):
+                legacy_name = _as_str(message.function_call.get("name"))
+                arguments = message.function_call.get("arguments")
+                if legacy_name.strip() and isinstance(arguments, str):
+                    turn._compat_owner.legacy_name = legacy_name
+                    if not message.tool_calls:
+                        parts.append(
+                            GeminiPart(
+                                text=tool_history_text(
+                                    "tool_call", legacy_name, None, arguments
+                                )
+                            )
+                        )
             for tool_call in message.tool_calls or []:
                 function = _as_dict(tool_call.get("function"))
-                name = _as_str(function.get("name")) or "unknown"
-                args = _openai_tool_arguments(function.get("arguments"))
                 call_id = _as_str(tool_call.get("id"))
                 tc_sig, tc_source = _read_signature_with_source(tool_call)
                 if not tc_sig and call_id and call_id in detail_tool_sigs:
                     tc_sig = detail_tool_sigs[call_id]
                     tc_source = "client_reasoning_details"
-                fc_part = GeminiPart(
-                    thoughtSignature=tc_sig,
-                    functionCall=GeminiFunctionCall(
-                        name=name, args=args, id=call_id or None
-                    ),
+                parts.append(
+                    _openai_history_call(
+                        function.get("name"),
+                        function.get("arguments"),
+                        call_id,
+                        tc_sig,
+                        tc_source,
+                        trace,
+                    )
                 )
-                if trace is not None and tc_source:
-                    trace.tag_inbound_source(fc_part, tc_source)
-                parts.append(fc_part)
+                # A display fallback cannot replace an indexed name or conflict.
                 if call_id:
-                    tool_name_by_id[call_id] = name
-            contents.append(
-                GeminiContent(role="model", parts=parts or [GeminiPart(text="")])
-            )
+                    tool_name_by_id.setdefault(call_id, "unknown")
+            if not parts:
+                parts.append(GeminiPart(text=""))
+            contents.append(turn)
             continue
         if role in ("tool", "function"):
-            # 旧版 "function" 角色（LangChain 等客户端）与 "tool" 同义：
-            # 函数名优先取 tool_call_id 反查，其次 message.name 字段
-            name = tool_name_by_id.get(
-                message.tool_call_id or "", message.name or "unknown"
+            result = GeminiFunctionResponse(
+                name=message.name or "unknown",
+                response=_openai_tool_content_to_response(message.content),
+                id=message.tool_call_id,
             )
-            payload = _openai_tool_content_to_response(message.content)
+            if role == "function" and not result.id:
+                # Only the supplied name identifies a possible deprecated call;
+                # "unknown" synthesized for display is not evidence.
+                result._compat_owner.legacy_name = message.name
             contents.append(
-                GeminiContent(
-                    role="user",
-                    parts=[
-                        GeminiPart(
-                            functionResponse=GeminiFunctionResponse(
-                                name=name,
-                                response=payload,
-                                id=message.tool_call_id,
-                            )
-                        )
-                    ],
-                )
+                GeminiContent(role="user", parts=[result_part(tool_name_by_id, result)])
             )
             continue
         # user 与未知角色按用户消息处理
@@ -590,7 +767,7 @@ async def openai_to_gemini_request(
             else None
         ),
         tools=_openai_tools_to_gemini(req.tools),
-        toolConfig=_openai_tool_choice_to_config(req.tool_choice),
+        toolConfig=_openai_tool_choice_to_config(req.tool_choice, chat=True),
         generationConfig=(
             GeminiGenerationConfig.model_validate(generation_config)
             if generation_config
@@ -958,6 +1135,52 @@ def _openai_usage_from_frame(usage_metadata: object) -> dict[str, object]:
     return payload
 
 
+@dataclass(slots=True)
+class _ChatTraceDrop:
+    carrier: str
+    signature: str
+    reason: str
+
+
+# A selected scalar delta (field, value), approved functionCall Part, or trace.
+# Keep calls by reference until publication, not as copies of serialized arguments.
+_ChatStreamItem = tuple[str, str] | dict[str, object] | _ChatTraceDrop
+
+
+def _chat_terminal_order(
+    items: Iterator[_ChatStreamItem], has_content: bool
+) -> Iterator[_ChatStreamItem]:
+    """The Chat SDK closes nonempty content on each new tool index.
+
+    Only defer a call across text when both a prefix and a later selected
+    content delta actually exist. The coalescer releases all approved calls
+    in one bounded terminal batch; no state or lookahead crosses frames.
+    """
+    deferred: list[dict[str, object] | _ChatTraceDrop] = []
+    pending: list[_ChatStreamItem] = []
+    for item in items:
+        if isinstance(item, tuple) and item[0] == "content":
+            for earlier in pending:
+                if isinstance(earlier, tuple):
+                    yield earlier
+                else:
+                    # Keep diagnostic records in source order with the calls.
+                    # Later drops must not evict an earlier accepted call from
+                    # the capped trace, or count ahead of its publication.
+                    deferred.append(earlier)
+            pending.clear()
+            has_content = True
+            yield item
+        elif has_content and (isinstance(item, dict) or pending or deferred):
+            pending.append(item)
+        else:
+            yield item
+    # Only the calls proved early cross the final text. Everything selected
+    # after that text (including thoughts or more calls) retains its order.
+    yield from deferred
+    yield from pending
+
+
 async def openai_stream_adapter(
     source: AsyncIterable[object],
     *,
@@ -1016,8 +1239,8 @@ async def openai_stream_adapter(
     finish_reason_raw: str | None = None
     usage_frame: dict[str, object] | None = None
     tool_index = 0
-    has_tool_calls = False
-    saw_error = False
+    has_content = False
+    error_chunk: dict[str, object] | None = None
     # Chat replays a scalar reasoning field before all other assistant Parts.
     # Sign only a single leading thought whose exact text can be replayed.
     reasoning_signature = ""
@@ -1026,6 +1249,167 @@ async def openai_stream_adapter(
     saw_body = False
     trace = get_signature_trace()
     dropped_thought_sigs: list[tuple[str, str]] = []
+
+    def selected_items(
+        candidate: dict[str, object], terminal_stop: bool
+    ) -> Iterator[_ChatStreamItem]:
+        # Select in upstream order. Reordering Gemini Parts themselves would
+        # change stop boundaries and could assign a thought to the wrong owner.
+        nonlocal saw_body, reasoning_count, first_reasoning_empty, reasoning_signature
+        for part in _frame_parts(candidate):
+            raw_sig = _as_str(part.get("thoughtSignature"))
+            if _as_dict(part.get("functionCall")):
+                if stops.hit is not None:
+                    if raw_sig and trace is not None:
+                        yield _ChatTraceDrop(
+                            carrier="function_call",
+                            signature=raw_sig,
+                            reason="stop_truncated",
+                        )
+                    continue
+                # 被停止词缓冲扣留的部分前缀属于此前的正文：必须先于
+                # 工具调用下发（与 Claude 侧 compat_claude 及非流式
+                # flush_pending 对齐），否则该前缀要等流终结才冲刷，
+                # 排到工具/图片内容之后破坏 content 顺序。
+                tail = stops.feed("", final=True)
+                if tail:
+                    yield "content", tail
+                saw_body = True
+                yield part
+                continue
+            inline = _as_dict(part.get("inlineData"))
+            if inline:
+                saw_body = True
+                if raw_sig and trace is not None:
+                    yield _ChatTraceDrop(
+                        carrier="inline_data",
+                        signature=raw_sig,
+                        reason="inline_data_unrepresentable",
+                    )
+                if stops.hit is None:
+                    # 同 functionCall 分支：先冲刷停止词缓冲中的部分
+                    # 前缀，保持其在最终 content 字符串中的位置。
+                    tail = stops.feed("", final=True)
+                    if tail:
+                        yield "content", tail
+                    mime = _as_str(inline.get("mimeType")) or "image/png"
+                    data = _as_str(inline.get("data"))
+                    if data:
+                        yield "content", f"\n\n![image](data:{mime};base64,{data})"
+                continue
+            text = part.get("text")
+            saw_body |= part.get("functionResponse") is not None
+            if isinstance(text, str):
+                if part.get("thought") is True:
+                    signature = part_payload_signature(part, "text")
+                    if stops.hit is None and (
+                        text or _is_signed_empty_thought(text, signature)
+                    ):
+                        reasoning_count += 1
+                        if reasoning_count == 1:
+                            first_reasoning_empty = not text
+                            if not saw_body:
+                                reasoning_signature = signature
+                            elif raw_sig:
+                                dropped_thought_sigs.append(
+                                    (raw_sig, "multi_thought_scalar_limit")
+                                )
+                            if raw_sig and not signature:
+                                dropped_thought_sigs.append(
+                                    (raw_sig, "compound_part_unrepresentable")
+                                )
+                        elif raw_sig:
+                            dropped_thought_sigs.append(
+                                (
+                                    raw_sig,
+                                    "multi_thought_scalar_limit"
+                                    if signature
+                                    else "compound_part_unrepresentable",
+                                )
+                            )
+                        if text:
+                            yield "reasoning_content", text
+                    elif raw_sig and trace is not None:
+                        yield _ChatTraceDrop(
+                            carrier="thought",
+                            signature=raw_sig,
+                            reason=(
+                                "stop_truncated"
+                                if stops.hit is not None
+                                else "compound_part_unrepresentable"
+                            ),
+                        )
+                    continue
+                if stops.hit is not None or not text:
+                    if raw_sig and trace is not None:
+                        yield _ChatTraceDrop(
+                            carrier="tail_empty" if not text else "text",
+                            signature=raw_sig,
+                            reason=(
+                                "stop_truncated"
+                                if stops.hit is not None
+                                else "tail_empty_unrepresentable"
+                            ),
+                        )
+                    continue
+                if raw_sig and trace is not None:
+                    yield _ChatTraceDrop(
+                        carrier="text",
+                        signature=raw_sig,
+                        reason="text_part_unrepresentable",
+                    )
+                saw_body = True
+                filtered = stops.feed(text)
+                if filtered:
+                    yield "content", filtered
+            elif raw_sig and trace is not None:
+                carrier, reason = _dropped_part_reason(part)
+                yield _ChatTraceDrop(carrier=carrier, signature=raw_sig, reason=reason)
+        # No later source frame can complete an approved terminal batch's
+        # withheld stop prefix. It is real content for the SDK ordering too.
+        if terminal_stop and (tail := stops.feed("", final=True)):
+            yield "content", tail
+
+    def tool_delta(part: dict[str, object]) -> dict[str, object]:
+        function_call = _as_dict(part.get("functionCall"))
+        raw_sig = _as_str(part.get("thoughtSignature"))
+        call_id = _as_str(function_call.get("id")) or f"call_{secrets.token_hex(12)}"
+        name = _as_str(function_call.get("name")) or "unknown"
+        args = function_call.get("args")
+        if args is None:
+            args = {}
+        fc_sig = part_payload_signature(part, "functionCall")
+        if trace is not None:
+            if fc_sig:
+                trace.record_client_out_sig(
+                    carrier="function_call",
+                    wire_field="extra_content",
+                    signature=fc_sig,
+                    call_id=call_id,
+                    call_name=name,
+                )
+            elif raw_sig:
+                trace.record_client_out_drop(
+                    carrier="function_call",
+                    signature=raw_sig,
+                    reason="compound_part_unrepresentable",
+                    call_id=call_id,
+                    call_name=name,
+                )
+        return {
+            "tool_calls": [
+                {
+                    **_signature_extra(fc_sig),
+                    "index": tool_index,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(args, ensure_ascii=False),
+                    },
+                }
+            ]
+        }
 
     # 确定性关闭内层 SSE 生成器（3.6）：适配器自身异常或客户端断连时，
     # 不再依赖事件循环的异步生成器终结器延迟释放上游连接。
@@ -1042,13 +1426,10 @@ async def openai_stream_adapter(
             async for frame in _iter_gemini_sse_frames(source):
                 error_obj = frame.get("error")
                 if isinstance(error_obj, dict):
-                    saw_error = True
                     code = _as_int(error_obj.get("code")) or 500
                     message = _as_str(error_obj.get("message")) or "Upstream error"
-                    yield _sse(
-                        _error_chunk(
-                            message, _OPENAI_ERROR_TYPE.get(code, "api_error"), code
-                        )
+                    error_chunk = _error_chunk(
+                        message, _OPENAI_ERROR_TYPE.get(code, "api_error"), code
                     )
                     break
                 candidate = _frame_candidate(frame)
@@ -1058,199 +1439,47 @@ async def openai_stream_adapter(
                 usage_metadata = frame.get("usageMetadata")
                 if isinstance(usage_metadata, dict):
                     usage_frame = usage_metadata
-                for part in _frame_parts(candidate):
-                    raw_sig = _as_str(part.get("thoughtSignature"))
-                    function_call = _as_dict(part.get("functionCall"))
-                    if function_call:
-                        if stops.hit is not None:
-                            if raw_sig and trace is not None:
-                                trace.record_client_out_drop(
-                                    carrier="function_call",
-                                    signature=raw_sig,
-                                    reason="stop_truncated",
-                                )
-                            continue
-                        # 被停止词缓冲扣留的部分前缀属于此前的正文：必须先于
-                        # 工具调用下发（与 Claude 侧 compat_claude 及非流式
-                        # flush_pending 对齐），否则该前缀要等流终结才冲刷，
-                        # 排到工具/图片内容之后破坏 content 顺序。
-                        tail = stops.feed("", final=True)
-                        if tail:
-                            yield _sse(_chunk({"content": tail}, None))
-                        has_tool_calls = True
-                        saw_body = True
-                        call_id = _as_str(function_call.get("id")) or (
-                            f"call_{secrets.token_hex(12)}"
-                        )
-                        name = _as_str(function_call.get("name")) or "unknown"
-                        args = function_call.get("args")
-                        if args is None:
-                            args = {}
-                        fc_sig = part_payload_signature(part, "functionCall")
-                        if trace is not None:
-                            if fc_sig:
-                                trace.record_client_out_sig(
-                                    carrier="function_call",
-                                    wire_field="extra_content",
-                                    signature=fc_sig,
-                                    call_id=call_id,
-                                    call_name=name,
-                                )
-                            elif raw_sig:
-                                trace.record_client_out_drop(
-                                    carrier="function_call",
-                                    signature=raw_sig,
-                                    reason="compound_part_unrepresentable",
-                                    call_id=call_id,
-                                    call_name=name,
-                                )
-                        yield _sse(
-                            _chunk(
-                                {
-                                    "tool_calls": [
-                                        {
-                                            **_signature_extra(fc_sig),
-                                            "index": tool_index,
-                                            "id": call_id,
-                                            "type": "function",
-                                            "function": {
-                                                "name": name,
-                                                "arguments": json.dumps(
-                                                    args, ensure_ascii=False
-                                                ),
-                                            },
-                                        }
-                                    ]
-                                },
-                                None,
-                            )
-                        )
-                        tool_index += 1
-                        continue
-                    inline = _as_dict(part.get("inlineData"))
-                    if inline:
-                        saw_body = True
-                        if raw_sig and trace is not None:
-                            trace.record_client_out_drop(
-                                carrier="inline_data",
-                                signature=raw_sig,
-                                reason="inline_data_unrepresentable",
-                            )
-                        if stops.hit is None:
-                            # 同 functionCall 分支：先冲刷停止词缓冲中的部分
-                            # 前缀，保持其在最终 content 字符串中的位置。
-                            tail = stops.feed("", final=True)
-                            if tail:
-                                yield _sse(_chunk({"content": tail}, None))
-                            mime = _as_str(inline.get("mimeType")) or "image/png"
-                            data = _as_str(inline.get("data"))
-                            if data:
-                                yield _sse(
-                                    _chunk(
-                                        {
-                                            "content": (
-                                                f"\n\n![image](data:{mime};base64,{data})"
-                                            )
-                                        },
-                                        None,
-                                    )
-                                )
-                        continue
-                    text = part.get("text")
-                    saw_body |= part.get("functionResponse") is not None
-                    if isinstance(text, str):
-                        if part.get("thought") is True:
-                            signature = part_payload_signature(part, "text")
-                            if stops.hit is None and (
-                                text or _is_signed_empty_thought(text, signature)
-                            ):
-                                reasoning_count += 1
-                                if reasoning_count == 1:
-                                    first_reasoning_empty = not text
-                                    if not saw_body:
-                                        reasoning_signature = signature
-                                    elif raw_sig:
-                                        dropped_thought_sigs.append(
-                                            (raw_sig, "multi_thought_scalar_limit")
-                                        )
-                                    if raw_sig and not signature:
-                                        dropped_thought_sigs.append(
-                                            (raw_sig, "compound_part_unrepresentable")
-                                        )
-                                elif raw_sig:
-                                    dropped_thought_sigs.append(
-                                        (
-                                            raw_sig,
-                                            "multi_thought_scalar_limit"
-                                            if signature
-                                            else "compound_part_unrepresentable",
-                                        )
-                                    )
-                                if text:
-                                    yield _sse(
-                                        _chunk({"reasoning_content": text}, None)
-                                    )
-                            elif raw_sig and trace is not None:
-                                trace.record_client_out_drop(
-                                    carrier="thought",
-                                    signature=raw_sig,
-                                    reason=(
-                                        "stop_truncated"
-                                        if stops.hit is not None
-                                        else "compound_part_unrepresentable"
-                                    ),
-                                )
-                            continue
-                        if stops.hit is not None or not text:
-                            if raw_sig and trace is not None:
-                                trace.record_client_out_drop(
-                                    carrier="tail_empty" if not text else "text",
-                                    signature=raw_sig,
-                                    reason=(
-                                        "stop_truncated"
-                                        if stops.hit is not None
-                                        else "tail_empty_unrepresentable"
-                                    ),
-                                )
-                            continue
-                        if raw_sig and trace is not None:
-                            trace.record_client_out_drop(
-                                carrier="text",
-                                signature=raw_sig,
-                                reason="text_part_unrepresentable",
-                            )
-                        saw_body = True
-                        filtered = stops.feed(text)
-                        if filtered:
-                            yield _sse(_chunk({"content": filtered}, None))
-                    elif raw_sig and trace is not None:
-                        carrier, reason = _dropped_part_reason(part)
+                terminal_stop = finish == "STOP"
+                items = selected_items(candidate, terminal_stop)
+                if terminal_stop:
+                    items = _chat_terminal_order(items, has_content)
+                for item in items:
+                    if isinstance(item, _ChatTraceDrop):
+                        assert trace is not None  # Only selected when tracing.
                         trace.record_client_out_drop(
-                            carrier=carrier, signature=raw_sig, reason=reason
+                            carrier=item.carrier,
+                            signature=item.signature,
+                            reason=item.reason,
                         )
+                    elif isinstance(item, dict):
+                        yield _sse(_chunk(tool_delta(item), None))
+                        tool_index += 1
+                    else:
+                        has_content |= item[0] == "content"
+                        yield _sse(_chunk({item[0]: item[1]}, None))
+                    del item
         except Exception as exc:
-            saw_error = True
             record_result(
                 "error", error=f"Stream conversion failed: {type(exc).__name__}: {exc}"
             )
             logger.warning("OpenAI 流式转换异常: %s", exc)
-            yield _sse(
-                _error_chunk(f"{type(exc).__name__}: {exc}", "internal_error", 500)
+            error_chunk = _error_chunk(
+                f"{type(exc).__name__}: {exc}", "internal_error", 500
             )
 
-        if saw_error:
+        # No more source text can complete this prefix, even on upstream failure.
+        # Cancellation and downstream deadlines must not run this flush.
+        if tail := stops.feed("", final=True):
+            yield _sse(_chunk({"content": tail}, None))
+        if error_chunk is not None:
+            yield _sse(error_chunk)
             yield "data: [DONE]\n\n"
             return
 
-        # 流正常结束：冲刷缓冲中可能成为停止词前缀的尾部（无命中时）。
-        if stops.hit is None:
-            tail = stops.feed("", final=True)
-            if tail:
-                yield _sse(_chunk({"content": tail}, None))
         finish_reason = (
             "stop"
             if stops.hit is not None and finish_reason_raw == "STOP"
-            else _openai_finish_reason(finish_reason_raw, has_tool_calls=has_tool_calls)
+            else _openai_finish_reason(finish_reason_raw, has_tool_calls=tool_index > 0)
         )
         usage_payload = (
             _openai_usage_from_frame(usage_frame) if usage_frame is not None else None

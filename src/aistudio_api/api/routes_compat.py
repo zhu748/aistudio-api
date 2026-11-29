@@ -30,6 +30,7 @@ from aistudio_api.api.keepalive import (
 )
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas_compat import (
+    ClaudeMessagesCreateRequest,
     ClaudeMessagesRequest,
     OpenAIChatCompletionRequest,
     OpenAIResponsesRequest,
@@ -49,10 +50,13 @@ from aistudio_api.application.compat_service import (
     openai_stream_adapter,
     openai_to_gemini_request,
 )
+from aistudio_api.application.compat_shared import _DATA_URL_RE
 from aistudio_api.application.responses_delivery import ResponsesStreamDelivery
 from aistudio_api.application.responses_service import (
+    ResponsesToolMetadata,
     build_responses_object,
     build_responses_preparation_failure,
+    preflight_responses_input,
     responses_stream_adapter,
     responses_to_gemini_request,
 )
@@ -83,40 +87,73 @@ def _truthy(value: object) -> bool:
     return False
 
 
-def _shrink_media_payloads(node: object) -> object:
-    """count_tokens 估算前把 base64 媒体数据替换为字节占位符。
-
-    直接把几十万字符的 base64 计入字符数会让估算虚高三个数量级（Claude
-    Code 等客户端会带图调用 count_tokens）；替换为占位符后估算回到
-    文本量级，与真实 token 数量级一致。
-
-    命中两类载体：Claude 的 ``source.data``（base64 块）与 ``source.url``
-    / ``image_url`` 下的 data URL（``data:image/png;base64,...`` 形式）。
-    """
-    if isinstance(node, dict):
-        shrunk: dict[str, object] = {}
-        for key, value in node.items():
-            if (key == "data" and isinstance(value, str) and len(value) > 256) or (
-                key == "url"
-                and isinstance(value, str)
-                and value.startswith("data:")
-                and len(value) > 256
-            ):
-                shrunk[key] = f"<base64 media: {len(value)} chars>"
-            else:
-                shrunk[key] = _shrink_media_payloads(value)
-        return shrunk
-    if isinstance(node, list):
-        return [_shrink_media_payloads(item) for item in node]
-    return node
+_MEDIA_BASE64 = re.compile(r"[A-Za-z0-9+/]++={0,2}")
 
 
-# CJK 单字符区间（与 _estimate_tokens 的加权估算配套）
-_CJK_CHAR_RE = re.compile(
-    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
-)
+def _shrink_media_block(block: object) -> object:
+    """Project just the encoded value of an inline Claude image or PDF block."""
+    if not isinstance(block, dict) or block.get("type") not in ("image", "document"):
+        return block
+    source = block.get("source")
+    if not isinstance(source, dict) or source.get("type") not in ("base64", "url"):
+        return block
+    key = "data" if source["type"] == "base64" else "url"
+    value = source.get(key)
+    if not isinstance(value, str) or len(value) <= 256:
+        return block
+
+    image = block["type"] == "image"
+    mime = source.get("media_type", "image/png" if image else "application/pdf")
+    encoded, start = value, 0
+    if key == "url":
+        # Use the converter's URL syntax, but never fetch, decode or charge media here.
+        encoded = value.strip()
+        match = _DATA_URL_RE.fullmatch(encoded)
+        if match is None:
+            return block
+        mime, start = match["mime"], match.start("data")
+    if not isinstance(mime, str) or not (
+        mime.lower().startswith("image/")
+        if image
+        else mime.lower() == "application/pdf"
+    ):
+        return block
+    if _MEDIA_BASE64.fullmatch(encoded, start) is None:
+        return block
+    return {**block, "source": {**source, key: f"<base64 media: {len(value)} chars>"}}
+
+
+def _shrink_media_payloads(content: object) -> object:
+    """Visit only message content blocks and a tool result's immediate content blocks."""
+    if not isinstance(content, list):
+        return content
+    projected: list[object] = []
+    for block in content:
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "tool_result"
+            and isinstance(items := block.get("content"), list)
+        ):
+            projected.append(
+                {**block, "content": [_shrink_media_block(i) for i in items]}
+            )
+        else:
+            projected.append(_shrink_media_block(block))
+    return projected
+
+
+_CJK_CHAR_CLASS = "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+# 显式写出首字符以保留 re 的字符集查找快路径；随后一次替换整段 CJK，而非逐字替换。
+_CJK_RUN_RE = re.compile(_CJK_CHAR_CLASS + _CJK_CHAR_CLASS + "*+")
+_ESTIMATE_CHUNK_CHARS = 32_768
 # ASCII 折算除数（按 Claude Code 真实流量对照 Gemini promptTokenCount 校准，见 _estimate_tokens）
 _ASCII_CHARS_PER_TOKEN = 3.5
+
+
+def _count_ascii_and_cjk(text: str) -> tuple[int, int]:
+    ascii_chars = len(text.encode("ascii", errors="ignore"))
+    cjk_chars = len(text) - len(_CJK_RUN_RE.sub("", text))
+    return ascii_chars, cjk_chars
 
 
 def _estimate_tokens(text: str) -> int:
@@ -132,17 +169,26 @@ def _estimate_tokens(text: str) -> int:
     两份真实抓包（357KB 客户端体、1.49MB 上游线缆体）对照 Gemini 返回的
     promptTokenCount，4.0 分别低估 16% / 11%，3.5 时偏差在 ±2% 内。
     计数全部下沉到 C 层（P6）：逐字符 Python 循环在数 MB 文本上会
-    占满 CPU 数秒——ASCII 用 encode-ignore 计数，CJK 用单字符正则
-    sub 前后长度差计数，均无逐字符解释器开销。
+    占满 CPU 数秒——纯 ASCII 直接取长度，混合文本用 encode-ignore 计数
+    ASCII，用正则整段移除 CJK 后的长度差计数 CJK。长混合文本按字符分块，
+    限制替换过程中暂存的非 CJK 片段；只累加字符数，最后统一折算。
     """
-    if not text:
-        return 0
     total = len(text)
-    ascii_chars = len(text.encode("ascii", errors="ignore"))
-    if ascii_chars == total:
-        # 纯 ASCII 快路径：免做 CJK 正则
+    if text.isascii():
         return int(total / _ASCII_CHARS_PER_TOKEN + 0.5)
-    cjk_chars = total - len(_CJK_CHAR_RE.sub("", text))
+    # 请求序列化总是内建 str；直接传入的 str 子类保持原有的不切片语义。
+    if total <= _ESTIMATE_CHUNK_CHARS or type(text) is not str:
+        ascii_chars, cjk_chars = _count_ascii_and_cjk(text)
+    else:
+        ascii_chars = cjk_chars = 0
+        for start in range(0, total, _ESTIMATE_CHUNK_CHARS):
+            chunk = text[start : start + _ESTIMATE_CHUNK_CHARS]
+            if chunk.isascii():
+                ascii_chars += len(chunk)
+            else:
+                chunk_ascii, chunk_cjk = _count_ascii_and_cjk(chunk)
+                ascii_chars += chunk_ascii
+                cjk_chars += chunk_cjk
     other_chars = max(0, (total - ascii_chars) - cjk_chars)
     weighted = ascii_chars / _ASCII_CHARS_PER_TOKEN + cjk_chars + other_chars / 1.5
     return int(weighted + 0.5)
@@ -258,6 +304,16 @@ async def openai_responses(
         observation.requested_model = req.model
         observation.is_stream = req.stream
 
+    if req.background is True:
+        # There is no background job to retrieve or resume. Preserve earlier
+        # input errors, but never commit inline keepalives for this request.
+        try:
+            preflight_responses_input(req)
+        except ValueError as exc:
+            raise HTTPException(
+                400, detail={"message": str(exc), "type": "bad_request"}
+            ) from exc
+
     def register_failure(handler: Callable[[str], list[str]]) -> None:
         http_request.state.stream_failure = handler
 
@@ -266,7 +322,25 @@ async def openai_responses(
         delivery = ResponsesStreamDelivery()
         http_request.state.responses_accept_event = delivery.accept
 
+    # The pre-conversion error callback needs only these fields, never input
+    # history or attachments. Release the raw tool fields once converted.
+    model = req.model
+    unprepared_tools = req.tools, req.tool_choice
+    tool_metadata: ResponsesToolMetadata | None = None
+
+    def preparation_error(code: int, message: str) -> list[str]:
+        return build_responses_preparation_failure(
+            model,
+            code,
+            message,
+            register_failure=register_failure,
+            delivery=delivery,
+            tool_metadata=tool_metadata
+            or ResponsesToolMetadata.before_conversion(*unprepared_tools),
+        )
+
     async def respond():
+        nonlocal tool_metadata, unprepared_tools
         try:
             gemini_req, resolved_model = await responses_to_gemini_request(req)
         except ValueError as exc:
@@ -274,6 +348,10 @@ async def openai_responses(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
 
+        tool_metadata = ResponsesToolMetadata.from_gemini(
+            gemini_req.tools, gemini_req.toolConfig
+        )
+        unprepared_tools = (None, None)
         input_desc = "string" if isinstance(req.input, str) else "items"
         logger.info(
             "Responses 兼容请求: model=%s → %s, stream=%s, input=%s",
@@ -304,6 +382,7 @@ async def openai_responses(
                         register_failure=register_failure,
                         delivery=delivery,
                         include_encrypted_reasoning=include_encrypted_reasoning,
+                        tool_metadata=tool_metadata,
                     ),
                     media_type="text/event-stream",
                     headers=_STREAM_HEADERS,
@@ -314,6 +393,7 @@ async def openai_responses(
                     response,
                     requested_model=req.model,
                     include_encrypted_reasoning=include_encrypted_reasoning,
+                    tool_metadata=tool_metadata,
                 )
             )
         raise HTTPException(
@@ -328,19 +408,13 @@ async def openai_responses(
         respond,
         http_request,
         stream=req.stream,
-        preparation_error=lambda code, message: build_responses_preparation_failure(
-            req.model,
-            code,
-            message,
-            register_failure=register_failure,
-            delivery=delivery,
-        ),
+        preparation_error=preparation_error,
     )
 
 
 @router.post("/v1/messages")
 async def claude_messages(
-    req: ClaudeMessagesRequest,
+    req: ClaudeMessagesCreateRequest,
     http_request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
@@ -361,6 +435,32 @@ async def claude_messages(
     if observation is not None:
         observation.requested_model = req.model
         observation.is_stream = req.stream
+
+    thread = req.thread
+    if isinstance(thread, dict) and (
+        thread.get("type") == "create"
+        or (
+            thread.get("type") == "continue"
+            and isinstance(previous := thread.get("previous_message_id"), str)
+            and previous.strip()
+        )
+    ):
+        # The SDK will retry with its full local history only for this HTTP
+        # error. Negotiate before keepalives commit 200 or preparation starts.
+        return JSONResponse(
+            status_code=400,
+            content={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Message threads are not supported. Send the full conversation without 'thread'.",
+                    "details": {
+                        "error_code": "thread_unsupported_request",
+                        "unsupported": ["thread"],
+                    },
+                },
+            },
+        )
 
     async def respond():
         try:
@@ -384,6 +484,7 @@ async def claude_messages(
             client,
             stream=req.stream,
             anti_truncation=_parse_anti_truncation_header(http_request),
+            include_start_usage=req.stream,
         )
         if req.stream:
             if isinstance(response, StreamingResponse):
@@ -407,6 +508,7 @@ async def claude_messages(
                     response,
                     requested_model=req.model,
                     stop_sequences=req.stop_sequences,
+                    output_config=req.output_config,
                 )
             )
         raise HTTPException(
@@ -431,10 +533,10 @@ async def claude_count_tokens(req: ClaudeMessagesRequest):
     """
     try:
         payload = {
-            "system": _shrink_media_payloads(req.system),
+            "system": req.system,
             # tools 声明同样计入 input_tokens（Claude 官方口径）：Claude
             # Code 依赖本端点预判上下文余量，漏计会在工具多时系统性低估
-            "tools": _shrink_media_payloads(req.tools),
+            "tools": req.tools,
             "messages": [
                 {"role": m.role, "content": _shrink_media_payloads(m.content)}
                 for m in req.messages

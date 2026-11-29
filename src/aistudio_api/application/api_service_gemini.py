@@ -778,6 +778,7 @@ async def handle_gemini_generate_content(
     anti_truncation: bool | None = None,
     sdk_terminal: bool = False,
     migrate_history: bool = False,
+    include_start_usage: bool = False,
 ):
     observation = current_request.get()
     if observation is not None:
@@ -823,6 +824,7 @@ async def handle_gemini_generate_content(
             force_buffer=force_buffer,
             sdk_terminal=sdk_terminal,
             migrate_history=migrate_history,
+            include_start_usage=include_start_usage,
         )
 
     last_error: Exception | None = None
@@ -1309,12 +1311,28 @@ class _StreamAttemptState:
     final_usage: dict[str, object] | None = None
     final_finish_reason: str = "OTHER"
     latest_response_id: str | None = None
+    # Only Claude opts in. None means not collecting (or already published).
+    pending_input_usage: dict[str, object] | None = None
 
-    def reset(self) -> None:
-        self.has_yielded_data = False
-        self.final_usage = None
-        self.final_finish_reason = "OTHER"
-        self.latest_response_id = None
+    def observe_input_usage(self, usage: dict[str, object]) -> None:
+        pending = self.pending_input_usage
+        if pending is None:
+            return
+        prompt, cached = usage.get("prompt_tokens"), usage.get("cached_tokens")
+        if not isinstance(cached, int) or cached < 0:
+            cached = None
+        if isinstance(prompt, int) and prompt >= 0:
+            # A new prompt owns its own optional cache count. Keep just the
+            # counters, never the potentially large prompt details array.
+            pending.update(promptTokenCount=prompt, cachedContentTokenCount=cached)
+        elif cached is not None and "promptTokenCount" not in pending:
+            # A partial report is useful only until a coherent input snapshot.
+            pending["cachedContentTokenCount"] = cached
+
+    def attach_input_usage(self, frame: dict[str, object]) -> None:
+        if self.pending_input_usage:
+            frame["usageMetadata"] = self.pending_input_usage
+        self.pending_input_usage = None
 
 
 def _stream_request_kwargs(normalized: NormalizedGeminiRequest) -> dict[str, Any]:
@@ -1610,9 +1628,12 @@ async def _stream_attempt_frames(
                     (time.perf_counter() - stream_start_time) * 1000,
                 )
             state.has_yielded_data = True
-        return _content_frame(
+        frame = _content_frame(
             parts, model_version=model, response_id=state.latest_response_id
         )
+        if state.pending_input_usage is not None:
+            state.attach_input_usage(frame)
+        return frame
 
     try:
         async for event_type, value in anti_stream:
@@ -1678,6 +1699,7 @@ def _build_gemini_streaming_response(
     force_buffer: bool = False,
     sdk_terminal: bool = False,
     migrate_history: bool = False,
+    include_start_usage: bool = False,
 ) -> GeminiStreamResponse:
     """构建 Gemini 流式响应（暴露结构化 frames 供适配层消费）。"""
 
@@ -1707,7 +1729,11 @@ def _build_gemini_streaming_response(
             transient_failures = 0
             total_attempts = get_max_retries() + AUTH_403_MAX_RETRIES
             for stream_attempt in range(total_attempts):
-                state.reset()
+                state = _StreamAttemptState(
+                    pending_input_usage={}
+                    if include_start_usage and not force_buffer
+                    else None
+                )
                 last_stream_error = None
                 await ensure_active_account(stream_attempt, model=model_path)
                 _svc = runtime_state.account_service
@@ -1726,7 +1752,7 @@ def _build_gemini_streaming_response(
                 try:
                     if force_buffer:
                         # 非流式抗截断变体：上游改走缓冲（非流式）传输，整体
-                        # 还原后打包为单条完整 SSE 事件下发。
+                        # 还原后再组装 SSE 事件下发。
                         output = await client.generate_content(
                             **_stream_request_kwargs(normalized),
                             prepared=auth_manager.current_prepared,
@@ -1742,11 +1768,28 @@ def _build_gemini_streaming_response(
                         ) = _finalize_buffered_output(output, at_ctx, normalized.model)
                         state.has_yielded_data = buffered_has_output
                         has_yielded_any = True
-                        yield buffered_resp.model_dump(mode="json", exclude_none=True)
+                        buffered_frame = buffered_resp.model_dump(
+                            mode="json", exclude_none=True
+                        )
+                        # Only the dumped frame is needed while the client is writing.
+                        del output, buffered_resp
+                        if sdk_terminal and (
+                            not buffered_has_output
+                            or state.final_finish_reason != "STOP"
+                        ):
+                            # SDK chats use a nonempty terminal to curate history.
+                            # Partial answers and local diagnostics are display-only.
+                            content = buffered_frame["candidates"][0]["content"]
+                            yield _content_frame(content["parts"])
+                            content["parts"] = []
+                        yield buffered_frame
                         stream_completed = True
                         break
+                    stream_kwargs = _stream_request_kwargs(normalized)
+                    if include_start_usage:
+                        stream_kwargs["on_usage"] = state.observe_input_usage
                     upstream_events = client.stream_generate_content(
-                        **_stream_request_kwargs(normalized),
+                        **stream_kwargs,
                         prepared=auth_manager.current_prepared,
                         signature_migration=signature_migration,
                     )
@@ -1845,6 +1888,8 @@ def _build_gemini_streaming_response(
                     state.final_finish_reason
                 )
                 if diagnostic_chunk:
+                    if state.pending_input_usage is not None:
+                        state.attach_input_usage(diagnostic_chunk)
                     has_yielded_any = True
                     yield diagnostic_chunk
             # 收尾记账以请求上下文记录的实际服务账号为准（防并发串号）。
@@ -1899,6 +1944,18 @@ def _build_gemini_streaming_response(
     return GeminiStreamResponse(stream_response())
 
 
+def _has_named_count_declaration(request: GeminiGenerateContentRequest) -> bool:
+    for tool in request.tools or ():
+        for declaration in tool.functionDeclarations or ():
+            # Generation also prefers a nested function object. Inspect the name
+            # without encoding the schema or coercing malformed values to strings.
+            function = declaration.get("function")
+            name = (function if isinstance(function, dict) else declaration).get("name")
+            if isinstance(name, str) and name.strip():
+                return True
+    return False
+
+
 async def handle_gemini_count_tokens(
     model_path: str,
     req: GeminiCountTokensRequest,
@@ -1906,19 +1963,19 @@ async def handle_gemini_count_tokens(
 ) -> dict[str, int]:
     """Gemini ``:countTokens`` 处理器：转发到上游 CountTokens 真实端点。
 
-    上游无需 WAA snapshot（逆向验证 2026-11），失败分类与 generateContent
-    一致。CountTokens 不消耗生成配额，因此不进入 403 阶梯重试/账号轮换
-    复杂链路，仅在鉴权失败时切换一次账号重试。
+    上游无需 WAA snapshot（逆向验证 2026-11）。CountTokens 不消耗生成配额，
+    只在鉴权失败时尝试切号；计数限流和无有效响应不触发网关重试。
     """
     clean_model = sanitize_model_path(model_path)
     effective_contents = req.contents
     system_instruction = None
-    if req.generateContentRequest is not None:
+    wrapped = req.generateContentRequest
+    if wrapped is not None:
         if not effective_contents:
-            effective_contents = req.generateContentRequest.contents
+            effective_contents = wrapped.contents
         # generateContentRequest 形态携带的系统提示也计入 token 统计
         # （丢弃会让计数偏小，与 generateContent 实际消耗不一致）。
-        system_instruction = req.generateContentRequest.systemInstruction
+        system_instruction = wrapped.systemInstruction
     if not effective_contents:
         raise HTTPException(
             400, detail={"message": "contents is required", "type": "bad_request"}
@@ -1927,6 +1984,23 @@ async def handle_gemini_count_tokens(
     normalized_req = GeminiGenerateContentRequest(
         contents=effective_contents, systemInstruction=system_instruction
     )
+    if wrapped is not None and _has_named_count_declaration(wrapped):
+        # CountTokens has no declaration slot. Keep existing inline-content
+        # errors first, but do not select an account or send a partial count.
+        try:
+            normalize_gemini_request(normalized_req, clean_model)
+        except ValueError as exc:
+            raise HTTPException(
+                400, detail={"message": str(exc), "type": "bad_request"}
+            ) from exc
+        raise HTTPException(
+            400,
+            detail={
+                "message": "This gateway cannot count generateContentRequest.tools.functionDeclarations. "
+                "Omit the declarations to count only contents and systemInstruction.",
+                "type": "bad_request",
+            },
+        )
 
     count_attempts = max(2, get_max_retries())
     for attempt in range(count_attempts):
@@ -1985,11 +2059,32 @@ async def handle_gemini_count_tokens(
                 400,
                 detail={"message": str(exc), "type": "bad_request"},
             ) from exc
-        except RequestError as exc:
-            clean_msg = clean_upstream_error_message(str(exc))
+        except UsageLimitExceeded as exc:
+            # A bare 429 can also carry an unstructured upstream page in str(exc).
             raise HTTPException(
-                exc.status if exc.status > 0 else 400,
-                detail={"message": clean_msg, "type": "bad_request"},
+                429,
+                detail={
+                    "message": "Upstream CountTokens rate limit reached.",
+                    "type": "rate_limit_exceeded",
+                },
+            ) from exc
+        except (RequestError, TransportError) as exc:
+            if isinstance(exc, RequestError) and not 200 <= exc.status < 400:
+                raise HTTPException(
+                    exc.status if exc.status > 0 else 400,
+                    detail={
+                        "message": clean_upstream_error_message(str(exc)),
+                        "type": "bad_request",
+                    },
+                ) from exc
+            # No count was decoded. Forwarding a 204/304 with a JSON error body
+            # breaks HTTP framing; the exception text may also contain the raw reply.
+            raise HTTPException(
+                502,
+                detail={
+                    "message": "Upstream CountTokens did not return a usable response.",
+                    "type": "upstream_error",
+                },
             ) from exc
         except AistudioError as exc:
             raise HTTPException(

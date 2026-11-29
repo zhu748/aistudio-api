@@ -18,7 +18,6 @@ from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas import (
     GeminiContent,
-    GeminiFunctionCall,
     GeminiFunctionResponse,
     GeminiGenerateContentRequest,
     GeminiGenerationConfig,
@@ -28,11 +27,12 @@ from aistudio_api.api.schemas import (
 )
 from aistudio_api.api.schemas_compat import ClaudeMessagesRequest
 from aistudio_api.application.compat_errors import (
-    _CLAUDE_ERROR_TYPE,
     _CLAUDE_REFUSAL_FINISH,
     _claude_signature,
     _read_claude_signature,
+    claude_error_payload,
 )
+from aistudio_api.application.compat_result_owners import index_call_name, result_part
 from aistudio_api.application.compat_shared import (
     _as_dict,
     _as_int,
@@ -43,6 +43,7 @@ from aistudio_api.application.compat_shared import (
     _dropped_part_reason,
     _frame_candidate,
     _frame_parts,
+    _history_call_part,
     _is_signed_empty_thought,
     _iter_gemini_sse_frames,
     _iter_response_parts,
@@ -72,15 +73,101 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 logger = get_logger("compat.claude")
 
 
+def _claude_document_text(source: dict[str, object]) -> str | None:
+    """Read literal document text without converting block arrays or fetching URLs."""
+    if source.get("type") == "content":
+        content = source.get("content")
+        return content if isinstance(content, str) else None
+    data = source.get("data")
+    if (
+        source.get("type") == "text"
+        and source.get("media_type") == "text/plain"
+        and isinstance(data, str)
+    ):
+        return data
+    return None
+
+
+def _reject_unsupported_user_block(
+    block: object, message_index: int, block_index: int, item_index: int | None = None
+) -> None:
+    if not isinstance(block, dict):
+        return
+    kind = block.get("type")
+    if kind in ("document", "image"):
+        source = _as_dict(block.get("source"))
+        if source.get("type") != "file":
+            return
+        file_id = _as_str(source.get("file_id"))
+        if not file_id or file_id.isspace():
+            return
+    elif kind != "search_result":
+        return
+    path = f"messages[{message_index}].content[{block_index}]"
+    if item_index is not None:
+        path += f".content[{item_index}]"
+    if kind == "search_result":
+        raise ValueError(
+            f"{path}: search_result is not supported; use plain text only if "
+            "source and citation metadata are not needed"
+        )
+    alternative = (
+        "an inline image source with type='base64', data, and the image's "
+        "media_type (for example 'image/png')"
+        if kind == "image"
+        else "an inline PDF (type='base64', media_type='application/pdf', data) "
+        "or a plain-text document (type='text', media_type='text/plain', data)"
+    )
+    raise ValueError(
+        f"{path}.source.file_id is not supported: this gateway cannot resolve "
+        f"Anthropic Files API references; use {alternative}"
+    )
+
+
+def _check_user_blocks(content: list[dict[str, object]], message_index: int) -> None:
+    """Check unsupported inputs in block order without walking opaque data."""
+    for block_index, block in enumerate(content):
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            items = block.get("content")
+            if isinstance(items, list):
+                for item_index, item in enumerate(items):
+                    _reject_unsupported_user_block(
+                        item, message_index, block_index, item_index
+                    )
+        else:
+            _reject_unsupported_user_block(block, message_index, block_index)
+
+
+def _opaque_assistant_history_field(block: dict[str, object]) -> str | None:
+    """Identify imported thought blocks that would otherwise disappear on replay."""
+    kind = block.get("type")
+    if kind == "redacted_thinking":
+        data = _as_str(block.get("data"))
+        if data and not data.isspace():
+            return "redacted_thinking.data"
+    elif kind == "thinking" and block.get("thinking") == "":
+        # Even whitespace is visible content. Only a truly empty block needs
+        # the gateway's own envelope to replay without losing its history.
+        signature = _as_str(block.get("signature"))
+        if (
+            signature
+            and not signature.isspace()
+            and _read_claude_signature(signature) is None
+        ):
+            return "thinking.signature"
+    return None
+
+
 async def _claude_blocks_to_parts(
     content: object,
     *,
-    tool_name_by_id: dict[str, str],
+    tool_name_by_id: dict[str, str | None],
+    is_user_content: bool = False,
 ) -> list[GeminiPart]:
     """Claude content（str 或块数组）→ Gemini parts。
 
     支持 text / thinking / image / document / tool_use / tool_result 块；
-    tool_result 中的图片会展开为紧随其后的独立 inlineData parts。
+    tool_result 中的内联图片及用户返回的 PDF 展开为紧随其后的独立 inlineData parts。
     工具调用无可恢复签名时携带跳过校验的占位值，保留原生结构。
     """
     if isinstance(content, str):
@@ -91,7 +178,9 @@ async def _claude_blocks_to_parts(
         return await _convert_items_concurrently(
             content,
             lambda blocks: _claude_blocks_to_parts(
-                blocks, tool_name_by_id=tool_name_by_id
+                blocks,
+                tool_name_by_id=tool_name_by_id,
+                is_user_content=is_user_content,
             ),
         )
     trace = get_signature_trace()
@@ -140,7 +229,9 @@ async def _claude_blocks_to_parts(
                     parts.append(await _media_part_from_url(url))
         elif block_type == "document":
             source = _as_dict(block.get("source"))
-            if source.get("type") == "base64":
+            if is_user_content and (text := _claude_document_text(source)) is not None:
+                parts.append(GeminiPart(text=text))
+            elif source.get("type") == "base64":
                 part = _claude_base64_part(
                     source, "application/pdf", kind="document media"
                 )
@@ -151,31 +242,25 @@ async def _claude_blocks_to_parts(
                 if url:
                     parts.append(await _media_part_from_url(url))
             elif source.get("type") == "file":
-                # Files API 引用（file_id）不支持：静默丢弃会让客户端误以为
-                # 文档已附上，至少留一条可排查的日志。
-                logger.warning(
-                    "Claude document source type=file（Files API file_id）"
-                    "不被支持，已丢弃该块：file_id=%s",
-                    _as_str(source.get("file_id")) or "(空)",
-                )
+                # Valid user references were rejected in preflight. Never log IDs.
+                logger.warning("Claude document source type=file 不被支持，已丢弃该块")
         elif block_type == "tool_use":
-            name = _as_str(block.get("name")) or "unknown"
+            call_id = _as_str(block.get("id"))
             tool_input = block.get("input")
             sig, sig_source = _read_signature_with_source(block)
-            fc_part = GeminiPart(
-                thoughtSignature=sig,
-                functionCall=GeminiFunctionCall(
-                    name=name,
-                    args=tool_input if tool_input is not None else {},
-                    id=_as_str(block.get("id")) or None,
-                ),
+            parts.append(
+                _history_call_part(
+                    block.get("name"),
+                    tool_input if tool_input is not None else {},
+                    call_id,
+                    sig,
+                    sig_source,
+                    trace,
+                    args_rewritten=tool_input is None,
+                )
             )
-            if trace is not None and sig_source:
-                trace.tag_inbound_source(fc_part, sig_source)
-            parts.append(fc_part)
         elif block_type == "tool_result":
             tool_use_id = _as_str(block.get("tool_use_id"))
-            name = tool_name_by_id.get(tool_use_id, "unknown")
             payload: dict[str, object] = {}
             extra_parts: list[GeminiPart] = []
             result_content = block.get("content")
@@ -188,6 +273,20 @@ async def _claude_blocks_to_parts(
                         continue
                     if item.get("type") == "text":
                         texts.append(_as_str(item.get("text")))
+                    elif item.get("type") == "document" and is_user_content:
+                        source = _as_dict(item.get("source"))
+                        text = _claude_document_text(source)
+                        if text is not None:
+                            texts.append(text)
+                        elif (
+                            source.get("type") == "base64"
+                            and source.get("media_type") == "application/pdf"
+                        ):
+                            part = _claude_base64_part(
+                                source, "application/pdf", kind="tool_result media"
+                            )
+                            if part is not None:
+                                extra_parts.append(part)
                     elif item.get("type") == "image":
                         source = _as_dict(item.get("source"))
                         if source.get("type") == "base64":
@@ -201,10 +300,11 @@ async def _claude_blocks_to_parts(
             if block.get("is_error") is True:
                 payload["is_error"] = True
             parts.append(
-                GeminiPart(
-                    functionResponse=GeminiFunctionResponse(
-                        name=name, response=payload, id=tool_use_id or None
-                    )
+                result_part(
+                    tool_name_by_id,
+                    GeminiFunctionResponse(
+                        name="unknown", response=payload, id=tool_use_id or None
+                    ),
                 )
             )
             parts.extend(extra_parts)
@@ -377,24 +477,41 @@ async def claude_to_gemini_request(
     set_trace_protocol("claude")
     resolved_model = resolve_compat_model(req.model, channel="claude")
     contents: list[GeminiContent] = []
-    tool_name_by_id: dict[str, str] = {}
+    tool_name_by_id: dict[str, str | None] = {}
 
-    # 第一遍：登记 assistant tool_use 的 id → name 映射（tool_result 反查用）
-    for message in req.messages:
-        if message.role.strip().lower() != "assistant":
+    # Validate unsupported user blocks and assistant history before *any* media
+    # fetch or charge. Also index tool_use owners for later tool_result blocks.
+    for message_index, message in enumerate(req.messages):
+        if not isinstance(message.content, list):
             continue
-        for block in message.content if isinstance(message.content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
+        message_role = message.role.strip().lower()
+        if message_role == "user":
+            _check_user_blocks(message.content, message_index)
+            continue
+        if message_role != "assistant":
+            continue
+        for block_index, block in enumerate(message.content):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
                 call_id = _as_str(block.get("id"))
                 name = _as_str(block.get("name"))
-                if call_id and name:
-                    tool_name_by_id[call_id] = name
+                index_call_name(tool_name_by_id, call_id, name)
+            elif field := _opaque_assistant_history_field(block):
+                raise ValueError(
+                    f"messages[{message_index}].content[{block_index}].{field} "
+                    "contains opaque assistant history that cannot be replayed here; "
+                    "continue with the original provider, or supply only the visible "
+                    "transcript if you intend to omit that history"
+                )
 
     for message in req.messages:
-        role = "model" if message.role.strip().lower() == "assistant" else "user"
+        message_role = message.role.strip().lower()
+        role = "model" if message_role == "assistant" else "user"
         parts = await _claude_blocks_to_parts(
             message.content,
             tool_name_by_id=tool_name_by_id,
+            is_user_content=message_role == "user",
         )
         contents.append(GeminiContent(role=role, parts=parts or [GeminiPart(text="")]))
 
@@ -496,10 +613,29 @@ def _inline_output_notice(media_type: str) -> str:
     )
 
 
+def _emit_selected_text_runs(
+    output: list[dict[str, object]], runs: list[list[str]], remaining: int
+) -> None:
+    """Project the stop-selected prefix onto its original source boundaries."""
+    for fragments in runs:
+        if not remaining:
+            break
+        selected: list[str] = []
+        for fragment in fragments:
+            selected.append(fragment[:remaining])
+            remaining -= len(selected[-1])
+            if not remaining:
+                break
+        output.append({"type": "text", "text": "".join(selected)})
+    runs.clear()
+
+
 def build_claude_message(
     response: GeminiGenerateContentResponse,
     requested_model: str,
     stop_sequences: list[str] | None,
+    *,
+    output_config: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Gemini 完整响应 → Claude Message 对象。"""
     finish_reason_raw: str | None = None
@@ -507,27 +643,35 @@ def build_claude_message(
     if candidates:
         finish_reason_raw = candidates[0].finishReason
 
-    # Strings are gateway notices, not generated text subject to stop matching.
-    blocks: list[dict[str, object] | str] = []
+    # Strings are gateway notices. Lists collect consecutive unsigned thought
+    # fragments; join each run once, without copying its prefix on every Part.
+    blocks: list[dict[str, object] | str | list[str]] = []
+    # Anthropic's structured-output parser expects one JSON value per text
+    # block. Mark boundaries in source order, before notices/code become text and
+    # unrepresentable Parts disappear. Never change the generation request.
+    fmt = _as_dict((output_config or {}).get("format"))
+    structured = fmt.get("type") == "json_schema" and isinstance(
+        fmt.get("schema"), dict
+    )
+    boundaries: set[int] = set()
     has_tool_use = False
     trace = get_signature_trace()
     for part in _iter_response_parts(response):
+        start = len(blocks)
         raw_sig = _as_str(getattr(part, "thoughtSignature", None))
         emitted_sig = False
         text = getattr(part, "text", None)
+        is_thought = getattr(part, "thought", None) is True
         if isinstance(text, str):
-            is_thought = getattr(part, "thought", None) is True
             signature = part_payload_signature(part, "text") if is_thought else ""
             if is_thought and (text or _is_signed_empty_thought(text, signature)):
                 # A signed Part must match precisely one output block.
                 previous = blocks[-1] if blocks else None
-                if (
-                    not signature
-                    and isinstance(previous, dict)
-                    and previous.get("type") == "thinking"
-                    and not previous.get("signature")
-                ):
-                    previous["thinking"] = _as_str(previous.get("thinking")) + text
+                if not signature:
+                    if isinstance(previous, list):
+                        previous.append(text)
+                    else:
+                        blocks.append([text])
                 else:
                     blocks.append(
                         {
@@ -536,16 +680,15 @@ def build_claude_message(
                             "signature": _claude_signature(signature),
                         }
                     )
-                    emitted_sig = bool(signature)
+                    emitted_sig = True
             elif not is_thought and text:
                 blocks.append({"type": "text", "text": text})
         inline = getattr(part, "inlineData", None)
         if inline is not None and inline.data:
             blocks.append(_inline_output_notice(inline.mimeType))
-        code = _code_text(
-            getattr(part, "executableCode", None),
-            getattr(part, "codeExecutionResult", None),
-        )
+        executable = getattr(part, "executableCode", None)
+        code_result = getattr(part, "codeExecutionResult", None)
+        code = _code_text(executable, code_result)
         if code:
             blocks.append({"type": "text", "text": code})
         function_call = getattr(part, "functionCall", None)
@@ -569,6 +712,19 @@ def build_claude_message(
                 }
             )
             emitted_sig = bool(signature)
+        if structured and (
+            not isinstance(text, str)
+            or (text == "" and raw_sig)
+            or is_thought
+            or inline is not None
+            or function_call is not None
+            or executable is not None
+            or code_result is not None
+            or getattr(part, "functionResponse", None) is not None
+            or getattr(part, "fileData", None) is not None
+        ):
+            # A compound Part may project to several blocks, or to none.
+            boundaries.update(range(start, len(blocks) + 1))
         if raw_sig and not emitted_sig and trace is not None:
             carrier, reason = _dropped_part_reason(part)
             trace.record_client_out_drop(
@@ -586,16 +742,25 @@ def build_claude_message(
     stops = StopSequenceBuffer(stop_sequences)
     filtered: list[dict[str, object]] = []
     text_block_open = False
+    runs: list[list[str]] = []
+    selected_chars = 0
 
     def flush_pending() -> None:
+        nonlocal selected_chars
         tail = stops.feed("", final=True)
-        if tail:
+        if structured:
+            # A withheld stop prefix can span source boundaries. Count the
+            # surviving characters first; don't move that prefix to the Part
+            # which happened to release it or change which stop matched.
+            _emit_selected_text_runs(filtered, runs, selected_chars + len(tail))
+            selected_chars = 0
+        elif tail:
             if text_block_open:
                 filtered[-1]["text"] = _as_str(filtered[-1].get("text")) + tail
             else:
                 filtered.append({"type": "text", "text": tail})
 
-    for block in blocks:
+    for index, block in enumerate(blocks):
         if stops.hit is not None:
             if isinstance(block, dict) and trace is not None:
                 if block.get("type") == "thinking":
@@ -617,13 +782,24 @@ def build_claude_message(
                             call_name=_as_str(block.get("name")),
                         )
             continue
-        if isinstance(block, str):
+        if isinstance(block, (str, list)):
             flush_pending()
-            filtered.append({"type": "text", "text": block})
+            filtered.append(
+                {"type": "text", "text": block}
+                if isinstance(block, str)
+                else {"type": "thinking", "thinking": "".join(block), "signature": ""}
+            )
             text_block_open = False
         elif block.get("type") == "text":
-            text = stops.feed(_as_str(block.get("text")))
-            if text:
+            source = _as_str(block.get("text"))
+            text = stops.feed(source)
+            if structured:
+                if runs and index not in boundaries:
+                    runs[-1].append(source)
+                else:
+                    runs.append([source])
+                selected_chars += len(text)
+            elif text:
                 filtered.append({**block, "text": text})
                 text_block_open = True
         else:
@@ -695,7 +871,8 @@ class _ClaudeStreamEmitter:
         self.stop_hit: str | None = None
         self.thinking_signature = ""
 
-    def sse(self, event: str, payload: dict[str, object]) -> str:
+    @staticmethod
+    def sse(event: str, payload: dict[str, object]) -> str:
         # separators：SSE 每帧省去 ", " 与 ": " 的空格（约 2-4% 字节/分配）
         return (
             f"event: {event}\ndata: "
@@ -883,28 +1060,25 @@ class _ClaudeStreamEmitter:
         events += self._close_events()
         return events
 
+    @classmethod
+    def error_event(cls, status: int, message: str) -> str:
+        return cls.sse(
+            "error", claude_error_payload(status, message or "Upstream error")
+        )
+
     def error(self, status: int, message: str) -> list[str]:
         self.saw_error = True
-        events = self._close_events()
-        events.append(
-            self.sse(
-                "error",
-                {
-                    "type": "error",
-                    "error": {
-                        "type": _CLAUDE_ERROR_TYPE.get(status, "api_error"),
-                        "message": message or "Upstream error",
-                    },
-                },
-            )
-        )
-        return events
+        return [*self._close_events(), self.error_event(status, message)]
 
     def finish(self) -> list[str]:
         events = self._close_events()
         if self.saw_error:
             return events
         if self.stop_hit is not None and self.finish_reason_raw == "STOP":
+            if self.index == -1:
+                # A stop at offset zero leaves an empty text answer, as in unary.
+                events += self._ensure_block("text")
+                events += self._close_events()
             stop_reason: str = "stop_sequence"
             stop_seq: str | None = self.stop_hit
         else:
@@ -913,6 +1087,15 @@ class _ClaudeStreamEmitter:
                 has_tool_use=self.has_tool_use,
             )
         usage_payload = _claude_usage_payload(_usage_from_gemini(self.usage_frame))
+        if (
+            self.start_usage is not None
+            and self.usage_frame is not None
+            and (_as_int(self.start_usage.get("cachedContentTokenCount")) or 0) > 0
+            and "cache_read_input_tokens" not in usage_payload
+        ):
+            # A missing field leaves the SDK accumulator's initial cache count
+            # intact. Explicit zero clears it when the final meter says no hit.
+            usage_payload["cache_read_input_tokens"] = 0
         events.append(
             self.sse(
                 "message_delta",
@@ -940,15 +1123,13 @@ async def claude_stream_adapter(
     # 确定性关闭内层 SSE 生成器（3.6）：自身异常或客户端断连时立即释放上游连接
     async with _stream_adapter_lifecycle(
         source,
-        lambda message: emitter.error(504, message),
+        # A deadline interrupts delivery. Queued blocks may never have reached
+        # the client, so don't synthesize block stops or signature deltas here.
+        lambda message: [_ClaudeStreamEmitter.error_event(504, message)],
         register_failure,
     ):
-        # 先取首帧再发 message_start：Gemini 首帧一般携带 usageMetadata
-        # （promptTokenCount），据此让 message_start 的 usage 带真实
-        # input_tokens（Anthropic 官方语义；旧版 SDK 不合并 message_delta
-        # 的 input 字段，等 message_start 的客户端会拿到 0 导致上下文
-        # 用量统计失真）。首帧未带计量或流立即结束时退回占位值，终值仍
-        # 由 message_delta usage 覆盖。等待窗口内 SSE 心跳注释保活。
+        # 只取首个可发布帧：本地流若已有输入计量，会附在该帧上；缓冲变体
+        # 则已带终值。无计量时先用占位值，不为 usage 多等一帧。
         frames = _iter_gemini_sse_frames(source)
         first_frame: dict[str, object] | None = None
         pending_error: Exception | None = None
@@ -981,20 +1162,23 @@ async def claude_stream_adapter(
             return
 
         async def _peeked_frames() -> AsyncGenerator[dict[str, object], None]:
+            nonlocal first_frame
             if first_frame is not None:
                 yield first_frame
+                # The consumer has advanced; don't pin this payload until EOF.
+                first_frame = None
             async for frame in frames:
                 yield frame
 
+        source_error: tuple[int, str] | None = None
         try:
             async for frame in _peeked_frames():
                 error_obj = frame.get("error")
                 if isinstance(error_obj, dict):
                     code = _as_int(error_obj.get("code")) or 500
                     message = _as_str(error_obj.get("message")) or "Upstream error"
-                    for event in emitter.error(code, message):
-                        yield event
-                    return
+                    source_error = code, message
+                    break
                 candidate = _frame_candidate(frame)
                 finish = _as_str(candidate.get("finishReason"))
                 if finish:
@@ -1127,15 +1311,19 @@ async def claude_stream_adapter(
             record_result(
                 "error", error=f"Stream conversion failed: {type(exc).__name__}: {exc}"
             )
-            for event in emitter.error(500, f"{type(exc).__name__}: {exc}"):
-                yield event
-            return
+            source_error = 500, f"{type(exc).__name__}: {exc}"
+        # Only ordinary source exhaustion/failure reaches this point. Preserve
+        # the literal tail before closing its block, never on downstream abort.
         tail = stops.feed("", final=True)
         # 收尾冲刷若恰好补完停止序列，同样要同步命中状态（见上方边界冲刷）。
         emitter.stop_hit = stops.hit
         if tail:
             for event in emitter.text_delta(tail):
                 yield event
+        if source_error is not None:
+            for event in emitter.error(*source_error):
+                yield event
+            return
         for event in emitter.finish():
             yield event
         if (trace := get_signature_trace()) is not None:

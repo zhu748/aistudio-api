@@ -37,7 +37,9 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
+from uuid import uuid4
 
+from aistudio_api.infrastructure.request_context import current_request
 from aistudio_api.infrastructure.utils.common import atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -65,6 +67,8 @@ _MAX_RESPONSE_SAMPLE = 65536
 
 # 模型主调用 RPC 名（URL 末段）：成功快照只采集主调用
 _MODEL_RPC_NAME = "GenerateContent"
+# Small and chunked writers both put this field first. Never look inside wire data.
+_EXCHANGE_MARKER = re.compile(rb'\A\s*\{\s*"model_exchange"\s*:\s*"([^"]+)"\s*,')
 
 # 成功快照默认保留条数
 _DEFAULT_KEEP = 10
@@ -221,11 +225,30 @@ def _rpc_name_from_url(url: str) -> str:
     return path.rsplit("/", 1)[-1] if "/" in path else path
 
 
+def begin_model_exchange(url: str) -> str | None:
+    """Mark the actual model POST (even without a response), not preparation/aux RPCs."""
+    ctx = current_request.get()
+    if (
+        ctx is None
+        or ctx.category != "model"
+        or _rpc_name_from_url(url) != _MODEL_RPC_NAME
+    ):
+        return None
+    ctx.last_model_exchange += 1
+    return f"{ctx.request_id}:{ctx.last_model_exchange}"
+
+
+def matches_model_exchange(source: BinaryIO, target: str) -> bool:
+    # Avoid the buffered reader's usual 8 KiB read-ahead just to inspect this tag.
+    prefix = getattr(source, "read1", source.read)(192)
+    source.seek(0)
+    match = _EXCHANGE_MARKER.match(prefix)
+    return match is not None and match[1] == target.encode("ascii")
+
+
 def _context_info() -> tuple[str, str, str]:
     """返回 (request_id, model, account_id)；无请求上下文的后台路径用占位。"""
     try:
-        from aistudio_api.infrastructure.request_context import current_request
-
         context = current_request.get()
         if context is not None and getattr(context, "request_id", None):
             return (
@@ -235,7 +258,8 @@ def _context_info() -> tuple[str, str, str]:
             )
     except Exception:  # pragma: no cover - 防御性：无请求上下文的后台路径
         pass
-    return f"req_bg_{int(time.time() * 1000)}", "", ""
+    # 后台交换没有共享的请求 ID，同一毫秒内的多次采集也应各自留档。
+    return f"req_bg_{int(time.time() * 1000)}_{uuid4().hex}", "", ""
 
 
 def upstream_snapshot_keep() -> int:
@@ -331,6 +355,7 @@ def save_upstream_exchange(
     response_sample: bytes | str,
     response_headers: Mapping[str, str] | None = None,
     response_http_version: str = "",
+    model_exchange: str | None = None,
     elapsed_ms: float | None = None,
     proxy_url: str | None = None,
 ) -> Path | None:
@@ -368,6 +393,11 @@ def save_upstream_exchange(
             "body_bytes": _utf8_len(body),
         }
         snapshot: dict[str, Any] = {
+            **(
+                {"model_exchange": model_exchange}
+                if is_model_rpc and model_exchange is not None
+                else {}
+            ),
             "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "request_id": request_id,
             "kind": "upstream_exchange",

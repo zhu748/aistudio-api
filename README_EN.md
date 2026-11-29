@@ -36,6 +36,7 @@
   - [cURL](#curl)
   - [Python SDK (google-genai)](#python-sdk-google-genai)
   - [Function Calling](#function-calling)
+  - [Multi-turn tool calls](#multi-turn-tool-calls)
 - [Web Management Console](#web-management-console)
 - [Development & Testing](#development--testing)
 - [Credits & Acknowledgments](#credits--acknowledgments)
@@ -283,7 +284,7 @@ The service exposes three protocol entry points — pick whichever your client s
 
 | Protocol | Endpoint | Suitable Clients |
 |---|---|---|
-| **Google Gemini (native)** | `http://localhost:8080` (use `http://localhost:8080/v1beta` if a version prefix is required) | google-genai SDK and any Gemini-protocol client |
+| **Google Gemini (native)** | `http://localhost:8080` (use `http://localhost:8080/v1beta` if a version prefix is required) | Gemini-protocol clients; for the [google-genai Python SDK](#python-sdk-google-genai), set `api_version` to `v1beta` |
 | **OpenAI compatible** | `http://localhost:8080/v1` | NextChat / Cherry Studio / one-api / LobeChat and any client with an "OpenAI" provider |
 | **Anthropic Claude compatible** | `http://localhost:8080` (Claude clients need no `/v1` suffix — the SDK appends it) | Claude Code / Anthropic SDK and any Claude-protocol client |
 
@@ -320,8 +321,13 @@ Open `http://localhost:8080` in your browser to access the Web Console.
 | `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-3.7-flash` | Default text model |
 | `AISTUDIO_TIMEZONE` | string | Auto | Wire protocol timezone (`America/Los_Angeles` by default) |
 | `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump API request/response exchanges to console logs (enabled via `DEBUG=1`) |
-| `AISTUDIO_DUMP_FILE` | bool | `false` | Dump request/response exchanges to individual disk files |
-| `AISTUDIO_DUMP_DIR` | string | `dumps/` | Target directory for dumped exchange files |
+| `AISTUDIO_DUMP_FILE` | bool | `false` | Save client request/response dumps to disk; does not control upstream snapshots |
+| `AISTUDIO_DUMP_DIR` | string | `data/dumps/` | Directory for exchange dumps and upstream snapshots |
+| `AISTUDIO_UPSTREAM_SNAPSHOT_KEEP` | int | `10` | Number of successful upstream model-call snapshots to retain (0–1000). Overrides `logging.upstream_snapshot_keep` in `config.yaml`; leave blank to use the YAML setting |
+
+If you do not need new snapshots of successful upstream model calls, set `AISTUDIO_UPSTREAM_SNAPSHOT_KEEP=0` before accepting requests. Upstream errors may still be saved.
+
+Changing settings, clearing snapshots, or switching directories does not cancel writes already in progress. To remove existing snapshots, pause traffic and let captures finish, then clear snapshots and check the inventory with `GET /api/requests/upstream-snapshots`. The inventory covers only the current directory. Switching directories does not clear the previous one, so check it separately.
 
 ### OpenAI / Claude Compatibility Layer (compat)
 
@@ -413,6 +419,7 @@ curl http://localhost:8080/v1/chat/completions \
 - Enter a Gemini model name in `model` directly; family names like `gpt-4o` are mapped to `compat.openai.default_model` in `config.yaml`;
 - Streaming emits standard `chat.completion.chunk` sequences (including `data: [DONE]`); reasoning chains stream through the `reasoning_content` delta field;
 - Tool calling (`tools` / `tool_choice`), `response_format` (JSON mode), `reasoning_effort`, and image inputs (data URLs or remote URLs) are supported.
+- Imported Chat history preserves a deprecated assistant `function_call` as text if there are no modern `tool_calls`; otherwise only the modern calls are forwarded. A `role: "function"` result without an ID stays text when its name matches a deprecated call in the same assistant turn (including adjacent assistant messages). It is not assigned to a same-name modern call; a matching `tool_call_id` still identifies a modern result.
 - Thinking-effort parameters from all major client ecosystems are accepted and normalized to the upstream thinking level (auto-snapped to the nearest level the model supports). Equivalent forms:
 
 | Parameter shape | Ecosystem | Example |
@@ -454,7 +461,7 @@ curl http://localhost:8080/v1/messages \
 
 ### Python SDK (google-genai)
 
-Using the official `google-genai` Python SDK:
+The official `google-genai` Python SDK [defaults to `v1` in 3.x](https://github.com/googleapis/python-genai/releases/tag/v3.0.0). This gateway serves native Gemini requests at `/v1beta`, so leave the version off the `base_url` and explicitly set `api_version` to `v1beta` in `http_options`:
 
 ```python
 from google import genai
@@ -542,6 +549,21 @@ if response.function_calls:
         print(f"Tool called: {call.name}")
         print(f"Arguments: {call.args}")
 ```
+
+### Multi-turn tool calls
+
+Text is enough for display, not for the next request. Append the full model reply to the existing history in its original order, then append the tool results. Keep call IDs, names, and arguments unchanged, and leave opaque fields such as signatures on the objects that returned them. When streaming, collect the completed message or output items, not just the text deltas.
+
+- **OpenAI Chat (`/v1/chat/completions`):** Append the whole `completion.choices[0].message` to `messages`, including any reasoning fields and every `tool_calls` entry. Keep `extra_content.google.thought_signature` on the call that returned it, if present. Append one `role: "tool"` message per result, with `tool_call_id` set to that call's `id`.
+- **OpenAI Responses (`/v1/responses`):** Extend the existing `input` history with `response.output` (`history.extend(response.output)`), keeping the separate `reasoning`, `message`, and `function_call` items. Then append a `function_call_output` for each call using its `call_id`, not its output item `id`. You can request `"include": ["reasoning.encrypted_content"]`; when returned, `encrypted_content` belongs to its reasoning item. It does not replace a function call's own `extra_content.google.thought_signature`. This gateway does not support `previous_response_id` in place of a full history.
+- **Claude Messages (`/v1/messages`):** Use the whole `message.content` array as the assistant message's content. Keep the block order, each thinking block's `signature`, and the complete `tool_use` blocks. In the following user message, match each `tool_result.tool_use_id` to the original `tool_use.id`.
+- **Native Gemini (`/v1beta`):** Append the selected candidate's full `content` to `contents`, keeping all Parts in order, even empty-text Parts. Leave `thought` and `thoughtSignature` on their original Parts. Then append a user turn with a matching `functionResponse` for each call, using its name and its ID if present. Do not replay just `.text` or `.function_calls`.
+
+**Python SDK streaming with automatic function calling:** In offline tests with Python functions passed as tools, both sync and async `models.generate_content_stream` in `google-genai` 1.68.0 could send only the last parallel call and its result on the next request. If text followed the calls, the SDK could skip that request entirely. Version 3.6.1 completed the same cases and kept both calls.
+
+If you must stay on 1.68.0, use non-streaming `models.generate_content`. If you need streaming, disable automatic function calling, collect every Part of the selected candidate in arrival order, and keep each signature on its original Part. Return the actual tool result for each call, explicitly copying the original call ID if present. Do not substitute a placeholder at the gateway for a signature the client omitted.
+
+If an SDK or middleware filters unknown fields, retain the original response JSON and check the JSON actually sent on the next request. Do not rely on a cache to recover signatures in a fresh session or after rewriting history. Requests with tool calls or results in their history skip anti-truncation injection.
 
 ---
 

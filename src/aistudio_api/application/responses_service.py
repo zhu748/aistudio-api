@@ -21,20 +21,29 @@ import re
 import secrets
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator
+from dataclasses import dataclass
+
+import httpx
 
 from aistudio_api.api.response_models import (
     GeminiGenerateContentResponse,
 )
 from aistudio_api.api.schemas import (
     GeminiContent,
-    GeminiFunctionCall,
     GeminiFunctionResponse,
     GeminiGenerateContentRequest,
     GeminiGenerationConfig,
     GeminiInlineData,
     GeminiPart,
+    GeminiTool,
 )
 from aistudio_api.api.schemas_compat import OpenAIResponsesRequest
+from aistudio_api.application.chat_service import _normalize_gemini_tool_config
+from aistudio_api.application.compat_openai import (
+    _history_refusal,
+    _openai_history_call,
+)
+from aistudio_api.application.compat_result_owners import index_call_name, result_part
 from aistudio_api.application.compat_service import (
     _as_dict,
     _as_int,
@@ -51,8 +60,10 @@ from aistudio_api.application.compat_service import (
     resolve_compat_model,
 )
 from aistudio_api.application.compat_shared import (
+    _DATA_URL_RE,
     _code_text,
     _dropped_part_reason,
+    _has_inline_file_source,
     _is_signed_empty_thought,
     _parse_data_url,
     _read_signature_with_source,
@@ -77,7 +88,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("compat.responses")
 _STANDARD_BASE64 = re.compile(r"[A-Za-z0-9+/]++={0,2}")
-_UNFINISHED_CALL_STATUSES = ("incomplete", "in_progress")
+_UNFINISHED_TOOL_ITEM_STATUSES = ("incomplete", "in_progress")
 
 # Responses reasoning.effort → Gemini reasoningEffort：统一走
 # normalize_reasoning_effort_word（与 chat completions 侧同一套词表，
@@ -125,19 +136,84 @@ def _call_id() -> str:
 # ---------------------------------------------------------------------------
 
 
-async def _parts_from_input_content(content: object) -> list[GeminiPart]:
+def _reject_state_reference(value: object, field: str) -> None:
+    if isinstance(value, str) and value and not value.isspace():
+        raise ValueError(
+            f"{field} is not supported; send the complete conversation as inline input items"
+        )
+
+
+def _has_image_url_source(value: object) -> bool:
+    url = _as_str(value).strip()
+    if url[:8].lower().startswith(("http://", "https://")):
+        # Use the downloader's URL parser, not a DNS lookup or a media client.
+        try:
+            return httpx.URL(url).is_absolute_url
+        except (httpx.InvalidURL, UnicodeError):
+            return False
+    return _DATA_URL_RE.match(url) is not None
+
+
+def _check_user_media(content: object, input_index: int) -> None:
+    """Reject unsupported user media before any message can start media I/O."""
+    if not isinstance(content, list):
+        return
+    for index, part in enumerate(content):
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "input_audio":
+            # The SDK can send this block outside its typed message union.
+            # Reject supplied data without decoding it or validating a format.
+            data = _as_str(_as_dict(part.get("input_audio")).get("data"))
+            if data and not data.isspace():
+                raise ValueError(
+                    f"input[{input_index}].content[{index}].input_audio is not supported; "
+                    "use input_file.file_data with an inline base64 data URL"
+                )
+            continue
+        if kind not in ("input_image", "input_file"):
+            continue
+        field = "file_id"
+        if not _as_str(part.get(field)).strip():
+            if kind != "input_file" or not _as_str(part.get("file_url")).strip():
+                continue
+            field = "file_url"
+
+        # Match the ordinary converters' source shapes without charging the same
+        # inline bytes twice or attempting to resolve either reference.
+        if kind == "input_image":
+            if _has_image_url_source(part.get("image_url")):
+                continue
+            alternative = (
+                "input_image.image_url with an HTTP(S) URL or an inline base64 data URL"
+            )
+        else:
+            if _has_inline_file_source(part.get("file_data")):
+                continue
+            alternative = "input_file.file_data with an inline base64 data URL"
+        raise ValueError(
+            f"input[{input_index}].content[{index}].{field} is not supported for {kind}; use {alternative}"
+        )
+
+
+async def _parts_from_input_content(
+    content: object, *, assistant: bool = False
+) -> list[GeminiPart]:
     """Responses input content（str 或 content part 数组）→ Gemini parts。
 
-    支持 ``input_text`` / ``input_image``（image_url 或 file_id 形态不适用
-    ——本项目无文件存储，仅 URL/data URL）/ ``input_file``（data URL）；
-    其余类型（audio 等）忽略并打日志。
+    支持 ``input_text`` / ``input_image``（image_url: HTTP(S) 或 data URL）
+    / ``input_file``（file_data: data URL）；用户消息中无法解析的文件引用及带数据的
+    ``input_audio`` 已预检；其余不支持的类型忽略并打日志。
     """
     if isinstance(content, str):
         return [GeminiPart(text=content)]
     if not isinstance(content, list):
         return []
     if len(content) > 1 and has_remote_media(content):
-        return await _convert_items_concurrently(content, _parts_from_input_content)
+        return await _convert_items_concurrently(
+            content, lambda items: _parts_from_input_content(items, assistant=assistant)
+        )
     parts: list[GeminiPart] = []
     for item in content:
         if not isinstance(item, dict):
@@ -153,8 +229,10 @@ async def _parts_from_input_content(content: object) -> list[GeminiPart]:
             text = item.get("text")
             if isinstance(text, str):
                 parts.append(GeminiPart(text=text))
+        elif assistant and part_type == "refusal":
+            if explanation := _history_refusal(item.get("refusal")):
+                parts.append(GeminiPart(text=explanation))
         elif part_type == "input_image":
-            # data URL / http(s) URL；remote 回传 file_id 场景无法回源，忽略
             url = _as_str(item.get("image_url")).strip()
             if url:
                 parts.append(await _media_part_from_url(url))
@@ -243,6 +321,25 @@ def _tool_output_payload(
     return {"result": "\n".join(t for t in texts if t)}, media
 
 
+def _check_reasoning_replay(item: dict[str, object], input_index: int) -> None:
+    # An external reasoning_text block is not a summary or a signed Gemini thought.
+    # Leave summaries (including an explicitly signed empty one) on their usual path.
+    if item.get("status") != "completed" or item.get("summary") != []:
+        return
+    content = item.get("content")
+    if not isinstance(content, list):
+        return
+    for index, part in enumerate(content):
+        if not isinstance(part, dict) or part.get("type") != "reasoning_text":
+            continue
+        text = _as_str(part.get("text"))
+        if text and not text.isspace():
+            raise ValueError(
+                f"input[{input_index}].content[{index}].text (reasoning_text) is not supported; "
+                "replay with the original provider, or omit this reasoning item only if you accept losing its content"
+            )
+
+
 def _reasoning_summary_text(item: dict[str, object]) -> str:
     """Responses reasoning item 的 summary 文本拼接（summary_text 条目）。"""
     summary = item.get("summary")
@@ -265,6 +362,157 @@ def _is_explicit_empty_summary(item: dict[str, object]) -> bool:
     return entry.get("type") == "summary_text" and entry.get("text") == ""
 
 
+def _responses_gemini_tools(
+    tools: list[dict[str, object]] | None, choice: str | dict[str, object] | None
+) -> tuple[list[GeminiTool] | None, dict[str, object] | None]:
+    return _openai_tools_to_gemini(tools), _openai_tool_choice_to_config(choice)
+
+
+@dataclass(frozen=True, slots=True)
+class ResponsesToolMetadata:
+    """Public function catalog and effective choice, not a wire-name or execution policy."""
+
+    tools: list[dict[str, object]]
+    choice: str | dict[str, object]
+
+    @classmethod
+    def from_gemini(
+        cls, tools: list[GeminiTool] | None, config: dict[str, object] | None
+    ) -> ResponsesToolMetadata:
+        # Start from the declarations accepted by the request converter, before
+        # wire aliases, schema fallbacks, or model-specific builtins are added.
+        public_tools: list[dict[str, object]] = [
+            {
+                "type": "function",
+                "name": declaration["name"],
+                "description": declaration.get("description"),
+                "parameters": declaration.get("parameters"),
+                # Strict schemas can guide the model but are not enforced.
+                "strict": False if "strict" in declaration else None,
+            }
+            for tool in tools or []
+            for declaration in tool.functionDeclarations or []
+        ]
+        _, disabled, allowed_names = _normalize_gemini_tool_config(config)
+        choice: str | dict[str, object] = "auto"
+        if disabled:
+            choice = "none"
+        elif allowed_names:
+            declared = {tool["name"] for tool in public_tools}
+            selected = [
+                {"type": "function", "name": name}
+                for name in dict.fromkeys(allowed_names)
+                if name in declared
+            ]
+            if selected:
+                # A named/required choice narrows declarations too, but cannot
+                # require even one call on this transport.
+                choice = {"type": "allowed_tools", "mode": "auto", "tools": selected}
+            elif tools is not None:
+                # An explicit catalog had no matches. "auto" would instead
+                # advertise every declared function; an empty allowlist is not
+                # a usable choice. With tools omitted, provider defaults may apply.
+                choice = "none"
+        return cls(public_tools, choice)
+
+    @classmethod
+    def before_conversion(
+        cls,
+        tools: list[dict[str, object]] | None,
+        choice: str | dict[str, object] | None,
+    ) -> ResponsesToolMetadata:
+        """Preparation failed before the normal converter could return any fields."""
+        try:
+            return cls.from_gemini(*_responses_gemini_tools(tools, choice))
+        except (TypeError, ValueError):
+            # For example, a rejected choice must not replace the original
+            # preparation error with a second exception after headers are sent.
+            return cls([], "auto")
+
+
+def preflight_responses_input(
+    req: OpenAIResponsesRequest,
+) -> tuple[dict[str, str | None], set[str], set[str]]:
+    """Check unsupported state/history and index call owners without converting media."""
+    if req.previous_response_id:
+        raise ValueError(
+            "previous_response_id is not supported; send the complete conversation in input"
+        )
+    if isinstance(req.conversation, dict):
+        _reject_state_reference(req.conversation.get("id"), "conversation.id")
+    else:
+        _reject_state_reference(req.conversation, "conversation")
+    prompt_id = _as_str(_as_dict(req.prompt).get("id"))
+    if prompt_id and not prompt_id.isspace():
+        raise ValueError(
+            "prompt.id is not supported; send the rendered template inline using instructions and input"
+        )
+    tool_name_by_call_id: dict[str, str | None] = {}
+
+    # Check unsupported history before converting any earlier media.
+    # Index call ownership in the same pass because a result may precede its call.
+    replayable_call_ids: set[str] = set()
+    unfinished_call_ids: set[str] = set()
+    qualified_call_names: set[str] = set()
+    for index, item in enumerate(req.input if isinstance(req.input, list) else []):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        # The SDK's ItemReference discriminator is optional and nullable.
+        # With no discriminator, match only its exact shape, not IDs on inline items.
+        if item_type == "item_reference" or (
+            item_type is None and "id" in item and item.keys() <= {"id", "type"}
+        ):
+            _reject_state_reference(
+                item.get("id"), f"input[{index}].id (item_reference)"
+            )
+        if (
+            item_type in (None, "message")
+            and _as_str(item.get("role")).strip().lower() == "user"
+        ):
+            _check_user_media(item.get("content"), index)
+        elif item_type == "reasoning":
+            _check_reasoning_replay(item, index)
+        elif item_type == "compaction":
+            # This ciphertext represents earlier conversation, not a Gemini signature.
+            encrypted = _as_str(item.get("encrypted_content"))
+            if encrypted and not encrypted.isspace():
+                raise ValueError(
+                    f"input[{index}].encrypted_content (compaction) is not supported; "
+                    "send the full uncompressed history, or provide a plain-text recap "
+                    "if you accept the loss of detail"
+                )
+        if item_type in ("custom_tool_call", "custom_tool_call_output"):
+            raise ValueError(
+                f"input[{index}].type ({item_type}) is not supported; "
+                "use function_call and function_call_output items or send the call and result as plain text"
+            )
+        if item_type != "function_call":
+            continue
+        call_id = _as_str(item.get("call_id"))
+        if item.get("status") in _UNFINISHED_TOOL_ITEM_STATUSES:
+            if call_id:
+                unfinished_call_ids.add(call_id)
+            continue
+        name = _as_str(item.get("name"))
+        if name and item.get("namespace") not in (None, ""):
+            # Gemini history carries only the bare name of a qualified call.
+            qualified_call_names.add(name)
+        if call_id:
+            replayable_call_ids.add(call_id)
+            index_call_name(tool_name_by_call_id, call_id, name)
+    unfinished_call_ids.difference_update(replayable_call_ids)
+
+    if req.input is None and not req.instructions:
+        raise ValueError("input is required when instructions is empty")
+    if req.background is True:
+        raise ValueError(
+            "background=true is not supported; omit background or set it to false "
+            "to run inline (use stream=true for live output)"
+        )
+    return tool_name_by_call_id, unfinished_call_ids, qualified_call_names
+
+
 @media_session()
 async def responses_to_gemini_request(
     req: OpenAIResponsesRequest,
@@ -272,37 +520,14 @@ async def responses_to_gemini_request(
     """OpenAI Responses 请求 → (Gemini 请求, 解析后的模型名)。"""
     trace = set_trace_protocol("responses")
     resolved_model = resolve_compat_model(req.model, channel="openai")
-    if req.previous_response_id:
-        raise ValueError(
-            "previous_response_id is not supported; send the complete conversation in input"
-        )
+    tool_name_by_call_id, unfinished_call_ids, qualified_call_names = (
+        preflight_responses_input(req)
+    )
     if req.parallel_tool_calls is False:
-        # OpenAI 官方语义是提示而非硬约束；接受+忽略+告警（与 chat
-        # completions 侧同策略）。
+        # 该传输不支持强制串行；兼容层接受并告警（与 Chat Completions 一致）。
         logger.warning("parallel_tool_calls=false 无法在上游强制串行，已忽略该提示")
     contents: list[GeminiContent] = []
     system_texts: list[str] = [req.instructions] if req.instructions else []
-    tool_name_by_call_id: dict[str, str] = {}
-
-    # Index call ownership first because a result may precede its call.
-    replayable_call_ids: set[str] = set()
-    unfinished_call_ids: set[str] = set()
-    for item in req.input if isinstance(req.input, list) else []:
-        if not isinstance(item, dict) or item.get("type") != "function_call":
-            continue
-        call_id = _as_str(item.get("call_id"))
-        if not call_id:
-            continue
-        if item.get("status") in _UNFINISHED_CALL_STATUSES:
-            unfinished_call_ids.add(call_id)
-            continue
-        replayable_call_ids.add(call_id)
-        if name := _as_str(item.get("name")):
-            tool_name_by_call_id[call_id] = name
-    unfinished_call_ids.difference_update(replayable_call_ids)
-
-    if req.input is None and not req.instructions:
-        raise ValueError("input is required when instructions is empty")
 
     if isinstance(req.input, str):
         if req.input:
@@ -323,7 +548,9 @@ async def responses_to_gemini_request(
                     if text:
                         system_texts.append(text)
                     continue
-                parts = await _parts_from_input_content(item.get("content"))
+                parts = await _parts_from_input_content(
+                    item.get("content"), assistant=role == "assistant"
+                )
                 if role == "assistant":
                     contents.append(
                         GeminiContent(
@@ -335,50 +562,52 @@ async def responses_to_gemini_request(
                         GeminiContent(role="user", parts=parts or [GeminiPart(text="")])
                     )
             elif item_type == "function_call":
-                if item.get("status") in _UNFINISHED_CALL_STATUSES:
+                if item.get("status") in _UNFINISHED_TOOL_ITEM_STATUSES:
                     continue
-                name = _as_str(item.get("name")) or "unknown"
                 call_id = _as_str(item.get("call_id"))
-                args = item.get("arguments")
-                parsed_args: object = {}
-                if isinstance(args, str) and args.strip():
-                    try:
-                        parsed_args = json.loads(args)
-                    except json.JSONDecodeError:
-                        parsed_args = {"raw_arguments": args}
-                elif isinstance(args, dict):
-                    parsed_args = args
-                if call_id:
-                    tool_name_by_call_id[call_id] = name
                 sig, sig_source = _read_signature_with_source(item)
-                fc_part = GeminiPart(
-                    thoughtSignature=sig,
-                    functionCall=GeminiFunctionCall(
-                        name=name,
-                        args=parsed_args if isinstance(parsed_args, dict) else {},
-                        id=call_id or None,
-                    ),
+                fc_part = _openai_history_call(
+                    item.get("name"),
+                    item.get("arguments"),
+                    call_id,
+                    sig,
+                    sig_source,
+                    trace,
+                    responses=True,
                 )
-                if trace is not None and sig_source:
-                    trace.tag_inbound_source(fc_part, sig_source)
                 contents.append(GeminiContent(role="model", parts=[fc_part]))
             elif item_type == "function_call_output":
-                call_id = _as_str(item.get("call_id"))
-                if call_id in unfinished_call_ids:
+                raw_call_id = item.get("call_id")
+                call_id = _as_str(raw_call_id)
+                # Even a completed call may have a draft before its final output.
+                if (
+                    call_id in unfinished_call_ids
+                    or item.get("status") in _UNFINISHED_TOOL_ITEM_STATUSES
+                ):
                     continue
-                name = tool_name_by_call_id.get(call_id, "unknown")
                 payload, media = _tool_output_payload(item.get("output"))
+                # A bare name is a hint only for an unqualified, ID-less result.
+                # A malformed ID or namespace is not evidence that it was omitted.
+                result_name = "unknown"
+                if (
+                    raw_call_id in (None, "")
+                    and item.get("namespace") in (None, "")
+                    and (hint := _as_str(item.get("name")))
+                    and hint not in qualified_call_names
+                ):
+                    result_name = hint
                 contents.append(
                     GeminiContent(
                         role="user",
                         parts=[
-                            GeminiPart(
-                                functionResponse=GeminiFunctionResponse(
-                                    name=name,
+                            result_part(
+                                tool_name_by_call_id,
+                                GeminiFunctionResponse(
+                                    name=result_name,
                                     response=payload,
                                     id=call_id or None,
                                     parts=media or None,
-                                )
+                                ),
                             )
                         ],
                     )
@@ -449,6 +678,7 @@ async def responses_to_gemini_request(
             if schema:
                 generation_config["responseSchema"] = schema
 
+    tools, tool_config = _responses_gemini_tools(req.tools, req.tool_choice)
     gemini_req = GeminiGenerateContentRequest(
         contents=contents,
         systemInstruction=(
@@ -458,8 +688,8 @@ async def responses_to_gemini_request(
             if system_texts
             else None
         ),
-        tools=_openai_tools_to_gemini(req.tools),
-        toolConfig=_openai_tool_choice_to_config(req.tool_choice),
+        tools=tools,
+        toolConfig=tool_config,
         generationConfig=(
             GeminiGenerationConfig.model_validate(generation_config)
             if generation_config
@@ -484,7 +714,7 @@ class _ResponsesOutputBuilder:
         self._buffer: list[str] = []
         self._signature = ""
 
-    def _flush(self) -> None:
+    def _flush(self, status: str = "completed") -> None:
         if not self._buffer:
             return
         text = "".join(self._buffer)
@@ -493,6 +723,7 @@ class _ResponsesOutputBuilder:
                 **_signature_extra(self._signature),
                 "id": _item_id("rs"),
                 "type": "reasoning",
+                "status": status,
                 "summary": [{"type": "summary_text", "text": text}],
             }
             if self._include_encrypted_reasoning and self._signature:
@@ -514,6 +745,7 @@ class _ResponsesOutputBuilder:
                     "id": _item_id("msg"),
                     "type": "message",
                     "role": "assistant",
+                    "status": status,
                     "content": [
                         {"type": "output_text", "text": text, "annotations": []}
                     ],
@@ -596,10 +828,9 @@ class _ResponsesOutputBuilder:
             )
 
     def build_output(self, status: str) -> list[dict[str, object]]:
-        self._flush()
-        for item in self.output:
-            if item["type"] == "message":
-                item["status"] = status
+        # Like SSE, a run closed by an item boundary is already completed.
+        # The terminal status applies only to the run still open at the end.
+        self._flush(status)
         return self.output
 
 
@@ -612,6 +843,7 @@ def _base_response(
     usage: dict[str, int] | None,
     incomplete_reason: str | None = None,
     created_at: int | None = None,
+    tool_metadata: ResponsesToolMetadata | None = None,
 ) -> dict[str, object]:
     # tools / tool_choice / parallel_tool_calls 为 openai-python 类型模型
     # 必填字段：流式宽松构造不报错，但 model_validate 严格校验的客户端
@@ -624,8 +856,8 @@ def _base_response(
         "model": requested_model,
         "output": output,
         "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
+        "tool_choice": tool_metadata.choice if tool_metadata is not None else "auto",
+        "tools": tool_metadata.tools if tool_metadata is not None else [],
     }
     if incomplete_reason is not None:
         payload["incomplete_details"] = {"reason": incomplete_reason}
@@ -664,6 +896,7 @@ def build_responses_object(
     requested_model: str,
     *,
     include_encrypted_reasoning: bool = False,
+    tool_metadata: ResponsesToolMetadata | None = None,
 ) -> dict[str, object]:
     """Gemini 完整响应 → Responses ``response`` 对象（非流式）。"""
     finish_reason_raw: str | None = None
@@ -691,6 +924,7 @@ def build_responses_object(
         output=output,
         usage=usage,
         incomplete_reason=incomplete_reason,
+        tool_metadata=tool_metadata,
     )
 
 
@@ -709,10 +943,12 @@ class _ResponsesStreamEmitter:
         delivery: ResponsesStreamDelivery | None = None,
         *,
         include_encrypted_reasoning: bool = False,
+        tool_metadata: ResponsesToolMetadata | None = None,
     ) -> None:
         self.response_id = response_id
         self.requested_model = requested_model
         self.delivery = delivery
+        self.tool_metadata = tool_metadata
         self.include_encrypted_reasoning = include_encrypted_reasoning
         self.created_at = int(time.time())
         self.seq = -1  # 首事件自增后为 0，与 SDK 从 0 递增一致
@@ -722,8 +958,8 @@ class _ResponsesStreamEmitter:
         # 已指向后打开的 item，SDK 流累积器按 index 对账会错位）
         self.reasoning_index: int | None = None
         self.message_index: int | None = None
-        # (index, item) 对，completed 快照按实际打开顺序排序
-        self.item_order: list[tuple[int, dict[str, object]]] = []
+        # Items open serially: output_index is the stable position in this list.
+        self.item_order: list[dict[str, object]] = []
         self.reasoning_item_id: str | None = None
         self.message_item_id: str | None = None
         self.finish_reason_raw: str | None = None
@@ -763,6 +999,7 @@ class _ResponsesStreamEmitter:
             usage=self.usage,
             incomplete_reason=incomplete_reason,
             created_at=self.created_at,
+            tool_metadata=self.tool_metadata,
         )
 
     def created(self) -> str:
@@ -785,15 +1022,12 @@ class _ResponsesStreamEmitter:
         self.reasoning_index = self.output_index
         self.reasoning_item_id = _item_id("rs")
         self.item_order.append(
-            (
-                self.reasoning_index,
-                {
-                    "id": self.reasoning_item_id,
-                    "type": "reasoning",
-                    "status": "in_progress",
-                    "summary": [],
-                },
-            )
+            {
+                "id": self.reasoning_item_id,
+                "type": "reasoning",
+                "status": "in_progress",
+                "summary": [],
+            }
         )
         return [
             self.sse(
@@ -845,16 +1079,13 @@ class _ResponsesStreamEmitter:
         self.message_index = self.output_index
         self.message_item_id = _item_id("msg")
         self.item_order.append(
-            (
-                self.message_index,
-                {
-                    "id": self.message_item_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "in_progress",
-                    "content": [],
-                },
-            )
+            {
+                "id": self.message_item_id,
+                "type": "message",
+                "role": "assistant",
+                "status": "in_progress",
+                "content": [],
+            }
         )
         return [
             self.sse(
@@ -943,7 +1174,7 @@ class _ResponsesStreamEmitter:
                 call_id=call_id,
                 call_name=name,
             )
-        self.item_order.append((fc_index, dict(item)))
+        self.item_order.append(item)
         # The closing frames repeat the entire argument string. Keep the
         # snapshot above, but encode only the frame the HTTP consumer requests.
         # Only the completed argument carrier can expose its signature.
@@ -992,7 +1223,7 @@ class _ResponsesStreamEmitter:
         *,
         stage: PartStage = PartStage.OPEN,
     ) -> Iterator[str]:
-        if self.reasoning_item_id is None:
+        if self.reasoning_item_id is None or self.reasoning_index is None:
             return
         # Release the fragments but retain the joined value for timeout recovery.
         self._reasoning_accumulated[:] = [accumulated]
@@ -1019,7 +1250,7 @@ class _ResponsesStreamEmitter:
                 ),
                 signature=self.thinking_signature,
             )
-        self._replace_order_item(self.reasoning_item_id, final_item)
+        self.item_order[self.reasoning_index] = final_item
         if stage is PartStage.OPEN:
             yield self.sse(
                 "response.reasoning_summary_text.done",
@@ -1052,7 +1283,7 @@ class _ResponsesStreamEmitter:
         *,
         stage: PartStage = PartStage.OPEN,
     ) -> Iterator[str]:
-        if self.message_item_id is None:
+        if self.message_item_id is None or self.message_index is None:
             return
         self._text_accumulated[:] = [accumulated]
         final_item = {
@@ -1064,7 +1295,7 @@ class _ResponsesStreamEmitter:
             if stage is not PartStage.ABSENT
             else [],
         }
-        self._replace_order_item(self.message_item_id, final_item)
+        self.item_order[self.message_index] = final_item
         if stage is PartStage.OPEN:
             yield self.sse(
                 "response.output_text.done",
@@ -1095,13 +1326,6 @@ class _ResponsesStreamEmitter:
             {"output_index": self.message_index, "item": dict(final_item)},
         )
 
-    def _replace_order_item(self, item_id: str, final_item: dict[str, object]) -> None:
-        """把 item_order 中该 item 的占位快照替换为关闭时的完整内容。"""
-        for pos, (index, existing) in enumerate(self.item_order):
-            if existing.get("id") == item_id:
-                self.item_order[pos] = (index, final_item)
-                return
-
     def error(self, message: str, code: int = 500) -> Iterator[str]:
         if self.saw_error:
             return
@@ -1124,9 +1348,7 @@ class _ResponsesStreamEmitter:
             "response.failed",
             {
                 "response": {
-                    **self._response_snapshot(
-                        status="failed", output=self._ordered_output()
-                    ),
+                    **self._response_snapshot(status="failed", output=self.item_order),
                     "error": {
                         "code": response_code,
                         "message": message,
@@ -1158,7 +1380,9 @@ class _ResponsesStreamEmitter:
             return list(self.error(message, code=504))
         if not sent.begin_failure():
             return []
-        emitter = _ResponsesStreamEmitter(self.response_id, self.requested_model)
+        emitter = _ResponsesStreamEmitter(
+            self.response_id, self.requested_model, tool_metadata=self.tool_metadata
+        )
         emitter.created_at = self.created_at
         emitter.seq = sent.sequence
         chunks = [emitter.created()] if sent.sequence == -1 else []
@@ -1167,7 +1391,7 @@ class _ResponsesStreamEmitter:
         index = sent.output_index
         emitter.item_order = self.item_order[: index + 1]
         if index >= 0 and sent.last != b"response.output_item.done":
-            _, item = emitter.item_order[-1]
+            item = emitter.item_order[-1]
             item_id = _as_str(item["id"])
             if item["type"] == "function_call":
                 # No synthetic arguments.done: an unfinished call is not an
@@ -1178,7 +1402,7 @@ class _ResponsesStreamEmitter:
                     "arguments": _as_str(item["arguments"])[: sent.characters],
                 }
                 partial.pop("extra_content", None)
-                emitter.item_order[-1] = (index, partial)
+                emitter.item_order[-1] = partial
                 chunks.append(
                     emitter.sse(
                         "response.output_item.done",
@@ -1201,10 +1425,6 @@ class _ResponsesStreamEmitter:
         chunks.append(emitter._failed(message, 504))
         return chunks
 
-    def _ordered_output(self) -> list[dict[str, object]]:
-        """按实际打开顺序（output_index）产出 items 快照。"""
-        return [item for _, item in sorted(self.item_order, key=lambda pair: pair[0])]
-
     def finish(self) -> Iterator[str]:
         """收束全部打开的 item 并下发终结事件。"""
         if self.saw_error:
@@ -1217,7 +1437,6 @@ class _ResponsesStreamEmitter:
             "".join(self._reasoning_accumulated), final_status
         )
         yield from self._close_message("".join(self._text_accumulated), final_status)
-        output = self._ordered_output()
         event_type = (
             "response.incomplete" if incomplete_reason else "response.completed"
         )
@@ -1226,7 +1445,7 @@ class _ResponsesStreamEmitter:
             {
                 "response": self._response_snapshot(
                     status=final_status,
-                    output=output,
+                    output=self.item_order,
                     incomplete_reason=incomplete_reason,
                 )
             },
@@ -1240,9 +1459,12 @@ def build_responses_preparation_failure(
     *,
     register_failure: Callable[[Callable[[str], list[str]]], None],
     delivery: ResponsesStreamDelivery | None,
+    tool_metadata: ResponsesToolMetadata | None = None,
 ) -> list[str]:
     """Open and fail a Responses stream whose HTTP headers are already sent."""
-    emitter = _ResponsesStreamEmitter(_response_id(), requested_model, delivery)
+    emitter = _ResponsesStreamEmitter(
+        _response_id(), requested_model, delivery, tool_metadata=tool_metadata
+    )
     register_failure(emitter.timeout_error)
     return [emitter.created(), *emitter.error(message, code)]
 
@@ -1254,6 +1476,7 @@ async def responses_stream_adapter(
     register_failure: Callable[[Callable[[str], list[str]]], None] | None = None,
     delivery: ResponsesStreamDelivery | None = None,
     include_encrypted_reasoning: bool = False,
+    tool_metadata: ResponsesToolMetadata | None = None,
 ) -> AsyncGenerator[str, None]:
     """Gemini SSE → OpenAI Responses 语义事件流。"""
     response_id = _response_id()
@@ -1262,6 +1485,7 @@ async def responses_stream_adapter(
         requested_model,
         delivery,
         include_encrypted_reasoning=include_encrypted_reasoning,
+        tool_metadata=tool_metadata,
     )
     async with _stream_adapter_lifecycle(
         source, emitter.timeout_error, register_failure
@@ -1407,8 +1631,10 @@ async def responses_stream_adapter(
 
 
 __all__ = [
+    "ResponsesToolMetadata",
     "build_responses_object",
     "build_responses_preparation_failure",
+    "preflight_responses_input",
     "responses_stream_adapter",
     "responses_to_gemini_request",
 ]

@@ -11,6 +11,11 @@ from aistudio_api.infrastructure.gateway.wire_parser import (
     parse_chunk_usage,
     parse_response_chunk,
 )
+from aistudio_api.infrastructure.gateway.wire_unicode import (
+    INCOMPLETE_SURROGATE_PAIR,
+    is_json_escape,
+    validate_json_surrogates,
+)
 
 XSSI_PREFIX = ")]}'"
 _MAX_JSON_CHUNK_BYTES = 64 * 1024 * 1024
@@ -37,17 +42,13 @@ def _escape_control_char(ch: str) -> str:
     return _CONTROL_ESCAPES.get(ch) or f"\\u{ord(ch):04x}"
 
 
-def _trim_incomplete_unicode_escape(text: str) -> str:
-    """裁掉末尾被切断的 \\uXXXX（不足 4 位十六进制）。"""
-    match = _INCOMPLETE_UNICODE_RE.search(text)
+def _trim_unicode_suffix(text: str, suffix: re.Pattern[str]) -> str:
+    """Trim an unfinished Unicode escape/pair, but not literal backslash text."""
+    # The longest possible suffix is a six-character escape plus five of the next.
+    match = suffix.search(text, max(0, len(text) - 11))
     if not match:
         return text
-    backslashes_before = 0
-    index = match.start() - 1
-    while index >= 0 and text[index] == "\\":
-        backslashes_before += 1
-        index -= 1
-    if backslashes_before % 2 == 1:
+    if not is_json_escape(text, match.start()):
         return text
     return text[: match.start()]
 
@@ -99,7 +100,7 @@ def _close_json_fragment(fragment: str) -> str | None:
         out.pop()
     text = "".join(out)
     if in_string:
-        text = _trim_incomplete_unicode_escape(text)
+        text = _trim_unicode_suffix(text, _INCOMPLETE_UNICODE_RE)
         text += '"'
     text = text.rstrip(_TRAILING_JUNK)
     text += "".join(reversed(closers))
@@ -167,6 +168,7 @@ class IncrementalJSONStreamParser:
         # Scan each input fragment once; join only when a wire chunk closes.
         self._fragments: list[str] = []
         self._chunk_size = 0
+        self._chunk_has_escape = False
         self._preamble = ""
         self.depth: int = 0
         self._containers: list[str] = []
@@ -239,10 +241,12 @@ class IncrementalJSONStreamParser:
             if self.in_string:
                 if ch == '"':
                     self.in_string = False
-                elif pos < size:
-                    pos += 1
                 else:
-                    self.escape = True
+                    self._chunk_has_escape = True
+                    if pos < size:
+                        pos += 1
+                    else:
+                        self.escape = True
             elif ch == '"':
                 self.in_string = True
             elif ch == "[":
@@ -250,6 +254,7 @@ class IncrementalJSONStreamParser:
                 if self.depth == 3:
                     self.chunk_start = 0
                     start = index
+                    self._chunk_has_escape = False
             elif ch == "]":
                 self.depth -= 1
                 if self.depth < 0:
@@ -261,6 +266,10 @@ class IncrementalJSONStreamParser:
                     self._chunk_size = 0
                     self.chunk_start = None
                     start = None
+                    # The structural scanner already noticed any backslash.
+                    # Do not rescan common plain-text / base64 chunks.
+                    if self._chunk_has_escape:
+                        validate_json_surrogates(chunk)
                     # A structurally closed chunk is normally valid JSON, but
                     # a middlebox may inject bare control chars inside strings
                     # (still balanced). _close_json_fragment has the escaping
@@ -280,9 +289,21 @@ class IncrementalJSONStreamParser:
 
     def finish(self) -> Generator[list[object], None, None]:
         """流结束：把缓冲区里最后一个不完整的分块修复后交出去，防止丢字/丢finish/丢usage。"""
+        suffix = ""
+        if self.in_string and self._containers[:3] == ["[", "[", "["]:
+            # The first two arrays wrap the chunk and are not buffered. Only
+            # keep its unfinished string and the bounded stack of inner closers.
+            suffix = '"' + "".join(
+                "]" if opener == "[" else "}"
+                for opener in reversed(self._containers[2:])
+            )
         fragment = ""
         if self.chunk_start is not None:
             fragment = self.buffer[self.chunk_start :]
+            if self.in_string:
+                # Check the physical EOF, before generic repair can trim another
+                # escape or close the string on a lone high surrogate.
+                fragment = _trim_unicode_suffix(fragment, INCOMPLETE_SURROGATE_PAIR)
         self._fragments.clear()
         self._chunk_size = 0
         self._preamble = ""
@@ -294,7 +315,17 @@ class IncrementalJSONStreamParser:
 
         if not fragment.strip():
             return
-        repaired = _repair_truncated_json(fragment)
+        # Generic repair can discard partial elements; check the actual wire
+        # after trimming only an ambiguous pair prefix at the physical EOF.
+        validate_json_surrogates(fragment)
+        # For an ordinary open string, let the JSON decoder consume the joined
+        # fragment instead of rebuilding long text one character at a time.
+        try:
+            repaired = json.loads(fragment + suffix) if suffix else None
+        except ValueError:
+            repaired = None
+        if repaired is None:
+            repaired = _repair_truncated_json(fragment)
         if not isinstance(repaired, list):
             return
         if parse_chunk_usage(repaired):

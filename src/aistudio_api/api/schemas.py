@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Annotated
+
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+)
 
 
 class GeminiInlineData(BaseModel):
     mimeType: str = Field(validation_alias=AliasChoices("mimeType", "mime_type"))
     data: str
     # 2026-11 AI Studio 真机抓包：inlineData wire 槽位 5 携带上传文件名
-    # （[mime, b64, null, null, null, filename]）。Gemini 原生 inlineData 无此
-    # 字段，仅 OpenAI file.filename / Responses input_file.filename 透传时出现。
+    # （[mime, b64, null, null, null, filename]）。普通 inlineData 不映射
+    # displayName；仅 functionResponse 的子附件复用这个上传文件名槽位。
     filename: str | None = Field(
         default=None, validation_alias=AliasChoices("filename", "file_name")
     )
@@ -29,6 +41,37 @@ class GeminiFunctionCall(BaseModel):
         default=None, validation_alias=AliasChoices("args", "arguments")
     )
     id: str | None = None
+    # Set only by a compatibility adapter. A client cannot mark an HTTP
+    # request as exact or supply this provenance through either JSON schema.
+    _compat_args_rewritten: bool = PrivateAttr(default=False)
+    _compat_name_rewritten: bool = PrivateAttr(default=False)
+
+
+def _function_result_part_filename(part: object) -> object:
+    """Map FunctionResponseBlob.displayName without changing the general Blob."""
+    if not isinstance(part, Mapping):
+        return part
+    # Match GeminiPart's alias order, even for an explicitly null inlineData.
+    key = "inlineData" if "inlineData" in part else "inline_data"
+    blob = part.get(key)
+    if not isinstance(blob, Mapping) or "filename" in blob or "file_name" in blob:
+        return part
+    for alias in ("displayName", "display_name"):
+        if alias in blob:
+            return {**part, key: {**blob, "filename": blob[alias]}}
+    return part
+
+
+@dataclass(slots=True)
+class _ChatOwnerHint:
+    # Request-local evidence, not payload. Pydantic compares private attributes
+    # too, so exclude hints from equality as well as the public JSON schema.
+    legacy_name: str | None = field(default=None, compare=False)
+
+
+@dataclass(slots=True)
+class _ResultOwnerHint(_ChatOwnerHint):
+    exact_id_only: bool = field(default=False, compare=False)
 
 
 class GeminiFunctionResponse(BaseModel):
@@ -38,7 +81,11 @@ class GeminiFunctionResponse(BaseModel):
         validation_alias=AliasChoices("response", "content", "output"),
     )
     id: str | None = None
-    parts: list[GeminiPart] | None = None
+    parts: (
+        list[Annotated[GeminiPart, BeforeValidator(_function_result_part_filename)]]
+        | None
+    ) = None
+    _compat_owner: _ResultOwnerHint = PrivateAttr(default_factory=_ResultOwnerHint)
 
 
 class GeminiExecutableCode(BaseModel):
@@ -89,6 +136,7 @@ GeminiFunctionResponse.model_rebuild()
 class GeminiContent(BaseModel):
     role: str | None = None
     parts: list[GeminiPart]
+    _compat_owner: _ChatOwnerHint = PrivateAttr(default_factory=_ChatOwnerHint)
 
 
 class GeminiTool(BaseModel):
@@ -131,6 +179,13 @@ class GeminiTool(BaseModel):
 class GeminiGenerationConfig(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
+    # Validation only. Keep the input uncoerced: legacy placeholders are ignored.
+    candidateCount: object | None = Field(
+        default=None,
+        validation_alias=AliasChoices("candidateCount", "candidate_count"),
+        exclude=True,
+        repr=False,
+    )
     stopSequences: list[str] | None = Field(
         default=None, validation_alias=AliasChoices("stopSequences", "stop_sequences")
     )
@@ -155,6 +210,13 @@ class GeminiGenerationConfig(BaseModel):
     )
     responseSchema: list[object] | dict[str, object] | None = Field(
         default=None, validation_alias=AliasChoices("responseSchema", "response_schema")
+    )
+    # Input only: JSON Schema is not the Gemini Schema encoded by responseSchema.
+    responseJsonSchema: object | None = Field(
+        default=None,
+        validation_alias=AliasChoices("responseJsonSchema", "response_json_schema"),
+        exclude=True,
+        repr=False,
     )
     presencePenalty: float | None = Field(
         default=None,

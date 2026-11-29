@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -13,6 +14,9 @@ import httpx
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.proxy_bridge import resolve_proxy_url_async
 from aistudio_api.infrastructure.safe_media import PublicMediaTransport
+
+# Skip Unicode whitespace, but case-fold only ASCII scheme letters, not the payload.
+_REMOTE_MEDIA_SCHEME = re.compile(r"\s*(?ai:https?://)")
 
 
 @dataclass
@@ -67,9 +71,7 @@ def has_remote_media(blocks: list[object]) -> bool:
         source = block.get("source")
         if isinstance(source, dict) and source.get("type") == "url":
             url = source.get("url")
-        if isinstance(url, str) and url.strip().lower().startswith(
-            ("http://", "https://")
-        ):
+        if isinstance(url, str) and _REMOTE_MEDIA_SCHEME.match(url):
             return True
     return False
 

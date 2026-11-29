@@ -13,7 +13,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import BinaryIO, cast
+from typing import Any, BinaryIO, cast
 from uuid import uuid4
 
 import anyio
@@ -31,6 +31,7 @@ from aistudio_api.infrastructure.request_context import (
     unregister_request,
 )
 from aistudio_api.infrastructure.request_history import request_history
+from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import (
     _mask_json_value,
     _mask_sensitive_value,
@@ -44,6 +45,7 @@ from aistudio_api.infrastructure.utils.redaction import redact_text
 
 logger = get_logger("requests")
 _DOWNSTREAM_DISCONNECT = "Downstream disconnected (client or reverse proxy)"
+_CHAT_DONE = b"data: [DONE]\n\n"
 # 大请求体（>64KB）首个 64KB 前缀内轻量嗅探顶层 "model": "..."，
 # 让提前返回 400/413 的调用仍能在请求历史里看到模型名。
 _MODEL_SNIFF_RE = re.compile(rb'"model"\s*:\s*"([^"\\]{1,256})"')
@@ -122,6 +124,30 @@ def _release_allocator_memory(received_bytes: int, sent_bytes: int) -> None:
         logger.debug("malloc_trim 调用失败，跳过内存归还", exc_info=True)
 
 
+def _is_chat_choice_finish(body: bytes) -> bool:
+    # Our encoder puts finish_reason after delta, then optional usage:null.
+    # Test a fixed-size suffix before decoding: ordinary text/tool chunks end
+    # in a null finish regardless of any lookalike fields inside the delta.
+    if not body.endswith(
+        (b'"}]}\n\n', b'"}],"usage":null}\n\n')
+    ) or not body.startswith(b'data: {"id":'):
+        return False
+    try:
+        frame = json.loads(body[6:])
+    except ValueError:
+        return False
+    choices = frame.get("choices")
+    return (
+        frame.get("object") == "chat.completion.chunk"
+        and isinstance(choices, list)
+        and len(choices) == 1
+        and isinstance(choices[0], dict)
+        and choices[0].get("index") == 0
+        and choices[0].get("finish_reason")
+        in ("stop", "tool_calls", "length", "content_filter")
+    )
+
+
 def _is_terminal_event(path: str, body: bytes) -> bool:
     """Recognize complete terminal frames emitted by our model routes.
 
@@ -132,7 +158,7 @@ def _is_terminal_event(path: str, body: bytes) -> bool:
         # Official Chat clients raise and close on a top-level error without
         # consuming [DONE]. Our encoder places that object first; a nested
         # tool argument or text containing "error" cannot match this prefix.
-        return body == b"data: [DONE]\n\n" or body.startswith(b'data: {"error":{')
+        return body == _CHAT_DONE or body.startswith(b'data: {"error":{')
     if path == "/v1/messages":
         return body.startswith((b"event: message_stop\n", b"event: error\n"))
     if path == "/v1/responses":
@@ -184,6 +210,7 @@ class _ResponseObserver:
     sending: bool = False
     json_payload_sent: bool = False
     stream_terminal_sent: bool = False
+    chat_choice_finished: bool = False
     delivered_outcome: tuple[str, str, str] | None = None
     client_disconnected: bool = False
     is_stream: bool = False
@@ -223,6 +250,26 @@ class _ResponseObserver:
             with contextlib.suppress(OSError):
                 self.request_body_file.close()
             self.request_body_file = None
+
+
+async def _drain_finalizer(
+    future: asyncio.Future[Any],
+) -> asyncio.CancelledError | None:
+    """Join owned teardown work; return host cancellation for the caller to re-raise."""
+    try:
+        await asyncio.shield(future)
+    except asyncio.CancelledError as exc:
+        # Stop outer AnyIO scopes from cancelling every checkpoint, without
+        # forwarding repeated raw Task.cancel() calls to a watcher or DB write.
+        with anyio.CancelScope(shield=True):
+            while not future.done():
+                try:
+                    await asyncio.shield(future)
+                except asyncio.CancelledError:
+                    continue
+            future.result()  # Preserve the finalizer's own exceptions.
+        return exc
+    return None
 
 
 class RequestMiddleware:
@@ -385,10 +432,13 @@ class RequestMiddleware:
                 observer.request_body_complete = not message.get("more_body", False)
                 if model_call and not context.requested_model:
                     if observer.received_bytes <= 65536:
-                        observer.metadata_body.extend(body)
-                        if not message.get("more_body", False):
+                        # Use a complete single chunk directly. A fragmented
+                        # metadata copy is needed only until the final chunk.
+                        if observer.metadata_body or not observer.request_body_complete:
+                            observer.metadata_body.extend(body)
+                        if observer.request_body_complete:
                             try:
-                                metadata = json.loads(observer.metadata_body)
+                                metadata = json.loads(observer.metadata_body or body)
                                 if isinstance(metadata, dict) and isinstance(
                                     metadata.get("model"), str
                                 ):
@@ -398,6 +448,8 @@ class RequestMiddleware:
                                     context.model = context.requested_model
                             except (ValueError, UnicodeDecodeError):
                                 pass
+                            finally:
+                                observer.metadata_body.clear()
                     elif observer.metadata_body:
                         # 超过 64KB 阈值：对已收到的前缀（补当前块前 4KB，
                         # 避免 "model" 键名跨块截断）做一次轻量正则嗅探，
@@ -421,7 +473,15 @@ class RequestMiddleware:
                     observer.request_body_truncated = True
                     observer.request_body.clear()
                     observer.close_request_body_file()
-                    raise HTTPException(413, "Request body exceeds configured limit")
+                    detail = "Request body exceeds configured limit"
+                    if (
+                        scope["method"] == "POST"
+                        and path == "/v1/messages/count_tokens"
+                    ):
+                        # The HTTP middleware stack can wrap the receive exception.
+                        # Preserve its origin on this request, not on client input.
+                        scope["state"]["count_tokens_body_limit_detail"] = detail
+                    raise HTTPException(413, detail)
                 if dump_enabled and (
                     not observer.request_body_truncated
                     or observer.request_body_file is not None
@@ -457,7 +517,6 @@ class RequestMiddleware:
             if message["type"] == "http.response.start":
                 observer.response_started = True
                 observer.status = message["status"]
-                context.status_code = observer.status
                 raw_headers = list(message.get("headers", []))
                 raw_headers = [
                     (k, v) for k, v in raw_headers if k.lower() != b"x-request-id"
@@ -474,14 +533,6 @@ class RequestMiddleware:
             elif message["type"] == "http.response.body":
                 body = message.get("body", b"")
                 observer.sent_bytes += len(body)
-                if body and observer.first_byte_ms is None:
-                    observer.first_byte_ms = (time.perf_counter() - started) * 1000
-                    context.first_byte_ms = observer.first_byte_ms
-                    if model_call:
-                        request_event(
-                            "streaming" if observer.is_stream else "response",
-                            "首个响应数据已发送",
-                        )
                 if (
                     dump_enabled
                     and not observer.is_stream
@@ -510,13 +561,30 @@ class RequestMiddleware:
             else:
                 await send(message)
             observer.sending = False
-            if message["type"] == "http.response.body":
+            if message["type"] == "http.response.start":
+                # History reports only headers accepted by the outer ASGI send.
+                context.status_code = message["status"]
+            elif message["type"] == "http.response.body":
+                body = message.get("body", b"")
+                # Count any accepted bytes, including keepalives, but not a
+                # blocked or rejected write. Model content timing is separate.
+                if body and observer.first_byte_ms is None:
+                    observer.first_byte_ms = (time.perf_counter() - started) * 1000
+                    context.first_byte_ms = observer.first_byte_ms
+                    if model_call:
+                        request_event(
+                            "streaming" if observer.is_stream else "response",
+                            "首个响应数据已发送",
+                        )
                 if not message.get("more_body", False):
                     observer.completed = True
                 if observer.is_stream:
-                    body = message.get("body", b"")
                     if _is_terminal_event(path, body):
                         observer.stream_terminal_sent = True
+                    elif path == "/v1/chat/completions" and _is_chat_choice_finish(
+                        body
+                    ):
+                        observer.chat_choice_finished = True
                     if responses_call and body.startswith(b"event: response."):
                         # Internal ASGI channels may run ahead. Commit protocol
                         # progress only after the outer transport accepted it.
@@ -626,6 +694,19 @@ class RequestMiddleware:
                 context.result = "cancelled"
                 context.error = "Request timeout interrupted downstream send"
                 raise OSError(context.error) from None
+            if observer.chat_choice_finished:
+                # The SDK already finalized the choice. Only its sentinel
+                # remains mandatory; do not manufacture usage or revoke the
+                # delivered finish with a new error/choice.
+                try:
+                    await observed_send(
+                        {"type": "http.response.body", "body": _CHAT_DONE}
+                    )
+                except (OSError, ClientDisconnect):
+                    context.result = "cancelled"
+                    context.error = context.error or _DOWNSTREAM_DISCONNECT
+                    raise
+                return
             context.result, context.error = "timeout", "Request exceeded total timeout"
             if not observer.response_started:
                 await reply(504, context.error)
@@ -680,10 +761,12 @@ class RequestMiddleware:
             if admitted:
                 self.active -= 1
             try:
+                cancelled = None
                 if disconnect_watch is not None:
                     disconnect_watch.cancel()
-                    with anyio.CancelScope(shield=True):
-                        await asyncio.gather(disconnect_watch, return_exceptions=True)
+                    cancelled = await _drain_finalizer(
+                        asyncio.gather(disconnect_watch, return_exceptions=True)
+                    )
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 if observer.client_disconnected:
                     # Account/quota bookkeeping in generator teardown may
@@ -728,12 +811,18 @@ class RequestMiddleware:
                         f"调用结束 · {context.result}"
                         + (f" · {context.error}" if context.error else ""),
                     )
+                    # Interrupted streams can bypass the adapter's final trace log.
+                    # Persist what was observed without reporting a successful finish.
+                    if (
+                        settings.request_history
+                        and (trace := get_signature_trace()) is not None
+                    ):
+                        trace.sync(context)
                     record = {
                         **request_snapshot(context),
                         "started_at": started_at,
                         "method": scope["method"],
                         "path": redact_text(path),
-                        "status_code": observer.status,
                         "is_stream": observer.is_stream,
                         "elapsed_ms": round(elapsed_ms, 2),
                         "finished_at": time.time(),
@@ -758,20 +847,21 @@ class RequestMiddleware:
                             dump_enabled,
                         )
                     )
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        await task
-                        raise
+                    persist_cancel = await _drain_finalizer(task)
+                    cancelled = cancelled or persist_cancel
+                if cancelled is not None:
+                    raise cancelled
             finally:
                 observer.close_request_body_file()
                 if model_call and admitted:
                     unregister_request(context.request_id)
-                if responses_call:
-                    # After the final send and cleanup, an idle HTTP connection
-                    # can still hold this scope. Don't let its callbacks pin the
-                    # Responses emitter and its accumulated output.
+                if model_call:
+                    # Idle connections retain the last scope. Release gateway
+                    # callbacks after timeout replies and history have finished
+                    # so they no longer pin the parsed request or stream output.
+                    scope["state"].pop("json_keepalive_failure", None)
                     scope["state"].pop("stream_failure", None)
+                if responses_call:
                     scope["state"].pop("responses_accept_event", None)
                 if model_call and admitted:
                     # 大请求收尾后归还 glibc 堆碎片（小内存容器 RSS 高水位

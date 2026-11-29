@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from functools import partial
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import AfterValidator, ValidatorFunctionWrapHandler, WrapValidator
 
 from aistudio_api.api.keepalive import keepalive_response
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
@@ -31,6 +34,149 @@ _TRUTHY = frozenset({"1", "true", "yes", "on", "y", "t"})
 _FALSY = frozenset({"0", "false", "no", "off", "n", "f"})
 # 日志注入防护（L6）：model_path 来自 URL，未过滤时控制字符可注入伪造日志行
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+# @google/genai uses Node's process.version here, but sends gl-node/web in browsers.
+_NODE_RUNTIME_RE = re.compile(r"gl-node/v[0-9]+\.[0-9]+\.[0-9]+(?:[-+].+)?")
+
+
+_VIDEO_SETTINGS = ("startOffset", "start_offset", "endOffset", "end_offset", "fps")
+_RESOLUTION_SETTINGS = ("level", "numTokens", "num_tokens")
+_PART_MEDIA_SETTINGS = (
+    ("videoMetadata", _VIDEO_SETTINGS),
+    ("video_metadata", _VIDEO_SETTINGS),
+    ("mediaResolution", _RESOLUTION_SETTINGS),
+    ("media_resolution", _RESOLUTION_SETTINGS),
+)
+
+
+def _check_content_media(content: object, path: str, turn: int | None = None) -> None:
+    if not isinstance(content, dict) or not isinstance(
+        parts := content.get("parts"), list
+    ):
+        return
+    for index, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        for name, fields in _PART_MEDIA_SETTINGS:
+            options = part.get(name)
+            if not isinstance(options, dict):
+                continue
+            for field in fields:
+                value = options.get(field)
+                if isinstance(value, str):
+                    value = value.strip()
+                    if not value:
+                        continue
+                elif isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                if field == "level" and value in (
+                    0,
+                    "0",
+                    "MEDIA_RESOLUTION_UNSPECIFIED",
+                ):
+                    continue
+                # Report only the field path, never the Part's media or user data.
+                location = path if turn is None else f"{path}[{turn}]"
+                raise HTTPException(
+                    400,
+                    detail=f"{location}.parts[{index}].{name}.{field} is not supported on a Gemini Part",
+                )
+
+
+def _validate_native_body(
+    body: object, validate: ValidatorFunctionWrapHandler, *, count: bool = False
+) -> object:
+    """Check unsupported native fields at their protocol-defined locations."""
+    if not isinstance(body, dict):
+        return validate(body)
+    contents = body.get("contents")
+    contents_path = "contents"
+    generation = body
+    prefix = ""
+    wrapper = None
+    if count:
+        # Count consumes top-level contents if present, otherwise the wrapped
+        # contents, plus the wrapped system instruction in either case.
+        wrapper = (
+            "generateContentRequest"
+            if "generateContentRequest" in body
+            else "generate_content_request"
+        )
+        generation = body.get(wrapper)
+        prefix = f"{wrapper}."
+        if not contents and isinstance(generation, dict):
+            contents = generation.get("contents")
+            contents_path = prefix + "contents"
+    if isinstance(contents, list):
+        for i, content in enumerate(contents):
+            _check_content_media(content, contents_path, i)
+    if isinstance(generation, dict):
+        key = (
+            "systemInstruction"
+            if "systemInstruction" in generation
+            else "system_instruction"
+        )
+        _check_content_media(generation.get(key), prefix + key)
+        key = "cachedContent" if "cachedContent" in generation else "cached_content"
+        ref = generation.get(key)
+        if isinstance(ref, str) and ref.strip():
+            # Preserve existing body/schema errors without exposing a resource
+            # name when Pydantic includes the enclosing input in such an error.
+            inline = {
+                k: v
+                for k, v in generation.items()
+                if k not in ("cachedContent", "cached_content")
+            }
+            validate({**body, wrapper: inline} if wrapper else inline)
+            raise HTTPException(
+                400,
+                f"{prefix}{key} is not supported: the proxy cannot load stored "
+                "prompt context. Send the history in contents and any system instruction in "
+                "systemInstruction inline instead",
+            )
+    return validate(body)
+
+
+def _check_native_response_schema(
+    req: GeminiGenerateContentRequest,
+) -> GeminiGenerateContentRequest:
+    # Count ignores generation settings. Only generation needs to reject an
+    # unrepresentable JSON Schema, and only when no primary wire schema wins.
+    config = req.generationConfig
+    if (
+        config is not None
+        and config.responseSchema is None
+        and isinstance(config.responseJsonSchema, (dict, bool))
+    ):
+        raise HTTPException(
+            400,
+            "generationConfig.responseJsonSchema is not supported; "
+            "use responseSchema for a Gemini Schema",
+        )
+    return req
+
+
+def _check_native_candidate_count(
+    req: GeminiGenerateContentRequest,
+) -> GeminiGenerateContentRequest:
+    config = req.generationConfig
+    count = config.candidateCount if config is not None else None
+    if type(count) is int and count > 1:
+        raise HTTPException(
+            400, "generationConfig.candidateCount: this proxy supports only 1 candidate"
+        )
+    return req
+
+
+_NativeGenerate = Annotated[
+    GeminiGenerateContentRequest,
+    AfterValidator(_check_native_response_schema),
+    WrapValidator(_validate_native_body),
+    # Outside the wrapper so earlier media, schema and cached-content errors win.
+    AfterValidator(_check_native_candidate_count),
+]
+_NativeCount = Annotated[
+    GeminiCountTokensRequest, WrapValidator(partial(_validate_native_body, count=True))
+]
 
 
 def _sanitize_model_path(model_path: str) -> str:
@@ -52,13 +198,16 @@ def _parse_anti_truncation_header(request: Request) -> bool | None:
     return None
 
 
-def _uses_python_genai_sdk(request: Request) -> bool:
-    # google-genai's chat accumulator requires real candidate Parts in every
-    # chunk. Use its standard telemetry labels, only for the HTTP response.
+def _needs_sdk_terminal_part(request: Request) -> bool:
+    # The Python and JavaScript GenAI chat SDKs drop a turn with an empty final
+    # candidate. Require both SDK and runtime labels in the same header.
     for name in ("x-goog-api-client", "user-agent"):
         labels = request.headers.get(name, "").lower().split()
         if any(label.startswith("google-genai-sdk/") for label in labels) and any(
-            label.startswith("gl-python/") for label in labels
+            label.startswith("gl-python/")
+            or _NODE_RUNTIME_RE.fullmatch(label)
+            or label == "gl-node/web"
+            for label in labels
         ):
             return True
     return False
@@ -70,7 +219,7 @@ def _uses_python_genai_sdk(request: Request) -> bool:
 )
 async def generate_content(
     model_path: str,
-    req: GeminiGenerateContentRequest,
+    req: _NativeGenerate,
     http_request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
@@ -102,7 +251,7 @@ async def generate_content(
 @router.post("/v1beta/{model_path:path}:countTokens")
 async def count_tokens(
     model_path: str,
-    req: GeminiCountTokensRequest,
+    req: _NativeCount,
     client: AIStudioClient = Depends(get_client),
 ):
     """Gemini 协议 ``models.countTokens``：转发到上游真实 CountTokens 端点。
@@ -118,7 +267,7 @@ async def count_tokens(
 @router.post("/v1beta/{model_path:path}:streamGenerateContent")
 async def stream_generate_content(
     model_path: str,
-    req: GeminiGenerateContentRequest,
+    req: _NativeGenerate,
     http_request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
@@ -131,6 +280,6 @@ async def stream_generate_content(
         client,
         stream=True,
         anti_truncation=_parse_anti_truncation_header(http_request),
-        sdk_terminal=_uses_python_genai_sdk(http_request),
+        sdk_terminal=_needs_sdk_terminal_part(http_request),
         migrate_history=True,
     )

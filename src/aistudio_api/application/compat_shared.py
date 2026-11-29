@@ -30,9 +30,10 @@ from typing import cast
 import httpx
 
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
-from aistudio_api.api.schemas import GeminiInlineData, GeminiPart
+from aistudio_api.api.schemas import GeminiFunctionCall, GeminiInlineData, GeminiPart
 from aistudio_api.application.anti_truncation import _close_stream_quietly
 from aistudio_api.application.media_session import (
+    MediaSession,
     current_media,
     media_session,
 )
@@ -47,6 +48,7 @@ from aistudio_api.domain.tool_signatures import (
     valid_thought_signature,
 )
 from aistudio_api.infrastructure.gateway.model_defaults import get_compat_settings
+from aistudio_api.infrastructure.signature_trace import ThoughtSignatureTrace
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("compat.shared")
@@ -100,7 +102,7 @@ _MAGIC_SNIFFERS: tuple[tuple[bytes, str], ...] = (
 # RFC 3986：scheme 大小写不敏感（"DATA:image/png;base64,..." 同样合法）；
 # 参数允许带引号（;name="x";base64,...）。
 _DATA_URL_RE = re.compile(
-    r"^data:(?P<mime>[\w.+-]+/[\w.+-]+)?(?:;[\w=-]+|;\"[^\"]*\")*;base64,(?P<data>.+)$",
+    r"^data:(?P<mime>[\w.+-]+/[\w.+-]+)?(?:;[\w.=-]+|;\"[^\"]*\")*;base64,(?P<data>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -111,6 +113,46 @@ def _as_dict(value: object) -> dict[str, object]:
 
 def _as_str(value: object) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _history_call_part(
+    raw_name: object,
+    args: object,
+    call_id: str,
+    signature: str | None,
+    source: str,
+    trace: ThoughtSignatureTrace | None,
+    *,
+    args_rewritten: bool,
+) -> GeminiPart:
+    """A compatibility display fallback is not the original call's state owner."""
+    name = _as_str(raw_name)
+    call = GeminiFunctionCall(name=name or "unknown", args=args, id=call_id or None)
+    if args_rewritten:
+        call._compat_args_rewritten = True
+    if not name:
+        call._compat_name_rewritten = True
+    if (
+        (args_rewritten or not name)
+        and signature
+        and signature != SKIP_THOUGHT_SIGNATURE
+    ):
+        if trace is not None:
+            trace.record_client_drop(
+                carrier="function_call",
+                raw_signature=signature,
+                source=source,
+                call_id=call_id,
+                call_name=call.name,
+                note="rewritten_call_arguments"
+                if args_rewritten
+                else "rewritten_call_name",
+            )
+        signature = None
+    part = GeminiPart(functionCall=call, thoughtSignature=signature)
+    if trace is not None and signature and source:
+        trace.tag_inbound_source(part, source)
+    return part
 
 
 # 远程媒体（http/https 下载）的分批并发上限：与媒体会话 semaphore 共同约束
@@ -152,13 +194,27 @@ async def _convert_items_concurrently(
     return parts
 
 
+def _has_data_url_scheme(value: str) -> bool:
+    # The scheme is case-insensitive; leave the potentially large payload alone.
+    return value[:5].lower() == "data:"
+
+
+def _has_inline_file_source(file_data: object) -> bool:
+    """Match the ordinary file converter's source shape without charging media."""
+    return (
+        isinstance(file_data, str)
+        and _has_data_url_scheme(file_data)
+        and _DATA_URL_RE.match(file_data.strip()) is not None
+    )
+
+
 def _file_block_to_part(file_data: str, filename: object) -> GeminiPart | None:
     """OpenAI ``file`` / Responses ``input_file`` 的 data URL → inlineData part。
 
     filename 透传到 wire inlineData 槽位 5（2026-11 AI Studio 真机抓包
     形态），空串视为未提供；非 data URL 形态返回 None（忽略）。
     """
-    if not file_data.startswith("data:"):
+    if not _has_data_url_scheme(file_data):
         return None
     parsed = _parse_data_url(file_data)
     if parsed is None:
@@ -357,6 +413,21 @@ def _parse_data_url(url: str) -> tuple[str, str] | None:
     return mime, data
 
 
+async def _read_remote_media_body(
+    response: httpx.Response, session: MediaSession
+) -> bytes:
+    """Release transport chunks before base64 conversion of the joined body."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > _MAX_MEDIA_BYTES:
+            raise ValueError("Remote media exceeds configured size limit")
+        session.account_bytes(len(chunk))
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _fetch_remote_media(url: str) -> tuple[str, str]:
     """下载远程媒体 → (mime, base64 data)；失败抛 ValueError。"""
     if not url.lower().startswith(("http://", "https://")):
@@ -374,15 +445,7 @@ async def _fetch_remote_media(url: str) -> tuple[str, str]:
             (await session.get_client()).stream("GET", url) as response,
         ):
             response.raise_for_status()
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > _MAX_MEDIA_BYTES:
-                    raise ValueError("Remote media exceeds configured size limit")
-                session.account_bytes(len(chunk))
-                chunks.append(chunk)
-            raw = b"".join(chunks)
+            raw = await _read_remote_media_body(response, session)
             mime = (response.headers.get("content-type") or "").split(";")[0].strip()
     except httpx.HTTPError as exc:
         raise ValueError(f"Failed to download media from {url[:128]}: {exc}") from exc
@@ -392,7 +455,9 @@ async def _fetch_remote_media(url: str) -> tuple[str, str]:
         )
     if not mime or mime == "application/octet-stream":
         mime = _sniff_mime(raw) or "image/jpeg"
-    return mime, base64.b64encode(raw).decode("ascii")
+    encoded = base64.b64encode(raw)
+    del raw  # The ASCII text should not overlap the decoded media body.
+    return mime, encoded.decode("ascii")
 
 
 async def _media_part_from_url(url: str) -> GeminiPart:
@@ -596,6 +661,16 @@ def _frame_parts(candidate: dict[str, object]) -> list[dict[str, object]]:
     parts: list[dict[str, object]] = []
     for part in raw:
         if not isinstance(part, dict):
+            continue
+        # At most text needs presenting; keep the original Part and its metadata.
+        # Test presence, not truthiness: even null payloads can affect splitting.
+        if (
+            "inlineData" not in part
+            and "functionCall" not in part
+            and "executableCode" not in part
+            and "codeExecutionResult" not in part
+        ):
+            parts.append(part)
             continue
         code = _code_text(part.get("executableCode"), part.get("codeExecutionResult"))
         payloads = [

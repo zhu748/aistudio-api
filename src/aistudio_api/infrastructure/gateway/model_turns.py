@@ -407,9 +407,10 @@ def _echoed_call_ids_match(
 
 def _fill_missing_calls(
     contents: list[AistudioContent], signatures: Iterator[str | None]
-) -> list[AistudioContent]:
-    """Omissions can be filled without changing an explicitly echoed owner."""
+) -> tuple[list[AistudioContent], int]:
+    """Return the contents and the number of missing call signatures filled."""
     result: list[AistudioContent] = []
+    fills = 0
     for content in contents:
         updated: list[AistudioPart] | None = None
         for index, part in enumerate(content.parts):
@@ -420,10 +421,11 @@ def _fill_missing_calls(
                 if updated is None:
                     updated = list(content.parts)
                 updated[index] = replace(part, thought_signature=signature)
+                fills += 1
         result.append(
             replace(content, parts=updated) if updated is not None else content
         )
-    return result
+    return result, fills
 
 
 def _migrate_external_signatures(
@@ -652,11 +654,39 @@ class ModelTurnHistory:
             entry = None
             if model:
                 model_turn_index += 1
+                token = None
+                rewritten = next(
+                    (
+                        p
+                        for p in parts
+                        if p._compat_args_rewritten or p._compat_name_rewritten
+                    ),
+                    None,
+                )
+                if rewritten is not None:
+                    # Fallback names and arguments can equal genuine observed
+                    # values. Neither a whole-turn capture nor a cold cohort
+                    # proves this occurrence or its descendants.
+                    # Keep this request's original sibling owners untouched.
+                    if trace is not None:
+                        trace.record_replay_turn(
+                            turn_index=model_turn_index,
+                            action="conflict",
+                            reason=(
+                                "rewritten_call_arguments"
+                                if rewritten._compat_args_rewritten
+                                else "rewritten_call_name"
+                            ),
+                            fc_count=owners.count if owners is not None else 0,
+                        )
+                    restored.extend(contents[start:end])
+                    compatible = False
+                    start = end
+                    continue
                 with self._lock:
                     entry = self._entries.get((scope, previous))
                     if entry is not None:
                         self._entries.move_to_end((scope, previous))
-                token = None
             if entry is not None:
                 if migration is not None and not migration.retrying:
                     # Changing a preceding turn would invalidate this proof's prefix.
@@ -752,18 +782,12 @@ class ModelTurnHistory:
                     if migration is not None and not migration.retrying:
                         migration.candidates.clear()
                     if proof is not None and _verified_cohort(parts, owners, proof):
-                        restored.extend(
-                            _fill_missing_calls(
-                                contents[start:end], iter(proof.signatures)
-                            )
+                        filled, restored_sigs = _fill_missing_calls(
+                            contents[start:end], iter(proof.signatures)
                         )
+                        restored.extend(filled)
                         previous = _with_observed_turn(previous, proof.state, owners)
                         if trace is not None:
-                            restored_sigs = sum(
-                                1
-                                for sig in proof.signatures
-                                if sig and sig != SKIP_THOUGHT_SIGNATURE
-                            )
                             trace.record_replay_turn(
                                 turn_index=model_turn_index,
                                 action="cold_hit",
@@ -875,12 +899,10 @@ class ModelTurnHistory:
                         # signature at all (client echoed a thought signature but
                         # stripped the tool signature). Sibling calls keep the
                         # exact shape the client sent, as observed turns do. The
-                        # turn is bound into the prefix together with the exact
-                        # signatures the client echoed: later turns stay
-                        # lookup-able/cacheable (a restart no longer freezes the
-                        # session until compaction), while a different signature
-                        # under the same visible text still cannot unlock
-                        # anything.
+                        # exact echoed signatures and thought text both belong
+                        # in the prefix for subsequent turns. The old key
+                        # omitted thought text, so even a turn with no thoughts
+                        # must use the new key rather than consult the old one.
                         fc_parts = [
                             part for part in parts if part.function_call is not None
                         ]
@@ -888,21 +910,20 @@ class ModelTurnHistory:
                             bool(fc_parts) and not fc_parts[0].thought_signature
                         )
                         if lead_unsigned:
-                            restored.extend(
-                                _fill_missing_calls(
-                                    contents[start:end],
-                                    iter(
-                                        [SKIP_THOUGHT_SIGNATURE]
-                                        + [None] * (len(fc_parts) - 1)
-                                    ),
-                                )
+                            filled, _ = _fill_missing_calls(
+                                contents[start:end],
+                                iter(
+                                    [SKIP_THOUGHT_SIGNATURE]
+                                    + [None] * (len(fc_parts) - 1)
+                                ),
                             )
+                            restored.extend(filled)
                         else:
                             restored.extend(contents[start:end])
                         previous = _hash(
                             [
                                 previous,
-                                "unobserved",
+                                "explicit_sig_unobserved_v2",
                                 calls,
                                 [
                                     part.thought_signature
@@ -910,6 +931,7 @@ class ModelTurnHistory:
                                     if part.thought_signature
                                     and part.thought_signature != SKIP_THOUGHT_SIGNATURE
                                 ],
+                                _hash("".join(thoughts)) if thoughts else None,
                             ]
                         )
                         if trace is not None:
@@ -939,11 +961,10 @@ class ModelTurnHistory:
                             if part.function_call is not None
                             and not part.thought_signature
                         )
-                        restored.extend(
-                            _fill_missing_calls(
-                                contents[start:end], repeat(SKIP_THOUGHT_SIGNATURE)
-                            )
+                        filled, _ = _fill_missing_calls(
+                            contents[start:end], repeat(SKIP_THOUGHT_SIGNATURE)
                         )
+                        restored.extend(filled)
                         previous = _hash(
                             [previous, "unobserved", calls, _hash("".join(thoughts))]
                         )
@@ -964,11 +985,10 @@ class ModelTurnHistory:
                             if part.function_call is not None
                             and not part.thought_signature
                         )
-                        restored.extend(
-                            _fill_missing_calls(
-                                contents[start:end], repeat(SKIP_THOUGHT_SIGNATURE)
-                            )
+                        filled, _ = _fill_missing_calls(
+                            contents[start:end], repeat(SKIP_THOUGHT_SIGNATURE)
                         )
+                        restored.extend(filled)
                         if calls:
                             previous = _hash([previous, "unobserved", calls])
                         if trace is not None:

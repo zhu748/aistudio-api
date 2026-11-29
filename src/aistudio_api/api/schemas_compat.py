@@ -19,6 +19,9 @@ class OpenAIChatMessage(BaseModel):
     content: str | list[dict[str, object]] | None = None
     name: str | None = None
     tool_calls: list[dict[str, object]] | None = None
+    # Inspect the deprecated assistant history field without rejecting malformed
+    # values that were previously ignored. This is not a generation option.
+    function_call: object | None = None
     tool_call_id: str | None = None
     # —— 思考历史回传（2026-11-25 thought_signature 全面优化）——
     # DeepSeek 风格 ``reasoning_content`` / OpenRouter ``reasoning``（字符串
@@ -33,6 +36,10 @@ class OpenAIChatMessage(BaseModel):
     thoughtSignature: str | None = None
     provider_specific_fields: dict[str, object] | None = None
     reasoning_details: list[dict[str, object]] | None = None
+    # Only nonblank strings carry assistant refusal history; keep other JSON ignored.
+    refusal: object | None = None
+    # Inspect assistant audio references without tightening previously ignored fields.
+    audio: object | None = None
 
 
 class OpenAIChatCompletionRequest(BaseModel):
@@ -102,7 +109,14 @@ class OpenAIResponsesRequest(BaseModel):
     text: dict[str, object] | None = None
     metadata: dict[str, object] | None = None
     store: bool | None = None
+    # Only literal JSON true requests a background job. Do not coerce placeholders.
+    background: object | None = None
     previous_response_id: str | None = None
+    # Reject real conversation references during conversion; malformed optional
+    # placeholders remain ignored as they were before this field was inspected.
+    conversation: object | None = None
+    # Only an object with a nonblank id references a hosted prompt template.
+    prompt: object | None = None
     truncation: str | None = None
     user: str | None = None
     include: list[str] | None = None
@@ -141,3 +155,9 @@ class ClaudeMessagesRequest(BaseModel):
     # 兼容个别网关把它塞进 thinking.effort 的变体（compat_claude 一并归一化）。
     output_config: dict[str, object] | None = None
     metadata: dict[str, object] | None = None
+
+
+class ClaudeMessagesCreateRequest(ClaudeMessagesRequest):
+    # Only generation negotiates server-held history. Previously ignored
+    # placeholders must still pass validation, including null and false.
+    thread: object | None = None

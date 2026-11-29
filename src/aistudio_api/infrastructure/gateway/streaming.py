@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import codecs
 import json
-from collections.abc import AsyncGenerator
+import re
+from collections.abc import AsyncGenerator, Callable
 
 from aistudio_api.domain.errors import (
     RequestError,
     SessionExpiredError,
     TransportError,
     classify_error,
+    classify_generation_error,
+    classify_generation_html_error,
     is_html_payload,
     is_login_redirect_payload,
 )
@@ -19,6 +22,7 @@ from aistudio_api.infrastructure.gateway.session import (
     GatewaySession,
 )
 from aistudio_api.infrastructure.gateway.stream_parser import (
+    XSSI_PREFIX,
     IncrementalJSONStreamParser,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import (
@@ -27,6 +31,7 @@ from aistudio_api.infrastructure.gateway.wire_parser import (
     parse_response_chunk,
 )
 from aistudio_api.infrastructure.gateway.wire_spec import (
+    WIRE_FINAL_FINISH_REASONS,
     WIRE_FINISH_REASON_CONTINUING,
     WIRE_FINISH_REASON_STOP,
 )
@@ -34,6 +39,10 @@ from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("streaming")
+
+# Outer response, batch, then chunk. The incremental parser can also find
+# arrays inside HTML or error envelopes; those are not model stream frames.
+_WIRE_STREAM_START = re.compile(r"\s*\[\s*\[\s*\[")
 
 
 def _summarize_error_body(raw_response: str, limit: int = 500) -> str:
@@ -61,6 +70,7 @@ class StreamingGateway:
         *,
         request: PreparedRequest,
         model: str,
+        on_usage: Callable[[dict[str, object]], None] | None = None,
     ) -> AsyncGenerator[tuple[str, object | None], None]:
         if not request:
             raise ValueError("prepared request is required")
@@ -113,9 +123,11 @@ class StreamingGateway:
             nonlocal latest_usage, latest_finish_reason
             nonlocal latest_response_id, emitted_any_chunk, tool_interrupted
             events: list[tuple[str, object | None]] = []
-            usage = parse_chunk_usage(parsed_chunk)
+            usage = parse_chunk_usage(parsed_chunk, previous=latest_usage)
             if usage:
                 latest_usage = usage
+                if on_usage is not None:
+                    on_usage(usage)
             if (
                 isinstance(parsed_chunk, list)
                 and len(parsed_chunk) > WIRE_RESPONSE_ID_INDEX
@@ -237,6 +249,9 @@ class StreamingGateway:
                         for parsed_chunk in parser.feed(text_payload):
                             for event in emit_parsed_chunk(parsed_chunk):
                                 yield event
+                    # The parser and error collector own any text still needed.
+                    # Don't pin the decoded fragment during the next network read.
+                    del text_payload
         except ValueError as exc:
             raise TransportError(f"Invalid upstream stream: {exc}") from exc
         finally:
@@ -265,23 +280,31 @@ class StreamingGateway:
                 "stream ended before HTTP response status arrived (connection failed)"
             )
         if status_code != 200:
-            detail = _summarize_error_body(raw_response)
             if (
                 status_code in (401, 403, 429)
                 or "[,[" in raw_response
                 or "[null,[" in raw_response
                 or raw_response.lstrip().startswith("[,")
             ):
-                raise classify_error(status_code, raw_response)
-            if detail:
-                raise RequestError(status_code, detail)
-            raise RequestError(status_code, "")
+                raise classify_generation_error(status_code, raw_response)
+            # Unstructured stream failures use their HTTP status, not a guess
+            # about login state or RPC retryability from arbitrary page text.
+            if page := classify_generation_html_error(status_code, raw_response):
+                raise page
+            raise RequestError(status_code, _summarize_error_body(raw_response))
         if not has_received_chunks:
             raise TransportError(
                 "stream ended before any data arrived (connection truncated)"
             )
         if not emitted_any_chunk and head_sample:
-            if is_login_redirect_payload(head_sample):
+            # A closed model frame can terminate without producing a Part.
+            # Its diagnostic text alone is not evidence of a login redirect.
+            if is_login_redirect_payload(head_sample) and (
+                latest_finish_reason not in WIRE_FINAL_FINISH_REASONS
+                or not _WIRE_STREAM_START.match(
+                    head_sample.lstrip().removeprefix(XSSI_PREFIX)
+                )
+            ):
                 raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
             if is_html_payload(head_sample):
                 raise TransportError("upstream returned HTML error page on HTTP 200")

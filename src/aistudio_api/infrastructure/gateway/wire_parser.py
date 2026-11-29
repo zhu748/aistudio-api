@@ -19,6 +19,7 @@ from aistudio_api.infrastructure.gateway.wire_spec import (
     WIRE_FINISH_REASON_STOP,
     PartIndex,
 )
+from aistudio_api.infrastructure.gateway.wire_unicode import validate_json_surrogates
 from aistudio_api.infrastructure.utils.common import extract_outer_json
 
 _ROLE_NAMES = frozenset({"model", "user", "system", "assistant"})
@@ -87,33 +88,91 @@ WIRE_CANDIDATE_FINISH_MESSAGE = 3  # Field 4 finish message string
 WIRE_CANDIDATE_SAFETY_RATINGS = 4  # Field 5 safety ratings array
 
 
-def _looks_like_response_chunk(value: object) -> bool:
-    return isinstance(value, list) and len(value) > 0 and isinstance(value[0], list)
+def _chunk_response_id(row: list[object]) -> str:
+    if len(row) > WIRE_RESPONSE_ID_INDEX:
+        rid = row[WIRE_RESPONSE_ID_INDEX]
+        if isinstance(rid, str):
+            return rid
+    return ""
+
+
+def _has_candidate_envelope(row: list[object]) -> bool:
+    # A candidate-only row can itself look like a singleton batch. The
+    # canonical [parts, role] fixes the level without traversing any Parts.
+    if not row or not isinstance(container := row[0], list):
+        return False
+    if not container:
+        return True
+    if not isinstance(candidate := container[0], list) or not candidate:
+        return False
+    content = candidate[WIRE_CANDIDATE_CONTENT]
+    if isinstance(content, list) and content and isinstance(parts := content[0], list):
+        if len(content) > 1 and isinstance(content[1], str):
+            return True
+        if len(content) == 1:
+            return not parts or (
+                isinstance(part := parts[0], list)
+                and bool(part)
+                and not isinstance(part[0], list)
+            )
+    # A finish-only Candidate can pad its finish message / safety slots.
+    # Do not confuse a chunk's unrelated slot 1 with that finish when it has
+    # a usage array or a response ID of its own.
+    return (
+        content is None
+        and 2 <= len(candidate) <= WIRE_CANDIDATE_SAFETY_RATINGS + 1
+        and type(candidate[WIRE_CANDIDATE_FINISH_REASON]) is int
+        and (len(candidate) == 2 or candidate[WIRE_CHUNK_USAGE_INDEX] is None)
+    )
+
+
+def _usable_chunk(row: list[object]) -> bool:
+    return bool(
+        row
+        and (
+            isinstance(row[0], list)
+            or (row[0] is None and (_chunk_response_id(row) or parse_chunk_usage(row)))
+        )
+    )
 
 
 def _iter_response_chunks(outer: object) -> list[list[object]]:
-    if isinstance(outer, list) and outer:
-        if len(outer) == 1 and isinstance(outer[0], list):
-            inner = outer[0]
-            nested_chunks = [
-                item
-                for item in inner
-                if _looks_like_response_chunk(item) and isinstance(item, list)
-            ]
-            if nested_chunks:
-                return nested_chunks
-        top_level_chunks = [
-            item
-            for item in outer
-            if _looks_like_response_chunk(item) and isinstance(item, list)
-        ]
-        if len(top_level_chunks) > 1:
-            return top_level_chunks
+    if not isinstance(outer, list) or not outer:
+        return []
 
-    if _looks_like_response_chunk(outer) and isinstance(outer, list):
-        return [outer]
+    # Direct row, [row, ...], or [[row, ...]]. A null candidate slot fixes
+    # the row boundary even when its meter is unusable: never search a usage
+    # detail / other positional field for a better-looking nested row.
+    for _depth in range(2):
+        first = outer[0]
+        if first is None:
+            return [outer] if _usable_chunk(outer) else []
+        if _has_candidate_envelope(outer):
+            return [outer]
+        if len(outer) == 1 and isinstance(first, list):
+            outer = first
+            continue
+        break
+    else:
+        return [outer] if _usable_chunk(outer) else []
 
-    return []
+    if (
+        isinstance(first, list)
+        and first
+        and (first[0] is None or _has_candidate_envelope(first))
+        and all(isinstance(item, list) for item in outer)
+    ):
+        return [item for item in outer if _usable_chunk(item)]
+    # Positional fields (including usage) are not sibling metadata rows.
+    # Retain the old tolerance for multiple candidate rows mixed with junk.
+    candidates = [
+        item
+        for item in outer
+        if isinstance(item, list) and item and isinstance(item[0], list)
+    ]
+    if len(candidates) > 1 or (_depth == 1 and candidates):
+        return candidates
+    return [outer] if _usable_chunk(outer) else []
 
 
 def _coerce_int(value: object) -> int | None:
@@ -133,6 +192,14 @@ def _coerce_int(value: object) -> int | None:
 
 
 def parse_response_part(raw_part: object) -> ResponsePart:
+    # Plain text has only its two canonical slots, including an explicit empty string.
+    if (
+        type(raw_part) is list
+        and len(raw_part) == 2
+        and raw_part[0] is None
+        and type(raw_part[1]) is str
+    ):
+        return ResponsePart(text=raw_part[1], text_present=True)
     if not isinstance(raw_part, list):
         return ResponsePart()
 
@@ -240,6 +307,20 @@ def parse_response_part(raw_part: object) -> ResponsePart:
     )
 
 
+class PositionalTextCall(dict[str, object]):
+    """Normalized call fields plus the original positional argument string.
+
+    This provenance is not a JSON field: a dictionary-shaped wire payload
+    (including one containing its own `raw` list) cannot claim it.
+    """
+
+    __slots__ = ("argument_text",)
+
+    def __init__(self, argument_text: str) -> None:
+        super().__init__()
+        self.argument_text = argument_text
+
+
 def _coerce_wire_payload(
     raw_value: object, payload_type: str
 ) -> dict[str, object] | None:
@@ -250,7 +331,14 @@ def _coerce_wire_payload(
         dict_payload.setdefault("type", payload_type)
         return dict_payload
     if isinstance(raw_value, list):
-        list_payload: dict[str, object] = {"type": payload_type, "raw": raw_value}
+        list_payload: dict[str, object] = (
+            PositionalTextCall(raw_value[1])
+            if payload_type == "functionCall"
+            and len(raw_value) > 1
+            and isinstance(raw_value[1], str)
+            else {}
+        )
+        list_payload.update(type=payload_type, raw=raw_value)
         if raw_value and isinstance(raw_value[0], str):
             list_payload["name"] = raw_value[0]
         if len(raw_value) > 1:
@@ -373,7 +461,10 @@ def _decode_wire_value(value: object, depth: int = 0) -> object:
     return [_decode_wire_value(item, depth + 1) for item in value]
 
 
-def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
+def parse_usage_metadata(
+    raw_usage: object, *, previous: dict[str, object] | None = None
+) -> dict[str, object]:
+    """Read one snapshot using the last parsed meter from this attempt, if any."""
     if not isinstance(raw_usage, list):
         return {}
     prompt_tokens = _coerce_int(
@@ -407,19 +498,26 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
     elif completion_tokens is None:
         completion_tokens = reasoning_tokens
     if (
-        total_tokens is None
-        and isinstance(prompt_tokens, int)
-        and isinstance(completion_tokens, int)
-    ):
-        total_tokens = prompt_tokens + completion_tokens
-    if (
         prompt_tokens is None
-        and visible_completion_tokens is None
+        and completion_tokens is None
         and total_tokens is None
         and cached_tokens is None
-        and reasoning_tokens is None
     ):
         return {}
+    # Sparse rows may report only output. Reuse the latest prompt and its
+    # own optional cache count as a pair; a cache-only revision cannot be
+    # attributed to that prompt. An explicit prompt (even zero) stands alone.
+    if prompt_tokens is None and previous:
+        prior_prompt = previous.get("prompt_tokens")
+        if isinstance(prior_prompt, int) and prior_prompt >= 0:
+            prompt_tokens = prior_prompt
+            cached_tokens = _coerce_int(previous.get("cached_tokens"))
+    if (
+        total_tokens is None
+        and prompt_tokens is not None
+        and completion_tokens is not None
+    ):
+        total_tokens = prompt_tokens + completion_tokens
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -437,11 +535,14 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
     }
 
 
-def parse_chunk_usage(chunk: object) -> dict[str, object]:
+def parse_chunk_usage(
+    chunk: object, *, previous: dict[str, object] | None = None
+) -> dict[str, object]:
     if not isinstance(chunk, list):
         return {}
     return parse_usage_metadata(
-        chunk[WIRE_CHUNK_USAGE_INDEX] if len(chunk) > WIRE_CHUNK_USAGE_INDEX else None
+        chunk[WIRE_CHUNK_USAGE_INDEX] if len(chunk) > WIRE_CHUNK_USAGE_INDEX else None,
+        previous=previous,
     )
 
 
@@ -577,6 +678,9 @@ def wire_size_estimate(value: object) -> int:
 
 
 def parse_text_output(raw: str) -> ModelOutput:
+    # Also cover a definitely unpaired escape in an otherwise truncated
+    # document, before the permissive multiline JSON fallback can discard it.
+    validate_json_surrogates(raw, allow_eof_pair=True)
     output = ModelOutput(raw_response=raw)
 
     parts = extract_outer_json(raw)
@@ -585,8 +689,7 @@ def parse_text_output(raw: str) -> ModelOutput:
 
     # 多文档容错：extract_outer_json 在单体 JSON 解析失败时退化为逐行
     # 解析；若上游/中间层按换行分隔下发多个 JSON 文档，逐个提取 chunk
-    # 合并（usage/response_id 以后到者为准），不再只取首个文档而静默
-    # 丢弃其余内容。单文档路径行为不变。
+    # 合并，不再只取首个文档而静默丢弃其余内容。单文档路径行为不变。
     chunks: list[list[object]] = []
     for outer in parts:
         chunks.extend(_iter_response_chunks(outer))
@@ -600,14 +703,16 @@ def parse_text_output(raw: str) -> ModelOutput:
     code_output_parts: list[str] = []
     retain_parts = True
     replay_bytes = 0
+    saw_candidate_row = False
     for chunk_index, chunk in enumerate(chunks):
-        usage = parse_chunk_usage(chunk)
+        usage = parse_chunk_usage(chunk, previous=output.usage)
         if usage:
             output.usage = usage
-        if len(chunk) > WIRE_RESPONSE_ID_INDEX:
-            raw_rid = chunk[WIRE_RESPONSE_ID_INDEX]
-            if isinstance(raw_rid, str) and raw_rid:
-                output.response_id = raw_rid
+        if rid := _chunk_response_id(chunk):
+            output.response_id = rid
+        if chunk[WIRE_CHUNK_CANDIDATES_INDEX] is None:
+            continue
+        saw_candidate_row = True
         parsed = parse_response_chunk(chunk)
         if parsed.ordered_parts:
             for part in parsed.ordered_parts:
@@ -665,7 +770,8 @@ def parse_text_output(raw: str) -> ModelOutput:
     merged.text = "".join(text_parts)
     merged.thinking = "".join(thinking_parts)
     merged.code_output = "\n".join(code_output_parts)
-    output.candidates = [merged]
+    if saw_candidate_row:
+        output.candidates = [merged]
     return output
 
 
@@ -696,6 +802,7 @@ __all__ = [
     "WIRE_USAGE_REASONING_TOKENS",
     "WIRE_USAGE_TOTAL_TOKENS",
     "WIRE_USAGE_VISIBLE_COMPLETION",
+    "PositionalTextCall",
     "ResponsePart",
     "parse_chunk_usage",
     "parse_response_chunk",

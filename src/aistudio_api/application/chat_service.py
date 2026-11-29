@@ -45,7 +45,6 @@ from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioPart,
     AistudioThinkingConfig,
     ThinkingLevel,
-    wire_function_name as _wire_function_name,
 )
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -349,9 +348,9 @@ def _normalize_gemini_tool_config(
         mode_code = mode_map.get(str(raw_mode).strip().upper(), 1)
 
     raw_allowed = fcc.get("allowedFunctionNames") or fcc.get("allowed_function_names")
+    # The declaration filter appends the selected wire names after matching
+    # client names. These are different namespaces for long function names.
     fcc_wire: list[object] = [mode_code]
-    if isinstance(raw_allowed, list) and raw_allowed:
-        fcc_wire.append(list(raw_allowed))
     allowed_names: list[str] | None = None
     if isinstance(raw_allowed, list) and raw_allowed:
         allowed_names = [str(x) for x in raw_allowed]
@@ -662,10 +661,11 @@ def _rewrite_model_tail_for_continuation(
 
 
 _ToolOwner = tuple[str | None, str]
+_UNSUPPORTED_FILE_DATA = "fileData is not supported yet"
 
 
 def _match_pending_calls(
-    parts: list[GeminiPart], pending: list[_ToolOwner]
+    parts: list[GeminiPart], pending: list[_ToolOwner], legacy_names: set[str]
 ) -> dict[int, _ToolOwner]:
     """Resolve exact pairs before considering any ID-less result.
 
@@ -674,6 +674,11 @@ def _match_pending_calls(
     """
     if not pending:
         return {}
+    # One exact pair cannot have a duplicate ID; skip the batch indexes.
+    if len(pending) == len(parts) == 1:
+        fr = parts[0].functionResponse
+        if fr is not None and fr.id and fr.id == pending[0][0]:
+            return {0: pending[0]}
     results = {
         i: part.functionResponse
         for i, part in enumerate(parts)
@@ -694,6 +699,14 @@ def _match_pending_calls(
             owner = call_by_id[fr.id]
             owners[index] = pending[owner]
             consumed.add(owner)
+        elif fr._compat_owner.exact_id_only:
+            # This ID denotes different names in the replayed history. Its
+            # display label cannot establish a name-based or positional owner.
+            continue
+        elif fr._compat_owner.legacy_name in legacy_names:
+            # An ID-less Chat function result can belong to a deprecated call
+            # in this same turn. Do not consume a modern call by name or order.
+            continue
         elif fr.name:
             named[fr.name].append((index, fr))
         else:
@@ -745,6 +758,10 @@ def _convert_part(
     parts: list[AistudioPart] = []
     if part.functionResponse is not None:
         fr = part.functionResponse
+        # Result attachments are flattened below, even for orphaned results.
+        # A URI cannot be represented there; do not forward a partial result.
+        if fr.parts and any(child.fileData is not None for child in fr.parts):
+            raise ValueError(_UNSUPPORTED_FILE_DATA)
         resp_payload = fr.response if fr.response is not None else {}
         inline = part.inlineData
         result = AistudioPart(
@@ -815,7 +832,7 @@ def _convert_part(
                     )
         return parts
     if part.fileData is not None:
-        raise ValueError("fileData is not supported yet")
+        raise ValueError(_UNSUPPORTED_FILE_DATA)
 
     # Distinguish absent from empty text and keep the orthogonal wire fields
     # together. An opaque signature authenticates the whole Part, not the
@@ -831,6 +848,8 @@ def _convert_part(
     if (fc := part.functionCall) is not None:
         args = fc.args if fc.args is not None else {}
         native.function_call = (fc.name, args, fc.id) if fc.id else (fc.name, args)
+        native._compat_args_rewritten = fc._compat_args_rewritten
+        native._compat_name_rewritten = fc._compat_name_rewritten
     if (code := part.executableCode) is not None:
         native.executable_code = (code.language, code.code)
         if code.id is not None or code.language.upper() not in (
@@ -855,6 +874,7 @@ def _normalize_contents(req: GeminiGenerateContentRequest) -> list[AistudioConte
     """Normalize logical turns without changing call/result or attachment order."""
     contents: list[AistudioContent] = []
     pending: list[_ToolOwner] = []
+    pending_legacy_names: set[str] = set()
 
     def result_run(content: GeminiContent) -> tuple[str, bool]:
         role = content.role or "user"
@@ -884,7 +904,13 @@ def _normalize_contents(req: GeminiGenerateContentRequest) -> list[AistudioConte
 
     nonblank = (item for item in req.contents if not is_blank_user_content(item))
     for (role, has_results), run in groupby(nonblank, key=result_run):
-        incoming = [p for content in run for p in content.parts]
+        incoming: list[GeminiPart] = []
+        if role == "model":
+            pending_legacy_names.clear()
+        for content in run:
+            incoming.extend(content.parts)
+            if role == "model" and (name := content._compat_owner.legacy_name):
+                pending_legacy_names.add(name)
         if role == "model" and trace is not None and record_client_in:
             model_turn_index += 1
             trace.client_model_turns += 1
@@ -960,10 +986,16 @@ def _normalize_contents(req: GeminiGenerateContentRequest) -> list[AistudioConte
             owners = {
                 i: (fr.id or None, fr.name)
                 for i, part in enumerate(incoming)
-                if (fr := part.functionResponse) is not None and fr.name
+                if (fr := part.functionResponse) is not None
+                and fr.name
+                and not fr._compat_owner.exact_id_only
             }
         else:
-            owners = _match_pending_calls(incoming, pending) if has_results else {}
+            owners = (
+                _match_pending_calls(incoming, pending, pending_legacy_names)
+                if has_results
+                else {}
+            )
         parts = [
             p
             for i, part in enumerate(incoming)
@@ -977,6 +1009,7 @@ def _normalize_contents(req: GeminiGenerateContentRequest) -> list[AistudioConte
             ]
         elif has_results or role == "user":
             pending = []
+            pending_legacy_names.clear()
         contents.append(AistudioContent(role=role, parts=parts))
     return _drop_hollow_and_merge_same_role(contents)
 
@@ -1043,14 +1076,18 @@ def _normalize_tools(
       tool_config.include_server_side_tool_invocations" 400 报错。
     - mode 为 NONE：显式置空 tools 与 tool_config，确保模型仅输出纯文本
       且不调用任何工具。
-    - allowedFunctionNames（tool_choice 指定具体函数）：与旧 wire 层过滤
-      逻辑对齐，仅保留声明名在 allowed 集合内的 functionDeclarations 工具
-      容器；内置工具容器不受影响。allowedFunctionNames 携带客户端原名，
-      而 tools 内已编码为 wire 名（超长声明已截短）——集合同时收录两种
-      形态才能正确命中。
+    - allowedFunctionNames 按客户端原名筛选声明，不影响内置工具。
+      编码器的二次过滤使用实际选中声明的 wire 名，而非客户端原名。
     """
     tools: list[list[object]] | None = None
     seen_builtin: set[str] = set()
+    tool_config, is_mode_none, allowed_names = _normalize_gemini_tool_config(
+        getattr(req, "toolConfig", None)
+    )
+    allowed = (
+        set(allowed_names) if allowed_names is not None and not is_mode_none else None
+    )
+    selected: dict[str, str] = {}
     # wire 名 → 原名（仅超长截短过的声明）；生成链路据此在响应侧换回
     function_name_restore: dict[str, str] = {}
     if req.tools is not None:
@@ -1062,15 +1099,22 @@ def _normalize_tools(
                 builtin_tool_names.append("code_execution")
             if tool.functionDeclarations:
                 for decl in tool.functionDeclarations:
-                    if isinstance(decl, dict):
-                        decl_name = _function_declaration_name(decl)
-                        if decl_name:
-                            wire_name = _wire_function_name(decl_name)
-                            if wire_name != decl_name:
-                                function_name_restore[wire_name] = decl_name
-                    all_function_declarations.append(
-                        encode_function_declaration_to_wire(decl)
-                    )
+                    encoded = encode_function_declaration_to_wire(decl)
+                    decl_name = _function_declaration_name(decl)
+                    if allowed is not None and decl_name not in allowed:
+                        continue
+                    wire_name = encoded[0]
+                    if decl_name and isinstance(wire_name, str):
+                        if (
+                            allowed is not None
+                            and selected.setdefault(wire_name, decl_name) != decl_name
+                        ):
+                            raise ValueError(
+                                "Selected functions have the same wire name; rename one of them"
+                            )
+                        if wire_name != decl_name:
+                            function_name_restore[wire_name] = decl_name
+                    all_function_declarations.append(encoded)
             builtin_tool_names.extend(
                 _extract_google_search_tool_names(
                     tool, is_image_model=defaults.is_image_model
@@ -1113,28 +1157,16 @@ def _normalize_tools(
         )
         tools = injected if injected else None
 
-    # toolConfig 二次解析已合并进 _normalize_gemini_tool_config 的三元组返回。
-    tool_config, is_mode_none, allowed_names = _normalize_gemini_tool_config(
-        getattr(req, "toolConfig", None)
-    )
-
     if is_mode_none:
         return None, function_name_restore, None
-    if allowed_names is not None and tools:
-        allowed_set = set(allowed_names) | {
-            _wire_function_name(name) for name in allowed_names
-        }
-        filtered_tools: list[list[object]] = []
-        for t in tools:
-            if isinstance(t, list) and len(t) > 1 and isinstance(t[1], list):
-                filtered_decls = [
-                    d for d in t[1] if isinstance(d, list) and d and d[0] in allowed_set
-                ]
-                if filtered_decls:
-                    filtered_tools.append([t[0], filtered_decls])
-            else:
-                filtered_tools.append(t)
-        tools = filtered_tools or None
+    if allowed is not None and tool_config is not None:
+        # Only original names of actual declarations can grant their wire alias.
+        # Hashing arbitrary allowlist entries could authorize a different literal.
+        fcc = tool_config[1]
+        if isinstance(fcc, list):
+            fcc.append(list(selected))
+        if req.tools and not tools:
+            tools = None
     return tools, function_name_restore, tool_config
 
 

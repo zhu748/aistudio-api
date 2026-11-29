@@ -139,8 +139,10 @@ def get_recent_logs(
     # "deque mutated during iteration" RuntimeError
     with _log_ring_lock:
         snapshot = list(_log_ring)
+    # 面板请求传入正整数：从最新条目起筛选，收满就不再检查更早的日志。
+    bounded = type(limit) is int and limit > 0
     matched: list[dict[str, object]] = []
-    for entry in snapshot:
+    for entry in reversed(snapshot) if bounded else snapshot:
         if not matches_log_entry(
             entry,
             min_level=min_level,
@@ -152,7 +154,15 @@ def get_recent_logs(
         ):
             continue
         matched.append(entry)
-    if str(order).strip().lower() == "asc":
+        if bounded and len(matched) == limit:
+            break
+    ascending = str(order).strip().lower() == "asc"
+    if bounded:
+        if ascending:
+            matched.reverse()
+        return matched
+    # 直接调用的非常规 limit 保持原切片语义，包括 asc 的 [-0:] 和类型错误。
+    if ascending:
         return matched[-limit:]
     return list(reversed(matched))[:limit]
 

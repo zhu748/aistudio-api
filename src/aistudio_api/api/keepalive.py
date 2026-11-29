@@ -86,6 +86,9 @@ class HeartbeatStreamingResponse(StreamingResponse):
                                         "more_body": True,
                                     }
                                 )
+                                # The next read can be idle indefinitely. Don't
+                                # retain either form of an already accepted frame.
+                                del chunk, body
                     finally:
                         group.cancel_scope.cancel()
             except BaseExceptionGroup as exc:
@@ -133,7 +136,9 @@ class _DeferredResponse(HeartbeatStreamingResponse):
             response = None
             try:
                 try:
-                    response = await task
+                    # Only stream_response's finalizer cancels and joins generation.
+                    # Body cancellation must not interrupt its HTTP cleanup first.
+                    response = await asyncio.shield(task)
                 except Exception as exc:
                     if stream:
                         for chunk in _preparation_stream_error(
@@ -146,6 +151,9 @@ class _DeferredResponse(HeartbeatStreamingResponse):
                 if isinstance(response, StreamingResponse):
                     async for chunk in response.body_iterator:
                         yield chunk
+                        # The sender has resumed us; release our forwarding
+                        # reference before waiting for the next source item.
+                        del chunk
                 else:
                     yield response.body
             finally:

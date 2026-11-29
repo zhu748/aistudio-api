@@ -37,6 +37,7 @@
   - [cURL 调用](#curl-调用)
   - [Python SDK (google-genai)](#python-sdk-google-genai)
   - [工具调用 (Function Calling)](#工具调用-function-calling)
+  - [多轮工具调用](#多轮工具调用)
 - [Web 管理控制台](#web-管理控制台)
 - [开发与测试](#开发与测试)
 - [借物表与致谢](#借物表与致谢-credits--acknowledgments)
@@ -345,7 +346,7 @@ Web 面板在「导入账号」「编辑账号」与「全局代理」处提供*
 
 | 协议 | 接口 | 适用客户端 |
 |---|---|---|
-| **Google Gemini（原生）** | `http://localhost:8080`（需版本号时填 `http://localhost:8080/v1beta`） | google-genai SDK 及所有 Gemini 协议客户端 |
+| **Google Gemini（原生）** | `http://localhost:8080`（需版本号时填 `http://localhost:8080/v1beta`） | Gemini 协议客户端；使用 [google-genai Python SDK](#python-sdk-google-genai) 时，将 `api_version` 设为 `v1beta` |
 | **OpenAI 兼容** | `http://localhost:8080/v1` | NextChat / Cherry Studio / one-api / LobeChat 等选择「OpenAI」提供商的客户端 |
 | **Anthropic Claude 兼容** | `http://localhost:8080`（Claude 客户端的 Base URL 无需 `/v1` 后缀，SDK 会自动拼接） | Claude Code / Anthropic SDK / Claude 协议客户端 |
 
@@ -385,8 +386,9 @@ Web 面板在「导入账号」「编辑账号」与「全局代理」处提供*
 | `AISTUDIO_TIMEZONE` | string | 自动探测 | Wire 协议交互时区（默认 `America/Los_Angeles`） |
 | `AISTUDIO_ANTI_TRUNCATION` | bool | `false` | 强制覆盖 `config.yaml` 中 `anti_truncation.enabled` 全局开关（1=开启，0=关闭，留空跟随配置文件） |
 | `AISTUDIO_DUMP_REQUESTS` | bool | `false` | 是否在终端转储每次 API 交互报文详情（支持 `DEBUG=1` 触发） |
-| `AISTUDIO_DUMP_FILE` | bool | `false` | 是否将请求与响应报文详情落盘保存 |
-| `AISTUDIO_DUMP_DIR` | string | `data/dumps/` | 报文转储保存目录 |
+| `AISTUDIO_DUMP_FILE` | bool | `false` | 是否将客户端请求与响应报文落盘；不控制上游快照 |
+| `AISTUDIO_DUMP_DIR` | string | `data/dumps/` | 客户端报文转储和上游快照的保存目录 |
+| `AISTUDIO_UPSTREAM_SNAPSHOT_KEEP` | int | `10` | 上游模型调用成功时的快照保留条数（0–1000）。设置此值会覆盖 `config.yaml` 中的 `logging.upstream_snapshot_keep`；留空沿用该配置 |
 | `AISTUDIO_REQUEST_HISTORY` | bool | `true` | 是否持久化请求元数据（不保存正文） |
 | `AISTUDIO_HISTORY_DAYS` / `AISTUDIO_HISTORY_MAX_ROWS` | int | `14` / `100000` | 请求历史保留天数和最大记录数 |
 | `AISTUDIO_MAX_REQUEST_BYTES` | int | `33554432` | 单个模型请求正文上限（字节） |
@@ -410,6 +412,10 @@ Web 面板在「导入账号」「编辑账号」与「全局代理」处提供*
 | `AISTUDIO_WAA_PROOF_CACHE_TTL` | float | `300` | WAA proof 复用缓存的 TTL（秒） |
 | `AISTUDIO_ACCEPT_LANGUAGE` | string | 浏览器指纹 | 上游请求的 Accept-Language 覆盖（默认按指纹配置） |
 | `AISTUDIO_SIGNER_TIMEOUT` | float | `95` | 签名器 mint 请求的 HTTP 总超时（秒）；默认对齐 Go 侧 90s 冷启动预算 |
+
+如不需要新的上游成功快照，请在接收请求前设置 `AISTUDIO_UPSTREAM_SNAPSHOT_KEEP=0`。上游错误仍可能留档。
+
+在线修改配置、清理快照或切换目录都不会取消已开始的写入。要清理已有快照，请先暂停接收请求并等待采集结束，再清理并通过 `GET /api/requests/upstream-snapshots` 核对当前目录的库存。切换目录不会清理原目录，需单独核对。
 
 #### 本地 WAA 签名器（waa-signer）环境变量
 
@@ -540,6 +546,7 @@ curl http://localhost:8080/v1/chat/completions \
 - `model` 直接填 Gemini 模型名；填 `gpt-4o` 等家族名会自动映射到 `config.yaml` 中 `compat.openai.default_model`；
 - 流式返回标准 `chat.completion.chunk` 序列（含 `data: [DONE]`），思考链走 `reasoning_content` 增量字段；
 - 工具调用（`tools` / `tool_choice`）、`response_format`（JSON 模式）、`reasoning_effort`、图片输入（data URL 或远程 URL）均已支持；
+- 回放 Chat 历史时，若没有现代 `tool_calls`，旧版 assistant 的 `function_call` 作为文本保留；两者同时存在时，只转发现代调用。同一轮 assistant 消息（包括相邻合并的消息）中有同名旧调用时，无 ID 的 `role: "function"` 结果保留为文本，不会被配给同名现代调用；带匹配 `tool_call_id` 的现代结果仍正常配对；
 - 思考强度兼容各客户端生态的传参形态，以下写法等价（归一化为上游思考档位，模型不支持时自动吸附就近档位）：
 
 | 参数形态 | 客户端生态 | 示例 |
@@ -592,7 +599,7 @@ curl http://localhost:8080/v1/responses \
 ```
 
 - OpenAI 新一代 Responses 协议（openai-python / Codex CLI 等客户端使用），事件形状与官方 SDK `types/responses/*` 逐字段对齐；
-- `input` 支持字符串或 item 数组（`message` / `function_call` / `function_call_output`），`instructions` 映射为 system instruction；
+- `input` 支持字符串或 item 数组（`message` / `reasoning` / `function_call` / `function_call_output`），`instructions` 映射为 system instruction；
 - `function_call_output.output` 支持文本以及受体积限制的内联图片（`input_image.image_url`）和文件（`input_file.file_data`，保留 `filename`）。请使用 Base64 data URL；工具结果里的远程 URL 和文件 ID 不会被下载，改用文本标记说明省略；
 - 流式返回语义化事件序列（`response.created` → `response.output_item.added` → `response.output_text.delta` → `response.completed`），`sequence_number` 从 0 连续递增；思考链走 `response.reasoning_summary_text.delta`，工具调用走 `response.function_call_arguments.delta/done`；
 - `reasoning.effort`（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）、`text.format`（JSON 模式 / JSON Schema）、function tools 均已支持；上游截断 / 安全拦截时正确下发 `response.incomplete`（含 `incomplete_details.reason`）；
@@ -626,7 +633,7 @@ with client.responses.stream(
 
 ### Python SDK (google-genai)
 
-使用 Google 官方 `google-genai` SDK 直连本代理服务：
+Google 官方 Python SDK `google-genai` 的 [3.x 版本默认使用 `v1`](https://github.com/googleapis/python-genai/releases/tag/v3.0.0)。本网关的原生 Gemini 接口位于 `/v1beta`，请使用不带版本后缀的 `base_url`，并在 `http_options` 中显式将 `api_version` 设为 `v1beta`：
 
 ```python
 from google import genai
@@ -712,6 +719,21 @@ if response.function_calls:
         print(f"触发工具调用: {call.name}")
         print(f"调用参数: {call.args}")
 ```
+
+### 多轮工具调用
+
+界面可以只显示文本，但下一轮请求需要完整的模型回复。先把回复按原顺序追加到已有历史，再追加工具结果。保留调用 ID、名称、参数，以及原对象上的不透明字段（如签名）；不要从显示文本重建调用。流式响应先收齐完整消息或输出项，不要只保存正文增量。
+
+- **OpenAI Chat（`/v1/chat/completions`）**：把完整的 `completion.choices[0].message` 追加到 `messages`，包括返回的思考字段和全部 `tool_calls`。若某个调用带有 `extra_content.google.thought_signature`，把它留在该调用上。每个结果用一条 `role: "tool"` 消息，其 `tool_call_id` 对应该调用的 `id`。
+- **OpenAI Responses（`/v1/responses`）**：把 `response.output` 中的各项逐项追加到已有的 `input` 历史（`history.extend(response.output)`），保留独立的 `reasoning`、`message` 和 `function_call` 项。再为每个调用追加 `function_call_output`，使用该调用的 `call_id`，而不是输出项的 `id`。请求可选填 `"include": ["reasoning.encrypted_content"]`；若返回 `encrypted_content`，它属于对应的 `reasoning` 项，不能替代 `function_call` 项自身的 `extra_content.google.thought_signature`。本网关不支持用 `previous_response_id` 代替完整历史。
+- **Claude Messages（`/v1/messages`）**：将完整的 `message.content` 作为上一条 assistant 消息的内容，保留块顺序、`thinking` 块的 `signature` 和完整的 `tool_use` 块。下一条 user 消息中的 `tool_result.tool_use_id` 对应原 `tool_use.id`。
+- **原生 Gemini（`/v1beta`）**：将选中候选项的完整 `content` 追加到 `contents`，按原顺序保留所有 Part，包括空文本 Part；`thought` 和 `thoughtSignature` 都留在所属 Part 上。再追加包含对应 `functionResponse` 的 user 轮，使用原调用的名称和 ID（若有）。不要只回传 `.text` 或 `.function_calls`。
+
+**Python SDK 的流式自动工具调用：** 在离线测试中，把 Python 函数作为工具交给 `google-genai` 1.68.0 时，同步和异步的 `models.generate_content_stream` 都可能在下一轮只发回最后一个并行调用及其结果；如果调用之后还有文本，SDK 可能根本不发下一轮请求。3.6.1 在相同用例中均完成了下一轮，并保留了两个调用。
+
+如果必须使用 1.68.0，可以改用非流式的 `models.generate_content`。如需保留流式输出，请关闭自动工具调用，按接收顺序收齐选中候选项的所有 Part，保留各自的原签名；为每个调用返回实际工具结果，原调用有 ID 时显式填入该 ID。不要让网关用占位签名代替客户端漏传的原签名。
+
+如果 SDK 或中间件会过滤未知字段，请保留原始响应 JSON，并检查下一轮实际发出的 JSON。不要指望缓存能在新会话中或历史被改写后找回签名；含工具调用或结果的历史不会触发抗截断注入。
 
 ---
 

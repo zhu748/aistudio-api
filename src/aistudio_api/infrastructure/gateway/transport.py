@@ -40,6 +40,7 @@ from aistudio_api.infrastructure.proxy_bridge import (
 from aistudio_api.infrastructure.utils.common import mask_proxy_userinfo
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.utils.upstream_dump import (
+    begin_model_exchange,
     save_upstream_exchange,
     should_save_exchange,
 )
@@ -1224,7 +1225,17 @@ class HTTPStreamTransport:
             # requests. Browser preflights must always be anonymous.
             request.headers.pop("cookie", None)
             request.headers.pop("authorization", None)
-            resp = await client.send(request, auth=None)
+            resp = await client.send(request, stream=True, auth=None)
+            _protect_response_close(resp)
+            try:
+                # Decode to EOF before trusting Max-Age, without retaining the
+                # body. HTTPX's automatic EOF close now has the same ownership
+                # as the foreground POST if the caller disconnects.
+                async for _ in resp.aiter_bytes():
+                    pass
+            finally:
+                with anyio.move_on_after(5, shield=True):
+                    await resp.aclose()
             if not 200 <= resp.status_code < 300:
                 logger.warning(
                     "CORS 预检返回 HTTP %d（不阻断主请求）: url=%s",
@@ -1296,6 +1307,7 @@ class HTTPStreamTransport:
                 # Keep ownership before buffering the body. httpx's implicit
                 # buffering can be cancelled before it returns a Response, so
                 # its cleanup cannot be shielded by this transport otherwise.
+                model_exchange = begin_model_exchange(url)
                 resp = await client.send(request, stream=True, auth=None)
                 _protect_response_close(resp)
                 # 有界读入（替代无界 resp.aread）：超限抛 TransportError，
@@ -1328,6 +1340,7 @@ class HTTPStreamTransport:
                 if should_save_exchange(url, resp.status_code):
                     await asyncio.to_thread(
                         save_upstream_exchange,
+                        model_exchange=model_exchange,
                         url=url,
                         wire_headers=list(request.headers.multi_items()),
                         body=body,
@@ -1402,6 +1415,7 @@ class HTTPStreamTransport:
             resp = None
             try:
                 req = _build_rpc_request(client, url, wire_headers, body_bytes)
+                model_exchange = begin_model_exchange(url)
                 resp = await client.send(req, stream=True, auth=None)
                 _protect_response_close(resp)
                 set_cookies = resp.headers.get_list("set-cookie")
@@ -1430,6 +1444,7 @@ class HTTPStreamTransport:
                     if should_save_exchange(url, resp.status_code):
                         await asyncio.to_thread(
                             save_upstream_exchange,
+                            model_exchange=model_exchange,
                             url=url,
                             wire_headers=list(req.headers.multi_items()),
                             body=body,
@@ -1456,6 +1471,7 @@ class HTTPStreamTransport:
                 if should_save_exchange(url, resp.status_code):
                     await asyncio.to_thread(
                         save_upstream_exchange,
+                        model_exchange=model_exchange,
                         url=url,
                         wire_headers=list(req.headers.multi_items()),
                         body=body,
