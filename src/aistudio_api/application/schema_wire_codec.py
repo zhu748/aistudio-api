@@ -925,7 +925,10 @@ def _encode_tool_parameters(
 
 
 def encode_response_schema_to_wire(
-    schema: dict[str, object], *, native_schema: bool = False
+    schema: dict[str, object],
+    *,
+    native_schema: bool = False,
+    format_description: str | None = None,
 ) -> list[object]:
     """结构化输出 responseSchema 编码与降级链。
 
@@ -934,27 +937,52 @@ def encode_response_schema_to_wire(
     原文附加到根 description（已附加时幂等）。
     """
     encoding_failed = False
+    resolved_description = None
     try:
-        wire = encode_schema_to_wire(schema, native_schema=native_schema)
+        root = _resolve_schema(schema, native_schema=native_schema)
+        try:
+            wire = _encode_schema_to_wire(root)
+            if format_description:
+                resolved_description = root.get("description")
+        finally:
+            del root  # Release expanded definitions before fallback serialization.
     except ValueError:
         encoding_failed = True
         wire = _encode_fallback_shape(schema)
-    if (
+
+    # A direct annotation (even on a $ref sibling), or one promoted by
+    # resolution, already owns the root. Generated default/constraint notes
+    # aren't schema annotations, even if their text happens to match.
+    if format_description and any(
+        isinstance(value, str) and value and not value.isspace()
+        for value in (schema.get("description"), resolved_description)
+    ):
+        format_description = None
+    needs_note = (
         encoding_failed
         or _schema_has_lossy_keys(schema, response=True)
         or _schema_has_empty_enum(schema)
-    ):
+    )
+    if needs_note or format_description:
         existing = (
             wire[SchemaIndex.DESCRIPTION]
             if len(wire) > SchemaIndex.DESCRIPTION
             else None
         )
         description = existing if isinstance(existing, str) else ""
-        if _RESPONSE_SCHEMA_NOTE not in description:
-            wire = JspbArray(wire)
-            wire[SchemaIndex.DESCRIPTION] = (
-                f"{description}\n{_RESPONSE_SCHEMA_NOTE}{_compact_schema_json(schema)}".strip()
+        if needs_note and _RESPONSE_SCHEMA_NOTE not in description:
+            description = f"{description}\n{_RESPONSE_SCHEMA_NOTE}{_compact_schema_json(schema)}".strip()
+        # Add the wrapper last: its text must not alter schema resolution, the
+        # fallback JSON (which describes the original), or the note's marker check.
+        if format_description:
+            description = (
+                f"{format_description}\n{description}"
+                if description and not description.isspace()
+                else format_description
             )
+        if description != existing:
+            wire = JspbArray(wire)
+            wire[SchemaIndex.DESCRIPTION] = description
             wire = wire.compact(max_index=SchemaIndex.PROPERTY_ORDERING)
     return wire
 

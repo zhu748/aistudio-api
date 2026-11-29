@@ -32,7 +32,6 @@ from aistudio_api.api.schemas import (
     GeminiContent,
     GeminiFunctionResponse,
     GeminiGenerateContentRequest,
-    GeminiGenerationConfig,
     GeminiInlineData,
     GeminiPart,
     GeminiTool,
@@ -42,6 +41,7 @@ from aistudio_api.application.chat_service import _normalize_gemini_tool_config
 from aistudio_api.application.compat_openai import (
     _history_refusal,
     _openai_history_call,
+    _openai_response_format_to_config,
 )
 from aistudio_api.application.compat_result_owners import index_call_name, result_part
 from aistudio_api.application.compat_service import (
@@ -73,7 +73,9 @@ from aistudio_api.application.compat_shared import (
 from aistudio_api.application.media_session import has_remote_media, media_session
 from aistudio_api.application.responses_delivery import (
     PartStage,
+    ResponsesFailure,
     ResponsesStreamDelivery,
+    ResponsesTimeoutFrames,
 )
 from aistudio_api.application.stream_utils import part_payload_signature
 from aistudio_api.domain.tool_signatures import (
@@ -700,16 +702,7 @@ async def responses_to_gemini_request(
             # OpenRouter 扩展：reasoning.exclude=true 表示不回传思维链。
             # 上游无法关闭思考输出透传，忽略之（记录便于排查）。
             logger.debug("忽略 reasoning.exclude（上游不支持关闭思考回传）")
-    if req.text is not None:
-        fmt = _as_dict(req.text.get("format"))
-        fmt_type = fmt.get("type")
-        if fmt_type == "json_object":
-            generation_config["responseMimeType"] = "application/json"
-        elif fmt_type == "json_schema":
-            generation_config["responseMimeType"] = "application/json"
-            schema = _as_dict(fmt.get("schema"))
-            if schema:
-                generation_config["responseSchema"] = schema
+    fmt = _as_dict(req.text.get("format")) if req.text else {}
 
     tools, tool_config = _responses_gemini_tools(req.tools, req.tool_choice)
     gemini_req = GeminiGenerateContentRequest(
@@ -723,10 +716,8 @@ async def responses_to_gemini_request(
         ),
         tools=tools,
         toolConfig=tool_config,
-        generationConfig=(
-            GeminiGenerationConfig.model_validate(generation_config)
-            if generation_config
-            else None
+        generationConfig=_openai_response_format_to_config(
+            generation_config, fmt.get("type"), fmt
         ),
     )
     return gemini_req, resolved_model
@@ -1415,7 +1406,7 @@ class _ResponsesStreamEmitter:
                 break
         return "".join(prefix)
 
-    def timeout_error(self, message: str) -> list[str]:
+    def timeout_error(self, message: str) -> list[str] | ResponsesTimeoutFrames:
         sent = self.delivery
         if sent is None:
             return list(self.error(message, code=504))
@@ -1425,11 +1416,12 @@ class _ResponsesStreamEmitter:
             self.response_id,
             self.requested_model,
             tool_metadata=self.tool_metadata,
-            metadata=self.metadata,
+            metadata=self.metadata.copy() if self.metadata is not None else None,
         )
         emitter.created_at = self.created_at
         emitter.seq = sent.sequence
-        chunks = [emitter.created()] if sent.sequence == -1 else []
+        close: Iterator[str] = iter(())
+        partial_call: dict[str, object] | None = None
         # Items are opened serially and in output_index order. Already closed
         # snapshots are immutable; only the final accepted item may be partial.
         index = sent.output_index
@@ -1440,34 +1432,39 @@ class _ResponsesStreamEmitter:
             if item["type"] == "function_call":
                 # No synthetic arguments.done: an unfinished call is not an
                 # instruction to execute, even if the producer knew more.
-                partial = {
+                partial_call = {
                     **item,
                     "status": "incomplete",
                     "arguments": _as_str(item["arguments"])[: sent.characters],
                 }
-                partial.pop("extra_content", None)
-                emitter.item_order[-1] = partial
-                chunks.append(
-                    emitter.sse(
-                        "response.output_item.done",
-                        {"output_index": index, "item": partial},
-                    )
-                )
+                partial_call.pop("extra_content", None)
+                emitter.item_order[-1] = partial_call
             else:
                 text = self._delivered_text(item, sent.characters)
                 stage = sent.part_stage()
+                # The producer may already have closed this item with unseen
+                # text. The close iterator below fills this slot from our prefix.
+                emitter.item_order[-1] = {}
                 if item["type"] == "reasoning":
                     emitter.reasoning_item_id, emitter.reasoning_index = item_id, index
-                    chunks.extend(
-                        emitter._close_reasoning(text, "incomplete", stage=stage)
-                    )
+                    close = emitter._close_reasoning(text, "incomplete", stage=stage)
                 else:
                     emitter.message_item_id, emitter.message_index = item_id, index
-                    chunks.extend(
-                        emitter._close_message(text, "incomplete", stage=stage)
-                    )
-        chunks.append(emitter._failed(message, 504))
-        return chunks
+                    close = emitter._close_message(text, "incomplete", stage=stage)
+
+        # Claim and snapshot synchronously, but don't encode even the first
+        # frame until requested. No producer, cursor or unaccepted tail is needed.
+        def prefix() -> Iterator[str]:
+            if emitter.seq == -1:
+                yield emitter.created()
+            if partial_call is not None:
+                yield emitter.sse(
+                    "response.output_item.done",
+                    {"output_index": index, "item": partial_call},
+                )
+            yield from close
+
+        return ResponsesTimeoutFrames(prefix(), lambda: emitter._failed(message, 504))
 
     def finish(self) -> Iterator[str]:
         """收束全部打开的 item 并下发终结事件。"""
@@ -1501,7 +1498,7 @@ def build_responses_preparation_failure(
     code: int,
     message: str,
     *,
-    register_failure: Callable[[Callable[[str], list[str]]], None],
+    register_failure: Callable[[ResponsesFailure], None],
     delivery: ResponsesStreamDelivery | None,
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
@@ -1522,7 +1519,7 @@ async def responses_stream_adapter(
     source: AsyncIterable[object],
     *,
     requested_model: str,
-    register_failure: Callable[[Callable[[str], list[str]]], None] | None = None,
+    register_failure: Callable[[ResponsesFailure], None] | None = None,
     delivery: ResponsesStreamDelivery | None = None,
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,

@@ -1,7 +1,32 @@
 """Small delivery cursor for the Responses SSE encoder and its outer ASGI sender."""
 
 from collections import deque
+from collections.abc import Callable, Iterator
 from enum import Enum, auto
+
+
+class ResponsesTimeoutFrames(Iterator[str]):
+    """One-shot recovery frames; the last write closes HTTP without lookahead."""
+
+    def __init__(self, prefix: Iterator[str], failed: Callable[[], str]) -> None:
+        self._prefix = prefix
+        self._failed: Callable[[], str] | None = failed
+
+    def __next__(self) -> str:
+        if self._failed is None:
+            raise StopIteration
+        if (frame := next(self._prefix, None)) is not None:
+            return frame
+        failed, self._failed = self._failed, None
+        return failed()
+
+    @property
+    def more_body(self) -> bool:
+        """ASGI flag for the frame just returned by next()."""
+        return self._failed is not None
+
+
+ResponsesFailure = Callable[[str], list[str] | ResponsesTimeoutFrames]
 
 
 class PartStage(Enum):

@@ -188,6 +188,9 @@ class GeminiTool(BaseModel):
 class GeminiGenerationConfig(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
+    # Request-local OpenAI wrapper guidance, never a native input or trace field.
+    _openai_format_description: str | None = PrivateAttr(default=None)
+
     # Validation only. Keep the input uncoerced: legacy placeholders are ignored.
     candidateCount: object | None = Field(
         default=None,

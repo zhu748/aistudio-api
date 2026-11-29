@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from itertools import chain
 from typing import TYPE_CHECKING
 
@@ -53,7 +53,10 @@ from aistudio_api.application.compat_service import (
     openai_to_gemini_request,
 )
 from aistudio_api.application.compat_shared import _DATA_URL_RE
-from aistudio_api.application.responses_delivery import ResponsesStreamDelivery
+from aistudio_api.application.responses_delivery import (
+    ResponsesFailure,
+    ResponsesStreamDelivery,
+)
 from aistudio_api.application.responses_service import (
     ResponsesToolMetadata,
     build_responses_object,
@@ -330,7 +333,7 @@ async def openai_responses(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
 
-    def register_failure(handler: Callable[[str], list[str]]) -> None:
+    def register_failure(handler: ResponsesFailure) -> None:
         http_request.state.stream_failure = handler
 
     delivery = None

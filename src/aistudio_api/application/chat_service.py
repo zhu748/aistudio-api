@@ -1213,7 +1213,9 @@ def _normalize_generation_overrides(
             response_schema = generation_config.responseSchema
             overrides["response_schema"] = (
                 encode_response_schema_to_wire(
-                    response_schema, native_schema=native_schema
+                    response_schema,
+                    native_schema=native_schema,
+                    format_description=generation_config._openai_format_description,
                 )
                 if isinstance(response_schema, dict)
                 else response_schema

@@ -21,6 +21,10 @@ from fastapi import HTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from aistudio_api.application.responses_delivery import (
+    ResponsesFailure,
+    ResponsesTimeoutFrames,
+)
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.request_context import (
     RequestContext,
@@ -759,7 +763,23 @@ class RequestMiddleware:
                     return
                 failure = scope.get("state", {}).get("stream_failure")
                 if observer.is_stream and callable(failure):
-                    chunks = cast(Callable[[str], list[str]], failure)(context.error)
+                    chunks = cast(ResponsesFailure, failure)(context.error)
+                    if isinstance(chunks, ResponsesTimeoutFrames):
+                        try:
+                            for body in map(str.encode, chunks):
+                                await observed_send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": body,
+                                        "more_body": chunks.more_body,
+                                    }
+                                )
+                                del body  # release before the next pull
+                        finally:
+                            # Rejected writes must not pin the unused recovery
+                            # snapshot during a potentially slow history write.
+                            del chunks
+                        return
                     # An idempotent error handler may have nothing left to emit.
                     # Still send the final HTTP body so clients do not hang.
                     if not chunks:

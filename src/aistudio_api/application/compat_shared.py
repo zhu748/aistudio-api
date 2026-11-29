@@ -24,8 +24,9 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
 )
-from typing import cast
+from typing import TypeVar, cast
 
 import httpx
 
@@ -226,15 +227,18 @@ def _file_block_to_part(file_data: str, filename: object) -> GeminiPart | None:
     )
 
 
+_FailureFrames = TypeVar("_FailureFrames", bound=Iterable[str])
+
+
 @contextlib.asynccontextmanager
 async def _stream_adapter_lifecycle(
     source: AsyncIterable[object],
-    failure_events: Callable[[str], list[str]],
-    register_failure: Callable[[Callable[[str], list[str]]], None] | None,
+    failure_events: Callable[[str], _FailureFrames],
+    register_failure: Callable[[Callable[[str], _FailureFrames]], None] | None,
 ) -> AsyncGenerator[None]:
     """三个协议流适配器（OpenAI / Claude / Responses）共用的生命周期骨架。
 
-    - 进入时把 ``failure_events``（message → 各协议自己的错误帧列表）注册
+    - 进入时把 ``failure_events``（message → 各协议自己的错误帧）注册
       给 ``register_failure``（上游重试耗尽后由传输层调用收束流）；
     - 退出时安静关闭内层 SSE 生成器（3.6）：适配器自身异常或客户端断连
       时，不再依赖事件循环的异步生成器终结器延迟释放上游连接。

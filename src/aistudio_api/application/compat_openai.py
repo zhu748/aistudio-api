@@ -409,23 +409,41 @@ def _openai_tool_choice_to_config(
     return None
 
 
+_MAX_FORMAT_DESCRIPTION_BYTES = 4096
+
+
+def _bounded_format_description(value: object) -> str | None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _MAX_FORMAT_DESCRIPTION_BYTES
+        or value.isspace()
+    ):
+        return None
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+    return value if size <= _MAX_FORMAT_DESCRIPTION_BYTES else None
+
+
 def _openai_response_format_to_config(
-    response_format: dict[str, object] | None,
-) -> dict[str, object]:
-    """OpenAI response_format → Gemini responseMimeType / responseSchema。"""
-    if not isinstance(response_format, dict):
-        return {}
-    format_type = response_format.get("type")
-    if format_type == "json_object":
-        return {"responseMimeType": "application/json"}
-    if format_type == "json_schema":
-        json_schema = _as_dict(response_format.get("json_schema"))
-        config: dict[str, object] = {"responseMimeType": "application/json"}
-        schema = json_schema.get("schema")
-        if isinstance(schema, dict) and schema:
+    config: dict[str, object], format_type: object, wrapper: dict[str, object]
+) -> GeminiGenerationConfig | None:
+    """Chat and Responses use different envelopes for the same output format."""
+    description = None
+    if format_type in ("json_object", "json_schema"):
+        config["responseMimeType"] = "application/json"
+        schema = wrapper.get("schema")
+        if format_type == "json_schema" and isinstance(schema, dict) and schema:
             config["responseSchema"] = schema
-        return config
-    return {}
+            description = _bounded_format_description(wrapper.get("description"))
+    if not config:
+        return None
+    result = GeminiGenerationConfig.model_validate(config)
+    if description is not None:
+        result._openai_format_description = description
+    return result
 
 
 def _opaque_detail_bytes(value: object) -> bytes | None:
@@ -749,7 +767,7 @@ async def openai_to_gemini_request(
         generation_config["responseLogprobs"] = True
         if req.top_logprobs is not None:
             generation_config["logprobs"] = req.top_logprobs
-    generation_config.update(_openai_response_format_to_config(req.response_format))
+    fmt = req.response_format or {}
     # 思考强度归一化：reasoning_effort / reasoning.effort / thinking /
     # enable_thinking / chat_template_kwargs 全部形态统一为一个档位词。
     # "none" 会在下游抑制 profile 注入的浏览器默认思考档。
@@ -769,10 +787,8 @@ async def openai_to_gemini_request(
         ),
         tools=_openai_tools_to_gemini(req.tools),
         toolConfig=_openai_tool_choice_to_config(req.tool_choice, chat=True),
-        generationConfig=(
-            GeminiGenerationConfig.model_validate(generation_config)
-            if generation_config
-            else None
+        generationConfig=_openai_response_format_to_config(
+            generation_config, fmt.get("type"), _as_dict(fmt.get("json_schema"))
         ),
     )
     return gemini_req, resolved_model
