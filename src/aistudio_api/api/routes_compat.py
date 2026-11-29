@@ -555,6 +555,8 @@ def _estimate_claude_input(req: ClaudeMessagesRequest) -> int:
         system, tools = req.system, req.tools
         messages: list[dict[str, object]] = []
         long_turns = long_chars = 0
+        result_turns = result_chars = 0
+        has_non_ascii_result = False
         for msg in req.messages:
             role, content = msg.role, _shrink_media_payloads(msg.content)
             messages.append({"role": role, "content": content})
@@ -564,11 +566,32 @@ def _estimate_claude_input(req: ClaudeMessagesRequest) -> int:
             ):
                 long_turns += 1
                 long_chars += size
+            elif (
+                type(content) is list
+                and len(content) == 1
+                and type(role) is str
+                and role == "user"
+                and type(block := content[0]) is dict
+                and len(block) == 3  # Only the three required fields below.
+                and type(kind := block.get("type")) is str
+                and kind == "tool_result"
+                and type(text := block.get("content")) is str
+                and (size := len(text)) >= _LONG_COUNT_TURN_CHARS
+                and type(tool_id := block.get("tool_use_id")) is str
+                and tool_id
+                and not tool_id.isspace()
+            ):
+                result_turns += 1
+                result_chars += size
+                has_non_ascii_result = has_non_ascii_result or not text.isascii()
     except (TypeError, ValueError):
         return _estimate_tokens(str(req.messages))
 
-    # Only split histories dominated by several long, plain-text turns. Small
-    # turns and tool schemas with many fields keep the encoder's single C pass.
+    # A non-ASCII result can widen the whole JSON string. ASCII-only results
+    # keep the encoder's single pass unless plain text already earned a split.
+    if has_non_ascii_result:
+        long_turns += result_turns
+        long_chars += result_chars
     if long_turns >= 2 and long_chars >= max(
         _MIN_SPLIT_HISTORY_CHARS, len(messages) * _LONG_COUNT_TURN_CHARS
     ):

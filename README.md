@@ -581,7 +581,8 @@ curl http://localhost:8080/v1/messages \
 - 支持顶层 `system` 字段；若 `messages` 中含有 `role: "system"` 的消息，网关会拒绝请求，不会将其转为用户消息；
 - 工具（`tools` / `tool_choice`）、`thinking.budget_tokens`（自动换算为 Gemini 思考等级）、图片 / PDF 输入、`stop_sequences` 均已支持。Claude Messages 不支持二进制图片输出，适配层会返回简短文本提示；如需图片原始数据，请使用原生 Gemini 端点；
 - 网关无法保证自定义工具的输入符合其声明的 schema，因此会拒绝带有 `strict: true` 的可调用工具；若 `tool_choice` 禁用了工具或指定了其他工具，则不受影响；
-- 用户消息中直接附带的纯文本文档和内联 PDF 可照常使用，但不支持结构化引用：在这些文档上设置 `citations.enabled: true`，或回传带有 `char_location` / `page_location` 文档引用的助手文本块时，网关会拒绝请求，不会静默丢弃引用位置；
+- 用户消息中直接附带的 `source.type: "content"` 文档，如果只含文本块且各层都没有额外字段，每块文本会按原顺序单独传递；
+- 用户消息中直接附带的 `text/plain` 文档和内联 PDF 可照常使用，但不支持结构化引用：在这些文档上设置 `citations.enabled: true`，或回传带有 `char_location` / `page_location` 文档引用的助手文本块时，网关会拒绝请求，不会静默丢弃引用位置；
 - `POST /v1/messages/count_tokens` 提供粗略 token 估算，`GET /v1/models` 在携带 `anthropic-version` 头时返回 Claude 格式。
 </details>
 

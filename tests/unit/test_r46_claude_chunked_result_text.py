@@ -138,7 +138,7 @@ def _result(items):
 
 @pytest.mark.parametrize("wrap", [False, True], ids=["ordinary-text", "document-text"])
 async def test_only_plain_user_result_chunks_join_the_ordinary_text(wrap):
-    valid = _document([_text("must not leak")])
+    valid = _document([_text("direct user text")])
     image = {
         "type": "image",
         "source": {"type": "url", "url": "https://fixture.invalid/scan"},
@@ -193,7 +193,7 @@ async def test_only_plain_user_result_chunks_join_the_ordinary_text(wrap):
         [p.model_dump(exclude_none=True) for p in turn.parts]
         for turn in request.contents
     ] == [
-        [{"text": "outer"}],
+        [{"text": "direct user text"}, {"text": "outer"}],
         [{"functionResponse": {"name": "unknown", "id": "A", "response": {}}}],
         [
             {

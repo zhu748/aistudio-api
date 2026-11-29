@@ -89,10 +89,10 @@ def _claude_document_text(source: dict[str, object]) -> str | None:
     return None
 
 
-def _claude_tool_document_chunks(
+def _claude_plain_document_chunks(
     document: dict[str, object], source: dict[str, object]
 ) -> list[str]:
-    """Read a content-source result only if the entire document is plain text."""
+    """Read chunks of a content-source document only when all are plain text."""
     chunks = source.get("content")
     if (
         document.keys() != {"type", "source"}
@@ -327,6 +327,11 @@ async def _claude_blocks_to_parts(
             source = _as_dict(block.get("source"))
             if is_user_content and (text := _claude_document_text(source)) is not None:
                 parts.append(GeminiPart(text=text))
+            elif is_user_content and source.get("type") == "content":
+                parts.extend(
+                    GeminiPart(text=s)
+                    for s in _claude_plain_document_chunks(block, source)
+                )
             elif source.get("type") == "base64":
                 part = _claude_base64_part(
                     source, "application/pdf", kind="document media"
@@ -375,7 +380,7 @@ async def _claude_blocks_to_parts(
                         if text is not None:
                             texts.append(text)
                         elif source.get("type") == "content":
-                            texts.extend(_claude_tool_document_chunks(item, source))
+                            texts.extend(_claude_plain_document_chunks(item, source))
                         elif (
                             source.get("type") == "base64"
                             and source.get("media_type") == "application/pdf"
