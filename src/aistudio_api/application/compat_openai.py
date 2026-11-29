@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import secrets
 import time
 from collections import Counter
@@ -250,6 +251,9 @@ async def _assistant_visible_parts(
     return parts
 
 
+_JSON_OBJECT_PREFIX = re.compile(r"[ \t\r\n]*+\{")
+
+
 def _openai_tool_content_to_response(content: object) -> dict[str, object]:
     """OpenAI tool 消息 content → Gemini functionResponse.response 载荷。"""
     if isinstance(content, list):
@@ -263,7 +267,9 @@ def _openai_tool_content_to_response(content: object) -> dict[str, object]:
         text = content
     else:
         text = ""
-    if text.strip():
+    # Only objects become structured results. Check their prefix in place;
+    # arrays, scalars and ordinary text stay in the original text wrapper.
+    if _JSON_OBJECT_PREFIX.match(text):
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:

@@ -579,6 +579,7 @@ curl http://localhost:8080/v1/messages \
 - `model` 填 `claude-*` 家族名会自动映射到 `config.yaml` 中 `compat.claude.default_model`（也可直接填 Gemini 模型名）；
 - 流式返回完整 Claude 事件序列（`message_start` / `content_block_delta` / `message_delta` / `message_stop`），思考链走 thinking 块；
 - 工具（`tools` / `tool_choice`）、`thinking.budget_tokens`（自动换算为 Gemini 思考等级）、图片 / PDF 输入、`stop_sequences` 均已支持。Claude Messages 不支持二进制图片输出，适配层会返回简短文本提示；如需图片原始数据，请使用原生 Gemini 端点；
+- 用户消息中直接附带的纯文本文档和内联 PDF 可照常使用，但不支持结构化引用：在这些文档上设置 `citations.enabled: true`，或回传带有 `char_location` / `page_location` 文档引用的助手文本块时，网关会拒绝请求，不会静默丢弃引用位置；
 - `POST /v1/messages/count_tokens` 提供粗略 token 估算，`GET /v1/models` 在携带 `anthropic-version` 头时返回 Claude 格式。
 </details>
 

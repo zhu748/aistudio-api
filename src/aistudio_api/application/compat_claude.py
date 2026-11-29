@@ -11,6 +11,7 @@ thinking.budget_tokens → 思考等级映射。
 
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
@@ -112,6 +113,24 @@ def _claude_tool_document_chunks(
     return texts
 
 
+def _inline_citation_source(source: dict[str, object]) -> bool:
+    """Recognize ordinary, directly supplied text and PDF documents only."""
+    data = _as_str(source.get("data"))
+    if source.get("type") == "text" and source.get("media_type") == "text/plain":
+        return bool(data) and not data.isspace()
+    if (
+        source.get("type") != "base64"
+        or source.get("media_type") != "application/pdf"
+        or len(data) % 4
+    ):
+        return False
+    # Decode only the header, never a second copy of the attachment.
+    try:
+        return base64.b64decode(data[:12], validate=True).startswith(b"%PDF-")
+    except ValueError:
+        return False
+
+
 def _reject_unsupported_user_block(
     block: object, message_index: int, block_index: int, item_index: int | None = None
 ) -> None:
@@ -120,6 +139,17 @@ def _reject_unsupported_user_block(
     kind = block.get("type")
     if kind in ("document", "image"):
         source = _as_dict(block.get("source"))
+        if (
+            kind == "document"
+            and item_index is None
+            and _as_dict(block.get("citations")).get("enabled") is True
+            and _inline_citation_source(source)
+        ):
+            raise ValueError(
+                f"messages[{message_index}].content[{block_index}].citations.enabled: "
+                "structured document citations are not supported; omit or disable "
+                "citations only if an answer without source locations is acceptable"
+            )
         if source.get("type") != "file":
             return
         file_id = _as_str(source.get("file_id"))
@@ -187,6 +217,40 @@ def _opaque_assistant_history_field(block: dict[str, object]) -> str | None:
             and _read_claude_signature(signature) is None
         ):
             return "thinking.signature"
+    return None
+
+
+def _document_citation_index(block: dict[str, object]) -> int | None:
+    """Find a typed source location on assistant text, not merely a citations key."""
+    citations = block.get("citations")
+    if not isinstance(citations, list) or not _as_str(block.get("text")):
+        return None
+    for index, anchor in enumerate(citations):
+        if not isinstance(anchor, dict):
+            continue
+        kind = anchor.get("type")
+        if kind == "char_location":
+            start, end = anchor.get("start_char_index"), anchor.get("end_char_index")
+            first = 0
+        elif kind == "page_location":
+            start, end = anchor.get("start_page_number"), anchor.get("end_page_number")
+            first = 1
+        else:
+            continue
+        doc = anchor.get("document_index")
+        title = anchor.get("document_title")
+        quote = _as_str(anchor.get("cited_text"))
+        if (
+            type(doc) is int
+            and doc >= 0
+            and type(start) is int
+            and type(end) is int
+            and first <= start < end
+            and quote
+            and not quote.isspace()
+            and (title is None or isinstance(title, str))
+        ):
+            return index
     return None
 
 
@@ -527,7 +591,15 @@ async def claude_to_gemini_request(
         for block_index, block in enumerate(message.content):
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "tool_use":
+            if block.get("type") == "text":
+                if (index := _document_citation_index(block)) is not None:
+                    raise ValueError(
+                        f"messages[{message_index}].content[{block_index}].citations[{index}]: "
+                        "structured document citations cannot be replayed here; "
+                        "use the original provider or send only the visible text "
+                        "if the source locations are not needed"
+                    )
+            elif block.get("type") == "tool_use":
                 call_id = _as_str(block.get("id"))
                 name = _as_str(block.get("name"))
                 index_call_name(tool_name_by_id, call_id, name)

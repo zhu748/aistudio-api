@@ -454,6 +454,7 @@ curl http://localhost:8080/v1/messages \
 - `claude-*` family names are mapped to `compat.claude.default_model` in `config.yaml` (Gemini model names pass through directly);
 - Streaming emits the full Claude event sequence (`message_start` / `content_block_delta` / `message_delta` / `message_stop`) with thinking blocks for reasoning chains;
 - Tools (`tools` / `tool_choice`), `thinking.budget_tokens` (auto-converted to Gemini thinking levels), image/PDF inputs, and `stop_sequences` are supported. Claude Messages cannot return raw images, so the gateway emits a short text notice instead. Use the native Gemini endpoint for image bytes;
+- Plain-text documents and inline PDFs supplied directly in a user message still work without citations. The gateway rejects `citations.enabled: true` on those documents and rejects assistant text replay with `char_location` or `page_location` citations rather than silently dropping the source locations.
 - `POST /v1/messages/count_tokens` provides a rough token estimate; `GET /v1/models` returns the Claude format when the `anthropic-version` header is present.
 </details>
 
