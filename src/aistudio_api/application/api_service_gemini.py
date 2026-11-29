@@ -780,6 +780,7 @@ async def handle_gemini_generate_content(
     stream: bool,
     anti_truncation: bool | None = None,
     sdk_terminal: bool = False,
+    native_schema: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
     unary_chat_prefix: UnaryChatPrefix | None = None,
@@ -828,6 +829,7 @@ async def handle_gemini_generate_content(
             anti_truncation=anti_truncation,
             force_buffer=force_buffer,
             sdk_terminal=sdk_terminal,
+            native_schema=native_schema,
             migrate_history=migrate_history,
             include_start_usage=include_start_usage,
             mark_native_terminal=mark_native_terminal,
@@ -856,7 +858,9 @@ async def handle_gemini_generate_content(
             # 逐尝试重建会让带大工具 schema 的请求在 403 阶梯重放跳（复用
             # 已签名请求、归一化产物被整体丢弃）白付全量 deepcopy+编码。
             if normalized is None:
-                normalized = normalize_gemini_request(req, model_path)
+                normalized = normalize_gemini_request(
+                    req, model_path, native_schema=native_schema
+                )
                 at_ctx = prepare_anti_truncation(normalized, override=anti_truncation)
             assert at_ctx is not None  # 与 normalized 同步初始化
             logger.info(
@@ -1728,6 +1732,7 @@ def _build_gemini_streaming_response(
     anti_truncation: bool | None = None,
     force_buffer: bool = False,
     sdk_terminal: bool = False,
+    native_schema: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
     mark_native_terminal: Callable[[bytes], bytes] | None = None,
@@ -1775,7 +1780,9 @@ def _build_gemini_streaming_response(
                 # 路径：逐尝试重建在 403 重放跳是纯浪费，且 prepare 会原地
                 # 注入、必须只执行一次）。
                 if normalized is None:
-                    normalized = normalize_gemini_request(req, model_path)
+                    normalized = normalize_gemini_request(
+                        req, model_path, native_schema=native_schema
+                    )
                     at_ctx = prepare_anti_truncation(
                         normalized, override=anti_truncation
                     )

@@ -1066,6 +1066,8 @@ def _normalize_tools(
     req: GeminiGenerateContentRequest,
     model: str,
     defaults: ModelDefaults,
+    *,
+    native_schema: bool,
 ) -> tuple[list[list[object]] | None, dict[str, str], list[object] | None]:
     """tools → (候选工具容器列表, wire 名→原名还原表, toolConfig fcc wire)。
 
@@ -1101,7 +1103,9 @@ def _normalize_tools(
                 builtin_tool_names.append("code_execution")
             if tool.functionDeclarations:
                 for decl in tool.functionDeclarations:
-                    encoded = encode_function_declaration_to_wire(decl)
+                    encoded = encode_function_declaration_to_wire(
+                        decl, native_schema=native_schema
+                    )
                     decl_name = _function_declaration_name(decl)
                     if allowed is not None and decl_name not in allowed:
                         continue
@@ -1176,6 +1180,8 @@ def _normalize_generation_overrides(
     req: GeminiGenerateContentRequest,
     model: str,
     defaults: ModelDefaults,
+    *,
+    native_schema: bool,
 ) -> dict[str, object]:
     """generationConfig → 用户显式指定的生成参数覆盖表（无则空 dict）。
 
@@ -1206,7 +1212,9 @@ def _normalize_generation_overrides(
         if generation_config.responseSchema is not None:
             response_schema = generation_config.responseSchema
             overrides["response_schema"] = (
-                encode_response_schema_to_wire(response_schema)
+                encode_response_schema_to_wire(
+                    response_schema, native_schema=native_schema
+                )
                 if isinstance(response_schema, dict)
                 else response_schema
             )
@@ -1283,7 +1291,10 @@ def _normalize_generation_overrides(
 
 
 def normalize_gemini_request(
-    req: GeminiGenerateContentRequest, requested_model: str
+    req: GeminiGenerateContentRequest,
+    requested_model: str,
+    *,
+    native_schema: bool = False,
 ) -> NormalizedGeminiRequest:
     """Gemini 官方请求 → AIStudio wire 请求（编排层，具体域见各 _normalize_* 辅助）。"""
     if not req.contents:
@@ -1311,10 +1322,10 @@ def normalize_gemini_request(
 
     model_defaults = resolve_model_defaults(model)
     tools, function_name_restore, tool_config = _normalize_tools(
-        req, model, model_defaults
+        req, model, model_defaults, native_schema=native_schema
     )
     generation_config_overrides = _normalize_generation_overrides(
-        req, model, model_defaults
+        req, model, model_defaults, native_schema=native_schema
     )
     generation_config = req.generationConfig
 

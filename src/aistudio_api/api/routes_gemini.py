@@ -291,6 +291,7 @@ async def generate_content(
             client,
             stream=False,
             anti_truncation=_parse_anti_truncation_header(http_request),
+            native_schema=True,
             migrate_history=True,
         )
         assert isinstance(response, GeminiGenerateContentResponse)
@@ -336,6 +337,7 @@ async def stream_generate_content(
         stream=True,
         anti_truncation=_parse_anti_truncation_header(http_request),
         sdk_terminal=_needs_sdk_terminal_part(http_request),
+        native_schema=True,
         migrate_history=True,
         mark_native_terminal=getattr(http_request.state, "mark_native_terminal", None),
     )
