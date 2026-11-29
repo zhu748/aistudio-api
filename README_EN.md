@@ -432,7 +432,7 @@ curl http://localhost:8080/v1/chat/completions \
 
   Level words: `minimal` / `low` / `medium` / `high` / `very_high` (aliases `xhigh` / `max`); `none` / `off` / `disabled` explicitly disables thinking; `budget_tokens` maps by token budget (≤2048 low / ≤8192 medium / ≤32768 high / larger xhigh). `reasoning.effort` on `/v1/responses` is supported as well.
 
-On `/v1/responses`, `function_call_output.output` accepts text and bounded inline image (`input_image.image_url`) or file (`input_file.file_data`, preserving `filename`) data URLs with Base64 payloads. Remote URLs and file IDs in tool results are reported as omitted, not downloaded.
+On `/v1/responses`, `function_call_output.output` accepts text and bounded inline image (`input_image.image_url`) or file (`input_file.file_data`, preserving `filename`) data URLs with Base64 payloads. Remote URLs and file IDs in tool results are reported as omitted, not downloaded. Within each tool result, the gateway joins the text blocks and sends them first, then sends the retained inline attachments in their original order. It does not preserve interleaving between text and attachments. To identify a specific attachment in the text, use its position (for example, “the first image”) or its filename, if it has one.
 </details>
 
 <details>

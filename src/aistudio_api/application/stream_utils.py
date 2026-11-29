@@ -252,6 +252,23 @@ def _fragment_object(
     return value if isinstance(value, dict) else None
 
 
+def _may_close_argument_prefix(tail: str) -> bool:
+    """A final shard must close more unquoted braces than it opens."""
+    if len(tail) > 1024 or "{" not in tail or '\\"' in tail:
+        return True  # Leave long shards and potentially escaped quotes to the decoder.
+    # A valid object ends outside a string. Read backwards so a string that
+    # started in an earlier shard is fine; only the quote at offset zero could
+    # be escaped by the preceding shard, and there are no braces to its left.
+    quoted = False
+    net_closes = 0
+    for char in reversed(tail):
+        if char == '"':
+            quoted = not quoted
+        elif not quoted and char in "{}":
+            net_closes += 1 if char == "}" else -1
+    return net_closes > 0
+
+
 @dataclass(slots=True)
 class _LiteralArguments:
     """One append-only interpretation of an explicitly identified wire call."""
@@ -292,6 +309,12 @@ class _ToolCall:
         if self.invalid or self.literal_only or self.args is not None:
             return False
         if not self.fragments or not self.fragments[-1].rstrip().endswith("}"):
+            return True
+        # The first shard is nonblank, so a complete object must have begun
+        # before this tail. Closing only a nested record cannot finish it.
+        if len(self.fragments) >= 4 and not _may_close_argument_prefix(
+            self.fragments[-1]
+        ):
             return True
         return self.complete_args() is None
 

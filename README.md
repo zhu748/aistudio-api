@@ -600,7 +600,7 @@ curl http://localhost:8080/v1/responses \
 
 - OpenAI 新一代 Responses 协议（openai-python / Codex CLI 等客户端使用），事件形状与官方 SDK `types/responses/*` 逐字段对齐；
 - `input` 支持字符串或 item 数组（`message` / `reasoning` / `function_call` / `function_call_output`），`instructions` 映射为 system instruction；
-- `function_call_output.output` 支持文本以及受体积限制的内联图片（`input_image.image_url`）和文件（`input_file.file_data`，保留 `filename`）。请使用 Base64 data URL；工具结果里的远程 URL 和文件 ID 不会被下载，改用文本标记说明省略；
+- `function_call_output.output` 支持文本以及受体积限制的内联图片（`input_image.image_url`）和文件（`input_file.file_data`，保留 `filename`）。请使用 Base64 data URL；工具结果里的远程 URL 和文件 ID 不会被下载，改用文本标记说明省略。同一工具结果中，网关先合并并发送文本块，再按原有顺序发送保留的内联附件，不保留文本与附件的交错顺序。在文本中指明某个附件时，请写明序号（如“第一张图片”）；如果附件有文件名，也可以直接写出文件名；
 - 流式返回语义化事件序列（`response.created` → `response.output_item.added` → `response.output_text.delta` → `response.completed`），`sequence_number` 从 0 连续递增；思考链走 `response.reasoning_summary_text.delta`，工具调用走 `response.function_call_arguments.delta/done`；
 - `reasoning.effort`（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）、`text.format`（JSON 模式 / JSON Schema）、function tools 均已支持；上游截断 / 安全拦截时正确下发 `response.incomplete`（含 `incomplete_details.reason`）；
 - 模型名映射与 Chat Completions 共用 `compat.openai.default_model` 配置。
