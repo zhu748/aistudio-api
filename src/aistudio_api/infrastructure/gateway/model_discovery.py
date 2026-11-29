@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -1132,6 +1132,13 @@ class ModelDiscoveryService:
     ) -> Mapping[str, object] | None:
         """根据 model_id 或模型别名获取单个模型元数据（含保底匹配）。"""
         discovered = await self.get_models(session=session)
+        return self.find_model_by_id(model_id, discovered)
+
+    @staticmethod
+    def find_model_by_id(
+        model_id: str, discovered: Sequence[Mapping[str, object]]
+    ) -> Mapping[str, object] | None:
+        """Look up an ID or alias in one discovery snapshot, then the static fallback."""
         # 与 get_cached_model_info 一致地大小写不敏感，避免同一别名仅因大小写
         # 不同在两个入口一个命中一个 404。
         clean_target = model_id.removeprefix("models/").lower()

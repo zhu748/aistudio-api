@@ -614,10 +614,10 @@ async def list_models_compat(
     session = runtime_state.client.session if runtime_state.client else None
     discovered = await model_discovery.get_models(session=session)
 
-    from .routes_models import _expand_anti_truncation_variants, _to_gemini_model
+    from .routes_models import _iter_listed_variants, _to_gemini_model
 
     gemini_models = [_to_gemini_model(item) for item in discovered]
-    gemini_models.extend(_expand_anti_truncation_variants(discovered))
+    gemini_models.extend(_iter_listed_variants(discovered))
 
     if is_claude_compat_request(http_request):
         data = [
@@ -661,17 +661,27 @@ async def get_model_compat(
     """模型详情：OpenAI / Claude 双格式。"""
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+    from .routes_models import _iter_listed_variants, _to_gemini_model
+
     session = runtime_state.client.session if runtime_state.client else None
-    model_info = await model_discovery.get_model_by_id(model_id, session=session)
-    if model_info is None:
+    discovered = await model_discovery.get_models(session=session)
+    model_info = model_discovery.find_model_by_id(model_id, discovered)
+    if model_info is not None:
+        model = _to_gemini_model(model_info)
+    else:
+        # Discovery IDs, aliases and fallbacks take precedence over synthetic IDs.
+        model = next(
+            _iter_listed_variants(
+                discovered, requested_id=model_id.removeprefix("models/")
+            ),
+            None,
+        )
+    if model is None:
         raise HTTPException(
             status_code=404,
             detail={"message": f"model '{model_id}' not found", "type": "not_found"},
         )
 
-    from .routes_models import _to_gemini_model
-
-    model = _to_gemini_model(model_info)
     clean_id = model.name.removeprefix("models/")
     if is_claude_compat_request(http_request):
         return JSONResponse(
