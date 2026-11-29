@@ -621,8 +621,9 @@ async def list_models_compat(
 
     from .routes_models import _iter_listed_variants, _to_gemini_model
 
-    gemini_models = [_to_gemini_model(item) for item in discovered]
-    gemini_models.extend(_iter_listed_variants(discovered))
+    gemini_models = chain(
+        map(_to_gemini_model, discovered), _iter_listed_variants(discovered)
+    )
 
     if is_claude_compat_request(http_request):
         data = [
