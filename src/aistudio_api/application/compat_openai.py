@@ -30,6 +30,7 @@ from aistudio_api.api.schemas import (
     GeminiTool,
 )
 from aistudio_api.api.schemas_compat import OpenAIChatCompletionRequest
+from aistudio_api.application._unary_chat_prefix import Owners
 from aistudio_api.application.compat_errors import (
     _GEMINI_TO_OPENAI_FINISH,
     _OPENAI_ERROR_TYPE,
@@ -929,6 +930,8 @@ def build_openai_completion(
     response: GeminiGenerateContentResponse,
     requested_model: str,
     stop_sequences: list[str] | None = None,
+    *,
+    verified_prefix: Owners = (),
 ) -> dict[str, object]:
     """Gemini 完整响应 → OpenAI Chat Completion 对象。"""
     finish_reason_raw: str | None = None
@@ -954,7 +957,18 @@ def build_openai_completion(
         if tail:
             text_parts.append(tail)
 
-    for part in _iter_response_parts(response):
+    for index, part in enumerate(_iter_response_parts(response)):
+        if verified_prefix:
+            # Compare owners, not just joined display text. A projection that
+            # hid, split, reordered, or added a thought cannot use this proof.
+            if getattr(part, "thought", None) is True:
+                if index >= len(verified_prefix) or verified_prefix[index] != (
+                    getattr(part, "text", None),
+                    part_payload_signature(part, "text"),
+                ):
+                    verified_prefix = ()
+            elif index < len(verified_prefix):
+                verified_prefix = ()
         raw_sig = _as_str(getattr(part, "thoughtSignature", None))
         if stops.hit is not None:
             if raw_sig and trace is not None:
@@ -1078,6 +1092,30 @@ def build_openai_completion(
                 wire_field="extra_content",
                 signature=reasoning_signature,
             )
+    elif (
+        verified_prefix
+        and len(verified_prefix) == len(reasoning_parts)
+        and finish_reason_raw == "STOP"
+        and stops.hit is None
+    ):
+        message["reasoning_details"] = [
+            {
+                "type": "reasoning.text",
+                "format": "google-gemini-v1",
+                "index": i,
+                "text": text,
+                "signature": signature,
+            }
+            for i, (text, signature) in enumerate(verified_prefix)
+        ]
+        if trace is not None:
+            for _, signature in verified_prefix:
+                trace.record_client_out_sig(
+                    carrier="thought",
+                    wire_field="reasoning_details",
+                    signature=signature,
+                )
+        dropped_thought_sigs.clear()  # These exact owners were committed instead.
     elif reasoning_signature and trace is not None:
         trace.record_client_out_drop(
             carrier="thought",

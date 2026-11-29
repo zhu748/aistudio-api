@@ -35,6 +35,7 @@ from aistudio_api.api.schemas_compat import (
     OpenAIChatCompletionRequest,
     OpenAIResponsesRequest,
 )
+from aistudio_api.application._unary_chat_prefix import UnaryChatPrefix
 from aistudio_api.application.api_service_gemini import (
     GeminiStreamResponse,
     handle_gemini_generate_content,
@@ -241,12 +242,14 @@ async def openai_chat_completions(
             len(req.messages),
         )
 
+        prefix = None if req.stream else UnaryChatPrefix()
         response = await handle_gemini_generate_content(
             resolved_model,
             gemini_req,
             client,
             stream=req.stream,
             anti_truncation=_parse_anti_truncation_header(http_request),
+            unary_chat_prefix=prefix,
         )
         if req.stream:
             if isinstance(response, StreamingResponse):
@@ -271,6 +274,7 @@ async def openai_chat_completions(
                     response,
                     requested_model=req.model,
                     stop_sequences=stop_sequences,
+                    verified_prefix=prefix.owners if prefix is not None else (),
                 )
             )
         raise HTTPException(

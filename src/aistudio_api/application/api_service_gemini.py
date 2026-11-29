@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -93,6 +93,9 @@ from aistudio_api.infrastructure.request_context import (
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.health import get_signer_health
+
+if TYPE_CHECKING:
+    from aistudio_api.application._unary_chat_prefix import UnaryChatPrefix
 
 logger = get_logger("api.gemini")
 
@@ -779,6 +782,7 @@ async def handle_gemini_generate_content(
     sdk_terminal: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
+    unary_chat_prefix: UnaryChatPrefix | None = None,
     mark_native_terminal: Callable[[bytes], bytes] | None = None,
 ):
     observation = current_request.get()
@@ -938,6 +942,15 @@ async def handle_gemini_generate_content(
                 response_obj.candidates[0].content.parts.append(
                     GeminiPartResponse(text=diagnostic)
                 )
+            elif (
+                unary_chat_prefix is not None
+                and variant is None
+                and not at_ctx.active
+                and final_fr == "STOP"
+            ):
+                # Only the winning real unary output can certify Chat details.
+                # Never pass the raw document to the route, trace, or response.
+                unary_chat_prefix.inspect(output)
             return response_obj
         except asyncio.CancelledError:
             # 客户端断开（_DeferredResponse 断连）/保活 504 取消任务：
