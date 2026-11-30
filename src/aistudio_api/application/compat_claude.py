@@ -436,23 +436,36 @@ def _claude_forced_tool_name(choice: dict[str, object]) -> str:
     return _as_str(choice.get("name")) if choice.get("type") == "tool" else ""
 
 
-def _check_strict_tool_declarations(req: ClaudeMessagesRequest) -> None:
-    """Do not promise schema-constrained input for a tool the model can call."""
+def _check_tool_declarations(req: ClaudeMessagesRequest) -> None:
+    """Reject unsupported guarantees only for custom tools the model can call."""
     choice = req.tool_choice or {}
     if not req.tools or choice.get("type") == "none":
         return
     selected = _claude_forced_tool_name(choice)
+    first_deferred: int | None = None
     for index, tool in enumerate(req.tools):
-        if tool.get("strict") is not True or tool.get("type") not in (None, "custom"):
+        strict = tool.get("strict") is True
+        if not strict and tool.get("defer_loading") is not True:
+            continue
+        if tool.get("type") not in (None, "custom"):
             continue
         name = _as_str(tool.get("name"))
         if not name or name.isspace() or (selected and name != selected):
             continue
         schema = tool.get("input_schema")
-        if isinstance(schema, dict) and schema.get("type") == "object":
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            continue
+        if strict:
             raise ValueError(
                 f"tools[{index}].strict: strict tool input validation is not supported"
             )
+        # A later strict declaration still takes precedence over deferred loading.
+        if first_deferred is None:
+            first_deferred = index
+    if first_deferred is not None:
+        raise ValueError(
+            f"tools[{first_deferred}].defer_loading: deferred tool loading is not supported"
+        )
 
 
 def _claude_tools_to_gemini(
@@ -643,7 +656,7 @@ async def claude_to_gemini_request(
                     "transcript if you intend to omit that history"
                 )
 
-    _check_strict_tool_declarations(req)
+    _check_tool_declarations(req)
 
     for message in req.messages:
         message_role = message.role.strip().lower()
