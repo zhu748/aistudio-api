@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -9,16 +10,49 @@ import re
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TypeVar
+
+import anyio
 
 # 代理 URI 里的 userinfo（``scheme://user:pass@host``）。日志与诊断展示
 # 一律走这里遮蔽；原先 proxy_bridge 与 gateway/transport 各写一份同样的
 # 正则，改一处漏一处就是凭据明文进日志。
 _PROXY_USERINFO = re.compile(r"//[^@/]+@")
+_T = TypeVar("_T")
 
 
 def mask_proxy_userinfo(uri: str) -> str:
     """遮蔽代理 URI 中的账号密码（日志 / 诊断展示用）。"""
     return _PROXY_USERINFO.sub("//***@", uri)
+
+
+def sync_directory(path: Path) -> None:
+    """Best-effort directory sync after publishing an atomic replacement."""
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+async def drain_finalizer(
+    future: asyncio.Future[_T],
+) -> asyncio.CancelledError | None:
+    """Join owned teardown work; return host cancellation for the caller to re-raise."""
+    try:
+        await asyncio.shield(future)
+    except asyncio.CancelledError as exc:
+        # Shield the worker from both level cancellation and repeated Task.cancel().
+        with anyio.CancelScope(shield=True):
+            while not future.done():
+                try:
+                    await asyncio.shield(future)
+                except asyncio.CancelledError:
+                    continue
+            future.result()
+        return exc
+    return None
 
 
 def _atomic_write_text(
@@ -51,17 +85,7 @@ def _atomic_write_text(
         if private:
             with contextlib.suppress(OSError):
                 target_path.chmod(0o600)
-        # 同步父目录使 rename 持久化（POSIX）；Windows/异常平台尽力而为
-        dir_fd = None
-        try:
-            dir_fd = os.open(str(target_path.parent), os.O_RDONLY)
-            os.fsync(dir_fd)
-        except OSError:
-            pass
-        finally:
-            if dir_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(dir_fd)
+        sync_directory(target_path.parent)
     except Exception:
         if tmp_path.exists():
             with contextlib.suppress(OSError):
@@ -112,6 +136,7 @@ def atomic_write_text(
 
 _OUTER_JSON_DECODER = json.JSONDecoder()
 _NON_WHITESPACE = re.compile(r"\S")
+_OUTER_JSON_LINES = re.compile(r"[^\n]+")
 
 
 def _complete_outer_document(raw: str, start: int) -> list[object] | None:
@@ -122,7 +147,16 @@ def _complete_outer_document(raw: str, start: int) -> list[object] | None:
     return None
 
 
-def _read_outer_frame(raw: str) -> list[object] | None:
+def _read_outer_frame(raw: str, start: int) -> list[object] | None:
+    # Like json.loads -> JSONDecoder.decode, keep two calls above raw_decode:
+    # the stdlib scanner's recursion limit can depend on Python frame depth.
+    try:
+        return _complete_outer_document(raw, start)
+    except json.JSONDecodeError:
+        return None
+
+
+def extract_outer_json(raw: str) -> list[object]:
     # Match str.strip()/lstrip() whitespace, not just JSON's four separators.
     first = _NON_WHITESPACE.search(raw)
     if first is None:
@@ -134,25 +168,14 @@ def _read_outer_frame(raw: str) -> list[object] | None:
             return []
         start = first.start()
 
-    # Like json.loads -> JSONDecoder.decode, keep two calls above raw_decode:
-    # the stdlib scanner's recursion limit can depend on Python frame depth.
-    try:
-        return _complete_outer_document(raw, start)
-    except json.JSONDecodeError:
-        return None
-
-
-def extract_outer_json(raw: str) -> list[object]:
-    document = _read_outer_frame(raw)
+    document = _read_outer_frame(raw, start)
     if document is not None:
         return document
 
-    # Keep the newline recovery separate from the single-document fast path.
-    # Strip framing before splitting so padding does not create empty rows.
-    stripped = raw.strip().removeprefix(")]}'").lstrip()
+    # Recover one LF-delimited record at a time from the original buffer.
     results = []
-    for line in stripped.split("\n"):
-        line = line.strip()
+    for match in _OUTER_JSON_LINES.finditer(raw, start):
+        line = match[0].strip()
         if not line:
             continue
         try:

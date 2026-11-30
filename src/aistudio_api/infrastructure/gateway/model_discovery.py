@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -922,13 +922,37 @@ _FALLBACK_MODELS = [
 ]
 
 
+def _index_models(
+    models: Iterable[Mapping[str, object]], *, include_aliases: bool = True
+) -> dict[str, Mapping[str, object]]:
+    index: dict[str, Mapping[str, object]] = {}
+    for model in models:
+        key = str(model.get("id") or model.get("name") or "")
+        index.setdefault(key.removeprefix("models/").lower(), model)
+        aliases = model.get("aliases")
+        if include_aliases and isinstance(aliases, list):
+            for alias in aliases:
+                index.setdefault(str(alias).lower(), model)
+    return index
+
+
+_STATIC_MODELS = (*_FALLBACK_MODELS, *_EXTRA_GUARANTEED_MODELS)
+_STATIC_MODEL_IDS = _index_models(_STATIC_MODELS, include_aliases=False)
+_STATIC_MODEL_INDEX = _index_models(_STATIC_MODELS)
+
+
 class ModelDiscoveryService:
     """动态获取 Google AI Studio 支持的模型列表（带缓存与保底）。"""
 
     def __init__(self, cache_ttl_seconds: int = 600) -> None:
         self._cache_ttl = cache_ttl_seconds
         self._cached_models: list[dict[str, object]] = []
+        self._lookup_index: (
+            tuple[list[dict[str, object]], dict[str, Mapping[str, object]]] | None
+        ) = None
         self._last_fetched_at: float = 0.0
+        self._catalog_generation = object()
+        self._fetched_generation = self._catalog_generation
         # 后台目录刷新任务（生命周期由 app lifespan 的 start/stop 管理）。
         # _refresh_bound_loop 记录任务所属事件循环：跨循环 stop 时只
         # cancel 不 await（防在陌生循环上等待引发挂死/异常）。
@@ -949,6 +973,13 @@ class ModelDiscoveryService:
             self._lock_loop = loop
         return self._lock
 
+    def _is_fresh(self) -> bool:
+        return (
+            self._fetched_generation is self._catalog_generation
+            and bool(self._cached_models)
+            and time.time() - self._last_fetched_at < self._cache_ttl
+        )
+
     async def get_models(
         self,
         *,
@@ -958,22 +989,13 @@ class ModelDiscoveryService:
         session: GatewaySession | None = None,
     ) -> list[dict[str, object]]:
         """获取可用模型列表。"""
-        now = time.time()
-        if (
-            not force_refresh
-            and self._cached_models
-            and (now - self._last_fetched_at < self._cache_ttl)
-        ):
+        if not force_refresh and self._is_fresh():
             return self._cached_models
 
         async with self._get_lock():
-            # 双重检查
-            if (
-                not force_refresh
-                and self._cached_models
-                and (time.time() - self._last_fetched_at < self._cache_ttl)
-            ):
+            if not force_refresh and self._is_fresh():
                 return self._cached_models
+            generation = self._catalog_generation
 
             # 1. 通过直接 HTTP 协议拉取
             effective_cookies = cookies
@@ -1046,10 +1068,12 @@ class ModelDiscoveryService:
                         tier=effective_tier,
                         proxy_url=effective_proxy,
                     )
-                    if models:
+                    if models and generation is self._catalog_generation:
                         merged = _merge_extra_models(models)
                         self._cached_models = merged
+                        self._lookup_index = None
                         self._last_fetched_at = time.time()
+                        self._fetched_generation = generation
                         logger.info("已更新上游模型列表: count=%d", len(merged))
                         return merged
                 except Exception as e:
@@ -1061,11 +1085,14 @@ class ModelDiscoveryService:
                 self._cached_models = _merge_extra_models(
                     [dict(m) for m in _FALLBACK_MODELS]
                 )
+                self._lookup_index = None
             # Empty/unparseable responses and missing credentials need the same
             # backoff as exceptions, including when an expired catalog exists.
             # Otherwise every queued caller repeats an unusable upstream fetch.
-            retry_ttl = min(60.0, max(0.0, self._cache_ttl))
-            self._last_fetched_at = time.time() - self._cache_ttl + retry_ttl
+            if generation is self._catalog_generation:
+                retry_ttl = min(60.0, max(0.0, self._cache_ttl))
+                self._last_fetched_at = time.time() - self._cache_ttl + retry_ttl
+                self._fetched_generation = generation
             return self._cached_models
 
     def start_background_refresh(self, tick_seconds: float = 60.0) -> None:
@@ -1123,57 +1150,40 @@ class ModelDiscoveryService:
         付费门控/思考档位/配额族用的是切换前的目录（上游
         DeconstructedCube a78e54b 同款机制）。置空 _last_fetched_at 让下一
         次 get_models（含 60s 后台 tick）立即重拉；拉取失败仍走 ≤60s 退避
-        并以旧缓存兜底，不影响请求路径。仅做一次 float 赋值，无需持锁。
+        并以旧缓存兜底。代次变化使仍在飞行中的旧拉取无法刷新 TTL。
         """
+        self._catalog_generation = object()
         self._last_fetched_at = 0.0
+
+    def _model_index(
+        self, models: list[dict[str, object]]
+    ) -> dict[str, Mapping[str, object]]:
+        snapshot = self._lookup_index
+        # Catalog updates publish a new list. Lookups share its first-match index.
+        if snapshot is None or snapshot[0] is not models:
+            snapshot = models, _index_models(models)
+            self._lookup_index = snapshot
+        return snapshot[1]
 
     async def get_model_by_id(
         self, model_id: str, session: GatewaySession | None = None
     ) -> Mapping[str, object] | None:
         """根据 model_id 或模型别名获取单个模型元数据（含保底匹配）。"""
         discovered = await self.get_models(session=session)
-        # 与 get_cached_model_info 一致地大小写不敏感，避免同一别名仅因大小写
-        # 不同在两个入口一个命中一个 404。
         clean_target = model_id.removeprefix("models/").lower()
-        for model_info in discovered:
-            model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
-            model_clean_id = model_raw_id.removeprefix("models/").lower()
-            if model_clean_id == clean_target:
-                return model_info
-            raw_aliases = model_info.get("aliases")
-            if isinstance(raw_aliases, list) and clean_target in [
-                str(a).lower() for a in raw_aliases
-            ]:
-                return model_info
-        for model_info in (*_FALLBACK_MODELS, *_EXTRA_GUARANTEED_MODELS):
-            model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
-            model_clean_id = model_raw_id.removeprefix("models/").lower()
-            if model_clean_id == clean_target:
-                return model_info
-        return None
+        return self._model_index(discovered).get(
+            clean_target, _STATIC_MODEL_IDS.get(clean_target)
+        )
 
     def get_cached_model_info(self, model_id: str) -> Mapping[str, object] | None:
         """同步查询已缓存的模型元数据（不触发网络请求）。"""
         clean_target = model_id.removeprefix("models/").lower()
 
-        def _matches(model_info: Mapping[str, object]) -> bool:
-            model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
-            if model_raw_id.removeprefix("models/").lower() == clean_target:
-                return True
-            raw_aliases = model_info.get("aliases")
-            return isinstance(raw_aliases, list) and any(
-                str(a).lower() == clean_target for a in raw_aliases
-            )
-
-        for model_info in self._cached_models:
-            if _matches(model_info):
-                return model_info
         # Cold cache: fall back to the guaranteed static catalogue so thinking
         # snapping / paid-tier detection still work before the first ListModels.
-        for model_info in (*_FALLBACK_MODELS, *_EXTRA_GUARANTEED_MODELS):
-            if _matches(model_info):
-                return model_info
-        return None
+        return self._model_index(self._cached_models).get(
+            clean_target, _STATIC_MODEL_INDEX.get(clean_target)
+        )
 
     def is_model_allowed_for_tier(self, model_id: str, tier: str | None) -> bool:
         """根据 config.yaml 付费规则以及缓存的 ListModels accessModes 判断指定订阅等级是否可访问该模型。"""

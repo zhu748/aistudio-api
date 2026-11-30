@@ -73,7 +73,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     return true
   }
 
-  const accountRows = computed<AccountWithStats[]>(() => {
+  const accountRows = computed<AccountWithStats[]>((previous) => {
     const nextCache = new Map<string, AccountWithStats>()
     const rows = accounts.value.map((a) => {
       const rot = rotationAccounts.value[a.id] || {}
@@ -89,6 +89,9 @@ export const useAccountsStore = defineStore('accounts', () => {
       nextCache.set(a.id, row)
       return row
     })
+    if (previous?.length === rows.length && rows.every((row, index) => row === previous[index])) {
+      return previous
+    }
     rowCache.clear()
     for (const [k, v] of nextCache) rowCache.set(k, v)
     return rows

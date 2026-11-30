@@ -7,6 +7,7 @@ docs/WIRE_SPECIFICATION.md
 from __future__ import annotations
 
 import json
+from sys import float_info
 
 from aistudio_api.domain.models import (
     Candidate,
@@ -191,6 +192,49 @@ def _coerce_int(value: object) -> int | None:
     return None
 
 
+def wire_file_id(wire: list[object]) -> str | None:
+    """Read the file ID in the legacy positional wire format."""
+    slot = wire[PartIndex.FILE_DATA] if len(wire) > PartIndex.FILE_DATA else None
+    if isinstance(slot, list) and slot and isinstance(slot[0], str):
+        return slot[0]
+    return None
+
+
+def _file_data(raw: object) -> dict[str, str] | None:
+    if isinstance(raw, dict):
+        uri = raw.get("fileUri") or raw.get("file_uri")
+        mime = raw.get("mimeType") or raw.get("mime_type")
+    elif isinstance(raw, list) and raw:
+        uri = raw[0]
+        mime = raw[1] if len(raw) > 1 else None
+    else:
+        return None
+    if not isinstance(uri, str) or not uri:
+        return None
+    data = {"fileUri": uri}
+    if isinstance(mime, str) and mime:
+        data["mimeType"] = mime
+    return data
+
+
+def _video_metadata(raw: object) -> dict[str, str | float] | None:
+    if not isinstance(raw, dict):
+        return None
+    data: dict[str, str | float] = {}
+    for field, alias in (("startOffset", "start_offset"), ("endOffset", "end_offset")):
+        value = raw.get(field) or raw.get(alias)
+        if isinstance(value, str) and value:
+            data[field] = value
+    fps = raw.get("fps")
+    if (
+        isinstance(fps, (int, float))
+        and not isinstance(fps, bool)
+        and abs(fps) <= float_info.max
+    ):
+        data["fps"] = float(fps)
+    return data or None
+
+
 def parse_response_part(raw_part: object) -> ResponsePart:
     # Plain text has only its two canonical slots, including an explicit empty string.
     if (
@@ -298,6 +342,12 @@ def parse_response_part(raw_part: object) -> ResponsePart:
         text=text if isinstance(text, str) else "",
         text_present=isinstance(text, str),
         inline_data=inline_data,
+        file_data=_file_data(raw_part[PartIndex.FILE_DATA])
+        if len(raw_part) > PartIndex.FILE_DATA
+        else None,
+        video_metadata=_video_metadata(raw_part[PartIndex.VIDEO_METADATA])
+        if len(raw_part) > PartIndex.VIDEO_METADATA
+        else None,
         thought=thought,
         function_call=function_call,
         function_response=function_response,
@@ -617,6 +667,8 @@ def parse_response_chunk(chunk: list[object]) -> Candidate:
         if (
             part.text_present
             or part.image
+            or part.file_data
+            or part.video_metadata
             or part.function_call
             or part.function_response
             or part.thought_signature
@@ -809,5 +861,6 @@ __all__ = [
     "parse_response_part",
     "parse_text_output",
     "parse_usage_metadata",
+    "wire_file_id",
     "wire_size_estimate",
 ]

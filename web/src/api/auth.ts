@@ -1,5 +1,5 @@
 import { request } from './client.ts'
-import type { AuthCheckResponse, SessionResponse, StatsResponse } from '@/types'
+import type { AuthCheckResponse, SessionResponse } from '@/types'
 
 export const authApi = {
   checkAuth(): Promise<AuthCheckResponse> {
@@ -16,8 +16,9 @@ export const authApi = {
     })
   },
 
-  verifyToken(token: string): Promise<StatsResponse> {
-    return request<StatsResponse>('/stats', {
+  async verifyToken(token: string): Promise<void> {
+    await request('/auth/verify', {
+      timeoutMs: 8000,
       headers: {
         Authorization: `Bearer ${token}`,
       },

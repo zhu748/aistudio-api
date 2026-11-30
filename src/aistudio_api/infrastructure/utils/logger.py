@@ -22,6 +22,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import stat
 import sys
 import threading
 import time
@@ -34,6 +36,7 @@ from typing import BinaryIO
 from aistudio_api.infrastructure.utils.common import (
     atomic_write_json,
     atomic_write_text,
+    sync_directory,
 )
 from aistudio_api.infrastructure.utils.redaction import redact_record, redact_text
 
@@ -701,21 +704,29 @@ def _mask_json_value(value: object) -> object:
     用于请求/响应体，避免 Authorization/Cookie/API Key 等凭据随 Dump
     落到控制台、内存环形缓冲（/api/logs、SSE）或磁盘文件。
     """
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
+    # Request history repeats the same fields in its events and attempts.
+    # Remember only a bounded number of decisions for this document.
+    return _mask_json_tree(value, {})
+
+
+def _mask_json_tree(value: object, masks: dict[str, bool]) -> object:
     if isinstance(value, dict):
-        return {
-            str(k): (
-                "***"
-                if _is_sensitive_key(str(k)) or str(k).lower() == "yaml_content"
-                else _mask_json_value(v)
-            )
-            for k, v in value.items()
-        }
+        result: dict[str, object] = {}
+        for key, entry in value.items():
+            name = str(key)
+            hidden = masks.get(name)
+            if hidden is None:
+                hidden = _is_sensitive_key(name) or name.lower() == "yaml_content"
+                if len(masks) < 128:
+                    masks[name] = hidden
+            result[name] = "***" if hidden else _mask_json_tree(entry, masks)
+        return result
     if isinstance(value, list):
-        return [_mask_json_value(item) for item in value]
+        return [_mask_json_tree(entry, masks) for entry in value]
     if isinstance(value, str):
         return redact_text(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
@@ -773,7 +784,6 @@ def dump_request_exchange(
     safe_headers = _mask_headers(headers)
     safe_query_params = _mask_query_params(query_params)
     safe_url = _mask_url(url)
-    header_lines = "\n".join(f"    {k}: {v}" for k, v in safe_headers.items())
 
     # 解析 + 脱敏：请求/响应体都可能携带凭据，不能直接打印/落盘原文。
     def _parse_and_mask(text: str | None) -> object | None:
@@ -789,40 +799,7 @@ def dump_request_exchange(
         None if is_stream or response_body_truncated else _parse_and_mask(response_text)
     )
 
-    # 格式化请求体（基于脱敏后的结构）
-    if request_body_truncated:
-        pretty_body = "(请求体超过转储上限，已省略)"
-    elif parsed_body is not None:
-        pretty_body = json.dumps(parsed_body, ensure_ascii=False, indent=2)
-        if len(pretty_body) > 4000:
-            pretty_body = (
-                pretty_body[:4000]
-                + f"\n... [truncated, total {len(body_text or '')} chars]"
-            )
-    else:
-        pretty_body = "(空请求体)"
-    # 格式化响应体（基于脱敏后的结构）
-    if is_stream:
-        pretty_resp = f"(流式响应{'已结束' if stream_complete else '已开始'}，耗时 {elapsed_ms:.1f}ms；正文不转储)"
-    elif response_body_truncated:
-        pretty_resp = "(响应体超过转储上限，已省略)"
-    elif parsed_resp is not None:
-        pretty_resp = json.dumps(parsed_resp, ensure_ascii=False, indent=2)
-        if len(pretty_resp) > 4000:
-            pretty_resp = (
-                pretty_resp[:4000]
-                + f"\n... [truncated, total {len(response_text or '')} chars]"
-            )
-    else:
-        pretty_resp = "(空响应体)"
     safe_resp_headers = _mask_headers(response_headers)
-    resp_header_lines = ""
-    if response_headers:
-        resp_header_lines = (
-            "响应头:\n"
-            + "\n".join(f"    {k}: {v}" for k, v in safe_resp_headers.items())
-            + "\n"
-        )
     dump_file_path: Path | None = None
     if is_dump_to_file_enabled():
         try:
@@ -892,18 +869,45 @@ def dump_request_exchange(
                         _client_dump_chunks(record_data, client_body_file, encoding),
                         private=True,
                     )
-                atomic_write_text(
-                    latest_file,
-                    _client_dump_chunks(record_data, client_body_file, encoding),
-                    private=True,
-                )
             else:
                 atomic_write_json(dump_file_path, record_data, private=True)
-                atomic_write_json(latest_file, record_data, private=True)
+            _publish_latest_dump(dump_file_path, latest_file)
             _prune_dumps(dump_folder)
         except Exception as e:
             dump_logger.warning("请求文件转储失败: %s", e)
 
+    if not console:
+        return
+
+    def _console_body(parsed: object, original: str | None, empty: str) -> str:
+        if parsed is None:
+            return empty
+        preview = json.dumps(parsed, ensure_ascii=False, indent=2)
+        if len(preview) > 4000:
+            return (
+                preview[:4000] + f"\n... [truncated, total {len(original or '')} chars]"
+            )
+        return preview
+
+    pretty_body = (
+        "(请求体超过转储上限，已省略)"
+        if request_body_truncated
+        else _console_body(parsed_body, body_text, "(空请求体)")
+    )
+    if is_stream:
+        pretty_resp = f"(流式响应{'已结束' if stream_complete else '已开始'}，耗时 {elapsed_ms:.1f}ms；正文不转储)"
+    elif response_body_truncated:
+        pretty_resp = "(响应体超过转储上限，已省略)"
+    else:
+        pretty_resp = _console_body(parsed_resp, response_text, "(空响应体)")
+    header_lines = "\n".join(f"    {k}: {v}" for k, v in safe_headers.items())
+    resp_header_lines = ""
+    if response_headers:
+        resp_header_lines = (
+            "响应头:\n"
+            + "\n".join(f"    {k}: {v}" for k, v in safe_resp_headers.items())
+            + "\n"
+        )
     file_line = f"转储文件:     {dump_file_path}\n" if dump_file_path else ""
     model_line = f"目标模型:     {model}\n" if model else ""
     acc_line = (
@@ -938,12 +942,32 @@ def dump_request_exchange(
         f"==================== [转储结束: {req_id}] ===================="
     )
 
-    if console:
-        dump_logger.info(dump_msg)
+    dump_logger.info(dump_msg)
 
 
 _last_dump_cleanup = 0.0
 _dump_cleanup_lock = threading.Lock()
+
+
+def _publish_latest_dump(source: Path, latest: Path) -> None:
+    staged = latest.with_suffix(f".tmp.{os.getpid()}_{time.time_ns()}")
+    try:
+        try:
+            staged.hardlink_to(source)
+        except OSError:
+            # Some mounted filesystems lack hard links. Preserve the archived
+            # bytes with a bounded copy, including the original file's privacy.
+            staged.touch(mode=0o600, exist_ok=False)
+            with source.open("rb") as original, staged.open("wb") as output:
+                shutil.copyfileobj(original, output, length=128 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+        with _dump_cleanup_lock:
+            staged.replace(latest)
+        sync_directory(latest.parent)
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
 
 
 def _prune_dumps(folder: Path) -> None:
@@ -956,49 +980,42 @@ def _prune_dumps(folder: Path) -> None:
         _last_dump_cleanup = now
         from aistudio_api.config import settings
 
-        def modified(path: Path) -> float:
-            try:
-                return path.stat().st_mtime
-            except OSError:
-                return 0
-
-        # 上游交换快照（req_*.upstream[.ok].json）有独立生命周期：成功环
-        # 形淘汰 + 错误不设条数限（仅手动清理），不得被 dump 保留策略
-        # （数量/时长/总量）顺带清扫。
-        files = sorted(
-            (
-                path
-                for path in folder.glob("req_*.json")
-                if not path.name.endswith((".upstream.json", ".upstream.ok.json"))
-            ),
-            key=modified,
-            reverse=True,
-        )
+        # 上游交换快照使用独立的保留策略。
         latest = folder / "latest_request.json"
-        all_files = [*files, *([latest] if latest.is_file() else [])]
-        for path in all_files:
+        files: list[tuple[Path, os.stat_result]] = []
+        for path in [latest, *folder.glob("req_*.json")]:
+            if path.name.endswith((".upstream.json", ".upstream.ok.json")):
+                continue
             try:
-                if now - path.stat().st_mtime > settings.dump_max_age_days * 86400:
+                info = path.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                files.append((path, info))
+
+        cutoff = now - settings.dump_max_age_days * 86400
+        total = count = 0
+        counted_links: set[tuple[int, int]] = set()
+        for path, info in sorted(
+            files, key=lambda entry: entry[1].st_mtime_ns, reverse=True
+        ):
+            expired = info.st_mtime < cutoff
+            if path != latest and not expired:
+                count += 1
+            link = (
+                (info.st_dev, info.st_ino)
+                if info.st_ino and info.st_nlink > 1
+                else None
+            )
+            size = 0 if link in counted_links else info.st_size
+            if (
+                expired
+                or (path != latest and count > settings.dump_max_files)
+                or total + size > settings.dump_max_total_bytes
+            ):
+                with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
-            except OSError:
-                continue
-
-        kept: list[Path] = []
-        for path in files:
-            if not path.is_file():
-                continue
-            kept.append(path)
-            if len(kept) > settings.dump_max_files:
-                path.unlink(missing_ok=True)
-
-        remaining = [*kept, *([latest] if latest.is_file() else [])]
-        total = 0
-        for path in sorted(remaining, key=modified, reverse=True):
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            if total + size > settings.dump_max_total_bytes:
-                path.unlink(missing_ok=True)
             else:
                 total += size
+                if link is not None:
+                    counted_links.add(link)

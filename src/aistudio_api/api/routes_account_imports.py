@@ -15,11 +15,13 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from aistudio_api.api.dependencies import get_account_service, get_runtime_state
 from aistudio_api.api.routes_accounts import AccountResponse, to_account_response
+from aistudio_api.config import resolve_data_dir, settings
 from aistudio_api.infrastructure.account.cookie_parser import (
     parse_cookie_string,
     probe_account_benefit_tier,
@@ -35,6 +37,47 @@ if TYPE_CHECKING:
 logger = get_logger("routes.account_imports")
 
 router = APIRouter(prefix="/accounts")
+_bundle_file_reader = anyio.CapacityLimiter(1)
+
+
+def _read_bundle_file(file_path: str) -> object:
+    """Read at most the configured bytes from an allowed JSON file."""
+    project_root = Path(__file__).resolve().parents[3]
+    allowed_roots = [(Path.cwd() / "data").resolve(), (project_root / "data").resolve()]
+    with contextlib.suppress(OSError):
+        allowed_roots.append(resolve_data_dir().resolve())
+    for raw_root in os.getenv("AISTUDIO_IMPORT_ROOTS", "").split(os.pathsep):
+        if raw_root.strip():
+            allowed_roots.append(Path(raw_root.strip()).expanduser().resolve())
+    path = Path(file_path).expanduser().resolve()
+    if path.suffix.lower() != ".json" or not any(
+        path.is_relative_to(root) for root in allowed_roots
+    ):
+        raise HTTPException(400, "文件路径不在允许的导入目录内")
+    if not path.is_file():
+        raise HTTPException(400, "文件不存在或不是有效 JSON 文件")
+    try:
+        limit = settings.import_bundle_max_bytes
+        with path.open("rb") as source:
+            # A descriptor size check avoids a large allocation for oversized files.
+            if os.fstat(source.fileno()).st_size > limit:
+                raise HTTPException(413, "本地导入文件超过大小上限")
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise HTTPException(413, "本地导入文件超过大小上限")
+        return json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.warning("导入文件读取/解析失败: %s", type(exc).__name__)
+        raise HTTPException(400, "读取或解析导入文件失败") from exc
+
+
+def _bundle_items(data: object) -> list[dict[str, object]]:
+    rows = (
+        data.get("accounts") or data.get("profiles") if isinstance(data, dict) else data
+    )
+    if not isinstance(rows, list):
+        return []
+    return [item for item in rows if isinstance(item, dict) and item.get("cookies")]
 
 
 def _masked_proxy_for_request(
@@ -367,7 +410,6 @@ async def import_bundle(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ImportBundleResponse:
     """批量导入多个账号的凭据 Bundle（支持传入 JSON 文本、直接解析列表或服务器本地文件路径）。"""
-    import json
     import secrets
 
     from aistudio_api.infrastructure.account.cookie_parser import (
@@ -397,65 +439,12 @@ async def import_bundle(
             raise HTTPException(
                 status_code=400, detail=f"JSON 内容解析失败: {e}"
             ) from e
-        if isinstance(raw_data, list):
-            raw_list = raw_data
-        elif isinstance(raw_data, dict):
-            raw_list = raw_data.get("accounts") or raw_data.get("profiles") or []
-        else:
-            raw_list = []
-        for item in raw_list:
-            if isinstance(item, dict) and item.get("cookies"):
-                items_to_import.append(item)
+        items_to_import = _bundle_items(raw_data)
     elif req.file_path:
-        # 安全：file_path 只允许读取受信任的导入根目录下的 JSON 文件。
-        # 此前对任意绝对路径 read_text 并回显 str(e)/绝对路径，等价于
-        # 认证后的任意文件读 + 存在性探测。根目录默认取 cwd 与项目根下
-        # 的 data/ 目录，可通过 AISTUDIO_IMPORT_ROOTS（os.pathsep 分隔）
-        # 追加；前端示例里的 /sdcard/Download/... 需由部署者显式登记。
-        # 本文件位于 <repo>/src/aistudio_api/api/，因此 parents[3] 才是仓库根
-        # （parents[4] 会越界到盘符根，把 /data 之类放进白名单，同时也让
-        # 非仓库 cwd 启动时项目自身的 data/ 反而不在白名单内）。
-        project_root = Path(__file__).resolve().parents[3]
-        allowed_roots: list[Path] = [
-            (Path.cwd() / "data").resolve(),
-            (project_root / "data").resolve(),
-        ]
-        # 自定义数据目录部署（AISTUDIO_DATA_DIR，PaaS/测试常见）下，用户
-        # 把导出 JSON 放在真实数据目录内也应可导入。
-        with contextlib.suppress(Exception):
-            from aistudio_api.config import resolve_data_dir
-
-            allowed_roots.append(resolve_data_dir().resolve())
-        env_roots = os.getenv("AISTUDIO_IMPORT_ROOTS", "")
-        for raw_root in env_roots.split(os.pathsep):
-            if raw_root.strip():
-                allowed_roots.append(Path(raw_root.strip()).expanduser().resolve())
-        fpath = Path(req.file_path).expanduser().resolve()
-        if (
-            not any(fpath.is_relative_to(root) for root in allowed_roots)
-            or fpath.suffix.lower() != ".json"
-        ):
-            raise HTTPException(status_code=400, detail="文件路径不在允许的导入目录内")
-        if not fpath.is_file():
-            raise HTTPException(
-                status_code=400, detail="文件不存在或不是有效 JSON 文件"
-            )
-        try:
-            raw_text = fpath.read_text(encoding="utf-8")
-            raw_data = json.loads(raw_text)
-        except Exception as e:
-            # 不回显 str(e)（可能含绝对路径/内容片段），仅给固定文案
-            logger.warning("导入文件读取/解析失败: %s", type(e).__name__)
-            raise HTTPException(status_code=400, detail="读取或解析导入文件失败") from e
-        if isinstance(raw_data, list):
-            raw_list = raw_data
-        elif isinstance(raw_data, dict):
-            raw_list = raw_data.get("accounts") or raw_data.get("profiles") or []
-        else:
-            raw_list = []
-        for item in raw_list:
-            if isinstance(item, dict) and item.get("cookies"):
-                items_to_import.append(item)
+        data = await anyio.to_thread.run_sync(
+            _read_bundle_file, req.file_path, limiter=_bundle_file_reader
+        )
+        items_to_import = _bundle_items(data)
     else:
         raise HTTPException(
             status_code=400,

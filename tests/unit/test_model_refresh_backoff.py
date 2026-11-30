@@ -106,3 +106,30 @@ async def test_invalidate_cache_forces_immediate_refetch(monkeypatch):
     )
     assert all(result for result in results)
     assert fetch.await_count == 1  # 并发请求合并为一次拉网
+
+
+async def test_switch_during_refresh_preserves_invalidation_and_replaces_index(
+    monkeypatch,
+):
+    service = module.ModelDiscoveryService()
+    fetch = AsyncMock(return_value=[{"id": "before", "aliases": ["Latest"]}])
+    monkeypatch.setattr(service, "_fetch_via_http", fetch)
+    cookies = {"SAPISID": "fixture"}
+    await service.get_models(cookies=cookies)
+    before = service.get_cached_model_info("models/LATEST")
+    assert before is not None and before["id"] == "before"
+
+    async def stale(*args, **kwargs):
+        service.invalidate_cache()
+        return [{"id": "stale", "aliases": ["latest"]}]
+
+    fetch.side_effect = stale
+    await service.get_models(force_refresh=True, cookies=cookies)
+    assert service.get_cached_model_info("stale") is None
+    fetch.side_effect = None
+    fetch.return_value = [{"id": "after", "aliases": ["latest"]}]
+    await service.get_models(cookies=cookies)
+    assert fetch.await_count == 3
+    assert service.get_cached_model_info("before") is None
+    after = await service.get_model_by_id("LATEST")
+    assert after is not None and after["id"] == "after"

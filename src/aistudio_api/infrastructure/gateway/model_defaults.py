@@ -692,13 +692,8 @@ def _load_default_config_template() -> dict[str, object]:
     return dict(_FALLBACK_DEFAULT_CONFIG)
 
 
-def _default_config() -> dict[str, object]:
-    """默认配置（deep copy，调用方任意改写互不影响）。
-
-    首次调用懒加载 defaults/config.yaml 并进程级缓存（锁内双检，读失败
-    兜底内置最小默认块）；此后每次返回深拷贝。合并语义（rotator /
-    model_defaults 深合并见 _load_yaml_config）要求返回可变独立副本。
-    """
+def _read_default_config() -> dict[str, object]:
+    """Return the shared default configuration for read-only use."""
     global _default_config_template
     template = _default_config_template
     if template is None:
@@ -707,7 +702,12 @@ def _default_config() -> dict[str, object]:
             if template is None:
                 template = _load_default_config_template()
                 _default_config_template = template
-    return copy.deepcopy(template)
+    return template
+
+
+def _default_config() -> dict[str, object]:
+    """Return independent defaults for callers that merge or modify them."""
+    return copy.deepcopy(_read_default_config())
 
 
 # 兜底最小默认块：仅覆盖运行时硬依赖的键（_load_yaml_config 的深合并、
@@ -804,24 +804,19 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, object] = {
 }
 
 
-_CONFIG_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
-_API_KEYS_CACHE: dict[str, tuple[float, frozenset[str], list[dict[str, str]]]] = {}
+_CONFIG_CACHE: dict[str, tuple[int, dict[str, object]]] = {}
+_API_KEYS_CACHE: dict[str, tuple[int, frozenset[str], list[dict[str, str]]]] = {}
 
 
-def _cached_mtime(path: Path) -> float:
-    """取 config.yaml 的 mtime（文件缺失/不可读统一回退 0.0）。
-
-    此前 7 处各自手写 ``stat().st_mtime`` + exists/OSError 守卫（个别处只写
-    其中一半），语义相同但样板漂移（见 P6 收敛）；统一入口后失效语义不变：
-    缓存键/命中判定仍按 mtime 相等比较，mtime 变化即失效。
-    """
+def _cached_mtime(path: Path) -> int:
+    """Return the integer nanosecond timestamp used by all config caches."""
     try:
-        return path.stat().st_mtime if path.exists() else 0.0
+        return path.stat().st_mtime_ns
     except OSError:
-        return 0.0
+        return 0
 
 
-def _cache_fresh(cached_mtime: float | None, mtime: float) -> bool:
+def _cache_fresh(cached_mtime: int | None, mtime: int) -> bool:
     """mtime 缓存命中判定：缓存记录的 mtime 与当前一致才视为新鲜。
 
     各处条目均为「首元素是 mtime」的 tuple（形状不一），调用方以
@@ -835,7 +830,8 @@ def invalidate_config_cache() -> None:
     """Clear in-memory configuration and API keys cache."""
     _CONFIG_CACHE.clear()
     _API_KEYS_CACHE.clear()
-    _TIER_QUOTA_CACHE.clear()
+    with _TIER_QUOTA_CACHE_LOCK:
+        _TIER_QUOTA_CACHE.clear()
     _compiled_profiles.cache_clear()
     _compiled_model_overrides.cache_clear()
     _anti_truncation_cache.clear()
@@ -853,12 +849,13 @@ def invalidate_config_cache() -> None:
 # 单次约 120µs，50 账号 × 10 模型时单次 /api/stats 就要 70ms+ 同步阻塞
 # 事件循环。这里按 (路径, mtime, tier, model) 做记忆化：mtime 变化即失效，
 # 与 _CONFIG_CACHE 的失效语义保持一致。
-_TIER_QUOTA_CACHE: dict[tuple[str, float, str, str], int] = {}
+_TIER_QUOTA_CACHE: dict[tuple[str, int, str, str], int] = {}
 _TIER_QUOTA_CACHE_MAX = 512
+_TIER_QUOTA_CACHE_LOCK = threading.Lock()
 
 
-_anti_truncation_cache: dict[str, tuple[float, dict[str, object]]] = {}
-_compat_cache: dict[str, tuple[float, dict[str, object]]] = {}
+_anti_truncation_cache: dict[str, tuple[int, dict[str, object]]] = {}
+_compat_cache: dict[str, tuple[int, dict[str, object]]] = {}
 
 
 # config.yaml 的写入方不止本模块：api/routes_system.py 的 PUT /config/yaml 与
@@ -911,7 +908,7 @@ def update_config_yaml_document(
 
 # 出站保活面板设置（config.yaml network.keepalive_*；读写均含 mtime 缓存 /
 # 写锁语义，与 compat / anti_truncation 同款骨架）。
-_keepalive_cache: dict[str, tuple[float, dict[str, object]]] = {}
+_keepalive_cache: dict[str, tuple[int, dict[str, object]]] = {}
 _KEEPALIVE_MIN_INTERVAL = 5  # 与 outbound_keepalive._MIN_INTERVAL_SECONDS 一致
 
 
@@ -1157,56 +1154,53 @@ def update_anti_truncation_settings(
 
 
 def _load_yaml_config(config_path: Path) -> dict[str, object]:
-    if not config_path.exists():
-        return _default_config()
+    """Read a configuration snapshot. Callers treat it as read-only."""
+    try:
+        mtime = config_path.stat().st_mtime_ns
+    except (FileNotFoundError, NotADirectoryError):
+        return _read_default_config()
 
     # 缓存键用 absolute() 而非 resolve()：Windows 上 resolve() 会逐段做
     # 符号链接/大小写归一化（实测 96~141µs/次，比 absolute() 慢 300 倍以上），
     # 而这条路径每处理一个配置项都要走一次（resolve_model_defaults、
     # get_configured_api_keys 等），是本项目的头号热点。
     path_key = str(config_path.absolute())
-    mtime = _cached_mtime(config_path)
-
     cached = _CONFIG_CACHE.get(path_key)
     if cached is not None and _cache_fresh(cached[0], mtime):
         return cached[1]
 
-    loaded = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    try:
+        content = config_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return _read_default_config()
+    loaded = yaml.safe_load(content) or {}
     if not isinstance(loaded, dict):
         loaded = {}
     merged: dict[str, object] = _default_config()
+    base_rotator = merged.get("rotator")
+    base_model_defaults = merged.get("model_defaults")
     merged.update(loaded)
     # rotator 部分块深合并：用户只写 rotator.max_retries 时不该把整个
     # 默认块（cooldowns/tier_weights）吞掉——那会让 record_rate_limited
     # 直接 KeyError（429 变 500）、选路抛 RuntimeError
     raw_loaded_rotator = loaded.get("rotator")
-    if isinstance(raw_loaded_rotator, dict):
-        base_rotator = _default_config().get("rotator")
-        if isinstance(base_rotator, dict):
-            merged_rotator = dict(base_rotator)
-            merged_rotator.update(raw_loaded_rotator)
-            for sub_key in ("cooldowns", "tier_weights"):
-                base_sub = base_rotator.get(sub_key)
-                loaded_sub = raw_loaded_rotator.get(sub_key)
-                if isinstance(base_sub, dict) and isinstance(loaded_sub, dict):
-                    merged_sub = dict(base_sub)
-                    merged_sub.update(loaded_sub)
-                    merged_rotator[sub_key] = merged_sub
-            merged["rotator"] = merged_rotator
-    raw_merged_defaults = merged.get("model_defaults")
+    if isinstance(raw_loaded_rotator, dict) and isinstance(base_rotator, dict):
+        merged_rotator = {**base_rotator, **raw_loaded_rotator}
+        for sub_key in ("cooldowns", "tier_weights"):
+            base_sub = base_rotator.get(sub_key)
+            loaded_sub = raw_loaded_rotator.get(sub_key)
+            if isinstance(base_sub, dict) and isinstance(loaded_sub, dict):
+                merged_rotator[sub_key] = {**base_sub, **loaded_sub}
+        merged["rotator"] = merged_rotator
     raw_loaded_defaults = loaded.get("model_defaults")
-    if isinstance(raw_merged_defaults, dict) and isinstance(raw_loaded_defaults, dict):
-        def_config = _default_config()
-        def_md = def_config.get("model_defaults")
-        merged_model_defaults = dict(def_md if isinstance(def_md, dict) else {})
-        merged_model_defaults.update(raw_loaded_defaults)
-        merged["model_defaults"] = merged_model_defaults
+    if isinstance(raw_loaded_defaults, dict) and isinstance(base_model_defaults, dict):
+        merged["model_defaults"] = {**base_model_defaults, **raw_loaded_defaults}
     _CONFIG_CACHE[path_key] = (mtime, merged)
     return merged
 
 
 @lru_cache(maxsize=8)
-def _compiled_profiles(config_path: str, _mtime: float) -> tuple[ModelProfile, ...]:
+def _compiled_profiles(config_path: str, _mtime: int) -> tuple[ModelProfile, ...]:
     """编译模型 profiles。
 
     缓存键必须含 mtime（2.4）：旧实现仅按路径缓存，手工编辑 config.yaml
@@ -1227,7 +1221,7 @@ def _compiled_profiles(config_path: str, _mtime: float) -> tuple[ModelProfile, .
 
 @lru_cache(maxsize=8)
 def _compiled_model_overrides(
-    config_path: str, _mtime: float
+    config_path: str, _mtime: int
 ) -> dict[str, ModelDefaults]:
     """编译模型级覆盖（缓存键含 mtime，理由同 _compiled_profiles）。"""
     config = _load_yaml_config(Path(config_path))
@@ -1424,19 +1418,22 @@ def update_configured_logging_settings(
 
 
 # ─── 订阅层级每日软额度 (Tier Quotas) 与预设方案 (Presets) ───
+def _configured_dict_section(
+    config_path: str | os.PathLike[str] | None, section: str
+) -> dict[str, object]:
+    config = _load_yaml_config(_resolve_config_path(config_path))
+    value = config.get(section)
+    if isinstance(value, dict) and config is not _default_config_template:
+        return value
+    fallback = _read_default_config().get(section)
+    return copy.deepcopy(fallback) if isinstance(fallback, dict) else {}
+
+
 def get_configured_tier_quotas(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """获取 config.yaml 中配置的订阅层级软额度规则，若缺失则安全回退至系统默认配置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
-    raw_quotas = config.get("tier_quotas")
-    if isinstance(raw_quotas, dict):
-        return raw_quotas
-    def_quotas = _default_config().get("tier_quotas")
-    if isinstance(def_quotas, dict):
-        return def_quotas
-    return {}
+    return _configured_dict_section(config_path, "tier_quotas")
 
 
 def resolve_tier_quota(
@@ -1454,19 +1451,19 @@ def resolve_tier_quota(
         (tier or "").strip().lower(),
         normalized_model,
     )
-    cached_quota = _TIER_QUOTA_CACHE.get(cache_key)
-    if cached_quota is not None:
-        # 命中即移到末尾：dict 保持插入序，溢出时丢队首即近似 LRU
-        _TIER_QUOTA_CACHE[cache_key] = _TIER_QUOTA_CACHE.pop(cache_key)
-        return cached_quota
+    with _TIER_QUOTA_CACHE_LOCK:
+        cached_quota = _TIER_QUOTA_CACHE.pop(cache_key, None)
+        if cached_quota is not None:
+            _TIER_QUOTA_CACHE[cache_key] = cached_quota
+            return cached_quota
 
     quota = _resolve_tier_quota_uncached(tier, normalized_model, resolved_path)
-    if len(_TIER_QUOTA_CACHE) >= _TIER_QUOTA_CACHE_MAX:
-        # LRU 淘汰（L5）：满额整体 clear 会造成周期性惊群（全部调用方同帧重算），
-        # 改为丢最旧的一半，保留近期热点。
-        for _ in range(_TIER_QUOTA_CACHE_MAX // 2):
-            _TIER_QUOTA_CACHE.pop(next(iter(_TIER_QUOTA_CACHE)), None)
-    _TIER_QUOTA_CACHE[cache_key] = quota
+    with _TIER_QUOTA_CACHE_LOCK:
+        if len(_TIER_QUOTA_CACHE) >= _TIER_QUOTA_CACHE_MAX:
+            # 清掉最旧的一半，保留近期热点。
+            for _ in range(_TIER_QUOTA_CACHE_MAX // 2):
+                del _TIER_QUOTA_CACHE[next(iter(_TIER_QUOTA_CACHE))]
+        _TIER_QUOTA_CACHE[cache_key] = quota
     return quota
 
 
@@ -1549,9 +1546,9 @@ def get_configured_presets(
     resolved_path = _resolve_config_path(config_path)
     config = _load_yaml_config(resolved_path)
     raw_presets = config.get("account_presets")
-    if isinstance(raw_presets, list):
+    if isinstance(raw_presets, list) and config is not _default_config_template:
         return [p for p in raw_presets if isinstance(p, dict)]
-    def_presets = _default_config().get("account_presets")
+    def_presets = copy.deepcopy(_read_default_config().get("account_presets"))
     if isinstance(def_presets, list):
         return [p for p in def_presets if isinstance(p, dict)]
     return []
@@ -1561,30 +1558,14 @@ def get_configured_rotator_settings(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """获取 config.yaml 中配置的 rotator 调度策略、打分权重与冷却时间，若缺失安全回退至系统默认配置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
-    raw_rotator = config.get("rotator")
-    if isinstance(raw_rotator, dict):
-        return raw_rotator
-    def_rotator = _default_config().get("rotator")
-    if isinstance(def_rotator, dict):
-        return def_rotator
-    return {}
+    return _configured_dict_section(config_path, "rotator")
 
 
 def get_configured_paid_model_rules(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """获取 config.yaml 中配置的 paid_model_rules 付费模型判定与准入规则，若缺失安全回退至系统默认配置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
-    raw_rules = config.get("paid_model_rules")
-    if isinstance(raw_rules, dict):
-        return raw_rules
-    def_rules = _default_config().get("paid_model_rules")
-    if isinstance(def_rules, dict):
-        return def_rules
-    return {}
+    return _configured_dict_section(config_path, "paid_model_rules")
 
 
 # ─── WAA 本地签名节点（固定唯一，无多节点切换） ───

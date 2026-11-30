@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 
 import httpx
@@ -12,9 +14,13 @@ from fastapi import FastAPI
 
 from aistudio_api.api.routes_operations import router
 from aistudio_api.config import settings
+from aistudio_api.infrastructure.gateway.transport import HTTPStreamTransport
 from aistudio_api.infrastructure.request_context import RequestContext, current_request
 from aistudio_api.infrastructure.request_history import request_history
-from aistudio_api.infrastructure.utils import upstream_dump as dump
+from aistudio_api.infrastructure.utils import (
+    logger as log_module,
+    upstream_dump as dump,
+)
 from aistudio_api.infrastructure.utils.logger import set_dump_dir
 
 
@@ -55,6 +61,77 @@ def test_sanitize_wire_body_non_json_falls_back_to_head():
 
 MODEL_URL = "https://x/$rpc/MakerSuiteService/GenerateContent"
 COUNT_URL = "https://x/$rpc/MakerSuiteService/CountTokens"
+
+
+@pytest.mark.parametrize(
+    ("stream", "status", "capped"),
+    [(True, 200, False), (True, 500, False), (False, 200, False), (True, 200, True)],
+)
+async def test_file_capture_archives_complete_model_response(
+    monkeypatch, tmp_path, stream, status, capped
+):
+    monkeypatch.setenv("AISTUDIO_UPSTREAM_SNAPSHOT_KEEP", "5")
+    monkeypatch.setattr(log_module, "_dump_to_file_override", True)
+    monkeypatch.setattr(
+        settings, "upstream_capture_max_bytes", 128 * 1024 if capped else 1024 * 1024
+    )
+    raw = b"x" * (430 * 1024) + b"\xff\x00complete-tail"
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for index in range(0, len(raw), 20001):
+                yield raw[index : index + 20001]
+
+    upstream = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            status, headers={"content-type": "application/json"}, stream=Body()
+        )
+    )
+
+    @asynccontextmanager
+    async def lease(_proxy):
+        async with httpx.AsyncClient(transport=upstream) as client:
+            yield client
+
+    async def preflight(**_kwargs):
+        pass
+
+    transport = HTTPStreamTransport()
+    monkeypatch.setattr(transport, "_lease_client", lease)
+    monkeypatch.setattr(transport, "_ensure_cors_preflight", preflight)
+    token = current_request.set(RequestContext("req_full_snapshot", category="model"))
+    try:
+        if stream:
+            chunks = [
+                chunk
+                async for kind, chunk in transport.send_streaming_request(
+                    url=MODEL_URL, headers={}, body='["sent-request"]'
+                )
+                if kind == "chunk" and isinstance(chunk, bytes)
+            ]
+            assert b"".join(chunks) == (raw if status == 200 else raw[:65536])
+        else:
+            status_code, data = await transport.send_request(
+                url=MODEL_URL, headers={}, body='["sent-request"]'
+            )
+            assert status_code == status and data == raw
+    finally:
+        current_request.reset(token)
+
+    suffix = ".upstream.ok.json" if status == 200 else ".upstream.json"
+    snapshot = tmp_path / ("req_full_snapshot" + suffix)
+    archived = json.loads(snapshot.read_bytes())
+    assert archived["upstream"]["wire_body"] == ["sent-request"]
+    assert archived["response"]["body_complete"] is not capped
+    assert archived["response"]["body"] == "x" * 65536
+    if capped:
+        assert archived["response"]["body_capture_reason"] == "size_limit"
+        assert "response_body_base64" not in archived
+    else:
+        assert base64.b64decode(archived["response_body_base64"], validate=True) == raw
+        with snapshot.open("rb") as source:
+            preview = dump.read_upstream_snapshot_preview(source, legacy_max_bytes=1)
+        assert "response_body_base64" not in preview
 
 
 @pytest.mark.parametrize("request_id", [None, "req_same_request"])

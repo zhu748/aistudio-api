@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from starlette.requests import ClientDisconnect
 
 from aistudio_api.api import routes_operations as admin
 from aistudio_api.api.app import app
@@ -285,6 +286,27 @@ async def test_matched_file_is_not_reopened(offline, monkeypatch, tmp_path, down
     if download:
         assert response.content == original
     assert len(seen) == 2 and all(f.closed for f in seen)
+
+
+async def test_snapshot_download_closes_file_when_client_disconnects(offline, tmp_path):
+    rid = "req_disconnect_download"
+    request_history().insert(
+        request_snapshot(RequestContext(rid, category="model", status_code=200))
+    )
+    (tmp_path / f"{rid}.upstream.ok.json").write_bytes(b"x" * 100_000)
+    response = await admin.request_upstream_exchange(rid, download=True)
+    assert isinstance(response, admin._CaptureFileResponse)
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("connection closed")
+
+    async def receive():
+        pytest.fail("ASGI 2.4 reports disconnects through send")
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    assert response.source.closed
 
 
 @pytest.mark.parametrize("ordinal", [None, 3], ids=["legacy", "stale-same-status"])

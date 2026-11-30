@@ -1,6 +1,8 @@
 """Complete bad wire chunks are errors; metadata alone is not generated content."""
 
 import json
+import weakref
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -80,6 +82,48 @@ async def test_bad_complete_chunk_after_content_cannot_finish_successfully():
     raw = b"[[" + json.dumps(chunk).encode() + b",[1,broken]]]"
     with pytest.raises(TransportError):
         await collect([raw])
+
+
+async def test_previous_decoded_wire_chunk_is_released_during_the_next_read(
+    monkeypatch,
+):
+    class DecodedChunk(list):
+        pass
+
+    decoded = []
+
+    def observe_loads(data):
+        value = DecodedChunk(json.loads(data))
+        decoded.append(weakref.ref(value))
+        return value
+
+    class Session:
+        async def send_streaming_request(self, **kwargs):
+            yield "status", 200
+            chunk = [[[[[[None, "answer"]], "model"], 1]]]
+            yield "chunk", json.dumps([[chunk]]).encode()
+            assert len(decoded) == 1 and decoded[0]() is None
+
+    monkeypatch.setattr(module, "json", SimpleNamespace(loads=observe_loads))
+    events = [
+        event
+        async for event in StreamingGateway(cast(Any, Session())).stream_chat(
+            request=PreparedRequest(url="https://example.com", headers={}, body="[]"),
+            model="test",
+        )
+    ]
+    assert ("body", "answer") in events
+    assert ("finish_reason", 1) in events
+
+
+async def test_repair_preserves_large_unicode_text_with_bare_controls_and_escapes():
+    text = "中文🌱" * 20_000 + "\n\t" + r"\"quoted\\" + "\x1f中文"
+    content = [[[None, text]], "model"]
+    raw = json.dumps([[[[[content]]]]], ensure_ascii=False)
+    raw = raw.replace(r"\n\t", "\n\t").replace(r"\u001f", "\x1f")
+    events = await collect([raw[: raw.rindex('"')].encode()])
+    assert ("body", text) in events
+    assert ("finish_reason", 5) in events
 
 
 @pytest.mark.parametrize("truncated", [False, True])

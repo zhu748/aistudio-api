@@ -197,20 +197,21 @@ def test_byte_slot_converts_padded_and_unpadded_sdk_spellings_only(size):
         ]
 
 
-def test_leave_unrelated_and_malformed_byte_spellings_alone():
-    for spelling in (
-        "aGk",
-        "//4A+w==",
-        "QUJDREVGR0hJSktMTU5PUA",  # Standard, including unpadded.
-        "not~b64_",
-        "AAAAA===",
-        "__4A-w=",
-        "__4A+w==",
-        "_x==",
-        " __4A-w== ",
-    ):
-        assert AistudioPart(inline_data=(_MIME, spelling)).to_wire() == [
-            None,
-            None,
-            [_MIME, spelling],
-        ]
+@pytest.mark.parametrize(
+    ("spelling", "canonical"),
+    [
+        ("aGk", "aGk="),
+        ("//4A+w==", "//4A+w=="),
+        ("QUJDREVGR0hJSktMTU5PUA", "QUJDREVGR0hJSktMTU5PUA=="),
+        (" __4A-w== ", "//4A+w=="),
+        ("\u3000__4\u2003A-\x1fw==\x85", "//4A+w=="),
+        ("not~b64_", "not~b64_"),
+        ("AAAAA===", "AAAAA==="),
+        ("__4A-w=", "__4A-w="),
+        ("__4A+w==", "__4A+w=="),
+        ("_x==", "_x=="),
+    ],
+)
+def test_wire_canonicalizes_valid_media_spellings(spelling, canonical):
+    part = AistudioPart(inline_data=(_MIME, spelling))
+    assert part.to_wire() == [None, None, [_MIME, canonical]]

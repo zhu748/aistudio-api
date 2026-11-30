@@ -40,6 +40,16 @@ class TransportError(RuntimeError):
     """Upstream HTTP or WAA proof transport failure before completion."""
 
 
+class RequestMemoryLimitExceeded(RequestError):
+    def __init__(self) -> None:
+        super().__init__(503, "Gateway in-flight memory budget exhausted")
+
+
+class UpstreamResponseSizeExceeded(RequestError):
+    def __init__(self) -> None:
+        super().__init__(502, "Upstream response exceeds the configured size limit")
+
+
 GRPC_CODE_TO_HTTP: dict[int, int] = {
     1: 499,  # CANCELLED
     2: 500,  # UNKNOWN
@@ -266,6 +276,8 @@ def is_retryable_upstream_error(exc: Exception) -> bool:
 
     Permission, quota and invalid requests retain their own recovery policies.
     """
+    if isinstance(exc, (RequestMemoryLimitExceeded, UpstreamResponseSizeExceeded)):
+        return False
     return is_transport_error(exc) or (
         isinstance(exc, RequestError) and exc.status in (502, 503, 504)
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 from aistudio_api.infrastructure.gateway.wire_parser import (
     WIRE_RESPONSE_ID_INDEX,
@@ -19,11 +19,12 @@ from aistudio_api.infrastructure.gateway.wire_unicode import (
 
 XSSI_PREFIX = ")]}'"
 _MAX_JSON_CHUNK_BYTES = 64 * 1024 * 1024
+_MAX_REPAIR_CHARS = 1024 * 1024
+_FRAGMENTS_PER_BLOCK = 128
+_DIRECT_FRAGMENT_CHARS = 1024
 
-# Skip strings with C-level substring searches. A regex character class still
-# tests every base64 character; str.find uses the optimized substring scanner.
-# Only the next quote/backslash matters while inside a string.
 _STRUCT_SCAN_RE = re.compile(r'["\[\]{}]')
+_REPAIR_SCAN_RE = re.compile(r'["\\\[\]{}\x00-\x1f]')
 
 _TRAILING_JUNK = " \t\r\n,"
 _INCOMPLETE_UNICODE_RE = re.compile(r"\\u[0-9a-fA-F]{0,3}$")
@@ -61,44 +62,40 @@ def _close_json_fragment(fragment: str) -> str | None:
     closers: list[str] = []
     out: list[str] = []
     in_string = False
-    escape = False
-
-    for ch in fragment:
+    escaped_at = -2
+    start = 0
+    # Preserve spans of ordinary text. A list of individual characters can
+    # consume dozens of bytes per character on a large non-ASCII fragment.
+    for match in _REPAIR_SCAN_RE.finditer(fragment):
+        index = match.start()
+        ch = match[0]
         if in_string:
-            if escape:
-                escape = False
-                out.append(ch)
-            elif ch == "\\":
-                escape = True
-                out.append(ch)
+            if index == escaped_at + 1:
+                continue
+            if ch == "\\":
+                escaped_at = index
             elif ch == '"':
                 in_string = False
-                out.append(ch)
             elif ch < " ":
+                out.append(fragment[start:index])
                 out.append(_escape_control_char(ch))
-            else:
-                out.append(ch)
+                start = index + 1
             continue
 
         if ch == '"':
             in_string = True
-            out.append(ch)
         elif ch == "[":
             closers.append("]")
-            out.append(ch)
         elif ch == "{":
             closers.append("}")
-            out.append(ch)
-        elif ch in "]}":
-            if closers and closers[-1] == ch:
-                closers.pop()
-            out.append(ch)
-        else:
-            out.append(ch)
+        elif closers and closers[-1] == ch:
+            closers.pop()
 
-    if escape:
-        out.pop()
-    text = "".join(out)
+    end = len(fragment) - int(in_string and escaped_at == len(fragment) - 1)
+    text = fragment[start:end]
+    if out:
+        out.append(text)
+        text = "".join(out)
     if in_string:
         text = _trim_unicode_suffix(text, _INCOMPLETE_UNICODE_RE)
         text += '"'
@@ -138,7 +135,7 @@ def _cut_at_last_top_level_comma(fragment: str) -> str:
 
 def _repair_truncated_json(fragment: str) -> object | None:
     """把截断的 JSON 片段补全成可解析对象；救不回来返回 None。"""
-    if not isinstance(fragment, str) or not fragment.strip():
+    if len(fragment) > _MAX_REPAIR_CHARS or not fragment.strip():
         return None
 
     candidate = fragment
@@ -155,6 +152,17 @@ def _repair_truncated_json(fragment: str) -> object | None:
     return None
 
 
+class JSONChunkSizeExceeded(ValueError):
+    pass
+
+
+def _odd_backslash_run(text: str, end: int, start: int) -> bool:
+    index = end
+    while index > start and text[index - 1] == "\\":
+        index -= 1
+    return (end - index) % 2 != 0
+
+
 class IncrementalJSONStreamParser:
     """增量流式 JSON 数组提取器。
 
@@ -164,11 +172,19 @@ class IncrementalJSONStreamParser:
     因此本状态机在深度到达 3 时标记分块起始，退回深度 2 时切出完整 chunk 并反序列化。
     """
 
-    def __init__(self) -> None:
-        # Scan each input fragment once; join only when a wire chunk closes.
+    def __init__(
+        self,
+        *,
+        max_chunk_bytes: int | None = None,
+        reserve_bytes: Callable[[int], None] | None = None,
+    ) -> None:
+        # Coalesce tiny network fragments in batches. A byte limit alone
+        # cannot bound the overhead of millions of individual str objects.
         self._fragments: list[str] = []
+        self._blocks: list[str] = []
         self._chunk_size = 0
-        self._chunk_has_escape = False
+        self._max_chunk_bytes = max_chunk_bytes or _MAX_JSON_CHUNK_BYTES
+        self._reserve_bytes = reserve_bytes
         self._preamble = ""
         self.depth: int = 0
         self._containers: list[str] = []
@@ -179,15 +195,35 @@ class IncrementalJSONStreamParser:
 
     @property
     def buffer(self) -> str:
-        return self._preamble + "".join(self._fragments)
+        return self._preamble + self._join_fragments()
+
+    def _join_fragments(self) -> str:
+        if not self._blocks:
+            return "".join(self._fragments)
+        if not self._fragments:
+            return "".join(self._blocks)
+        return "".join((*self._blocks, *self._fragments))
+
+    def _flush_fragments(self) -> None:
+        if self._fragments:
+            self._blocks.append("".join(self._fragments))
+            self._fragments.clear()
 
     def _append(self, fragment: str) -> None:
         self._chunk_size += (
             len(fragment) if fragment.isascii() else len(fragment.encode("utf-8"))
         )
-        if self._chunk_size > _MAX_JSON_CHUNK_BYTES:
-            raise ValueError("Upstream JSON chunk exceeds 64 MiB limit")
-        self._fragments.append(fragment)
+        if self._chunk_size > self._max_chunk_bytes:
+            raise JSONChunkSizeExceeded("Upstream JSON chunk exceeds size limit")
+        if self._reserve_bytes is not None:
+            self._reserve_bytes(self._chunk_size)
+        if len(fragment) >= _DIRECT_FRAGMENT_CHARS:
+            self._flush_fragments()
+            self._blocks.append(fragment)
+        else:
+            self._fragments.append(fragment)
+            if len(self._fragments) == _FRAGMENTS_PER_BLOCK:
+                self._flush_fragments()
 
     def feed(self, data: str) -> Generator[list[object], None, None]:
         if not self.preamble_skipped:
@@ -203,73 +239,56 @@ class IncrementalJSONStreamParser:
             self.preamble_skipped = True
 
         pos, size = 0, len(data)
-        next_quote = -1
         start = 0 if self.chunk_start is not None else None
+        if size and self.escape:
+            self.escape = False
+            pos = 1
         while pos < size:
-            if self.escape:
-                self.escape = False
-                pos += 1
-                continue
             if self.in_string:
-                # Reuse the next quote across escapes. Repeatedly searching
-                # the remaining tail would be quadratic for escape-heavy JSON.
-                if next_quote < pos:
-                    next_quote = data.find('"', pos)
-                    if next_quote < 0:
-                        next_quote = size
-                index = data.find("\\", pos, next_quote)
-                if index < 0:
-                    if next_quote == size:
-                        break
-                    index = next_quote
-            else:
-                match = _STRUCT_SCAN_RE.search(data, pos)
-                if match is None:
+                # Only escapes immediately before a quote or fragment boundary
+                # affect framing. json.loads validates the other escapes later.
+                quote = data.find('"', pos)
+                if quote < 0:
+                    self.escape = _odd_backslash_run(data, size, pos)
                     break
-                index = match.start()
+                if not _odd_backslash_run(data, quote, pos):
+                    self.in_string = False
+                pos = quote + 1
+                continue
+            match = _STRUCT_SCAN_RE.search(data, pos)
+            if match is None:
+                break
+            index = match.start()
             ch = data[index]
             pos = index + 1
-            if not self.in_string:
-                if ch in "[{":
-                    self._containers.append(ch)
-                    if len(self._containers) > 128:
-                        raise ValueError("Upstream JSON nesting exceeds 128 levels")
-                elif ch in "]}":
-                    expected = "[" if ch == "]" else "{"
-                    if not self._containers or self._containers.pop() != expected:
-                        raise ValueError("Unbalanced upstream JSON container")
-            if self.in_string:
-                if ch == '"':
-                    self.in_string = False
-                else:
-                    self._chunk_has_escape = True
-                    if pos < size:
-                        pos += 1
-                    else:
-                        self.escape = True
-            elif ch == '"':
+            if ch in "[{":
+                self._containers.append(ch)
+                if len(self._containers) > 128:
+                    raise ValueError("Upstream JSON nesting exceeds 128 levels")
+            elif ch in "]}":
+                expected = "[" if ch == "]" else "{"
+                if not self._containers or self._containers.pop() != expected:
+                    raise ValueError("Unbalanced upstream JSON container")
+            if ch == '"':
                 self.in_string = True
             elif ch == "[":
                 self.depth += 1
                 if self.depth == 3:
                     self.chunk_start = 0
                     start = index
-                    self._chunk_has_escape = False
             elif ch == "]":
                 self.depth -= 1
                 if self.depth < 0:
                     raise ValueError("Unbalanced upstream JSON array")
                 if self.depth == 2 and start is not None:
                     self._append(data[start:pos])
-                    chunk = "".join(self._fragments)
+                    chunk = self._join_fragments()
                     self._fragments.clear()
+                    self._blocks.clear()
                     self._chunk_size = 0
                     self.chunk_start = None
                     start = None
-                    # The structural scanner already noticed any backslash.
-                    # Do not rescan common plain-text / base64 chunks.
-                    if self._chunk_has_escape:
-                        validate_json_surrogates(chunk)
+                    validate_json_surrogates(chunk)
                     # A structurally closed chunk is normally valid JSON, but
                     # a middlebox may inject bare control chars inside strings
                     # (still balanced). _close_json_fragment has the escaping
@@ -282,8 +301,11 @@ class IncrementalJSONStreamParser:
                         if not isinstance(repaired, list):
                             raise
                         parsed = repaired
+                        del repaired
+                    del chunk
                     if isinstance(parsed, list):
                         yield parsed
+                    del parsed
         if start is not None:
             self._append(data[start:])
 
@@ -305,6 +327,7 @@ class IncrementalJSONStreamParser:
                 # escape or close the string on a lone high surrogate.
                 fragment = _trim_unicode_suffix(fragment, INCOMPLETE_SURROGATE_PAIR)
         self._fragments.clear()
+        self._blocks.clear()
         self._chunk_size = 0
         self._preamble = ""
         self.chunk_start = None
@@ -326,6 +349,7 @@ class IncrementalJSONStreamParser:
             repaired = None
         if repaired is None:
             repaired = _repair_truncated_json(fragment)
+        del fragment
         if not isinstance(repaired, list):
             return
         if parse_chunk_usage(repaired):
@@ -342,19 +366,13 @@ class IncrementalJSONStreamParser:
         if isinstance(container, list) and container:
             candidate = parse_response_chunk(repaired)
             if (
-                candidate.text
+                candidate.has_content
                 or candidate.thinking
                 or candidate.reasoning_images
-                or candidate.images
-                or candidate.function_calls
                 or candidate.thought_signature
                 or candidate.finish_reason is not None
                 or candidate.finish_message
                 or candidate.safety_ratings
-                # 截断尾块可能只含 function_response / code_output：
-                # 白名单遗漏会把抗截断要保护的内容整块丢弃
-                or getattr(candidate, "function_responses", None)
-                or getattr(candidate, "code_output", None)
             ):
                 yield repaired
 

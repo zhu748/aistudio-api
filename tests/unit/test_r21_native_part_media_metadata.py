@@ -16,7 +16,12 @@ from aistudio_api.api.dependencies import get_client
 from aistudio_api.application import api_service_gemini
 from aistudio_api.infrastructure.gateway.client import PreparedRequest
 from aistudio_api.infrastructure.gateway.wire_codec import AistudioWireCodec
-from aistudio_api.infrastructure.gateway.wire_spec import GenerationConfigIndex
+from aistudio_api.infrastructure.gateway.wire_spec import (
+    GenerationConfigIndex,
+    JspbArray,
+    PartIndex,
+    ThinkingConfigIndex,
+)
 from aistudio_api.infrastructure.gateway.wire_types import AistudioPart
 
 _METHODS = ("generateContent", "streamGenerateContent", "countTokens")
@@ -162,6 +167,141 @@ async def test_direct_rest_aliases_and_wrapped_count(
         + ("[0]" if turn == "contents" else "")
     )
     assert f"{path}.parts[0].{group}.{setting}" in error["message"]
+
+
+@pytest.mark.parametrize("method", _METHODS[:2])
+@pytest.mark.parametrize(
+    ("thinking_level", "wire_level"), [("LOW", 1), ("3", 3), ("EXTRA_HIGH", 6)]
+)
+async def test_gemini_four_image_prompt_and_thinking_level_reach_wire(
+    route, monkeypatch, method, thinking_level, wire_level
+):
+    model = "gemini-4-hydrogen"
+    codec = AistudioWireCodec()
+    gateway = route.app.dependency_overrides[get_client]()
+    encoded = []
+
+    async def prepare(*, contents, generation_config_overrides, **kwargs):
+        body = codec.encode(
+            codec.build_request(
+                model=model,
+                contents=contents,
+                generation_config_overrides=generation_config_overrides,
+            )
+        )
+        encoded.append(json.loads(body))
+        return PreparedRequest(url="http://fixture.invalid", headers={}, body=body)
+
+    monkeypatch.setattr(gateway, "prepare_request", prepare)
+    route.wire.reply(AistudioPart(text="OK."))
+    response = await route.raw.post(
+        f"/v1beta/models/{model}:{method}",
+        json={
+            "contents": [
+                {"parts": [{"inlineData": {"mimeType": "image/png", "data": " -_8\n"}}]}
+            ],
+            "generationConfig": {
+                "maxOutputTokens": 65536,
+                "thinkingConfig": {
+                    "thinkingLevel": thinking_level,
+                    "includeThoughts": False,
+                },
+            },
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    (wire,) = encoded
+    image = wire[codec.CONTENTS_INDEX][0][0][0][PartIndex.INLINE_DATA]
+    assert image == ["image/png", "+/8="]
+    config = wire[codec.GENERATION_CONFIG_INDEX]
+    assert config[GenerationConfigIndex.MAX_TOKENS] == 65536
+    assert (
+        config[GenerationConfigIndex.THINKING_CONFIG][ThinkingConfigIndex.LEVEL]
+        == wire_level
+    )
+
+
+@pytest.mark.parametrize("method", _METHODS[:2])
+@pytest.mark.parametrize(
+    ("config", "error_field"),
+    [
+        ({"maxOutputTokens": 0}, "maxOutputTokens"),
+        ({"maxOutputTokens": 65537}, "maxOutputTokens"),
+        ({"thinkingConfig": {"thinkingLevel": "MINIMAL"}}, "MINIMAL"),
+        ({"thinkingConfig": {"thinkingLevel": 0}}, "cannot be disabled"),
+        ({"thinkingConfig": {"thinkingLevel": "NONE"}}, "cannot be disabled"),
+        ({"thinkingConfig": {"thinkingBudget": 0}}, "thinkingBudget"),
+        ({"thinkingConfig": [0, None, None, 3]}, "mode"),
+    ],
+)
+async def test_invalid_gemini_four_settings_fail_before_generation(
+    route, reject_before_provider, method, config, error_field
+):
+    response = await route.raw.post(
+        f"/v1beta/models/gemini-4-neon:{method}",
+        json={
+            "contents": [{"parts": [{"text": "Explain."}]}],
+            "generationConfig": config,
+        },
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["status"] == "INVALID_ARGUMENT"
+    assert error_field in error["message"]
+
+
+@pytest.mark.parametrize("method", _METHODS[:2])
+async def test_native_output_keeps_file_and_video_metadata_in_order(route, method):
+    uri = "https://fixture.invalid/clip.mp4"
+    signature = base64.b64encode(_MARK).decode()
+    clip = JspbArray()
+    clip[PartIndex.TEXT] = "The clip."
+    clip[PartIndex.FILE_DATA] = [uri, "video/mp4"]
+    clip[PartIndex.VIDEO_METADATA] = {
+        "start_offset": "0.5s",
+        "endOffset": "1.5s",
+        "fps": 12,
+    }
+    clip[PartIndex.THOUGHT_SIGNATURE] = signature
+    attachment = JspbArray()
+    attachment[PartIndex.FILE_DATA] = {"file_uri": "files/attachment"}
+    route.wire.reply(
+        AistudioPart(text="Before."),
+        AistudioPart(raw_wire=clip.compact()),
+        AistudioPart(raw_wire=attachment.compact()),
+        AistudioPart(text="After."),
+    )
+    response = await route.raw.post(
+        f"/v1beta/models/{MODEL}:{method}?alt=sse",
+        json={"contents": [{"parts": [{"text": "Show the clip."}]}]},
+    )
+    assert response.status_code == 200, response.text
+    frames = (
+        [response.json()]
+        if method == "generateContent"
+        else [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+    )
+    assert [
+        part
+        for frame in frames
+        for candidate in frame.get("candidates", [])
+        for part in candidate.get("content", {}).get("parts", [])
+    ] == [
+        {"text": "Before."},
+        {
+            "text": "The clip.",
+            "fileData": {"fileUri": uri, "mimeType": "video/mp4"},
+            "videoMetadata": {"startOffset": "0.5s", "endOffset": "1.5s", "fps": 12},
+            "thoughtSignature": signature,
+        },
+        {"fileData": {"fileUri": "files/attachment"}},
+        {"text": "After."},
+    ]
 
 
 @pytest.mark.parametrize("method", _METHODS)

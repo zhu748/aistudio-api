@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
+import io
 import math
 import os
 import re
@@ -19,13 +21,18 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TypedDict
 
 import anyio
 import httpx
 
 from aistudio_api.config import settings
-from aistudio_api.domain.errors import TransportError
+from aistudio_api.domain.errors import (
+    RequestMemoryLimitExceeded,
+    TransportError,
+    UpstreamResponseSizeExceeded,
+)
 from aistudio_api.infrastructure.account.cookie_parser import (
     apply_set_cookies,
     calculate_sapisid_hash,
@@ -37,12 +44,19 @@ from aistudio_api.infrastructure.proxy_bridge import (
     resolve_proxy_url_async,
     resolve_proxy_url_cached,
 )
-from aistudio_api.infrastructure.utils.common import mask_proxy_userinfo
+from aistudio_api.infrastructure.request_memory import current_request_memory
+from aistudio_api.infrastructure.utils.common import (
+    drain_finalizer,
+    mask_proxy_userinfo,
+)
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.utils.upstream_dump import (
+    UpstreamResponseCapture,
     begin_model_exchange,
+    run_upstream_capture_io,
     save_upstream_exchange,
     should_save_exchange,
+    want_full_upstream_response,
 )
 
 logger = get_logger("transport")
@@ -563,6 +577,17 @@ def _persist_set_cookies(
         logger.warning("持久化 Set-Cookie 失败: %s", e)
 
 
+_CookieWrite = tuple[list[str], str | None, dict[str, str] | None]
+
+
+def _persist_cookie_batch(batch: list[_CookieWrite]) -> None:
+    for update in batch:
+        try:
+            _persist_set_cookies(*update)
+        except Exception as exc:
+            logger.warning("后台 Set-Cookie 持久化失败: %s", exc)
+
+
 def _mask_proxy_url(proxy_url: str | None) -> str:
     """脱敏代理地址中的账号密码，避免日志泄漏凭据。"""
     if not proxy_url:
@@ -868,9 +893,8 @@ class HTTPStreamTransport:
     ) -> None:
         self.proxy_url = proxy_url or settings.proxy_url
         self.timeout = settings.upstream_read_timeout if timeout is None else timeout
-        # 后台 Set-Cookie 持久化任务：流式请求不再在首块前同步等待
-        # 落盘（持锁 stat+fsync 5-15ms，并发排队放大首字延迟数百 ms）
-        self._pending_cookie_tasks: set[asyncio.Task[None]] = set()
+        self._pending_cookie_writes: list[_CookieWrite] = []
+        self._cookie_writer: asyncio.Task[None] | None = None
         # 已退役代理池的延迟关闭任务（retire_stale_clients 创建）
         self._retired_close_tasks: set[asyncio.Task[None]] = set()
         # 已退役待回收的客户端（close 兜底用；延迟任务正常完成时自清）
@@ -902,33 +926,29 @@ class HTTPStreamTransport:
         auth_file: str | None,
         cookies: dict[str, str] | None,
     ) -> None:
-        """把 Set-Cookie 持久化调度为后台任务（失败仅记日志，不影响请求流）。"""
-        task = asyncio.create_task(
-            self._cookie_persist_worker(set_cookies, auth_file, cookies)
-        )
-        self._pending_cookie_tasks.add(task)
-        task.add_done_callback(self._pending_cookie_tasks.discard)
-
-    async def _cookie_persist_worker(
-        self,
-        set_cookies: list[str],
-        auth_file: str | None,
-        cookies: dict[str, str] | None,
-    ) -> None:
-        """后台落盘任务体：worker 级兑底，异常不再静默丢失。"""
-        try:
-            await asyncio.to_thread(
-                _persist_set_cookies, set_cookies, auth_file, cookies
+        """Queue updates in response order without holding up the stream."""
+        self._pending_cookie_writes.append((set_cookies, auth_file, cookies))
+        if self._cookie_writer is None or self._cookie_writer.done():
+            # Keep only the write inputs alive, without the caller's request context.
+            self._cookie_writer = asyncio.create_task(
+                self._cookie_persist_worker(), context=contextvars.Context()
             )
-        except Exception as exc:
-            # 派发后无人 await 的任务异常只会进 "Task exception was never
-            # retrieved"，滚动凭据丢失无任何可见日志。
-            logger.warning("后台 Set-Cookie 持久化失败: %s", exc)
+
+    async def _cookie_persist_worker(self) -> None:
+        # AccountStore serializes these writes. A single worker avoids filling
+        # the executor with threads waiting for the same store lock.
+        while self._pending_cookie_writes:
+            batch, self._pending_cookie_writes = self._pending_cookie_writes, []
+            await asyncio.to_thread(_persist_cookie_batch, batch)
 
     async def _flush_cookie_persist(self) -> None:
         """关停前排空后台 Cookie 持久化任务，避免滚动凭据丢失。"""
-        if self._pending_cookie_tasks:
-            await asyncio.gather(*self._pending_cookie_tasks, return_exceptions=True)
+        while (writer := self._cookie_writer) is not None:
+            cancelled = await drain_finalizer(writer)
+            if self._cookie_writer is writer:
+                self._cookie_writer = None
+            if cancelled is not None:
+                raise cancelled
 
     async def close(self) -> None:
         # 与 _get_client 的建池分支互斥：否则并发建池插入 self._clients
@@ -1310,16 +1330,17 @@ class HTTPStreamTransport:
                 model_exchange = begin_model_exchange(url)
                 resp = await client.send(request, stream=True, auth=None)
                 _protect_response_close(resp)
-                # 有界读入（替代无界 resp.aread）：超限抛 TransportError，
-                # 由下方 except 统一归类，finally 仍确定性关闭响应。
-                body_buffer = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    body_buffer.extend(chunk)
-                    if len(body_buffer) > _MAX_NONSTREAM_BODY_BYTES:
-                        raise TransportError(
-                            "upstream response exceeds maximum body size"
-                        )
-                content = bytes(body_buffer)
+                memory = current_request_memory.get()
+                # BytesIO can hand off its internal immutable buffer via getvalue.
+                with io.BytesIO() as body_buffer:
+                    async for chunk in resp.aiter_bytes():
+                        size = body_buffer.tell() + len(chunk)
+                        if size > _MAX_NONSTREAM_BODY_BYTES:
+                            raise UpstreamResponseSizeExceeded
+                        if memory is not None:
+                            memory.reserve_response(size)
+                        body_buffer.write(chunk)
+                    content = body_buffer.getvalue()
                 # Set-Cookie 回写下放线程池（3.4）：逐账号读盘/写盘的同步 I/O
                 # 若留在事件循环内会拖慢所有并发请求的首字延迟。与流式路径
                 # 同款后台落盘，关停时由 _flush_cookie_persist 兜底排空。
@@ -1338,6 +1359,15 @@ class HTTPStreamTransport:
                 # 门禁前置：辅助 RPC 成功 / 成功快照保留为 0 时无需构建
                 # 头列表与派发线程（空跑 to_thread 约 78µs + 头拷贝分配）。
                 if should_save_exchange(url, resp.status_code):
+                    full_capture = want_full_upstream_response(
+                        model_exchange, resp.headers.get("content-type", "")
+                    )
+                    full_response = (
+                        content
+                        if full_capture
+                        and len(content) <= settings.upstream_capture_max_bytes
+                        else None
+                    )
                     await asyncio.to_thread(
                         save_upstream_exchange,
                         model_exchange=model_exchange,
@@ -1350,8 +1380,14 @@ class HTTPStreamTransport:
                         response_http_version=resp.http_version,
                         elapsed_ms=elapsed_ms,
                         proxy_url=effective_proxy,
+                        full_response=full_response,
+                        response_capture_reason="size_limit"
+                        if full_capture and full_response is None
+                        else "",
                     )
                 return resp.status_code, content
+            except (RequestMemoryLimitExceeded, UpstreamResponseSizeExceeded):
+                raise
             except Exception as exc:
                 err_detail = (
                     f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -1413,6 +1449,7 @@ class HTTPStreamTransport:
                 url=url, rpc_headers=clean_headers, client=client
             )
             resp = None
+            capture: UpstreamResponseCapture | None = None
             try:
                 req = _build_rpc_request(client, url, wire_headers, body_bytes)
                 model_exchange = begin_model_exchange(url)
@@ -1424,52 +1461,34 @@ class HTTPStreamTransport:
                     # 同步等待会把持锁磁盘 IO 排队进流式首字关键路径
                     self._schedule_cookie_persist(set_cookies, auth_file, cookies)
                 yield ("status", resp.status_code)
-
-                if resp.status_code != 200:
-                    # Error classification needs only a small body sample. Do
-                    # not buffer an unbounded HTML/error stream before the
-                    # gateway's own diagnostic limit can take effect.
-                    remaining = 65536
-                    error_sample = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        if chunk:
-                            sample = chunk[:remaining]
-                            yield ("chunk", sample)
-                            error_sample.extend(sample)
-                            remaining -= len(sample)
-                            if not remaining:
-                                break
-                    # 同非流式路径的门禁前置（错误快照恒保留，此判断仅对
-                    # 理论上不会出现的 2xx 走到此处时省一次空跑派发）。
-                    if should_save_exchange(url, resp.status_code):
-                        await asyncio.to_thread(
-                            save_upstream_exchange,
-                            model_exchange=model_exchange,
-                            url=url,
-                            wire_headers=list(req.headers.multi_items()),
-                            body=body,
-                            status=resp.status_code,
-                            response_sample=bytes(error_sample),
-                            response_headers=dict(resp.headers.multi_items()),
-                            response_http_version=resp.http_version,
-                            elapsed_ms=(time.perf_counter() - t0) * 1000,
-                            proxy_url=effective_proxy,
-                        )
-                    return
-
-                # 成功流：边转发边积累头部样本（仅形态比对用途，硬限 64KiB，
-                # 不缓冲全文），流正常读完后续快照（断连/重试丢弃时不安
-                # 快照——成功现场以完整送达为准）。
+                save_exchange = should_save_exchange(url, resp.status_code)
+                if save_exchange and want_full_upstream_response(
+                    model_exchange, resp.headers.get("content-type", "")
+                ):
+                    capture = UpstreamResponseCapture()
                 head_sample = bytearray()
                 async for chunk in resp.aiter_bytes():
-                    if chunk:
-                        if len(head_sample) < 65536:
-                            head_sample.extend(chunk[: 65536 - len(head_sample)])
+                    if not chunk:
+                        continue
+                    if capture is not None:
+                        await capture.feed(chunk)
+                    sample = chunk[: 65536 - len(head_sample)]
+                    head_sample.extend(sample)
+                    if resp.status_code == 200:
                         yield ("chunk", chunk)
-                # 与非流式路径同款门禁前置：辅助 RPC 成功 / 成功快照保留
-                # 为 0 时跳过线程派发（此处是最热的 GenerateContent 流路径）。
-                if should_save_exchange(url, resp.status_code):
-                    await asyncio.to_thread(
+                    else:
+                        if sample:
+                            yield ("chunk", sample)
+                        if len(head_sample) >= 65536 and (
+                            capture is None or capture.reason
+                        ):
+                            break
+                    del chunk, sample
+                if save_exchange:
+                    full_response = (
+                        await capture.finish() if capture is not None else None
+                    )
+                    save = partial(
                         save_upstream_exchange,
                         model_exchange=model_exchange,
                         url=url,
@@ -1481,7 +1500,15 @@ class HTTPStreamTransport:
                         response_http_version=resp.http_version,
                         elapsed_ms=(time.perf_counter() - t0) * 1000,
                         proxy_url=effective_proxy,
+                        full_response=full_response,
+                        response_capture_reason=capture.reason
+                        if capture is not None
+                        else "",
                     )
+                    if capture is None:
+                        await asyncio.to_thread(save)
+                    else:
+                        await run_upstream_capture_io(save)
 
             except Exception as exc:
                 err_detail = (
@@ -1507,6 +1534,8 @@ class HTTPStreamTransport:
                 )
                 yield ("error", err_detail)
             finally:
+                if capture is not None:
+                    capture.close()
                 if resp is not None:
                     # Starlette disconnects use level cancellation: without a
                     # shield, HTTP/2 connection cleanup is cancelled at its next

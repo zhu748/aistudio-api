@@ -242,9 +242,12 @@ def test_incompatible_httpcore_hook_keeps_existing_implementation(
 
 
 async def test_rotation_status_exposes_keepalive_counters() -> None:
-    from typing import Any, cast
     from unittest.mock import MagicMock
 
+    import httpx
+    from fastapi import FastAPI
+
+    from aistudio_api.api.routes_system import protected_router
     from aistudio_api.api.state import runtime_state
     from aistudio_api.application.account_rotator import AccountRotator
 
@@ -252,13 +255,15 @@ async def test_rotation_status_exposes_keepalive_counters() -> None:
     mock_rotator.get_all_stats.return_value = {"acc_1": {"requests": 1}}
     runtime_state.rotator = mock_rotator
     try:
-        from aistudio_api.api.routes_system import get_rotation_status
-
-        response = await get_rotation_status(runtime_state=runtime_state)
+        app = FastAPI()
+        app.include_router(protected_router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test"
+        ) as client:
+            response = await client.get("/rotation")
+        keepalive = response.raise_for_status().json()["upstream_keepalive"]
     finally:
         runtime_state.rotator = None
-    # 端点返回 dict[str, object]，cast 升宽后才能索引/成员判断
-    keepalive = cast("dict[str, Any]", response["upstream_keepalive"])
     assert keepalive["enabled"] is True
     assert keepalive["interval_seconds"] > 0
     assert "installed" in keepalive

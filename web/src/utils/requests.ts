@@ -121,7 +121,11 @@ export function resultClass(result: string) {
           : 'bg-rose-50 text-rose-700'
 }
 export function downloadJson(value: unknown, filename: string) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }))
+  downloadBlob(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }), filename)
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = filename

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +17,7 @@ if TYPE_CHECKING:
     )
     from aistudio_api.infrastructure.gateway.session import GatewaySession
 
+from aistudio_api.infrastructure.utils.common import drain_finalizer
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("account")
@@ -28,6 +31,7 @@ class AccountService:
         account_store: AccountStore,
     ) -> None:
         self._store = account_store
+        self._rotation_write_lock = asyncio.Lock()
 
     def list_accounts(self) -> list[AccountMeta]:
         """列出所有账号。"""
@@ -139,41 +143,45 @@ class AccountService:
             rotate_google_cookies,
         )
 
-        auth_path = self._store.get_auth_path(account_id)
-        if not auth_path:
-            return {"ok": False, "status": 0, "updated": []}
+        def _read_target() -> tuple[Path | None, dict[str, str], AccountMeta | None]:
+            path = self._store.get_auth_path(account_id)
+            return (
+                path,
+                load_cookies_from_auth_file(path),
+                self._store.get_account(account_id),
+            )
 
-        cookies = load_cookies_from_auth_file(auth_path)
-        if not cookies:
+        auth_path, cookies, target_acc = await asyncio.to_thread(_read_target)
+        if auth_path is None or not cookies:
             return {"ok": False, "status": 0, "updated": []}
 
         # 账号绑定了独立出口代理时，轮换请求也走同一代理（保持 IP 一致性）
-        target_acc = self._store.get_account(account_id)
         account_proxy = getattr(target_acc, "proxy_url", None) if target_acc else None
 
         result = await rotate_google_cookies(
             cookies, client=client, proxy_url=account_proxy
         )
-        if not result.get("ok"):
+        if not result.get("ok") and result.get("status") != 429:
             # 若当前子账号缺少最新滚动种子，尝试合并同会话兄弟账号的 Cookie 重试
             anchor = compute_session_anchor(cookies)
             target_cid = target_acc.cookie_id if target_acc else None
-            for sib in self._store.list_accounts():
-                if sib.id == account_id:
-                    continue
-                sib_path = self._store.get_auth_path(sib.id)
-                if not sib_path:
-                    continue
-                sib_cookies = load_cookies_from_auth_file(sib_path)
-                if not sib_cookies:
-                    continue
-                same_anchor = bool(
-                    anchor and compute_session_anchor(sib_cookies) == anchor
-                )
-                same_cid = bool(target_cid and sib.cookie_id == target_cid)
-                if not (same_anchor or same_cid):
-                    continue
-                merged_sib = {**cookies, **sib_cookies}
+
+            def _read_siblings() -> Iterator[dict[str, str]]:
+                for sib in self._store.list_accounts():
+                    if sib.id == account_id:
+                        continue
+                    sib_cookies = load_cookies_from_auth_file(
+                        self._store.get_auth_path(sib.id)
+                    )
+                    if sib_cookies and (
+                        (anchor and compute_session_anchor(sib_cookies) == anchor)
+                        or (target_cid and sib.cookie_id == target_cid)
+                    ):
+                        yield sib_cookies
+
+            siblings = _read_siblings()
+            while sibling := await asyncio.to_thread(next, siblings, None):
+                merged_sib = {**cookies, **sibling}
                 sib_res = await rotate_google_cookies(
                     merged_sib, client=client, proxy_url=account_proxy
                 )
@@ -181,33 +189,55 @@ class AccountService:
                     cookies = merged_sib
                     result = sib_res
                     break
+                if sib_res.get("status") == 429:
+                    result = sib_res
+                    break
 
         if result.get("ok"):
-            now_ts = time.time()
-            updated_ids = self._store.update_account_cookies(
-                account_id=account_id,
-                new_cookies=cookies,
-                rotated_at=now_ts,
-            )
-            if session is not None and session.active_context is not None:
-                active = session.active_context
-                if active.auth_file:
-                    active_path = Path(active.auth_file).resolve()
-                    updated_paths = (
-                        self._store.get_auth_path(uid) for uid in updated_ids
-                    )
-                    if active_path == auth_path.resolve() or any(
-                        path is not None and path.resolve() == active_path
-                        for path in updated_paths
+
+            def _persist() -> tuple[int, set[Path]]:
+                updated_ids = self._store.update_account_cookies(
+                    account_id=account_id,
+                    new_cookies=cookies,
+                    rotated_at=time.time(),
+                )
+                paths = set()
+                if session is not None:
+                    paths.add(auth_path.resolve())
+                    for uid in updated_ids:
+                        if path := self._store.get_auth_path(uid):
+                            paths.add(path.resolve())
+                return len(updated_ids), paths
+
+            async def _persist_and_refresh() -> int:
+                # Publish file and session updates in the same order even if
+                # multiple rotations finish their network work together.
+                async with self._rotation_write_lock:
+                    updated_count, paths = await asyncio.to_thread(_persist)
+                    active = session.active_context if session is not None else None
+                    if (
+                        active
+                        and active.auth_file
+                        and Path(active.auth_file).resolve() in paths
                     ):
                         active.cookies.update(cookies)
+                    return updated_count
+
+            write = asyncio.create_task(_persist_and_refresh())
+            # If disk I/O fails during shutdown, the cancelled patrol still
+            # has to exit. Without a cancellation, propagate the write error.
+            if cancelled := await drain_finalizer(
+                asyncio.gather(write, return_exceptions=True)
+            ):
+                raise cancelled
+            updated_count = write.result()
             updated_names = result.get("updated")
             if isinstance(updated_names, list) and updated_names:
                 logger.debug(
                     "Cookie 轮换成功: account=%s, 更新项=%s, 同步账号数=%d",
                     account_id,
                     updated_names,
-                    len(updated_ids),
+                    updated_count,
                 )
         return {**result, "cookies": cookies}
 

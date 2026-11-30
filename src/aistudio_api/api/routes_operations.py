@@ -8,15 +8,18 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import Iterator
+from functools import partial
 from typing import BinaryIO
 
+import anyio
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
-from starlette.background import BackgroundTask
+from starlette.types import Receive, Scope, Send
 
+from aistudio_api.api.responses import ReportResponse
 from aistudio_api.api.state import runtime_state
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.gateway.model_defaults import get_local_waa_server
@@ -25,7 +28,15 @@ from aistudio_api.infrastructure.request_context import (
     active_request_snapshot,
     active_requests,
 )
-from aistudio_api.infrastructure.request_history import request_history
+from aistudio_api.infrastructure.request_history import (
+    RequestHistoryFilters,
+    request_history,
+)
+from aistudio_api.infrastructure.utils.client_dump import (
+    client_body_chunks,
+    preview_client_body,
+    split_client_dump,
+)
 from aistudio_api.infrastructure.utils.log_files import read_log_history
 from aistudio_api.infrastructure.utils.logger import _mask_json_value, get_dump_dir
 from aistudio_api.infrastructure.utils.redaction import redact_text
@@ -37,6 +48,13 @@ from aistudio_api.infrastructure.utils.upstream_dump import (
 )
 
 router = APIRouter(prefix="/api")
+_statistics_worker = anyio.CapacityLimiter(1)
+_history_export_slot = anyio.CapacityLimiter(1)
+_capture_reader = anyio.CapacityLimiter(1)
+_log_history_reader = anyio.CapacityLimiter(2)
+_CAPTURE_STREAM_THRESHOLD = 256 * 1024
+_LEGACY_CAPTURE_LIMIT = 8 * 1024 * 1024
+_CLIENT_CAPTURE_NOTE = "客户端请求正文按接收原文保存，未经协议转换或正文脱敏；请求头及查询串中的凭据已打码。流式响应不保存正文。"
 
 
 @router.get("/requests")
@@ -53,6 +71,7 @@ async def list_requests(
     protocol: str = "",
     retried: bool = False,
     min_elapsed_ms: float = Query(0, ge=0),
+    summary: bool = False,
 ) -> dict[str, object]:
     return await asyncio.to_thread(
         request_history().query,
@@ -68,10 +87,48 @@ async def list_requests(
         protocol=protocol,
         retried=retried,
         min_elapsed_ms=min_elapsed_ms,
+        summary=summary,
     )
 
 
-@router.get("/requests/export")
+class _HistoryExportResponse(Response):
+    media_type = "application/json"
+
+    def __init__(self, filters: RequestHistoryFilters, items_only: bool) -> None:
+        super().__init__()
+        self.filters = filters
+        self.items_only = items_only
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            _history_export_slot.acquire_nowait()
+        except anyio.WouldBlock:
+            await JSONResponse(
+                {"detail": "已有请求历史正在导出，请稍后重试。"},
+                status_code=429,
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )(scope, receive, send)
+            return
+        try:
+            export = await anyio.to_thread.run_sync(
+                request_history().export, self.filters, self.items_only
+            )
+            with export.file as output:
+                await StreamingResponse(
+                    iter(lambda: output.read(64 * 1024), b""),
+                    media_type=self.media_type,
+                    headers={
+                        "Content-Length": str(export.size),
+                        "Cache-Control": "no-store",
+                        "X-AIStudio-Export-Count": str(export.count),
+                        "X-AIStudio-Export-Total": str(export.total),
+                    },
+                )(scope, receive, send)
+        finally:
+            _history_export_slot.release()
+
+
+@router.get("/requests/export", response_class=JSONResponse)
 async def export_requests(
     since: float = Query(0, ge=0),
     until: float = Query(0, ge=0),
@@ -83,22 +140,22 @@ async def export_requests(
     protocol: str = "",
     retried: bool = False,
     min_elapsed_ms: float = Query(0, ge=0),
-) -> dict[str, object]:
-    return await asyncio.to_thread(
-        request_history().query,
-        # 导出上限：10 万行历史理论响应 GB 级且同步 JSON 构造长期占用
-        # 线程池；5000 行覆盖常规审计，更大范围请用时间窗分批导出
-        page_size=5000,
-        since=since,
-        until=until,
-        model=model,
-        result=result,
-        account_id=account_id,
-        key_id=key_id,
-        search=search,
-        protocol=protocol,
-        retried=retried,
-        min_elapsed_ms=min_elapsed_ms,
+    items_only: bool = False,
+) -> Response:
+    return _HistoryExportResponse(
+        RequestHistoryFilters(
+            since=since,
+            until=until,
+            model=model,
+            result=result,
+            account_id=account_id,
+            key_id=key_id,
+            search=search,
+            protocol=protocol,
+            retried=retried,
+            min_elapsed_ms=min_elapsed_ms,
+        ),
+        items_only,
     )
 
 
@@ -118,9 +175,9 @@ async def clear_upstream_snapshot_files(
 
 
 @router.get("/requests/active")
-async def list_active_requests() -> dict[str, object]:
+async def list_active_requests(summary: bool = False) -> dict[str, object]:
     def _snapshot() -> list[dict[str, object]]:
-        masked = _mask_json_value(active_requests())
+        masked = _mask_json_value(active_requests(summary=summary))
         return masked if isinstance(masked, list) else []
 
     # asdict 全量快照 + 递归脱敏是毫秒级纯 CPU：并发流式请求越多（events/
@@ -129,31 +186,36 @@ async def list_active_requests() -> dict[str, object]:
     return {"items": records, "total": len(records)}
 
 
-@router.get("/requests/stats")
+@router.get("/requests/stats", response_model=dict[str, object])
 async def request_statistics(
     since: float = Query(0, ge=0),
     until: float = Query(0, ge=0),
     model: str = "",
     account_id: str = "",
-) -> dict[str, object]:
-    now = time.time()
-    start = max(since or now - 86400, now - settings.history_days * 86400)
-    end = min(until or now, now)
-    if start > end:
-        raise HTTPException(400, "开始时间不能晚于结束时间")
-    result = await asyncio.to_thread(
-        request_history().metrics,
-        since=start,
-        until=end,
-        model=model,
-        account_id=account_id,
-    )
-    result.update(
-        history_days=settings.history_days,
-        history_enabled=settings.request_history,
-        active=active_request_count(),
-    )
-    return result
+    lookback_hours: int = Query(24, ge=1, le=336),
+) -> ReportResponse:
+    def _render() -> ReportResponse:
+        try:
+            result = request_history().dashboard_metrics(
+                since=since,
+                until=until,
+                lookback_hours=lookback_hours,
+                model=model,
+                account_id=account_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return ReportResponse(
+            {
+                **result,
+                "history_days": settings.history_days,
+                "history_enabled": settings.request_history,
+                "active": active_request_count(),
+            }
+        )
+
+    # Keep encoding large reports on the same bounded worker as aggregation.
+    return await anyio.to_thread.run_sync(_render, limiter=_statistics_worker)
 
 
 @router.get("/requests/options")
@@ -184,64 +246,170 @@ async def request_options() -> dict[str, object]:
     return await asyncio.to_thread(_collect_options)
 
 
-@router.get("/requests/{request_id}/payload")
-async def request_payload(request_id: str) -> dict[str, object]:
+@router.get("/requests/{request_id}/payload", response_model=None)
+async def request_payload(
+    request_id: str, preview: bool = False, download: bool = False
+) -> dict[str, object] | Response:
     if not re.fullmatch(r"req_[A-Za-z0-9_-]{1,100}", request_id):
         raise HTTPException(400, "请求 ID 格式无效")
     record = await asyncio.to_thread(request_history().get, request_id)
     if record is None:
         raise HTTPException(404, "请求记录不存在或已过保留期")
 
-    def read() -> dict[str, object]:
+    def read() -> dict[str, object] | Response:
         target = get_dump_dir() / f"{request_id}.json"
-        # stat 与 read 一并放入 try：_prune_dumps（每 60s）会在
-        # is_file 通过后、读取前清掉文件，锁外的 stat 会抛 500。
+        source: BinaryIO | None = None
         try:
-            if not target.is_file():
-                return {
-                    "available": False,
-                    "note": "此请求未采集正文，或转储已过保留期。可在日志与调试中为后续请求开启文件转储。",
-                }
-            # The capture can contain the entire admitted request. JSON escaping
-            # can expand it sixfold, alongside the bounded legacy views.
+            source = target.open("rb")
+            size = os.fstat(source.fileno()).st_size
             max_bytes = (
                 settings.max_request_bytes * 6 + settings.dump_max_bytes * 32 + 65536
             )
-            if target.stat().st_size > max_bytes:
+            if size > max_bytes:
                 return {
                     "available": False,
                     "note": "转储超过当前读取上限，请在服务器端查看。",
                 }
-            payload = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            stream = (
+                split_client_dump(source) if size > _CAPTURE_STREAM_THRESHOLD else None
+            )
+            if stream is not None:
+                payload, offset = stream
+                if preview and not download:
+                    body, clipped = preview_client_body(source, offset)
+                    return _capture_payload(payload, body, clipped=clipped)
+                safe = _capture_payload(payload, None)
+                response = _stream_capture_body(
+                    source, offset, safe, request_id, download
+                )
+                source = None
+                return response
+            if size > min(_LEGACY_CAPTURE_LIMIT, max_bytes):
+                return {
+                    "available": False,
+                    "note": "旧格式转储超过页面读取上限，请在服务器端查看。",
+                }
+            source.seek(0)
+            read_limit = min(_LEGACY_CAPTURE_LIMIT, max_bytes)
+            content = source.read(min(size, read_limit) + 1)
+            if len(content) > read_limit:
+                return {"available": False, "note": "转储文件正在变化，请稍后重试。"}
+            payload = json.loads(content)
+            del content
+            raw_client = (
+                payload.get("client_request") if isinstance(payload, dict) else None
+            )
+            body = (
+                raw_client.pop("body", None) if isinstance(raw_client, dict) else None
+            )
+            clipped = (
+                preview and not download and isinstance(body, str) and len(body) > 32768
+            )
+            if clipped and isinstance(body, str):
+                body = body[:32768]
+            safe = _capture_payload(payload, body, clipped=clipped)
+            if download:
+                client = _capture_client(safe)
+                return JSONResponse(
+                    client, headers=_capture_download_headers(request_id)
+                )
+            # Large legacy views also render their JSON in the worker thread.
+            return JSONResponse(safe) if size > _CAPTURE_STREAM_THRESHOLD else safe
+        except FileNotFoundError:
+            return {
+                "available": False,
+                "note": "此请求未采集正文，或转储已过保留期。可在日志与调试中为后续请求开启文件转储。",
+            }
+        except (OSError, ValueError, RecursionError):
             return {"available": False, "note": "转储文件暂时不可读取。"}
-        client_request = (
-            payload.pop("client_request", None) if isinstance(payload, dict) else None
-        )
-        safe_payload = _mask_json_value(payload)
-        if (
-            isinstance(safe_payload, dict)
-            and isinstance(client_request, dict)
-            and client_request.get("source") == "client"
-        ):
-            # Body is explicitly captured verbatim. Recursive redaction here
-            # would corrupt tool schemas and user messages a second time.
-            body = client_request.pop("body", None)
-            safe_client = _mask_json_value(client_request)
-            if isinstance(safe_client, dict):
-                safe_client["body"] = body
-                safe_payload["client_request"] = safe_client
-        return {
-            "available": True,
-            "payload": safe_payload,
-            "note": (
-                "客户端请求正文按接收原文保存，未经协议转换或正文脱敏；请求头及查询串中的凭据已打码。流式响应不保存正文。"
-                if client_request is not None
-                else "旧版正文已脱敏并重新序列化，不是逐字原文；后续请求开启文件转储后可保留原文。"
-            ),
-        }
+        finally:
+            if source is not None:
+                source.close()
 
-    return await asyncio.to_thread(read)
+    result = await anyio.to_thread.run_sync(read, limiter=_capture_reader)
+    if download and isinstance(result, dict):
+        raise HTTPException(404, str(result.get("note") or "无客户端转储"))
+    return result
+
+
+def _capture_payload(
+    payload: object, body: object, *, clipped: bool = False
+) -> dict[str, object]:
+    client = payload.pop("client_request", None) if isinstance(payload, dict) else None
+    safe = _mask_json_value(payload)
+    note = (
+        "旧版正文已脱敏并重新序列化，不是逐字原文；后续请求开启文件转储后可保留原文。"
+    )
+    if (
+        isinstance(safe, dict)
+        and isinstance(client, dict)
+        and client.get("source") == "client"
+    ):
+        safe_client = _mask_json_value(client)
+        if isinstance(safe_client, dict):
+            safe_client["body"] = body
+            if clipped:
+                safe_client["preview_truncated"] = True
+            safe["client_request"] = safe_client
+            note = _CLIENT_CAPTURE_NOTE
+    return {"available": True, "note": note, "payload": safe}
+
+
+def _capture_client(result: dict[str, object]) -> dict[str, object]:
+    payload = result.get("payload")
+    client = payload.get("client_request") if isinstance(payload, dict) else None
+    if not isinstance(client, dict):
+        raise HTTPException(404, "此请求没有保存客户端原文")
+    return client
+
+
+def _capture_download_headers(request_id: str) -> dict[str, str]:
+    return {
+        "Content-Disposition": f'attachment; filename="{request_id}.client.json"',
+        "Cache-Control": "no-store",
+    }
+
+
+class _CaptureFileResponse(StreamingResponse):
+    def __init__(
+        self, source: BinaryIO, chunks: Iterator[bytes], headers: dict[str, str]
+    ) -> None:
+        super().__init__(chunks, media_type="application/json", headers=headers)
+        self.source = source
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.source.close()
+
+
+def _stream_capture_body(
+    source: BinaryIO,
+    offset: int,
+    result: dict[str, object],
+    request_id: str,
+    download: bool,
+) -> StreamingResponse:
+    client = _capture_client(result)
+    client.pop("body", None)
+    header = json.dumps(
+        client if download else result, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    suffix = b"}" if download else b"}}}"
+
+    def chunks() -> Iterator[bytes]:
+        yield header[: -len(suffix)] + b',"body":"'
+        yield from client_body_chunks(source, offset)
+        yield b'"' + suffix
+
+    return _CaptureFileResponse(
+        source,
+        chunks(),
+        _capture_download_headers(request_id)
+        if download
+        else {"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/requests/{request_id}/upstream")
@@ -276,7 +444,7 @@ async def request_upstream_exchange(
     marker = f"{request_id}:{ordinal}" if type(ordinal) is int and ordinal > 0 else None
     fallback_note = "保留的交换快照未确认对应最后一次模型调用。"
 
-    def read() -> dict[str, object] | tuple[BinaryIO, bool]:
+    def read() -> Response:
         dump_dir = get_dump_dir()
         unreadable_fallback = False
         # Try an exact match first, then keep the historical file/preview order.
@@ -293,8 +461,23 @@ async def request_upstream_exchange(
                     fallback = marker is not None and not matched
                     if download:
                         # The response owns this same file even if its path is replaced.
-                        selected, source = source, None
-                        return selected, fallback
+                        response = _CaptureFileResponse(
+                            source,
+                            iter(partial(source.read, 65536), b""),
+                            {
+                                "Content-Disposition": f'attachment; filename="{request_id}.upstream.json"',
+                                "Content-Length": str(
+                                    os.fstat(source.fileno()).st_size
+                                ),
+                                **(
+                                    {"X-AIStudio-Snapshot-Match": "fallback"}
+                                    if fallback
+                                    else {}
+                                ),
+                            },
+                        )
+                        source = None
+                        return response
                     preview = read_upstream_snapshot_preview(
                         source, legacy_max_bytes=settings.dump_max_bytes * 4 + 65536
                     )
@@ -302,53 +485,35 @@ async def request_upstream_exchange(
                         preview["note"] = (
                             str(preview.get("note") or "") + " " + fallback_note
                         ).strip()
-                    return preview
+                    return Response(
+                        content=json.dumps(preview, ensure_ascii=False, indent=1),
+                        media_type="application/json",
+                    )
                 except (OSError, ValueError):
-                    if matched:
-                        return {
-                            "available": False,
-                            "note": "最后一次模型调用的快照暂时无法预览。",
-                        }
+                    if matched and not download:
+                        return JSONResponse(
+                            {
+                                "available": False,
+                                "note": "最后一次模型调用的快照暂时无法预览。",
+                            }
+                        )
                     if source is not None and marker and target is None:
                         unreadable_fallback = True
                 finally:
                     if source is not None:
                         source.close()
-        if unreadable_fallback:
-            return {"available": False, "note": "快照暂时无法预览。" + fallback_note}
-        return {
-            "available": False,
-            "note": "此请求无上游交换快照（成功快照超保留条数被淘汰，或辅助 RPC 成功形态不采集）。",
-        }
-
-    snapshot = await asyncio.to_thread(read)
-    if isinstance(snapshot, dict):
         if download:
             raise HTTPException(404, "此请求无上游交换快照")
-        return Response(
-            content=json.dumps(snapshot, ensure_ascii=False, indent=1),
-            media_type="application/json",
+        return JSONResponse(
+            {
+                "available": False,
+                "note": "快照暂时无法预览。" + fallback_note
+                if unreadable_fallback
+                else "此请求无上游交换快照（成功快照超保留条数被淘汰，或辅助 RPC 成功形态不采集）。",
+            }
         )
 
-    snapshot, fallback = snapshot
-
-    async def chunks() -> AsyncIterator[bytes]:
-        # Opening the file before streaming keeps the selected attempt stable
-        # if retention cleanup or a retry replaces the path mid-download.
-        with snapshot:
-            while chunk := await asyncio.to_thread(snapshot.read, 65536):
-                yield chunk
-
-    return StreamingResponse(
-        chunks(),
-        media_type="application/json",
-        headers={
-            "Content-Disposition": f'attachment; filename="{request_id}.upstream.json"',
-            "Content-Length": str(os.fstat(snapshot.fileno()).st_size),
-            **({"X-AIStudio-Snapshot-Match": "fallback"} if fallback else {}),
-        },
-        background=BackgroundTask(snapshot.close),
-    )
+    return await anyio.to_thread.run_sync(read, limiter=_capture_reader)
 
 
 @router.get("/requests/{request_id}")
@@ -380,17 +545,20 @@ async def historical_logs(
     account_id: str = "",
     order: str = "desc",
 ) -> dict[str, object]:
-    return await asyncio.to_thread(
-        read_log_history,
-        level=level.upper(),
-        search=search,
-        request_id=request_id,
-        page=page,
-        page_size=page_size,
-        category=category,
-        model=model,
-        account_id=account_id,
-        order=order,
+    return await anyio.to_thread.run_sync(
+        partial(
+            read_log_history,
+            level=level.upper(),
+            search=search,
+            request_id=request_id,
+            page=page,
+            page_size=page_size,
+            category=category,
+            model=model,
+            account_id=account_id,
+            order=order,
+        ),
+        limiter=_log_history_reader,
     )
 
 
@@ -505,21 +673,25 @@ async def readiness() -> JSONResponse:
     # 回环，不走出站代理（代理只会把回环请求发往代理侧的 localhost）。
     url = str(get_local_waa_server().get("url") or "")
     signer_ok = False
-    try:
-        async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
-            response = await client.get(url.rstrip("/") + "/health")
-            signer_ok = response.is_success
-    except httpx.HTTPError:
-        pass
+    signer_starting = runtime_state.signer_starting
+    if not signer_starting:
+        try:
+            async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+                response = await client.get(url.rstrip("/") + "/health")
+                signer_ok = response.is_success
+        except httpx.HTTPError:
+            pass
     ready = bool(runtime_state.client and available and signer_ok)
     return JSONResponse(
         {
             "ready": ready,
             "available_accounts": available,
             "signer_ok": signer_ok,
+            "signer_starting": signer_starting,
             "history_enabled": settings.request_history,
             "history_days": settings.history_days,
             "max_concurrent_requests": settings.max_concurrent_requests,
+            "inflight_memory_bytes": settings.inflight_memory_bytes,
             "request_timeout": settings.request_timeout,
         },
         status_code=200 if ready else 503,

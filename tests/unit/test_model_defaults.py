@@ -1,4 +1,9 @@
+import os
+
+import pytest
+
 from aistudio_api.infrastructure.gateway.model_defaults import (
+    get_configured_rotator_settings,
     model_supports_native_prefill,
     resolve_model_defaults,
 )
@@ -280,8 +285,6 @@ def test_canonicalize_model_alias_resolves_known_aliases():
 
 def test_resolve_tier_quota_is_memoized_and_invalidated_by_mtime(tmp_path):
     """额度解析被记忆化（/stats 与选路热路径），但配置变更必须立即生效。"""
-    import os
-
     from aistudio_api.infrastructure.gateway.model_defaults import (
         invalidate_config_cache,
         resolve_tier_quota,
@@ -314,3 +317,50 @@ tier_quotas:
     _write_limit(9, 1_700_000_200)
     invalidate_config_cache()
     assert resolve_tier_quota("Pro", "gemini-3.7-flash", config_path=config_path) == 9
+
+
+def test_default_config_isolated_and_replaced_when_file_becomes_available(tmp_path):
+    # A non-directory parent prevents automatic template installation.
+    parent = tmp_path / "config-mount"
+    parent.touch()
+    path = parent / "config.yaml"
+    first = get_configured_rotator_settings(path)
+    cooldowns = first["cooldowns"]
+    assert isinstance(cooldowns, dict)
+    original = cooldowns["rate_limited_short"]
+    cooldowns["rate_limited_short"] = 999
+    fallback = get_configured_rotator_settings(path)
+    assert fallback["cooldowns"] != cooldowns
+
+    parent.unlink()
+    parent.mkdir()
+    path.write_text("rotator:\n  max_retries: 17\n", encoding="utf-8")
+    updated = get_configured_rotator_settings(path)
+    assert updated["max_retries"] == 17
+    assert isinstance(updated["cooldowns"], dict)
+    assert updated["cooldowns"]["rate_limited_short"] == original
+
+
+def test_model_defaults_refresh_for_edits_at_the_same_float_mtime(tmp_path):
+    path = tmp_path / "config.yaml"
+    instant = 1_700_000_000_000_000_000
+    model = "gemini-4-hydrogen"
+
+    def write(limit: int, mtime: int):
+        path.write_text(
+            f"model_defaults:\n  models:\n    {model}:\n"
+            f"      generation_config_defaults:\n        max_tokens: {limit}\n",
+            encoding="utf-8",
+        )
+        os.utime(path, ns=(mtime, mtime))
+        return path.stat()
+
+    first = write(100, instant)
+    defaults = resolve_model_defaults(model, config_path=path)
+    assert defaults.generation_config_defaults["max_tokens"] == 100
+    second = write(200, instant + 1)
+    if first.st_mtime_ns == second.st_mtime_ns:
+        pytest.skip("filesystem timestamps lack nanosecond resolution")
+    assert first.st_mtime == second.st_mtime
+    defaults = resolve_model_defaults(model, config_path=path)
+    assert defaults.generation_config_defaults["max_tokens"] == 200

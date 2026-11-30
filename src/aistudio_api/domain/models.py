@@ -38,6 +38,8 @@ class ResponsePart:
     code_execution_result: object | None = None
     image: GeneratedImage | None = None
     wire_chunk: int = 0
+    file_data: dict[str, str] | None = None
+    video_metadata: dict[str, str | float] | None = None
 
 
 @dataclass
@@ -66,6 +68,10 @@ class Candidate:
             or self.code_output
             or self.function_calls
             or self.function_responses
+            or any(
+                part.file_data or part.video_metadata
+                for part in self.ordered_parts or ()
+            )
         )
 
 

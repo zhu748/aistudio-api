@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import replace
+from sys import getsizeof
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -67,6 +68,24 @@ def wire_response(parts=None, token=TOKEN, finish=1):
         token,
     ]
     return json.dumps([[chunk]], ensure_ascii=False).encode()
+
+
+@pytest.mark.parametrize(
+    ("text", "representation"), [("中文" * 1000, str), ("a" * 2000 + "🌱", bytes)]
+)
+def test_turn_cache_charges_actual_payload_size_and_replays(text, representation):
+    history = ModelTurnHistory()
+    user = AistudioContent(role="user", parts=[AistudioPart(text=PROMPT)])
+    _, _, context = history.prepare("payload-test", [user])
+    assert context is not None
+    upstream = AistudioPart(text=text, thought_signature=SIGNATURE).to_wire()
+    history.store(context, [upstream], TOKEN)
+    payload, _, charged, _ = next(iter(history._entries.values()))
+    assert isinstance(payload, representation)
+    assert charged == getsizeof(payload) == history._bytes
+    echoed = AistudioContent(role="model", parts=[AistudioPart(text=text)])
+    restored, _, _ = history.prepare("payload-test", [user, echoed])
+    assert restored[1].parts[0].to_wire() == upstream
 
 
 @pytest.fixture

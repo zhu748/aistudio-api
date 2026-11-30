@@ -41,6 +41,7 @@ class PartIndex(IntEnum):
     FUNCTION_RESPONSE_ALT = 11
     THOUGHT_ALT_FLAG = 12
     THOUGHT_SIGNATURE = 14
+    VIDEO_METADATA = 40
 
 
 class ThinkingConfigIndex(IntEnum):

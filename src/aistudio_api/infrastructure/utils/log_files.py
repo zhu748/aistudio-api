@@ -8,8 +8,11 @@ import logging
 import logging.handlers
 import math
 import queue
+import re
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
+from sys import getsizeof
 from typing import BinaryIO
 
 from aistudio_api.config import resolve_data_dir
@@ -18,6 +21,9 @@ from aistudio_api.infrastructure.utils.redaction import redact_record
 _listener: logging.handlers.QueueListener | None = None
 _queue_handler: logging.handlers.QueueHandler | None = None
 _file_handler: logging.handlers.RotatingFileHandler | None = None
+_FILE_LOG_MESSAGE_CHARS = 8192
+_FILE_LOG_QUEUE_BYTES = 8 * 1024 * 1024
+_PLAIN_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class ContextFilter(logging.Filter):
@@ -34,7 +40,7 @@ class JsonFormatter(logging.Formatter):
             "ts_ms": int(record.created * 1000),
             "level": record.levelname,
             "name": record.name,
-            "message": record.getMessage()[:8192],
+            "message": record.getMessage()[:_FILE_LOG_MESSAGE_CHARS],
             "request_id": getattr(record, "request_id", ""),
             **{
                 key: getattr(record, key, "system" if key == "category" else "")
@@ -47,8 +53,42 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
+class _ByteBoundedLogQueue(queue.Queue[logging.LogRecord]):
+    def __init__(self, maxsize: int, max_bytes: int) -> None:
+        super().__init__(maxsize)
+        self.max_bytes = max_bytes
+        self.bytes_used = 0
+        self._charges: deque[int] = deque()
+
+    @staticmethod
+    def _record_bytes(record: logging.LogRecord | None) -> int:
+        if record is None:  # QueueListener's shutdown sentinel.
+            return 0
+        return getsizeof(record) + getsizeof(record.__dict__) + getsizeof(record.msg)
+
+    # Queue calls both hooks under its mutex.
+    def _put(self, item: logging.LogRecord) -> None:
+        size = self._record_bytes(item)
+        if self.bytes_used + size > self.max_bytes:
+            raise queue.Full
+        super()._put(item)
+        self._charges.append(size)
+        self.bytes_used += size
+
+    def _get(self) -> logging.LogRecord:
+        item = super()._get()
+        self.bytes_used -= self._charges.popleft()
+        return item
+
+
 class BoundedQueueHandler(logging.handlers.QueueHandler):
     dropped = 0
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        prepared = super().prepare(record)
+        message = prepared.getMessage()[:_FILE_LOG_MESSAGE_CHARS]
+        prepared.msg = prepared.message = message
+        return prepared
 
     def enqueue(self, record: logging.LogRecord) -> None:
         try:
@@ -80,7 +120,9 @@ def start_file_logging() -> None:
     )
     target.chmod(0o600)
     _file_handler.setFormatter(JsonFormatter())
-    _queue_handler = BoundedQueueHandler(queue.Queue(maxsize=10000))
+    _queue_handler = BoundedQueueHandler(
+        _ByteBoundedLogQueue(10000, _FILE_LOG_QUEUE_BYTES)
+    )
     _queue_handler.addFilter(ContextFilter())
     logging.getLogger().addHandler(_queue_handler)
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "httpx", "httpcore"):
@@ -172,6 +214,13 @@ def read_log_history(
     items: list[dict[str, object]] = []
     # Legacy non-finite numbers cannot be sent in an application/json response.
     decoder = json.JSONDecoder(parse_float=_finite_float, parse_constant=lambda _: None)
+    # A plain identifier must appear as a quoted value or use a Unicode escape.
+    # Only skip lines where neither is possible; decoded matching is authoritative.
+    request_id_literal = (
+        b'"' + request_id.encode("ascii") + b'"'
+        if _PLAIN_REQUEST_ID.fullmatch(request_id)
+        else b""
+    )
 
     # Keep the original descriptors for page reads in case rotation renames files.
     with ExitStack() as archive:
@@ -194,6 +243,12 @@ def read_log_history(
                 start = byte_offset
                 length = len(line)
                 byte_offset += length
+                if (
+                    request_id_literal
+                    and request_id_literal not in line
+                    and b"\\u" not in line
+                ):
+                    continue
                 item = _decode_log_line(decoder, line)
                 if item is None or not matches_log_entry(
                     item,

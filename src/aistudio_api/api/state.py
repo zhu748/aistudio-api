@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aistudio_api.config import resolve_stats_file, settings
 from aistudio_api.infrastructure.request_context import record_result
+from aistudio_api.infrastructure.request_memory import RequestMemoryBudget
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 if TYPE_CHECKING:
@@ -75,6 +76,10 @@ class RuntimeState:
     client: AIStudioClient | None = None
     account_service: AccountService | None = None
     rotator: AccountRotator | None = None
+    signer_starting: bool = False
+    request_memory: RequestMemoryBudget = field(
+        default_factory=lambda: RequestMemoryBudget(settings.inflight_memory_bytes)
+    )
     model_stats: dict[str, ModelStatsItem] = field(
         default_factory=lambda: defaultdict(ModelStatsItem)
     )

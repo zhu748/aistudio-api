@@ -98,3 +98,64 @@ async def test_rotation_status_and_clear_cooldown():
         )
         assert resp_clear.status_code == 200
         mock_rotator.clear_cooldown.assert_called_once_with("acc_1", model=None)
+
+
+async def test_rotation_and_model_breakdowns_reuse_quota_and_keep_sparse_rows(
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from aistudio_api.api.state import ModelStatsItem, runtime_state
+    from aistudio_api.application import account_rotator
+    from aistudio_api.application.account_rotator import (
+        AccountModelDailyStats,
+        AccountRotator,
+    )
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.infrastructure.account.account_store import (
+        AccountMeta,
+        AccountStore,
+    )
+    from aistudio_api.infrastructure.gateway import model_defaults
+
+    accounts = [
+        AccountMeta(name, name, None, "", tier="Pro") for name in ("a", "b", "stale")
+    ]
+    store = Mock(spec=AccountStore)
+    store.list_accounts.return_value = accounts
+    rotator = AccountRotator(store)
+    for i, account in enumerate(accounts):
+        stats = rotator.get_account_stats(account.id)
+        assert stats is not None
+        stats.daily_date_la = "2026-11-28" if account.id != "stale" else "2026-11-27"
+        stats.daily_models["model"] = AccountModelDailyStats(requests=i + 1)
+    monkeypatch.setattr(account_rotator, "get_pacific_date_key", lambda: "2026-11-28")
+    monkeypatch.setattr(runtime_state, "rotator", rotator)
+    monkeypatch.setattr(runtime_state, "account_service", AccountService(store))
+    monkeypatch.setattr(
+        runtime_state,
+        "model_stats",
+        {
+            "models/MODEL": ModelStatsItem(requests=3),
+            "model": ModelStatsItem(requests=1),
+            "unused": ModelStatsItem(),
+        },
+    )
+    quota = Mock(return_value=20)
+    monkeypatch.setattr(model_defaults, "resolve_tier_quota", quota)
+
+    async with _client() as client:
+        rotation = (await client.get("/rotation")).raise_for_status().json()["accounts"]
+        assert rotation["stale"]["today_models"] == {}
+        assert rotation["b"]["today_models"]["model"]["quota_used_percent"] == 10
+        quota.assert_called_once_with("Pro", "model")
+        quota.reset_mock()
+        quota.return_value = 40
+        models = (await client.get("/stats")).raise_for_status().json()["models"]
+
+    rows = models["models/MODEL"]["account_breakdown"]
+    assert [r["account_id"] for r in rows] == ["a", "b"]
+    assert [r["quota_used_percent"] for r in rows] == [2.5, 5.0]
+    assert models["model"]["account_breakdown"] == rows
+    assert models["unused"]["account_breakdown"] == []
+    quota.assert_called_once_with("Pro", "model")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from contextlib import aclosing
 from typing import cast
 
 import httpx
@@ -160,6 +161,7 @@ async def test_validation_failure_still_keeps_original_bytes(raw):
         )
     assert response.status_code in (400, 422)
     result = await request_payload(response.headers["x-request-id"])
+    assert isinstance(result, dict)
     payload = cast(dict[str, object], result["payload"])
     captured = cast(dict[str, object], payload["client_request"])
     body = str(captured["body"])
@@ -201,6 +203,7 @@ async def test_capture_limits_and_scope(monkeypatch, mode):
         assert not files
         return
     result = await request_payload(response.headers["x-request-id"])
+    assert isinstance(result, dict)
     payload = cast(dict[str, object], result["payload"])
     captured = cast(dict[str, object], payload["client_request"])
     assert captured["complete"] is (mode == "over_limit")
@@ -257,12 +260,25 @@ async def test_large_capture_preserves_bytes_for_any_outcome(monkeypatch, mode):
         )
         request_id = response.headers["x-request-id"]
         result = await client.get(f"/api/requests/{request_id}/payload")
+        preview = await client.get(f"/api/requests/{request_id}/payload?preview=true")
+        downloaded = await client.get(
+            f"/api/requests/{request_id}/payload?download=true"
+        )
 
     assert response.status_code == (
         400 if mode in {"http_error", "binary_error"} else 200
     )
     payload = result.json()["payload"]
     captured = payload["client_request"]
+    displayed = preview.json()["payload"]["client_request"]
+    dump_dir = log_module.get_dump_dir()
+    assert (dump_dir / "latest_request.json").read_bytes() == (
+        dump_dir / f"{request_id}.json"
+    ).read_bytes()
+    assert displayed["preview_truncated"] is True
+    assert captured["body"].startswith(displayed["body"])
+    assert len(displayed["body"]) <= 32768
+    assert downloaded.json() == captured
     assert captured["body_bytes"] == len(raw)
     assert "transport-secret" not in json.dumps(captured)
     assert payload["body"] is None
@@ -276,3 +292,39 @@ async def test_large_capture_preserves_bytes_for_any_outcome(monkeypatch, mode):
     ) == raw
     latest = log_module.get_dump_dir() / "latest_request.json"
     assert json.loads(latest.read_bytes())["client_request"]["body"] == captured["body"]
+
+
+async def test_partial_capture_flushes_bytes_still_waiting_in_the_spool_batch(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "dump_max_bytes", 1024)
+    app = FastAPI()
+    app.add_middleware(RequestMiddleware)
+    app.include_router(operations_router)
+    received = (b"a" * 65536, b"b" * 32768, b"end-of-received-prefix")
+
+    async def chunks():
+        for piece in received:
+            yield piece
+        yield b"not read by the endpoint"
+
+    @app.post("/v1/messages")
+    async def early_response(request: Request):
+        async with aclosing(request.stream()) as body:
+            for _ in range(3):
+                await anext(body)
+        return JSONResponse({"error": "early rejection"}, status_code=400)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/messages", content=chunks())
+        assert response.status_code == 400
+        request_id = response.headers["x-request-id"]
+        capture = await client.get(f"/api/requests/{request_id}/payload?download=true")
+        data = capture.raise_for_status().json()
+    assert data["complete"] is False
+    assert data["truncated"] is False
+    expected = b"".join(received)
+    assert data["body_bytes"] == len(expected)
+    assert data["body"].encode() == expected

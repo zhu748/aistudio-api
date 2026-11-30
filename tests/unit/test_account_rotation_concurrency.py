@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,6 +28,62 @@ from aistudio_api.infrastructure.gateway.session import (
     GatewaySession,
     SessionContext,
 )
+
+
+@pytest.mark.asyncio
+async def test_startup_account_checks_reuse_four_workers_and_offload_disk(
+    tmp_path, monkeypatch
+):
+    from aistudio_api.api import app as app_module
+    from aistudio_api.infrastructure.account import cookie_parser
+
+    loop_thread = threading.get_ident()
+    accounts = [
+        AccountMeta(str(i), str(i), "test@example.invalid", "") for i in range(30)
+    ]
+    store = MagicMock(spec=AccountStore)
+    store.list_accounts.return_value = accounts
+
+    def read_path(account_id):
+        assert threading.get_ident() != loop_thread
+        if account_id == "0":
+            raise OSError("unavailable account file")
+        return tmp_path / account_id
+
+    saved = []
+
+    def save_tier(account_id, tier, **kwargs):
+        assert threading.get_ident() != loop_thread
+        saved.append((account_id, tier))
+
+    store.get_auth_path.side_effect = read_path
+    store.update_account_tier.side_effect = save_tier
+    monkeypatch.setattr(
+        cookie_parser, "load_cookies_from_auth_file", lambda path: {"id": path.name}
+    )
+    workers = set()
+    checked = set()
+    four_workers_ready = asyncio.Event()
+    probe_client = AsyncMock()
+
+    async def pooled(pool, proxy_url):
+        return pool.setdefault(proxy_url or "", probe_client)
+
+    async def probe(cookies, **kwargs):
+        workers.add(asyncio.current_task())
+        if len(workers) == 4:
+            four_workers_ready.set()
+        await four_workers_ready.wait()
+        checked.add(cookies["id"])
+        return "Pro"
+
+    monkeypatch.setattr(app_module, "_pooled_probe_client", pooled)
+    monkeypatch.setattr(cookie_parser, "probe_account_benefit_tier", probe)
+    await asyncio.wait_for(app_module._auto_refresh_tiers(store), timeout=5)
+    assert len(workers) == 4
+    assert checked == {a.id for a in accounts[1:]}
+    assert sorted(saved) == sorted((account_id, "Pro") for account_id in checked)
+    probe_client.aclose.assert_awaited_once()
 
 
 @pytest.mark.asyncio

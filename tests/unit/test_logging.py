@@ -12,6 +12,10 @@ import httpx
 import pytest
 
 from aistudio_api.api.app import app
+from aistudio_api.infrastructure.utils.log_files import (
+    BoundedQueueHandler,
+    _ByteBoundedLogQueue,
+)
 from aistudio_api.infrastructure.utils.logger import (
     UnifiedFormatter,
     dump_request_exchange,
@@ -29,6 +33,29 @@ def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     )
+
+
+def test_file_log_queue_bounds_retained_bytes():
+    pending = _ByteBoundedLogQueue(maxsize=100, max_bytes=128 * 1024)
+    handler = BoundedQueueHandler(pending)
+    for index in range(40):
+        handler.handle(
+            logging.LogRecord(
+                "fixture",
+                logging.INFO,
+                __file__,
+                1,
+                "%d %s",
+                (index, "🙂" * 20000),
+                None,
+            )
+        )
+    assert handler.dropped > 0
+    assert 0 < pending.bytes_used <= pending.max_bytes
+    while not pending.empty():
+        assert len(pending.get_nowait().getMessage()) <= 8192
+        pending.task_done()
+    assert pending.bytes_used == 0
 
 
 def test_unified_formatter_plain_and_colored():

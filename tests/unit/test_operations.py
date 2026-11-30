@@ -210,6 +210,42 @@ def test_dump_retention_enforces_count_age_and_total_size(tmp_path, monkeypatch)
     assert total <= settings.dump_max_total_bytes
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_latest_dump_publishes_complete_archive_and_accounts_for_links(
+    tmp_path, monkeypatch, fallback
+):
+    source = tmp_path / "req_new.json"
+    older = tmp_path / "req_old.json"
+    latest = tmp_path / "latest_request.json"
+    original = b'{"client_request":{"body":"\\u4f60\\r\\nTAIL"}}'
+    source.write_bytes(original)
+    source.chmod(0o600)
+    older.write_bytes(b"old")
+    now = time.time()
+    os.utime(older, (now - 1, now - 1))
+    latest.write_bytes(b"previous")
+    with latest.open("rb") as previous:
+        if fallback:
+
+            def unavailable(*_):
+                raise OSError("hard links unavailable")
+
+            monkeypatch.setattr(type(source), "hardlink_to", unavailable)
+        log_module._publish_latest_dump(source, latest)
+        assert previous.read() == b"previous"
+
+    assert latest.read_bytes() == source.read_bytes() == original
+    assert latest.samefile(source) is not fallback
+    assert not list(tmp_path.glob("*.tmp.*"))
+    monkeypatch.setattr(settings, "dump_max_files", 2)
+    monkeypatch.setattr(settings, "dump_max_total_bytes", len(original) + 3)
+    monkeypatch.setattr(log_module, "_last_dump_cleanup", 0)
+    log_module._prune_dumps(tmp_path)
+    assert latest.read_bytes() == original
+    assert source.exists() is not fallback
+    assert older.exists()
+
+
 def test_explicit_false_file_setting_survives_restart(monkeypatch):
     from aistudio_api.infrastructure.gateway import model_defaults
 

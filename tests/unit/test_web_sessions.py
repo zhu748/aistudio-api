@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request
 
@@ -142,6 +143,34 @@ def test_require_web_auth_rejects_foreign_session_token(session_env) -> None:
         assert exc_info.value.status_code == 401
     finally:
         monkey.undo()
+
+
+async def test_console_session_verification_returns_no_stats(monkeypatch, session_env):
+    from aistudio_api.api.app import app
+    from aistudio_api.api.state import runtime_state
+
+    def unexpected_stats(_):
+        pytest.fail("session verification must not calculate account statistics")
+
+    monkeypatch.setattr(type(runtime_state), "snapshot_model_stats", unexpected_stats)
+    monkeypatch.setattr(settings, "web_password", "test-admin")
+    monkeypatch.setattr(settings, "api_keys", frozenset({"test-key"}))
+    token, _ = ws.issue_web_session("test-admin")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://test"
+    ) as client:
+        response = await client.get("/auth/verify", headers=_bearer(token))
+        assert response.status_code == 204
+        assert response.content == b""
+        assert response.headers["cache-control"] == "no-store"
+        assert (await client.get("/auth/verify")).status_code == 401
+        assert (
+            await client.get("/auth/verify", headers=_bearer("test-key"))
+        ).status_code == 401
+        monkeypatch.setattr(settings, "web_password", "")
+        assert (
+            await client.get("/auth/verify", headers=_bearer("test-key"))
+        ).status_code == 204
 
 
 def test_verify_web_login_or_401_password_mode(session_env) -> None:

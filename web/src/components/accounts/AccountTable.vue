@@ -3,7 +3,7 @@ import { ref, computed, toRef, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
 import { accountsApi } from '@/api/accounts.ts'
-import { operationsApi, type RequestRecord } from '@/api/operations.ts'
+import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import { duration, resultLabels } from '@/utils/requests.ts'
@@ -59,7 +59,7 @@ const batchMode = ref(false)
 const batching = ref(false)
 const detailsId = ref(String(route.query.account_id || ''))
 const detailAccount = computed(() => props.accounts.find((account) => account.id === detailsId.value) || null)
-const recentRequests = ref<RequestRecord[]>([])
+const recentRequests = ref<RequestSummary[]>([])
 const recentError = ref('')
 watch(
   () => route.query.account_id,

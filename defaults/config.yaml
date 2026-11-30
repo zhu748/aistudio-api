@@ -34,7 +34,7 @@ logging:
   dump_requests: false
   dump_to_file: false
   dump_dir: dumps
-  # 每类交换（成功/失败）保留的快照数；0 = 关闭。面板可写（设置 → 运行日志）。
+  # 成功快照保留数；0 = 关闭。失败快照按转储保留限制清理。
   upstream_snapshot_keep: 10
 
 rotator:

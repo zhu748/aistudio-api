@@ -1,4 +1,4 @@
-import { authHeaders, request } from './client.ts'
+import { request, requestBlob } from './client.ts'
 import type { LogEntry } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
 
@@ -22,6 +22,7 @@ export interface ClientRequestCapture {
   body_bytes: number
   complete: boolean
   truncated: boolean
+  preview_truncated?: boolean
 }
 
 export interface RequestPayload {
@@ -152,6 +153,19 @@ export interface RequestRecord {
   attempts: Attempt[]
 }
 
+export type RequestSummary = Pick<RequestRecord,
+  'request_id' | 'started_at' | 'model' | 'account_id' |
+  'key_id' | 'result' | 'status_code' | 'is_stream' |
+  'elapsed_ms' | 'first_byte_ms'
+> & {
+  requested_model: string | null
+  protocol: string | null
+  account_name: string | null
+  stage: string | null
+  attempt_count: number
+  total_tokens: number | null
+}
+
 export interface Page<T> {
   items: T[]
   total: number
@@ -200,7 +214,7 @@ export const operationsApi = {
     return request<RequestMetricsResponse>(`/api/requests/stats?${params}`)
   },
   active() {
-    return request<{ items: RequestRecord[]; total: number }>('/api/requests/active')
+    return request<{ items: RequestSummary[]; total: number }>('/api/requests/active?summary=true')
   },
   options() {
     return request<{
@@ -217,8 +231,15 @@ export const operationsApi = {
   },
   payload(id: string) {
     return request<RequestPayload>(
-      `/api/requests/${encodeURIComponent(id)}/payload`,
+      `/api/requests/${encodeURIComponent(id)}/payload?preview=true`,
     )
+  },
+  async clientCaptureBlob(id: string) {
+    const { blob } = await requestBlob(
+      `/api/requests/${encodeURIComponent(id)}/payload?download=true`,
+      { timeoutMs: 60_000 },
+    )
+    return blob
   },
   upstream(id: string) {
     return request<{
@@ -233,31 +254,20 @@ export const operationsApi = {
         body_bytes: number
       }
       proxy?: string | null
-      response?: { status: number; body: string }
+      response?: {
+        status: number
+        body: string
+        body_complete?: boolean
+        body_capture_reason?: string
+      }
     }>(`/api/requests/${encodeURIComponent(id)}/upstream`)
   },
   async upstreamBlob(id: string) {
-    // 超时兑底：后端挂起时 fetch 永不 settle，调用方的下载 loading 态会
-    // 永久转圈；AbortController 60s 超时与常规请求超时口径一致。
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 60_000)
-    try {
-      const response = await fetch(
-        `/api/requests/${encodeURIComponent(id)}/upstream?download=1`,
-        { headers: await authHeaders(), signal: controller.signal },
-      )
-      if (!response.ok) throw new Error(`下载失败 (HTTP ${response.status})`)
-      return await response.blob()
-    } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        // ES2020 lib 无 Error cause 形参，用 Object.assign 携带（满足
-        // preserve-caught-error：症状错误保留原因链）
-        throw Object.assign(new Error('下载超时（60 秒），请稍后重试'), { cause: err })
-      }
-      throw err
-    } finally {
-      clearTimeout(timeout)
-    }
+    const { blob } = await requestBlob(
+      `/api/requests/${encodeURIComponent(id)}/upstream?download=1`,
+      { timeoutMs: 60_000 },
+    )
+    return blob
   },
   upstreamSnapshotStats() {
     return request<{
@@ -275,10 +285,21 @@ export const operationsApi = {
     }>(`/api/requests/upstream-snapshots?scope=${scope}`, { method: 'DELETE' })
   },
   requests(params: URLSearchParams) {
-    return request<Page<RequestRecord>>(`/api/requests?${params}`)
+    const query = new URLSearchParams(params)
+    query.set('summary', 'true')
+    return request<Page<RequestSummary>>(`/api/requests?${query}`)
   },
-  exportRequests(params: URLSearchParams) {
-    return request<Page<RequestRecord>>(`/api/requests/export?${params}`)
+  async exportRequests(params: URLSearchParams) {
+    const query = new URLSearchParams(params)
+    query.set('items_only', 'true')
+    const { blob, headers } = await requestBlob(`/api/requests/export?${query}`, {
+      timeoutMs: 60_000,
+    })
+    return {
+      blob,
+      count: Number(headers.get('X-AIStudio-Export-Count')),
+      total: Number(headers.get('X-AIStudio-Export-Total')),
+    }
   },
   clearRequests() {
     return request<{ removed: number }>('/api/requests', { method: 'DELETE' })

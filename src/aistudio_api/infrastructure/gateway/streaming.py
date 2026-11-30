@@ -7,10 +7,12 @@ import json
 import re
 from collections.abc import AsyncGenerator, Callable
 
+from aistudio_api.config import settings
 from aistudio_api.domain.errors import (
     RequestError,
     SessionExpiredError,
     TransportError,
+    UpstreamResponseSizeExceeded,
     classify_error,
     classify_generation_error,
     classify_generation_html_error,
@@ -24,6 +26,7 @@ from aistudio_api.infrastructure.gateway.session import (
 from aistudio_api.infrastructure.gateway.stream_parser import (
     XSSI_PREFIX,
     IncrementalJSONStreamParser,
+    JSONChunkSizeExceeded,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import (
     WIRE_RESPONSE_ID_INDEX,
@@ -35,6 +38,7 @@ from aistudio_api.infrastructure.gateway.wire_spec import (
     WIRE_FINISH_REASON_CONTINUING,
     WIRE_FINISH_REASON_STOP,
 )
+from aistudio_api.infrastructure.request_memory import current_request_memory
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -98,7 +102,11 @@ class StreamingGateway:
             )
             if callable(scheduler):
                 counttokens_scheduler = scheduler
-        parser = IncrementalJSONStreamParser()
+        memory = current_request_memory.get()
+        parser = IncrementalJSONStreamParser(
+            max_chunk_bytes=settings.max_stream_chunk_bytes,
+            reserve_bytes=memory.reserve_response if memory is not None else None,
+        )
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         latest_usage: dict[str, object] | None = None
         latest_finish_reason: int | None = None
@@ -159,6 +167,8 @@ class StreamingGateway:
                 and (part := parts[0]).text
                 and not (
                     part.image
+                    or part.file_data
+                    or part.video_metadata
                     or part.function_call
                     or part.function_response
                     or part.thought_signature
@@ -222,14 +232,16 @@ class StreamingGateway:
                         )
                     else:
                         text_payload = str(payload)
+                    del payload
                     if not text_payload:
                         continue
                     if status_code != 200:
                         # 错误响应体可能巨大（整页 HTML），截断累积上限避免内存被
                         # 单个异常响应打爆（诊断只需头部样本）。
                         if raw_parts_total < 65536:
-                            raw_parts.append(text_payload)
-                            raw_parts_total += len(text_payload)
+                            sample = text_payload[: 65536 - raw_parts_total]
+                            raw_parts.append(sample)
+                            raw_parts_total += len(sample)
                     elif len(head_sample) < HEAD_SAMPLE_LIMIT:
                         head_sample += text_payload[
                             : HEAD_SAMPLE_LIMIT - len(head_sample)
@@ -249,9 +261,13 @@ class StreamingGateway:
                         for parsed_chunk in parser.feed(text_payload):
                             for event in emit_parsed_chunk(parsed_chunk):
                                 yield event
+                                del event
+                            del parsed_chunk
                     # The parser and error collector own any text still needed.
                     # Don't pin the decoded fragment during the next network read.
                     del text_payload
+        except JSONChunkSizeExceeded as exc:
+            raise UpstreamResponseSizeExceeded from exc
         except ValueError as exc:
             raise TransportError(f"Invalid upstream stream: {exc}") from exc
         finally:
@@ -271,6 +287,8 @@ class StreamingGateway:
             for parsed_chunk in parser.finish():
                 for event in emit_parsed_chunk(parsed_chunk, trusted_terminal=False):
                     yield event
+        except JSONChunkSizeExceeded as exc:
+            raise UpstreamResponseSizeExceeded from exc
         except ValueError as exc:
             raise TransportError(f"Invalid upstream stream: {exc}") from exc
         logger.debug("流式读取结束: model=%s, 收到分块=%s", model, has_received_chunks)

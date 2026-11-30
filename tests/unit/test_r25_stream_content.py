@@ -13,13 +13,16 @@ def test_response_content_truthiness():
         "codeExecutionResult": {},
         "thought": True,
         "thoughtSignature": "opaque",
-        "fileData": {"fileUri": "fixture"},
+        "fileData": {},
+        "videoMetadata": {},
     }
     assert has_response_content({}) is False
     assert has_response_content(empty) is False
     for key, value in (
         ("text", "a"),
         ("inlineData", {"data": "YQ=="}),
+        ("fileData", {"fileUri": "files/fixture"}),
+        ("videoMetadata", {"fps": 12}),
         ("functionCall", {"name": "read"}),
         ("functionResponse", {"response": {}}),
         ("executableCode", {"code": "1"}),

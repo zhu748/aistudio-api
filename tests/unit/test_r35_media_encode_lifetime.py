@@ -1,4 +1,4 @@
-"""Downloaded transport chunks need not overlap their joined image or its base64."""
+"""Remote media can be encoded without accumulating decoded transport chunks."""
 
 from __future__ import annotations
 
@@ -32,15 +32,20 @@ class _Chunk(bytes):
             "image/png",
         ),
         ([b"\xff\xd8\xff\x00"], "image/example; label=fixture", "image/example"),
+        (
+            [b"\x89", b"P", b"NG\r\n\x1a\n" + b"\x00" * 100_003, b"\xff!"],
+            "application/octet-stream",
+            "image/png",
+        ),
         ([], "", "image/jpeg"),
     ],
 )
-async def test_download_releases_owned_chunks_before_encoding(
+async def test_download_encodes_bounded_chunks_and_preserves_bytes(
     monkeypatch, buffers, declared, expected_mime
 ):
-    # The reader owns only the small fixture value, never our marked chunk.
     live = WeakValueDictionary()
-    closes = calls = 0
+    encoded_sizes = []
+    closes = 0
 
     class Stream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -63,11 +68,10 @@ async def test_download_releases_owned_chunks_before_encoding(
         self.client = client
         return client
 
-    def checked_encode(raw: bytes) -> bytes:
-        nonlocal calls
-        calls += 1
-        assert not live, "consumed transport chunks still retained at base64 encoding"
-        assert raw == b"".join(buffers)
+    def checked_encode(raw: bytes | memoryview) -> bytes:
+        assert len(live) <= 1, "previous transport chunks still retained"
+        assert len(raw) <= compat_shared._MEDIA_ENCODE_CHUNK_BYTES
+        encoded_sizes.append(len(raw))
         return base64.b64encode(raw)
 
     monkeypatch.setattr(MediaSession, "get_client", get_client)
@@ -95,4 +99,5 @@ async def test_download_releases_owned_chunks_before_encoding(
     part = converted.contents[0].parts[1].inlineData
     assert part is not None and part.mimeType == expected_mime
     assert part.data == base64.b64encode(b"".join(buffers)).decode("ascii")
-    assert calls == closes == 1 and client.is_closed
+    assert sum(encoded_sizes) == sum(map(len, buffers))
+    assert closes == 1 and client.is_closed

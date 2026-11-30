@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -753,14 +754,12 @@ class AccountRotator:
         """获取指定账号的统计对象。"""
         with self._get_stats_lock():
             stats = self._stats.get(account_id)
-        if stats is None:
-            known_ids = self._store.account_id_index()
-            if account_id in known_ids:
-                with self._get_stats_lock():
-                    stats = self._stats.get(account_id)
-                    if stats is None:
-                        stats = AccountStats(account_id=account_id)
-                        self._stats[account_id] = stats
+        if stats is None and self._store.get_account(account_id) is not None:
+            with self._get_stats_lock():
+                stats = self._stats.get(account_id)
+                if stats is None:
+                    stats = AccountStats(account_id=account_id)
+                    self._stats[account_id] = stats
         return stats
 
     def snapshot_daily_models(
@@ -802,6 +801,7 @@ class AccountRotator:
 
         accounts = self._store.list_accounts()
         result: dict[str, dict[str, object]] = {}
+        quota_for = cache(resolve_tier_quota)
         current_la = get_pacific_date_key()
         # 循环外取一次时钟：原先每账号每模型调用两次 time.time()（比较 +
         # 取整各一次），面板透视拉取一次即数十次系统调用，纯属浪费。
@@ -826,7 +826,7 @@ class AccountRotator:
                 for m_key, m_stats in active_daily.items():
                     today_total_requests += m_stats.requests
                     today_total_tokens += m_stats.total_tokens
-                    quota = resolve_tier_quota(tier_str, m_key)
+                    quota = quota_for(tier_str, m_key)
                     rem_cd = (
                         max(0, int(m_stats.cooldown_until - now))
                         if m_stats.cooldown_until > now
@@ -939,9 +939,10 @@ class AccountRotator:
                 if required_tiers and account.tier not in required_tiers:
                     continue
 
-                stats = self._stats.setdefault(
-                    account.id, AccountStats(account_id=account.id)
-                )
+                stats = self._stats.get(account.id)
+                if stats is None:
+                    stats = AccountStats(account_id=account.id)
+                    self._stats[account.id] = stats
                 # 4. 登录态与真 429 冷却检查
                 if not stats.is_available(model):
                     continue

@@ -544,6 +544,8 @@ def has_response_content(part: dict[str, object]) -> bool:
     return bool(
         part.get("text")
         or part.get("inlineData")
+        or part.get("fileData")
+        or part.get("videoMetadata")
         or part.get("functionCall")
         or part.get("functionResponse")
         or part.get("executableCode")
@@ -568,6 +570,7 @@ def part_payload_signature(part: object, payload_key: str) -> str:
             "text",
             "inlineData",
             "fileData",
+            "videoMetadata",
             "functionCall",
             "functionResponse",
             "executableCode",

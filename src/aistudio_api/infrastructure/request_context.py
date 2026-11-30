@@ -146,6 +146,24 @@ def record_attempt_error(code: int, message: str) -> None:
 _active: dict[str, RequestContext] = {}
 _active_lock = threading.Lock()
 
+REQUEST_SUMMARY_COLUMNS = (
+    "request_id",
+    "started_at",
+    "model",
+    "account_id",
+    "key_id",
+    "result",
+    "status_code",
+)
+REQUEST_SUMMARY_FIELDS = (
+    "protocol",
+    "requested_model",
+    "account_name",
+    "stage",
+    "is_stream",
+    "first_byte_ms",
+)
+
 
 def register_request(context: RequestContext) -> None:
     with _active_lock:
@@ -163,9 +181,25 @@ def active_request_snapshot(request_id: str) -> dict[str, object] | None:
     return request_snapshot(context, running=True) if context is not None else None
 
 
-def active_requests() -> list[dict[str, object]]:
+def active_requests(*, summary: bool = False) -> list[dict[str, object]]:
     with _active_lock:
         contexts = list(_active.values())
+    if summary:
+        return [
+            {
+                **{
+                    name: getattr(context, name)
+                    for name in (*REQUEST_SUMMARY_COLUMNS, *REQUEST_SUMMARY_FIELDS)
+                },
+                "result": "running",
+                "elapsed_ms": round(
+                    (time.perf_counter() - context.started_monotonic) * 1000, 2
+                ),
+                "attempt_count": len(context.attempts),
+                "total_tokens": context.usage.get("total_tokens"),
+            }
+            for context in contexts
+        ]
     return [request_snapshot(context, running=True) for context in contexts]
 
 

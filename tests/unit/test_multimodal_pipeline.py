@@ -79,7 +79,7 @@ def test_chat_service_does_not_guess_thought_for_multi_parts():
 def test_multimodal_function_response_unpacks_inline_data():
     """Verify that functionResponse parts containing inlineData (from tools like read)
     are unpacked into sibling parts for MakerSuite Wire encoding."""
-    fake_base64 = "UklGRvaTAgBXRUJQVlA4IOqTAgDwgAmdASogBnIDPm0ylEckIy"
+    fake_base64 = "UklGRvaTAgBXRUJQVlA4IOqTAgDwgAmdASogBnIDPm0ylEckIw"
     req = GeminiGenerateContentRequest.model_validate(
         {
             "contents": [
@@ -138,4 +138,4 @@ def test_multimodal_function_response_unpacks_inline_data():
     # Wire part 0 是 function_response (index 11)
     assert wire[0][0][11][0] == "read"
     # Wire part 1 是 inline_data (index 2)
-    assert wire[0][1][2] == ["image/webp", fake_base64]
+    assert wire[0][1][2] == ["image/webp", fake_base64 + "=="]

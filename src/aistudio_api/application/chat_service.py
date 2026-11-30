@@ -34,11 +34,13 @@ from aistudio_api.domain.tool_signatures import (
 )
 from aistudio_api.infrastructure.gateway.model_defaults import (
     model_supports_native_prefill as _model_supports_native_prefill,
+    normalize_model_name,
     resolve_model_defaults,
     snap_thinking_level_to_supported as _snap_thinking_level_to_supported,
     snap_thinking_wire_to_model as _snap_thinking_wire_to_model,
 )
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
+from aistudio_api.infrastructure.gateway.wire_spec import ThinkingConfigIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioContent,
     AistudioImageOutputMode,
@@ -110,10 +112,8 @@ def _normalize_gemini_modalities(
     return AistudioImageOutputMode.image_only()
 
 
-# 思考「显式关闭」词表：thinkingLevel / reasoningEffort 文本标签统一命中
-# （_parse_thinking_level / _user_explicitly_disabled_thinking /
-# _normalize_gemini_thinking_config 三处共用；"0" 仅数字档位路径独有）。
-_THINKING_OFF_LABELS = frozenset({"NONE", "OFF", "DISABLE", "DISABLED"})
+# thinkingLevel / reasoningEffort 中表示显式关闭的文本标签。
+_THINKING_OFF_LABELS = frozenset({"NONE", "OFF", "DISABLE", "DISABLED", "0"})
 
 
 _REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
@@ -150,10 +150,12 @@ def _parse_thinking_level(raw_level: object) -> ThinkingLevel | None:
         and not isinstance(raw_level, bool)
         and (not isinstance(raw_level, float) or raw_level.is_integer())
     ):
-        return ThinkingLevel(int(raw_level))
+        return ThinkingLevel(int(raw_level)) if raw_level else None
     label = str(raw_level).strip().upper()
-    if not label or label in _THINKING_OFF_LABELS | {"0"}:
+    if not label or label in _THINKING_OFF_LABELS:
         return None
+    if label.isascii() and label.isdecimal():
+        return ThinkingLevel(int(label))
     if label in _REASONING_EFFORT_TO_LEVEL:
         return _REASONING_EFFORT_TO_LEVEL[label]
     # 分隔符变体兼容：VERY_HIGH / VERY-HIGH / VERYHIGH 等写法统一命中。
@@ -177,6 +179,14 @@ def _parse_thinking_level(raw_level: object) -> ThinkingLevel | None:
 # 旧版 chat_service 本地实现已删除，上方以别名方式导入。
 
 
+def _is_thinking_off(level: object) -> bool:
+    if isinstance(level, str):
+        return level.strip().upper() in _THINKING_OFF_LABELS
+    return (
+        isinstance(level, (int, float)) and not isinstance(level, bool) and level == 0
+    )
+
+
 def _user_explicitly_disabled_thinking(value: object) -> bool:
     """判断用户是否显式关闭思考（thinkingLevel=NONE/OFF 或 budget=0）。
 
@@ -189,7 +199,7 @@ def _user_explicitly_disabled_thinking(value: object) -> bool:
     raw_level = value.get(
         "thinkingLevel", value.get("thinking_level", value.get("level"))
     )
-    if isinstance(raw_level, str) and raw_level.strip().upper() in _THINKING_OFF_LABELS:
+    if _is_thinking_off(raw_level):
         return True
     raw_budget = value.get(
         "thinkingBudget", value.get("thinking_budget", value.get("budget"))
@@ -240,7 +250,7 @@ def _normalize_gemini_thinking_config(
     raw_mode = value.get("mode")
     raw_include = value.get("includeThoughts", value.get("include_thoughts"))
 
-    if isinstance(raw_level, str) and raw_level.strip().upper() in _THINKING_OFF_LABELS:
+    if _is_thinking_off(raw_level):
         return None
     if (
         raw_include is False
@@ -266,6 +276,49 @@ def _normalize_gemini_thinking_config(
         else 1
     )
     return AistudioThinkingConfig(level=level, mode=mode, budget=budget).to_wire()
+
+
+def validate_native_model_options(
+    req: GeminiGenerateContentRequest, model: str
+) -> None:
+    """Reject unsupported explicit settings on the native Gemini 4 route."""
+    normalized = normalize_model_name(model)
+    if normalized != "gemini-4" and not normalized.startswith("gemini-4-"):
+        return
+    config = req.generationConfig
+    max_tokens = config.maxOutputTokens if config else None
+    if max_tokens is not None and not (1 <= max_tokens <= 65536):
+        raise ValueError(
+            "generationConfig.maxOutputTokens must be between 1 and 65536 on Gemini 4"
+        )
+
+    thinking = config.thinkingConfig if config else None
+    level: object = (config.reasoningEffort if config else None) or req.reasoningEffort
+    budget = mode = None
+    if isinstance(thinking, dict):
+        level = thinking.get(
+            "thinkingLevel", thinking.get("thinking_level", thinking.get("level"))
+        )
+        budget = thinking.get(
+            "thinkingBudget", thinking.get("thinking_budget", thinking.get("budget"))
+        )
+        mode = thinking.get("mode")
+    elif isinstance(thinking, list):
+        level, budget, mode = (
+            thinking[index] if len(thinking) > index else None
+            for index in (
+                ThinkingConfigIndex.LEVEL,
+                ThinkingConfigIndex.BUDGET,
+                ThinkingConfigIndex.MODE,
+            )
+        )
+    if _is_thinking_off(level):
+        raise ValueError("Thinking cannot be disabled on Gemini 4")
+    if _parse_thinking_level(level) is ThinkingLevel.MINIMAL:
+        raise ValueError("MINIMAL thinkingLevel is not supported on Gemini 4")
+    for name, value in (("thinkingBudget", budget), ("mode", mode)):
+        if value is not None and _coerce_json_int(value, f"thinkingConfig.{name}") <= 0:
+            raise ValueError(f"thinkingConfig.{name} must be positive on Gemini 4")
 
 
 def _normalize_gemini_image_config(

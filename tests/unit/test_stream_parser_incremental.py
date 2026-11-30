@@ -78,6 +78,21 @@ def test_xssi_prefix_then_multiple_chunks_in_one_feed() -> None:
     assert parsed == chunks
 
 
+def test_small_and_large_fragments_preserve_wire_order() -> None:
+    chunk = _chunk('思考\\路径"' * 1200)
+    raw = XSSI_PREFIX + json.dumps([[chunk]], ensure_ascii=False)
+    parser = IncrementalJSONStreamParser()
+    parsed = []
+    for char in raw[:512]:
+        parsed.extend(parser.feed(char))
+    assert len(parser.buffer) > 256
+    parsed.extend(parser.feed(raw[512:4096]))
+    for index in range(4096, len(raw), 3):
+        parsed.extend(parser.feed(raw[index : index + 3]))
+    assert parsed == [chunk]
+    assert not parser.buffer
+
+
 def test_finish_emits_repaired_trailing_fragment() -> None:
     """流被硬截断时，finish 必须交出最后一个（修复后的）分块，不能整块丢弃。"""
     raw = (

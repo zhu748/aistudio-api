@@ -22,6 +22,7 @@ import secrets
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator
 from dataclasses import dataclass
+from sys import getsizeof
 
 import httpx
 
@@ -76,10 +77,12 @@ from aistudio_api.application.responses_delivery import (
     ResponsesStreamDelivery,
 )
 from aistudio_api.application.stream_utils import part_payload_signature
+from aistudio_api.domain.errors import RequestMemoryLimitExceeded
 from aistudio_api.domain.tool_signatures import (
     remember_function_signature as _remember_function_signature,
 )
 from aistudio_api.infrastructure.request_context import record_result
+from aistudio_api.infrastructure.request_memory import current_request_memory
 from aistudio_api.infrastructure.signature_trace import (
     get_signature_trace,
     set_trace_protocol,
@@ -970,6 +973,11 @@ class _ResponsesStreamEmitter:
         # 累积文本（output_text.done / completed 快照需要完整文本）
         self._text_accumulated: list[str] = []
         self._reasoning_accumulated: list[str] = []
+        self._memory = current_request_memory.get()
+
+    def _reserve_output(self, *values: str) -> None:
+        if self._memory is not None:
+            self._memory.add_buffered_output(sum(getsizeof(value) for value in values))
 
     def sse(self, event_type: str, payload: dict[str, object]) -> str:
         self.seq += 1
@@ -1054,6 +1062,8 @@ class _ResponsesStreamEmitter:
         ]
 
     def reasoning_delta(self, text: str) -> list[str]:
+        if text:
+            self._reserve_output(text)
         events = self._open_reasoning()
         if not text:
             return events
@@ -1113,6 +1123,7 @@ class _ResponsesStreamEmitter:
         ]
 
     def text_delta(self, text: str) -> list[str]:
+        self._reserve_output(text)
         events = self._open_message()
         self._text_accumulated.append(text)
         events.append(
@@ -1146,17 +1157,20 @@ class _ResponsesStreamEmitter:
             self.message_index = None
             self._text_accumulated.clear()
         if kind == "reasoning":
+            if signature:
+                self._reserve_output(signature)
             self.thinking_signature = signature
 
     def function_call(
         self, call_id: str, name: str, args: object, signature: str = ""
     ) -> Iterator[str]:
-        self.output_index += 1
-        fc_index = self.output_index
-        item_id = _item_id("fc")
         arguments = json.dumps(
             args if isinstance(args, dict) else {}, ensure_ascii=False
         )
+        self._reserve_output(arguments, call_id, name, signature)
+        self.output_index += 1
+        fc_index = self.output_index
+        item_id = _item_id("fc")
         item: dict[str, object] = {
             **_signature_extra(signature),
             "id": item_id,
@@ -1616,6 +1630,11 @@ async def responses_stream_adapter(
                             signature=raw_sig,
                             reason=reason,
                         )
+        except RequestMemoryLimitExceeded as exc:
+            record_result("error", error=exc.message)
+            for event in emitter.error(exc.message, exc.status):
+                yield event
+            return
         except Exception as exc:
             logger.warning("Responses 流式转换异常: %s", exc)
             record_result(

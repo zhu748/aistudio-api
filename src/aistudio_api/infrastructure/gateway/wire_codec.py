@@ -18,9 +18,9 @@ from .model_defaults import (
     snap_thinking_wire_to_model,
 )
 from .wire_parser import (
-    WIRE_PART_FILE_DATA_INDEX,
     WIRE_PART_INLINE_DATA_INDEX,
     parse_response_part,
+    wire_file_id,
 )
 from .wire_spec import (
     GenerationConfigIndex,
@@ -527,13 +527,8 @@ class AistudioWireCodec:
         )
         if not isinstance(raw_part, list):
             return part
-        if (
-            len(raw_part) > WIRE_PART_FILE_DATA_INDEX
-            and isinstance(raw_part[WIRE_PART_FILE_DATA_INDEX], list)
-            and raw_part[WIRE_PART_FILE_DATA_INDEX]
-            and isinstance(raw_part[WIRE_PART_FILE_DATA_INDEX][0], str)
-        ):
-            part.file_id = raw_part[WIRE_PART_FILE_DATA_INDEX][0]
+        if (file_id := wire_file_id(raw_part)) is not None:
+            part.file_id = file_id
         elif parsed.inline_data is not None:
             part.inline_data = parsed.inline_data
             # wire inlineData 槽位 5 的文件名（2026-11 真机抓包形态），

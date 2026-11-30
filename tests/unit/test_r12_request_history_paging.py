@@ -11,6 +11,11 @@ import pytest
 from fastapi import FastAPI
 
 from aistudio_api.api import routes_operations
+from aistudio_api.infrastructure.request_context import (
+    RequestContext,
+    register_request,
+    unregister_request,
+)
 from aistudio_api.infrastructure.request_history import RequestHistory
 
 
@@ -54,6 +59,7 @@ async def test_dashboard_result_pages_match_complete_ordered_records(
     records = [
         _record(i, now + i // 11, statuses[i % len(statuses)]) for i in range(135)
     ]
+    records[134].update(usage={"total_tokens": 0}, attempts=[{}, {}], is_stream=True)
     records.append(_record(135, now + 12, "interrupted"))  # Entire group fits one page.
     # Ties span page boundaries, and insertion order is not request ID order.
     for record in chain(records[1::2], records[::2]):
@@ -93,6 +99,63 @@ async def test_dashboard_result_pages_match_complete_ordered_records(
                     "page": page,
                     "page_size": size,
                 }
+                compact = await client.get(
+                    "/api/requests",
+                    params={
+                        "page": page,
+                        "page_size": size,
+                        "summary": "true",
+                        **filters,
+                    },
+                )
+                assert compact.status_code == 200
+                data = compact.json()
+                assert data["total"] == len(expected)
+                assert [item["request_id"] for item in data["items"]] == [
+                    r["request_id"] for r in expected[(page - 1) * size : page * size]
+                ]
+                for item in data["items"]:
+                    assert set(item).isdisjoint({"attempts", "events", "usage"})
+                    measured = item["request_id"] == "req_134"
+                    assert item["attempt_count"] == (2 if measured else 0)
+                    assert item["total_tokens"] == (0 if measured else None)
+                    assert item["is_stream"] is measured
+
+
+async def test_active_summary_keeps_counts_and_full_detail():
+    context = RequestContext(
+        "req_live_summary",
+        category="model",
+        usage={"total_tokens": 14},
+        attempts=[{"account_id": "a"}],
+        events=[{"stage": "received"}],
+    )
+    register_request(context)
+    app = FastAPI()
+    app.include_router(routes_operations.router)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test"
+        ) as client:
+            api = "/api/requests/active"
+            summary = (
+                (await client.get(f"{api}?summary=true")).raise_for_status().json()
+            )
+            full = (await client.get(api)).raise_for_status().json()
+
+        item = next(
+            it for it in summary["items"] if it["request_id"] == context.request_id
+        )
+        assert item["result"] == "running"
+        assert (item["attempt_count"], item["total_tokens"]) == (1, 14)
+        assert set(item).isdisjoint({"attempts", "events", "usage"})
+        detail = next(
+            it for it in full["items"] if it["request_id"] == context.request_id
+        )
+        assert detail["events"] == context.events
+        assert detail["attempts"] == context.attempts
+    finally:
+        unregister_request(context.request_id)
 
 
 def test_exact_result_materializes_only_the_returned_payloads(history, monkeypatch):

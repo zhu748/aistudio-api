@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any
+from functools import cache
+from typing import TYPE_CHECKING
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -22,16 +24,19 @@ from aistudio_api.api.response_models import (
     StatsResponse,
     StatsTotalsResponse,
 )
+from aistudio_api.api.responses import ReportResponse
 from aistudio_api.infrastructure.gateway.transport import get_upstream_keepalive_status
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from aistudio_api.api.state import RuntimeState
+    from aistudio_api.application.account_rotator import AccountModelDailyStats
 
 logger = get_logger("routes.system")
 
 public_router = APIRouter()
 protected_router = APIRouter()
+_rotation_report_worker = anyio.CapacityLimiter(2)
 
 
 def health_response() -> HealthResponse:
@@ -60,70 +65,75 @@ def stats_response() -> StatsResponse:
         total_tokens=sum(s.total_tokens for s in stats.values()),
     )
 
-    daily_snapshots: dict[str, tuple[bool, dict[str, Any]]] | None = None
-    if rotator is not None:
+    normalized_models = {name: name.removeprefix("models/").lower() for name in stats}
+    breakdowns: dict[str, list[AccountBreakdownItem]] = {
+        name: [] for name in normalized_models.values()
+    }
+    if rotator is not None and breakdowns:
         from aistudio_api.application.account_rotator import (
             get_pacific_date_key,
         )
 
         current_la = get_pacific_date_key()
+        daily_snapshots: (
+            dict[str, tuple[bool, dict[str, AccountModelDailyStats]]] | None
+        ) = None
         snapshot_fn = rotator.snapshot_daily_models
         if callable(snapshot_fn):
             snapshots = snapshot_fn([acc.id for acc in accounts_list], current_la)
             if isinstance(snapshots, dict):
                 daily_snapshots = snapshots
-    now = time.time()
+        now = time.time()
+        quota_for = cache(resolve_tier_quota)
+        # Daily entries are sparse. Visit each account once and append its
+        # reported counters to the relevant models in registry order.
+        for acc in accounts_list:
+            if daily_snapshots is not None:
+                snap = daily_snapshots.get(acc.id)
+                if snap is None:
+                    continue
+                session_expired, daily_models = snap
+            else:
+                st = rotator.get_account_stats(acc.id)
+                if st is None:
+                    continue
+                session_expired, daily_models = st.session_expired, st.daily_models
+            for name, m_daily in daily_models.items():
+                breakdown = breakdowns.get(name)
+                if breakdown is None:
+                    continue
+                quota = quota_for(acc.tier, name)
+                used_pct = round((m_daily.requests / max(1, quota)) * 100, 1)
+                cd_rem = (
+                    max(0, int(m_daily.cooldown_until - now))
+                    if m_daily.cooldown_until > now
+                    else 0
+                )
+                breakdown.append(
+                    AccountBreakdownItem(
+                        account_id=acc.id,
+                        name=acc.name,
+                        auth_user=acc.auth_user,
+                        email=acc.email,
+                        tier=acc.tier,
+                        group=acc.group,
+                        enabled=acc.enabled,
+                        today_requests=m_daily.requests,
+                        today_success=m_daily.success,
+                        today_rate_limited=m_daily.rate_limited_total,
+                        today_tokens=m_daily.total_tokens,
+                        today_reasoning_tokens=m_daily.reasoning_tokens,
+                        configured_quota=quota,
+                        quota_used_percent=used_pct,
+                        is_available=acc.enabled
+                        and cd_rem == 0
+                        and not session_expired,
+                        cooldown_remaining=cd_rem,
+                    )
+                )
 
     models = {}
     for name, s in stats.items():
-        clean_m = name.removeprefix("models/").lower()
-        breakdown: list[AccountBreakdownItem] = []
-
-        if rotator is not None:
-            for acc in accounts_list:
-                if daily_snapshots is not None:
-                    snap = daily_snapshots.get(acc.id)
-                    if snap is None:
-                        continue
-                    session_expired, daily_models = snap
-                    m_daily = daily_models.get(clean_m)
-                else:
-                    st = rotator.get_account_stats(acc.id)
-                    if st is None:
-                        continue
-                    session_expired = st.session_expired
-                    m_daily = st.daily_models.get(clean_m)
-                if m_daily is not None:
-                    quota = resolve_tier_quota(acc.tier, clean_m)
-                    used_pct = round((m_daily.requests / max(1, quota)) * 100, 1)
-                    cd_rem = (
-                        max(0, int(m_daily.cooldown_until - now))
-                        if m_daily.cooldown_until > now
-                        else 0
-                    )
-                    breakdown.append(
-                        AccountBreakdownItem(
-                            account_id=acc.id,
-                            name=acc.name,
-                            auth_user=acc.auth_user,
-                            email=acc.email,
-                            tier=acc.tier,
-                            group=acc.group,
-                            enabled=acc.enabled,
-                            today_requests=m_daily.requests,
-                            today_success=m_daily.success,
-                            today_rate_limited=m_daily.rate_limited_total,
-                            today_tokens=m_daily.total_tokens,
-                            today_reasoning_tokens=m_daily.reasoning_tokens,
-                            configured_quota=quota,
-                            quota_used_percent=used_pct,
-                            is_available=acc.enabled
-                            and cd_rem == 0
-                            and not session_expired,
-                            cooldown_remaining=cd_rem,
-                        )
-                    )
-
         models[name] = ModelStatsResponse(
             requests=s.requests,
             success=s.success,
@@ -136,7 +146,7 @@ def stats_response() -> StatsResponse:
             total_tokens=s.total_tokens,
             finish_reasons=dict(s.finish_reasons),
             last_used=s.last_used,
-            account_breakdown=breakdown,
+            account_breakdown=breakdowns[normalized_models[name]],
         )
     return StatsResponse(models=models, totals=totals)
 
@@ -156,8 +166,6 @@ async def healthz():
 
 @protected_router.get("/stats", response_model=StatsResponse)
 async def stats():
-    # O(模型数 × 账号数) 的同步聚合（P3）：50 账号 × 10 模型时达数十毫秒，
-    # 下放线程池避免阻塞事件循环拖慢并发流式请求。
     return await asyncio.to_thread(stats_response)
 
 
@@ -169,9 +177,17 @@ async def memory() -> dict[str, object]:
     本端点给出 Python 主进程与 waa-signer 子进程各自的 RSS 以及整个
     cgroup 的用量，长会话中轮询即可看到水位曲线与是哪一个进程在涨。
     """
+    from aistudio_api.api.state import runtime_state
     from aistudio_api.config import memory_snapshot
 
-    return await asyncio.to_thread(memory_snapshot)
+    snapshot = await asyncio.to_thread(memory_snapshot)
+    budget = runtime_state.request_memory
+    snapshot.update(
+        inflight_memory_bytes=budget.limit,
+        inflight_memory_used_bytes=budget.used,
+        inflight_memory_rejections=budget.rejections,
+    )
+    return snapshot
 
 
 # ========== 调度与配额管理 API ==========
@@ -182,27 +198,34 @@ class ClearCooldownRequest(BaseModel):
     model: str | None = None
 
 
-@protected_router.get("/rotation")
+@protected_router.get("/rotation", response_model=dict[str, object])
 async def get_rotation_status(
     runtime_state: RuntimeState = Depends(get_runtime_state),
-) -> dict[str, object]:
+) -> ReportResponse:
     """获取账号黏性调度与配额状态。"""
     rotator = runtime_state.rotator
     if rotator is None:
-        return {
-            "enabled": False,
-            "mode": "sticky",
-            "message": "调度器未初始化",
-            "accounts": {},
-            "upstream_keepalive": get_upstream_keepalive_status(),
-        }
+        return ReportResponse(
+            {
+                "enabled": False,
+                "mode": "sticky",
+                "message": "调度器未初始化",
+                "accounts": {},
+                "upstream_keepalive": get_upstream_keepalive_status(),
+            }
+        )
 
-    return {
-        "enabled": True,
-        "mode": "sticky",
-        "accounts": await asyncio.to_thread(rotator.get_all_stats),
-        "upstream_keepalive": get_upstream_keepalive_status(),
-    }
+    def _render() -> ReportResponse:
+        return ReportResponse(
+            {
+                "enabled": True,
+                "mode": "sticky",
+                "accounts": rotator.get_all_stats(),
+                "upstream_keepalive": get_upstream_keepalive_status(),
+            }
+        )
+
+    return await anyio.to_thread.run_sync(_render, limiter=_rotation_report_worker)
 
 
 @protected_router.post("/rotation/clear-cooldown")
@@ -254,16 +277,18 @@ async def cleanup_ghosts(
     }
 
 
-@protected_router.get("/rotation/accounts")
+@protected_router.get("/rotation/accounts", response_model=dict[str, dict[str, object]])
 async def get_rotation_accounts(
     runtime_state: RuntimeState = Depends(get_runtime_state),
-) -> dict[str, dict[str, object]]:
+) -> ReportResponse:
     """获取所有账号的调度与配额统计。"""
     rotator = runtime_state.rotator
     if rotator is None:
         raise HTTPException(503, detail="调度器未初始化")
 
-    return await asyncio.to_thread(rotator.get_all_stats)
+    return await anyio.to_thread.run_sync(
+        lambda: ReportResponse(rotator.get_all_stats()), limiter=_rotation_report_worker
+    )
 
 
 @protected_router.post("/rotation/next")

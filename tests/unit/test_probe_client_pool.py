@@ -1,11 +1,4 @@
-"""app 探活客户端池的并发安全回归测试。
-
-历史缺陷（B2）：``_get_probe_client`` 的「检查-构造-赋值」写法把
-``await _resolve_probe_proxy(...)`` 夹在中间——turn/sstp 桥接冷启动是
-真实让出点，并发首调各自构造 AsyncClient、后赋值者胜出，其余实例脱离
-pool 无人关闭（连接泄漏给 GC）。修复后的 ``_pooled_probe_client`` 用
-setdefault 仲裁入池、竞争中后到者立即自关；本文件锁死该行为。
-"""
+"""Concurrent probes construct one client per proxy and reuse it."""
 
 from __future__ import annotations
 
@@ -22,7 +15,7 @@ from aistudio_api.api.app import _pooled_probe_client
 async def test_concurrent_probe_pool_creates_single_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """并发首调同一代理：全部拿到同一实例，竞争中后到者自关（无泄漏）。"""
+    """Concurrent callers share one TLS setup and one client."""
     created: list[httpx.AsyncClient] = []
     real_init = httpx.AsyncClient.__init__
 
@@ -47,9 +40,8 @@ async def test_concurrent_probe_pool_creates_single_client(
     # 6 路并发全部收敛到同一实例；池内唯一
     assert len({id(client) for client in results}) == 1
     assert len(pool) == 1
-    # 竞争窗口内各自构造了 6 个，但除胜者外全部已自关（修复前为泄漏）
-    assert len(created) == 6
-    assert sum(1 for client in created if not client.is_closed) == 1
+    assert created == [results[0]]
+    assert not created[0].is_closed
 
     for client in pool.values():
         await client.aclose()

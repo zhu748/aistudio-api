@@ -206,6 +206,19 @@ def detect_memory_budget_mb() -> int | None:
     return None
 
 
+def _inflight_memory_bytes() -> int:
+    override = _load_env("AISTUDIO_INFLIGHT_MEMORY_MB")
+    if override is not None:
+        budget = int(override)
+        if budget < 1:
+            raise ValueError("AISTUDIO_INFLIGHT_MEMORY_MB must be positive")
+    else:
+        container_mb = detect_memory_budget_mb()
+        # Leave room for the interpreter, native workers, and shared caches.
+        budget = 256 if container_mb is None else max(1, min(1024, container_mb // 2))
+    return budget * 1024 * 1024
+
+
 def _read_proc_status(pid: int) -> dict[str, int | str]:
     """读取 /proc/<pid>/status 的 Name/PPid/VmRSS/VmHWM；不可读返回空 dict。"""
     info: dict[str, int | str] = {}
@@ -412,13 +425,9 @@ def discover_proxy_url() -> str | None:
     )
     if env_proxy:
         return env_proxy
-    try:
-        config = yaml.safe_load(resolve_config_file().read_text(encoding="utf-8"))
-        network = config.get("network", {}) if isinstance(config, dict) else {}
-        if isinstance(network, dict) and "proxy_url" in network:
-            return str(network["proxy_url"] or "").strip() or None
-    except (OSError, ValueError, yaml.YAMLError):
-        pass
+    network = _network_settings()
+    if "proxy_url" in network:
+        return str(network["proxy_url"] or "").strip() or None
     # 尝试自动探测本地代理（如 Termux 下的 Clash / v2ray）
     import socket
 
@@ -433,6 +442,28 @@ def discover_proxy_url() -> str | None:
     return None
 
 
+@lru_cache(maxsize=4)
+def _load_network_settings(
+    path: Path, _version: tuple[int, int, int, int]
+) -> dict[str, object]:
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    network = config.get("network") if isinstance(config, dict) else None
+    return network if isinstance(network, dict) else {}
+
+
+def _network_settings() -> dict[str, object]:
+    path = resolve_config_file().absolute()
+    try:
+        stat = path.stat()
+        # One parse for proxy and keepalive settings, invalidated by atomic
+        # replacement or an in-place edit of the configuration file.
+        return _load_network_settings(
+            path, (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        )
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+
+
 def discover_keepalive_url() -> str:
     """解析出站保活目标 URL（AISTUDIO_KEEPALIVE_URL > config.yaml network.keepalive_url）。
 
@@ -443,14 +474,7 @@ def discover_keepalive_url() -> str:
     env_value = os.getenv("AISTUDIO_KEEPALIVE_URL")
     if env_value is not None and env_value.strip():
         return env_value.strip()
-    try:
-        config = yaml.safe_load(resolve_config_file().read_text(encoding="utf-8"))
-        network = config.get("network", {}) if isinstance(config, dict) else {}
-        if isinstance(network, dict) and "keepalive_url" in network:
-            return str(network["keepalive_url"] or "").strip()
-    except (OSError, ValueError, yaml.YAMLError):
-        pass
-    return ""
+    return str(_network_settings().get("keepalive_url") or "").strip()
 
 
 def discover_keepalive_interval() -> int:
@@ -465,20 +489,12 @@ def discover_keepalive_interval() -> int:
             return int(raw.strip())
         except ValueError:
             pass
-    try:
-        config = yaml.safe_load(resolve_config_file().read_text(encoding="utf-8"))
-        network = config.get("network", {}) if isinstance(config, dict) else {}
-        if isinstance(network, dict) and "keepalive_interval" in network:
-            value = network["keepalive_interval"]
-            if isinstance(value, int | float) and not isinstance(value, bool):
-                return int(value)
-            if isinstance(value, str) and value.strip():
-                try:
-                    return int(value.strip())
-                except ValueError:
-                    pass
-    except (OSError, ValueError, yaml.YAMLError):
-        pass
+    value = _network_settings().get("keepalive_interval")
+    if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            pass
     return 60
 
 
@@ -492,17 +508,11 @@ def discover_keepalive_allow_private() -> bool:
     raw = os.getenv("AISTUDIO_KEEPALIVE_ALLOW_PRIVATE")
     if raw is not None and raw.strip():
         return raw.strip().lower() in ("1", "true", "yes", "on")
-    try:
-        config = yaml.safe_load(resolve_config_file().read_text(encoding="utf-8"))
-        network = config.get("network", {}) if isinstance(config, dict) else {}
-        if isinstance(network, dict) and "keepalive_allow_private" in network:
-            value = network["keepalive_allow_private"]
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str):
-                return value.strip().lower() in ("1", "true", "yes", "on")
-    except (OSError, ValueError, yaml.YAMLError):
-        pass
+    value = _network_settings().get("keepalive_allow_private")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
     return False
 
 
@@ -550,6 +560,16 @@ class Settings:
     history_max_rows: int = max(
         1, int(os.getenv("AISTUDIO_HISTORY_MAX_ROWS", "100000"))
     )
+    history_export_max_bytes: int = max(
+        1024, int(os.getenv("AISTUDIO_HISTORY_EXPORT_MAX_BYTES", str(64 * 1024 * 1024)))
+    )
+    import_bundle_max_bytes: int = max(
+        1024, int(os.getenv("AISTUDIO_IMPORT_BUNDLE_MAX_BYTES", str(8 * 1024 * 1024)))
+    )
+    upstream_capture_max_bytes: int = max(
+        1024,
+        int(os.getenv("AISTUDIO_UPSTREAM_CAPTURE_MAX_BYTES", str(64 * 1024 * 1024))),
+    )
     dump_max_bytes: int = max(
         1024, int(os.getenv("AISTUDIO_DUMP_MAX_BYTES", "1048576"))
     )
@@ -564,6 +584,10 @@ class Settings:
     )
     max_concurrent_requests: int = max(
         1, int(os.getenv("AISTUDIO_MAX_CONCURRENT_REQUESTS", "50"))
+    )
+    inflight_memory_bytes: int = _inflight_memory_bytes()
+    max_stream_chunk_bytes: int = max(
+        1024, int(os.getenv("AISTUDIO_MAX_STREAM_CHUNK_BYTES", str(64 * 1024 * 1024)))
     )
     request_timeout: float = max(
         1.0, float(os.getenv("AISTUDIO_REQUEST_TIMEOUT", "600"))

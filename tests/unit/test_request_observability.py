@@ -247,6 +247,7 @@ async def test_payload_endpoint_rejects_paths_and_redacts_existing_dumps(
         json.dumps({"body": {"password": "sensitive", "temperature": 0.7}})
     )
     result = await request_payload("req_payload")
+    assert isinstance(result, dict)
     assert result["available"] is True and "sensitive" not in json.dumps(result)
     with pytest.raises(HTTPException):
         await request_payload("../private")

@@ -17,6 +17,7 @@ from aistudio_api.application.api_service_gemini import (
     handle_gemini_generate_content,
     record_native_gemini_parts,
 )
+from aistudio_api.application.chat_service import validate_native_model_options
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.signature_trace import (
     get_signature_trace,
@@ -184,6 +185,17 @@ def _sanitize_model_path(model_path: str) -> str:
     return _CONTROL_CHARS_RE.sub("", model_path)
 
 
+def _validate_generation_model(
+    model_path: str, req: GeminiGenerateContentRequest
+) -> str:
+    model = _sanitize_model_path(model_path)
+    try:
+        validate_native_model_options(req, model)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return model
+
+
 def _parse_anti_truncation_header(request: Request) -> bool | None:
     """解析 ``X-Anti-Truncation`` 请求头：真值强制开启，假值强制关闭，
     缺省或无法识别时返回 None（跟随 config.yaml 全局配置）。"""
@@ -223,7 +235,7 @@ async def generate_content(
     http_request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
-    clean_model = _sanitize_model_path(model_path)
+    clean_model = _validate_generation_model(model_path, req)
     set_trace_protocol("gemini")
     logger.debug("收到 generateContent 请求: model=%s", clean_model)
 
@@ -271,7 +283,7 @@ async def stream_generate_content(
     http_request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
-    clean_model = _sanitize_model_path(model_path)
+    clean_model = _validate_generation_model(model_path, req)
     set_trace_protocol("gemini")
     logger.debug("收到 streamGenerateContent 请求: model=%s", clean_model)
     return await handle_gemini_generate_content(

@@ -89,7 +89,11 @@ export interface RequestOptions extends RequestInit {
   acceptableStatuses?: number[]
 }
 
-export async function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
+async function readResponse<T>(
+  url: string,
+  options: RequestOptions,
+  read: (response: Response) => Promise<T>,
+): Promise<T> {
   const { timeoutMs, acceptableStatuses = [], ...init } = options
   const headers = new Headers(init.headers || {})
   const token = getToken()
@@ -115,21 +119,8 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
     signal = controller.signal
   }
 
-  let response: Response
-  let text: string
   try {
-    try {
-      response = await fetch(url, {
-        ...init,
-        headers,
-        signal,
-      })
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new ApiError(0, '请求超时，请稍后重试')
-      }
-      throw err
-    }
+    const response = await fetch(url, { ...init, headers, signal })
 
     if (!response.ok && !acceptableStatuses.includes(response.status)) {
       if (response.status === 401) {
@@ -160,19 +151,29 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
     }
 
     // 读取响应体也必须在超时窗口内：否则慢速滴流的响应体可以无限挂起
-    text = await response.text()
+    return await read(response)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw Object.assign(new ApiError(0, '请求超时，请稍后重试'), { cause: err })
+    }
+    throw err
   } finally {
     if (timeoutId !== undefined) clearTimeout(timeoutId)
   }
 
-  // 204 No Content
-  if (response.status === 204) {
-    return {} as T
-  }
+}
 
-  // 200 但响应体为空时，直接 JSON.parse 会抛 SyntaxError，这里按空对象处理
-  if (!text.trim()) {
-    return {} as T
-  }
-  return JSON.parse(text) as T
+export function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
+  return readResponse(url, options, async (response) => {
+    if (response.status === 204) return {} as T
+    const text = await response.text()
+    return text.trim() ? JSON.parse(text) as T : {} as T
+  })
+}
+
+export function requestBlob(url: string, options: RequestOptions = {}) {
+  return readResponse(url, options, async (response) => ({
+    blob: await response.blob(),
+    headers: response.headers,
+  }))
 }

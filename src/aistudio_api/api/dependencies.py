@@ -435,7 +435,16 @@ def require_api_key(request: Request) -> None:
     )
 
 
-def get_client() -> AIStudioClient:
+def get_client(request: Request) -> AIStudioClient:
+    if runtime_state.signer_starting and not request.url.path.endswith(":countTokens"):
+        raise HTTPException(
+            503,
+            detail={
+                "message": "Local signer is starting",
+                "type": "service_unavailable",
+            },
+            headers={"Retry-After": "1"},
+        )
     if runtime_state.client is None:
         logger.error("客户端未初始化，无法处理请求")
         raise HTTPException(

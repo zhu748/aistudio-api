@@ -76,7 +76,8 @@ async function loadData() {
   return results.every(Boolean)
 }
 
-usePolling(loadData, 10000)
+usePolling(accountsStore.fetchAll, 10000)
+usePolling(systemStore.fetchStats, 30000)
 usePageRefresh(loadData)
 watch(
   () => systemStore.statsRange,

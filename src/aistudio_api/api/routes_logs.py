@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
+from collections import deque
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -19,6 +21,49 @@ protected_router = APIRouter()
 # ========== 运行日志查看（内存环形缓冲） ==========
 
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+class _LogMailbox:
+    """A bounded cross-thread queue with one wakeup per nonempty burst."""
+
+    def __init__(self, capacity: int = 1000) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._event = asyncio.Event()
+        self._items: deque[dict[str, object]] = deque(maxlen=capacity)
+        self._lock = threading.Lock()
+        self._armed = False
+        self._closed = False
+
+    def put(self, entry: dict[str, object]) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._items.append(entry)
+            if self._armed:
+                return
+            self._armed = True
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._event.set)
+
+    def drain(self) -> deque[dict[str, object]]:
+        with self._lock:
+            items = self._items
+            self._items = deque(maxlen=items.maxlen)
+            return items
+
+    async def get(self) -> dict[str, object]:
+        while True:
+            with self._lock:
+                if self._items:
+                    return self._items.popleft()
+                self._armed = False
+                self._event.clear()
+            await self._event.wait()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._items.clear()
 
 
 def clean_level(level: object) -> str:
@@ -141,7 +186,6 @@ async def stream_runtime_logs(
     ``ping``      心跳（附带缓冲统计）
     """
     import json as _json
-    from collections import deque
     from collections.abc import AsyncIterator
 
     from aistudio_api.infrastructure.utils.logger import (
@@ -159,9 +203,21 @@ async def stream_runtime_logs(
         data = _json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         return f"event: {event}\ndata: {data}\n\n"
 
+    def _snapshot() -> tuple[list[dict[str, object]], str]:
+        snapshot = get_recent_logs(
+            min_level=clean_level_value,
+            limit=clean_limit_value,
+            order="asc",
+            category=category,
+            request_id=request_id,
+            model=model,
+            account_id=account_id,
+            search=search,
+        )
+        return snapshot, _sse("snapshot", {"count": len(snapshot), "logs": snapshot})
+
     async def _event_stream() -> AsyncIterator[str]:
-        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=1000)
-        loop = asyncio.get_running_loop()
+        mailbox = _LogMailbox()
 
         def _on_entry(entry: dict[str, object]) -> None:
             # 级别过滤在入队前完成，低于订阅级别的日志不占用连接带宽
@@ -176,19 +232,7 @@ async def stream_runtime_logs(
             ):
                 return
 
-            def _put() -> None:
-                try:
-                    queue.put_nowait(entry)
-                except asyncio.QueueFull:
-                    # 慢消费者：丢弃最旧一条，优先保留最新日志
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        queue.get_nowait()
-                    with contextlib.suppress(asyncio.QueueFull):
-                        queue.put_nowait(entry)
-
-            with contextlib.suppress(RuntimeError):
-                # 事件循环已关闭（进程关闭阶段）会抛 RuntimeError，静默丢弃
-                loop.call_soon_threadsafe(_put)
+            mailbox.put(entry)
 
         handle = subscribe_log_entries(_on_entry)
         pushed = 0
@@ -210,29 +254,14 @@ async def stream_runtime_logs(
                 },
             )
             # 2) 历史快照：在订阅之后读取，保证快照与增量流无缝衔接
-            snapshot = get_recent_logs(
-                min_level=clean_level_value,
-                limit=clean_limit_value,
-                order="asc",
-                category=category,
-                request_id=request_id,
-                model=model,
-                account_id=account_id,
-                search=search,
-            )
-            yield _sse("snapshot", {"count": len(snapshot), "logs": snapshot})
+            snapshot, encoded = await asyncio.to_thread(_snapshot)
+            yield encoded
+            del encoded
             # 3) 先排空订阅瞬间积压的增量（跳过已包含在快照中的条目，按对象身份去重）
             snapshot_ids = {id(entry) for entry in snapshot}
-            backlog: deque[dict[str, object]] = deque()
-            while True:
-                try:
-                    pending = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if id(pending) not in snapshot_ids:
-                    backlog.append(pending)
-                del pending
-            # 去重期间保留快照以免 id 被复用；完成后不再占用已投递日志。
+            backlog = deque(
+                entry for entry in mailbox.drain() if id(entry) not in snapshot_ids
+            )
             del snapshot, snapshot_ids
             while backlog:
                 yield _sse("log", backlog.popleft())
@@ -243,7 +272,8 @@ async def stream_runtime_logs(
                 if await request.is_disconnected():
                     break
                 try:
-                    entry = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    async with asyncio.timeout(20):
+                        entry = await mailbox.get()
                 except TimeoutError:
                     stats = get_log_buffer_stats()
                     yield _sse(
@@ -259,6 +289,7 @@ async def stream_runtime_logs(
                 del entry
                 pushed += 1
         finally:
+            mailbox.close()
             unsubscribe_log_entries(handle)
             logger.info(
                 "面板实时日志流已断开: 客户端=%s, 推送条数=%d, 持续=%.1fs",

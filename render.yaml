@@ -69,6 +69,11 @@ services:
       # （删除 = 按 cgroup 自动探测）。启动日志「内存预算」一行可核对。
       - key: AISTUDIO_MEMORY_BUDGET_MB
         value: "512"
+      # 小容器应用 256 MiB 的在途内存预算，再限制同时处理的模型调用和单个流式块。
+      - key: AISTUDIO_MAX_CONCURRENT_REQUESTS
+        value: "8"
+      - key: AISTUDIO_MAX_STREAM_CHUNK_BYTES
+        value: "33554432"
       # 【必填】Web 管理面板登录密码 —— 公网部署务必设置，否则面板裸奔
       - key: AISTUDIO_WEB_PASSWORD
         sync: false

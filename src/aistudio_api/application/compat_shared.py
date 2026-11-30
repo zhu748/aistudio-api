@@ -16,6 +16,7 @@ import asyncio
 import base64
 import codecs
 import contextlib
+import io
 import json
 import re
 from collections.abc import (
@@ -42,12 +43,14 @@ from aistudio_api.application.stream_utils import (
     coalesce_tool_frames,
     part_payload_signature,
 )
+from aistudio_api.domain.errors import RequestMemoryLimitExceeded
 from aistudio_api.domain.tool_signatures import (
     SKIP_THOUGHT_SIGNATURE,
     remember_function_signature as _remember_function_signature,
     valid_thought_signature,
 )
 from aistudio_api.infrastructure.gateway.model_defaults import get_compat_settings
+from aistudio_api.infrastructure.request_memory import current_request_memory
 from aistudio_api.infrastructure.signature_trace import ThoughtSignatureTrace
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -55,6 +58,7 @@ logger = get_logger("compat.shared")
 
 
 _MAX_MEDIA_BYTES = 20 * 1024 * 1024
+_MEDIA_ENCODE_CHUNK_BYTES = 48 * 1024  # A multiple of three for Base64.
 # 单个 SSE 事件的上限（防御上游不发空行导致缓冲区无限增长）
 _MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
 
@@ -187,8 +191,13 @@ async def _convert_items_concurrently(
                     )
                     for item in items[offset : offset + concurrency]
                 ]
-        except* ValueError as exc:
-            raise ValueError(str(exc.exceptions[0])) from exc
+        except ExceptionGroup as exc:
+            if exc.subgroup(RequestMemoryLimitExceeded) is not None:
+                raise RequestMemoryLimitExceeded from exc
+            invalid, remaining = exc.split(ValueError)
+            if invalid is not None and remaining is None:
+                raise ValueError(str(invalid.exceptions[0])) from exc
+            raise
         for task in tasks:
             parts.extend(task.result())
     return parts
@@ -413,24 +422,52 @@ def _parse_data_url(url: str) -> tuple[str, str] | None:
     return mime, data
 
 
-async def _read_remote_media_body(
+async def _encode_remote_media_body(
     response: httpx.Response, session: MediaSession
-) -> bytes:
-    """Release transport chunks before base64 conversion of the joined body."""
-    chunks: list[bytes] = []
+) -> tuple[str, str]:
+    mime = (response.headers.get("content-type") or "").split(";", 1)[0].strip()
+    needs_sniff = not mime or mime == "application/octet-stream"
+    prefix = b""
+    tail = b""
     size = 0
-    async for chunk in response.aiter_bytes():
-        size += len(chunk)
-        if size > _MAX_MEDIA_BYTES:
-            raise ValueError("Remote media exceeds configured size limit")
-        session.account_bytes(len(chunk))
-        chunks.append(chunk)
-    return b"".join(chunks)
+    memory = current_request_memory.get()
+    with io.BytesIO() as encoded:
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > _MAX_MEDIA_BYTES:
+                raise ValueError("Remote media exceeds configured size limit")
+            session.account_bytes(len(chunk))
+            if memory is not None:
+                memory.add_remote_media(len(chunk))
+            if needs_sniff and len(prefix) < 12:
+                prefix += chunk[: 12 - len(prefix)]
+            # Complete the previous group of three bytes. The transport can
+            # split the body at any offset, and only the end may be padded.
+            start = 0
+            if tail:
+                start = min(3 - len(tail), len(chunk))
+                tail += chunk[:start]
+                if len(tail) < 3:
+                    continue
+                encoded.write(base64.b64encode(tail))
+            end = len(chunk) - ((len(chunk) - start) % 3)
+            with memoryview(chunk) as view:
+                for offset in range(start, end, _MEDIA_ENCODE_CHUNK_BYTES):
+                    stop = min(offset + _MEDIA_ENCODE_CHUNK_BYTES, end)
+                    encoded.write(base64.b64encode(view[offset:stop]))
+            tail = chunk[end:]
+            del chunk
+        if tail:
+            encoded.write(base64.b64encode(tail))
+        body = encoded.getvalue()
+    if needs_sniff:
+        mime = _sniff_mime(prefix) or "image/jpeg"
+    return mime, body.decode("ascii")
 
 
 async def _fetch_remote_media(url: str) -> tuple[str, str]:
     """下载远程媒体 → (mime, base64 data)；失败抛 ValueError。"""
-    if not url.lower().startswith(("http://", "https://")):
+    if not url[:8].lower().startswith(("http://", "https://")):
         raise ValueError(f"Unsupported media URL: {url[:128]}")
     session = current_media.get()
     if session is None:
@@ -445,19 +482,9 @@ async def _fetch_remote_media(url: str) -> tuple[str, str]:
             (await session.get_client()).stream("GET", url) as response,
         ):
             response.raise_for_status()
-            raw = await _read_remote_media_body(response, session)
-            mime = (response.headers.get("content-type") or "").split(";")[0].strip()
+            return await _encode_remote_media_body(response, session)
     except httpx.HTTPError as exc:
         raise ValueError(f"Failed to download media from {url[:128]}: {exc}") from exc
-    if len(raw) > _MAX_MEDIA_BYTES:
-        raise ValueError(
-            f"Media from {url[:128]} exceeds {_MAX_MEDIA_BYTES} bytes limit"
-        )
-    if not mime or mime == "application/octet-stream":
-        mime = _sniff_mime(raw) or "image/jpeg"
-    encoded = base64.b64encode(raw)
-    del raw  # The ASCII text should not overlap the decoded media body.
-    return mime, encoded.decode("ascii")
 
 
 async def _media_part_from_url(url: str) -> GeminiPart:

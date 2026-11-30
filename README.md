@@ -482,6 +482,22 @@ compat:
 - Query 参数：`?key=YOUR_API_KEY`
 - 请求头：`x-goog-api-key: YOUR_API_KEY`、`x-api-key: YOUR_API_KEY` 或 `Authorization: Bearer YOUR_API_KEY`
 
+### 图片输入与思考档位
+
+原生 Gemini 请求通过 `contents[].parts[].inlineData` 传入图片，通过 `generationConfig.thinkingConfig.thinkingLevel` 设置整次生成的思考档位。以 `gemini-4-hydrogen:generateContent` 为例：
+
+```json
+{
+  "contents": [{"role": "user", "parts": [
+    {"text": "请解释这张图片。"},
+    {"inlineData": {"mimeType": "image/png", "data": "<图片的 Base64>"}}
+  ]}],
+  "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+}
+```
+
+档位取决于模型。`gemini-4-hydrogen` 支持 `LOW`、`MEDIUM`、`HIGH` 和 `EXTRA_HIGH`。Gemini 4 原生生成接口拒绝 `MINIMAL`、关闭思考和超出 `1..65536` 的 `maxOutputTokens`。`includeThoughts: false` 可以和思考档位一起传入。
+
 ### cURL 调用
 
 <details>

@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Message, Send
 
 from aistudio_api.config import settings
+from aistudio_api.domain.errors import RequestMemoryLimitExceeded
 from aistudio_api.infrastructure.request_context import record_result
 
 STREAM_HEADERS = {
@@ -230,11 +231,15 @@ async def keepalive_response(
     protocol's JSON error body. SSE preparation errors use the route's terminal
     protocol until its normal adapter registers a completion-aware handler.
     """
-    if not stream and not settings.nonstream_keepalive:
-        return await generate()
 
     async def run() -> Response:
-        return await generate()
+        try:
+            return await generate()
+        except RequestMemoryLimitExceeded as exc:
+            raise HTTPException(exc.status, exc.message) from exc
+
+    if not stream and not settings.nonstream_keepalive:
+        return await run()
 
     task = asyncio.create_task(run())
 

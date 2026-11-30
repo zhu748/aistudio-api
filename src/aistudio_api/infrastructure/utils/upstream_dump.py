@@ -5,14 +5,15 @@
 （排除「客户端侧原始请求 vs 网关转换后 wire 请求」的歧义——
 2026-11-14 排查 403/400 时两次都需要人工 dump 才能定位线缆形态）。
 大请求体分块写入同一份 JSON 快照，控制台只读取元数据和正文开头。
+开启文件原文采集时，模型主调用的完整上游响应另外保存为 Base64。
 
 采集策略（2026-11-14 起扩展，原「仅失败采集」→「成功也采集」）：
 
 - **GenerateContent（模型主调用）**：成功与失败均采集。
   - 成功 → ``<request_id>.upstream.ok.json``，按保留条数环形淘汰
     （``logging.upstream_snapshot_keep``，默认 10，0 = 关闭成功采集）；
-  - 失败 → ``<request_id>.upstream.json``，**不受条数限制**（错误现场
-    优先保留），仅可手动清理；重试多次时最后一次尝试覆盖前次。
+  - 失败 → ``<request_id>.upstream.json``，按转储的条数、天数、总字节
+    限额清理；重试多次时最后一次尝试覆盖前次。
 - **辅助 RPC（CountTokens / GenerateAccessToken 等）**：仅失败时采集，
   且绝不覆盖已存在的快照（防止 GenerateContent 之后执行的 CountTokens
   追随调用悄悄顶掉主调用的成功快照——同一 request_id 共享文件名）。
@@ -29,19 +30,31 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import os
 import re
+import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 from uuid import uuid4
 
+import anyio
+
+from aistudio_api.config import settings
 from aistudio_api.infrastructure.request_context import current_request
 from aistudio_api.infrastructure.utils.common import atomic_write_text
-from aistudio_api.infrastructure.utils.logger import get_logger
+from aistudio_api.infrastructure.utils.logger import (
+    get_dump_dir,
+    get_logger,
+    is_dump_to_file_enabled,
+)
 
 logger = get_logger("upstream-dump")
 
@@ -79,6 +92,87 @@ _PRUNE_INTERVAL = 5.0
 
 _success_prune_lock = threading.Lock()
 _last_success_prune = 0.0
+_error_prune_lock = threading.Lock()
+_last_error_prune = 0.0
+_RESPONSE_WRITE_BATCH = 256 * 1024
+_T = TypeVar("_T")
+
+
+async def run_upstream_capture_io(work: Callable[[], _T]) -> _T:
+    """Keep the spool owned until its worker stops reading or writing it."""
+    task = asyncio.create_task(asyncio.to_thread(work))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True), suppress(Exception):
+            await task
+        raise
+
+
+def want_full_upstream_response(model_exchange: str | None, content_type: str) -> bool:
+    return (
+        model_exchange is not None
+        and "text/html" not in content_type.lower()
+        and is_dump_to_file_enabled()
+    )
+
+
+class UpstreamResponseCapture:
+    """Batch large opted-in responses to disk and keep only a small staging buffer."""
+
+    def __init__(self) -> None:
+        self.size = 0
+        self.reason = ""
+        self._pending = bytearray()
+        self._file: BinaryIO | None = None
+
+    def _write(self, data: bytes | bytearray) -> None:
+        if self._file is None:
+            self._file = tempfile.TemporaryFile(mode="w+b", dir=get_dump_dir())  # noqa: SIM115
+        self._file.write(data)
+
+    async def _flush(self, data: bytes | bytearray) -> None:
+        try:
+            await run_upstream_capture_io(partial(self._write, data))
+        except OSError:
+            self.reason = "storage_error"
+            self.close()
+
+    async def feed(self, chunk: bytes) -> None:
+        if self.reason:
+            return
+        self.size += len(chunk)
+        if self.size > settings.upstream_capture_max_bytes:
+            self.reason = "size_limit"
+            self.close()
+            return
+        if len(self._pending) + len(chunk) > _RESPONSE_WRITE_BATCH:
+            if self._pending:
+                await self._flush(self._pending)
+                self._pending.clear()
+            if self.reason:
+                return
+            if len(chunk) >= _RESPONSE_WRITE_BATCH:
+                await self._flush(chunk)
+                return
+        self._pending.extend(chunk)
+
+    async def finish(self) -> bytes | BinaryIO | None:
+        if self.reason:
+            return None
+        if self._file is None:
+            return bytes(self._pending)
+        if self._pending:
+            await self._flush(self._pending)
+            self._pending.clear()
+        return self._file
+
+    def close(self) -> None:
+        self._pending.clear()
+        if self._file is not None:
+            with suppress(OSError):
+                self._file.close()
+            self._file = None
 
 
 def _sanitize_headers(
@@ -111,10 +205,13 @@ _MAX_PREVIEW_HEADER_BYTES = 1024 * 1024
 _WIRE_BODY_FIELD = '"wire_body":\n'
 _JSON_STRUCTURE = re.compile(r'["\[\]{}]')
 _JSON_STRING_CONTROL = re.compile(r'["\\]')
+_PREVIEW_DECODER = json.JSONDecoder()
 
 
 def _utf8_len(text: str) -> int:
     """按 UTF-8 计算字节数，分块编码避免整段 .encode() 再复制一份正文。"""
+    if text.isascii():
+        return len(text)
     total = 0
     for start in range(0, len(text), _BODY_COUNT_CHUNK):
         total += len(text[start : start + _BODY_COUNT_CHUNK].encode("utf-8", "replace"))
@@ -175,13 +272,33 @@ def _wire_body_chunks(body: str) -> Iterator[str]:
         yield body[pos : pos + _BODY_COUNT_CHUNK]
 
 
-def _large_snapshot_chunks(snapshot: dict[str, Any], body: str) -> Iterator[str]:
+def _large_snapshot_chunks(
+    snapshot: dict[str, Any], body: str, full_response: bytes | BinaryIO | None = None
+) -> Iterator[str]:
     # "upstream" is written last so the first line contains all the metadata.
     # Only the large wire array comes after it, still within the upstream object.
     header = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
     yield header[:-2] + ",\n" + _WIRE_BODY_FIELD
-    yield from _wire_body_chunks(body)
-    yield "\n}}\n"
+    if len(body) > _MAX_BODY_PARSE_CHARS and re.match(r"\s*\[", body):
+        yield from _wire_body_chunks(body)
+    else:
+        yield json.dumps(_sanitize_wire_body(body), ensure_ascii=False)
+    yield "\n}"
+    if full_response is not None:
+        yield ',"response_body_base64":"'
+        # A multiple of three keeps Base64 padding at the end of the body.
+        size = 48 * 1024
+        if isinstance(full_response, bytes):
+            chunks = (
+                full_response[i : i + size] for i in range(0, len(full_response), size)
+            )
+        else:
+            full_response.seek(0)
+            chunks = iter(lambda: full_response.read(size), b"")
+        for chunk in chunks:
+            yield base64.b64encode(chunk).decode("ascii")
+        yield '"'
+    yield "}\n"
 
 
 def read_upstream_snapshot_preview(
@@ -199,8 +316,14 @@ def read_upstream_snapshot_preview(
             upstream := preview.get("upstream"), dict
         ):
             raise ValueError("invalid upstream snapshot metadata")
-        upstream["wire_body"] = source.read(_BODY_HEAD_CHARS).decode("utf-8", "replace")
-        preview["note"] = "页面仅显示 wire 请求体开头，下载快照可查看完整的脱敏请求体。"
+        prefix = source.read(_BODY_HEAD_CHARS).decode("utf-8", "replace")
+        try:
+            upstream["wire_body"], _ = _PREVIEW_DECODER.raw_decode(prefix.lstrip())
+        except ValueError:
+            upstream["wire_body"] = prefix
+            preview["note"] = (
+                "页面仅显示 wire 请求体开头，下载快照可查看完整的脱敏请求体。"
+            )
         return preview
     if os.fstat(source.fileno()).st_size > legacy_max_bytes:
         return {
@@ -322,8 +445,14 @@ def _prune_success_snapshots(folder: Path, keep: int, *, force: bool = False) ->
             return 0
         _last_success_prune = now
         files = sorted(_ok_marker_files(folder), key=_mtime, reverse=True)
-        for path in files[max(keep, 0) :]:
+        count = total = 0
+        for path in files:
             try:
+                size = path.stat().st_size
+                if count < keep and total + size <= settings.dump_max_total_bytes:
+                    count += 1
+                    total += size
+                    continue
                 path.unlink()
                 removed += 1
             except OSError:
@@ -346,6 +475,35 @@ def should_save_exchange(url: str, status: int) -> bool:
     return upstream_snapshot_keep() > 0
 
 
+def _prune_error_snapshots(folder: Path) -> None:
+    """Bound failure snapshots by the configured count, age and byte limits."""
+    global _last_error_prune
+    with _error_prune_lock:
+        now = time.monotonic()
+        if now - _last_error_prune < _PRUNE_INTERVAL:
+            return
+        _last_error_prune = now
+        cutoff = time.time() - settings.dump_max_age_days * 86400
+        files: list[tuple[float, int, Path]] = []
+        for path in _err_marker_files(folder):
+            with suppress(OSError):
+                entry = path.stat()
+                files.append((entry.st_mtime, entry.st_size, path))
+        files.sort(reverse=True)
+        count = total = 0
+        for modified, size, path in files:
+            if (
+                modified < cutoff
+                or count >= settings.dump_max_files
+                or total + size > settings.dump_max_total_bytes
+            ):
+                with suppress(OSError):
+                    path.unlink()
+            else:
+                count += 1
+                total += size
+
+
 def save_upstream_exchange(
     *,
     url: str,
@@ -358,6 +516,8 @@ def save_upstream_exchange(
     model_exchange: str | None = None,
     elapsed_ms: float | None = None,
     proxy_url: str | None = None,
+    full_response: bytes | BinaryIO | None = None,
+    response_capture_reason: str = "",
 ) -> Path | None:
     """保存上游交换快照（同步阻塞，调用方应放线程池）。
 
@@ -366,8 +526,6 @@ def save_upstream_exchange(
     返回写入的路径；跳过或失败返回 None（诊断功能不得影响请求路径）。
     """
     try:
-        from aistudio_api.infrastructure.utils.logger import get_dump_dir
-
         rpc = _rpc_name_from_url(url)
         is_model_rpc = rpc == _MODEL_RPC_NAME
         success = 200 <= status < 300
@@ -418,6 +576,16 @@ def save_upstream_exchange(
                     else []
                 ),
                 "body": response_text,
+                **(
+                    {"body_complete": True, "body_encoding": "base64"}
+                    if full_response is not None
+                    else {
+                        "body_complete": False,
+                        "body_capture_reason": response_capture_reason,
+                    }
+                    if response_capture_reason
+                    else {}
+                ),
             },
             "upstream": upstream,
         }
@@ -434,14 +602,20 @@ def save_upstream_exchange(
         # 请求详情页的 json.loads 静默报“无上游交换快照”，恰好丢掉本模块
         # 要保留的错误现场。与同目录的请求 dump 落盘（logger.dump_request_
         # exchange → atomic_write_json private=True）同一契约。
-        if len(body) > _MAX_BODY_PARSE_CHARS and re.match(r"\s*\[", body):
-            serialized: str | Iterator[str] = _large_snapshot_chunks(snapshot, body)
+        if full_response is not None or (
+            len(body) > _MAX_BODY_PARSE_CHARS and re.match(r"\s*\[", body)
+        ):
+            serialized: str | Iterator[str] = _large_snapshot_chunks(
+                snapshot, body, full_response
+            )
         else:
             upstream["wire_body"] = _sanitize_wire_body(body)
             serialized = json.dumps(snapshot, ensure_ascii=False, indent=1)
         atomic_write_text(target, serialized, private=True)
         if success:
             _prune_success_snapshots(dump_dir, upstream_snapshot_keep())
+        else:
+            _prune_error_snapshots(dump_dir)
         return target
     except Exception as exc:
         logger.debug("上游交换快照保存失败: %s", exc)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import time
 from contextlib import asynccontextmanager, suppress
@@ -64,10 +65,7 @@ if TYPE_CHECKING:
     from aistudio_api.application.account_rotator import AccountRotator
     from aistudio_api.application.account_service import AccountService
     from aistudio_api.application.env_account_injector import EnvInjectionReport
-    from aistudio_api.infrastructure.account.account_store import (
-        AccountMeta,
-        AccountStore,
-    )
+    from aistudio_api.infrastructure.account.account_store import AccountStore
 
 _log_cfg = get_configured_logging_settings()
 setup_logging(str(_log_cfg.get("level", "INFO")))
@@ -77,13 +75,7 @@ logger = get_logger("server")
 async def _pooled_probe_client(
     pool: dict[str, httpx.AsyncClient], proxy_url: str | None
 ) -> httpx.AsyncClient:
-    """按代理分池获取探活客户端（并发安全，全局代理回退含在内）。
-
-    turn/sstp 冷启动解析是真实 await 让出点：原「检查-构造-赋值」写法
-    在并发首调下会重复建池，多余实例脱离 pool 无人关闭（连接泄漏给
-    GC）；改为先解析、``setdefault`` 仲裁入池，竞争中后到者立即自关。
-    账号代理为空时回退全局默认（fail-closed：解析失败上抛由调用方处理）。
-    """
+    """Reuse a probe client for each proxy, including the global default."""
     key = proxy_url or ""
     existing = pool.get(key)
     if existing is not None:
@@ -91,11 +83,13 @@ async def _pooled_probe_client(
     from aistudio_api.infrastructure.proxy_bridge import resolve_effective_proxy_async
 
     resolved = await resolve_effective_proxy_async(proxy_url)
-    client = httpx.AsyncClient(timeout=8.0, proxy=resolved, follow_redirects=True)
-    winner = pool.setdefault(key, client)
-    if winner is not client:
-        await client.aclose()  # 并发竞争中后到者自关，唯一实例入池
-    return winner
+    # Proxy resolution can yield. Recheck before loading TLS certificates
+    # and constructing the client. No await separates the check and insert.
+    existing = pool.get(key)
+    if existing is None:
+        existing = httpx.AsyncClient(timeout=8.0, proxy=resolved, follow_redirects=True)
+        pool[key] = existing
+    return existing
 
 
 async def _init_core_services(
@@ -111,12 +105,17 @@ async def _init_core_services(
     from aistudio_api.application.env_account_injector import inject_env_accounts
     from aistudio_api.infrastructure.account.account_store import AccountStore
 
-    # 初始化账号管理服务
-    account_store = AccountStore()
-    account_service = AccountService(account_store)
+    def load_accounts() -> tuple[
+        AccountStore, AccountRotator, EnvInjectionReport, Path | None
+    ]:
+        store = AccountStore()
+        report = inject_env_accounts(store)
+        return store, init_rotator(store), report, store.get_active_auth_path()
 
-    # 环境变量 Cookie 注入（AISTUDIO_COOKIES / _<N> / _FILE，支持 代理+Cookie / Cookie / Cookie+代理）
-    env_report = inject_env_accounts(account_store)
+    account_store, rotator, env_report, active_auth_path = await asyncio.to_thread(
+        load_accounts
+    )
+    account_service = AccountService(account_store)
     if env_report.total:
         logger.info(
             "环境变量账号注入完成: 共 %d 条（新建=%d, 更新=%d, 清理=%d）",
@@ -126,24 +125,22 @@ async def _init_core_services(
             len(env_report.pruned_ids),
         )
 
-    # 初始化黏性账号调度器
-    rotator = init_rotator(account_store)
-
-    active_auth_path = account_store.get_active_auth_path()
     if active_auth_path is not None:
         await client.switch_auth(str(active_auth_path))
+    accounts = account_store.list_accounts()
     logger.info(
         "服务启动完成: port=%d, 账号数=%d",
         settings.port,
-        len(account_store.list_accounts()),
+        len(accounts),
     )
-    logger.debug(
-        "账号列表: %s",
-        [
-            f"{a.id}(u/{a.auth_user},tier={a.tier},enabled={a.enabled})"
-            for a in account_store.list_accounts()
-        ],
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "账号列表: %s",
+            [
+                f"{a.id}(u/{a.auth_user},tier={a.tier},enabled={a.enabled})"
+                for a in accounts
+            ],
+        )
     return account_store, account_service, rotator, env_report
 
 
@@ -172,63 +169,65 @@ async def _auto_refresh_tiers(
     logger.info("校验账号邮箱与订阅等级: 待检测=%d", len(accounts_to_check))
     upgraded_count = 0
     checked_count = 0
-    sem = asyncio.Semaphore(4)
 
     # 按代理分池的探活客户端：绑定独立代理的账号各走各的出口。
     # turn/turns/sstp 先解析为本地回环 SOCKS5（桥接子进程冷启动放
     # 线程池），解析失败抛错 → _check_one 捕获后跳过该账号（fail-
-    # closed，绝不静默改直连）。池化经 _pooled_probe_client：并发
-    # 首调只建一个客户端（历史上检查-构造-赋值间隙的 await 会泄漏）。
+    # closed，绝不静默改直连）。同一代理经 _pooled_probe_client 共享客户端。
     probe_clients: dict[str, httpx.AsyncClient] = {}
 
-    async def _get_probe_client(proxy_url: str | None) -> httpx.AsyncClient:
-        return await _pooled_probe_client(probe_clients, proxy_url)
+    def _load_probe_cookies(account_id: str) -> dict[str, str]:
+        return load_cookies_from_auth_file(account_store.get_auth_path(account_id))
 
-    try:
+    pending = iter(accounts_to_check)
 
-        async def _check_one(a: AccountMeta) -> None:
-            nonlocal checked_count, upgraded_count
-            apath = account_store.get_auth_path(a.id)
-            if not apath:
-                return
-            async with sem:
-                try:
-                    cdict = load_cookies_from_auth_file(apath)
-                    if not cdict:
-                        return
-                    checked_count += 1
-                    probe_client = await _get_probe_client(
-                        getattr(a, "proxy_url", None)
-                    )
-                    if not a.email:
-                        em = await probe_account_email(
-                            cdict,
-                            auth_user=a.auth_user or "0",
-                            client=probe_client,
-                        )
-                        if em:
-                            account_store.update_account_email(a.id, em)
-                    t = await probe_account_benefit_tier(
+    async def _check_accounts() -> None:
+        nonlocal checked_count, upgraded_count
+        for a in pending:
+            try:
+                cdict = await asyncio.to_thread(_load_probe_cookies, a.id)
+                if not cdict:
+                    continue
+                checked_count += 1
+                probe_client = await _pooled_probe_client(
+                    probe_clients, getattr(a, "proxy_url", None)
+                )
+                if not a.email:
+                    email = await probe_account_email(
                         cdict,
                         auth_user=a.auth_user or "0",
                         client=probe_client,
                     )
-                    resolved_tier = t or "Free"
-                    account_store.update_account_tier(
-                        a.id, resolved_tier, checked_at=now_ts
-                    )
-                    if resolved_tier != "Free" and a.tier == "Free":
-                        upgraded_count += 1
-                        logger.info(
-                            "账号订阅等级更新: id=%s (u/%s) -> %s",
-                            a.id,
-                            a.auth_user,
-                            resolved_tier,
+                    if email:
+                        await asyncio.to_thread(
+                            account_store.update_account_email, a.id, email
                         )
-                except Exception as e:
-                    logger.debug("账号 %s 订阅检测失败: %s", a.id, e)
+                tier = await probe_account_benefit_tier(
+                    cdict, auth_user=a.auth_user or "0", client=probe_client
+                )
+                resolved_tier = tier or "Free"
+                previous_tier = a.tier
+                await asyncio.to_thread(
+                    account_store.update_account_tier,
+                    a.id,
+                    resolved_tier,
+                    checked_at=now_ts,
+                )
+                if resolved_tier != "Free" and previous_tier == "Free":
+                    upgraded_count += 1
+                    logger.info(
+                        "账号订阅等级更新: id=%s (u/%s) -> %s",
+                        a.id,
+                        a.auth_user,
+                        resolved_tier,
+                    )
+            except Exception as e:
+                logger.debug("账号 %s 订阅检测失败: %s", a.id, e)
 
-        await asyncio.gather(*(_check_one(a) for a in accounts_to_check))
+    try:
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(min(4, len(accounts_to_check))):
+                workers.create_task(_check_accounts())
     finally:
         for probe_client in probe_clients.values():
             with suppress(Exception):
@@ -257,12 +256,15 @@ async def _cookie_rotation_loop(
         probe_aistudio_session,
     )
 
+    def _read_cookies(account_id: str) -> dict[str, str]:
+        return load_cookies_from_auth_file(account_store.get_auth_path(account_id))
+
     await asyncio.sleep(5.0)
     while True:
         try:
             now_ts = time.time()
             seen_anchors: set[str] = set()
-            accounts = account_store.list_accounts()
+            accounts = await asyncio.to_thread(account_store.list_accounts)
             # 按代理分池的轮换客户端：账号绑定独立代理时走各自出口
             rot_clients: dict[str, httpx.AsyncClient] = {}
             try:
@@ -275,10 +277,7 @@ async def _cookie_rotation_loop(
                     last_rot = acc.last_rotated_at or 0.0
                     if last_rot and (now_ts - last_rot < 420.0):
                         continue
-                    apath = account_store.get_auth_path(acc.id)
-                    if not apath:
-                        continue
-                    cdict = load_cookies_from_auth_file(apath)
+                    cdict = await asyncio.to_thread(_read_cookies, acc.id)
                     if not cdict:
                         continue
                     anchor = compute_session_anchor(cdict)
@@ -456,10 +455,26 @@ def _warn_ephemeral_data_dir() -> None:
     )
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def _start_signer() -> None:
     from aistudio_api.infrastructure.waa.daemon import ensure_signer_ready
 
+    started = time.perf_counter()
+    try:
+        reason = await asyncio.to_thread(ensure_signer_ready)
+        if reason:
+            logger.warning("本地签名器未就绪: %s", reason)
+        else:
+            logger.info(
+                "本地签名器就绪，耗时 %.0f ms", (time.perf_counter() - started) * 1000
+            )
+    except Exception:
+        logger.exception("本地签名器启动失败")
+    finally:
+        runtime_state.signer_starting = False
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     ensure_auth_configured()
     from aistudio_api.infrastructure.utils.log_files import start_file_logging
 
@@ -470,10 +485,6 @@ async def lifespan(_app: FastAPI):
         from aistudio_api.infrastructure.request_history import request_history
 
         await asyncio.to_thread(request_history().recover_interrupted)
-    # 启动时自动检查并拉起本地 WAA 签名服务（若配置为本地节点）。
-    # 内含阻塞 I/O，下放线程池避免卡住启动期事件循环。
-    await asyncio.to_thread(ensure_signer_ready)
-
     client = AIStudioClient()
     runtime_state.client = client
 
@@ -530,15 +541,17 @@ async def lifespan(_app: FastAPI):
         )
         raise
 
+    runtime_state.signer_starting = True
+    signer_task = asyncio.create_task(_start_signer(), name="start-local-signer")
     try:
         yield
     finally:
-        await _graceful_shutdown(
-            tier_task,
-            rotate_task,
-            env_probe_task,
-            client,
-        )
+        # A cancelled to_thread await cannot stop a child from starting later.
+        # Wait for launch ownership before the shutdown path stops the daemon.
+        try:
+            await asyncio.shield(signer_task)
+        finally:
+            await _graceful_shutdown(tier_task, rotate_task, env_probe_task, client)
 
 
 async def _graceful_shutdown(
@@ -674,6 +687,9 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
 async def framework_http_exception_handler(
     request: Request, exc: StarletteHTTPException
 ) -> Response:
+    memory_error = getattr(request.state, "request_memory_exhausted", None)
+    if exc.status_code == 400 and isinstance(memory_error, str):
+        return await http_exception_handler(request, HTTPException(503, memory_error))
     # FastAPI can turn the wrapped receive exception into a body-parse 400.
     # Only the local count route's byte-limit rejection sets this request state.
     detail = getattr(request.state, "count_tokens_body_limit_detail", None)
@@ -725,6 +741,11 @@ async def auth_check():
     from aistudio_api.api.dependencies import web_auth_required
 
     return {"auth_enabled": web_auth_required()}
+
+
+@app.get("/auth/verify", status_code=204, dependencies=[Depends(require_web_auth)])
+async def verify_console_session() -> Response:
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 class CreateWebSessionRequest(BaseModel):
@@ -894,7 +915,7 @@ async def compat_cors_middleware(request: Request, call_next):
     return response
 
 
-app.add_middleware(RequestMiddleware)
+app.add_middleware(RequestMiddleware, memory_budget=runtime_state.request_memory)
 
 
 def ensure_auth_configured() -> None:

@@ -13,7 +13,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, BinaryIO, cast
+from typing import BinaryIO, cast
 from uuid import uuid4
 
 import anyio
@@ -22,6 +22,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from aistudio_api.config import settings
+from aistudio_api.domain.errors import RequestMemoryLimitExceeded
 from aistudio_api.infrastructure.request_context import (
     RequestContext,
     current_request,
@@ -31,7 +32,13 @@ from aistudio_api.infrastructure.request_context import (
     unregister_request,
 )
 from aistudio_api.infrastructure.request_history import request_history
+from aistudio_api.infrastructure.request_memory import (
+    RequestMemory,
+    RequestMemoryBudget,
+    current_request_memory,
+)
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
+from aistudio_api.infrastructure.utils.common import drain_finalizer
 from aistudio_api.infrastructure.utils.logger import (
     _mask_json_value,
     _mask_sensitive_value,
@@ -46,6 +53,7 @@ from aistudio_api.infrastructure.utils.redaction import redact_text
 logger = get_logger("requests")
 _DOWNSTREAM_DISCONNECT = "Downstream disconnected (client or reverse proxy)"
 _CHAT_DONE = b"data: [DONE]\n\n"
+_CLIENT_CAPTURE_BATCH_BYTES = 256 * 1024
 # 大请求体（>64KB）首个 64KB 前缀内轻量嗅探顶层 "model": "..."，
 # 让提前返回 400/413 的调用仍能在请求历史里看到模型名。
 _MODEL_SNIFF_RE = re.compile(rb'"model"\s*:\s*"([^"\\]{1,256})"')
@@ -95,7 +103,7 @@ def _resolve_malloc_trim() -> Callable[[int], int] | None:
 def _release_allocator_memory(received_bytes: int, sent_bytes: int) -> None:
     """体量超阈值的请求收尾后归还 glibc 堆碎片（throttle 限频）。
 
-    事件循环线程内同步调用（malloc_trim 常态亚毫秒）；持有 arena 锁期间
+    请求收尾在线程池调用；持有 arena 锁期间
     其他线程的分配会短暂等待，故仅大请求触发 + 2s 限频。解析失败
     （Alpine musl 无此符号）静默跳过，不影响请求路径。
     """
@@ -237,8 +245,9 @@ class _ResponseObserver:
             if self.request_body_file is None:
                 # The middleware closes the spool after final persistence.
                 self.request_body_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
-                self.request_body_file.write(self.request_body)
-            self.request_body_file.write(chunk)
+            self.request_body_file.write(self.request_body)
+            if chunk:
+                self.request_body_file.write(chunk)
         except OSError:
             self.close_request_body_file()
             logger.warning("无法暂存超出采集上限的客户端正文", exc_info=True)
@@ -252,30 +261,17 @@ class _ResponseObserver:
             self.request_body_file = None
 
 
-async def _drain_finalizer(
-    future: asyncio.Future[Any],
-) -> asyncio.CancelledError | None:
-    """Join owned teardown work; return host cancellation for the caller to re-raise."""
-    try:
-        await asyncio.shield(future)
-    except asyncio.CancelledError as exc:
-        # Stop outer AnyIO scopes from cancelling every checkpoint, without
-        # forwarding repeated raw Task.cancel() calls to a watcher or DB write.
-        with anyio.CancelScope(shield=True):
-            while not future.done():
-                try:
-                    await asyncio.shield(future)
-                except asyncio.CancelledError:
-                    continue
-            future.result()  # Preserve the finalizer's own exceptions.
-        return exc
-    return None
-
-
 class RequestMiddleware:
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self, app: ASGIApp, *, memory_budget: RequestMemoryBudget | None = None
+    ) -> None:
         self.app = app
         self.active = 0
+        self.memory_budget = memory_budget or RequestMemoryBudget(
+            settings.inflight_memory_bytes
+        )
+        self._history_writer = anyio.CapacityLimiter(1)
+        self._allocator_worker = anyio.CapacityLimiter(1)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -335,6 +331,8 @@ class RequestMiddleware:
         started_at, started = time.time(), time.perf_counter()
         headers = {k.decode("latin1"): v.decode("latin1") for k, v in scope["headers"]}
         admitted = False
+        memory = RequestMemory(self.memory_budget) if model_call else None
+        memory_token = current_request_memory.set(memory) if memory else None
         request_timeout = asyncio.timeout(settings.request_timeout)
         history_start: asyncio.Task[None] | None = None
         disconnect_scope = anyio.CancelScope() if model_call else None
@@ -359,6 +357,7 @@ class RequestMiddleware:
                         "status": {
                             413: "INVALID_ARGUMENT",
                             429: "RESOURCE_EXHAUSTED",
+                            503: "UNAVAILABLE",
                             504: "DEADLINE_EXCEEDED",
                         }.get(code, "INTERNAL"),
                     }
@@ -430,6 +429,14 @@ class RequestMiddleware:
                 body = message.get("body", b"")
                 observer.received_bytes += len(body)
                 observer.request_body_complete = not message.get("more_body", False)
+                if memory and observer.received_bytes <= settings.max_request_bytes:
+                    try:
+                        memory.reserve_body(observer.received_bytes)
+                    except RequestMemoryLimitExceeded as exc:
+                        observer.request_body_complete = False
+                        observer.request_body_truncated = True
+                        scope["state"]["request_memory_exhausted"] = exc.message
+                        raise HTTPException(exc.status, exc.message) from exc
                 if model_call and not context.requested_model:
                     if observer.received_bytes <= 65536:
                         # Use a complete single chunk directly. A fragmented
@@ -494,17 +501,21 @@ class RequestMiddleware:
                     else:
                         observer.request_body_truncated = True
                         if capture_client:
-                            # Keep the original capture complete without holding
-                            # a second large copy of the request in memory.
-                            write = asyncio.create_task(
-                                asyncio.to_thread(observer.spool_request_body, body)
-                            )
-                            try:
-                                await asyncio.shield(write)
-                            except asyncio.CancelledError:
-                                with anyio.CancelScope(shield=True):
-                                    await write
-                                raise
+                            # After spilling the legacy preview, reuse its buffer
+                            # to batch small ASGI messages. Finalization writes
+                            # any remaining bytes, even on a partial receive.
+                            if (
+                                observer.request_body_file is not None
+                                and len(observer.request_body) + len(body)
+                                < _CLIENT_CAPTURE_BATCH_BYTES
+                            ):
+                                observer.request_body.extend(body)
+                            else:
+                                write = asyncio.create_task(
+                                    asyncio.to_thread(observer.spool_request_body, body)
+                                )
+                                if cancelled := await drain_finalizer(write):
+                                    raise cancelled
                         else:
                             observer.request_body.clear()
                 if observer.request_body_complete and disconnect_scope is not None:
@@ -628,9 +639,24 @@ class RequestMiddleware:
                     context.error = "Concurrent request limit reached"
                     await reply(429, context.error)
                     return
+                raw_length = headers.get("content-length", "0")
+                length = (
+                    int(raw_length)
+                    if len(raw_length) <= 20
+                    and raw_length.isascii()
+                    and raw_length.isdecimal()
+                    else settings.max_request_bytes + 1
+                )
+                assert memory is not None
+                if length <= settings.max_request_bytes:
+                    try:
+                        memory.reserve_body(length)
+                    except RequestMemoryLimitExceeded as exc:
+                        context.error = exc.message
+                        await reply(exc.status, exc.message)
+                        return
                 self.active += 1
                 admitted = True
-            if model_call:
                 async with request_timeout:
                     register_request(context)
                     request_event("received", "收到模型调用")
@@ -640,23 +666,17 @@ class RequestMiddleware:
                         context.model or "待解析",
                     )
                     if settings.request_history:
-                        # fire-and-forget：准入路径不再等待 SQLite 起始记录
-                        # 落盘（每次 insert 新开连接 + fsync，高并发下排队会
-                        # 直接推迟所有请求的 TTFB）。顺序由收尾 _persist 先
-                        # await history_start 保证（慢 worker 不会复活
-                        # 'running'），失败在收尾统一记日志。
+                        # A slot bounds pending writes through finalization.
                         history_start = asyncio.create_task(
-                            asyncio.to_thread(
+                            anyio.to_thread.run_sync(
                                 request_history().insert,
                                 request_snapshot(context, running=True),
+                                limiter=self._history_writer,
                             )
                         )
-                    raw_length = headers.get("content-length", "0")
-                    if (
-                        not raw_length.isdigit()
-                        or int(raw_length) > settings.max_request_bytes
-                    ):
-                        await reply(413, "Request body exceeds configured limit")
+                    if length > settings.max_request_bytes:
+                        context.error = "Request body exceeds configured limit"
+                        await reply(413, context.error)
                         return
                     assert disconnect_scope is not None
                     with disconnect_scope:
@@ -758,13 +778,11 @@ class RequestMiddleware:
             else:
                 raise
         finally:
-            if admitted:
-                self.active -= 1
             try:
                 cancelled = None
                 if disconnect_watch is not None:
                     disconnect_watch.cancel()
-                    cancelled = await _drain_finalizer(
+                    cancelled = await drain_finalizer(
                         asyncio.gather(disconnect_watch, return_exceptions=True)
                     )
                 elapsed_ms = (time.perf_counter() - started) * 1000
@@ -847,14 +865,17 @@ class RequestMiddleware:
                             dump_enabled,
                         )
                     )
-                    persist_cancel = await _drain_finalizer(task)
+                    persist_cancel = await drain_finalizer(task)
                     cancelled = cancelled or persist_cancel
                 if cancelled is not None:
                     raise cancelled
             finally:
-                observer.close_request_body_file()
                 if model_call and admitted:
                     unregister_request(context.request_id)
+                if memory is not None and memory_token is not None:
+                    memory.close()
+                    current_request_memory.reset(memory_token)
+                observer.close_request_body_file()
                 if model_call:
                     # Idle connections retain the last scope. Release gateway
                     # callbacks after timeout replies and history have finished
@@ -863,16 +884,24 @@ class RequestMiddleware:
                     scope["state"].pop("stream_failure", None)
                 if responses_call:
                     scope["state"].pop("responses_accept_event", None)
-                if model_call and admitted:
-                    # 大请求收尾后归还 glibc 堆碎片（小内存容器 RSS 高水位
-                    # 治理，详见 _release_allocator_memory）；放行务落账之后。
-                    _release_allocator_memory(
-                        observer.received_bytes, observer.sent_bytes
-                    )
                 current_request.reset(token)
+                if admitted:
+                    try:
+                        if (
+                            max(observer.received_bytes, observer.sent_bytes)
+                            >= _MALLOC_TRIM_THRESHOLD_BYTES
+                        ):
+                            await anyio.to_thread.run_sync(
+                                _release_allocator_memory,
+                                observer.received_bytes,
+                                observer.sent_bytes,
+                                limiter=self._allocator_worker,
+                            )
+                    finally:
+                        self.active -= 1
 
-    @staticmethod
     async def _persist(
+        self,
         record: dict[str, object],
         context: RequestContext,
         observer: _ResponseObserver,
@@ -901,20 +930,28 @@ class RequestMiddleware:
                 # 递归脱敏对整棵请求树逐字符串跑正则（events/attempts 满额时
                 # 毫秒级纯 CPU），与 SQLite 写入同在线程池执行，不再阻塞
                 # 事件循环。
-                await asyncio.to_thread(_insert_masked)
+                await anyio.to_thread.run_sync(
+                    _insert_masked, limiter=self._history_writer
+                )
             except Exception:
                 logger.exception("Failed to persist request history")
         if dump_enabled:
-            try:
+
+            def _write_dump() -> None:
+                if observer.request_body_file is not None and observer.request_body:
+                    observer.spool_request_body(b"")
                 client_request: dict[str, object] | None = None
                 client_body_file = None
+                legacy_body_text = None
                 if is_dump_to_file_enabled():
                     # Keep the ASGI body verbatim, before validation, defaults,
                     # model mapping or protocol conversion. Only transport
                     # credentials are masked; tool schemas/prompts are data.
                     encoding = "utf-8"
                     try:
-                        body_text = observer.request_body.decode("utf-8")
+                        legacy_body_text = body_text = observer.request_body.decode(
+                            "utf-8"
+                        )
                     except UnicodeDecodeError:
                         body_text = base64.b64encode(observer.request_body).decode(
                             "ascii"
@@ -954,15 +991,16 @@ class RequestMiddleware:
                         and not client_body_truncated,
                         "truncated": client_body_truncated,
                     }
-                await asyncio.to_thread(
-                    dump_request_exchange,
+                dump_request_exchange(
                     req_id=context.request_id,
                     method="POST",
                     url=path,
                     client="",
                     headers=headers,
                     query_params={},
-                    body_text=observer.request_body.decode("utf-8", errors="replace"),
+                    body_text=legacy_body_text
+                    if legacy_body_text is not None
+                    else observer.request_body.decode("utf-8", errors="replace"),
                     request_body_truncated=observer.request_body_truncated,
                     status_code=observer.status,
                     elapsed_ms=elapsed_ms,
@@ -983,6 +1021,9 @@ class RequestMiddleware:
                     client_request=client_request,
                     client_body_file=client_body_file,
                 )
+
+            try:
+                await asyncio.to_thread(_write_dump)
             except Exception:
                 logger.exception("Failed to persist request dump")
         logger.info(

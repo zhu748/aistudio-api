@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import closing
 
 import httpx
 from fastapi import FastAPI
 
-from aistudio_api.api.routes_operations import router
+from aistudio_api.api import routes_operations
+from aistudio_api.api.responses import ReportResponse
 from aistudio_api.infrastructure.request_history import request_history
 from aistudio_api.infrastructure.request_metrics import Metrics
 
@@ -58,7 +60,15 @@ async def test_stats_route_keeps_distinct_sql_columns_in_each_group(
     start = (int(time.time()) // 3600 - 1) * 3600
     record = {"started_at": start, "result": "success", "status_code": 200}
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(routes_operations.router)
+    event_loop_thread = threading.get_ident()
+
+    class RenderedReport(ReportResponse):
+        def render(self, content):
+            assert threading.get_ident() != event_loop_thread
+            return super().render(content)
+
+    monkeypatch.setattr(routes_operations, "ReportResponse", RenderedReport)
     with closing(request_history()) as history:
         history.insert(
             {

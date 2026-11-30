@@ -36,21 +36,23 @@ export const useSystemStore = defineStore('system', () => {
     const isLatest = statsLatest.begin()
     loading.value = true
     try {
-      const now = Date.now() / 1000
-      const midnight = new Date()
-      midnight.setHours(0, 0, 0, 0)
-      const since =
-        statsRange.value === 'today'
-          ? midnight.getTime() / 1000
-          : statsRange.value === 'custom'
-            ? new Date(customSince.value).getTime() / 1000
-            : now - (statsRange.value === '7d' ? 7 : statsRange.value === '14d' ? 14 : 1) * 86400
-      const until = statsRange.value === 'custom' ? new Date(customUntil.value).getTime() / 1000 : now
-      if (!Number.isFinite(since) || !Number.isFinite(until) || since > until)
-        throw new Error('请选择有效的开始和结束时间')
-      const response = await operationsApi.metrics(
-        new URLSearchParams({ since: String(since), until: String(until) }),
-      )
+      const params = new URLSearchParams()
+      if (statsRange.value === 'today') {
+        const midnight = new Date()
+        midnight.setHours(0, 0, 0, 0)
+        params.set('since', String(midnight.getTime() / 1000))
+      } else if (statsRange.value === 'custom') {
+        const since = new Date(customSince.value).getTime() / 1000
+        const until = new Date(customUntil.value).getTime() / 1000
+        if (!Number.isFinite(since) || !Number.isFinite(until) || since > until)
+          throw new Error('请选择有效的开始和结束时间')
+        params.set('since', String(since))
+        params.set('until', String(until))
+      } else {
+        const hours = statsRange.value === '7d' ? 168 : statsRange.value === '14d' ? 336 : 24
+        params.set('lookback_hours', String(hours))
+      }
+      const response = await operationsApi.metrics(params)
       if (!isLatest()) return false
       stats.value = response
       statsError.value = null

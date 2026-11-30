@@ -24,6 +24,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import repeat
+from sys import getsizeof
 from typing import TYPE_CHECKING
 
 from aistudio_api.config import detect_memory_budget_mb
@@ -36,7 +37,7 @@ from aistudio_api.domain.tool_signatures import (
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
 
 from .wire_codec import AistudioWireCodec
-from .wire_parser import parse_response_part, wire_size_estimate
+from .wire_parser import parse_response_part, wire_file_id, wire_size_estimate
 from .wire_spec import PartIndex
 from .wire_types import AistudioContent, AistudioPart, wire_function_name
 
@@ -135,10 +136,16 @@ def _result_owners(parts: list[AistudioPart]) -> _ResultOwners:
     )
 
 
+def _digest_input(part: AistudioPart) -> tuple[list[object], ResponsePart, str | None]:
+    # Read saved wire Parts directly. The digest never mutates the original.
+    wire = part.raw_wire if part.raw_wire is not None else part.to_wire()
+    return wire, parse_response_part(wire), part.file_id
+
+
 def _digest(
     previous: str,
     model: bool,
-    parts: list[AistudioPart],
+    parts: Iterable[tuple[list[object], ResponsePart, str | None]],
     owners: _ResultOwners | None = None,
     *,
     legacy_prefix: str | None = None,
@@ -157,12 +164,7 @@ def _digest(
                 items.append(["text", value])
             text.clear()
 
-    for part in parts:
-        # raw_wire 仅被只读检查（parse_response_part 不改写入参，签名位
-        # 归零在浅拷贝 visible 上进行），无需 to_wire 的整树 deepcopy——
-        # store() 对捕获轮的每个 part 深拷贝曾占摘要计算的大头。
-        wire = part.raw_wire if part.raw_wire is not None else part.to_wire()
-        parsed = parse_response_part(wire)
+    for wire, parsed, file_id in parts:
         if parsed.text and not parsed.thought:
             text.append(parsed.text)
         for kind, payload in (
@@ -197,12 +199,12 @@ def _digest(
             if legacy_prefix is not None and len(media) > 3:
                 legacy_media.append(media)
             items.append(media)
-        elif part.file_id or parsed.executable_code or parsed.code_execution_result:
+        elif file_id or parsed.executable_code or parsed.code_execution_result:
             flush_text()
             items.append(
                 [
                     "other",
-                    part.file_id,
+                    file_id,
                     parsed.executable_code,
                     parsed.code_execution_result,
                 ]
@@ -511,7 +513,12 @@ class ModelTurnCapture:
             parsed = parse_response_part(wire)
             # Media can be large, and server-executed tool results are not
             # client-replayable function results. Do not restore such turns.
-            if parsed.inline_data is not None or parsed.function_response is not None:
+            if (
+                parsed.inline_data is not None
+                or parsed.file_data is not None
+                or parsed.video_metadata is not None
+                or parsed.function_response is not None
+            ):
                 self._disabled = True
                 self._disable_reason = "media_or_server_tool"
                 self.parts.clear()
@@ -578,7 +585,7 @@ class ModelTurnHistory:
         # A None payload marks conflicting captures for the same visible
         # history. The marker uses the same bounded LRU as regular captures.
         self._entries: OrderedDict[
-            tuple[str, str], tuple[str | None, str | None, int, str]
+            tuple[str, str], tuple[str | bytes | None, str | None, int, str]
         ] = OrderedDict()
         self._accepted_migrations: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._bytes = 0
@@ -648,7 +655,11 @@ class ModelTurnHistory:
                 end += 1
             parts = [part for content in contents[start:end] for part in content.parts]
             previous, legacy_previous = _digest(
-                previous, model, parts, owners, legacy_prefix=legacy_previous
+                previous,
+                model,
+                map(_digest_input, parts),
+                owners,
+                legacy_prefix=legacy_previous,
             )
             owners = _result_owners(parts) if model else None
             entry = None
@@ -1034,15 +1045,18 @@ class ModelTurnHistory:
                     note="no_signable_content",
                 )
             return
-        decoded = [self._codec.decode_part(wire) for wire in parts]
-        # Preserve exact response slots for hashing and subsequent replay.
-        for part, wire in zip(decoded, parts, strict=True):
-            part.raw_wire = wire
-        turn, _ = _digest(context.prefix, True, decoded)
-        raw: str | None = _json(parts)
-        encoded = raw.encode()
-        size = len(encoded)
-        if size > self._max_turn_bytes:
+        # Reuse the parsed view while hashing the original wire Parts.
+        turn, _ = _digest(
+            context.prefix,
+            True,
+            (
+                (wire, part, wire_file_id(wire))
+                for wire, part in zip(parts, parsed, strict=True)
+            ),
+        )
+        text = _json(parts)
+        encoded = text.encode()
+        if len(encoded) > self._max_turn_bytes:
             if trace is not None:
                 trace.record_cache_store(
                     cached_warm=False,
@@ -1052,7 +1066,13 @@ class ModelTurnHistory:
                 )
             return
         state = hashlib.sha256(encoded).hexdigest()
-        del encoded
+        # A single astral character can widen a long Python string fourfold.
+        # For other scripts the original string can be smaller than UTF-8.
+        raw: str | bytes | None = (
+            text if text.isascii() else min((text, encoded), key=getsizeof)
+        )
+        size = getsizeof(raw)
+        del text, encoded
         cohort, signatures = _call_cohort(parts, parsed)
         proof = TurnSignatureProof(
             state,

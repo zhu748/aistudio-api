@@ -203,6 +203,51 @@ async def test_streaming_set_cookie_persist_off_critical_path() -> None:
     assert called.is_set()
 
 
+async def test_cookie_write_burst_uses_one_writer_and_keeps_response_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aistudio_api.infrastructure.gateway import transport as tr
+    from aistudio_api.infrastructure.request_context import (
+        RequestContext,
+        current_request,
+    )
+
+    transport = tr.HTTPStreamTransport()
+    started = asyncio.Event()
+    unblock = threading.Event()
+    persisted = []
+    batch_sizes = []
+    loop = asyncio.get_running_loop()
+    persist_batch = tr._persist_cookie_batch
+
+    def persist(headers, auth_file=None, cookies=None):
+        assert current_request.get() is None
+        if headers == ["SIDCC=0"]:
+            loop.call_soon_threadsafe(started.set)
+            assert unblock.wait(4)
+        persisted.extend(headers)
+
+    def count_batch(batch):
+        batch_sizes.append(len(batch))
+        persist_batch(batch)
+
+    monkeypatch.setattr(tr, "_persist_set_cookies", persist)
+    monkeypatch.setattr(tr, "_persist_cookie_batch", count_batch)
+    token = current_request.set(RequestContext("req_cookie_burst"))
+    try:
+        transport._schedule_cookie_persist(["SIDCC=0"], "fixture.json", None)
+        await asyncio.wait_for(started.wait(), timeout=3)
+        for index in range(1, 65):
+            transport._schedule_cookie_persist([f"SIDCC={index}"], "fixture.json", None)
+        assert batch_sizes == [1]
+    finally:
+        current_request.reset(token)
+        unblock.set()
+        await transport.close()
+    assert batch_sizes == [1, 64]
+    assert persisted == [f"SIDCC={index}" for index in range(65)]
+
+
 # ─── P3-7: request_history schema 一次性 ───
 
 
@@ -254,6 +299,23 @@ def test_request_history_schema_once(tmp_path: Path) -> None:
 
 
 # ─── 日志归档分页：按全体匹配记录的时间排序，返回精确总数 ───
+
+
+def test_read_log_history_request_id_prefilter_handles_legacy_escapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aistudio_api.infrastructure.utils import log_files as lf
+
+    monkeypatch.setattr(lf, "log_directory", lambda: tmp_path)
+    (tmp_path / "runtime.jsonl").write_bytes(
+        b'{"ts_ms":1,"request_id":"req_other","message":"req_target"}\n'
+        b'{"ts_ms":2,"request_id":"req_target"}\n'
+        rb'{"ts_ms":3,"request\u005fid":"\u0072eq_target"}' + b"\n"
+    )
+    history = lf.read_log_history(request_id="req_target", order="asc")
+    assert history["total"] == 2
+    assert isinstance(history["items"], list)
+    assert [item["ts_ms"] for item in history["items"]] == [2, 3]
 
 
 @pytest.mark.parametrize("order", ["asc", "desc"])
@@ -432,10 +494,12 @@ async def test_request_payload_file_vanishes_gracefully(tmp_path: Path) -> None:
     ):
         rh.return_value.get.return_value = {"request_id": "req_test123"}
         r = await ro.request_payload("req_test123")
+        assert isinstance(r, dict)
         assert r["available"] is True
 
         target.unlink()  # 并发清理窗口
         r2 = await ro.request_payload("req_test123")
+        assert isinstance(r2, dict)
         assert r2["available"] is False  # 优雅降级而非 500
 
 

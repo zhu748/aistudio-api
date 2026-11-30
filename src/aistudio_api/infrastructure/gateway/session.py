@@ -243,7 +243,7 @@ class GatewaySession:
 
                 self._account_store = AccountStore()
             store = self._account_store
-            if bound_id not in store.account_id_index():
+            if store.get_account(bound_id) is None:
                 # 绑定的不是账号池内账号：不越权改写（legacy/外部 auth）
                 return
             active = store.get_active_account()
@@ -576,6 +576,7 @@ class GatewaySession:
                     elif event[0] == "error":
                         attempt["error"] = redact_text(str(event[1]))[:500]
                     yield event
+                    del event
             finally:
                 await upstream.aclose()
 

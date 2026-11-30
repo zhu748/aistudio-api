@@ -63,6 +63,8 @@ def _fake_cgroup_files(monkeypatch: pytest.MonkeyPatch, files: dict[str, str]) -
         key = str(self)
         if key in files:
             return io.StringIO(files[key])
+        if key.startswith("/sys/fs/cgroup/"):
+            raise FileNotFoundError(key)
         return real_open(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", fake_open)

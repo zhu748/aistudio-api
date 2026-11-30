@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Download, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
-import { operationsApi, type RequestRecord } from '@/api/operations.ts'
+import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import RequestDetail from '@/components/RequestDetail.vue'
 import Button from '@/components/ui/Button.vue'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -15,7 +15,7 @@ import {
   resultLabels,
   protocolLabels,
   stageLabels,
-  downloadJson,
+  downloadBlob,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
@@ -24,8 +24,8 @@ const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
 const { confirm } = useConfirm()
-const rows = ref<RequestRecord[]>([])
-const active = ref<RequestRecord[]>([])
+const rows = ref<RequestSummary[]>([])
+const active = ref<RequestSummary[]>([])
 const total = ref(0)
 const loading = ref(false)
 const exporting = ref(false)
@@ -129,7 +129,7 @@ async function reset() {
 async function turn(delta: number) {
   await router.replace({ query: { ...route.query, page: String(page.value + delta) } })
 }
-function showDetail(row: RequestRecord) {
+function showDetail(row: RequestSummary) {
   void router.replace({ query: { ...route.query, request_id: row.request_id } })
 }
 function closeDetail() {
@@ -142,8 +142,8 @@ async function exportRows() {
   exporting.value = true
   try {
     const response = await operationsApi.exportRequests(params())
-    downloadJson(response.items, `requests-${new Date().toISOString().slice(0, 10)}.json`)
-    toast.success(`已导出 ${response.items.length} / ${response.total} 条记录，单次上限 5000 条`)
+    downloadBlob(response.blob, `requests-${new Date().toISOString().slice(0, 10)}.json`)
+    toast.success(`已导出 ${response.count} / ${response.total} 条记录`)
   } catch (err) {
     toast.error(errorMessage(err, '导出失败'))
   } finally {
@@ -181,7 +181,7 @@ const visibleActive = computed(() =>
     if (route.query.protocol && row.protocol !== route.query.protocol) return false
     if (route.query.since && row.started_at < Number(route.query.since)) return false
     if (route.query.until && row.started_at > Number(route.query.until)) return false
-    if (route.query.retried === 'true' && row.attempts.length < 2) return false
+    if (route.query.retried === 'true' && row.attempt_count < 2) return false
     if (route.query.min_elapsed_ms && (row.elapsed_ms || 0) < Number(route.query.min_elapsed_ms)) return false
     return (
       !route.query.search ||
@@ -439,7 +439,7 @@ usePageRefresh(refresh)
         }}<span class="text-slate-400 font-normal text-xs ml-2">{{
           row.account_name || row.account_id || '等待调度'
         }}</span></span><span class="text-xs text-sky-700">{{ stageLabels[row.stage || ''] || row.stage }} · {{ duration(row.elapsed_ms) }} ·
-          {{ row.attempts.length }} 次尝试</span>
+          {{ row.attempt_count }} 次尝试</span>
       </button>
     </section>
     <div class="surface-card rounded-xl overflow-hidden">
@@ -510,9 +510,9 @@ usePageRefresh(refresh)
                 {{ duration(row.first_byte_ms) }} / {{ duration(row.elapsed_ms) }}
               </td>
               <td class="p-3 text-right text-xs tabular-nums">
-                {{ row.attempts.length }} 次
+                {{ row.attempt_count }} 次
                 <div class="text-slate-400 mt-1">
-                  {{ row.usage.total_tokens ?? '—' }}
+                  {{ row.total_tokens ?? '—' }}
                 </div>
               </td>
               <td class="p-4">
@@ -544,8 +544,8 @@ usePageRefresh(refresh)
             {{ row.account_name || row.account_id || '未调度' }}
           </p>
           <div class="flex flex-wrap justify-between gap-2 text-xs text-slate-500">
-            <span>{{ new Date(row.started_at * 1000).toLocaleString() }}</span><span>{{ duration(row.elapsed_ms) }} · {{ row.attempts.length }} 次尝试 ·
-              {{ row.usage.total_tokens ?? '—' }} Token</span>
+            <span>{{ new Date(row.started_at * 1000).toLocaleString() }}</span><span>{{ duration(row.elapsed_ms) }} · {{ row.attempt_count }} 次尝试 ·
+              {{ row.total_tokens ?? '—' }} Token</span>
           </div>
         </button>
       </div>

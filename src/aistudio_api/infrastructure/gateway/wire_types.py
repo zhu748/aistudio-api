@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -14,7 +13,18 @@ from .wire_spec import GenerationConfigIndex, JspbArray, PartIndex
 
 # 标准 Base64 字母表 + 至多两个尾部 padding；配合 len % 4 == 0 即等价于
 # b64decode(validate=True) 的合法性判定，但只做 O(n) 字符扫描、不产出字节。
-_STANDARD_B64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+_STANDARD_B64_RE = re.compile(r"[A-Za-z0-9+/]*+={0,2}")
+_STANDARD_B64_ALPHABET = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
+# Match str.split() whitespace without building a list of payload fragments.
+_INLINE_B64_TRANSLATION = str.maketrans(
+    "-_",
+    "+/",
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000",
+)
 
 
 def _normalize_standard_base64(value: str, *, pad_standard: bool = False) -> str:
@@ -51,21 +61,25 @@ def _normalize_standard_base64(value: str, *, pad_standard: bool = False) -> str
 
 
 def _normalize_inline_base64(value: str) -> str:
-    """The GenAI SDK serializes even a one-byte Blob with the URL-safe alphabet."""
-    if len(value) >= 16:
-        return _normalize_standard_base64(value)
-    if "-" not in value and "_" not in value:
+    """Canonicalize media without allocating a second, decoded image buffer."""
+    standard = value
+    if _STANDARD_B64_RE.fullmatch(value) is None:
+        if ("-" in value or "_" in value) and ("+" in value or "/" in value):
+            return value
+        standard = value.translate(_INLINE_B64_TRANSLATION)
+        if not standard or _STANDARD_B64_RE.fullmatch(standard) is None:
+            return value
+    padding = 2 if standard.endswith("==") else int(standard.endswith("="))
+    length = len(standard) - padding
+    required = (-length) % 4
+    if required == 3 or padding not in (0, required):
         return value
-    # Only extend the old short-value policy for actual byte encodings. A
-    # bounded round trip rejects mixed alphabets, bad padding and stray bits.
-    try:
-        data = base64.b64decode(value + "=" * (-len(value) % 4), b"-_", validate=True)
-    except ValueError:
-        return value
-    encoded = base64.urlsafe_b64encode(data).decode("ascii")
-    if value not in (encoded, encoded.rstrip("=")):
-        return value
-    return encoded.replace("-", "+").replace("_", "/")
+    if required:
+        # Nonzero unused bits in the final sextet indicate malformed media.
+        last = _STANDARD_B64_ALPHABET.index(standard[length - 1])
+        if last & ((1 << (2 * required)) - 1):
+            return value
+    return standard + "=" * (required - padding)
 
 
 # Playground GenerateContent / CountTokens 接口接受的最长函数名字节数

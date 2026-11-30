@@ -1,6 +1,9 @@
-"""Gemini-compatible HTTP/SSE response helpers."""
+"""HTTP and Gemini SSE response helpers."""
 
 from __future__ import annotations
+
+from fastapi.responses import JSONResponse
+from pydantic import TypeAdapter
 
 from aistudio_api.api.response_models import (
     GeminiFunctionCallPayload,
@@ -11,6 +14,15 @@ from aistudio_api.api.response_models import (
 )
 from aistudio_api.domain.models import GeneratedImage, ResponsePart
 from aistudio_api.infrastructure.gateway.wire_parser import PositionalTextCall
+
+_report_json = TypeAdapter(dict[str, object])
+
+
+class ReportResponse(JSONResponse):
+    """Encode a large report directly to bytes on its aggregation worker."""
+
+    def render(self, content: dict[str, object]) -> bytes:
+        return _report_json.dump_json(content)
 
 
 def _coerce_usage_int(value: object) -> int:
@@ -127,6 +139,10 @@ def encode_response_part(part: ResponsePart) -> dict[str, object]:
         fields["thoughtSignature"] = part.thought_signature
     if part.image is not None:
         fields["inlineData"] = _image_inline_data(part.image).model_dump()
+    if part.file_data is not None:
+        fields["fileData"] = part.file_data
+    if part.video_metadata is not None:
+        fields["videoMetadata"] = part.video_metadata
     if part.function_call is not None:
         fields["functionCall"] = _tool_part_fields(part.function_call, "args")
     if part.function_response is not None:

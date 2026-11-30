@@ -538,7 +538,7 @@ def test_inline_data_urlsafe_base64_normalized_on_wire():
     urlsafe = standard.replace("+", "-").replace("/", "_").rstrip("=")
     part = AistudioPart(inline_data=("image/png", urlsafe))
     wire = cast("list[Any]", part.to_wire())[2]
-    assert wire[1] == standard.rstrip("=")  # 字母表已换写，padding 不补
+    assert wire[1] == standard
 
 
 def test_thought_signature_skip_sentinel_and_padding_on_wire():

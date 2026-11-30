@@ -78,5 +78,11 @@ def test_clear_counts_the_rows_deleted_with_an_independent_writer(tmp_path):
         connection.set_trace_callback(None)
         assert removed == 2
         assert history.query()["total"] == 0
-        assert history.get("active") == running
+        with patch.object(
+            sqlite3,
+            "connect",
+            side_effect=AssertionError("point lookup reopened SQLite"),
+        ):
+            assert history.get("active") == running
+            assert history.get("missing") is None
         assert history.clear() == 0

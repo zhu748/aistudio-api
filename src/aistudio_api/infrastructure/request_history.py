@@ -6,15 +6,24 @@ import atexit
 import contextlib
 import json
 import sqlite3
+import tempfile
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO
 
 from aistudio_api.config import resolve_data_dir, settings
+from aistudio_api.infrastructure.request_context import (
+    REQUEST_SUMMARY_COLUMNS,
+    REQUEST_SUMMARY_FIELDS,
+    active_request_snapshot,
+)
 
 # 面板"空值"筛选项：与查询列名一一对应，每次 query 都会用到（原先在
 # 列循环内重建字典）。
@@ -25,11 +34,97 @@ _EMPTY_FILTERS = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class RequestHistoryFilters:
+    model: str = ""
+    account_id: str = ""
+    key_id: str = ""
+    result: str = ""
+    search: str = ""
+    since: float = 0
+    until: float = 0
+    protocol: str = ""
+    retried: bool = False
+    min_elapsed_ms: float = 0
+
+    def conditions(self) -> tuple[list[str], list[object]]:
+        clauses = ["result != 'running'"]
+        params: list[object] = []
+        for column, value in (
+            ("model", self.model),
+            ("account_id", self.account_id),
+            ("key_id", self.key_id),
+            ("result", self.result),
+        ):
+            if value:
+                if value == _EMPTY_FILTERS.get(column):
+                    clauses.append(f"{column} = ''")
+                elif column == "result" and value == "failed":
+                    clauses.append("result != 'success'")
+                elif column == "model":
+                    clauses.append("(model = ? OR model = ?)")
+                    clean = value.removeprefix("models/")
+                    params.extend([clean, "models/" + clean])
+                else:
+                    clauses.append(f"{column} = ?")
+                    params.append(value)
+        for operator, value in ((">=", self.since), ("<=", self.until)):
+            if value:
+                clauses.append(f"started_at {operator} ?")
+                params.append(value)
+        if self.search:
+            clauses.append(
+                "(request_id LIKE ? OR model LIKE ? OR account_id LIKE ? OR json_extract(payload, '$.account_name') LIKE ? OR key_id LIKE ?)"
+            )
+            params.extend([f"%{self.search}%"] * 5)
+        if self.protocol:
+            clauses.append("json_extract(payload, '$.protocol') = ?")
+            params.append(self.protocol)
+        if self.retried:
+            clauses.append("json_array_length(payload, '$.attempts') > 1")
+        if self.min_elapsed_ms:
+            clauses.append("json_extract(payload, '$.elapsed_ms') >= ?")
+            params.append(self.min_elapsed_ms)
+        return clauses, params
+
+
+@dataclass(frozen=True, slots=True)
+class RequestHistoryExport:
+    file: BinaryIO
+    size: int
+    count: int
+    total: int
+
+
+_EXPORT_PAGE_SIZE = 5000
+_ORDERED_WINDOW = " ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?"
+_SUMMARY_JSON_KEYS = (*REQUEST_SUMMARY_FIELDS, "elapsed_ms", "total_tokens")
+_SUMMARY_JSON_PATHS = ", ".join(
+    f"'$.{field}'"
+    for field in (*REQUEST_SUMMARY_FIELDS, "elapsed_ms", "usage.total_tokens")
+)
+
+
+def _history_projection(summary: bool, prefix: str = "") -> str:
+    payload = prefix + "payload"
+    if not summary:
+        return payload
+    columns = ", ".join(prefix + field for field in REQUEST_SUMMARY_COLUMNS)
+    return (
+        f"{columns}, json_extract({payload}, {_SUMMARY_JSON_PATHS}), "
+        f"COALESCE(json_array_length({payload}, '$.attempts'), 0)"
+    )
+
+
 class RequestHistory:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.Lock()
         self._last_cleanup = 0.0
+        self._metrics_revision = 0
+        self._metrics_cache: OrderedDict[
+            tuple[float, float, int], tuple[int, float, dict[str, object]]
+        ] = OrderedDict()
         # 进程级一次性 schema 初始化：建表/建索引/PRAGMA/chmod 原先每次
         # 连接都重复执行（每请求 ≥2 次 insert，DDL 即使 IF NOT EXISTS 也
         # 需 schema 解析与锁，串行在 self._lock 内放大排队）。
@@ -39,8 +134,8 @@ class RequestHistory:
         # self._lock 串行执行，同一时刻只有一个线程在用这条连接；WAL
         # 模式下读写分离，长连接与原先的每调用 connect/close 语义一致
         # （每连接 PRAGMA 在获取时已设置）。线程池并发读（query/metrics/
-        # options）继续走各自的临时连接，不受写锁串行影响；get 例外——
-        # 它要看到 fire-and-forget 起始记录的提交，故同样持锁。
+        # options）继续走各自的临时连接，不受写锁串行影响；单条 get 和
+        # 写操作共享长连接及写锁，以便读到已提交的起始记录。
         self._write_conn: sqlite3.Connection | None = None
         _ACTIVE_HISTORIES.add(self)
 
@@ -109,7 +204,7 @@ class RequestHistory:
 
     @contextmanager
     def _write_connect(self) -> Iterator[sqlite3.Connection]:
-        """写路径复用长连接（调用方必须已持有 self._lock）。
+        """复用串行访问的长连接（调用方必须已持有 self._lock）。
 
         每请求 2 次 insert 原先各自 connect+PRAGMA+close（毫秒级系统调用
         开销 × 高并发）；WAL 单写者模型下复用一条连接是等价且标准的做法。
@@ -183,47 +278,23 @@ class RequestHistory:
         protocol: str = "",
         retried: bool = False,
         min_elapsed_ms: float = 0,
+        summary: bool = False,
     ) -> dict[str, object]:
-        clauses: list[str] = ["result != 'running'"]
-        params: list[object] = []
-        for column, value in (
-            ("model", model),
-            ("account_id", account_id),
-            ("key_id", key_id),
-            ("result", result),
-        ):
-            if value:
-                if value == _EMPTY_FILTERS.get(column):
-                    clauses.append(f"{column} = ''")
-                elif column == "result" and value == "failed":
-                    clauses.append("result != 'success'")
-                elif column == "model":
-                    clauses.append("(model = ? OR model = ?)")
-                    clean = value.removeprefix("models/")
-                    params.extend([clean, "models/" + clean])
-                else:
-                    clauses.append(f"{column} = ?")
-                    params.append(value)
-        for operator, value in ((">=", since), ("<=", until)):
-            if value:
-                clauses.append(f"started_at {operator} ?")
-                params.append(value)
-        if search:
-            clauses.append(
-                "(request_id LIKE ? OR model LIKE ? OR account_id LIKE ? OR json_extract(payload, '$.account_name') LIKE ? OR key_id LIKE ?)"
-            )
-            params.extend([f"%{search}%"] * 5)
-        if protocol:
-            clauses.append("json_extract(payload, '$.protocol') = ?")
-            params.append(protocol)
-        if retried:
-            clauses.append("json_array_length(payload, '$.attempts') > 1")
-        if min_elapsed_ms:
-            clauses.append("json_extract(payload, '$.elapsed_ms') >= ?")
-            params.append(min_elapsed_ms)
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        ordered_window = " ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?"
-        window = f"FROM requests{where}{ordered_window}"
+        clauses, params = RequestHistoryFilters(
+            model=model,
+            account_id=account_id,
+            key_id=key_id,
+            result=result,
+            search=search,
+            since=since,
+            until=until,
+            protocol=protocol,
+            retried=retried,
+            min_elapsed_ms=min_elapsed_ms,
+        ).conditions()
+        where = " WHERE " + " AND ".join(clauses)
+        window = f"FROM requests{where}{_ORDERED_WINDOW}"
+        projection = _history_projection(summary)
         # The first clause excludes running rows; "failed" is a group, not an equality.
         exact_result_only = len(clauses) == 2 and bool(result) and result != "failed"
         count_sql = "SELECT COUNT(*) FROM requests" + where
@@ -245,7 +316,7 @@ class RequestHistory:
             connection.execute("BEGIN DEFERRED")
             try:
                 total = None
-                page_query = f"SELECT payload {window}"
+                page_query = f"SELECT {projection} {window}"
                 if not page_first:
                     total = connection.execute(count_sql, params).fetchone()[0]
                     if exact_result_only and total > page_size:
@@ -268,13 +339,13 @@ class RequestHistory:
                             # Even if every nonmatch is newer, at most one
                             # eighth as many ordered entries need visiting.
                             page_query = (
-                                "SELECT payload FROM requests WHERE result != 'running' "
-                                "AND (result = ?) IS TRUE" + ordered_window
+                                f"SELECT {projection} FROM requests WHERE result != 'running' "
+                                "AND (result = ?) IS TRUE" + _ORDERED_WINDOW
                             )
                         else:
                             # Sort keys/rowids; fetch JSON only for the page.
                             page_query = (
-                                "SELECT r.payload FROM ("
+                                f"SELECT {_history_projection(summary, 'r.')} FROM ("
                                 f"SELECT rowid AS rid, started_at, request_id {window}) AS page "
                                 "JOIN requests AS r ON r.rowid = page.rid "
                                 "ORDER BY page.started_at DESC, page.request_id DESC"
@@ -297,8 +368,21 @@ class RequestHistory:
             connection.execute("COMMIT")
         # The transaction has finished. Replace each raw SQLite row as we
         # decode it, without holding two complete pages of request history.
-        for index, (payload,) in enumerate(rows):
-            rows[index] = json.loads(payload)
+        if summary:
+            column_count = len(REQUEST_SUMMARY_COLUMNS)
+            for index, row in enumerate(rows):
+                item: dict[str, object] = dict(
+                    zip(REQUEST_SUMMARY_COLUMNS, row[:column_count], strict=True)
+                )
+                item.update(
+                    zip(_SUMMARY_JSON_KEYS, json.loads(row[column_count]), strict=True)
+                )
+                item["is_stream"] = bool(item["is_stream"])
+                item["attempt_count"] = row[column_count + 1]
+                rows[index] = item
+        else:
+            for index, (payload,) in enumerate(rows):
+                rows[index] = json.loads(payload)
         return {
             "items": rows,
             "total": total,
@@ -306,44 +390,142 @@ class RequestHistory:
             "page_size": page_size,
         }
 
+    def export(
+        self, filters: RequestHistoryFilters, items_only: bool
+    ) -> RequestHistoryExport:
+        """Create a bounded download, closing the SQLite snapshot before sending it."""
+        clauses, params = filters.conditions()
+        where = " WHERE " + " AND ".join(clauses)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        output = tempfile.TemporaryFile(mode="w+b", dir=self.path.parent)  # noqa: SIM115
+        try:
+            output.write(b"[" if items_only else b'{"items":[')
+            count = 0
+            capped = False
+            with self._connect() as connection:
+                connection.execute("BEGIN DEFERRED")
+                with contextlib.closing(
+                    connection.execute(
+                        "SELECT payload FROM requests INDEXED BY requests_finished_order"
+                        + where
+                        + _ORDERED_WINDOW,
+                        [*params, _EXPORT_PAGE_SIZE, 0],
+                    )
+                ) as rows:
+                    for (raw,) in rows:
+                        encoded = json.dumps(
+                            json.loads(raw),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                            separators=(",", ":"),
+                        ).encode()
+                        # Leave space for punctuation and the total/page fields.
+                        if (
+                            output.tell() + len(encoded) + 128
+                            > settings.history_export_max_bytes
+                        ):
+                            capped = True
+                            break
+                        if count:
+                            output.write(b",")
+                        output.write(encoded)
+                        count += 1
+                total = (
+                    connection.execute(
+                        "SELECT COUNT(*) FROM requests" + where, params
+                    ).fetchone()[0]
+                    if capped or count == _EXPORT_PAGE_SIZE
+                    else count
+                )
+                connection.execute("COMMIT")
+            output.write(
+                b"]"
+                if items_only
+                else f'],"total":{total},"page":1,"page_size":{_EXPORT_PAGE_SIZE}}}'.encode()
+            )
+            size = output.tell()
+            output.seek(0)
+            return RequestHistoryExport(output, size, count, total)
+        except BaseException:
+            output.close()
+            raise
+
     def get(self, request_id: str) -> dict[str, object] | None:
-        # 读也要持写锁：起始记录的 insert 是 fire-and-forget 丢给工作线程的，
-        # 面板按 request_id 轮询正在运行的请求时，靠这把锁与那次 insert 串行，
-        # 才能保证「刚出现的活动请求立刻可查到」。调用方已用 to_thread 包住，
-        # 阻塞只落在工作线程上，不会影响事件循环。
-        with self._lock, self._connect() as connection:
+        # Serialize with an active insert. A start still queued for the writer
+        # has no SQLite row yet, so the live registry covers that interval.
+        with self._lock, self._write_connect() as connection:
             row = connection.execute(
                 "SELECT payload FROM requests WHERE request_id = ?", (request_id,)
             ).fetchone()
-        return json.loads(row[0]) if row else None
+        if row:
+            return json.loads(row[0])
+        if settings.request_history and self.path == request_history().path:
+            return active_request_snapshot(request_id)
+        return None
 
     def clear(self) -> int:
-        with self._lock, self._write_connect() as connection:
-            return connection.execute(
-                "DELETE FROM requests WHERE result != 'running'"
-            ).rowcount
+        with self._lock:
+            with self._write_connect() as connection:
+                count = connection.execute(
+                    "DELETE FROM requests WHERE result != 'running'"
+                ).rowcount
+            self._metrics_revision += 1
+            return count
 
     def recover_interrupted(self) -> int:
         """Called once at server startup, before accepting new requests."""
         with self._lock, self._write_connect() as connection:
-            rows = connection.execute(
-                "SELECT request_id, payload FROM requests WHERE result = 'running'"
-            ).fetchall()
-            for request_id, payload in rows:
-                record = json.loads(payload)
-                record.update(
-                    result="interrupted",
-                    stage="finished",
-                    error="服务重启前调用未完成",
-                    status_code=0,
-                    elapsed_ms=None,
-                    first_byte_ms=None,
-                )
-                connection.execute(
-                    "UPDATE requests SET result = 'interrupted', payload = ? WHERE request_id = ?",
-                    (json.dumps(record, ensure_ascii=False), request_id),
-                )
-        return len(rows)
+            return connection.execute(
+                """
+                UPDATE requests SET result = 'interrupted', status_code = 0,
+                    payload = json_set(
+                        CASE WHEN json_valid(payload) THEN payload ELSE json_object(
+                            'request_id', request_id, 'started_at', started_at,
+                            'model', model, 'account_id', account_id, 'key_id', key_id
+                        ) END,
+                        '$.result', 'interrupted', '$.stage', 'finished', '$.error', ?,
+                        '$.status_code', 0, '$.elapsed_ms', NULL, '$.first_byte_ms', NULL
+                    )
+                WHERE result = 'running'
+                """,
+                ("服务重启前调用未完成",),
+            ).rowcount
+
+    def dashboard_metrics(
+        self,
+        *,
+        since: float,
+        until: float,
+        lookback_hours: int,
+        model: str,
+        account_id: str,
+    ) -> dict[str, object]:
+        """Called by the dashboard's single statistics worker."""
+        now = time.time()
+        start = max(
+            since or now - lookback_hours * 3600, now - settings.history_days * 86400
+        )
+        end = min(until or now, now)
+        if start > end:
+            raise ValueError("开始时间不能晚于结束时间")
+        # Cache the normal moving dashboard windows. Explicit end times and
+        # filtered queries retain their exact read semantics.
+        if until or model or account_id:
+            return self.metrics(
+                since=start, until=end, model=model, account_id=account_id
+            )
+        key = (since, until, lookback_hours)
+        revision = self._metrics_revision
+        cached = self._metrics_cache.get(key)
+        if cached and cached[0] == revision and cached[1] > time.monotonic():
+            self._metrics_cache.move_to_end(key)
+            return cached[2]
+        result = self.metrics(since=start, until=end)
+        self._metrics_cache[key] = (revision, time.monotonic() + 15, result)
+        self._metrics_cache.move_to_end(key)
+        if len(self._metrics_cache) > 4:
+            self._metrics_cache.popitem(last=False)
+        return result
 
     def metrics(
         self, *, since: float, until: float, model: str = "", account_id: str = ""

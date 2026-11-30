@@ -1034,6 +1034,8 @@ def _has_buffered_output(response: GeminiGenerateContentResponse) -> bool:
     return any(
         part.text
         or part.inlineData
+        or part.fileData
+        or part.videoMetadata
         or part.functionCall
         or part.functionResponse
         or part.executableCode

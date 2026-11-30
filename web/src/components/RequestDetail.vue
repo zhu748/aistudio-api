@@ -15,6 +15,7 @@ import {
   resultLabels,
   protocolLabels,
   stageLabels,
+  downloadBlob,
   downloadJson,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -37,6 +38,7 @@ const clientRequest = computed(() => payload.value?.payload?.client_request)
 const upstream = ref<Awaited<ReturnType<typeof operationsApi.upstream>> | null>(null)
 const upstreamError = ref('')
 const upstreamDownloading = ref(false)
+const clientDownloading = ref(false)
 const tab = ref('overview')
 const detailUrl = computed(
   () => `${window.location.origin}/requests?request_id=${encodeURIComponent(props.requestId)}`,
@@ -86,6 +88,7 @@ const signatureHasRisk = computed(() => {
   return signatureRejected.value || bareLeadTurns.value > 0 || t.replay.conflicts > 0 || t.client_in.dropped > 0
 })
 const latestLoad = useLatest()
+const latestPayload = useLatest()
 
 async function loadLogs() {
   const id = props.requestId
@@ -118,43 +121,41 @@ async function load() {
   if (!id) return
   const isLatest = latestLoad.begin()
   loading.value = true
-  await Promise.allSettled([
-    operationsApi
-      .detail(id)
-      .then((value) => {
-        if (isLatest()) {
-          record.value = value
-          error.value = ''
-        }
-      })
-      .catch((err) => {
-        if (isLatest()) error.value = errorMessage(err, '详情加载失败')
-      }),
-    operationsApi
-      .payload(id)
-      .then((value) => {
-        if (isLatest()) {
-          payload.value = value
-          payloadError.value = ''
-        }
-      })
-      .catch((err) => {
-        if (isLatest()) payloadError.value = errorMessage(err, '正文加载失败')
-      }),
-    operationsApi
-      .upstream(id)
-      .then((value) => {
-        if (isLatest()) {
-          upstream.value = value
-          upstreamError.value = ''
-        }
-      })
-      .catch((err) => {
-        if (isLatest()) upstreamError.value = errorMessage(err, '上游快照加载失败')
-      }),
-    loadLogs(),
+  try {
+    const value = await operationsApi.detail(id)
+    if (isLatest()) {
+      record.value = value
+      error.value = ''
+    }
+  } catch (err) {
+    if (isLatest()) error.value = errorMessage(err, '详情加载失败')
+  } finally {
+    if (isLatest()) loading.value = false
+  }
+}
+
+async function loadCurrentTab() {
+  const id = props.requestId
+  if (!id) return
+  if (tab.value === 'logs') {
+    await loadLogs()
+    return
+  }
+  if (tab.value !== 'payload') return
+  const isLatest = latestPayload.begin()
+  const [captured, wire] = await Promise.allSettled([
+    operationsApi.payload(id),
+    operationsApi.upstream(id),
   ])
-  if (isLatest()) loading.value = false
+  if (!isLatest() || props.requestId !== id) return
+  if (captured.status === 'fulfilled') payload.value = captured.value
+  if (wire.status === 'fulfilled') upstream.value = wire.value
+  payloadError.value = captured.status === 'rejected' ? errorMessage(captured.reason, '正文加载失败') : ''
+  upstreamError.value = wire.status === 'rejected' ? errorMessage(wire.reason, '上游快照加载失败') : ''
+}
+
+async function refresh() {
+  await Promise.all([load(), loadCurrentTab()])
 }
 
 watch(
@@ -163,10 +164,12 @@ watch(
     const prevId = prev?.[0]
     if (reqId !== prevId) {
       latestLoad.invalidate()
+      latestPayload.invalidate()
       record.value = null
       payload.value = null
       upstream.value = null
       logs.value = []
+      logsTotal.value = 0
       error.value = ''
       logsError.value = ''
       payloadError.value = ''
@@ -180,9 +183,10 @@ watch(
   },
   { immediate: true },
 )
+watch([() => props.requestId, tab], loadCurrentTab, { immediate: true })
 usePolling(
   async () => {
-    if (props.requestId && record.value?.result === 'running' && !loading.value) await load()
+    if (props.requestId && record.value?.result === 'running' && !loading.value) await refresh()
   },
   5000,
   { immediate: false },
@@ -206,19 +210,25 @@ async function turnLogs(delta: number) {
   await loadLogs()
 }
 async function downloadUpstream() {
+  const id = props.requestId
   upstreamDownloading.value = true
   try {
-    const blob = await operationsApi.upstreamBlob(props.requestId)
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `${props.requestId}.upstream.json`
-    anchor.click()
-    URL.revokeObjectURL(url)
+    downloadBlob(await operationsApi.upstreamBlob(id), `${id}.upstream.json`)
   } catch (err) {
-    upstreamError.value = errorMessage(err, '下载失败')
+    if (id === props.requestId) upstreamError.value = errorMessage(err, '下载失败')
   } finally {
     upstreamDownloading.value = false
+  }
+}
+async function downloadClientCapture() {
+  const id = props.requestId
+  clientDownloading.value = true
+  try {
+    downloadBlob(await operationsApi.clientCaptureBlob(id), `${id}.client.json`)
+  } catch (err) {
+    if (id === props.requestId) payloadError.value = errorMessage(err, '下载失败')
+  } finally {
+    clientDownloading.value = false
   }
 }
 </script>
@@ -270,13 +280,13 @@ async function downloadUpstream() {
             <ExternalLink class="w-3.5 h-3.5" />详情链接
           </Button><Button
             size="xs"
-            @click="downloadJson({ ...record, client_request: clientRequest }, `${requestId}.json`)"
+            @click="downloadJson(record, `${requestId}.json`)"
           >
-            <Download class="w-3.5 h-3.5" />导出
+            <Download class="w-3.5 h-3.5" />导出记录
           </Button><Button
             size="xs"
             :loading="loading"
-            @click="load"
+            @click="refresh"
           >
             <RefreshCw class="w-3.5 h-3.5" />刷新
           </Button>
@@ -557,11 +567,12 @@ async function downloadUpstream() {
                 size="xs"
                 @click="copy(clientRequest.body, 'client-body')"
               >
-                <Copy class="w-3.5 h-3.5" />复制正文
+                <Copy class="w-3.5 h-3.5" />{{ clientRequest.preview_truncated ? '复制预览' : '复制正文' }}
               </Button>
               <Button
                 size="xs"
-                @click="downloadJson(clientRequest, `${requestId}.client.json`)"
+                :loading="clientDownloading"
+                @click="downloadClientCapture"
               >
                 <Download class="w-3.5 h-3.5" />下载客户端请求
               </Button>
@@ -597,6 +608,12 @@ async function downloadUpstream() {
               class="text-amber-700 text-xs"
             >
               正文不是有效 UTF-8，已用 Base64 无损保存。
+            </p>
+            <p
+              v-if="clientRequest.preview_truncated"
+              class="text-amber-700"
+            >
+              页面仅显示正文开头，下载可获取完整的已采集内容。
             </p>
             <pre class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all">{{ clientRequest.body ?? '（正文已省略）' }}</pre>
           </template>
@@ -687,6 +704,12 @@ async function downloadUpstream() {
                     : 'text-rose-300'
                 "
               >{{ upstream.response?.body || '（空）' }}</pre>
+              <p v-if="upstream.response?.body_complete">
+                此处显示响应样本，下载的快照包含完整响应（Base64）。
+              </p>
+              <p v-else-if="upstream.response?.body_capture_reason === 'size_limit'">
+                完整响应超过采集上限，快照仅保留响应样本。
+              </p>
             </div>
           </template>
         </details>
