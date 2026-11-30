@@ -1115,14 +1115,88 @@ def _normalize_system_instruction(
     )
 
 
+_GEMINI_TYPES = {"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"}
+_SCHEMA_SIZE_FIELDS = {
+    prefix + suffix
+    for prefix in ("min", "max")
+    for suffix in ("Items", "_items", "Length", "_length", "Properties", "_properties")
+}
+_SCHEMA_ROOT_FIELDS = {
+    str: {"ref", "title", "description", "format", "pattern"},
+    list: {
+        "anyOf",
+        "any_of",
+        "enum",
+        "required",
+        "propertyOrdering",
+        "property_ordering",
+    },
+    dict: {
+        "defs",
+        "items",
+        "properties",
+        "additionalProperties",
+        "additional_properties",
+    },
+    bool: {"nullable", "additionalProperties", "additional_properties"},
+    float: {"minimum", "maximum"},
+    int: {"minimum", "maximum"} | _SCHEMA_SIZE_FIELDS,
+}
+
+
+def _describes_native_return(schema: object) -> bool:
+    """Recognize a typed schema at its root without walking nested user data."""
+    if not isinstance(schema, dict):
+        return False
+    if (kind := schema.get("type")) is not None:
+        if not isinstance(kind, str) or len(kind) > len("TYPE_UNSPECIFIED"):
+            return False
+        kind = kind.upper()
+        if kind != "TYPE_UNSPECIFIED":
+            return kind in _GEMINI_TYPES
+    for key, value in schema.items():
+        if key in ("default", "example") and value is not None:
+            return True
+        if key in _SCHEMA_SIZE_FIELDS and isinstance(value, str):
+            if value.isascii() and value.isdecimal():
+                return True  # REST int64 spelling
+            continue
+        if key not in _SCHEMA_ROOT_FIELDS.get(type(value), ()):
+            continue
+        if isinstance(value, (list, dict, str)) and not value:
+            continue
+        if not isinstance(value, str) or not value.isspace():
+            return True
+    return False
+
+
+def _native_return_schema_field(decl: dict[str, object]) -> str | None:
+    # The codec prefers nested OpenAI declarations even on the native route.
+    name = decl.get("name")
+    if (
+        isinstance(decl.get("function"), dict)
+        or not isinstance(name, str)
+        or not name.strip()
+    ):
+        return None
+    if _describes_native_return(decl.get("response")):
+        return "response"
+    key = (
+        "responseJsonSchema" if "responseJsonSchema" in decl else "response_json_schema"
+    )
+    schema = decl.get(key)
+    # No known wire slot. {} and true are accept-all JSON Schemas, unlike false.
+    return key if schema is False or (isinstance(schema, dict) and schema) else None
+
+
 def _normalize_tools(
     req: GeminiGenerateContentRequest,
     model: str,
     defaults: ModelDefaults,
     *,
     native_schema: bool,
-) -> tuple[list[list[object]] | None, dict[str, str], list[object] | None]:
-    """tools → (候选工具容器列表, wire 名→原名还原表, toolConfig fcc wire)。
+) -> tuple[list[list[object]] | None, dict[str, str], list[object] | None, str | None]:
+    """Normalize tools and return the first unsupported native return-schema path.
 
     toolConfig 的语义处理（mode==NONE 置空 / allowedFunctionNames 过滤）
     合并自 _normalize_gemini_tool_config 的三元组返回值，本函数内完成：
@@ -1145,17 +1219,18 @@ def _normalize_tools(
         set(allowed_names) if allowed_names is not None and not is_mode_none else None
     )
     selected: dict[str, str] = {}
+    return_schema_path = None
     # wire 名 → 原名（仅超长截短过的声明）；生成链路据此在响应侧换回
     function_name_restore: dict[str, str] = {}
     if req.tools is not None:
         tools = []
         all_function_declarations: list[list[object]] = []
-        for tool in req.tools:
+        for ti, tool in enumerate(req.tools):
             builtin_tool_names: list[str] = []
             if tool.codeExecution is not None:
                 builtin_tool_names.append("code_execution")
             if tool.functionDeclarations:
-                for decl in tool.functionDeclarations:
+                for di, decl in enumerate(tool.functionDeclarations):
                     encoded = encode_function_declaration_to_wire(
                         decl, native_schema=native_schema
                     )
@@ -1174,6 +1249,15 @@ def _normalize_tools(
                         if wire_name != decl_name:
                             function_name_restore[wire_name] = decl_name
                     all_function_declarations.append(encoded)
+                    if (
+                        native_schema
+                        and not is_mode_none
+                        and return_schema_path is None
+                        and (key := _native_return_schema_field(decl))
+                    ):
+                        return_schema_path = (
+                            f"tools[{ti}].functionDeclarations[{di}].{key}"
+                        )
             builtin_tool_names.extend(
                 _extract_google_search_tool_names(
                     tool, is_image_model=defaults.is_image_model
@@ -1217,7 +1301,7 @@ def _normalize_tools(
         tools = injected if injected else None
 
     if is_mode_none:
-        return None, function_name_restore, None
+        return None, function_name_restore, None, None
     if allowed is not None and tool_config is not None:
         # Only original names of actual declarations can grant their wire alias.
         # Hashing arbitrary allowlist entries could authorize a different literal.
@@ -1226,7 +1310,7 @@ def _normalize_tools(
             fcc.append(list(selected))
         if req.tools and not tools:
             tools = None
-    return tools, function_name_restore, tool_config
+    return tools, function_name_restore, tool_config, return_schema_path
 
 
 def _normalize_generation_overrides(
@@ -1376,7 +1460,7 @@ def normalize_gemini_request(
     )
 
     model_defaults = resolve_model_defaults(model)
-    tools, function_name_restore, tool_config = _normalize_tools(
+    tools, function_name_restore, tool_config, return_schema_path = _normalize_tools(
         req, model, model_defaults, native_schema=native_schema
     )
     generation_config_overrides = _normalize_generation_overrides(
@@ -1384,18 +1468,26 @@ def normalize_gemini_request(
     )
     generation_config = req.generationConfig
 
+    safety_settings = (
+        _normalize_gemini_safety_settings(
+            req.safetySettings, drop_unsupported=model_defaults.drop_unsupported_params
+        )
+        if req.safetySettings is not None
+        else None
+    )
+    # All established content, tool, generation and safety checks take priority.
+    if return_schema_path is not None:
+        raise ValueError(
+            f"{return_schema_path}: this proxy cannot forward the function's return schema"
+        )
+
     return NormalizedGeminiRequest(
         model=model,
         contents=contents,
         system_instruction=system_instruction,
         tools=tools if tools is not None else None,
         tool_config=tool_config,
-        safety_settings=_normalize_gemini_safety_settings(
-            req.safetySettings,
-            drop_unsupported=model_defaults.drop_unsupported_params,
-        )
-        if req.safetySettings is not None
-        else None,
+        safety_settings=safety_settings,
         temperature=generation_config.temperature if generation_config else None,
         top_p=generation_config.topP if generation_config else None,
         top_k=generation_config.topK if generation_config else None,

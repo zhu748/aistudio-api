@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from aistudio_api.api.schemas import (
     GeminiCodeExecutionResult,
@@ -145,3 +145,6 @@ class GeminiModelResponse(BaseModel):
 
 class GeminiModelListResponse(BaseModel):
     models: list[GeminiModelResponse]
+    nextPageToken: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

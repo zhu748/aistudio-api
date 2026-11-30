@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -122,11 +124,11 @@ def _to_variant_model(
     )
 
 
-def _iter_listed_variants(
+def _variant_rows(
     discovered: Sequence[Mapping[str, object]],
     *,
     requested_id: str | None = None,
-) -> Iterator[GeminiModelResponse]:
+) -> Iterator[tuple[Mapping[str, object], bool]]:
     """为面板选中的模型生成流式 / 非流式两个抗截断变体条目。
 
      变体功能关闭时返回空；生图 / 视频 / 音频模型会被抗截断传输安全
@@ -153,7 +155,70 @@ def _iter_listed_variants(
             (BUFFER_VARIANT_SUFFIX, True),
         ):
             if requested_id is None or requested_id == clean_id + suffix:
-                yield _to_variant_model(item, buffered=buffered)
+                yield item, buffered
+
+
+def _iter_listed_variants(
+    discovered: Sequence[Mapping[str, object]], *, requested_id: str | None = None
+) -> Iterator[GeminiModelResponse]:
+    for item, buffered in _variant_rows(discovered, requested_id=requested_id):
+        yield _to_variant_model(item, buffered=buffered)
+
+
+def _paging(request: Request) -> tuple[int, int, str]:
+    raw = request.query_params.get("pageSize")
+    token = request.query_params.get("pageToken", "")
+    if raw is not None and not re.fullmatch(r"[0-9]+", raw):
+        raise HTTPException(400, "pageSize must be a nonnegative integer")
+    # Leading zeros and oversized integers need no unbounded integer conversion.
+    digits = (raw or "").lstrip("0")
+    size = min(int(digits or "0"), 1000) if len(digits) <= 4 else 1000
+    if not token:
+        return size, 0, ""
+    match = re.fullmatch(
+        r"v1[.]([1-9][0-9]{0,3})[.]([1-9][0-9]{0,18})[.]([0-9a-f]{32})", token
+    )
+    if not match or int(match[1]) != size:
+        raise HTTPException(400, "Invalid pageToken or mismatched pageSize")
+    return size, int(match[2]), match[3]
+
+
+def _page_models(
+    discovered: Sequence[Mapping[str, object]], size: int, offset: int, expected: str
+) -> GeminiModelListResponse:
+    # Only public row identity/order affects continuation, not mutable metadata.
+    digest = hashlib.blake2s(digest_size=16)
+    page: list[tuple[Mapping[str, object], bool | None]] = []
+    count = 0
+
+    def visit(item: Mapping[str, object], buffered: bool | None) -> None:
+        nonlocal count
+        name = str(item.get("id") or item.get("name") or "").removeprefix("models/")
+        encoded = name.encode("utf-8")
+        digest.update(b"B" if buffered is None else b"N" if buffered else b"S")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+        if offset <= count < offset + size:
+            page.append((item, buffered))
+        count += 1
+
+    for item in discovered:
+        visit(item, None)
+    for item, buffered in _variant_rows(discovered):
+        visit(item, buffered)
+    fingerprint = digest.hexdigest()
+    if expected and (expected != fingerprint or offset >= count or offset % size):
+        raise HTTPException(400, "Catalog or pageToken changed; restart pagination")
+    end = offset + len(page)
+    return GeminiModelListResponse(
+        models=[
+            _to_gemini_model(row)
+            if kind is None
+            else _to_variant_model(row, buffered=kind)
+            for row, kind in page
+        ],
+        nextPageToken=f"v1.{size}.{end}.{fingerprint}" if end < count else None,
+    )
 
 
 @router.get("/v1beta/models", response_model=GeminiModelListResponse)
@@ -183,12 +248,15 @@ async def list_models(
                     "type": "permission_denied",
                 },
             )
+    size, offset, expected = (0, 0, "") if force_refresh else _paging(request)
     session = runtime_state.client.session if runtime_state.client else None
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     discovered = await model_discovery.get_models(
         session=session, force_refresh=bool(force_refresh)
     )
+    if size:
+        return _page_models(discovered, size, offset, expected)
     models = [_to_gemini_model(item) for item in discovered]
     models.extend(_iter_listed_variants(discovered))
     logger.debug("返回模型列表: count=%d, force_refresh=%s", len(models), force_refresh)
