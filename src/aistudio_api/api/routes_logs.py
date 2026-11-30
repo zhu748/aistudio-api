@@ -189,11 +189,10 @@ async def stream_runtime_logs(
     from collections.abc import AsyncIterator
 
     from aistudio_api.infrastructure.utils.logger import (
+        LogStreamSubscription,
         get_log_buffer_stats,
-        get_recent_logs,
         matches_log_entry,
-        subscribe_log_entries,
-        unsubscribe_log_entries,
+        select_recent_logs,
     )
 
     clean_level_value = clean_level(level)
@@ -203,8 +202,9 @@ async def stream_runtime_logs(
         data = _json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         return f"event: {event}\ndata: {data}\n\n"
 
-    def _snapshot() -> tuple[list[dict[str, object]], str]:
-        snapshot = get_recent_logs(
+    def _snapshot(subscription: LogStreamSubscription) -> str:
+        snapshot = select_recent_logs(
+            subscription.take_snapshot(),
             min_level=clean_level_value,
             limit=clean_limit_value,
             order="asc",
@@ -214,7 +214,7 @@ async def stream_runtime_logs(
             account_id=account_id,
             search=search,
         )
-        return snapshot, _sse("snapshot", {"count": len(snapshot), "logs": snapshot})
+        return _sse("snapshot", {"count": len(snapshot), "logs": snapshot})
 
     async def _event_stream() -> AsyncIterator[str]:
         mailbox = _LogMailbox()
@@ -234,7 +234,7 @@ async def stream_runtime_logs(
 
             mailbox.put(entry)
 
-        handle = subscribe_log_entries(_on_entry)
+        subscription = LogStreamSubscription(_on_entry)
         pushed = 0
         t_start = time.perf_counter()
         client_ip = request.client.host if request.client else "unknown"
@@ -254,15 +254,9 @@ async def stream_runtime_logs(
                 },
             )
             # 2) 历史快照：在订阅之后读取，保证快照与增量流无缝衔接
-            snapshot, encoded = await asyncio.to_thread(_snapshot)
-            yield encoded
-            del encoded
-            # 3) 先排空订阅瞬间积压的增量（跳过已包含在快照中的条目，按对象身份去重）
-            snapshot_ids = {id(entry) for entry in snapshot}
-            backlog = deque(
-                entry for entry in mailbox.drain() if id(entry) not in snapshot_ids
-            )
-            del snapshot, snapshot_ids
+            yield await asyncio.to_thread(_snapshot, subscription)
+            # 3) 快照复制后写入并在发送快照期间积压的增量，按邮箱顺序推送。
+            backlog = mailbox.drain()
             while backlog:
                 yield _sse("log", backlog.popleft())
                 pushed += 1
@@ -290,7 +284,7 @@ async def stream_runtime_logs(
                 pushed += 1
         finally:
             mailbox.close()
-            unsubscribe_log_entries(handle)
+            subscription.close()
             logger.info(
                 "面板实时日志流已断开: 客户端=%s, 推送条数=%d, 持续=%.1fs",
                 client_ip,

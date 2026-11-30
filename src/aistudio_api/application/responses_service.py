@@ -411,6 +411,56 @@ def _responses_gemini_tools(
     return _openai_tools_to_gemini(tools), _openai_tool_choice_to_config(choice)
 
 
+def _direct_namespace_function(member: object) -> bool:
+    """Recognize an immediate local function, without validating its schema."""
+    if not isinstance(member, dict) or member.get("type") != "function":
+        return False
+    name = _as_str(member.get("name"))
+    if (
+        not name
+        or name.isspace()
+        or member.get("defer_loading", False) is not False
+        or not isinstance(member.get("async", False), bool)
+        or not isinstance(member.get("strict"), bool | None)
+        or not isinstance(member.get("description"), str | None)
+        or not isinstance(member.get("parameters"), dict | None)
+        or not isinstance(member.get("output_schema"), dict | None)
+    ):
+        return False
+    callers = member.get("allowed_callers")
+    return callers is None or (
+        isinstance(callers, list)
+        and "direct" in callers
+        and all(c in ("direct", "programmatic") for c in callers)
+    )
+
+
+def _namespace_tool_error(req: OpenAIResponsesRequest) -> str | None:
+    # A bare forced name or allowlist is not evidence that a qualified function
+    # was selected. Check only an unrestricted catalog, never replayed items.
+    if not req.tools or req.tool_choice not in (None, "auto", "required"):
+        return None
+    for ti, tool in enumerate(req.tools):
+        if tool.get("type") != "namespace":
+            continue
+        name = _as_str(tool.get("name"))
+        members = tool.get("tools")
+        if (
+            not name
+            or name.isspace()
+            or not isinstance(tool.get("description"), str)
+            or not isinstance(members, list)
+        ):
+            continue
+        for mi, member in enumerate(members):
+            if _direct_namespace_function(member):
+                return (
+                    f"tools[{ti}].tools[{mi}]: namespaced function tools are not supported; "
+                    "use distinct top-level functions if your client can dispatch them"
+                )
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class ResponsesToolMetadata:
     """Public function catalog and effective choice, not a wire-name or execution policy."""
@@ -741,6 +791,10 @@ async def responses_to_gemini_request(
             generation_config, fmt.get("type"), fmt
         ),
     )
+    # Preserve downstream malformed-input errors and their HTTP/SSE lifecycle.
+    # Retain only a path, never the namespace or its members in the wire request.
+    if error := _namespace_tool_error(req):
+        gemini_req._responses_tool_error = error
     return gemini_req, resolved_model
 
 

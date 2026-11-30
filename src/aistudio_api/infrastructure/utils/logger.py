@@ -58,6 +58,8 @@ _log_ring: deque[dict[str, object]] = deque(maxlen=_LOG_RING_CAPACITY)
 # daemon 线程等），而面板查询/SSE 快照在事件循环线程读取。deque 在迭代
 # 期间被其他线程 append 会抛 RuntimeError，必须用锁串行化读写。
 _log_ring_lock = threading.Lock()
+# Append order, including entries since evicted or cleared. Never reset on clear.
+_log_append_seq = 0
 
 
 class RingBufferHandler(logging.Handler):
@@ -101,12 +103,7 @@ class RingBufferHandler(logging.Handler):
             sig_meta = getattr(record, "sig_meta", None)
             if isinstance(sig_meta, dict):
                 entry["sig_meta"] = sig_meta
-            with _log_ring_lock:
-                _log_ring.append(entry)
-            # 同步广播给实时订阅者（面板 SSE 日志流），与环形缓冲共享同一对象。
-            # 放在锁外：订阅回调只做 call_soon_threadsafe 入队，但为避免任何
-            # 潜在的慢回调阻塞日志主链路，不与缓冲写入互斥。
-            _publish_log_entry(entry)
+            _append_log_entry(entry)
         except Exception:
             self.handleError(record)
 
@@ -142,6 +139,32 @@ def get_recent_logs(
     # "deque mutated during iteration" RuntimeError
     with _log_ring_lock:
         snapshot = list(_log_ring)
+    return select_recent_logs(
+        snapshot,
+        min_level=min_level,
+        limit=limit,
+        search=search,
+        order=order,
+        category=category,
+        request_id=request_id,
+        model=model,
+        account_id=account_id,
+    )
+
+
+def select_recent_logs(
+    snapshot: list[dict[str, object]],
+    *,
+    min_level: str,
+    limit: int,
+    search: str | None,
+    order: str,
+    category: str,
+    request_id: str,
+    model: str,
+    account_id: str,
+) -> list[dict[str, object]]:
+    """Select a window from a ring copy without holding the producer lock."""
     # 面板请求传入正整数：从最新条目起筛选，收满就不再检查更早的日志。
     bounded = type(limit) is int and limit > 0
     matched: list[dict[str, object]] = []
@@ -223,7 +246,8 @@ def get_log_buffer_stats() -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 _LogSubscriber = Callable[[dict[str, object]], None]
-_log_subscribers: dict[int, _LogSubscriber] = {}
+_AppendSubscriber = Callable[[int, dict[str, object]], None]
+_log_subscribers: dict[int, _AppendSubscriber] = {}
 _log_subscriber_lock = threading.Lock()
 _log_subscriber_seq = 0
 
@@ -234,6 +258,10 @@ def subscribe_log_entries(callback: _LogSubscriber) -> int:
     回调会在产生日志的线程中被同步调用，订阅方需自行保证线程安全
     （例如通过 ``loop.call_soon_threadsafe`` 把条目投递到自己的事件循环）。
     """
+    return _subscribe_log_appends(lambda _seq, entry: callback(entry))
+
+
+def _subscribe_log_appends(callback: _AppendSubscriber) -> int:
     global _log_subscriber_seq
     with _log_subscriber_lock:
         _log_subscriber_seq += 1
@@ -254,8 +282,40 @@ def get_log_subscriber_count() -> int:
         return len(_log_subscribers)
 
 
-def _publish_log_entry(entry: dict[str, object]) -> None:
-    """把新日志条目广播给所有订阅者；订阅方异常绝不影响日志主链路。"""
+class LogStreamSubscription:
+    """Deliver only appends after this subscription's snapshot, even if callbacks lag."""
+
+    def __init__(self, callback: _LogSubscriber) -> None:
+        self._watermark: int | None = None
+
+        def forward(seq: int, entry: dict[str, object]) -> None:
+            watermark = self._watermark
+            if watermark is not None and seq > watermark:
+                callback(entry)
+
+        self._handle = _subscribe_log_appends(forward)
+
+    def take_snapshot(self) -> list[dict[str, object]]:
+        with _log_ring_lock:
+            if self._watermark is not None:
+                raise RuntimeError("log stream snapshot already taken")
+            snapshot = list(_log_ring)
+            # Set before the next append can acquire the lock. Earlier appends
+            # belong exclusively to history, even if not in the visible window.
+            self._watermark = _log_append_seq
+            return snapshot
+
+    def close(self) -> None:
+        unsubscribe_log_entries(self._handle)
+
+
+def _append_log_entry(entry: dict[str, object]) -> None:
+    """Stamp the append under the ring lock, then broadcast outside it."""
+    global _log_append_seq
+    with _log_ring_lock:
+        _log_ring.append(entry)
+        _log_append_seq += 1
+        seq = _log_append_seq
     if not _log_subscribers:
         return
     with _log_subscriber_lock:
@@ -263,7 +323,7 @@ def _publish_log_entry(entry: dict[str, object]) -> None:
     for callback in callbacks:
         with contextlib.suppress(Exception):
             # 订阅方异常绝不影响日志主链路，也不影响其他订阅者
-            callback(entry)
+            callback(seq, entry)
 
 
 def passes_min_level(level_name: str, min_level: str = "INFO") -> bool:

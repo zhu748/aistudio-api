@@ -1500,8 +1500,8 @@ def normalize_gemini_request(
         else None
     )
     # All established content, tool, generation and safety checks take priority.
-    if tool_error is not None:
-        raise ValueError(tool_error)
+    if (error := tool_error or req._responses_tool_error) is not None:
+        raise ValueError(error)
 
     return NormalizedGeminiRequest(
         model=model,

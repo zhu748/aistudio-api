@@ -273,6 +273,9 @@ class GeminiSafetySetting(BaseModel):
 
 
 class GeminiGenerateContentRequest(BaseModel):
+    # Local translation diagnostic, never a native input or a serialized field.
+    _responses_tool_error: str | None = PrivateAttr(default=None)
+
     contents: list[GeminiContent]
     systemInstruction: GeminiContent | None = Field(
         default=None,

@@ -144,15 +144,13 @@ def test_get_recent_logs_is_thread_safe_under_concurrent_appends():
     """
     import threading
 
-    from aistudio_api.infrastructure.utils.logger import _log_ring
-
     stop = threading.Event()
 
     def _hammer() -> None:
         i = 0
         while not stop.is_set():
             # 模拟真实 RingBufferHandler 条目结构，避免污染快照字段断言
-            _log_ring.append(
+            log_store._append_log_entry(
                 {
                     "ts": "2026-01-01 00:00:00",
                     "ts_ms": i,
@@ -264,14 +262,7 @@ async def test_stream_level_filter_blocks_lower_levels():
         test_log.info("不应推送 %s", info_marker)
         test_log.warning("应当推送 %s", warn_marker)
 
-        # 标记日志有两条合法到达通道：ready 之后、生成器恢复执行之前写入
-        # 的日志会同时进入历史快照（snapshot 事件，对象身份去重后不再作为
-        # log 事件重发）与订阅队列，实际走哪条取决于事件循环调度顺序——
-        # Python 3.11 的 wait_for 会把 __anext__ 包成 Task，订阅回调
-        # call_soon_threadsafe 先执行，快照读取时标记已在环形缓冲中；
-        # 3.12+ 则内联 await，快照先读、随后经 queue.get() 以 log 事件
-        # 送达。增量通道本身由
-        # test_stream_protocol_ready_snapshot_live_and_cleanup 单独覆盖。
+        # 级别过滤对历史快照与实时增量都生效。
         for _ in range(20):
             event, payload = await _next_event(agen)
             collected.append(str(payload))
@@ -315,15 +306,14 @@ async def test_stream_releases_evicted_entries_after_delivery(monkeypatch):
     def record(message: str) -> dict[str, object]:
         return {"category": "model", "level": "INFO", "message": message}
 
-    def add(key: str, message: str, *, publish: bool = True) -> None:
+    def add(key: str, message: str) -> None:
         entry = Entry(record(message))
         refs[key] = weakref.ref(entry)
-        ring.append(entry)
-        if publish:
-            log_store._publish_log_entry(entry)
+        log_store._append_log_entry(entry)
 
     def evict() -> None:
-        ring.extend({"category": "system"} for _ in range(4))
+        for _ in range(4):
+            log_store._append_log_entry({"category": "system"})
 
     def retained() -> set[str]:
         gc.collect()
@@ -363,8 +353,7 @@ async def test_stream_releases_evicted_entries_after_delivery(monkeypatch):
             assert body == frame(
                 event, {"count": 2, "logs": [record("history"), record("same")]}
             )
-            # The queued overlap is the *same object* as a snapshot item; the
-            # first backlog item has the same fields but must still be sent.
+            # The first live item has the same fields as a snapshot item.
             add("first", "same")
             add("second", "second")
             add("third", "third")
@@ -384,7 +373,7 @@ async def test_stream_releases_evicted_entries_after_delivery(monkeypatch):
         await asyncio.sleep(0)
 
     baseline = get_log_subscriber_count()
-    add("history", "history", publish=False)
+    add("history", "history")
     response = await stream_runtime_logs(Request(_make_stream_request().scope, receive))
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
         group.create_task(response.stream_response(send))
@@ -395,6 +384,6 @@ async def test_stream_releases_evicted_entries_after_delivery(monkeypatch):
 
     assert get_log_subscriber_count() == baseline
     assert seen == ["ready", "snapshot", "same", "second", "third", "live", "fresh"]
-    assert held["snapshot"] == {"history", "overlap", "first", "second", "third"}
+    assert held["snapshot"] == {"first", "second", "third"}
     assert {"third"} <= held["second"] <= {"second", "third"}
     assert held["idle"] == set()
