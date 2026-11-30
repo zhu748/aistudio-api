@@ -33,7 +33,6 @@ from aistudio_api.api.schemas import (
     GeminiContent,
     GeminiFunctionResponse,
     GeminiGenerateContentRequest,
-    GeminiGenerationConfig,
     GeminiInlineData,
     GeminiPart,
     GeminiTool,
@@ -43,6 +42,7 @@ from aistudio_api.application.chat_service import _normalize_gemini_tool_config
 from aistudio_api.application.compat_openai import (
     _history_refusal,
     _openai_history_call,
+    _openai_response_format_to_config,
 )
 from aistudio_api.application.compat_result_owners import index_call_name, result_part
 from aistudio_api.application.compat_service import (
@@ -74,7 +74,9 @@ from aistudio_api.application.compat_shared import (
 from aistudio_api.application.media_session import has_remote_media, media_session
 from aistudio_api.application.responses_delivery import (
     PartStage,
+    ResponsesFailure,
     ResponsesStreamDelivery,
+    ResponsesTimeoutFrames,
 )
 from aistudio_api.application.stream_utils import part_payload_signature
 from aistudio_api.domain.errors import RequestMemoryLimitExceeded
@@ -91,7 +93,9 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("compat.responses")
 _STANDARD_BASE64 = re.compile(r"[A-Za-z0-9+/]++={0,2}")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _UNFINISHED_TOOL_ITEM_STATUSES = ("incomplete", "in_progress")
+_MAX_INSTRUCTION_RECEIPT_BYTES = 16_384
 
 # Responses reasoning.effort → Gemini reasoningEffort：统一走
 # normalize_reasoning_effort_word（与 chat completions 侧同一套词表，
@@ -132,6 +136,42 @@ def _item_id(prefix: str) -> str:
 
 def _call_id() -> str:
     return f"call_{secrets.token_hex(12)}"
+
+
+def responses_instruction_receipt(req: OpenAIResponsesRequest) -> str | None:
+    """Return only bounded, explicitly supplied top-level text, never a merged prompt."""
+    value = req.instructions
+    if (
+        "instructions" not in req.model_fields_set
+        or not isinstance(value, str)
+        or not 0 < len(value) <= _MAX_INSTRUCTION_RECEIPT_BYTES
+    ):
+        return None
+    # The character check bounds this temporary even for oversized UTF-8 input.
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+    return value if size <= _MAX_INSTRUCTION_RECEIPT_BYTES else None
+
+
+def copy_responses_metadata(value: dict[str, object] | None) -> dict[str, str] | None:
+    """Copy only a complete, bounded tag set for this request's Response objects."""
+    if not value or len(value) > 16:
+        return None
+    tags: dict[str, str] = {}
+    for key, tag in value.items():
+        # Lengths are in characters. A lone surrogate cannot be sent as UTF-8.
+        if (
+            len(key) > 64
+            or not isinstance(tag, str)
+            or len(tag) > 512
+            or _SURROGATE.search(key)
+            or _SURROGATE.search(tag)
+        ):
+            return None
+        tags[key] = tag
+    return tags
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +525,19 @@ def preflight_responses_input(
                     "send the full uncompressed history, or provide a plain-text recap "
                     "if you accept the loss of detail"
                 )
+        elif (
+            item_type == "file_search_call"
+            and item.get("status") == "completed"
+            and isinstance(results := item.get("results"), list)
+        ):
+            for result_index, result in enumerate(results):
+                text = _as_str(_as_dict(result).get("text"))
+                if text and not text.isspace():
+                    raise ValueError(
+                        f"input[{index}].results[{result_index}].text (file_search_call) is not supported; "
+                        "replace the file_search_call item with the retrieved passages you need "
+                        "in a user message using input_text"
+                    )
         if item_type in ("custom_tool_call", "custom_tool_call_output"):
             raise ValueError(
                 f"input[{index}].type ({item_type}) is not supported; "
@@ -670,16 +723,7 @@ async def responses_to_gemini_request(
             # OpenRouter 扩展：reasoning.exclude=true 表示不回传思维链。
             # 上游无法关闭思考输出透传，忽略之（记录便于排查）。
             logger.debug("忽略 reasoning.exclude（上游不支持关闭思考回传）")
-    if req.text is not None:
-        fmt = _as_dict(req.text.get("format"))
-        fmt_type = fmt.get("type")
-        if fmt_type == "json_object":
-            generation_config["responseMimeType"] = "application/json"
-        elif fmt_type == "json_schema":
-            generation_config["responseMimeType"] = "application/json"
-            schema = _as_dict(fmt.get("schema"))
-            if schema:
-                generation_config["responseSchema"] = schema
+    fmt = _as_dict(req.text.get("format")) if req.text else {}
 
     tools, tool_config = _responses_gemini_tools(req.tools, req.tool_choice)
     gemini_req = GeminiGenerateContentRequest(
@@ -693,10 +737,8 @@ async def responses_to_gemini_request(
         ),
         tools=tools,
         toolConfig=tool_config,
-        generationConfig=(
-            GeminiGenerationConfig.model_validate(generation_config)
-            if generation_config
-            else None
+        generationConfig=_openai_response_format_to_config(
+            generation_config, fmt.get("type"), fmt
         ),
     )
     return gemini_req, resolved_model
@@ -778,9 +820,11 @@ class _ResponsesOutputBuilder:
                 self._append("message", text)
         inline = getattr(part, "inlineData", None)
         if inline is not None:
-            self._append(
-                "message", f"\n\n![image](data:{inline.mimeType};base64,{inline.data})"
-            )
+            # Format before changing items, but keep the payload separate until _flush.
+            prefix = f"\n\n![image](data:{inline.mimeType};base64,"
+            data = f"{inline.data}"
+            self._append("message", prefix)
+            self._buffer.extend((data, ")"))
         if code := _code_text(
             getattr(part, "executableCode", None),
             getattr(part, "codeExecutionResult", None),
@@ -847,6 +891,8 @@ def _base_response(
     incomplete_reason: str | None = None,
     created_at: int | None = None,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> dict[str, object]:
     # tools / tool_choice / parallel_tool_calls 为 openai-python 类型模型
     # 必填字段：流式宽松构造不报错，但 model_validate 严格校验的客户端
@@ -862,6 +908,10 @@ def _base_response(
         "tool_choice": tool_metadata.choice if tool_metadata is not None else "auto",
         "tools": tool_metadata.tools if tool_metadata is not None else [],
     }
+    if metadata is not None:
+        payload["metadata"] = metadata
+    if instruction_receipt is not None:
+        payload["instructions"] = instruction_receipt
     if incomplete_reason is not None:
         payload["incomplete_details"] = {"reason": incomplete_reason}
     if usage is not None:
@@ -900,6 +950,8 @@ def build_responses_object(
     *,
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> dict[str, object]:
     """Gemini 完整响应 → Responses ``response`` 对象（非流式）。"""
     finish_reason_raw: str | None = None
@@ -928,6 +980,8 @@ def build_responses_object(
         usage=usage,
         incomplete_reason=incomplete_reason,
         tool_metadata=tool_metadata,
+        metadata=metadata,
+        instruction_receipt=instruction_receipt,
     )
 
 
@@ -947,11 +1001,15 @@ class _ResponsesStreamEmitter:
         *,
         include_encrypted_reasoning: bool = False,
         tool_metadata: ResponsesToolMetadata | None = None,
+        metadata: dict[str, str] | None = None,
+        instruction_receipt: str | None = None,
     ) -> None:
         self.response_id = response_id
         self.requested_model = requested_model
         self.delivery = delivery
         self.tool_metadata = tool_metadata
+        self.metadata = metadata
+        self.instruction_receipt = instruction_receipt
         self.include_encrypted_reasoning = include_encrypted_reasoning
         self.created_at = int(time.time())
         self.seq = -1  # 首事件自增后为 0，与 SDK 从 0 递增一致
@@ -1008,6 +1066,8 @@ class _ResponsesStreamEmitter:
             incomplete_reason=incomplete_reason,
             created_at=self.created_at,
             tool_metadata=self.tool_metadata,
+            metadata=self.metadata,
+            instruction_receipt=self.instruction_receipt,
         )
 
     def created(self) -> str:
@@ -1388,18 +1448,23 @@ class _ResponsesStreamEmitter:
                 break
         return "".join(prefix)
 
-    def timeout_error(self, message: str) -> list[str]:
+    def timeout_error(self, message: str) -> list[str] | ResponsesTimeoutFrames:
         sent = self.delivery
         if sent is None:
             return list(self.error(message, code=504))
         if not sent.begin_failure():
             return []
         emitter = _ResponsesStreamEmitter(
-            self.response_id, self.requested_model, tool_metadata=self.tool_metadata
+            self.response_id,
+            self.requested_model,
+            tool_metadata=self.tool_metadata,
+            metadata=self.metadata.copy() if self.metadata is not None else None,
+            instruction_receipt=self.instruction_receipt,
         )
         emitter.created_at = self.created_at
         emitter.seq = sent.sequence
-        chunks = [emitter.created()] if sent.sequence == -1 else []
+        close: Iterator[str] = iter(())
+        partial_call: dict[str, object] | None = None
         # Items are opened serially and in output_index order. Already closed
         # snapshots are immutable; only the final accepted item may be partial.
         index = sent.output_index
@@ -1410,34 +1475,39 @@ class _ResponsesStreamEmitter:
             if item["type"] == "function_call":
                 # No synthetic arguments.done: an unfinished call is not an
                 # instruction to execute, even if the producer knew more.
-                partial = {
+                partial_call = {
                     **item,
                     "status": "incomplete",
                     "arguments": _as_str(item["arguments"])[: sent.characters],
                 }
-                partial.pop("extra_content", None)
-                emitter.item_order[-1] = partial
-                chunks.append(
-                    emitter.sse(
-                        "response.output_item.done",
-                        {"output_index": index, "item": partial},
-                    )
-                )
+                partial_call.pop("extra_content", None)
+                emitter.item_order[-1] = partial_call
             else:
                 text = self._delivered_text(item, sent.characters)
                 stage = sent.part_stage()
+                # The producer may already have closed this item with unseen
+                # text. The close iterator below fills this slot from our prefix.
+                emitter.item_order[-1] = {}
                 if item["type"] == "reasoning":
                     emitter.reasoning_item_id, emitter.reasoning_index = item_id, index
-                    chunks.extend(
-                        emitter._close_reasoning(text, "incomplete", stage=stage)
-                    )
+                    close = emitter._close_reasoning(text, "incomplete", stage=stage)
                 else:
                     emitter.message_item_id, emitter.message_index = item_id, index
-                    chunks.extend(
-                        emitter._close_message(text, "incomplete", stage=stage)
-                    )
-        chunks.append(emitter._failed(message, 504))
-        return chunks
+                    close = emitter._close_message(text, "incomplete", stage=stage)
+
+        # Claim and snapshot synchronously, but don't encode even the first
+        # frame until requested. No producer, cursor or unaccepted tail is needed.
+        def prefix() -> Iterator[str]:
+            if emitter.seq == -1:
+                yield emitter.created()
+            if partial_call is not None:
+                yield emitter.sse(
+                    "response.output_item.done",
+                    {"output_index": index, "item": partial_call},
+                )
+            yield from close
+
+        return ResponsesTimeoutFrames(prefix(), lambda: emitter._failed(message, 504))
 
     def finish(self) -> Iterator[str]:
         """收束全部打开的 item 并下发终结事件。"""
@@ -1471,13 +1541,20 @@ def build_responses_preparation_failure(
     code: int,
     message: str,
     *,
-    register_failure: Callable[[Callable[[str], list[str]]], None],
+    register_failure: Callable[[ResponsesFailure], None],
     delivery: ResponsesStreamDelivery | None,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> list[str]:
     """Open and fail a Responses stream whose HTTP headers are already sent."""
     emitter = _ResponsesStreamEmitter(
-        _response_id(), requested_model, delivery, tool_metadata=tool_metadata
+        _response_id(),
+        requested_model,
+        delivery,
+        tool_metadata=tool_metadata,
+        metadata=metadata,
+        instruction_receipt=instruction_receipt,
     )
     register_failure(emitter.timeout_error)
     return [emitter.created(), *emitter.error(message, code)]
@@ -1487,10 +1564,12 @@ async def responses_stream_adapter(
     source: AsyncIterable[object],
     *,
     requested_model: str,
-    register_failure: Callable[[Callable[[str], list[str]]], None] | None = None,
+    register_failure: Callable[[ResponsesFailure], None] | None = None,
     delivery: ResponsesStreamDelivery | None = None,
     include_encrypted_reasoning: bool = False,
     tool_metadata: ResponsesToolMetadata | None = None,
+    metadata: dict[str, str] | None = None,
+    instruction_receipt: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Gemini SSE → OpenAI Responses 语义事件流。"""
     response_id = _response_id()
@@ -1500,6 +1579,8 @@ async def responses_stream_adapter(
         delivery,
         include_encrypted_reasoning=include_encrypted_reasoning,
         tool_metadata=tool_metadata,
+        metadata=metadata,
+        instruction_receipt=instruction_receipt,
     )
     async with _stream_adapter_lifecycle(
         source, emitter.timeout_error, register_failure
@@ -1520,6 +1601,7 @@ async def responses_stream_adapter(
                     message = _as_str(error_obj.get("message")) or "Upstream error"
                     for event in emitter.error(message, code):
                         yield event
+                        del event
                     return
                 candidate = _frame_candidate(frame)
                 finish = _as_str(candidate.get("finishReason"))
@@ -1550,6 +1632,9 @@ async def responses_stream_adapter(
                             )
                         for event in emitter.boundary("function_call"):
                             yield event
+                            # The sender consumed this string; its bytes may
+                            # still be in flight when the next close is encoded.
+                            del event
                         for event in emitter.function_call(
                             call_id,
                             name,
@@ -1574,6 +1659,7 @@ async def responses_stream_adapter(
                         if data:
                             for event in emitter.boundary("message"):
                                 yield event
+                                del event
                             for event in emitter.text_delta(
                                 f"\n\n![image](data:{mime};base64,{data})"
                             ):
@@ -1596,6 +1682,7 @@ async def responses_stream_adapter(
                                     )
                                 for event in emitter.boundary("reasoning", signature):
                                     yield event
+                                    del event
                                 for event in emitter.reasoning_delta(text):
                                     yield event
                             elif (
@@ -1615,6 +1702,7 @@ async def responses_stream_adapter(
                                 )
                             for event in emitter.boundary("message"):
                                 yield event
+                                del event
                             for event in emitter.text_delta(text):
                                 yield event
                         elif raw_sig and (trace := get_signature_trace()) is not None:
@@ -1630,10 +1718,14 @@ async def responses_stream_adapter(
                             signature=raw_sig,
                             reason=reason,
                         )
+                # Retain the output snapshot, not its last sent SSE encoding,
+                # while waiting for the next source frame.
+                event = None
         except RequestMemoryLimitExceeded as exc:
             record_result("error", error=exc.message)
             for event in emitter.error(exc.message, exc.status):
                 yield event
+                del event
             return
         except Exception as exc:
             logger.warning("Responses 流式转换异常: %s", exc)
@@ -1642,9 +1734,12 @@ async def responses_stream_adapter(
             )
             for event in emitter.error(f"{type(exc).__name__}: {exc}"):
                 yield event
+                del event
             return
         for event in emitter.finish():
             yield event
+            # The next close event may serialize the entire output again.
+            del event
         if (trace := get_signature_trace()) is not None:
             trace.emit_inbound_log()
 
@@ -1653,7 +1748,9 @@ __all__ = [
     "ResponsesToolMetadata",
     "build_responses_object",
     "build_responses_preparation_failure",
+    "copy_responses_metadata",
     "preflight_responses_input",
+    "responses_instruction_receipt",
     "responses_stream_adapter",
     "responses_to_gemini_request",
 ]

@@ -104,6 +104,7 @@ async def test_document_recognition_leaves_other_sources_unchanged(monkeypatch):
     assert [p.text for p in request.systemInstruction.parts] == ["Instructions"]
     assert [p.text for p in request.contents[0].parts] == ["History"]
     assert [p.model_dump(exclude_none=True) for p in request.contents[1].parts] == [
+        {"text": "nested blocks"},
         {"text": "stub PDF"},
         {"text": "User document"},
         {"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0="}},

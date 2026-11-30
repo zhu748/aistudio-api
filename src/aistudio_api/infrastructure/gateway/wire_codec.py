@@ -29,11 +29,13 @@ from .wire_spec import (
     TopLevelIndex,
 )
 from .wire_types import (
+    CODE_RESULT_OUTCOMES,
     AistudioContent,
     AistudioGenerationConfig,
     AistudioPart,
     AistudioRequest,
     ThinkingLevel,
+    status_only_code_outcome,
 )
 
 TOOLS_TEMPLATES: dict[str, list[object]] = {
@@ -586,33 +588,30 @@ class AistudioWireCodec:
                     lang_str,
                     str(parsed.executable_code[1]),
                 )
-            if (
-                isinstance(parsed.code_execution_result, str)
-                and parsed.code_execution_result
-            ):
-                part.code_execution_result = (
-                    "OUTCOME_OK",
-                    parsed.code_execution_result,
-                )
-            elif (
-                isinstance(parsed.code_execution_result, list)
-                and len(parsed.code_execution_result) > 1
-            ):
-                outcomes = {
-                    1: "OUTCOME_OK",
-                    2: "OUTCOME_FAILED",
-                    3: "OUTCOME_DEADLINE_EXCEEDED",
-                }
-                raw_outcome = parsed.code_execution_result[0]
-                outcome_str = (
-                    outcomes.get(raw_outcome, str(raw_outcome))
-                    if isinstance(raw_outcome, int)
-                    else str(raw_outcome)
-                )
-                part.code_execution_result = (
-                    outcome_str,
-                    str(parsed.code_execution_result[1]),
-                )
+                if len(parsed.executable_code) > 2 and isinstance(
+                    record_id := parsed.executable_code[2], str
+                ):
+                    part.executable_code_id = record_id or None
+            result = parsed.code_execution_result
+            if isinstance(result, str) and result:
+                part.code_execution_result = ("OUTCOME_OK", result)
+            elif isinstance(result, list) and result:
+                status = status_only_code_outcome(result)
+                if status is not None:
+                    part.code_execution_result = (status, None)
+                elif len(result) > 1:
+                    raw_outcome = result[0]
+                    outcome_str = (
+                        CODE_RESULT_OUTCOMES.get(raw_outcome, str(raw_outcome))
+                        if isinstance(raw_outcome, int)
+                        else str(raw_outcome)
+                    )
+                    part.code_execution_result = (outcome_str, str(result[1]))
+                if len(result) > 2 and isinstance(record_id := result[2], str):
+                    part.code_execution_result_id = record_id or None
+                if status is not None and len(result) == 2:
+                    # A padded [status, null] is re-encoded as [status].
+                    part.thought_signature = None
 
         # Text and structural payloads occupy independent slots. Preserve the
         # absence of a text slot as well as an explicitly empty signature part.

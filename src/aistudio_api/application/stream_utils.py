@@ -85,7 +85,7 @@ class SSEEventBuffer:
 
 
 class StopSequenceBuffer:
-    """Keep only a suffix which could become a stop sequence in the next frame."""
+    """Stop at the first completion; retain only a possibly matching suffix."""
 
     def __init__(self, sequences: list[str] | None) -> None:
         self.sequences = [value for value in sequences or [] if value]
@@ -109,17 +109,19 @@ class StopSequenceBuffer:
         if self.hit is not None:
             return ""
         text = self.pending + text
-        matches: list[tuple[int, str]] = []
+        best: tuple[int, int] | None = None
         for value in self.sequences:
-            # 单次 find：原先 ``if value in text`` + ``text.find(value)``
-            # 对同一序列做两次 C 级扫描，序列数多时每帧翻倍浪费。
-            index = text.find(value)
-            if index >= 0:
-                matches.append((index, value))
-        if matches:
-            index, self.hit = min(matches, key=lambda match: match[0])
+            start = text.find(value)
+            if start >= 0:
+                # The first completion must win even inside a single frame.
+                # Compare exclusive end, then start. An exact tie keeps the
+                # first declaration.
+                position = (start + len(value), start)
+                if best is None or position < best:
+                    best, self.hit = position, value
+        if best is not None:
             self.pending = ""
-            return text[:index]
+            return text[: best[1]]
         hold = 0
         if not final:
             for value, prefix in self._prefixes:
@@ -250,6 +252,23 @@ def _fragment_object(
     return value if isinstance(value, dict) else None
 
 
+def _may_close_argument_prefix(tail: str) -> bool:
+    """A final shard must close more unquoted braces than it opens."""
+    if len(tail) > 1024 or "{" not in tail or '\\"' in tail:
+        return True  # Leave long shards and potentially escaped quotes to the decoder.
+    # A valid object ends outside a string. Read backwards so a string that
+    # started in an earlier shard is fine; only the quote at offset zero could
+    # be escaped by the preceding shard, and there are no braces to its left.
+    quoted = False
+    net_closes = 0
+    for char in reversed(tail):
+        if char == '"':
+            quoted = not quoted
+        elif not quoted and char in "{}":
+            net_closes += 1 if char == "}" else -1
+    return net_closes > 0
+
+
 @dataclass(slots=True)
 class _LiteralArguments:
     """One append-only interpretation of an explicitly identified wire call."""
@@ -290,6 +309,12 @@ class _ToolCall:
         if self.invalid or self.literal_only or self.args is not None:
             return False
         if not self.fragments or not self.fragments[-1].rstrip().endswith("}"):
+            return True
+        # The first shard is nonblank, so a complete object must have begun
+        # before this tail. Closing only a nested record cannot finish it.
+        if len(self.fragments) >= 4 and not _may_close_argument_prefix(
+            self.fragments[-1]
+        ):
             return True
         return self.complete_args() is None
 

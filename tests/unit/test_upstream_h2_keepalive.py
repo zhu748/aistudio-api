@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from types import SimpleNamespace
 
+import anyio
 import h2.config
 import h2.connection
 import h2.events
@@ -96,13 +98,39 @@ def reset_counters() -> None:
     transport._h2_last_error = None
 
 
-async def test_ping_ack_does_not_extend_pre_header_business_timeout() -> None:
-    peer = H2Peer(lambda _stream_id: None)
-    conn = connection(peer)
-    # 流级截止让旧版“ACK 重置 deadline”缺陷在此失败而不是挂死 pytest。
-    with pytest.raises(httpcore.ReadTimeout):
-        await asyncio.wait_for(conn.handle_async_request(request()), timeout=0.4)
-    assert len(peer.pings) >= 2
+async def test_ping_ack_does_not_extend_pre_header_business_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    budget = 2.5
+    deadline = now + budget
+
+    def advance_to(when: float) -> None:
+        nonlocal now
+        now = when
+
+    class ClockedPeer(H2Peer):
+        async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            if self.incoming.empty():
+                assert timeout is not None
+                next_wake = min(now + timeout, anyio.current_effective_deadline())
+                assert now < next_wake <= deadline, "PING ACK extended the deadline"
+                # 等 read 挂好计时器再拨钟，让真正的读切片或流级截止先到期。
+                loop.call_soon(advance_to, next_wake)
+            return await super().read(max_bytes, timeout)
+
+    # 只替换本用例的事件循环时钟及 transport 的引用，不改全局 time.monotonic。
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: now)
+        patch.setattr(transport, "time", SimpleNamespace(monotonic=loop.time))
+        patch.setattr(transport, "H2_PING_INTERVAL_SECONDS", 1.0)
+        peer = ClockedPeer(lambda _stream_id: None)
+        with pytest.raises(httpcore.ReadTimeout):
+            await connection(peer).handle_async_request(request(read_timeout=budget))
+        assert now == deadline
+        assert len(peer.pings) == 2
+        assert transport.get_upstream_keepalive_status()["acks_received"] == 2
 
 
 async def test_pre_header_silence_exceeding_read_timeout_still_completes() -> None:

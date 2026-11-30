@@ -346,6 +346,7 @@ compat:
 
 - Gemini model names (including `-at` / `-at-stream` anti-truncation variants) pass through unchanged;
 - The compatibility layer shares the same account pool, model catalog, API keys, and paid-model gating as the native `/v1beta` endpoints.
+- OpenAI Chat Completions and Responses accept `strict: true` on function tools for SDK compatibility; the gateway passes the schema constraints it can represent to Gemini as guidance and does not guarantee that tool names or arguments match the declaration. Check the name and validate arguments before executing a tool: in `openai-python` 3.60.0, `.parse()` rejects invalid arguments on the client for tools declared with a Pydantic helper, but may only decode JSON for a handwritten strict declaration.
 
 ---
 
@@ -432,7 +433,7 @@ curl http://localhost:8080/v1/chat/completions \
 
   Level words: `minimal` / `low` / `medium` / `high` / `very_high` (aliases `xhigh` / `max`); `none` / `off` / `disabled` explicitly disables thinking; `budget_tokens` maps by token budget (≤2048 low / ≤8192 medium / ≤32768 high / larger xhigh). `reasoning.effort` on `/v1/responses` is supported as well.
 
-On `/v1/responses`, `function_call_output.output` accepts text and bounded inline image (`input_image.image_url`) or file (`input_file.file_data`, preserving `filename`) data URLs with Base64 payloads. Remote URLs and file IDs in tool results are reported as omitted, not downloaded.
+On `/v1/responses`, `function_call_output.output` accepts text and bounded inline image (`input_image.image_url`) or file (`input_file.file_data`, preserving `filename`) data URLs with Base64 payloads. Remote URLs and file IDs in tool results are reported as omitted, not downloaded. Within each tool result, the gateway joins the text blocks and sends them first, then sends the retained inline attachments in their original order. It does not preserve interleaving between text and attachments. To identify a specific attachment in the text, use its position (for example, “the first image”) or its filename, if it has one.
 </details>
 
 <details>
@@ -453,7 +454,11 @@ curl http://localhost:8080/v1/messages \
 
 - `claude-*` family names are mapped to `compat.claude.default_model` in `config.yaml` (Gemini model names pass through directly);
 - Streaming emits the full Claude event sequence (`message_start` / `content_block_delta` / `message_delta` / `message_stop`) with thinking blocks for reasoning chains;
+- The top-level `system` field is supported; a `role: "system"` entry in `messages` is rejected rather than converted to a user turn.
 - Tools (`tools` / `tool_choice`), `thinking.budget_tokens` (auto-converted to Gemini thinking levels), image/PDF inputs, and `stop_sequences` are supported. Claude Messages cannot return raw images, so the gateway emits a short text notice instead. Use the native Gemini endpoint for image bytes;
+- A custom tool with `strict: true` is rejected because the gateway cannot guarantee its inputs match its schema. This does not apply when `tool_choice` disables tools or selects a different tool.
+- A `source.type: "content"` document supplied directly in a user message preserves each text block in order if it contains only text blocks and has no extra fields at any level.
+- `text/plain` documents and inline PDFs supplied directly in a user message still work without citations. The gateway rejects `citations.enabled: true` on those documents and rejects assistant text replay with `char_location` or `page_location` citations rather than silently dropping the source locations.
 - `POST /v1/messages/count_tokens` provides a rough token estimate; `GET /v1/models` returns the Claude format when the `anthropic-version` header is present.
 </details>
 
@@ -556,12 +561,15 @@ Text is enough for display, not for the next request. Append the full model repl
 
 - **OpenAI Chat (`/v1/chat/completions`):** Append the whole `completion.choices[0].message` to `messages`, including any reasoning fields and every `tool_calls` entry. Keep `extra_content.google.thought_signature` on the call that returned it, if present. Append one `role: "tool"` message per result, with `tool_call_id` set to that call's `id`.
 - **OpenAI Responses (`/v1/responses`):** Extend the existing `input` history with `response.output` (`history.extend(response.output)`), keeping the separate `reasoning`, `message`, and `function_call` items. Then append a `function_call_output` for each call using its `call_id`, not its output item `id`. You can request `"include": ["reasoning.encrypted_content"]`; when returned, `encrypted_content` belongs to its reasoning item. It does not replace a function call's own `extra_content.google.thought_signature`. This gateway does not support `previous_response_id` in place of a full history.
+  To reuse top-level instructions on the next turn, send them again as `instructions`, separately from `input`. `response.instructions` returns only the current request's nonempty string, unchanged, up to 16,384 UTF-8 bytes. Keep your original if this field is absent: longer strings are omitted from the response, not from the request. Inline system and developer messages stay in your input history.
 - **Claude Messages (`/v1/messages`):** Use the whole `message.content` array as the assistant message's content. Keep the block order, each thinking block's `signature`, and the complete `tool_use` blocks. In the following user message, match each `tool_result.tool_use_id` to the original `tool_use.id`.
 - **Native Gemini (`/v1beta`):** Append the selected candidate's full `content` to `contents`, keeping all Parts in order, even empty-text Parts. Leave `thought` and `thoughtSignature` on their original Parts. Then append a user turn with a matching `functionResponse` for each call, using its name and its ID if present. Do not replay just `.text` or `.function_calls`.
 
 **Python SDK streaming with automatic function calling:** In offline tests with Python functions passed as tools, both sync and async `models.generate_content_stream` in `google-genai` 1.68.0 could send only the last parallel call and its result on the next request. If text followed the calls, the SDK could skip that request entirely. Version 3.6.1 completed the same cases and kept both calls.
 
 If you must stay on 1.68.0, use non-streaming `models.generate_content`. If you need streaming, disable automatic function calling, collect every Part of the selected candidate in arrival order, and keep each signature on its original Part. Return the actual tool result for each call, explicitly copying the original call ID if present. Do not substitute a placeholder at the gateway for a signature the client omitted.
+
+**Manual tool results in Python Chat ([`google-genai` 1.68.0](https://github.com/googleapis/python-genai/blob/v1.68.0/google/genai/chats.py)):** Save the `FunctionResponse` Part you send with `chat.send_message_stream`. In local sync and async tests, `chat.get_history()` showed both the tool result and the partial reply after we fully consumed a stream ending in `MAX_TOKENS`. Before sending anything else, check `chat.get_history(curated=True)`, the history used for the next request. It can omit both, so a new text turn can carry the original signed call without its result. Resend the saved Part once as the next input only if the result is absent and this history still ends with the same completed, signed call. Keep its ID, name and payload unchanged. Do not rerun the tool or replay the partial reply or the default history. If the result is present, as in the `STOP` tests, do not resend it.
 
 If an SDK or middleware filters unknown fields, retain the original response JSON and check the JSON actually sent on the next request. Do not rely on a cache to recover signatures in a fresh session or after rewriting history. Requests with tool calls or results in their history skip anti-truncation injection.
 

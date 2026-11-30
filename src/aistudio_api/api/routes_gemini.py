@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from functools import partial
 from typing import Annotated
@@ -225,6 +226,62 @@ def _needs_sdk_terminal_part(request: Request) -> bool:
     return False
 
 
+_LARGE_INLINE_CHARS = 256 * 1024
+_MAX_IMAGE_JSON_PARTS = 32
+_IMAGE_PART_KEYS = frozenset({"text", "thought", "thoughtSignature", "inlineData"})
+
+
+class _MixedImageJSONResponse(JSONResponse):
+    # Match JSONResponse.render exactly, but don't widen a whole base64 image
+    # to the Unicode width of its caption before encoding it back to UTF-8.
+    _encoder = json.JSONEncoder(
+        ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    )
+
+    def render(self, content: object) -> bytes:
+        try:
+            return b"".join(
+                s.encode("utf-8") for s in self._encoder.iterencode(content)
+            )
+        except UnicodeEncodeError:
+            # A lone surrogate is invalid. Report its original whole-body
+            # offset, not an offset relative to the failing JSON fragment.
+            pass
+        return super().render(content)
+
+
+def _native_unary_json(response: GeminiGenerateContentResponse) -> JSONResponse:
+    # An absent field and a present empty-text signature carrier are different
+    # Parts. Both paths serialize the exact same sparse, typed response.
+    body = response.model_dump(mode="json", exclude_none=True)
+    candidates = body["candidates"]
+    if len(candidates) == 1:
+        parts = candidates[0]["content"]["parts"]
+        if (
+            len(parts) <= _MAX_IMAGE_JSON_PARTS
+            and any(
+                (blob := p.get("inlineData")) is not None
+                and len(blob["data"]) >= _LARGE_INLINE_CHARS
+                for p in parts
+            )
+            and any((text := p.get("text")) and not text.isascii() for p in parts)
+            # Arbitrary nested tool/code payloads can have unbounded numbers
+            # of fragments. Only the small, flat image/text shape uses join.
+            and all(
+                p.keys() <= _IMAGE_PART_KEYS
+                and (
+                    (blob := p.get("inlineData")) is None
+                    or (
+                        blob["mimeType"].startswith("image/") and blob["data"].isascii()
+                    )
+                )
+                for p in parts
+            )
+        ):
+            return _MixedImageJSONResponse(body)
+    return JSONResponse(body)
+
+
 @router.post(
     "/v1beta/{model_path:path}:generateContent",
     response_model=GeminiGenerateContentResponse,
@@ -246,6 +303,7 @@ async def generate_content(
             client,
             stream=False,
             anti_truncation=_parse_anti_truncation_header(http_request),
+            native_schema=True,
             migrate_history=True,
         )
         assert isinstance(response, GeminiGenerateContentResponse)
@@ -253,9 +311,7 @@ async def generate_content(
             record_native_gemini_parts(response.candidates[0].content.parts)
         if (trace := get_signature_trace()) is not None:
             trace.emit_inbound_log()
-        # An absent field and a present empty-text signature carrier are
-        # different Parts. Serialize only fields belonging to that Part.
-        return JSONResponse(response.model_dump(mode="json", exclude_none=True))
+        return _native_unary_json(response)
 
     return await keepalive_response(respond, http_request)
 
@@ -293,5 +349,7 @@ async def stream_generate_content(
         stream=True,
         anti_truncation=_parse_anti_truncation_header(http_request),
         sdk_terminal=_needs_sdk_terminal_part(http_request),
+        native_schema=True,
         migrate_history=True,
+        mark_native_terminal=getattr(http_request.state, "mark_native_terminal", None),
     )

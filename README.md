@@ -474,6 +474,7 @@ compat:
 - 兼容层与原生 `/v1beta` 共享同一账号池、模型目录、鉴权 Key 与付费模型门控；
 - 多模态图片 / 音频 / 文档：远程 URL 由服务端代下载，内联 base64 与远程下载统一受 20MB 原始字节上限（超限返回 400）；`count_tokens` 估算不计入 base64 媒体数据；
 - 工具调用只转换自定义函数工具（OpenAI `type: function` / Claude 无 type 或 `type: custom`），`web_search` 等服务端工具类型会被跳过而非误声明为函数；
+- OpenAI Chat Completions 和 Responses 接受函数工具声明中的 `strict: true` 以兼容 SDK；网关把可表达的 schema 约束作为提示传给 Gemini，不保证返回的工具名和参数符合声明。执行工具前请核对名称并校验参数：在 `openai-python` 3.60.0 中，用 Pydantic 辅助函数声明工具时，`.parse()` 会在客户端校验参数并对不合规的值报错；手写严格模式声明时，它可能只解析 JSON。
 - **上游请求头指纹剥离**：所有出站请求头在网关边界按白名单重建（`transport.strip_to_aistudio_fingerprint`），仅保留 AI Studio 真实浏览器指纹头集（Content-Type / Origin / Referer / UA / Sec-Fetch-* / X-Goog-* / X-AIStudio-* / 凭据头）。客户端应用的任何请求头（SDK 指纹 `x-stainless-*`、`anthropic-version`、代理头、追踪头等）一律剥除，绝不透传上游，避免客户端指纹混入逆向指纹特征。
 
 ## API 调用示例
@@ -594,7 +595,11 @@ curl http://localhost:8080/v1/messages \
 
 - `model` 填 `claude-*` 家族名会自动映射到 `config.yaml` 中 `compat.claude.default_model`（也可直接填 Gemini 模型名）；
 - 流式返回完整 Claude 事件序列（`message_start` / `content_block_delta` / `message_delta` / `message_stop`），思考链走 thinking 块；
+- 支持顶层 `system` 字段；若 `messages` 中含有 `role: "system"` 的消息，网关会拒绝请求，不会将其转为用户消息；
 - 工具（`tools` / `tool_choice`）、`thinking.budget_tokens`（自动换算为 Gemini 思考等级）、图片 / PDF 输入、`stop_sequences` 均已支持。Claude Messages 不支持二进制图片输出，适配层会返回简短文本提示；如需图片原始数据，请使用原生 Gemini 端点；
+- 网关无法保证自定义工具的输入符合其声明的 schema，因此会拒绝带有 `strict: true` 的可调用工具；若 `tool_choice` 禁用了工具或指定了其他工具，则不受影响；
+- 用户消息中直接附带的 `source.type: "content"` 文档，如果只含文本块且各层都没有额外字段，每块文本会按原顺序单独传递；
+- 用户消息中直接附带的 `text/plain` 文档和内联 PDF 可照常使用，但不支持结构化引用：在这些文档上设置 `citations.enabled: true`，或回传带有 `char_location` / `page_location` 文档引用的助手文本块时，网关会拒绝请求，不会静默丢弃引用位置；
 - `POST /v1/messages/count_tokens` 提供粗略 token 估算，`GET /v1/models` 在携带 `anthropic-version` 头时返回 Claude 格式。
 </details>
 
@@ -616,7 +621,7 @@ curl http://localhost:8080/v1/responses \
 
 - OpenAI 新一代 Responses 协议（openai-python / Codex CLI 等客户端使用），事件形状与官方 SDK `types/responses/*` 逐字段对齐；
 - `input` 支持字符串或 item 数组（`message` / `reasoning` / `function_call` / `function_call_output`），`instructions` 映射为 system instruction；
-- `function_call_output.output` 支持文本以及受体积限制的内联图片（`input_image.image_url`）和文件（`input_file.file_data`，保留 `filename`）。请使用 Base64 data URL；工具结果里的远程 URL 和文件 ID 不会被下载，改用文本标记说明省略；
+- `function_call_output.output` 支持文本以及受体积限制的内联图片（`input_image.image_url`）和文件（`input_file.file_data`，保留 `filename`）。请使用 Base64 data URL；工具结果里的远程 URL 和文件 ID 不会被下载，改用文本标记说明省略。同一工具结果中，网关先合并并发送文本块，再按原有顺序发送保留的内联附件，不保留文本与附件的交错顺序。在文本中指明某个附件时，请写明序号（如“第一张图片”）；如果附件有文件名，也可以直接写出文件名；
 - 流式返回语义化事件序列（`response.created` → `response.output_item.added` → `response.output_text.delta` → `response.completed`），`sequence_number` 从 0 连续递增；思考链走 `response.reasoning_summary_text.delta`，工具调用走 `response.function_call_arguments.delta/done`；
 - `reasoning.effort`（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）、`text.format`（JSON 模式 / JSON Schema）、function tools 均已支持；上游截断 / 安全拦截时正确下发 `response.incomplete`（含 `incomplete_details.reason`）；
 - 模型名映射与 Chat Completions 共用 `compat.openai.default_model` 配置。
@@ -742,12 +747,15 @@ if response.function_calls:
 
 - **OpenAI Chat（`/v1/chat/completions`）**：把完整的 `completion.choices[0].message` 追加到 `messages`，包括返回的思考字段和全部 `tool_calls`。若某个调用带有 `extra_content.google.thought_signature`，把它留在该调用上。每个结果用一条 `role: "tool"` 消息，其 `tool_call_id` 对应该调用的 `id`。
 - **OpenAI Responses（`/v1/responses`）**：把 `response.output` 中的各项逐项追加到已有的 `input` 历史（`history.extend(response.output)`），保留独立的 `reasoning`、`message` 和 `function_call` 项。再为每个调用追加 `function_call_output`，使用该调用的 `call_id`，而不是输出项的 `id`。请求可选填 `"include": ["reasoning.encrypted_content"]`；若返回 `encrypted_content`，它属于对应的 `reasoning` 项，不能替代 `function_call` 项自身的 `extra_content.google.thought_signature`。本网关不支持用 `previous_response_id` 代替完整历史。
+  下一轮若要沿用顶层指令，需在 `input` 之外再次传入 `instructions`。`response.instructions` 只原样返回本次请求显式传入的非空字符串，最多 16,384 个 UTF-8 字节。若未返回该字段，请使用自己保留的原文：超长指令仍会发送给上游，只是不在响应中回显。内联的 system 和 developer 消息仍应保留在 `input` 历史中。
 - **Claude Messages（`/v1/messages`）**：将完整的 `message.content` 作为上一条 assistant 消息的内容，保留块顺序、`thinking` 块的 `signature` 和完整的 `tool_use` 块。下一条 user 消息中的 `tool_result.tool_use_id` 对应原 `tool_use.id`。
 - **原生 Gemini（`/v1beta`）**：将选中候选项的完整 `content` 追加到 `contents`，按原顺序保留所有 Part，包括空文本 Part；`thought` 和 `thoughtSignature` 都留在所属 Part 上。再追加包含对应 `functionResponse` 的 user 轮，使用原调用的名称和 ID（若有）。不要只回传 `.text` 或 `.function_calls`。
 
 **Python SDK 的流式自动工具调用：** 在离线测试中，把 Python 函数作为工具交给 `google-genai` 1.68.0 时，同步和异步的 `models.generate_content_stream` 都可能在下一轮只发回最后一个并行调用及其结果；如果调用之后还有文本，SDK 可能根本不发下一轮请求。3.6.1 在相同用例中均完成了下一轮，并保留了两个调用。
 
 如果必须使用 1.68.0，可以改用非流式的 `models.generate_content`。如需保留流式输出，请关闭自动工具调用，按接收顺序收齐选中候选项的所有 Part，保留各自的原签名；为每个调用返回实际工具结果，原调用有 ID 时显式填入该 ID。不要让网关用占位签名代替客户端漏传的原签名。
+
+**Python Chat 手动提交工具结果（[`google-genai` 1.68.0](https://github.com/googleapis/python-genai/blob/v1.68.0/google/genai/chats.py)）：** 保存传给 `chat.send_message_stream` 的 `FunctionResponse` Part。本地同步和异步测试中，读完以 `MAX_TOKENS` 结束的响应流后，`chat.get_history()` 里既有工具结果，也有未完成的回复。发送下一条消息前，先检查 `chat.get_history(curated=True)`：下一次请求用的是这份历史，其中可能两项都没有。此时直接发送新文本，会带上原调用及其签名，却不会带上结果。仅当结果缺失且这份历史仍以同一个已完成的带签名调用结尾时，才把保存的 Part 作为下一条输入原样重发一次，保持 ID、名称和结果内容不变。不要重新执行工具，也不要回放未完成的回复或默认历史。若结果已在这份历史中（如 `STOP` 测试用例），不要重发。
 
 如果 SDK 或中间件会过滤未知字段，请保留原始响应 JSON，并检查下一轮实际发出的 JSON。不要指望缓存能在新会话中或历史被改写后找回签名；含工具调用或结果的历史不会触发抗截断注入。
 

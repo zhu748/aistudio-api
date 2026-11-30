@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Iterable
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -35,6 +36,7 @@ from aistudio_api.api.schemas_compat import (
     OpenAIChatCompletionRequest,
     OpenAIResponsesRequest,
 )
+from aistudio_api.application._unary_chat_prefix import UnaryChatPrefix
 from aistudio_api.application.api_service_gemini import (
     GeminiStreamResponse,
     handle_gemini_generate_content,
@@ -51,12 +53,17 @@ from aistudio_api.application.compat_service import (
     openai_to_gemini_request,
 )
 from aistudio_api.application.compat_shared import _DATA_URL_RE
-from aistudio_api.application.responses_delivery import ResponsesStreamDelivery
+from aistudio_api.application.responses_delivery import (
+    ResponsesFailure,
+    ResponsesStreamDelivery,
+)
 from aistudio_api.application.responses_service import (
     ResponsesToolMetadata,
     build_responses_object,
     build_responses_preparation_failure,
+    copy_responses_metadata,
     preflight_responses_input,
+    responses_instruction_receipt,
     responses_stream_adapter,
     responses_to_gemini_request,
 )
@@ -146,6 +153,8 @@ _CJK_CHAR_CLASS = "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\
 # 显式写出首字符以保留 re 的字符集查找快路径；随后一次替换整段 CJK，而非逐字替换。
 _CJK_RUN_RE = re.compile(_CJK_CHAR_CLASS + _CJK_CHAR_CLASS + "*+")
 _ESTIMATE_CHUNK_CHARS = 32_768
+_LONG_COUNT_TURN_CHARS = 8_192
+_MIN_SPLIT_HISTORY_CHARS = 32_768
 # ASCII 折算除数（按 Claude Code 真实流量对照 Gemini promptTokenCount 校准，见 _estimate_tokens）
 _ASCII_CHARS_PER_TOKEN = 3.5
 
@@ -160,7 +169,7 @@ def _estimate_tokens(text: str) -> int:
     """按字符类别加权估算 token 数（不依赖外部 tokenizer）。
 
     经验折算（与主流 BPE 分词器偏差在 ±20% 内）：
-    - ASCII 及拉丁字母：约 3.5 字符 / token
+    - ASCII：约 3.5 字符 / token
     - CJK（含日文假名、韩文）：约 1 字符 / token
     - 其它非 ASCII（emoji、带变音符的拉丁字母等）：约 1.5 字符 / token
 
@@ -173,9 +182,14 @@ def _estimate_tokens(text: str) -> int:
     ASCII，用正则整段移除 CJK 后的长度差计数 CJK。长混合文本按字符分块，
     限制替换过程中暂存的非 CJK 片段；只累加字符数，最后统一折算。
     """
+    return _weighted_tokens(*_token_char_counts(text))
+
+
+def _token_char_counts(text: str) -> tuple[int, int, int]:
+    """Count ASCII, CJK and other characters without unbounded regex temporaries."""
     total = len(text)
     if text.isascii():
-        return int(total / _ASCII_CHARS_PER_TOKEN + 0.5)
+        return total, 0, 0
     # 请求序列化总是内建 str；直接传入的 str 子类保持原有的不切片语义。
     if total <= _ESTIMATE_CHUNK_CHARS or type(text) is not str:
         ascii_chars, cjk_chars = _count_ascii_and_cjk(text)
@@ -189,7 +203,10 @@ def _estimate_tokens(text: str) -> int:
                 chunk_ascii, chunk_cjk = _count_ascii_and_cjk(chunk)
                 ascii_chars += chunk_ascii
                 cjk_chars += chunk_cjk
-    other_chars = max(0, (total - ascii_chars) - cjk_chars)
+    return ascii_chars, cjk_chars, max(0, (total - ascii_chars) - cjk_chars)
+
+
+def _weighted_tokens(ascii_chars: int, cjk_chars: int, other_chars: int) -> int:
     weighted = ascii_chars / _ASCII_CHARS_PER_TOKEN + cjk_chars + other_chars / 1.5
     return int(weighted + 0.5)
 
@@ -241,12 +258,14 @@ async def openai_chat_completions(
             len(req.messages),
         )
 
+        prefix = None if req.stream else UnaryChatPrefix()
         response = await handle_gemini_generate_content(
             resolved_model,
             gemini_req,
             client,
             stream=req.stream,
             anti_truncation=_parse_anti_truncation_header(http_request),
+            unary_chat_prefix=prefix,
         )
         if req.stream:
             if isinstance(response, StreamingResponse):
@@ -271,6 +290,7 @@ async def openai_chat_completions(
                     response,
                     requested_model=req.model,
                     stop_sequences=stop_sequences,
+                    verified_prefix=prefix.owners if prefix is not None else (),
                 )
             )
         raise HTTPException(
@@ -314,7 +334,7 @@ async def openai_responses(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
 
-    def register_failure(handler: Callable[[str], list[str]]) -> None:
+    def register_failure(handler: ResponsesFailure) -> None:
         http_request.state.stream_failure = handler
 
     delivery = None
@@ -325,6 +345,8 @@ async def openai_responses(
     # The pre-conversion error callback needs only these fields, never input
     # history or attachments. Release the raw tool fields once converted.
     model = req.model
+    metadata = copy_responses_metadata(req.metadata)
+    instruction_receipt = responses_instruction_receipt(req)
     unprepared_tools = req.tools, req.tool_choice
     tool_metadata: ResponsesToolMetadata | None = None
 
@@ -337,6 +359,8 @@ async def openai_responses(
             delivery=delivery,
             tool_metadata=tool_metadata
             or ResponsesToolMetadata.before_conversion(*unprepared_tools),
+            metadata=metadata,
+            instruction_receipt=instruction_receipt,
         )
 
     async def respond():
@@ -383,6 +407,8 @@ async def openai_responses(
                         delivery=delivery,
                         include_encrypted_reasoning=include_encrypted_reasoning,
                         tool_metadata=tool_metadata,
+                        metadata=metadata,
+                        instruction_receipt=instruction_receipt,
                     ),
                     media_type="text/event-stream",
                     headers=_STREAM_HEADERS,
@@ -394,6 +420,8 @@ async def openai_responses(
                     requested_model=req.model,
                     include_encrypted_reasoning=include_encrypted_reasoning,
                     tool_metadata=tool_metadata,
+                    metadata=metadata,
+                    instruction_receipt=instruction_receipt,
                 )
             )
         raise HTTPException(
@@ -522,6 +550,75 @@ async def claude_messages(
     return await keepalive_response(respond, http_request, stream=req.stream)
 
 
+def _estimate_claude_input(req: ClaudeMessagesRequest) -> int:
+    try:
+        system, tools = req.system, req.tools
+        messages: list[dict[str, object]] = []
+        long_turns = long_chars = 0
+        result_turns = result_chars = 0
+        has_non_ascii_result = False
+        for msg in req.messages:
+            role, content = msg.role, _shrink_media_payloads(msg.content)
+            messages.append({"role": role, "content": content})
+            if (
+                type(content) is str
+                and (size := len(content)) >= _LONG_COUNT_TURN_CHARS
+            ):
+                long_turns += 1
+                long_chars += size
+            elif (
+                type(content) is list
+                and len(content) == 1
+                and type(role) is str
+                and role == "user"
+                and type(block := content[0]) is dict
+                and len(block) == 3  # Only the three required fields below.
+                and type(kind := block.get("type")) is str
+                and kind == "tool_result"
+                and type(text := block.get("content")) is str
+                and (size := len(text)) >= _LONG_COUNT_TURN_CHARS
+                and type(tool_id := block.get("tool_use_id")) is str
+                and tool_id
+                and not tool_id.isspace()
+            ):
+                result_turns += 1
+                result_chars += size
+                has_non_ascii_result = has_non_ascii_result or not text.isascii()
+    except (TypeError, ValueError):
+        return _estimate_tokens(str(req.messages))
+
+    # A non-ASCII result can widen the whole JSON string. ASCII-only results
+    # keep the encoder's single pass unless plain text already earned a split.
+    if has_non_ascii_result:
+        long_turns += result_turns
+        long_chars += result_chars
+    if long_turns >= 2 and long_chars >= max(
+        _MIN_SPLIT_HISTORY_CHARS, len(messages) * _LONG_COUNT_TURN_CHARS
+    ):
+        parts: Iterable[object] = chain((system, tools), messages)
+        # All syntax outside these values is ASCII under json.dumps' defaults.
+        ascii_chars = len('{"system": , "tools": , "messages": []}') + 2 * (
+            len(messages) - 1
+        )
+    else:
+        parts = ({"system": system, "tools": tools, "messages": messages},)
+        ascii_chars = 0
+
+    cjk_chars = other_chars = 0
+    for part in parts:
+        try:
+            serialized = json.dumps(part, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            # Match the whole-payload fallback, discarding any earlier counts.
+            return _estimate_tokens(str(req.messages))
+        ascii_part, cjk_part, other_part = _token_char_counts(serialized)
+        del serialized  # Don't hold this turn while encoding the next one.
+        ascii_chars += ascii_part
+        cjk_chars += cjk_part
+        other_chars += other_part
+    return _weighted_tokens(ascii_chars, cjk_chars, other_chars)
+
+
 @router.post("/v1/messages/count_tokens")
 async def claude_count_tokens(req: ClaudeMessagesRequest):
     """Claude token 计数端点：按字符类别加权估算。
@@ -531,22 +628,7 @@ async def claude_count_tokens(req: ClaudeMessagesRequest):
     改为显式分类计数：ASCII 约 4 字符/token，CJK 等宽字符约 1 字符/token，
     其它非 ASCII 按 1.5 字符/token 折算，比转义长度启发式更贴近 BPE 实际。
     """
-    try:
-        payload = {
-            "system": req.system,
-            # tools 声明同样计入 input_tokens（Claude 官方口径）：Claude
-            # Code 依赖本端点预判上下文余量，漏计会在工具多时系统性低估
-            "tools": req.tools,
-            "messages": [
-                {"role": m.role, "content": _shrink_media_payloads(m.content)}
-                for m in req.messages
-            ],
-        }
-        serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        serialized = str(req.messages)
-    estimate = max(1, _estimate_tokens(serialized))
-    return JSONResponse(content={"input_tokens": estimate})
+    return JSONResponse(content={"input_tokens": max(1, _estimate_claude_input(req))})
 
 
 @router.get("/v1/models")
@@ -560,10 +642,11 @@ async def list_models_compat(
     session = runtime_state.client.session if runtime_state.client else None
     discovered = await model_discovery.get_models(session=session)
 
-    from .routes_models import _expand_anti_truncation_variants, _to_gemini_model
+    from .routes_models import _iter_listed_variants, _to_gemini_model
 
-    gemini_models = [_to_gemini_model(item) for item in discovered]
-    gemini_models.extend(_expand_anti_truncation_variants(discovered))
+    gemini_models = chain(
+        map(_to_gemini_model, discovered), _iter_listed_variants(discovered)
+    )
 
     if is_claude_compat_request(http_request):
         data = [
@@ -607,17 +690,27 @@ async def get_model_compat(
     """模型详情：OpenAI / Claude 双格式。"""
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+    from .routes_models import _iter_listed_variants, _to_gemini_model
+
     session = runtime_state.client.session if runtime_state.client else None
-    model_info = await model_discovery.get_model_by_id(model_id, session=session)
-    if model_info is None:
+    discovered = await model_discovery.get_models(session=session)
+    model_info = model_discovery.find_model_by_id(model_id, discovered)
+    if model_info is not None:
+        model = _to_gemini_model(model_info)
+    else:
+        # Discovery IDs, aliases and fallbacks take precedence over synthetic IDs.
+        model = next(
+            _iter_listed_variants(
+                discovered, requested_id=model_id.removeprefix("models/")
+            ),
+            None,
+        )
+    if model is None:
         raise HTTPException(
             status_code=404,
             detail={"message": f"model '{model_id}' not found", "type": "not_found"},
         )
 
-    from .routes_models import _to_gemini_model
-
-    model = _to_gemini_model(model_info)
     clean_id = model.name.removeprefix("models/")
     if is_claude_compat_request(http_request):
         return JSONResponse(

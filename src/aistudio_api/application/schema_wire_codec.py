@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import re
+from typing import Literal
 
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray, SchemaIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
@@ -163,25 +166,204 @@ def _encode_schema_combiners(
         )
 
 
-def encode_schema_to_wire(
-    schema: dict[str, object], *, include_required: bool = True
-) -> list[object]:
-    """Resolve local JSON Schema references before encoding the wire subset."""
+# GenAI Schema.ref names one child of the root defs map (JSON Pointer escapes).
+_NATIVE_DEF_REF = re.compile(r"#/defs/(?:[^~/]|~[01])+")
+# The existing resolver unescapes JSON Pointer tokens, not URI percent escapes.
+_JSON_DEF_REF = re.compile(r"#/\$defs/(?:[^~/%\ud800-\udfff]|~[01])+")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_MAX_DESCRIBED_ENUM_MEMBERS = 256  # Literal enum members aren't expansion nodes.
+_UNION_PRIMITIVES = frozenset({"string", "integer", "number", "boolean"})
+_NULLABLE_TYPES = _UNION_PRIMITIVES | {"object", "array"}
+
+
+def _describes_string_enum(
+    reference: str, target: object, siblings: dict[str, object]
+) -> bool:
+    """Only a field annotation on a plain, directly referenced string enum."""
+    desc = siblings.get("description")
+    if (
+        len(siblings) != 1
+        or not isinstance(desc, str)
+        or not desc
+        or desc.isspace()
+        or _SURROGATE.search(desc)
+        or not _JSON_DEF_REF.fullmatch(reference)
+        or not isinstance(target, dict)
+        or target.get("type") != "string"
+        or not target.keys() <= {"type", "enum", "title", "description"}
+        or target.get("description", desc) != desc
+    ):
+        return False
+    title = target.get("title", "")
+    values = target.get("enum")
+    return (
+        isinstance(title, str)
+        and not _SURROGATE.search(title)
+        and isinstance(values, list)
+        and 0 < len(values) <= _MAX_DESCRIBED_ENUM_MEMBERS
+        and all(isinstance(v, str) and v and not _SURROGATE.search(v) for v in values)
+        and len(set(values)) == len(values)
+    )
+
+
+def _plain_primitive_union(schema: dict[str, object], members: list[object]) -> bool:
+    return (
+        2 <= len(members) <= len(_UNION_PRIMITIVES)
+        and all(isinstance(t, str) and t in _UNION_PRIMITIVES for t in members)
+        and len(set(members)) == len(members)
+        and all(
+            key == "type" or (key in ("title", "description") and isinstance(v, str))
+            for key, v in schema.items()
+        )
+    )
+
+
+def _supported_nullable_branch(node: object, *, scalar_only: bool = False) -> bool:
+    """Recognize a scalar or a single container of supported scalar schemas."""
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("type")
+    if not isinstance(kind, str) or kind not in (
+        _UNION_PRIMITIVES if scalar_only else _NULLABLE_TYPES
+    ):
+        return False
+    for key, value in node.items():
+        match kind, key:
+            case _, "type":
+                continue
+            case (_, "title" | "description") | ("string", "pattern"):
+                valid = isinstance(value, str)
+            case ("integer" | "number", "minimum" | "maximum"):
+                valid = type(value) is int or (
+                    isinstance(value, float) and math.isfinite(value)
+                )
+            case (
+                ("string", "minLength" | "maxLength")
+                | ("array", "minItems" | "maxItems")
+                | ("object", "minProperties" | "maxProperties")
+            ):
+                valid = type(value) is int and value >= 0
+            case "array", "items":
+                valid = _supported_nullable_branch(value, scalar_only=True)
+            case "object", "properties":
+                valid = isinstance(value, dict) and all(
+                    isinstance(n, str)
+                    and n
+                    and _supported_nullable_branch(v, scalar_only=True)
+                    for n, v in value.items()
+                )
+            case "object", "required":
+                props = node.get("properties", {})
+                valid = (
+                    isinstance(value, list)
+                    and isinstance(props, dict)
+                    and len(value) <= len(props)
+                    and all(isinstance(n, str) and n and n in props for n in value)
+                    and len(set(value)) == len(value)
+                )
+            case "object", "additionalProperties":
+                valid = value is False  # Already the default for a closed wire object.
+            case _:
+                return False
+        if not valid:
+            return False
+    return True
+
+
+def _collapse_nullable_anyof(
+    source: dict[str, object], resolved: dict[str, object]
+) -> dict[str, object]:
+    # A ref may supply the concrete type, but never infer the null alternative
+    # from a projection: it must have been exactly {"type":"null"} in the input.
+    original, branches = source["anyOf"], resolved["anyOf"]
+    if (
+        len(source) > 3  # Only anyOf, title and description can qualify.
+        or not isinstance(original, list)
+        or len(original) != 2
+        or not isinstance(branches, list)
+    ):
+        return resolved
+    if original[0] == {"type": "null"}:
+        concrete = branches[1]
+    elif original[1] == {"type": "null"}:
+        concrete = branches[0]
+    else:
+        return resolved
+    annotations = {key: v for key, v in source.items() if key != "anyOf"}
+    if not isinstance(concrete, dict) or any(
+        key not in ("title", "description")
+        or not isinstance(v, str)
+        or concrete.get(key, v) != v
+        for key, v in annotations.items()
+    ):
+        return resolved
+    if not _supported_nullable_branch(concrete):
+        return resolved
+    return {**concrete, **annotations, "nullable": True}
+
+
+def _resolve_schema(
+    schema: dict[str, object],
+    *,
+    native_schema: bool,
+    define_native_required: bool = False,
+    fallback_shape: bool = False,
+) -> dict[str, object]:
+    """Expand local references once, under the same budget in either dialect."""
     remaining = 10_000
 
-    def expand(node: object, refs: tuple[str, ...] = (), depth: int = 0) -> object:
-        nonlocal expand, remaining
-        remaining -= 1
+    def reserve(depth: int, count: int = 1) -> None:
+        nonlocal remaining
+        remaining -= count
         if depth > 64 or remaining < 0:
             raise ValueError("JSON Schema expansion exceeds complexity limit")
+
+    def expand(
+        node: object,
+        refs: tuple[str, ...],
+        depth: int,
+        typed: bool,
+        *,
+        ref_siblings: bool = False,
+        enum_ref_scope: Literal["schema", "property"] | None = None,
+    ) -> object:
+        nonlocal expand
+        reserve(depth)
         if isinstance(node, list):
-            return [expand(item, refs, depth + 1) for item in node]
+            return [
+                expand(item, refs, depth + 1, typed and isinstance(item, dict))
+                for item in node
+            ]
         if not isinstance(node, dict):
             return node
-        reference = node.get("$ref")
+        if typed and refs and define_native_required and "required" in node:
+            # Tool normalization owns a deepcopy. Fill reached definition nodes
+            # before expanding their children, so added properties cost budget.
+            _complete_required_at_node(node)
+        # Never reinterpret a shadow ref, its siblings or its target while
+        # resolving an explicit JSON Schema $ref.
+        typed_ref = typed and "$ref" not in node
+        ref_key = "ref" if typed_ref else "$ref"
+        reference = node.get(ref_key)
         if reference is not None:
+            if typed_ref and (
+                not isinstance(reference, str)
+                or not _NATIVE_DEF_REF.fullmatch(reference)
+            ):
+                raise ValueError("Gemini Schema.ref must name a child of root defs")
             if not isinstance(reference, str) or not reference.startswith("#/"):
                 raise ValueError("Only local JSON Schema $ref references are supported")
+            siblings = {
+                key: value
+                for key, value in node.items()
+                if key != ref_key
+                and not (typed_ref and node is schema and key == "defs")
+            }
+            if typed_ref and siblings:
+                # A Gemini ref is a replacement, not a JSON Schema assertion.
+                # An allOf can turn an annotation-only sibling into an object
+                # constraint. Preserve the source via the existing fallback.
+                raise ValueError("Gemini Schema.ref does not support sibling fields")
             if reference in refs:
                 raise ValueError(
                     f"Recursive JSON Schema reference is not supported: {reference}"
@@ -192,14 +374,44 @@ def encode_schema_to_wire(
                 if not isinstance(target, dict) or key not in target:
                     raise ValueError(f"Unresolved JSON Schema reference: {reference}")
                 target = target[key]
-            resolved = expand(target, (*refs, reference), depth + 1)
-            siblings = {key: value for key, value in node.items() if key != "$ref"}
+            if typed_ref and not isinstance(target, dict):
+                raise ValueError("Gemini Schema.ref must resolve to a schema object")
+            resolved = expand(
+                target,
+                (*refs, reference),
+                depth + 1,
+                typed_ref,
+                enum_ref_scope="schema" if enum_ref_scope and not siblings else None,
+            )
             if siblings:
-                return {"allOf": [resolved, expand(siblings, refs, depth + 1)]}
+                rest = expand(siblings, refs, depth + 1, False, ref_siblings=True)
+                if (
+                    enum_ref_scope == "property"
+                    and isinstance(resolved, dict)
+                    and _describes_string_enum(reference, target, siblings)
+                ):
+                    # Both original nodes have been charged. The annotation
+                    # belongs on this fresh enum, not on a synthetic OBJECT.
+                    resolved["description"] = siblings["description"]
+                    return resolved
+                return {"allOf": [resolved, rest]}
             return resolved
         result: dict[str, object] = {}
         for key, value in node.items():
-            if key in ("$defs", "definitions"):
+            if (
+                key == "type"
+                and isinstance(value, list)
+                and not (native_schema or ref_siblings or fallback_shape)
+                and _plain_primitive_union(node, value)
+            ):
+                # JSON Schema's type array is shorthand for anyOf. Charge the
+                # list and its terminal schema nodes just like the written form.
+                reserve(depth + 2, 1 + len(value))
+                result["anyOf"] = [{"type": member} for member in value]
+                continue
+            if key in ("$defs", "definitions") or (
+                typed and node is schema and key == "defs"
+            ):
                 continue
             if key in (
                 "properties",
@@ -207,7 +419,18 @@ def encode_schema_to_wire(
                 "dependentSchemas",
             ) and isinstance(value, dict):
                 result[key] = {
-                    name: expand(child, refs, depth + 1)
+                    name: expand(
+                        child,
+                        refs,
+                        depth + 1,
+                        typed and key == "properties" and isinstance(child, dict),
+                        enum_ref_scope="property"
+                        if enum_ref_scope
+                        and key == "properties"
+                        and isinstance(name, str)
+                        and name
+                        else None,
+                    )
                     for name, child in value.items()
                 }
             elif key in (
@@ -229,20 +452,61 @@ def encode_schema_to_wire(
                 "then",
                 "else",
             ):
-                result[key] = expand(value, refs, depth + 1)
+                # Only follow native references at genuine Gemini Schema
+                # positions, not through JSON-only extensions or literal data.
+                typed_child = typed and (
+                    (
+                        key in ("items", "additionalProperties")
+                        and isinstance(value, dict)
+                    )
+                    or (key in ("anyOf", "any_of") and isinstance(value, list))
+                )
+                result[key] = expand(
+                    value,
+                    refs,
+                    depth + 1,
+                    typed_child,
+                    enum_ref_scope="schema"
+                    if enum_ref_scope and key == "items" and isinstance(value, dict)
+                    else None,
+                )
             else:
                 # Literal data and property names can themselves contain '$ref'.
                 result[key] = value
+        if "anyOf" in node and not (native_schema or ref_siblings or fallback_shape):
+            # Resolve and charge both original alternatives before projecting.
+            return _collapse_nullable_anyof(node, result)
         return result
 
     try:
-        resolved = expand(schema)
+        # Enter only ordinary JSON Schema positions. Combiners, ref siblings
+        # and projected fallback shapes retain their existing interpretation.
+        resolved = expand(
+            schema,
+            (),
+            0,
+            native_schema,
+            enum_ref_scope=None if native_schema or fallback_shape else "schema",
+        )
     finally:
         # The recursive closure captures itself and the request schema.
         del expand
     if not isinstance(resolved, dict):
         raise ValueError("JSON Schema must resolve to an object")
-    return _encode_schema_to_wire(resolved, include_required=include_required)
+    return resolved
+
+
+def encode_schema_to_wire(
+    schema: dict[str, object],
+    *,
+    include_required: bool = True,
+    native_schema: bool = False,
+) -> list[object]:
+    """Resolve local references before encoding the wire subset."""
+    return _encode_schema_to_wire(
+        _resolve_schema(schema, native_schema=native_schema),
+        include_required=include_required,
+    )
 
 
 def _encode_schema_to_wire(
@@ -526,11 +790,7 @@ def _schema_has_empty_enum(node: object) -> bool:
     return False
 
 
-def _define_required_properties(schema: dict[str, object]) -> None:
-    """为 required 列出而 properties 未定义的属性补充不限类型的定义。
-
-    AIStudio2API defineRequiredProperties 移植（原地修改，调用方传深拷贝）。
-    """
+def _complete_required_at_node(schema: dict[str, object]) -> None:
     required = schema.get("required")
     if isinstance(required, list):
         properties = schema.get("properties")
@@ -545,6 +805,14 @@ def _define_required_properties(schema: dict[str, object]) -> None:
                 properties = {}
                 schema["properties"] = properties
             properties[item] = {}
+
+
+def _define_required_properties(schema: dict[str, object]) -> None:
+    """为 required 列出而 properties 未定义的属性补充不限类型的定义。
+
+    AIStudio2API defineRequiredProperties 移植（原地修改，调用方传深拷贝）。
+    """
+    _complete_required_at_node(schema)
     for key, child in schema.items():
         if key in ("properties", "$defs", "definitions"):
             if isinstance(child, dict):
@@ -673,8 +941,22 @@ def _compact_schema_json(schema: object) -> str:
     return json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
 
 
+def _encode_fallback_shape(schema: dict[str, object]) -> list[object]:
+    try:
+        # Shape projection can strip constraints from a type array. It isn't
+        # evidence that the original node contained only plain alternatives.
+        return _encode_schema_to_wire(
+            _resolve_schema(
+                _tool_schema_shape(schema), native_schema=False, fallback_shape=True
+            )
+        )
+    except ValueError:
+        # The shape still exceeds the budget; callers attach the original JSON.
+        return encode_schema_to_wire({"type": "object"})
+
+
 def _encode_tool_parameters(
-    schema: dict[str, object], *, strict: bool
+    schema: dict[str, object], *, strict: bool, native_schema: bool = False
 ) -> tuple[list[object], str | None]:
     """工具参数 schema 编码与降级链（AIStudio2API encodeFunctionDeclaration 移植）。
 
@@ -692,21 +974,15 @@ def _encode_tool_parameters(
     _define_required_properties(normalized)
     encoding_failed = False
     try:
-        parameters = encode_schema_to_wire(normalized, include_required=True)
+        parameters = _encode_schema_to_wire(
+            _resolve_schema(
+                normalized, native_schema=native_schema, define_native_required=True
+            ),
+            include_required=True,
+        )
     except ValueError:
         encoding_failed = True
-        try:
-            parameters = encode_schema_to_wire(
-                _tool_schema_shape(normalized), include_required=True
-            )
-        except ValueError:
-            # shape 仍编码失败（复杂度超限的深嵌套 schema：shape 保留全部
-            # 递归层级，与原 schema 同超限）：降级为仅声明 object 类型的
-            # 最小 wire——完整 schema 原文已随降级附加到 description，
-            # 不再让整轮请求 400（docstring 承诺的彻底降级链）。
-            parameters = encode_schema_to_wire(
-                {"type": "object"}, include_required=True
-            )
+        parameters = _encode_fallback_shape(normalized)
     if (
         encoding_failed
         or strict
@@ -717,7 +993,12 @@ def _encode_tool_parameters(
     return parameters, None
 
 
-def encode_response_schema_to_wire(schema: dict[str, object]) -> list[object]:
+def encode_response_schema_to_wire(
+    schema: dict[str, object],
+    *,
+    native_schema: bool = False,
+    format_description: str | None = None,
+) -> list[object]:
     """结构化输出 responseSchema 编码与降级链。
 
     AIStudio2API encodeResponseSchema 移植：完整编码失败时降级为 shape
@@ -725,32 +1006,52 @@ def encode_response_schema_to_wire(schema: dict[str, object]) -> list[object]:
     原文附加到根 description（已附加时幂等）。
     """
     encoding_failed = False
+    resolved_description = None
     try:
-        wire = encode_schema_to_wire(schema)
+        root = _resolve_schema(schema, native_schema=native_schema)
+        try:
+            wire = _encode_schema_to_wire(root)
+            if format_description:
+                resolved_description = root.get("description")
+        finally:
+            del root  # Release expanded definitions before fallback serialization.
     except ValueError:
         encoding_failed = True
-        try:
-            wire = encode_schema_to_wire(_tool_schema_shape(schema))
-        except ValueError:
-            # 同 _encode_tool_parameters：shape 仍超限时彻底降级为仅声明
-            # object 类型的最小 wire，完整 schema 附加到根 description。
-            wire = encode_schema_to_wire({"type": "object"})
-    if (
+        wire = _encode_fallback_shape(schema)
+
+    # A direct annotation (even on a $ref sibling), or one promoted by
+    # resolution, already owns the root. Generated default/constraint notes
+    # aren't schema annotations, even if their text happens to match.
+    if format_description and any(
+        isinstance(value, str) and value and not value.isspace()
+        for value in (schema.get("description"), resolved_description)
+    ):
+        format_description = None
+    needs_note = (
         encoding_failed
         or _schema_has_lossy_keys(schema, response=True)
         or _schema_has_empty_enum(schema)
-    ):
+    )
+    if needs_note or format_description:
         existing = (
             wire[SchemaIndex.DESCRIPTION]
             if len(wire) > SchemaIndex.DESCRIPTION
             else None
         )
         description = existing if isinstance(existing, str) else ""
-        if _RESPONSE_SCHEMA_NOTE not in description:
-            wire = JspbArray(wire)
-            wire[SchemaIndex.DESCRIPTION] = (
-                f"{description}\n{_RESPONSE_SCHEMA_NOTE}{_compact_schema_json(schema)}".strip()
+        if needs_note and _RESPONSE_SCHEMA_NOTE not in description:
+            description = f"{description}\n{_RESPONSE_SCHEMA_NOTE}{_compact_schema_json(schema)}".strip()
+        # Add the wrapper last: its text must not alter schema resolution, the
+        # fallback JSON (which describes the original), or the note's marker check.
+        if format_description:
+            description = (
+                f"{format_description}\n{description}"
+                if description and not description.isspace()
+                else format_description
             )
+        if description != existing:
+            wire = JspbArray(wire)
+            wire[SchemaIndex.DESCRIPTION] = description
             wire = wire.compact(max_index=SchemaIndex.PROPERTY_ORDERING)
     return wire
 
@@ -774,10 +1075,12 @@ def _function_declaration_name(declaration: dict[str, object]) -> str | None:
 # 硬顶的组合上界可控（值与键同量级，实际 KB 级/条）。
 _DECLARATION_CACHE_MAX = 512
 _DECLARATION_CACHE_MAX_KEY_BYTES = 256 * 1024
-_declaration_cache: dict[str, str] = {}
+_declaration_cache: dict[tuple[bool, str], str] = {}
 
 
-def encode_function_declaration_to_wire(declaration: dict[str, object]) -> list[object]:
+def encode_function_declaration_to_wire(
+    declaration: dict[str, object], *, native_schema: bool = False
+) -> list[object]:
     """函数声明 → Playground wire 数组（AIStudio2API encodeFunctionDeclaration 移植）。
 
     - 函数名超 63 字节截短 + sha256 后缀（Playground 长度限制）；响应侧
@@ -786,19 +1089,24 @@ def encode_function_declaration_to_wire(declaration: dict[str, object]) -> list[
       shape 而非整体 400，wire 无法表达的约束以完整 JSON Schema 附加到
       description；
     - ``strict``（OpenAI strict mode）透传时同样附加完整 schema；
-    - 同一声明（含 strict 标志，它取自声明本身）跨请求结果恒等，走
+    - 同一 schema 方言中的相同声明（含 strict 标志）跨请求结果恒等，走
       ``_declaration_cache`` 记忆化。
     """
-    if isinstance(declaration.get("function"), dict):
-        declaration = declaration["function"]  # type: ignore[assignment]
-    cache_key = ""
+    if isinstance(nested := declaration.get("function"), dict):
+        declaration = nested
+        native_schema = False
+    primary = declaration.get("parameters")
+    # Compatibility translators also produce "parameters". Trust the route,
+    # and only apply this dialect when the direct parameters dictionary wins.
+    native_schema = native_schema and isinstance(primary, dict) and bool(primary)
+    cache_key = None
     try:
         key = json.dumps(declaration, ensure_ascii=False, separators=(",", ":"))
         if len(key) <= _DECLARATION_CACHE_MAX_KEY_BYTES:
-            cache_key = key
+            cache_key = (native_schema, key)
     except (TypeError, ValueError):
         # 声明含非 JSON 类型（编程构造的极端入参）：跳过记忆化直接编码
-        cache_key = ""
+        pass
     if cache_key:
         cached = _declaration_cache.get(cache_key)
         if cached is not None:
@@ -812,7 +1120,7 @@ def encode_function_declaration_to_wire(declaration: dict[str, object]) -> list[
     if not isinstance(description, str):
         description = ""
     parameters = (
-        declaration.get("parameters")
+        primary
         or declaration.get("parametersJsonSchema")
         or declaration.get("parameters_json_schema")
         or declaration.get("input_schema")
@@ -821,7 +1129,9 @@ def encode_function_declaration_to_wire(declaration: dict[str, object]) -> list[
     wire = JspbArray([_wire_function_name(name)])
     if isinstance(parameters, dict) and parameters:
         parameters_wire, embed_json = _encode_tool_parameters(
-            parameters, strict=declaration.get("strict") is True
+            parameters,
+            strict=declaration.get("strict") is True,
+            native_schema=native_schema,
         )
         if embed_json is not None:
             description = f"{description}\n{_TOOL_ARGUMENTS_SCHEMA_NOTE}{embed_json}"

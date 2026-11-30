@@ -14,6 +14,10 @@ from aistudio_api.api.response_models import (
 )
 from aistudio_api.domain.models import GeneratedImage, ResponsePart
 from aistudio_api.infrastructure.gateway.wire_parser import PositionalTextCall
+from aistudio_api.infrastructure.gateway.wire_types import (
+    CODE_RESULT_OUTCOMES,
+    status_only_code_outcome,
+)
 
 _report_json = TypeAdapter(dict[str, object])
 
@@ -105,12 +109,7 @@ def _tool_part_fields(value: dict[str, object], payload_key: str) -> dict[str, o
 
 
 _CODE_LANGUAGES = {0: "LANGUAGE_UNSPECIFIED", 1: "PYTHON"}
-_CODE_OUTCOMES = {
-    0: "OUTCOME_UNSPECIFIED",
-    1: "OUTCOME_OK",
-    2: "OUTCOME_FAILED",
-    3: "OUTCOME_DEADLINE_EXCEEDED",
-}
+_CODE_OUTCOMES = {0: "OUTCOME_UNSPECIFIED", **CODE_RESULT_OUTCOMES}
 
 
 def _code_fields(
@@ -118,14 +117,19 @@ def _code_fields(
 ) -> dict[str, object] | None:
     if isinstance(raw, str):
         return {kind: enums[0], payload_key: raw}
-    if isinstance(raw, list) and len(raw) > 1 and isinstance(raw[1], str):
+    if not isinstance(raw, list):
+        return None
+    if len(raw) > 1 and isinstance(raw[1], str):
         tag = raw[0]
         status = enums.get(tag, enums[0]) if isinstance(tag, int) else enums[0]
         fields: dict[str, object] = {kind: status, payload_key: raw[1]}
-        if len(raw) > 2 and isinstance(raw[2], str) and raw[2]:
-            fields["id"] = raw[2]
-        return fields
-    return None
+    elif kind == "outcome" and (outcome := status_only_code_outcome(raw)) is not None:
+        fields = {kind: outcome}
+    else:
+        return None
+    if len(raw) > 2 and isinstance(raw[2], str) and raw[2]:
+        fields["id"] = raw[2]
+    return fields
 
 
 def encode_response_part(part: ResponsePart) -> dict[str, object]:

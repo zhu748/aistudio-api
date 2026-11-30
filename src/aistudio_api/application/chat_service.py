@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from aistudio_api.api.schemas import (
+        GeminiCodeExecutionResult,
         GeminiContent,
         GeminiFunctionResponse,
         GeminiGenerateContentRequest,
@@ -42,6 +43,7 @@ from aistudio_api.infrastructure.gateway.model_defaults import (
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_spec import ThinkingConfigIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
+    CODE_RESULT_TAGS,
     AistudioContent,
     AistudioImageOutputMode,
     AistudioPart,
@@ -634,7 +636,8 @@ def _assistant_prefix(contents: list[AistudioContent]) -> str:
                 )
             elif part.code_execution_result is not None:
                 _, output = part.code_execution_result
-                block("```text\n" + (output or "").removesuffix("\n") + "\n```")
+                if output is not None:
+                    block("```text\n" + output.removesuffix("\n") + "\n```")
     return "".join(chunks)
 
 
@@ -799,6 +802,15 @@ def _match_pending_calls(
     return owners
 
 
+def _strip_code_result_signature(result: GeminiCodeExecutionResult) -> bool:
+    # An SDK echo cannot distinguish [status] from a padded [status, null].
+    return (
+        result.output is None
+        or result.id is not None
+        or result.outcome.upper() not in CODE_RESULT_TAGS
+    )
+
+
 def _convert_part(
     part: GeminiPart, result_owner: _ToolOwner | None = None
 ) -> list[AistudioPart]:
@@ -905,6 +917,8 @@ def _convert_part(
         native._compat_name_rewritten = fc._compat_name_rewritten
     if (code := part.executableCode) is not None:
         native.executable_code = (code.language, code.code)
+        # Forward correlation IDs without changing which signatures are retained.
+        native.executable_code_id = code.id or None
         if code.id is not None or code.language.upper() not in (
             "PYTHON",
             "1",
@@ -913,12 +927,8 @@ def _convert_part(
             native.thought_signature = None
     if (result := part.codeExecutionResult) is not None:
         native.code_execution_result = (result.outcome, result.output)
-        if result.id is not None or result.outcome.upper() not in (
-            "OUTCOME_OK",
-            "OUTCOME_FAILED",
-            "OUTCOME_DEADLINE_EXCEEDED",
-        ):
-            # The typed wire encoder does not carry code IDs or other outcomes.
+        native.code_execution_result_id = result.id or None
+        if _strip_code_result_signature(result):
             native.thought_signature = None
     return [native] if native.text is not None or not _is_hollow_part(native) else []
 
@@ -994,15 +1004,7 @@ def _normalize_contents(req: GeminiGenerateContentRequest) -> list[AistudioConte
                 elif (
                     (res := part.codeExecutionResult) is not None
                     and part.thoughtSignature
-                    and (
-                        res.id is not None
-                        or res.outcome.upper()
-                        not in (
-                            "OUTCOME_OK",
-                            "OUTCOME_FAILED",
-                            "OUTCOME_DEADLINE_EXCEEDED",
-                        )
-                    )
+                    and _strip_code_result_signature(res)
                 ):
                     stripped_note = "lossy_code_result_stripped"
                 fc = part.functionCall
@@ -1117,6 +1119,8 @@ def _normalize_tools(
     req: GeminiGenerateContentRequest,
     model: str,
     defaults: ModelDefaults,
+    *,
+    native_schema: bool,
 ) -> tuple[list[list[object]] | None, dict[str, str], list[object] | None]:
     """tools → (候选工具容器列表, wire 名→原名还原表, toolConfig fcc wire)。
 
@@ -1152,7 +1156,9 @@ def _normalize_tools(
                 builtin_tool_names.append("code_execution")
             if tool.functionDeclarations:
                 for decl in tool.functionDeclarations:
-                    encoded = encode_function_declaration_to_wire(decl)
+                    encoded = encode_function_declaration_to_wire(
+                        decl, native_schema=native_schema
+                    )
                     decl_name = _function_declaration_name(decl)
                     if allowed is not None and decl_name not in allowed:
                         continue
@@ -1227,6 +1233,8 @@ def _normalize_generation_overrides(
     req: GeminiGenerateContentRequest,
     model: str,
     defaults: ModelDefaults,
+    *,
+    native_schema: bool,
 ) -> dict[str, object]:
     """generationConfig → 用户显式指定的生成参数覆盖表（无则空 dict）。
 
@@ -1257,7 +1265,11 @@ def _normalize_generation_overrides(
         if generation_config.responseSchema is not None:
             response_schema = generation_config.responseSchema
             overrides["response_schema"] = (
-                encode_response_schema_to_wire(response_schema)
+                encode_response_schema_to_wire(
+                    response_schema,
+                    native_schema=native_schema,
+                    format_description=generation_config._openai_format_description,
+                )
                 if isinstance(response_schema, dict)
                 else response_schema
             )
@@ -1334,7 +1346,10 @@ def _normalize_generation_overrides(
 
 
 def normalize_gemini_request(
-    req: GeminiGenerateContentRequest, requested_model: str
+    req: GeminiGenerateContentRequest,
+    requested_model: str,
+    *,
+    native_schema: bool = False,
 ) -> NormalizedGeminiRequest:
     """Gemini 官方请求 → AIStudio wire 请求（编排层，具体域见各 _normalize_* 辅助）。"""
     if not req.contents:
@@ -1362,10 +1377,10 @@ def normalize_gemini_request(
 
     model_defaults = resolve_model_defaults(model)
     tools, function_name_restore, tool_config = _normalize_tools(
-        req, model, model_defaults
+        req, model, model_defaults, native_schema=native_schema
     )
     generation_config_overrides = _normalize_generation_overrides(
-        req, model, model_defaults
+        req, model, model_defaults, native_schema=native_schema
     )
     generation_config = req.generationConfig
 

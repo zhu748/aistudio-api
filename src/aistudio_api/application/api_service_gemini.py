@@ -8,10 +8,10 @@ import json
 import random
 import re
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -93,6 +93,9 @@ from aistudio_api.infrastructure.request_context import (
 from aistudio_api.infrastructure.signature_trace import get_signature_trace
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.health import get_signer_health
+
+if TYPE_CHECKING:
+    from aistudio_api.application._unary_chat_prefix import UnaryChatPrefix
 
 logger = get_logger("api.gemini")
 
@@ -777,8 +780,11 @@ async def handle_gemini_generate_content(
     stream: bool,
     anti_truncation: bool | None = None,
     sdk_terminal: bool = False,
+    native_schema: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
+    unary_chat_prefix: UnaryChatPrefix | None = None,
+    mark_native_terminal: Callable[[bytes], bytes] | None = None,
 ):
     observation = current_request.get()
     if observation is not None:
@@ -823,8 +829,10 @@ async def handle_gemini_generate_content(
             anti_truncation=anti_truncation,
             force_buffer=force_buffer,
             sdk_terminal=sdk_terminal,
+            native_schema=native_schema,
             migrate_history=migrate_history,
             include_start_usage=include_start_usage,
+            mark_native_terminal=mark_native_terminal,
         )
 
     last_error: Exception | None = None
@@ -850,7 +858,9 @@ async def handle_gemini_generate_content(
             # 逐尝试重建会让带大工具 schema 的请求在 403 阶梯重放跳（复用
             # 已签名请求、归一化产物被整体丢弃）白付全量 deepcopy+编码。
             if normalized is None:
-                normalized = normalize_gemini_request(req, model_path)
+                normalized = normalize_gemini_request(
+                    req, model_path, native_schema=native_schema
+                )
                 at_ctx = prepare_anti_truncation(normalized, override=anti_truncation)
             assert at_ctx is not None  # 与 normalized 同步初始化
             logger.info(
@@ -936,6 +946,15 @@ async def handle_gemini_generate_content(
                 response_obj.candidates[0].content.parts.append(
                     GeminiPartResponse(text=diagnostic)
                 )
+            elif (
+                unary_chat_prefix is not None
+                and variant is None
+                and not at_ctx.active
+                and final_fr == "STOP"
+            ):
+                # Only the winning real unary output can certify Chat details.
+                # Never pass the raw document to the route, trace, or response.
+                unary_chat_prefix.inspect(output)
             return response_obj
         except asyncio.CancelledError:
             # 客户端断开（_DeferredResponse 断连）/保活 504 取消任务：
@@ -1257,39 +1276,50 @@ class GeminiStreamResponse(HeartbeatStreamingResponse):
     # comments. Empty SSE blocks keep bytes flowing without producing SDK chunks.
     heartbeat = b"\n\n"
 
-    def __init__(self, frames: AsyncGenerator[dict[str, object], None]) -> None:
+    def __init__(
+        self,
+        frames: AsyncGenerator[dict[str, object], None],
+        *,
+        mark_native_terminal: Callable[[bytes], bytes] | None = None,
+    ) -> None:
         self.frames = frames
+        charset = self.charset
 
-        async def encode() -> AsyncGenerator[str, None]:
+        def encode_content(frame: dict[str, object]) -> str | bytes:
+            # Keep candidate and Part references out of the suspended iterator.
+            candidates = frame.get("candidates")
+            if (
+                isinstance(candidates, list)
+                and candidates
+                and isinstance(first := candidates[0], dict)
+            ):
+                content = first.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if isinstance(parts, list) and parts:
+                    record_native_gemini_parts(parts)
+                    if mark_native_terminal is not None and first.get("finishReason"):
+                        # Encode once and register the exact bytes the sender gets.
+                        return mark_native_terminal(_encode_sse(frame).encode(charset))
+            return _encode_sse(frame)
+
+        async def encode() -> AsyncGenerator[str | bytes, None]:
             saw_error = False
             try:
                 async for frame in frames:
                     if isinstance(frame, _GeminiFailureFrame) or "error" in frame:
                         saw_error = True
+                        if (
+                            isinstance(frame, _GeminiFailureFrame)
+                            and frame.native_diagnostic is not None
+                        ):
+                            yield _encode_sse(
+                                _content_frame([{"text": frame.native_diagnostic}])
+                            )
+                        yield _encode_sse(frame)
                     else:
-                        candidates = frame.get("candidates")
-                        if isinstance(candidates, list) and candidates:
-                            first = candidates[0]
-                            content = (
-                                first.get("content")
-                                if isinstance(first, dict)
-                                else None
-                            )
-                            parts = (
-                                content.get("parts")
-                                if isinstance(content, dict)
-                                else None
-                            )
-                            if isinstance(parts, list) and parts:
-                                record_native_gemini_parts(parts)
-                    if (
-                        isinstance(frame, _GeminiFailureFrame)
-                        and frame.native_diagnostic is not None
-                    ):
-                        yield _encode_sse(
-                            _content_frame([{"text": frame.native_diagnostic}])
-                        )
-                    yield _encode_sse(frame)
+                        yield encode_content(frame)
+                    # The write returned; the next frame may take arbitrarily long.
+                    del frame
                 if not saw_error and (trace := get_signature_trace()) is not None:
                     trace.emit_inbound_log()
             finally:
@@ -1700,8 +1730,10 @@ def _build_gemini_streaming_response(
     anti_truncation: bool | None = None,
     force_buffer: bool = False,
     sdk_terminal: bool = False,
+    native_schema: bool = False,
     migrate_history: bool = False,
     include_start_usage: bool = False,
+    mark_native_terminal: Callable[[bytes], bytes] | None = None,
 ) -> GeminiStreamResponse:
     """构建 Gemini 流式响应（暴露结构化 frames 供适配层消费）。"""
 
@@ -1746,7 +1778,9 @@ def _build_gemini_streaming_response(
                 # 路径：逐尝试重建在 403 重放跳是纯浪费，且 prepare 会原地
                 # 注入、必须只执行一次）。
                 if normalized is None:
-                    normalized = normalize_gemini_request(req, model_path)
+                    normalized = normalize_gemini_request(
+                        req, model_path, native_schema=native_schema
+                    )
                     at_ctx = prepare_anti_truncation(
                         normalized, override=anti_truncation
                     )
@@ -1821,6 +1855,8 @@ def _build_gemini_streaming_response(
                                     continue
                             has_yielded_any = True
                             yield frame
+                            # Keep the unsent SDK tail, not this accepted frame.
+                            del frame
                         auth_manager.current_prepared = None
                         stream_completed = True
                         break
@@ -1943,7 +1979,9 @@ def _build_gemini_streaming_response(
                 with contextlib.suppress(Exception):
                     _record_stream_disconnect(normalized, state, serving_account_id)
 
-    return GeminiStreamResponse(stream_response())
+    return GeminiStreamResponse(
+        stream_response(), mark_native_terminal=mark_native_terminal
+    )
 
 
 def _has_named_count_declaration(request: GeminiGenerateContentRequest) -> bool:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -122,17 +122,22 @@ def _to_variant_model(
     )
 
 
-def _expand_anti_truncation_variants(
+def _iter_listed_variants(
     discovered: Sequence[Mapping[str, object]],
-) -> list[GeminiModelResponse]:
+    *,
+    requested_id: str | None = None,
+) -> Iterator[GeminiModelResponse]:
     """为面板选中的模型生成流式 / 非流式两个抗截断变体条目。
 
      变体功能关闭时返回空；生图 / 视频 / 音频模型会被抗截断传输安全
     旁路，不暴露变体以免误导。"""
+    if requested_id is not None and not requested_id.endswith(
+        (STREAM_VARIANT_SUFFIX, BUFFER_VARIANT_SUFFIX)
+    ):
+        return
     selected = get_selected_variant_models()
     if not selected:
-        return []
-    variants: list[GeminiModelResponse] = []
+        return
     for item in discovered:
         clean_id = str(item.get("id") or item.get("name") or "").removeprefix("models/")
         if clean_id.lower() not in selected:
@@ -143,9 +148,12 @@ def _expand_anti_truncation_variants(
             or item.get("is_audio_model")
         ):
             continue
-        variants.append(_to_variant_model(item, buffered=False))
-        variants.append(_to_variant_model(item, buffered=True))
-    return variants
+        for suffix, buffered in (
+            (STREAM_VARIANT_SUFFIX, False),
+            (BUFFER_VARIANT_SUFFIX, True),
+        ):
+            if requested_id is None or requested_id == clean_id + suffix:
+                yield _to_variant_model(item, buffered=buffered)
 
 
 @router.get("/v1beta/models", response_model=GeminiModelListResponse)
@@ -182,7 +190,7 @@ async def list_models(
         session=session, force_refresh=bool(force_refresh)
     )
     models = [_to_gemini_model(item) for item in discovered]
-    models.extend(_expand_anti_truncation_variants(discovered))
+    models.extend(_iter_listed_variants(discovered))
     logger.debug("返回模型列表: count=%d, force_refresh=%s", len(models), force_refresh)
     return GeminiModelListResponse(models=models)
 

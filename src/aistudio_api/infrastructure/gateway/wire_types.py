@@ -27,6 +27,21 @@ _INLINE_B64_TRANSLATION = str.maketrans(
 )
 
 
+def _inline_b64_translation_table() -> bytes:
+    # Translate the compact ASCII alphabet; NUL marks an invalid input byte.
+    table = bytearray(128)
+    for code in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=":
+        table[code] = code
+    table[ord("-")] = ord("+")
+    table[ord("_")] = ord("/")
+    return bytes(table)
+
+
+_INLINE_B64_TABLE = _inline_b64_translation_table()
+# str.split() also recognizes the four ASCII separators U+001C through U+001F.
+_INLINE_B64_WHITESPACE = tuple(chr(i) for i in range(128) if chr(i).isspace())
+
+
 def _normalize_standard_base64(value: str, *, pad_standard: bool = False) -> str:
     """归一化 URL-safe（可选补 padding 的标准）Base64 到标准字母表。
 
@@ -63,14 +78,30 @@ def _normalize_standard_base64(value: str, *, pad_standard: bool = False) -> str
 def _normalize_inline_base64(value: str) -> str:
     """Canonicalize media without allocating a second, decoded image buffer."""
     standard = value
+    compact = False
     if _STANDARD_B64_RE.fullmatch(value) is None:
-        if ("-" in value or "_" in value) and ("+" in value or "/" in value):
+        urlsafe = "-" in value or "_" in value
+        if urlsafe and ("+" in value or "/" in value):
             return value
-        standard = value.translate(_INLINE_B64_TRANSLATION)
-        if not standard or _STANDARD_B64_RE.fullmatch(standard) is None:
-            return value
+        compact = (
+            urlsafe
+            and type(value) is str
+            and (size := len(value)) >= 32_768
+            and size % 4 == 0
+            and value.isascii()
+            and not any(ws in value for ws in _INLINE_B64_WHITESPACE)
+        )
+        if compact:
+            # Translate and mark invalid bytes in the same output buffer.
+            standard = value.translate(_INLINE_B64_TABLE)
+        else:
+            standard = value.translate(_INLINE_B64_TRANSLATION)
+            if not standard or _STANDARD_B64_RE.fullmatch(standard) is None:
+                return value
     padding = 2 if standard.endswith("==") else int(standard.endswith("="))
     length = len(standard) - padding
+    if compact and ("\0" in standard or standard.find("=", 0, length) != -1):
+        return value
     required = (-length) % 4
     if required == 3 or padding not in (0, required):
         return value
@@ -157,6 +188,24 @@ class MediaResolution(IntEnum):
 
 class ImageOutputType(IntEnum):
     IMAGE = 2
+
+
+CODE_RESULT_OUTCOMES = {
+    1: "OUTCOME_OK",
+    2: "OUTCOME_FAILED",
+    3: "OUTCOME_DEADLINE_EXCEEDED",
+}
+CODE_RESULT_TAGS = {name: tag for tag, name in CODE_RESULT_OUTCOMES.items()}
+
+
+def status_only_code_outcome(record: list[object]) -> str | None:
+    """A known outcome alone is data, but an unspecified or malformed tag is not."""
+    if not 1 <= len(record) <= 3 or (len(record) > 1 and record[1] is not None):
+        return None
+    if len(record) == 3 and not (isinstance(record[2], str) and record[2]):
+        return None
+    tag = record[0]
+    return CODE_RESULT_OUTCOMES.get(tag) if type(tag) is int else None
 
 
 @dataclass(frozen=True)
@@ -392,7 +441,10 @@ class AistudioPart:
     function_call: tuple[str, object] | tuple[str, object, str] | None = None
     function_response: tuple[str, object] | tuple[str, object, str] | None = None
     executable_code: tuple[str, str] | None = None
-    code_execution_result: tuple[str, str] | None = None
+    code_execution_result: tuple[str, str | None] | None = None
+    # Optional third wire fields; callers still unpack the payloads as pairs.
+    executable_code_id: str | None = field(default=None, kw_only=True)
+    code_execution_result_id: str | None = field(default=None, kw_only=True)
     thought_signature: str | None = None
     thought: bool = False
     raw_wire: list[object] | None = field(default=None, repr=False)
@@ -469,7 +521,10 @@ class AistudioPart:
             lang = self.executable_code[0]
             code = self.executable_code[1] if len(self.executable_code) > 1 else ""
             lang_code = 1 if str(lang).upper() in ("1", "PYTHON") else 0
-            wire[PartIndex.EXECUTABLE_CODE] = [lang_code, code]
+            code_wire: list[object] = [lang_code, code]
+            if self.executable_code_id:
+                code_wire.append(self.executable_code_id)
+            wire[PartIndex.EXECUTABLE_CODE] = code_wire
         # 一条上游 part 常同时带代码与执行结果（下标 8/9），必须分别写入，
         # 用 if/return 串联会丢掉后半部分。
         if self.code_execution_result:
@@ -479,17 +534,19 @@ class AistudioPart:
                 if len(self.code_execution_result) > 1
                 else ""
             )
-            outcome_map = {
-                "OUTCOME_OK": 1,
-                "OUTCOME_FAILED": 2,
-                "OUTCOME_DEADLINE_EXCEEDED": 3,
-            }
+            if output is None and outcome not in CODE_RESULT_TAGS:
+                raise ValueError("A status-only code result requires a known outcome")
             outcome_code = (
-                outcome_map.get(str(outcome).upper(), 1)
+                CODE_RESULT_TAGS.get(str(outcome).upper(), 1)
                 if isinstance(outcome, str)
                 else int(outcome)
             )
-            wire[PartIndex.CODE_RESULT] = [outcome_code, output]
+            result_wire: list[object] = [outcome_code]
+            if output is not None or self.code_execution_result_id:
+                result_wire.append(output)
+            if self.code_execution_result_id:
+                result_wire.append(self.code_execution_result_id)
+            wire[PartIndex.CODE_RESULT] = result_wire
         if self.text is not None:
             # All other fields have already had their chance to populate wire.
             if not wire:

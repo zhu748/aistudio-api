@@ -21,6 +21,10 @@ from fastapi import HTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from aistudio_api.application.responses_delivery import (
+    ResponsesFailure,
+    ResponsesTimeoutFrames,
+)
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import RequestMemoryLimitExceeded
 from aistudio_api.infrastructure.request_context import (
@@ -204,6 +208,24 @@ def _is_terminal_event(path: str, body: bytes) -> bool:
     return False
 
 
+@dataclass(slots=True)
+class _NativeTerminalDelivery:
+    """One request-local encoder hint. It does not itself acknowledge a send."""
+
+    pending: bytes | None = field(default=None, repr=False)
+    closed: bool = False
+
+    def mark(self, body: bytes) -> bytes:
+        # Hold the exact immutable body across ASGI queues, never a copy or id.
+        if not self.closed:
+            self.pending = body
+        return body
+
+    def close(self) -> None:
+        self.pending = None
+        self.closed = True
+
+
 @dataclass
 class _ResponseObserver:
     """__call__ 内观测到的请求/响应状态（原 14 个 nonlocal 闭包变量）。
@@ -307,6 +329,15 @@ class RequestMiddleware:
         responses_call = model_call and path == "/v1/responses"
         if responses_call:
             scope["state"]["responses_accept_event"] = None
+        native = (
+            _NativeTerminalDelivery()
+            if model_call
+            and path.startswith("/v1beta/")
+            and path.endswith(":streamGenerateContent")
+            else None
+        )
+        if native is not None:
+            scope["state"]["mark_native_terminal"] = native.mark
         # Management payloads can contain cookies, complete config and credentials.
         capture_client = model_call and is_dump_to_file_enabled()
         dump_enabled = capture_client or (model_call and is_dump_requests_enabled())
@@ -563,7 +594,12 @@ class RequestMiddleware:
                     # Bound the actual socket send outside BaseHTTPMiddleware's
                     # memory channels, including the final timeout error body.
                     async with asyncio.timeout(settings.stream_send_timeout):
-                        await send(message)
+                        try:
+                            await send(message)
+                        except BaseException:
+                            if native is not None:
+                                native.close()
+                            raise
                 except TimeoutError as exc:
                     detail = "Downstream response send timed out"
                     if not observer.response_delivered:
@@ -590,7 +626,14 @@ class RequestMiddleware:
                 if not message.get("more_body", False):
                     observer.completed = True
                 if observer.is_stream:
-                    if _is_terminal_event(path, body):
+                    # Internal writers can run ahead of the socket, or a
+                    # middleware can replace/drop a frame. Only this exact
+                    # accepted body may bypass the structural wire detector.
+                    if (
+                        native is not None
+                        and native.pending is not None
+                        and body is native.pending
+                    ) or _is_terminal_event(path, body):
                         observer.stream_terminal_sent = True
                     elif path == "/v1/chat/completions" and _is_chat_choice_finish(
                         body
@@ -626,6 +669,8 @@ class RequestMiddleware:
                 ):
                     observer.json_payload_sent = True
                 if observer.response_delivered and observer.delivered_outcome is None:
+                    if native is not None:
+                        native.close()
                     observer.delivered_outcome = (
                         context.result,
                         context.error,
@@ -738,7 +783,23 @@ class RequestMiddleware:
                     return
                 failure = scope.get("state", {}).get("stream_failure")
                 if observer.is_stream and callable(failure):
-                    chunks = cast(Callable[[str], list[str]], failure)(context.error)
+                    chunks = cast(ResponsesFailure, failure)(context.error)
+                    if isinstance(chunks, ResponsesTimeoutFrames):
+                        try:
+                            for body in map(str.encode, chunks):
+                                await observed_send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": body,
+                                        "more_body": chunks.more_body,
+                                    }
+                                )
+                                del body  # release before the next pull
+                        finally:
+                            # Rejected writes must not pin the unused recovery
+                            # snapshot during a potentially slow history write.
+                            del chunks
+                        return
                     # An idempotent error handler may have nothing left to emit.
                     # Still send the final HTTP body so clients do not hang.
                     if not chunks:
@@ -778,6 +839,11 @@ class RequestMiddleware:
             else:
                 raise
         finally:
+            if native is not None:
+                # Release dropped/unsent frames before potentially slow history
+                # persistence. Even an encoder holding the old hook is disarmed.
+                native.close()
+                scope["state"].pop("mark_native_terminal", None)
             try:
                 cancelled = None
                 if disconnect_watch is not None:
@@ -884,6 +950,14 @@ class RequestMiddleware:
                     scope["state"].pop("stream_failure", None)
                 if responses_call:
                     scope["state"].pop("responses_accept_event", None)
+                # Idle connections can outlive the request with a copy of its
+                # context. Only the compact trace is useful after persistence.
+                if (
+                    model_call
+                    and admitted
+                    and (trace := get_signature_trace()) is not None
+                ):
+                    trace.clear_inbound_sources()
                 current_request.reset(token)
                 if admitted:
                     try:

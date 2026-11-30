@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -948,7 +948,8 @@ class ModelDiscoveryService:
         self._cache_ttl = cache_ttl_seconds
         self._cached_models: list[dict[str, object]] = []
         self._lookup_index: (
-            tuple[list[dict[str, object]], dict[str, Mapping[str, object]]] | None
+            tuple[Sequence[Mapping[str, object]], dict[str, Mapping[str, object]]]
+            | None
         ) = None
         self._last_fetched_at: float = 0.0
         self._catalog_generation = object()
@@ -1156,7 +1157,7 @@ class ModelDiscoveryService:
         self._last_fetched_at = 0.0
 
     def _model_index(
-        self, models: list[dict[str, object]]
+        self, models: Sequence[Mapping[str, object]]
     ) -> dict[str, Mapping[str, object]]:
         snapshot = self._lookup_index
         # Catalog updates publish a new list. Lookups share its first-match index.
@@ -1170,6 +1171,14 @@ class ModelDiscoveryService:
     ) -> Mapping[str, object] | None:
         """根据 model_id 或模型别名获取单个模型元数据（含保底匹配）。"""
         discovered = await self.get_models(session=session)
+        return self.find_model_by_id(model_id, discovered)
+
+    def find_model_by_id(
+        self, model_id: str, discovered: Sequence[Mapping[str, object]]
+    ) -> Mapping[str, object] | None:
+        """Look up an ID or alias in one discovery snapshot, then the static fallback."""
+        # 与 get_cached_model_info 一致地大小写不敏感，避免同一别名仅因大小写
+        # 不同在两个入口一个命中一个 404。
         clean_target = model_id.removeprefix("models/").lower()
         return self._model_index(discovered).get(
             clean_target, _STATIC_MODEL_IDS.get(clean_target)

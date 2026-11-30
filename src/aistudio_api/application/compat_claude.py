@@ -11,6 +11,7 @@ thinking.budget_tokens → 思考等级映射。
 
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
@@ -88,6 +89,48 @@ def _claude_document_text(source: dict[str, object]) -> str | None:
     return None
 
 
+def _claude_plain_document_chunks(
+    document: dict[str, object], source: dict[str, object]
+) -> list[str]:
+    """Read chunks of a content-source document only when all are plain text."""
+    chunks = source.get("content")
+    if (
+        document.keys() != {"type", "source"}
+        or source.keys() != {"type", "content"}
+        or not isinstance(chunks, list)
+    ):
+        return []
+    texts: list[str] = []
+    for chunk in chunks:
+        if (
+            not isinstance(chunk, dict)
+            or chunk.keys() != {"type", "text"}
+            or chunk.get("type") != "text"
+            or not isinstance(text := chunk.get("text"), str)
+        ):
+            return []
+        texts.append(text)
+    return texts
+
+
+def _inline_citation_source(source: dict[str, object]) -> bool:
+    """Recognize ordinary, directly supplied text and PDF documents only."""
+    data = _as_str(source.get("data"))
+    if source.get("type") == "text" and source.get("media_type") == "text/plain":
+        return bool(data) and not data.isspace()
+    if (
+        source.get("type") != "base64"
+        or source.get("media_type") != "application/pdf"
+        or len(data) % 4
+    ):
+        return False
+    # Decode only the header, never a second copy of the attachment.
+    try:
+        return base64.b64decode(data[:12], validate=True).startswith(b"%PDF-")
+    except ValueError:
+        return False
+
+
 def _reject_unsupported_user_block(
     block: object, message_index: int, block_index: int, item_index: int | None = None
 ) -> None:
@@ -96,16 +139,35 @@ def _reject_unsupported_user_block(
     kind = block.get("type")
     if kind in ("document", "image"):
         source = _as_dict(block.get("source"))
+        if (
+            kind == "document"
+            and item_index is None
+            and _as_dict(block.get("citations")).get("enabled") is True
+            and _inline_citation_source(source)
+        ):
+            raise ValueError(
+                f"messages[{message_index}].content[{block_index}].citations.enabled: "
+                "structured document citations are not supported; omit or disable "
+                "citations only if an answer without source locations is acceptable"
+            )
         if source.get("type") != "file":
             return
         file_id = _as_str(source.get("file_id"))
         if not file_id or file_id.isspace():
+            return
+    elif kind == "tool_reference" and item_index is not None:
+        tool_name = _as_str(block.get("tool_name"))
+        if not tool_name or tool_name.isspace():
             return
     elif kind != "search_result":
         return
     path = f"messages[{message_index}].content[{block_index}]"
     if item_index is not None:
         path += f".content[{item_index}]"
+    if kind == "tool_reference":
+        raise ValueError(
+            f"{path}: tool_reference is not supported in tool_result content"
+        )
     if kind == "search_result":
         raise ValueError(
             f"{path}: search_result is not supported; use plain text only if "
@@ -155,6 +217,40 @@ def _opaque_assistant_history_field(block: dict[str, object]) -> str | None:
             and _read_claude_signature(signature) is None
         ):
             return "thinking.signature"
+    return None
+
+
+def _document_citation_index(block: dict[str, object]) -> int | None:
+    """Find a typed source location on assistant text, not merely a citations key."""
+    citations = block.get("citations")
+    if not isinstance(citations, list) or not _as_str(block.get("text")):
+        return None
+    for index, anchor in enumerate(citations):
+        if not isinstance(anchor, dict):
+            continue
+        kind = anchor.get("type")
+        if kind == "char_location":
+            start, end = anchor.get("start_char_index"), anchor.get("end_char_index")
+            first = 0
+        elif kind == "page_location":
+            start, end = anchor.get("start_page_number"), anchor.get("end_page_number")
+            first = 1
+        else:
+            continue
+        doc = anchor.get("document_index")
+        title = anchor.get("document_title")
+        quote = _as_str(anchor.get("cited_text"))
+        if (
+            type(doc) is int
+            and doc >= 0
+            and type(start) is int
+            and type(end) is int
+            and first <= start < end
+            and quote
+            and not quote.isspace()
+            and (title is None or isinstance(title, str))
+        ):
+            return index
     return None
 
 
@@ -231,6 +327,11 @@ async def _claude_blocks_to_parts(
             source = _as_dict(block.get("source"))
             if is_user_content and (text := _claude_document_text(source)) is not None:
                 parts.append(GeminiPart(text=text))
+            elif is_user_content and source.get("type") == "content":
+                parts.extend(
+                    GeminiPart(text=s)
+                    for s in _claude_plain_document_chunks(block, source)
+                )
             elif source.get("type") == "base64":
                 part = _claude_base64_part(
                     source, "application/pdf", kind="document media"
@@ -278,6 +379,8 @@ async def _claude_blocks_to_parts(
                         text = _claude_document_text(source)
                         if text is not None:
                             texts.append(text)
+                        elif source.get("type") == "content":
+                            texts.extend(_claude_plain_document_chunks(item, source))
                         elif (
                             source.get("type") == "base64"
                             and source.get("media_type") == "application/pdf"
@@ -326,6 +429,30 @@ def _claude_system_parts(system: object) -> list[GeminiPart]:
         if block.get("type") == "text":
             parts.append(GeminiPart(text=_as_str(block.get("text"))))
     return parts
+
+
+def _claude_forced_tool_name(choice: dict[str, object]) -> str:
+    # The declaration filter compares original names exactly, before wire aliases.
+    return _as_str(choice.get("name")) if choice.get("type") == "tool" else ""
+
+
+def _check_strict_tool_declarations(req: ClaudeMessagesRequest) -> None:
+    """Do not promise schema-constrained input for a tool the model can call."""
+    choice = req.tool_choice or {}
+    if not req.tools or choice.get("type") == "none":
+        return
+    selected = _claude_forced_tool_name(choice)
+    for index, tool in enumerate(req.tools):
+        if tool.get("strict") is not True or tool.get("type") not in (None, "custom"):
+            continue
+        name = _as_str(tool.get("name"))
+        if not name or name.isspace() or (selected and name != selected):
+            continue
+        schema = tool.get("input_schema")
+        if isinstance(schema, dict) and schema.get("type") == "object":
+            raise ValueError(
+                f"tools[{index}].strict: strict tool input validation is not supported"
+            )
 
 
 def _claude_tools_to_gemini(
@@ -380,15 +507,13 @@ def _claude_tool_choice_to_config(
         return {"functionCallingConfig": {"mode": "ANY"}}
     if choice_type == "none":
         return {"functionCallingConfig": {"mode": "NONE"}}
-    if choice_type == "tool":
-        name = _as_str(tool_choice.get("name"))
-        if name:
-            return {
-                "functionCallingConfig": {
-                    "mode": "ANY",
-                    "allowedFunctionNames": [name],
-                }
+    if name := _claude_forced_tool_name(tool_choice):
+        return {
+            "functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": [name],
             }
+        }
     return None
 
 
@@ -479,9 +604,14 @@ async def claude_to_gemini_request(
     contents: list[GeminiContent] = []
     tool_name_by_id: dict[str, str | None] = {}
 
-    # Validate unsupported user blocks and assistant history before *any* media
+    # Validate roles, user blocks and assistant history before *any* media
     # fetch or charge. Also index tool_use owners for later tool_result blocks.
     for message_index, message in enumerate(req.messages):
+        if message.role == "system":
+            raise ValueError(
+                f"messages[{message_index}].role: in-conversation system messages "
+                "are not supported"
+            )
         if not isinstance(message.content, list):
             continue
         message_role = message.role.strip().lower()
@@ -493,7 +623,15 @@ async def claude_to_gemini_request(
         for block_index, block in enumerate(message.content):
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "tool_use":
+            if block.get("type") == "text":
+                if (index := _document_citation_index(block)) is not None:
+                    raise ValueError(
+                        f"messages[{message_index}].content[{block_index}].citations[{index}]: "
+                        "structured document citations cannot be replayed here; "
+                        "use the original provider or send only the visible text "
+                        "if the source locations are not needed"
+                    )
+            elif block.get("type") == "tool_use":
                 call_id = _as_str(block.get("id"))
                 name = _as_str(block.get("name"))
                 index_call_name(tool_name_by_id, call_id, name)
@@ -504,6 +642,8 @@ async def claude_to_gemini_request(
                     "continue with the original provider, or supply only the visible "
                     "transcript if you intend to omit that history"
                 )
+
+    _check_strict_tool_declarations(req)
 
     for message in req.messages:
         message_role = message.role.strip().lower()
@@ -1306,6 +1446,8 @@ async def claude_stream_adapter(
                             signature=raw_sig,
                             reason=reason,
                         )
+                # The next source frame can be idle after this event was sent.
+                event = None
         except Exception as exc:
             logger.warning("Claude 流式转换异常: %s", exc)
             record_result(

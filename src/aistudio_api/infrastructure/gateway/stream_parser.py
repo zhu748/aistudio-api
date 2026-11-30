@@ -302,7 +302,7 @@ class IncrementalJSONStreamParser:
                             raise
                         parsed = repaired
                         del repaired
-                    del chunk
+                    del chunk  # Do not retain the joined wire row across the yield.
                     if isinstance(parsed, list):
                         yield parsed
                     del parsed

@@ -278,7 +278,7 @@ async def test_independently_signed_thoughts_and_empty_sibling_round_trip_cold(
     await _sdk_roundtrip(route, protocol, stream)
     expected = (
         [AistudioPart(text="alphabeta", thought=True), owning[-1]]
-        if protocol == "chat"
+        if protocol == "chat" and stream
         else owning
     )
     assert route.wire.model_wire == [part.to_wire() for part in expected]
