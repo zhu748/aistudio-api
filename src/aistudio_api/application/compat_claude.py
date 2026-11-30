@@ -436,16 +436,27 @@ def _claude_forced_tool_name(choice: dict[str, object]) -> str:
     return _as_str(choice.get("name")) if choice.get("type") == "tool" else ""
 
 
+# Exact hosted caller literals in the stable and beta Anthropic tool schemas.
+_HOSTED_TOOL_CALLERS = (
+    "code_execution_20250825",
+    "code_execution_20260120",
+    "code_execution_20260521",
+)
+
+
 def _check_tool_declarations(req: ClaudeMessagesRequest) -> None:
-    """Reject unsupported guarantees only for custom tools the model can call."""
+    """Reject unsupported constraints on enabled custom tool declarations."""
     choice = req.tool_choice or {}
     if not req.tools or choice.get("type") == "none":
         return
     selected = _claude_forced_tool_name(choice)
     first_deferred: int | None = None
+    first_hosted_only: int | None = None
     for index, tool in enumerate(req.tools):
         strict = tool.get("strict") is True
-        if not strict and tool.get("defer_loading") is not True:
+        deferred = tool.get("defer_loading") is True
+        callers = tool.get("allowed_callers")
+        if not strict and not deferred and callers is None:
             continue
         if tool.get("type") not in (None, "custom"):
             continue
@@ -459,12 +470,26 @@ def _check_tool_declarations(req: ClaudeMessagesRequest) -> None:
             raise ValueError(
                 f"tools[{index}].strict: strict tool input validation is not supported"
             )
-        # A later strict declaration still takes precedence over deferred loading.
-        if first_deferred is None:
+        # Across declarations, strict takes priority over deferred, then hosted-only.
+        if first_deferred is not None:
+            continue
+        if deferred:
             first_deferred = index
+        elif (
+            first_hosted_only is None
+            and isinstance(callers, list)
+            and callers
+            and all(caller in _HOSTED_TOOL_CALLERS for caller in callers)
+        ):
+            first_hosted_only = index
     if first_deferred is not None:
         raise ValueError(
             f"tools[{first_deferred}].defer_loading: deferred tool loading is not supported"
+        )
+    if first_hosted_only is not None:
+        raise ValueError(
+            f"tools[{first_hosted_only}].allowed_callers: "
+            "only direct calls to custom tools are supported"
         )
 
 

@@ -98,8 +98,7 @@ def resolve_model_variant(
     就以 ``-at`` 结尾的常规模型；未命中或变体功能关闭时返回 None，
     请求按原模型处理。
     """
-    selected = get_selected_variant_models(settings)
-    if not selected or not model_path:
+    if not model_path:
         return None
     prefix = "models/" if model_path.startswith("models/") else ""
     clean = model_path.removeprefix("models/").strip().lower()
@@ -110,7 +109,7 @@ def resolve_model_variant(
     ):
         if clean.endswith(suffix):
             base = clean[: -len(suffix)]
-            if base and base in selected:
+            if base and base in get_selected_variant_models(settings):
                 # 保留原始大小写：直接在原字符串上截取，避免改写模型名。
                 raw_clean = model_path.removeprefix("models/")
                 return ModelVariantResolution(

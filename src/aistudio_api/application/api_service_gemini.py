@@ -2021,6 +2021,12 @@ async def handle_gemini_count_tokens(
             400, detail={"message": "contents is required", "type": "bad_request"}
         )
 
+    # Count the base model's normalized contents, not the generation-only
+    # transport envelope. Only the URL can select a variant.
+    variant = resolve_model_variant(clean_model)
+    if variant is not None:
+        clean_model = variant.model_path
+
     normalized_req = GeminiGenerateContentRequest(
         contents=effective_contents, systemInstruction=system_instruction
     )
@@ -2056,6 +2062,11 @@ async def handle_gemini_count_tokens(
             count_contents: list[AistudioContent] = list(normalized.contents)
             if normalized.system_instruction is not None:
                 count_contents.insert(0, normalized.system_instruction)
+            if (
+                variant is not None
+                and (observation := current_request.get()) is not None
+            ):
+                observation.model = normalized.model
             total = await client.count_tokens(
                 model=normalized.model,
                 contents=count_contents,
