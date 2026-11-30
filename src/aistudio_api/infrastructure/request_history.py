@@ -98,6 +98,17 @@ class RequestHistoryExport:
 
 _EXPORT_PAGE_SIZE = 5000
 _ORDERED_WINDOW = " ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?"
+# Count the whole b-tree directly when only a few rows must be excluded.
+# Bound the exclusion probe: on dense stores the original predicate can
+# use the much smaller finished-order index. IS NULL preserves != semantics
+# on pre-existing nullable tables (our schema rules it out).
+_UNFILTERED_COUNT = (
+    "SELECT CASE WHEN n < 129 THEN (SELECT COUNT(*) FROM requests) - n "
+    "ELSE (SELECT COUNT(*) FROM requests WHERE result != 'running') END "
+    "FROM (SELECT COUNT(*) AS n FROM "
+    "(SELECT 1 FROM requests WHERE result = 'running' "
+    "UNION ALL SELECT 1 FROM requests WHERE result IS NULL LIMIT 129))"
+)
 _SUMMARY_JSON_KEYS = (*REQUEST_SUMMARY_FIELDS, "elapsed_ms", "total_tokens")
 _SUMMARY_JSON_PATHS = ", ".join(
     f"'$.{field}'"
@@ -295,7 +306,11 @@ class RequestHistory:
         where = " WHERE " + " AND ".join(clauses)
         window = f"FROM requests{where}{_ORDERED_WINDOW}"
         projection = _history_projection(summary)
-        count_sql = "SELECT COUNT(*) FROM requests" + where
+        count_sql = (
+            _UNFILTERED_COUNT
+            if len(clauses) == 1
+            else "SELECT COUNT(*) FROM requests" + where
+        )
         positive_page = (
             isinstance(page, int)
             and isinstance(page_size, int)

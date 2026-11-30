@@ -149,6 +149,13 @@ class GeminiContent(BaseModel):
 
 
 class GeminiTool(BaseModel):
+    # Native generation diagnostic only. Count and legacy placeholders ignore it.
+    fileSearch: object | None = Field(
+        default=None,
+        validation_alias=AliasChoices("fileSearch", "file_search"),
+        exclude=True,
+        repr=False,
+    )
     codeExecution: dict[str, object] | None = Field(
         default=None, validation_alias=AliasChoices("codeExecution", "code_execution")
     )

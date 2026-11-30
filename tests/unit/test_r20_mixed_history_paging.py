@@ -168,7 +168,7 @@ def test_count_first_for_other_plans_and_out_of_range_direct_calls(
     for filters in ({}, {"model": "m", "account_id": "a"}, {"result": "success"}):
         statements.clear()
         store.query(**filters, page_size=3)
-        assert statements[1].startswith("SELECT COUNT(*)")
+        assert statements[1].startswith("SELECT COUNT(*)" if filters else "SELECT CASE")
         prefix = "SELECT r.payload " if filters.get("result") else "SELECT payload "
         assert statements[2].startswith(prefix)
 

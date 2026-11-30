@@ -1196,7 +1196,7 @@ def _normalize_tools(
     *,
     native_schema: bool,
 ) -> tuple[list[list[object]] | None, dict[str, str], list[object] | None, str | None]:
-    """Normalize tools and return the first unsupported native return-schema path.
+    """Normalize tools and defer native diagnostics until other validation finishes.
 
     toolConfig 的语义处理（mode==NONE 置空 / allowedFunctionNames 过滤）
     合并自 _normalize_gemini_tool_config 的三元组返回值，本函数内完成：
@@ -1219,7 +1219,9 @@ def _normalize_tools(
         set(allowed_names) if allowed_names is not None and not is_mode_none else None
     )
     selected: dict[str, str] = {}
-    return_schema_path = None
+    check_native_tools = native_schema and not is_mode_none
+    tool_error = None
+    file_search_index = None
     # wire 名 → 原名（仅超长截短过的声明）；生成链路据此在响应侧换回
     function_name_restore: dict[str, str] = {}
     if req.tools is not None:
@@ -1250,14 +1252,30 @@ def _normalize_tools(
                             function_name_restore[wire_name] = decl_name
                     all_function_declarations.append(encoded)
                     if (
-                        native_schema
-                        and not is_mode_none
-                        and return_schema_path is None
+                        check_native_tools
+                        and tool_error is None
                         and (key := _native_return_schema_field(decl))
                     ):
-                        return_schema_path = (
-                            f"tools[{ti}].functionDeclarations[{di}].{key}"
+                        tool_error = (
+                            f"tools[{ti}].functionDeclarations[{di}].{key}: "
+                            "this proxy cannot forward the function's return schema"
                         )
+            # A function allowlist does not disable hosted tools. Ignore
+            # options/filters alone, and never copy store names into the error.
+            if (
+                check_native_tools
+                and tool_error is None
+                and file_search_index is None
+                and isinstance(search := tool.fileSearch, dict)
+            ):
+                stores = search.get(
+                    "fileSearchStoreNames", search.get("file_search_store_names")
+                )
+                if isinstance(stores, list) and any(
+                    isinstance(name, str) and name and not name.isspace()
+                    for name in stores
+                ):
+                    file_search_index = ti
             builtin_tool_names.extend(
                 _extract_google_search_tool_names(
                     tool, is_image_model=defaults.is_image_model
@@ -1310,7 +1328,13 @@ def _normalize_tools(
             fcc.append(list(selected))
         if req.tools and not tools:
             tools = None
-    return tools, function_name_restore, tool_config, return_schema_path
+    # A selected return schema keeps priority even if its tool came later.
+    if tool_error is None and file_search_index is not None:
+        tool_error = (
+            f"tools[{file_search_index}].fileSearch.fileSearchStoreNames: "
+            "this proxy cannot search the specified file stores"
+        )
+    return tools, function_name_restore, tool_config, tool_error
 
 
 def _normalize_generation_overrides(
@@ -1460,7 +1484,7 @@ def normalize_gemini_request(
     )
 
     model_defaults = resolve_model_defaults(model)
-    tools, function_name_restore, tool_config, return_schema_path = _normalize_tools(
+    tools, function_name_restore, tool_config, tool_error = _normalize_tools(
         req, model, model_defaults, native_schema=native_schema
     )
     generation_config_overrides = _normalize_generation_overrides(
@@ -1476,10 +1500,8 @@ def normalize_gemini_request(
         else None
     )
     # All established content, tool, generation and safety checks take priority.
-    if return_schema_path is not None:
-        raise ValueError(
-            f"{return_schema_path}: this proxy cannot forward the function's return schema"
-        )
+    if tool_error is not None:
+        raise ValueError(tool_error)
 
     return NormalizedGeminiRequest(
         model=model,
