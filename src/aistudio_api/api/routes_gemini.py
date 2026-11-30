@@ -254,6 +254,20 @@ def _validate_generation_model(
         validate_native_model_options(req, model)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    tool_config = req.toolConfig
+    if (
+        tool_config is not None
+        and tool_config.get(
+            "includeServerSideToolInvocations",
+            tool_config.get("include_server_side_tool_invocations"),
+        )
+        is True
+    ):
+        raise HTTPException(
+            400,
+            "toolConfig.includeServerSideToolInvocations: "
+            "this proxy cannot return server-side tool calls or results",
+        )
     return model
 
 

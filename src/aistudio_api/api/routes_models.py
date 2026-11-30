@@ -51,15 +51,15 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     input_tokens = _safe_int(model_data.get("inputTokenLimit"), 1048576)
     output_tokens = _safe_int(model_data.get("outputTokenLimit"), 8192)
     raw_methods = model_data.get("supportedGenerationMethods")
-    methods = (
-        [str(x) for x in raw_methods]
-        if isinstance(raw_methods, list) and raw_methods
-        else [
-            "generateContent",
-            "countTokens",
-            "createCachedContent",
+    if isinstance(raw_methods, list) and raw_methods:
+        # Discovery describes the upstream model; these APIs have no native route here.
+        methods = [
+            str(method)
+            for method in raw_methods
+            if method not in ("createCachedContent", "batchGenerateContent")
         ]
-    )
+    else:
+        methods = ["generateContent", "countTokens"]
     raw_temp = model_data.get("temperature")
     temperature = (
         float(raw_temp)
