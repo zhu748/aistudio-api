@@ -48,15 +48,57 @@ _PART_MEDIA_SETTINGS = (
     ("mediaResolution", _RESOLUTION_SETTINGS),
     ("media_resolution", _RESOLUTION_SETTINGS),
 )
+_SERVER_TOOL_FIELDS = (
+    ("toolCall", "tool_call", "args"),
+    ("toolResponse", "tool_response", "response"),
+)
+_PART_CHECK_FIELDS = frozenset(name for name, _ in _PART_MEDIA_SETTINGS).union(
+    key for camel, snake, _ in _SERVER_TOOL_FIELDS for key in (camel, snake)
+)
 
 
-def _check_content_media(content: object, path: str, turn: int | None = None) -> None:
+def _server_tool_field(part: dict[str, object]) -> str | None:
+    # All three SDK members are optional. A present {} payload is meaningful,
+    # but an empty/unknown record or a wrong-typed placeholder isn't a replay.
+    for camel, snake, payload_field in _SERVER_TOOL_FIELDS:
+        key = camel if camel in part else snake
+        record = part.get(key)
+        if (
+            not isinstance(record, dict)
+            or not record
+            or not record.keys() <= {"id", "toolType", "tool_type", payload_field}
+        ):
+            continue
+        record_id = record.get("id")
+        tool_type = record.get("toolType", record.get("tool_type"))
+        payload = record.get(payload_field)
+        if (
+            (record_id is not None and not isinstance(record_id, str))
+            or (tool_type is not None and not isinstance(tool_type, str))
+            or (payload is not None and not isinstance(payload, dict))
+        ):
+            continue
+        if (
+            payload is not None
+            or (record_id and record_id.strip())
+            or (
+                tool_type
+                and tool_type.strip().upper() not in ("", "TOOL_TYPE_UNSPECIFIED")
+            )
+        ):
+            return key
+    return None
+
+
+def _check_content_parts(
+    content: object, path: str, turn: int | None = None, server_tool: str | None = None
+) -> str | None:
     if not isinstance(content, dict) or not isinstance(
         parts := content.get("parts"), list
     ):
-        return
+        return server_tool
     for index, part in enumerate(parts):
-        if not isinstance(part, dict):
+        if not isinstance(part, dict) or part.keys().isdisjoint(_PART_CHECK_FIELDS):
             continue
         for name, fields in _PART_MEDIA_SETTINGS:
             options = part.get(name)
@@ -82,6 +124,15 @@ def _check_content_media(content: object, path: str, turn: int | None = None) ->
                     400,
                     detail=f"{location}.parts[{index}].{name}.{field} is not supported on a Gemini Part",
                 )
+        # History is defined on contents, not the system instruction. Continue
+        # checking media on later Parts so existing validation keeps priority.
+        if (
+            turn is not None
+            and server_tool is None
+            and (key := _server_tool_field(part))
+        ):
+            server_tool = f"{path}[{turn}].parts[{index}].{key}"
+    return server_tool
 
 
 def _validate_native_body(
@@ -108,16 +159,17 @@ def _validate_native_body(
         if not contents and isinstance(generation, dict):
             contents = generation.get("contents")
             contents_path = prefix + "contents"
+    server_tool = None
     if isinstance(contents, list):
         for i, content in enumerate(contents):
-            _check_content_media(content, contents_path, i)
+            server_tool = _check_content_parts(content, contents_path, i, server_tool)
     if isinstance(generation, dict):
         key = (
             "systemInstruction"
             if "systemInstruction" in generation
             else "system_instruction"
         )
-        _check_content_media(generation.get(key), prefix + key)
+        _check_content_parts(generation.get(key), prefix + key)
         key = "cachedContent" if "cachedContent" in generation else "cached_content"
         ref = generation.get(key)
         if isinstance(ref, str) and ref.strip():
@@ -135,7 +187,15 @@ def _validate_native_body(
                 "prompt context. Send the history in contents and any system instruction in "
                 "systemInstruction inline instead",
             )
-    return validate(body)
+    req = validate(body)
+    if server_tool is not None:
+        if isinstance(req, GeminiGenerateContentRequest):
+            # The outer candidate validator doesn't run if this wrapper raises.
+            _check_native_candidate_count(req)
+        raise HTTPException(
+            400, f"{server_tool}: server-side tool history is not supported"
+        )
+    return req
 
 
 def _check_native_response_schema(

@@ -295,8 +295,6 @@ class RequestHistory:
         where = " WHERE " + " AND ".join(clauses)
         window = f"FROM requests{where}{_ORDERED_WINDOW}"
         projection = _history_projection(summary)
-        # The first clause excludes running rows; "failed" is a group, not an equality.
-        exact_result_only = len(clauses) == 2 and bool(result) and result != "failed"
         count_sql = "SELECT COUNT(*) FROM requests" + where
         positive_page = (
             isinstance(page, int)
@@ -304,6 +302,9 @@ class RequestHistory:
             and page >= 1
             and page_size > 0
         )
+        # The first clause excludes running rows; "failed" is a group, not an equality.
+        exact_result_only = len(clauses) == 2 and bool(result) and result != "failed"
+        model_only_page = len(clauses) == 2 and bool(model) and positive_page
         page_first = (
             bool(search or protocol or retried or min_elapsed_ms) and positive_page
         )
@@ -319,13 +320,14 @@ class RequestHistory:
                 page_query = f"SELECT {projection} {window}"
                 if not page_first:
                     total = connection.execute(count_sql, params).fetchone()[0]
-                    if exact_result_only and total > page_size:
+                    if (exact_result_only or model_only_page) and total > page_size:
                         # A shallow page of a dominant result can scan the
                         # finished-order index instead of sorting every match.
                         # The range probe stops at budget + 1 index entries;
                         # counting running as a nonmatch is conservative.
                         if (
-                            positive_page
+                            exact_result_only
+                            and positive_page
                             and (budget := total // 8 - page * page_size) >= 0
                             and connection.execute(
                                 "SELECT 1 FROM requests WHERE result < ? "

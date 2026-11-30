@@ -1,4 +1,4 @@
-"""Result-only history pages keep payload work bounded and read one WAL snapshot."""
+"""Filtered history pages keep payload work bounded and read one WAL snapshot."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _on_read_connection(history, monkeypatch, setup):
     monkeypatch.setattr(history, "_connect", connect)
 
 
-async def test_dashboard_result_pages_match_complete_ordered_records(
+async def test_dashboard_filtered_pages_match_complete_ordered_records(
     history, monkeypatch
 ):
     now = time.time()
@@ -59,13 +59,17 @@ async def test_dashboard_result_pages_match_complete_ordered_records(
     records = [
         _record(i, now + i // 11, statuses[i % len(statuses)]) for i in range(135)
     ]
+    for i, record in enumerate(records):
+        record["model"] = ("m", "models/m", "", "other")[i % 4]
     records[134].update(usage={"total_tokens": 0}, attempts=[{}, {}], is_stream=True)
     records.append(_record(135, now + 12, "interrupted"))  # Entire group fits one page.
+    records[-1]["model"] = "single"
     # Ties span page boundaries, and insertion order is not request ID order.
     for record in chain(records[1::2], records[::2]):
         history.insert(record)
     finished = [r for r in reversed(records) if r["result"] != "running"]
     success = [r for r in finished if r["result"] == "success"]
+    model_matches = [r for r in finished if r["model"] in ("m", "models/m")]
 
     monkeypatch.setattr(routes_operations, "request_history", lambda: history)
     app = FastAPI()
@@ -85,16 +89,26 @@ async def test_dashboard_result_pages_match_complete_ordered_records(
                 {"result": "success", "protocol": "openai"},
                 [r for r in success if r["protocol"] == "openai"],
             ),
+            ({"model": "m"}, model_matches),
+            ({"model": "models/m"}, model_matches),
+            ({"model": "__unknown__"}, [r for r in finished if r["model"] == ""]),
+            ({"model": "single"}, [records[-1]]),
+            ({"model": "missing"}, []),
+            (
+                {"model": "m", "result": "success"},
+                [r for r in model_matches if r["result"] == "success"],
+            ),
             ({}, finished),
         ]:
-            for page in (1, 2, 13, 100):
+            for page in sorted({1, 2, 13, len(expected) // size + 1, 100}):
+                page_items = expected[(page - 1) * size : page * size]
                 response = await client.get(
                     "/api/requests",
                     params={"page": page, "page_size": size, **filters},
                 )
                 assert response.status_code == 200
                 assert response.json() == {
-                    "items": expected[(page - 1) * size : page * size],
+                    "items": page_items,
                     "total": len(expected),
                     "page": page,
                     "page_size": size,
@@ -111,10 +125,9 @@ async def test_dashboard_result_pages_match_complete_ordered_records(
                 assert compact.status_code == 200
                 data = compact.json()
                 assert data["total"] == len(expected)
-                assert [item["request_id"] for item in data["items"]] == [
-                    r["request_id"] for r in expected[(page - 1) * size : page * size]
-                ]
-                for item in data["items"]:
+                for item, record in zip(data["items"], page_items, strict=True):
+                    assert item["request_id"] == record["request_id"]
+                    assert item["model"] == record["model"]
                     assert set(item).isdisjoint({"attempts", "events", "usage"})
                     measured = item["request_id"] == "req_134"
                     assert item["attempt_count"] == (2 if measured else 0)
@@ -158,39 +171,51 @@ async def test_active_summary_keeps_counts_and_full_detail():
         unregister_request(context.request_id)
 
 
-def test_exact_result_materializes_only_the_returned_payloads(history, monkeypatch):
+@pytest.mark.parametrize(
+    "filters", [{"result": "success"}, {"model": "models/m"}], ids=["result", "model"]
+)
+@pytest.mark.parametrize("summary", [False, True], ids=["full", "summary"])
+def test_filtered_page_projects_only_returned_payloads(
+    history, monkeypatch, filters, summary
+):
     now = time.time()
     records = [_record(i, now + i) for i in range(80)]
     for record in records:
         history.insert(record)
-    payloads_read = 0
+    projected_ids = []
 
-    def observe(payload):
-        nonlocal payloads_read
-        payloads_read += 1
+    def observe(request_id, payload):
+        projected_ids.append(request_id)
         return payload
 
     def instrument(db):
-        # Count actual payload evaluations without relying on timings, index
-        # names, or a specific SQLite version's EXPLAIN output.
-        db.create_function("observe", 1, observe)
+        # The equivalent numeric sort key requires a sort even if SQLite
+        # would normally choose an ordered scan. Observe rows, not plan text.
+        db.create_function("observe", 2, observe)
         db.execute(
             "CREATE TEMP VIEW requests AS SELECT rowid AS rowid, request_id, "
-            "started_at, result, observe(payload) AS payload FROM main.requests"
+            "started_at + 0 AS started_at, model, account_id, key_id, result, "
+            "status_code, observe(request_id, payload) AS payload FROM main.requests"
         )
 
     _on_read_connection(history, monkeypatch, instrument)
     for page in (12, 30):
         expected = records[::-1][(page - 1) * 5 : page * 5]
-        payloads_read = 0
-        assert (
-            history.query(result="success", page=page, page_size=5)["items"] == expected
-        )
-        assert payloads_read == len(expected)
+        ids = [record["request_id"] for record in expected]
+        projected_ids.clear()
+        data = history.query(**filters, page=page, page_size=5, summary=summary)
+        assert [item["request_id"] for item in data["items"]] == ids
+        assert set(projected_ids) == set(ids)
+        if not summary:
+            assert data["items"] == expected
+            assert len(projected_ids) == len(expected)
 
 
+@pytest.mark.parametrize(
+    "filters", [{"result": "success"}, {"model": "m"}], ids=["result", "model"]
+)
 def test_commit_between_count_and_page_does_not_shift_the_current_page(
-    history, monkeypatch
+    history, monkeypatch, filters
 ):
     now = time.time()
     records = [_record(i, now) for i in range(9)]
@@ -215,10 +240,10 @@ def test_commit_between_count_and_page_does_not_shift_the_current_page(
         _on_read_connection(
             history, monkeypatch, lambda db: db.set_trace_callback(trace)
         )
-        before = history.query(result="success", page=2, page_size=3)
+        before = history.query(**filters, page=2, page_size=3)
         assert inserted
         assert (before["total"], before["items"]) == (9, records[5:2:-1])
-        after = history.query(result="success", page=2, page_size=3)
+        after = history.query(**filters, page=2, page_size=3)
         assert (after["total"], after["items"]) == (10, records[6:3:-1])
 
 
