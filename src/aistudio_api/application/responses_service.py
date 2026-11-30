@@ -1664,6 +1664,8 @@ async def responses_stream_adapter(
                                 f"\n\n![image](data:{mime};base64,{data})"
                             ):
                                 yield event
+                        # Don't pin the last raw image through later text frames.
+                        del data
                         continue
                     text = part.get("text")
                     if isinstance(text, str):
