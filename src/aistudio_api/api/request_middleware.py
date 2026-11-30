@@ -57,6 +57,7 @@ from aistudio_api.infrastructure.utils.redaction import redact_text
 logger = get_logger("requests")
 _DOWNSTREAM_DISCONNECT = "Downstream disconnected (client or reverse proxy)"
 _CHAT_DONE = b"data: [DONE]\n\n"
+_RESPONSES_COMPLETED = b"event: response.completed\n"
 _CLIENT_CAPTURE_BATCH_BYTES = 256 * 1024
 # 大请求体（>64KB）首个 64KB 前缀内轻量嗅探顶层 "model": "..."，
 # 让提前返回 400/413 的调用仍能在请求历史里看到模型名。
@@ -176,7 +177,7 @@ def _is_terminal_event(path: str, body: bytes) -> bool:
     if path == "/v1/responses":
         return body.startswith(
             (
-                b"event: response.completed\n",
+                _RESPONSES_COMPLETED,
                 b"event: response.incomplete\n",
                 b"event: response.failed\n",
                 b"event: error\n",
@@ -240,6 +241,7 @@ class _ResponseObserver:
     sending: bool = False
     json_payload_sent: bool = False
     stream_terminal_sent: bool = False
+    responses_completed_sent: bool = False
     chat_choice_finished: bool = False
     delivered_outcome: tuple[str, str, str] | None = None
     client_disconnected: bool = False
@@ -635,6 +637,8 @@ class RequestMiddleware:
                         and body is native.pending
                     ) or _is_terminal_event(path, body):
                         observer.stream_terminal_sent = True
+                        if responses_call and body.startswith(_RESPONSES_COMPLETED):
+                            observer.responses_completed_sent = True
                     elif path == "/v1/chat/completions" and _is_chat_choice_finish(
                         body
                     ):
@@ -726,6 +730,18 @@ class RequestMiddleware:
                     assert disconnect_scope is not None
                     with disconnect_scope:
                         await self.app(scope, observed_receive, observed_send)
+                        if (
+                            observer.responses_completed_sent
+                            and observer.completed
+                            and context.status_code == 200
+                            and not observer.client_disconnected
+                            and not disconnect_scope.cancel_called
+                            and not request_timeout.expired()
+                        ):
+                            # The Responses producer returned after both its success
+                            # event and HTTP EOF were accepted. Don't pin its output
+                            # snapshot through the history write via the timeout hook.
+                            scope["state"].pop("stream_failure", None)
             else:
                 await self.app(scope, observed_receive, observed_send)
         except asyncio.CancelledError:
