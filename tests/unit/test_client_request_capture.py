@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import json
 from contextlib import aclosing
-from typing import cast
+from pathlib import Path
+from typing import BinaryIO, cast
 
 import httpx
 import pytest
@@ -328,3 +329,98 @@ async def test_partial_capture_flushes_bytes_still_waiting_in_the_spool_batch(
     expected = b"".join(received)
     assert data["body_bytes"] == len(expected)
     assert data["body"].encode() == expected
+
+
+@pytest.mark.parametrize("reply_size", [1024, 300 * 1024])
+async def test_oversized_compact_capture_reads_only_a_bounded_prefix(
+    monkeypatch, reply_size
+):
+    # The writer stores both parsed and raw response metadata before the
+    # original client body. Only the larger reply crosses the first 512 KiB.
+    mib = 1024 * 1024
+    reply = {"text": "a" * reply_size}
+    start, end = b'{\r\n "message": "', b'"\r\n}'
+    raw = start + b"x" * (9 * mib - len(start) - len(end)) + end
+    app = FastAPI()
+    app.add_middleware(RequestMiddleware)
+    app.include_router(operations_router)
+
+    @app.post("/v1/messages")
+    async def accept(request: Request):
+        assert await request.body() == raw
+        return JSONResponse(reply)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://test"
+    ) as client:
+        created = await client.post(
+            "/v1/messages", content=raw, headers={"content-type": "application/json"}
+        )
+        request_id = created.raise_for_status().headers["x-request-id"]
+        target = log_module.get_dump_dir() / f"{request_id}.json"
+        size = target.stat().st_size
+        encoded = json.dumps(raw.decode()).encode()
+        offset = size - len(encoded) - 1  # Opening quote + content + '"}}'.
+        with target.open("rb") as source:
+            prefix = source.read(offset)
+        assert prefix.endswith(b'"body":"')
+        metadata = json.loads(prefix + b'"}}')
+        client_metadata = metadata.pop("client_request")
+        del client_metadata["body"]
+        assert metadata["response_body"] == reply
+        assert metadata["raw_response_body"] == json.dumps(reply)
+        assert size > 8 * mib
+        small_header = reply_size == 1024
+        assert (offset <= 512 * 1024) is small_header
+
+        reads: list[tuple[int, int]] = []
+        opened: list[BinaryIO] = []
+        open_path = Path.open
+
+        def observe(path, *args, **kwargs):
+            file = open_path(path, *args, **kwargs)
+            if path == target and args == ("rb",):
+                opened.append(file)
+                read = file.read
+
+                def measured(n=-1):
+                    reads.append((file.tell(), n))
+                    return read(n)
+
+                monkeypatch.setattr(file, "read", measured)
+            return file
+
+        monkeypatch.setattr(Path, "open", observe)
+        for query in ("?preview=true", "?download=true", ""):
+            reads.clear()
+            opened.clear()
+            result = await client.get(f"/api/requests/{request_id}/payload{query}")
+            data = result.raise_for_status().json()
+            if query == "?download=true":
+                captured = data
+                assert request_id in result.headers["content-disposition"]
+            else:
+                assert data["available"]
+                captured = data["payload"].pop("client_request")
+                assert data["payload"] == log_module._mask_json_value(metadata)
+            body = captured.pop("body")
+            boundary = reads.index(
+                (offset, 32769 if query == "?preview=true" else 65536)
+            )
+            if query == "?preview=true":
+                assert captured.pop("preview_truncated") is True
+                assert raw.startswith(body.encode()) and 32700 < len(body) <= 32768
+                assert len(reads) == boundary + 1
+            else:
+                assert body.encode() == raw
+                assert result.content.endswith(encoded + (b"}" if query else b"}}}"))
+                assert all(n == 65536 for _, n in reads[boundary:])
+            assert captured == log_module._mask_json_value(client_metadata)
+            assert len(opened) == 1 and opened[0].closed
+            assert reads[0] == (size - 3, 3)
+            assert reads[1] == (0, 512 * 1024)
+            total = 0
+            for pos, n in reads[1:boundary]:
+                assert pos == total and n > 0
+                total += n
+            assert offset <= total <= (512 * 1024 if small_header else 4 * mib)

@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import secrets
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
+
+import httpx
 
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas import (
@@ -131,11 +134,31 @@ def _inline_citation_source(source: dict[str, object]) -> bool:
         return False
 
 
-def _reject_unsupported_user_block(
-    block: object, message_index: int, block_index: int, item_index: int | None = None
-) -> None:
+def _is_result_image_url(value: object) -> bool:
+    """Recognize an ordinary HTTP(S) image URL, without opening it."""
+    if (
+        not isinstance(value, str)
+        or not value[:8].lower().startswith(("http://", "https://"))
+        or re.search(r"\s", value)
+    ):
+        return False
+    try:
+        return httpx.URL(value).is_absolute_url
+    except (httpx.InvalidURL, UnicodeError):
+        return False
+
+
+def _check_user_block(
+    block: object,
+    message_index: int,
+    block_index: int,
+    item_index: int | None = None,
+    *,
+    check_result_url: bool = False,
+) -> bool:
+    """Raise the existing history errors; flag a result URL image for later."""
     if not isinstance(block, dict):
-        return
+        return False
     kind = block.get("type")
     if kind in ("document", "image"):
         source = _as_dict(block.get("source"))
@@ -151,16 +174,21 @@ def _reject_unsupported_user_block(
                 "citations only if an answer without source locations is acceptable"
             )
         if source.get("type") != "file":
-            return
+            return (
+                check_result_url
+                and kind == "image"
+                and source.get("type") == "url"
+                and _is_result_image_url(source.get("url"))
+            )
         file_id = _as_str(source.get("file_id"))
         if not file_id or file_id.isspace():
-            return
+            return False
     elif kind == "tool_reference" and item_index is not None:
         tool_name = _as_str(block.get("tool_name"))
         if not tool_name or tool_name.isspace():
-            return
+            return False
     elif kind != "search_result":
-        return
+        return False
     path = f"messages[{message_index}].content[{block_index}]"
     if item_index is not None:
         path += f".content[{item_index}]"
@@ -186,18 +214,29 @@ def _reject_unsupported_user_block(
     )
 
 
-def _check_user_blocks(content: list[dict[str, object]], message_index: int) -> None:
+def _check_user_blocks(
+    content: list[dict[str, object]], message_index: int, first_result_url: str | None
+) -> str | None:
     """Check unsupported inputs in block order without walking opaque data."""
     for block_index, block in enumerate(content):
         if isinstance(block, dict) and block.get("type") == "tool_result":
             items = block.get("content")
             if isinstance(items, list):
                 for item_index, item in enumerate(items):
-                    _reject_unsupported_user_block(
-                        item, message_index, block_index, item_index
-                    )
+                    if _check_user_block(
+                        item,
+                        message_index,
+                        block_index,
+                        item_index,
+                        check_result_url=first_result_url is None,
+                    ):
+                        first_result_url = (
+                            f"messages[{message_index}].content[{block_index}]"
+                            f".content[{item_index}].source.url"
+                        )
         else:
-            _reject_unsupported_user_block(block, message_index, block_index)
+            _check_user_block(block, message_index, block_index)
+    return first_result_url
 
 
 def _opaque_assistant_history_field(block: dict[str, object]) -> str | None:
@@ -641,6 +680,7 @@ async def claude_to_gemini_request(
     resolved_model = resolve_compat_model(req.model, channel="claude")
     contents: list[GeminiContent] = []
     tool_name_by_id: dict[str, str | None] = {}
+    first_result_url: str | None = None
 
     # Validate roles, user blocks and assistant history before *any* media
     # fetch or charge. Also index tool_use owners for later tool_result blocks.
@@ -654,7 +694,9 @@ async def claude_to_gemini_request(
             continue
         message_role = message.role.strip().lower()
         if message_role == "user":
-            _check_user_blocks(message.content, message_index)
+            first_result_url = _check_user_blocks(
+                message.content, message_index, first_result_url
+            )
             continue
         if message_role != "assistant":
             continue
@@ -682,6 +724,11 @@ async def claude_to_gemini_request(
                 )
 
     _check_tool_declarations(req)
+    if first_result_url is not None:
+        raise ValueError(
+            f"{first_result_url}: URL images are not supported in tool_result content; "
+            "use an inline image source with type='base64', media_type, and data"
+        )
 
     for message in req.messages:
         message_role = message.role.strip().lower()

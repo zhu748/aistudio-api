@@ -33,6 +33,7 @@ from aistudio_api.infrastructure.request_history import (
     request_history,
 )
 from aistudio_api.infrastructure.utils.client_dump import (
+    _HEADER_LIMIT as _CAPTURE_HEADER_PROBE,
     client_body_chunks,
     preview_client_body,
     split_client_dump,
@@ -271,13 +272,19 @@ async def request_payload(
                     "note": "转储超过当前读取上限，请在服务器端查看。",
                 }
             stream = (
-                split_client_dump(source) if size > _CAPTURE_STREAM_THRESHOLD else None
+                split_client_dump(source, extended=size > _LEGACY_CAPTURE_LIMIT)
+                if size > _CAPTURE_STREAM_THRESHOLD
+                else None
             )
             if stream is not None:
                 payload, offset = stream
                 if preview and not download:
                     body, clipped = preview_client_body(source, offset)
-                    return _capture_payload(payload, body, clipped=clipped)
+                    safe = _capture_payload(payload, body, clipped=clipped)
+                    # Encode expanded response metadata on this reader worker.
+                    return (
+                        JSONResponse(safe) if offset > _CAPTURE_HEADER_PROBE else safe
+                    )
                 safe = _capture_payload(payload, None)
                 response = _stream_capture_body(
                     source, offset, safe, request_id, download

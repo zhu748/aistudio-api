@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import BinaryIO
 
 _HEADER_LIMIT = 512 * 1024
+_MAX_HEADER_BYTES = 4 * 1024 * 1024
 _BODY_PREVIEW_BYTES = 32 * 1024
 _DECODER = json.JSONDecoder()
 _SPACE = re.compile(r"[ \r\n\t]*")
@@ -41,26 +42,56 @@ def _skip_space(text: str, pos: int) -> int:
     return match.end() if match is not None else pos
 
 
-def split_client_dump(source: BinaryIO) -> tuple[dict[str, object], int] | None:
-    """Locate the body in the compact dump format without loading it."""
+def _split_client_header(head: str) -> tuple[dict[str, object], int] | None:
+    metadata, client_start = _before_field(head, 0, "client_request")
+    client, quote = _before_field(head, client_start, "body")
+    if client.get("source") != "client" or client.get("body_encoding") not in (
+        "utf-8",
+        "base64",
+    ):
+        return None
+    if quote == len(head):
+        raise ValueError("capture body starts beyond prefix")
+    if head[quote] != '"':
+        return None
+    metadata["client_request"] = client
+    return metadata, len(head[: quote + 1].encode())
+
+
+def split_client_dump(
+    source: BinaryIO, *, extended: bool = False
+) -> tuple[dict[str, object], int] | None:
+    """Locate the final body without loading it.
+
+    Even an oversized current dump is unavailable if the body's opening
+    quote falls outside the first 4 MiB.
+    """
     try:
         source.seek(-3, 2)
         if source.read(3) != b'"}}':
             return None
         source.seek(0)
-        head = codecs.getincrementaldecoder("utf-8")().decode(
-            source.read(_HEADER_LIMIT)
-        )
-        metadata, client_start = _before_field(head, 0, "client_request")
-        client, quote = _before_field(head, client_start, "body")
-        if (
-            client.get("source") != "client"
-            or client.get("body_encoding") not in ("utf-8", "base64")
-            or head[quote : quote + 1] != '"'
-        ):
-            return None
-        metadata["client_request"] = client
-        return metadata, len(head[: quote + 1].encode())
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        budget = _HEADER_LIMIT
+        head = decoder.decode(source.read(budget))
+        while True:
+            try:
+                return _split_client_header(head)
+            except ValueError:
+                # The writer's compact object may have both a parsed response
+                # and its raw text before client_request. Grow only when the
+                # legacy fallback is unavailable and the framing still fits.
+                if (
+                    not extended
+                    or budget >= _MAX_HEADER_BYTES
+                    or not head.startswith('{"')
+                ):
+                    return None
+            extra = source.read(min(budget, _MAX_HEADER_BYTES - budget))
+            if not extra:
+                return None
+            head += decoder.decode(extra)
+            budget += len(extra)
     except (ValueError, OSError, RecursionError):
         return None
 
