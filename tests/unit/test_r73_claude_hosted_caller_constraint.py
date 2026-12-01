@@ -126,7 +126,7 @@ async def test_rejection_precedes_media_and_dispatch(
         assert json.loads(body) == _ERROR
 
 
-async def test_history_then_strict_then_deferred_then_first_enabled_caller_error():
+async def test_history_then_strict_then_first_enabled_caller_error():
     second = {**_BETA, "name": "next_swatch"}
     strict = {**_ORDINARY, "strict": True}
     deferred = {**_ORDINARY, "defer_loading": True}
@@ -143,9 +143,9 @@ async def test_history_then_strict_then_deferred_then_first_enabled_caller_error
         ),
         ([_TOOL, deferred, strict], None, None, "tools[2].strict:"),
         ([strict, deferred, _TOOL], None, None, "tools[0].strict:"),
-        ([_TOOL, deferred], None, None, "tools[1].defer_loading:"),
-        ([deferred, _TOOL], None, None, "tools[0].defer_loading:"),
-        ([{**_TOOL, "defer_loading": True}], None, None, "tools[0].defer_loading:"),
+        ([_TOOL, deferred], None, None, "tools[0].allowed_callers:"),
+        ([deferred, _TOOL], None, None, "tools[1].allowed_callers:"),
+        ([{**_TOOL, "defer_loading": True}], None, None, "tools[0].allowed_callers:"),
         ([_TOOL, second], {"type": "any"}, None, "tools[0].allowed_callers:"),
         (
             [_TOOL, second, strict],

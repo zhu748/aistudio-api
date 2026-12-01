@@ -151,7 +151,6 @@ async def test_first_url_field_is_deferred_until_all_older_checks_pass():
             "messages[1].content[0].redacted_thinking.data",
         ),
         ([first], [{**decl, "strict": True}], "tools[0].strict:"),
-        ([first], [{**decl, "defer_loading": True}], "tools[0].defer_loading:"),
         (
             [first],
             [{**decl, "allowed_callers": ["code_execution_20250825"]}],

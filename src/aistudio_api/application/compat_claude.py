@@ -489,13 +489,11 @@ def _check_tool_declarations(req: ClaudeMessagesRequest) -> None:
     if not req.tools or choice.get("type") == "none":
         return
     selected = _claude_forced_tool_name(choice)
-    first_deferred: int | None = None
     first_hosted_only: int | None = None
     for index, tool in enumerate(req.tools):
         strict = tool.get("strict") is True
-        deferred = tool.get("defer_loading") is True
         callers = tool.get("allowed_callers")
-        if not strict and not deferred and callers is None:
+        if not strict and callers is None:
             continue
         if tool.get("type") not in (None, "custom"):
             continue
@@ -509,22 +507,14 @@ def _check_tool_declarations(req: ClaudeMessagesRequest) -> None:
             raise ValueError(
                 f"tools[{index}].strict: strict tool input validation is not supported"
             )
-        # Across declarations, strict takes priority over deferred, then hosted-only.
-        if first_deferred is not None:
-            continue
-        if deferred:
-            first_deferred = index
-        elif (
+        # Across declarations, strict takes priority over hosted-only.
+        if (
             first_hosted_only is None
             and isinstance(callers, list)
             and callers
             and all(caller in _HOSTED_TOOL_CALLERS for caller in callers)
         ):
             first_hosted_only = index
-    if first_deferred is not None:
-        raise ValueError(
-            f"tools[{first_deferred}].defer_loading: deferred tool loading is not supported"
-        )
     if first_hosted_only is not None:
         raise ValueError(
             f"tools[{first_hosted_only}].allowed_callers: "
@@ -551,6 +541,9 @@ def _claude_tools_to_gemini(
         name = _as_str(tool.get("name"))
         if not name:
             continue
+        # defer_loading: true 的工具（Claude Code 高级工具用法）上游没有
+        # 工具搜索概念，这里按普通工具提前声明，仅取 name/description/schema，
+        # defer_loading 等额外字段不会透传到上游
         decl: dict[str, object] = {"name": name}
         description = tool.get("description")
         if isinstance(description, str) and description:
