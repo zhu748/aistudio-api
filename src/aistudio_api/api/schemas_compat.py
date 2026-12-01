@@ -7,7 +7,15 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from typing import Self
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    model_validator,
+)
 
 # ---------------------------------------------------------------------------
 # OpenAI Chat Completions (/v1/chat/completions)
@@ -120,6 +128,20 @@ class OpenAIResponsesRequest(BaseModel):
     truncation: str | None = None
     user: str | None = None
     include: list[str] | None = None
+
+    _literal_store_true: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _remember_storage_request(
+        cls, data: object, validate: ModelWrapValidatorHandler[Self]
+    ) -> Self:
+        # Keep the public bool field and its normal validation. A coerced "yes"
+        # or 1 never requested storage before and must still run inline.
+        req = validate(data)
+        if isinstance(data, dict) and data.get("store") is True:
+            req._literal_store_true = True
+        return req
 
 
 # ---------------------------------------------------------------------------

@@ -324,9 +324,9 @@ async def openai_responses(
         observation.requested_model = req.model
         observation.is_stream = req.stream
 
-    if req.background is True:
-        # There is no background job to retrieve or resume. Preserve earlier
-        # input errors, but never commit inline keepalives for this request.
+    if req.background is True or req._literal_store_true:
+        # Neither jobs nor stored responses can be retrieved. Preserve earlier
+        # input errors, but never commit inline keepalives for these requests.
         try:
             preflight_responses_input(req)
         except ValueError as exc:

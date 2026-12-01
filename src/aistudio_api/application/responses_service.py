@@ -611,6 +611,12 @@ def preflight_responses_input(
             "background=true is not supported; omit background or set it to false "
             "to run inline (use stream=true for live output)"
         )
+    if req._literal_store_true:
+        raise ValueError(
+            "store=true is not supported; omit store or set it to false. "
+            "Responses cannot be retrieved by ID; keep the full input and output "
+            "items locally for inline replay"
+        )
     return tool_name_by_call_id, unfinished_call_ids, qualified_call_names
 
 

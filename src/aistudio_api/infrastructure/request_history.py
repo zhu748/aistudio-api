@@ -97,7 +97,9 @@ class RequestHistoryExport:
 
 
 _EXPORT_PAGE_SIZE = 5000
-_ORDERED_WINDOW = " ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?"
+_SPARSE_EXPORT_LIMIT = 96
+_HISTORY_ORDER = " ORDER BY started_at DESC, request_id DESC"
+_ORDERED_WINDOW = _HISTORY_ORDER + " LIMIT ? OFFSET ?"
 # Count the whole b-tree directly when only a few rows must be excluded.
 # Bound the exclusion probe: on dense stores the original predicate can
 # use the much smaller finished-order index. IS NULL preserves != semantics
@@ -125,6 +127,34 @@ def _history_projection(summary: bool, prefix: str = "") -> str:
         f"{columns}, json_extract({payload}, {_SUMMARY_JSON_PATHS}), "
         f"COALESCE(json_array_length({payload}, '$.attempts'), 0)"
     )
+
+
+def _sparse_export_rowids(
+    cursor: sqlite3.Cursor,
+    filters: RequestHistoryFilters,
+    clauses: list[str],
+    params: list[object],
+) -> list[tuple[int]] | None:
+    """Return ordered finished rowids, or None to keep the general export plan."""
+    if len(clauses) != 2 or not (filters.account_id or filters.key_id):
+        return None
+    # The only extra clause is the dimension equality, already normalized by
+    # conditions() for the empty-value sentinels. Include running rows in the
+    # covering-index probe, so its work is bounded even for an all-running key.
+    column = "account_id" if filters.account_id else "key_id"
+    source = f"FROM requests INDEXED BY requests_{column} WHERE {clauses[1]}"
+    n = cursor.execute(
+        f"SELECT COUNT(*) FROM (SELECT 1 {source} LIMIT ?)",
+        [*params, _SPARSE_EXPORT_LIMIT + 1],
+    ).fetchone()[0]
+    if n > _SPARSE_EXPORT_LIMIT:
+        return None
+    if n == 0:
+        return []
+    # Keep payloads out of the sorter, including on older SQLite versions.
+    return cursor.execute(
+        f"SELECT rowid {source} AND {clauses[0]}" + _HISTORY_ORDER, params
+    ).fetchall()
 
 
 class RequestHistory:
@@ -423,14 +453,22 @@ class RequestHistory:
             capped = False
             with self._connect() as connection:
                 connection.execute("BEGIN DEFERRED")
-                with contextlib.closing(
-                    connection.execute(
-                        "SELECT payload FROM requests INDEXED BY requests_finished_order"
-                        + where
-                        + _ORDERED_WINDOW,
-                        [*params, _EXPORT_PAGE_SIZE, 0],
-                    )
-                ) as rows:
+                with contextlib.closing(connection.cursor()) as cursor:
+                    rowids = _sparse_export_rowids(cursor, filters, clauses, params)
+                    if rowids is None:
+                        rows = cursor.execute(
+                            "SELECT payload FROM requests INDEXED BY requests_finished_order"
+                            + where
+                            + _ORDERED_WINDOW,
+                            [*params, _EXPORT_PAGE_SIZE, 0],
+                        )
+                    else:
+                        rows = (
+                            cursor.execute(
+                                "SELECT payload FROM requests WHERE rowid = ?", rid
+                            ).fetchone()
+                            for rid in rowids
+                        )
                     for (raw,) in rows:
                         encoded = json.dumps(
                             json.loads(raw),
@@ -449,13 +487,14 @@ class RequestHistory:
                             output.write(b",")
                         output.write(encoded)
                         count += 1
-                total = (
-                    connection.execute(
+                if rowids is not None:
+                    total = len(rowids)
+                elif capped or count == _EXPORT_PAGE_SIZE:
+                    total = connection.execute(
                         "SELECT COUNT(*) FROM requests" + where, params
                     ).fetchone()[0]
-                    if capped or count == _EXPORT_PAGE_SIZE
-                    else count
-                )
+                else:
+                    total = count
                 connection.execute("COMMIT")
             output.write(
                 b"]"
