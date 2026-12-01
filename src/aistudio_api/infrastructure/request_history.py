@@ -319,7 +319,9 @@ class RequestHistory:
         )
         # The first clause excludes running rows; "failed" is a group, not an equality.
         exact_result_only = len(clauses) == 2 and bool(result) and result != "failed"
-        model_only_page = len(clauses) == 2 and bool(model) and positive_page
+        dimension_only_page = (
+            len(clauses) == 2 and bool(model or account_id or key_id) and positive_page
+        )
         page_first = (
             bool(search or protocol or retried or min_elapsed_ms) and positive_page
         )
@@ -335,7 +337,7 @@ class RequestHistory:
                 page_query = f"SELECT {projection} {window}"
                 if not page_first:
                     total = connection.execute(count_sql, params).fetchone()[0]
-                    if (exact_result_only or model_only_page) and total > page_size:
+                    if (exact_result_only or dimension_only_page) and total > page_size:
                         # A shallow page of a dominant result can scan the
                         # finished-order index instead of sorting every match.
                         # The range probe stops at budget + 1 index entries;

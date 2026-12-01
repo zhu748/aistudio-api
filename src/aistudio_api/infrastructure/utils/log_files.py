@@ -10,7 +10,7 @@ import math
 import queue
 import re
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from sys import getsizeof
 from typing import BinaryIO
@@ -153,11 +153,30 @@ def stop_file_logging() -> None:
     _listener = _queue_handler = _file_handler = None
 
 
-def _backup_count() -> int:
-    """当前轮转文件保留的备份份数（未启动文件日志时退回 5）。"""
+def _open_log_streams(folder: Path, archive: ExitStack) -> list[BinaryIO]:
+    """Pin one set of names across rollovers by this process's matching writer."""
     handler = _file_handler
-    count = getattr(handler, "backupCount", 5)
-    return count if isinstance(count, int) and count > 0 else 5
+    current = folder / "runtime.jsonl"
+    lock = (
+        handler.lock
+        if isinstance(handler, PrivateRotatingHandler)
+        and Path(handler.baseFilename) == current.absolute()
+        else None
+    )
+    streams: list[BinaryIO] = []
+    # Only name selection needs the writer lock, not reading the open files.
+    with lock or nullcontext():
+        count = getattr(handler, "backupCount", 5)
+        backups = count if isinstance(count, int) and count > 0 else 5
+        for i in range(backups, -1, -1):
+            path = folder / f"runtime.jsonl.{i}" if i else current
+            if not path.is_file():
+                continue
+            try:
+                streams.append(archive.enter_context(path.open("rb")))
+            except (FileNotFoundError, IsADirectoryError):
+                continue
+    return streams
 
 
 def _timestamp_ms(raw: object) -> int:
@@ -224,15 +243,7 @@ def read_log_history(
 
     # Keep the original descriptors for page reads in case rotation renames files.
     with ExitStack() as archive:
-        streams: list[BinaryIO] = []
-        for i in range(_backup_count(), -1, -1):
-            path = folder / (f"runtime.jsonl.{i}" if i else "runtime.jsonl")
-            if not path.is_file():
-                continue
-            try:
-                streams.append(archive.enter_context(path.open("rb")))
-            except (FileNotFoundError, IsADirectoryError):
-                continue
+        streams = _open_log_streams(folder, archive)
 
         # Queued writers can deliver timestamps out of order even across rotation.
         # The physical file and byte position break timestamp ties.

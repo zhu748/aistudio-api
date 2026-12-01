@@ -438,8 +438,15 @@ def _extract_google_search_tool_names(
     if not isinstance(search_types, dict):
         return ["google_search"]
 
-    web_enabled = search_types.get("webSearch") is not None
-    image_enabled = search_types.get("imageSearch") is not None
+    def enabled(camel: str, snake: str) -> bool:
+        if camel in search_types:
+            return search_types[camel] is not None
+        # The Python SDK sends empty marker objects under snake_case leaf keys.
+        marker = search_types.get(snake)
+        return isinstance(marker, dict) and not marker
+
+    web_enabled = enabled("webSearch", "web_search")
+    image_enabled = enabled("imageSearch", "image_search")
     if web_enabled and image_enabled:
         return ["google_search_and_image_search"]
     if image_enabled:

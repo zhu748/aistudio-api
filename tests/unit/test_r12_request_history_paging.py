@@ -172,16 +172,33 @@ async def test_active_summary_keeps_counts_and_full_detail():
 
 
 @pytest.mark.parametrize(
-    "filters", [{"result": "success"}, {"model": "models/m"}], ids=["result", "model"]
+    "filters",
+    [
+        {"result": "success"},
+        {"model": "models/m"},
+        {"account_id": "a"},
+        {"account_id": "__unassigned__"},
+        {"key_id": "k"},
+        {"key_id": "__anonymous__"},
+    ],
+    ids=["result", "model", "account", "unassigned", "key", "anonymous"],
 )
 @pytest.mark.parametrize("summary", [False, True], ids=["full", "summary"])
 def test_filtered_page_projects_only_returned_payloads(
     history, monkeypatch, filters, summary
 ):
     now = time.time()
-    records = [_record(i, now + i) for i in range(80)]
-    for record in records:
+    records = [_record(i, now + i // 7) for i in range(80)]
+    for i, record in enumerate(records):
+        if i % 2:
+            record["account_id"] = record["key_id"] = ""
+    for record in chain(records[1::2], records[::2]):
         history.insert(record)
+    matches = records[::-1]
+    for key in ("account_id", "key_id"):
+        if key in filters:
+            value = "" if filters[key].startswith("__") else filters[key]
+            matches = [r for r in matches if r[key] == value]
     projected_ids = []
 
     def observe(request_id, payload):
@@ -199,12 +216,13 @@ def test_filtered_page_projects_only_returned_payloads(
         )
 
     _on_read_connection(history, monkeypatch, instrument)
-    for page in (12, 30):
-        expected = records[::-1][(page - 1) * 5 : page * 5]
+    for page in (6, 30):
+        expected = matches[(page - 1) * 5 : page * 5]
         ids = [record["request_id"] for record in expected]
         projected_ids.clear()
         data = history.query(**filters, page=page, page_size=5, summary=summary)
         assert [item["request_id"] for item in data["items"]] == ids
+        assert data["total"] == len(matches)
         assert set(projected_ids) == set(ids)
         if not summary:
             assert data["items"] == expected
