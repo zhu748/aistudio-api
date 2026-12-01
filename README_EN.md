@@ -454,7 +454,7 @@ curl http://localhost:8080/v1/messages \
 
 - `claude-*` family names are mapped to `compat.claude.default_model` in `config.yaml` (Gemini model names pass through directly);
 - Streaming emits the full Claude event sequence (`message_start` / `content_block_delta` / `message_delta` / `message_stop`) with thinking blocks for reasoning chains;
-- The top-level `system` field is supported; a `role: "system"` entry in `messages` is rejected rather than converted to a user turn.
+- The top-level `system` field is supported; `role: "system"` entries in `messages` (Claude Code's mid-conversation SessionStart hook context and environment updates) are folded into the systemInstruction in conversation order — the same policy the OpenAI layer applies to mid-conversation system/developer entries — never converted to user turns.
 - Tools (`tools` / `tool_choice`), `thinking.budget_tokens` (auto-converted to Gemini thinking levels), image/PDF inputs, and `stop_sequences` are supported. Claude Messages cannot return raw images, so the gateway emits a short text notice instead. Use the native Gemini endpoint for image bytes;
 - A custom tool with `strict: true` is rejected because the gateway cannot guarantee its inputs match its schema. This does not apply when `tool_choice` disables tools or selects a different tool.
 - A callable custom tool with `defer_loading: true` is rejected: the gateway cannot load tools on demand and will not send the declaration to the model up front. Tools excluded by `tool_choice` are unaffected.

@@ -88,9 +88,17 @@ async def test_sdk_refuses_deferred_tool_before_media_or_prepare(
 async def test_history_then_strict_then_first_selected_deferred_tool():
     second = {**_BETA, "name": "next_swatch"}
     strict = {**_ORDINARY, "strict": True}
-    system = {"role": "system", "content": "Use the first shelf."}
+    opaque = {
+        "role": "assistant",
+        "content": [{"type": "redacted_thinking", "data": "opaque"}],
+    }
     for tools, choice, messages, path in [
-        ([_DEFER, strict], None, [PROMPT, system], "messages[1].role:"),
+        (
+            [_DEFER, strict],
+            None,
+            [PROMPT, opaque],
+            "messages[1].content[0].redacted_thinking.data",
+        ),
         ([_DEFER, second, strict], None, None, "tools[2].strict:"),
         ([{**_DEFER, "strict": True}], None, None, "tools[0].strict:"),
         ([_DEFER, second], {"type": "auto"}, None, "tools[0].defer_loading:"),

@@ -140,7 +140,11 @@ async def test_first_url_field_is_deferred_until_all_older_checks_pass():
             [],
             "messages[0].content[0].content[1].source.file_id",
         ),
-        ([first, {"role": "system", "content": "Color."}], [], "messages[1].role:"),
+        (
+            [first, {"role": "system", "content": "Color."}],
+            [],
+            "messages[0].content[1].content[1].source.url:",
+        ),
         (
             [first, {"role": "assistant", "content": [_RED]}],
             [],

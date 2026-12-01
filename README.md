@@ -595,7 +595,7 @@ curl http://localhost:8080/v1/messages \
 
 - `model` 填 `claude-*` 家族名会自动映射到 `config.yaml` 中 `compat.claude.default_model`（也可直接填 Gemini 模型名）；
 - 流式返回完整 Claude 事件序列（`message_start` / `content_block_delta` / `message_delta` / `message_stop`），思考链走 thinking 块；
-- 支持顶层 `system` 字段；若 `messages` 中含有 `role: "system"` 的消息，网关会拒绝请求，不会将其转为用户消息；
+- 支持顶层 `system` 字段；`messages` 中出现的 `role: "system"` 消息（如 Claude Code 会话中途注入的 SessionStart hook 附加上下文、环境更新）会按出现顺序并入 systemInstruction——与 OpenAI 兼容层对会话中 system/developer 消息的处理一致——不会转为用户消息；
 - 工具（`tools` / `tool_choice`）、`thinking.budget_tokens`（自动换算为 Gemini 思考等级）、图片 / PDF 输入、`stop_sequences` 均已支持。Claude Messages 不支持二进制图片输出，适配层会返回简短文本提示；如需图片原始数据，请使用原生 Gemini 端点；
 - 网关无法保证自定义工具的输入符合其声明的 schema，因此会拒绝带有 `strict: true` 的可调用工具；若 `tool_choice` 禁用了工具或指定了其他工具，则不受影响；
 - 网关不支持按需加载工具，因此会拒绝带有 `defer_loading: true` 的可调用自定义工具，而不会提前把声明发给模型；被 `tool_choice` 排除的工具不受影响；

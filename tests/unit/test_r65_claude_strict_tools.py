@@ -159,7 +159,6 @@ async def test_history_errors_retain_precedence_over_strict_declarations():
         "end_page_number": 2,
     }
     for message, path in [
-        ({"role": "system", "content": "Blue."}, "role"),
         (
             {
                 "role": "assistant",

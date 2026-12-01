@@ -130,9 +130,17 @@ async def test_history_then_strict_then_deferred_then_first_enabled_caller_error
     second = {**_BETA, "name": "next_swatch"}
     strict = {**_ORDINARY, "strict": True}
     deferred = {**_ORDINARY, "defer_loading": True}
-    system = {"role": "system", "content": "Read the label."}
+    opaque = {
+        "role": "assistant",
+        "content": [{"type": "redacted_thinking", "data": "opaque"}],
+    }
     for tools, choice, messages, path in [
-        ([_TOOL, deferred, strict], None, [PROMPT, system], "messages[1].role:"),
+        (
+            [_TOOL, deferred, strict],
+            None,
+            [PROMPT, opaque],
+            "messages[1].content[0].redacted_thinking.data",
+        ),
         ([_TOOL, deferred, strict], None, None, "tools[2].strict:"),
         ([strict, deferred, _TOOL], None, None, "tools[0].strict:"),
         ([_TOOL, deferred], None, None, "tools[1].defer_loading:"),

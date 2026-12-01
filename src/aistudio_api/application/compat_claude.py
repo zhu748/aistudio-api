@@ -679,20 +679,25 @@ async def claude_to_gemini_request(
     set_trace_protocol("claude")
     resolved_model = resolve_compat_model(req.model, channel="claude")
     contents: list[GeminiContent] = []
+    # In-conversation system entries (Claude Code 会话中途注入的 SessionStart
+    # hook 附加上下文 / 环境更新等 system 消息) cannot ride as their own Gemini
+    # turn. Fold their text parts into the system instruction after the
+    # top-level system field, in conversation order — the same policy the
+    # OpenAI layer applies to mid-conversation system/developer history.
+    inline_system_parts: list[GeminiPart] = []
     tool_name_by_id: dict[str, str | None] = {}
     first_result_url: str | None = None
 
-    # Validate roles, user blocks and assistant history before *any* media
-    # fetch or charge. Also index tool_use owners for later tool_result blocks.
+    # Validate user blocks and assistant history before *any* media fetch or
+    # charge. Also index tool_use owners for later tool_result blocks and
+    # collect in-conversation system entries for the system instruction.
     for message_index, message in enumerate(req.messages):
-        if message.role == "system":
-            raise ValueError(
-                f"messages[{message_index}].role: in-conversation system messages "
-                "are not supported"
-            )
+        message_role = message.role.strip().lower()
+        if message_role == "system":
+            inline_system_parts.extend(_claude_system_parts(message.content))
+            continue
         if not isinstance(message.content, list):
             continue
-        message_role = message.role.strip().lower()
         if message_role == "user":
             first_result_url = _check_user_blocks(
                 message.content, message_index, first_result_url
@@ -732,6 +737,9 @@ async def claude_to_gemini_request(
 
     for message in req.messages:
         message_role = message.role.strip().lower()
+        if message_role == "system":
+            # Folded into the system instruction above; never a user turn.
+            continue
         role = "model" if message_role == "assistant" else "user"
         parts = await _claude_blocks_to_parts(
             message.content,
@@ -771,6 +779,7 @@ async def claude_to_gemini_request(
         generation_config["thinkingConfig"] = {"thinkingLevel": "NONE"}
 
     system_parts = _claude_system_parts(req.system)
+    system_parts.extend(inline_system_parts)
     gemini_req = GeminiGenerateContentRequest(
         contents=contents,
         systemInstruction=(
