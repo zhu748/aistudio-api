@@ -40,7 +40,9 @@ from aistudio_api.api.schemas import (
 from aistudio_api.api.schemas_compat import OpenAIResponsesRequest
 from aistudio_api.application.chat_service import _normalize_gemini_tool_config
 from aistudio_api.application.compat_openai import (
+    _direct_responses_tool,
     _history_refusal,
+    _named_custom_tool_error,
     _openai_history_call,
     _openai_response_format_to_config,
 )
@@ -419,20 +421,13 @@ def _direct_namespace_function(member: object) -> bool:
     if (
         not name
         or name.isspace()
-        or member.get("defer_loading", False) is not False
-        or not isinstance(member.get("async", False), bool)
         or not isinstance(member.get("strict"), bool | None)
         or not isinstance(member.get("description"), str | None)
         or not isinstance(member.get("parameters"), dict | None)
         or not isinstance(member.get("output_schema"), dict | None)
     ):
         return False
-    callers = member.get("allowed_callers")
-    return callers is None or (
-        isinstance(callers, list)
-        and "direct" in callers
-        and all(c in ("direct", "programmatic") for c in callers)
-    )
+    return _direct_responses_tool(member)
 
 
 def _namespace_tool_error(req: OpenAIResponsesRequest) -> str | None:
@@ -792,9 +787,10 @@ async def responses_to_gemini_request(
         ),
     )
     # Preserve downstream malformed-input errors and their HTTP/SSE lifecycle.
-    # Retain only a path, never the namespace or its members in the wire request.
-    if error := _namespace_tool_error(req):
-        gemini_req._responses_tool_error = error
+    if error := _namespace_tool_error(req) or _named_custom_tool_error(
+        req.tools, req.tool_choice, chat=False
+    ):
+        gemini_req._openai_tool_error = error
     return gemini_req, resolved_model
 
 

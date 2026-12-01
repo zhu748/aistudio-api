@@ -332,6 +332,87 @@ def _openai_tools_to_gemini(
     return [GeminiTool(functionDeclarations=declarations)]
 
 
+def _direct_responses_tool(tool: dict[str, object]) -> bool:
+    """A nondeferred Responses tool that the model can call directly."""
+    if tool.get("defer_loading", False) is not False or not isinstance(
+        tool.get("async", False), bool
+    ):
+        return False
+    callers = tool.get("allowed_callers")
+    return callers is None or (
+        isinstance(callers, list)
+        and "direct" in callers
+        and all(c in ("direct", "programmatic") for c in callers)
+    )
+
+
+def _valid_custom_tool_format(value: object, *, chat: bool) -> bool:
+    if value == {"type": "text"}:
+        return True
+    if not isinstance(value, dict) or value.get("type") != "grammar":
+        return False
+    # Chat wraps the grammar; Responses puts its two fields on the format.
+    if chat and value.keys() != {"type", "grammar"}:
+        return False
+    grammar = _as_dict(value.get("grammar")) if chat else value
+    keys = {"definition", "syntax"} if chat else {"type", "definition", "syntax"}
+    return (
+        grammar.keys() == keys
+        and grammar.get("syntax") in ("lark", "regex")
+        and isinstance(grammar.get("definition"), str)
+    )
+
+
+_CHAT_CUSTOM_FIELDS = {"name", "description", "format"}
+_RESPONSES_CUSTOM_FIELDS = _CHAT_CUSTOM_FIELDS | {
+    "type",
+    "async",
+    "defer_loading",
+    "allowed_callers",
+}
+
+
+def _named_custom_tool_error(
+    tools: list[dict[str, object]] | None,
+    choice: str | dict[str, object] | None,
+    *,
+    chat: bool,
+) -> str | None:
+    """Do not turn a forced free-form tool into an unrestricted function catalog."""
+    if not tools or not isinstance(choice, dict) or choice.get("type") != "custom":
+        return None
+    selected = _as_dict(choice.get("custom")) if chat else choice
+    name = _as_str(selected.get("name"))
+    # The typed choice has no other fields. Do not reinterpret mixed envelopes
+    # or normalize different names into a match.
+    if len(choice) != 2 or (chat and len(selected) != 1) or not name or name.isspace():
+        return None
+    for tool in tools:
+        if tool.get("type") != "custom":
+            continue
+        custom = _as_dict(tool.get("custom")) if chat else tool
+        if custom.get("name") != name:
+            continue
+        if chat:
+            if (
+                tool.keys() != {"type", "custom"}
+                or not custom.keys() <= _CHAT_CUSTOM_FIELDS
+            ):
+                continue
+        elif (
+            not custom.keys() <= _RESPONSES_CUSTOM_FIELDS
+            or not _direct_responses_tool(custom)
+        ):
+            continue
+        if isinstance(custom.get("description", ""), str) and (
+            "format" not in custom
+            or _valid_custom_tool_format(custom["format"], chat=chat)
+        ):
+            path = "tool_choice.custom.name" if chat else "tool_choice.name"
+            return f"{path}: this proxy cannot force a custom tool"
+    return None
+
+
 def _openai_tool_choice_to_config(
     tool_choice: str | dict[str, object] | None,
     *,
@@ -797,6 +878,8 @@ async def openai_to_gemini_request(
             generation_config, fmt.get("type"), _as_dict(fmt.get("json_schema"))
         ),
     )
+    if error := _named_custom_tool_error(req.tools, req.tool_choice, chat=True):
+        gemini_req._openai_tool_error = error
     return gemini_req, resolved_model
 
 
