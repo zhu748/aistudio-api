@@ -347,6 +347,13 @@ async def openai_responses(
     model = req.model
     metadata = copy_responses_metadata(req.metadata)
     instruction_receipt = responses_instruction_receipt(req)
+    # A receipt describes this request, not the effective generation limit or usage.
+    cap = req.max_output_tokens
+    max_output_tokens_receipt = (
+        cap
+        if "max_output_tokens" in req.model_fields_set and cap is not None and cap > 0
+        else None
+    )
     unprepared_tools = req.tools, req.tool_choice
     tool_metadata: ResponsesToolMetadata | None = None
 
@@ -361,6 +368,7 @@ async def openai_responses(
             or ResponsesToolMetadata.before_conversion(*unprepared_tools),
             metadata=metadata,
             instruction_receipt=instruction_receipt,
+            max_output_tokens_receipt=max_output_tokens_receipt,
         )
 
     async def respond():
@@ -409,6 +417,7 @@ async def openai_responses(
                         tool_metadata=tool_metadata,
                         metadata=metadata,
                         instruction_receipt=instruction_receipt,
+                        max_output_tokens_receipt=max_output_tokens_receipt,
                     ),
                     media_type="text/event-stream",
                     headers=_STREAM_HEADERS,
@@ -422,6 +431,7 @@ async def openai_responses(
                     tool_metadata=tool_metadata,
                     metadata=metadata,
                     instruction_receipt=instruction_receipt,
+                    max_output_tokens_receipt=max_output_tokens_receipt,
                 )
             )
         raise HTTPException(

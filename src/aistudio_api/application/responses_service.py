@@ -943,6 +943,7 @@ def _base_response(
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
     instruction_receipt: str | None = None,
+    max_output_tokens_receipt: int | None = None,
 ) -> dict[str, object]:
     # tools / tool_choice / parallel_tool_calls 为 openai-python 类型模型
     # 必填字段：流式宽松构造不报错，但 model_validate 严格校验的客户端
@@ -962,6 +963,8 @@ def _base_response(
         payload["metadata"] = metadata
     if instruction_receipt is not None:
         payload["instructions"] = instruction_receipt
+    if max_output_tokens_receipt is not None:
+        payload["max_output_tokens"] = max_output_tokens_receipt
     if incomplete_reason is not None:
         payload["incomplete_details"] = {"reason": incomplete_reason}
     if usage is not None:
@@ -1002,6 +1005,7 @@ def build_responses_object(
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
     instruction_receipt: str | None = None,
+    max_output_tokens_receipt: int | None = None,
 ) -> dict[str, object]:
     """Gemini 完整响应 → Responses ``response`` 对象（非流式）。"""
     finish_reason_raw: str | None = None
@@ -1032,6 +1036,7 @@ def build_responses_object(
         tool_metadata=tool_metadata,
         metadata=metadata,
         instruction_receipt=instruction_receipt,
+        max_output_tokens_receipt=max_output_tokens_receipt,
     )
 
 
@@ -1053,6 +1058,7 @@ class _ResponsesStreamEmitter:
         tool_metadata: ResponsesToolMetadata | None = None,
         metadata: dict[str, str] | None = None,
         instruction_receipt: str | None = None,
+        max_output_tokens_receipt: int | None = None,
     ) -> None:
         self.response_id = response_id
         self.requested_model = requested_model
@@ -1060,6 +1066,7 @@ class _ResponsesStreamEmitter:
         self.tool_metadata = tool_metadata
         self.metadata = metadata
         self.instruction_receipt = instruction_receipt
+        self.max_output_tokens_receipt = max_output_tokens_receipt
         self.include_encrypted_reasoning = include_encrypted_reasoning
         self.created_at = int(time.time())
         self.seq = -1  # 首事件自增后为 0，与 SDK 从 0 递增一致
@@ -1118,6 +1125,7 @@ class _ResponsesStreamEmitter:
             tool_metadata=self.tool_metadata,
             metadata=self.metadata,
             instruction_receipt=self.instruction_receipt,
+            max_output_tokens_receipt=self.max_output_tokens_receipt,
         )
 
     def created(self) -> str:
@@ -1510,6 +1518,7 @@ class _ResponsesStreamEmitter:
             tool_metadata=self.tool_metadata,
             metadata=self.metadata.copy() if self.metadata is not None else None,
             instruction_receipt=self.instruction_receipt,
+            max_output_tokens_receipt=self.max_output_tokens_receipt,
         )
         emitter.created_at = self.created_at
         emitter.seq = sent.sequence
@@ -1596,6 +1605,7 @@ def build_responses_preparation_failure(
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
     instruction_receipt: str | None = None,
+    max_output_tokens_receipt: int | None = None,
 ) -> list[str]:
     """Open and fail a Responses stream whose HTTP headers are already sent."""
     emitter = _ResponsesStreamEmitter(
@@ -1605,6 +1615,7 @@ def build_responses_preparation_failure(
         tool_metadata=tool_metadata,
         metadata=metadata,
         instruction_receipt=instruction_receipt,
+        max_output_tokens_receipt=max_output_tokens_receipt,
     )
     register_failure(emitter.timeout_error)
     return [emitter.created(), *emitter.error(message, code)]
@@ -1620,6 +1631,7 @@ async def responses_stream_adapter(
     tool_metadata: ResponsesToolMetadata | None = None,
     metadata: dict[str, str] | None = None,
     instruction_receipt: str | None = None,
+    max_output_tokens_receipt: int | None = None,
 ) -> AsyncGenerator[str, None]:
     """Gemini SSE → OpenAI Responses 语义事件流。"""
     response_id = _response_id()
@@ -1631,6 +1643,7 @@ async def responses_stream_adapter(
         tool_metadata=tool_metadata,
         metadata=metadata,
         instruction_receipt=instruction_receipt,
+        max_output_tokens_receipt=max_output_tokens_receipt,
     )
     async with _stream_adapter_lifecycle(
         source, emitter.timeout_error, register_failure

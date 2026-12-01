@@ -514,13 +514,13 @@ class RequestMiddleware:
                     observer.request_body.clear()
                     observer.close_request_body_file()
                     detail = "Request body exceeds configured limit"
-                    if (
+                    if model_call or (
                         scope["method"] == "POST"
                         and path == "/v1/messages/count_tokens"
                     ):
                         # The HTTP middleware stack can wrap the receive exception.
                         # Preserve its origin on this request, not on client input.
-                        scope["state"]["count_tokens_body_limit_detail"] = detail
+                        scope["state"]["request_body_limit_detail"] = detail
                     raise HTTPException(413, detail)
                 if dump_enabled and (
                     not observer.request_body_truncated

@@ -660,7 +660,9 @@ def _log_http_exception(request: Request, code: int, msg: str) -> None:
 
 
 @app.exception_handler(HTTPException)
-async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+async def http_exception_handler(
+    _request: Request, exc: HTTPException, *, gemini_status: str | None = None
+) -> JSONResponse:
     code, msg, status_str = classify_gemini_error_payload(exc)
     from aistudio_api.infrastructure.request_context import record_result
 
@@ -676,7 +678,7 @@ async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONR
             "error": {
                 "code": code,
                 "message": msg,
-                "status": status_str,
+                "status": gemini_status or status_str,
             }
         },
         headers=getattr(exc, "headers", None),
@@ -691,10 +693,13 @@ async def framework_http_exception_handler(
     if exc.status_code == 400 and isinstance(memory_error, str):
         return await http_exception_handler(request, HTTPException(503, memory_error))
     # FastAPI can turn the wrapped receive exception into a body-parse 400.
-    # Only the local count route's byte-limit rejection sets this request state.
-    detail = getattr(request.state, "count_tokens_body_limit_detail", None)
+    # Only the receive-side byte limit on model and local count routes sets this.
+    detail = getattr(request.state, "request_body_limit_detail", None)
     if exc.status_code == 400 and isinstance(detail, str):
-        return await http_exception_handler(request, HTTPException(413, detail))
+        # Match the native fixed-length rejection, not a generic HTTP 413.
+        return await http_exception_handler(
+            request, HTTPException(413, detail), gemini_status="INVALID_ARGUMENT"
+        )
     return await default_http_exception_handler(request, exc)
 
 
