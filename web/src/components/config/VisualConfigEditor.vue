@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, computed } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import YAML from 'yaml'
+import { useConfigYamlDraft } from './useConfigYamlDraft.ts'
 import type { ParsedConfigYaml, ModelProfileItem, ModelOverrideMap, CompatConfig } from './types.ts'
 import ProfileCard from './ProfileCard.vue'
 import ModelOverrideCard from './ModelOverrideCard.vue'
@@ -44,10 +44,11 @@ const editorTabs = [
   { value: 'yaml', label: 'YAML 源码', icon: FileCode },
 ]
 
-const activeTab = ref<'visual' | 'yaml'>('visual')
-const rawYaml = ref(props.initialYaml || '')
-const parsedConfig = ref<ParsedConfigYaml>({})
-const yamlParseError = ref<string | null>(null)
+const draft = useConfigYamlDraft(
+  () => props.initialYaml,
+  () => toast.warning('服务器配置已变化，已保留本地修改'),
+)
+const { activeTab, rawYaml, externalYaml, config: parsedConfig, parseError: yamlParseError } = draft
 const saving = ref(false)
 const dictModalOpen = ref(false)
 const filterKeyword = ref('')
@@ -77,75 +78,38 @@ const filteredProfilesWithIndex = computed(() => {
 // 删除/修改任一覆盖会把未匹配模型的规则全部静默清空（保存即丢失）。
 const allModelOverrides = computed(() => parsedConfig.value.model_defaults?.models || {})
 
-function parseYamlToState(content: string): boolean {
+async function loadExternalYaml() {
+  if (externalYaml.value !== undefined && await confirm({
+    title: '载入最新配置',
+    message: '载入服务器版本会替换当前草稿。请先复制要保留的修改。',
+    confirmText: '放弃草稿并载入',
+    variant: 'warning',
+  }) && externalYaml.value !== undefined) draft.accept(externalYaml.value)
+}
+
+function switchTab(tab: 'visual' | 'yaml') {
   try {
-    const doc = YAML.parse(content) || {}
-    if (typeof doc !== 'object' || doc === null) {
-      throw new Error('YAML 顶层必须是字典结构')
-    }
-    parsedConfig.value = doc as ParsedConfigYaml
-    yamlParseError.value = null
+    draft.selectTab(tab)
+  } catch (err) {
+    toast.error('当前 YAML 无法切换至可视化视图: ' + errorMessage(err, 'YAML 解析失败'))
+  }
+}
+
+function updateForm(next: ParsedConfigYaml): boolean {
+  try {
+    draft.updateForm(next)
     return true
-  } catch (err: unknown) {
-    const msg = errorMessage(err, 'YAML 解析失败')
-    yamlParseError.value = msg
+  } catch (err) {
+    toast.error(errorMessage(err, '请在 YAML 源码中编辑此处'))
     return false
   }
 }
 
-/** 纯序列化：只生成 YAML 字符串，不写 rawYaml（供 dirty 判定等只读场景，避免 computed 副作用）。 */
-function serializeState(): string {
-  try {
-    return YAML.stringify(parsedConfig.value, {
-      indent: 2,
-    })
-  } catch (err) {
-    console.error('序列化 YAML 失败:', err)
-    return rawYaml.value
-  }
-}
-
-function syncStateToYaml(): string {
-  const dumped = serializeState()
-  rawYaml.value = dumped
-  return dumped
-}
-
-watch(
-  () => props.initialYaml,
-  (val) => {
-    if (val === undefined) return
-    // dirty 守卫：顶栏「刷新」/其他标签页保存会把新 yaml 推下来，直接
-    // 重置会静默丢掉本地未保存的修改；保留编辑态，待用户保存或放弃后
-    // 下一次刷新自然生效（onBeforeRouteLeave 已守卫路由离开）。
-    if (hasUnsavedChanges.value) {
-      toast.warning('已保留本地未保存的修改（外部配置已更新，保存前请注意合并）')
-      return
-    }
-    rawYaml.value = val
-    parseYamlToState(val)
-  },
-  { immediate: true }
-)
-
-function switchTab(tab: 'visual' | 'yaml') {
-  if (tab === 'yaml') {
-    syncStateToYaml()
-  } else {
-    const ok = parseYamlToState(rawYaml.value)
-    if (!ok) {
-      toast.error('当前 YAML 语法有误，无法切换至可视化视图: ' + yamlParseError.value)
-      return
-    }
-  }
-  activeTab.value = tab
-}
-
 function updateCompat(nextCompat: CompatConfig) {
-  parsedConfig.value = {
+  updateForm({
     ...parsedConfig.value,
     compat: nextCompat,
-  }
+  })
 }
 
 function handleAddProfile() {
@@ -167,10 +131,10 @@ function handleAddProfile() {
     ...(parsedConfig.value.model_defaults || {}),
     profiles: [...currentProfiles, newProfile],
   }
-  parsedConfig.value = {
+  updateForm({
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
-  }
+  })
 }
 
 function updateProfile(index: number, updated: ModelProfileItem) {
@@ -180,10 +144,10 @@ function updateProfile(index: number, updated: ModelProfileItem) {
     ...(parsedConfig.value.model_defaults || {}),
     profiles: currentProfiles,
   }
-  parsedConfig.value = {
+  updateForm({
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
-  }
+  })
 }
 
 function deleteProfile(index: number) {
@@ -193,10 +157,10 @@ function deleteProfile(index: number) {
     ...(parsedConfig.value.model_defaults || {}),
     profiles: currentProfiles,
   }
-  parsedConfig.value = {
+  updateForm({
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
-  }
+  })
 }
 
 function updateModelsOverride(models: ModelOverrideMap) {
@@ -204,10 +168,10 @@ function updateModelsOverride(models: ModelOverrideMap) {
     ...(parsedConfig.value.model_defaults || {}),
     models,
   }
-  parsedConfig.value = {
+  updateForm({
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
-  }
+  })
 }
 
 function updateGlobalDropUnsupported(val: boolean) {
@@ -215,10 +179,10 @@ function updateGlobalDropUnsupported(val: boolean) {
     ...(parsedConfig.value.model_defaults || {}),
     drop_unsupported_params: val,
   }
-  parsedConfig.value = {
+  updateForm({
     ...parsedConfig.value,
     model_defaults: nextModelDefaults,
-  }
+  })
 }
 
 async function handleResetDefaults() {
@@ -279,28 +243,22 @@ async function handleResetDefaults() {
         models: {},
       },
     }
-    parsedConfig.value = nextDoc
-    syncStateToYaml()
+    if (!updateForm(nextDoc)) return
     toast.info('已载入推荐默认规则，请点击右上角「保存并热重载」使其生效')
   }
 }
 
 async function handleSave() {
-  saving.value = true
-  let contentToSave = rawYaml.value
-  if (activeTab.value === 'visual') {
-    contentToSave = syncStateToYaml()
-  } else {
-    const ok = parseYamlToState(rawYaml.value)
-    if (!ok) {
-      toast.error('YAML 格式错误: ' + yamlParseError.value)
-      saving.value = false
+  if (saving.value) return
+  try {
+    const submitted = draft.prepareSave()
+    if (!submitted) {
+      toast.info('没有需要保存的修改')
       return
     }
-  }
-
-  try {
-    await systemApi.updateConfigYaml(contentToSave)
+    saving.value = true
+    await systemApi.updateConfigYaml(submitted.text)
+    draft.saved(submitted)
     toast.success('配置已保存并完成热重载')
     emit('saved')
   } catch (err: unknown) {
@@ -339,16 +297,8 @@ function syncYamlScroll() {
   }
 }
 
-const hasUnsavedChanges = computed(() => {
-  // 可视化模式下用无副作用的序列化对比（不回写 rawYaml）：
-  // computed 内部写状态违反单向数据流，且序列化结果可能悄悄
-  // 改变用户在 YAML 页签中看到的未保存草稿内容。
-  const current = activeTab.value === 'visual' ? serializeState() : rawYaml.value
-  return Boolean(props.initialYaml && current.trim() !== props.initialYaml.trim())
-})
-
 onBeforeRouteLeave(async (_to, _from, next) => {
-  if (hasUnsavedChanges.value) {
+  if (draft.dirty.value) {
     const ok = await confirm({
       title: '存在未保存的配置修改',
       message: '当前配置有未保存的修改，离开本页将丢失修改，确定离开吗？',
@@ -404,6 +354,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
           variant="ghost"
           size="sm"
           title="重置模型分组为官方推荐规则"
+          :disabled="activeTab !== 'visual'"
           @click="handleResetDefaults"
         >
           <RotateCcw class="w-3.5 h-3.5" />
@@ -420,6 +371,20 @@ onBeforeRouteLeave(async (_to, _from, next) => {
           <span>保存并热重载</span>
         </Button>
       </div>
+    </div>
+
+    <div
+      v-if="externalYaml !== undefined"
+      class="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900"
+    >
+      服务器配置已变化，尚未覆盖本地草稿。请先在 YAML 源码中复制要保留的修改，再载入最新配置并合并。
+      <Button
+        variant="secondary"
+        size="xs"
+        @click="loadExternalYaml"
+      >
+        载入最新配置
+      </Button>
     </div>
 
     <!-- Error Banner if YAML is invalid -->

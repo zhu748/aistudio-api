@@ -27,19 +27,16 @@ const claudeConfig = computed<CompatProtocolConfig>(() => ({
   model_mapping: props.compat?.claude?.model_mapping || {},
 }))
 
-function updateProtocol(protocol: 'openai' | 'claude', nextProto: CompatProtocolConfig) {
+function updateProtocol(protocol: 'openai' | 'claude', fields: Partial<CompatProtocolConfig>) {
   const next: CompatConfig = {
-    openai: { ...openaiConfig.value },
-    claude: { ...claudeConfig.value },
-    [protocol]: nextProto,
+    ...props.compat,
+    [protocol]: { ...props.compat?.[protocol], ...fields },
   }
   emit('update:compat', next)
 }
 
 function updateDefaultModel(protocol: 'openai' | 'claude', val: string) {
-  const current = protocol === 'openai' ? openaiConfig.value : claudeConfig.value
   updateProtocol(protocol, {
-    ...current,
     default_model: val.trim() || 'gemini-3.7-flash',
   })
 }
@@ -52,7 +49,6 @@ function addMapping(protocol: 'openai' | 'claude') {
   const current = protocol === 'openai' ? openaiConfig.value : claudeConfig.value
   const nextMap = { ...(current.model_mapping || {}), [src]: dst }
   updateProtocol(protocol, {
-    ...current,
     model_mapping: nextMap,
   })
 
@@ -70,7 +66,6 @@ function removeMapping(protocol: 'openai' | 'claude', key: string) {
   const nextMap = { ...(current.model_mapping || {}) }
   delete nextMap[key]
   updateProtocol(protocol, {
-    ...current,
     model_mapping: nextMap,
   })
 }

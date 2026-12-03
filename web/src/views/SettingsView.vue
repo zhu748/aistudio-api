@@ -47,17 +47,21 @@ const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activi
   { key: 'models', label: '模型与协议规则', desc: 'OpenAI/Claude 映射与 YAML', icon: SlidersHorizontal },
 ]
 
+let readVersion = 0
+
 async function loadConfig() {
+  const version = ++readVersion
   loading.value = true
   try {
-    config.value = await systemApi.getConfig()
+    const latest = await systemApi.getConfig()
+    // A refresh begun before Save must not undo the newer post-save reload.
+    if (version === readVersion) config.value = latest
     return true
   } catch (err: unknown) {
-    const msg = errorMessage(err, '获取系统配置失败')
-    toast.error(msg)
+    if (version === readVersion) toast.error(errorMessage(err, '获取系统配置失败'))
     return false
   } finally {
-    loading.value = false
+    if (version === readVersion) loading.value = false
   }
 }
 

@@ -116,6 +116,9 @@ jobs:
       - name: Run ESLint
         run: bun run lint
 
+      - name: Run Web Unit Tests
+        run: bun test ./tests
+
       - name: Preserve Committed Static Assets
         working-directory: .
         run: cp -a src/aistudio_api/static "$RUNNER_TEMP/aistudio-api-committed-static"
