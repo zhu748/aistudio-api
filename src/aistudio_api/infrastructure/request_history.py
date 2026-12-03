@@ -74,10 +74,17 @@ class RequestHistoryFilters:
                 clauses.append(f"started_at {operator} ?")
                 params.append(value)
         if self.search:
+            term = self.search
+            like = "LIKE ?"
+            if "%" in term or "_" in term:
+                # The UI searches for a substring, not a SQL wildcard pattern.
+                term = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                like = "LIKE ? ESCAPE '!'"
             clauses.append(
-                "(request_id LIKE ? OR model LIKE ? OR account_id LIKE ? OR json_extract(payload, '$.account_name') LIKE ? OR key_id LIKE ?)"
+                f"(request_id {like} OR model {like} OR account_id {like} OR "
+                f"json_extract(payload, '$.account_name') {like} OR key_id {like})"
             )
-            params.extend([f"%{self.search}%"] * 5)
+            params.extend([f"%{term}%"] * 5)
         if self.protocol:
             clauses.append("json_extract(payload, '$.protocol') = ?")
             params.append(self.protocol)

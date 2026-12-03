@@ -1,14 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
 import type { AccountWithStats } from '@/types'
-import { useAccountsStore } from '@/stores/accounts.ts'
-import { useToastStore } from '@/stores/toast.ts'
-import { operationsApi, type ProxyCheck } from '@/api/operations.ts'
+import { useAccountEdit } from './useAccountEdit.ts'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
 import { PlugZap } from 'lucide-vue-next'
-import { errorMessage } from '@/utils/errors.ts'
 
 const props = defineProps<{
   modelValue: boolean
@@ -19,74 +15,8 @@ const emit = defineEmits<{
   'update:modelValue': [val: boolean]
 }>()
 
-const accountsStore = useAccountsStore()
-const toast = useToastStore()
-const inputName = ref('')
-const inputProxy = ref('')
-const inputNotes = ref('')
-const saving = ref(false)
-
-// Proxy connectivity test state（复用 /api/proxies/test，草稿地址不入库）
-const testing = ref(false)
-const checks = ref<ProxyCheck[]>([])
-
-async function testProxy() {
-  const raw = inputProxy.value.trim()
-  checks.value = []
-  testing.value = true
-  try {
-    const result = await operationsApi.testProxy(raw ? { proxy_url: raw } : {})
-    checks.value = result.checks
-    const failed = result.checks.filter((c) => !c.ok)
-    if (failed.length) {
-      toast.error(`代理连通性测试：${failed.length}/${result.checks.length} 项未通过`)
-    } else {
-      toast.success('代理连通性测试全部通过')
-    }
-  } catch (err) {
-    toast.error(errorMessage(err, '诊断失败'))
-  } finally {
-    testing.value = false
-  }
-}
-
-watch(
-  () => [props.modelValue, props.account?.id],
-  () => {
-    const acc = props.account
-    if (props.modelValue && acc) {
-      inputName.value = acc.name || ''
-      inputProxy.value = acc.proxy_url || ''
-      inputNotes.value = acc.notes || ''
-      checks.value = []
-    }
-  },
-  { immediate: true },
-)
-
-async function handleSave() {
-  if (!props.account || saving.value) return
-  const trimmed = inputName.value.trim()
-  if (!trimmed) return
-
-  const trimmedProxy = inputProxy.value.trim()
-  const proxyChanged = trimmedProxy !== (props.account.proxy_url || '')
-  saving.value = true
-  try {
-    if (proxyChanged && !(await accountsStore.updateAccountProxy(props.account.id, trimmedProxy || null)))
-      return
-    if (
-      inputNotes.value !== (props.account.notes || '') &&
-      !(await accountsStore.updateAccountNotes(props.account.id, inputNotes.value))
-    )
-      return
-    if (trimmed !== props.account.name && !(await accountsStore.updateAccountName(props.account.id, trimmed)))
-      return
-    emit('update:modelValue', false)
-  } finally {
-    saving.value = false
-  }
-}
+const { inputName, inputProxy, inputNotes, saving, testing, checks, testProxy, handleSave } =
+  useAccountEdit(props, () => emit('update:modelValue', false))
 </script>
 
 <template>

@@ -17,6 +17,7 @@ import {
   stageLabels,
   downloadBlob,
 } from '@/utils/requests.ts'
+import { historyTimeBound, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 
@@ -55,12 +56,6 @@ const selectedTab = computed(() => (typeof route.query.tab === 'string' ? route.
 const latestLoad = useLatest()
 const latestOptions = useLatest()
 
-function localDate(timestamp: string) {
-  const date = new Date(Number(timestamp) * 1000)
-  return Number.isFinite(date.getTime())
-    ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
-    : ''
-}
 function params() {
   const query = new URLSearchParams({ page: String(page.value), page_size: '50' })
   for (const key of filterKeys)
@@ -103,20 +98,15 @@ async function load() {
   return outcomes.every((item) => item.status === 'fulfilled')
 }
 async function apply() {
-  if (
-    filters.value.since &&
-    filters.value.until &&
-    new Date(filters.value.since) > new Date(filters.value.until)
-  ) {
-    toast.error('开始时间不能晚于结束时间')
-    return
-  }
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
-    const value = filters.value[key].trim()
-    if (!value) continue
-    if (key === 'since' || key === 'until') query[key] = String(new Date(value).getTime() / 1000)
-    else query[key] = value
+    const draft = filters.value[key].trim()
+    const value = key === 'since' || key === 'until' ? historyTimeBound(draft, route.query[key]) : draft
+    if (value) query[key] = value
+  }
+  if (query.since && query.until && Number(query.since) > Number(query.until)) {
+    toast.error('开始时间不能晚于结束时间')
+    return
   }
   const previous = route.fullPath
   await router.replace({ path: '/requests', query })
@@ -197,7 +187,7 @@ watch(
   () => {
     for (const key of filterKeys) {
       const value = typeof route.query[key] === 'string' ? String(route.query[key]) : ''
-      filters.value[key] = (key === 'since' || key === 'until') && value ? localDate(value) : value
+      filters.value[key] = (key === 'since' || key === 'until') && value ? localHistoryMinute(value) : value
     }
     if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
       advanced.value = true

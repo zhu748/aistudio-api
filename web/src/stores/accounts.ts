@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, reactive } from 'vue'
 import { accountsApi } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
@@ -15,6 +15,9 @@ import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { summarizeAccountPool, type AccountPoolSummary } from '@/utils/accountHealth.ts'
 import { useLatest } from '@/composables/useLatest.ts'
+
+type EditField = 'name' | 'notes' | 'proxy_url'
+export type AccountEdits = Partial<Pick<Account, EditField>>
 
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
@@ -81,7 +84,10 @@ export const useAccountsStore = defineStore('accounts', () => {
       // 比较对象是「合并后的 row」与 prev：原先拿账号响应（12 键）与
       // 合并产物（约 29 键）比键数恒不等，缓存永不命中，8s 轮询每次
       // 全量重建几百账号 × 配额网格的整棵组件树。
+      // 名称和备注的权威来源是账号列表；调度报告可能仍带上一次的副本。
       const row = { ...a, ...rot } as AccountWithStats
+      if (Object.prototype.hasOwnProperty.call(a, 'name')) row.name = a.name
+      if (Object.prototype.hasOwnProperty.call(a, 'notes')) row.notes = a.notes
       const prev = rowCache.get(a.id)
       if (prev && sameRow(row as unknown as Record<string, unknown>, prev as unknown as Record<string, unknown>)) {
         nextCache.set(a.id, prev)
@@ -109,8 +115,20 @@ export const useAccountsStore = defineStore('accounts', () => {
   // fetchAll 错误去重：同一错误文本只弹一次 toast，恢复后重新武装
   let lastFetchError = ''
 
+  // PUT 没有可排序的版本：回执仅参与本账号、本字段的跳写判断，不覆盖列表或编辑框。
+  const receipts = new Map<string, { value: string; version: number }>()
+  let receiptVersion = 0
+
+  function rememberReceipt(id: string, field: EditField, updated: Account) {
+    const value = updated[field]
+    if (updated.id === id && (typeof value === 'string' || (field === 'proxy_url' && value === null))) {
+      receipts.set(`${id}:${field}`, { value: value ?? '', version: ++receiptVersion })
+    }
+  }
+
   async function fetchAll() {
     const isLatest = fetchLatest.begin()
+    const receiptsAtStart = receiptVersion
     loading.value = true
     try {
       const [accsRes, activeRes, rotationRes] = await Promise.allSettled([
@@ -121,6 +139,10 @@ export const useAccountsStore = defineStore('accounts', () => {
       if (!isLatest()) return
 
       if (accsRes.status === 'fulfilled') {
+        // 仅本代成功的账号 GET 能消解它开始前收到的回执；失败/过期的读取不是确认。
+        for (const [key, receipt] of receipts) {
+          if (receipt.version <= receiptsAtStart) receipts.delete(key)
+        }
         accounts.value = accsRes.value
         // 恢复后清零去重门：下次故障重新提示
         lastFetchError = ''
@@ -281,7 +303,10 @@ export const useAccountsStore = defineStore('accounts', () => {
 
   async function updateAccountName(id: string, name: string) {
     const res = await withAction(() => accountsApi.update(id, name), {
-      success: '账号名称已更新',
+      success: (updated) => {
+        rememberReceipt(id, 'name', updated)
+        return '账号名称已更新'
+      },
       failure: '更新失败',
     })
     return res !== null
@@ -289,7 +314,10 @@ export const useAccountsStore = defineStore('accounts', () => {
 
   async function updateAccountProxy(id: string, proxyUrl: string | null) {
     const res = await withAction(() => accountsApi.updateProxy(id, proxyUrl), {
-      success: proxyUrl ? `账号代理已更新: ${proxyUrl}` : '已恢复使用全局代理',
+      success: (updated) => {
+        rememberReceipt(id, 'proxy_url', updated)
+        return proxyUrl ? `账号代理已更新: ${proxyUrl}` : '已恢复使用全局代理'
+      },
       failure: '代理更新失败',
     })
     return res !== null
@@ -298,9 +326,44 @@ export const useAccountsStore = defineStore('accounts', () => {
   async function updateAccountNotes(id: string, notes: string) {
     // 备注保存无成功提示（编辑框直接展示结果），与原实现一致
     const res = await withAction(() => accountsApi.updateNotes(id, notes), {
+      success: (updated) => rememberReceipt(id, 'notes', updated),
       failure: '备注更新失败',
     })
     return res !== null
+  }
+
+  // 同一账号跨弹窗/组件实例互斥；不阻塞其它账号，也不替用户排队重放草稿。
+  const editing = reactive(new Set<string>())
+  function isSavingAccount(id: string) {
+    return editing.has(id)
+  }
+
+  function editMatches(id: string, field: EditField, value: string) {
+    const listed = accounts.value.find((account) => account.id === id)
+    const receipt = receipts.get(`${id}:${field}`)
+    return listed && (listed[field] ?? '') === value && (!receipt || receipt.value === value)
+  }
+
+  async function saveAccountEdits(id: string, edits: AccountEdits, settled?: (field: keyof AccountEdits) => void) {
+    if (editing.has(id)) return false
+    editing.add(id)
+    try {
+      if (edits.proxy_url !== undefined) {
+        if (!editMatches(id, 'proxy_url', edits.proxy_url ?? '') && !(await updateAccountProxy(id, edits.proxy_url))) return false
+        settled?.('proxy_url')
+      }
+      if (edits.notes !== undefined) {
+        if (!editMatches(id, 'notes', edits.notes) && !(await updateAccountNotes(id, edits.notes))) return false
+        settled?.('notes')
+      }
+      if (edits.name !== undefined) {
+        if (!editMatches(id, 'name', edits.name) && !(await updateAccountName(id, edits.name))) return false
+        settled?.('name')
+      }
+      return true
+    } finally {
+      editing.delete(id)
+    }
   }
 
   async function importCookies(payload: ImportCookiesRequest) {
@@ -379,6 +442,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     activateAccount,
     deleteAccount,
     deleteCookieGroup,
+    isSavingAccount,
+    saveAccountEdits,
     updateAccountName,
     updateAccountProxy,
     updateAccountNotes,

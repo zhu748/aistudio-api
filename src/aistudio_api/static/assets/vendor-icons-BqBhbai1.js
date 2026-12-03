@@ -1,4 +1,4 @@
-import{h as k}from"./vendor-vue-B6YMkYct.js";/**
+import{h as k}from"./vendor-vue-C3FB07Mm.js";/**
  * @license lucide-vue-next v0.475.0 - ISC
  *
  * This source code is licensed under the ISC license.
