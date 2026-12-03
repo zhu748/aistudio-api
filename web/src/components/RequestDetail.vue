@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
-import { operationsApi, type RequestRecord } from '@/api/operations.ts'
+import { operationsApi } from '@/api/operations.ts'
 import type { LogEntry } from '@/types'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
@@ -20,13 +20,15 @@ import {
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
+import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
 const props = defineProps<{ requestId: string; initialTab?: string; keyNames?: Record<string, string> }>()
 const emit = defineEmits<{ close: [] }>()
 const { copy } = useClipboard()
-const record = ref<RequestRecord | null>(null)
-const loading = ref(false)
-const error = ref('')
+const { record, loading, error, load } = useRequestDetailRecord(
+  () => props.requestId,
+  operationsApi.detail,
+)
 const logsError = ref('')
 const payloadError = ref('')
 const logs = ref<LogEntry[]>([])
@@ -87,7 +89,6 @@ const signatureHasRisk = computed(() => {
   // 兄弟 FC 不带签名是上游正常形态，用 fc_unsigned 会误报。
   return signatureRejected.value || bareLeadTurns.value > 0 || t.replay.conflicts > 0 || t.client_in.dropped > 0
 })
-const latestLoad = useLatest()
 const latestPayload = useLatest()
 
 async function loadLogs() {
@@ -113,24 +114,6 @@ async function loadLogs() {
     if (id === props.requestId) logsError.value = errorMessage(err, '关联日志加载失败')
   } finally {
     if (id === props.requestId) logsLoading.value = false
-  }
-}
-
-async function load() {
-  const id = props.requestId
-  if (!id) return
-  const isLatest = latestLoad.begin()
-  loading.value = true
-  try {
-    const value = await operationsApi.detail(id)
-    if (isLatest()) {
-      record.value = value
-      error.value = ''
-    }
-  } catch (err) {
-    if (isLatest()) error.value = errorMessage(err, '详情加载失败')
-  } finally {
-    if (isLatest()) loading.value = false
   }
 }
 
@@ -163,20 +146,16 @@ watch(
   ([reqId, initTab], prev) => {
     const prevId = prev?.[0]
     if (reqId !== prevId) {
-      latestLoad.invalidate()
       latestPayload.invalidate()
-      record.value = null
       payload.value = null
       upstream.value = null
       logs.value = []
       logsTotal.value = 0
-      error.value = ''
       logsError.value = ''
       payloadError.value = ''
       upstreamError.value = ''
       logsPage.value = 1
       tab.value = initTab && validTabIds.has(initTab) ? initTab : 'overview'
-      if (reqId) void load()
     } else if (initTab && validTabIds.has(initTab)) {
       tab.value = initTab
     }
@@ -248,6 +227,14 @@ async function downloadClientCapture() {
     >
       {{ error }}
     </p>
+    <Button
+      v-if="error && !record"
+      size="xs"
+      :loading="loading"
+      @click="refresh"
+    >
+      <RefreshCw class="w-3.5 h-3.5" />重试
+    </Button>
     <p
       v-if="!record && loading"
       class="py-12 text-center text-slate-500 text-sm"

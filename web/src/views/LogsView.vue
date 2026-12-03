@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { RefreshCw, Trash2, Search, ArrowDownToLine, Radio, Pause } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { systemApi } from '@/api/system.ts'
@@ -11,6 +11,7 @@ import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import LogRow from '@/components/logs/LogRow.vue'
+import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 import { useDebouncedWatch } from '@/composables/useDebouncedWatch.ts'
 
 const route = useRoute()
@@ -39,7 +40,6 @@ const authStore = useAuthStore()
 const toast = useToastStore()
 let es: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
-let connectSeq = 0
 
 const levelOptions = [
   { value: 'DEBUG', label: 'DEBUG+' },
@@ -185,7 +185,6 @@ function closeStream() {
   // 先冲刷缓冲余量：重连 snapshot 会整体替换 entries，未提交的旧流日志
   // 必须先落地，否则会在 snapshot 之后被追加造成乱序。
   flushPendingEntries()
-  connectSeq += 1
   if (es) {
     es.close()
     es = null
@@ -196,13 +195,7 @@ function closeStream() {
   }
 }
 
-async function connectStream() {
-  closeStream()
-  const seq = connectSeq
-  if (!live.value || historical.value) {
-    connState.value = 'idle'
-    return
-  }
+async function openStream(seq: number) {
   connState.value = 'connecting'
   loadError.value = ''
   const params = new URLSearchParams()
@@ -234,7 +227,7 @@ async function connectStream() {
     }
   }
 
-  if (!isCurrent(seq)) return
+  if (!canOpen(seq)) return
   const source = new EventSource(`/api/logs/stream?${params.toString()}`)
   es = source
 
@@ -295,10 +288,6 @@ async function connectStream() {
   }
 }
 
-function isCurrent(seq: number): boolean {
-  return seq === connectSeq
-}
-
 /** 票据获取失败后的退避重连（与 SSE 断开同款 5s 节奏；代次守卫防陈旧重连） */
 function scheduleTicketRetry(seq: number) {
   if (!isCurrent(seq) || !live.value) {
@@ -331,43 +320,16 @@ async function handleClear() {
   }
 }
 
-function handleRefresh() {
-  void connectStream()
-}
-
-// 页面隐藏时挂起 SSE（无人观看的日志渲染只是白白消耗 CPU 与带宽），
-// 恢复可见时重连。与 onerror 自动重连互不打架：closeStream 会顺带清掉
-// retryTimer 与在途连接（connectSeq 失配即作废），「由隐藏而挂起」只
-// 有本处理函数会置位，重新可见时也只在该标志置位时恢复连接。
-let pausedByHidden = false
-
-function handleVisibilityChange() {
-  if (document.hidden) {
-    if (!live.value || historical.value) return
-    // 没有活动流、待重连或在途连接时不需挂起（避免误吞 live 开关语义）
-    if (!es && !retryTimer && connState.value !== 'connecting') return
-    pausedByHidden = true
-    closeStream()
-    connState.value = 'idle'
-  } else if (pausedByHidden) {
-    pausedByHidden = false
-    void connectStream()
-  }
-}
-
-watch(historical, (value) => {
-  if (value) {
-    closeStream()
-    connState.value = 'idle'
-  } else void connectStream()
+const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
+  enabled: () => live.value && !historical.value,
+  level,
+  scope: [category, requestFilter, modelFilter, accountFilter],
+  open: openStream,
+  close: closeStream,
+  idle: () => { connState.value = 'idle' },
+  clearScope: () => { entries.value = [] },
 })
-useDebouncedWatch(level, () => void connectStream(), { onChange: () => closeStream() })
-useDebouncedWatch([category, requestFilter, modelFilter, accountFilter], () => void connectStream(), {
-  onChange: () => {
-    closeStream()
-    entries.value = []
-  },
-})
+
 watch(
   () => [route.query.request_id, route.query.category, route.query.search],
   ([reqId, cat, qSearch]) => {
@@ -380,13 +342,6 @@ watch(
     }
   },
 )
-watch(live, (enabled) => {
-  if (enabled) void connectStream()
-  else {
-    closeStream()
-    connState.value = 'idle'
-  }
-})
 watch(order, () => {
   if (autoScroll.value && order.value === 'asc') scrollToEnd()
 })
@@ -394,19 +349,11 @@ useDebouncedWatch(searchInput, () => {
   search.value = searchInput.value
 })
 
-onMounted(() => {
-  document.addEventListener('visibilitychange', handleVisibilityChange)
-  void connectStream()
-})
 usePageRefresh(async () => {
   if (!historical.value) await connectStream()
   return historical.value || !loadError.value
 })
 
-onUnmounted(() => {
-  closeStream()
-  document.removeEventListener('visibilitychange', handleVisibilityChange)
-})
 </script>
 
 <template>
@@ -534,7 +481,7 @@ onUnmounted(() => {
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 transition-colors cursor-pointer"
               :class="{ 'opacity-60 pointer-events-none': connState === 'connecting' }"
-              @click="handleRefresh"
+              @click="connectStream()"
             >
               <RefreshCw
                 class="w-3.5 h-3.5"

@@ -2,7 +2,7 @@
 import { ref, computed } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useConfigYamlDraft } from './useConfigYamlDraft.ts'
-import type { ParsedConfigYaml, ModelProfileItem, ModelOverrideMap, CompatConfig } from './types.ts'
+import type { ParsedConfigYaml, ModelProfileItem, ModelDefaultsConfig, CompatConfig } from './types.ts'
 import ProfileCard from './ProfileCard.vue'
 import ModelOverrideCard from './ModelOverrideCard.vue'
 import CompatConfigSection from './CompatConfigSection.vue'
@@ -129,6 +129,14 @@ function updateCompat(nextCompat: CompatConfig) {
   })
 }
 
+function updateModelDefault<K extends keyof ModelDefaultsConfig>(key: K, value: Required<ModelDefaultsConfig>[K]) {
+  const config = parsedConfig.value
+  updateForm({
+    ...config,
+    model_defaults: { ...config.model_defaults, [key]: value },
+  })
+}
+
 function handleAddProfile() {
   const currentProfiles = parsedConfig.value.model_defaults?.profiles || []
   const newProfile: ModelProfileItem = {
@@ -144,62 +152,19 @@ function handleAddProfile() {
     },
     drop_unsupported_params: true,
   }
-  const nextModelDefaults = {
-    ...(parsedConfig.value.model_defaults || {}),
-    profiles: [...currentProfiles, newProfile],
-  }
-  updateForm({
-    ...parsedConfig.value,
-    model_defaults: nextModelDefaults,
-  })
+  updateModelDefault('profiles', [...currentProfiles, newProfile])
 }
 
 function updateProfile(index: number, updated: ModelProfileItem) {
   const currentProfiles = [...(parsedConfig.value.model_defaults?.profiles || [])]
   currentProfiles[index] = updated
-  const nextModelDefaults = {
-    ...(parsedConfig.value.model_defaults || {}),
-    profiles: currentProfiles,
-  }
-  updateForm({
-    ...parsedConfig.value,
-    model_defaults: nextModelDefaults,
-  })
+  updateModelDefault('profiles', currentProfiles)
 }
 
 function deleteProfile(index: number) {
   const currentProfiles = [...(parsedConfig.value.model_defaults?.profiles || [])]
   currentProfiles.splice(index, 1)
-  const nextModelDefaults = {
-    ...(parsedConfig.value.model_defaults || {}),
-    profiles: currentProfiles,
-  }
-  updateForm({
-    ...parsedConfig.value,
-    model_defaults: nextModelDefaults,
-  })
-}
-
-function updateModelsOverride(models: ModelOverrideMap) {
-  const nextModelDefaults = {
-    ...(parsedConfig.value.model_defaults || {}),
-    models,
-  }
-  updateForm({
-    ...parsedConfig.value,
-    model_defaults: nextModelDefaults,
-  })
-}
-
-function updateGlobalDropUnsupported(val: boolean) {
-  const nextModelDefaults = {
-    ...(parsedConfig.value.model_defaults || {}),
-    drop_unsupported_params: val,
-  }
-  updateForm({
-    ...parsedConfig.value,
-    model_defaults: nextModelDefaults,
-  })
+  updateModelDefault('profiles', currentProfiles)
 }
 
 async function handleResetDefaults() {
@@ -449,7 +414,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
           <ConfigSwitch
             :model-value="Boolean(parsedConfig.model_defaults?.drop_unsupported_params)"
             label="启用全局自动过滤"
-            @update:model-value="updateGlobalDropUnsupported($event)"
+            @update:model-value="updateModelDefault('drop_unsupported_params', $event)"
           />
         </div>
       </div>
@@ -530,7 +495,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
       <ModelOverrideCard
         :models="allModelOverrides"
         :filter-keyword="filterKeyword"
-        @update:models="updateModelsOverride"
+        @update:models="updateModelDefault('models', $event)"
       />
     </div>
 
