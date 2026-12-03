@@ -7,7 +7,7 @@ import copy
 import hashlib
 import os
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -43,6 +43,7 @@ class ModelDefaults:
     default_tools: tuple[str, ...] = ()
     generation_config_defaults: dict[str, object] = field(default_factory=dict)
     clear_generation_config_indexes: tuple[int, ...] = ()
+    lock_generation_config_indexes: tuple[int, ...] = ()
     safety_settings: tuple[tuple[object, ...], ...] | None = None
     disable_safety_settings: bool = False
     drop_unsupported_params: bool = False
@@ -67,11 +68,17 @@ class ModelDefaults:
             for idx in other.clear_generation_config_indexes
             if idx not in self.clear_generation_config_indexes
         )
+        merged_locks = self.lock_generation_config_indexes + tuple(
+            idx
+            for idx in other.lock_generation_config_indexes
+            if idx not in self.lock_generation_config_indexes
+        )
         return ModelDefaults(
             is_image_model=self.is_image_model or other.is_image_model,
             default_tools=merged_tools,
             generation_config_defaults=merged_generation,
             clear_generation_config_indexes=merged_indexes,
+            lock_generation_config_indexes=merged_locks,
             safety_settings=other.safety_settings
             if other.safety_settings is not None
             else self.safety_settings,
@@ -101,6 +108,11 @@ class ModelDefaults:
                 other.clear_generation_config_indexes
                 if "clear_generation_config_indexes" in other.specified_fields
                 else self.clear_generation_config_indexes
+            ),
+            lock_generation_config_indexes=(
+                other.lock_generation_config_indexes
+                if "lock_generation_config_indexes" in other.specified_fields
+                else self.lock_generation_config_indexes
             ),
             safety_settings=other.safety_settings
             if "safety_settings" in other.specified_fields
@@ -467,6 +479,282 @@ def effective_generation_config_overrides(
     return overrides
 
 
+def locked_generation_config_overrides(
+    model_defaults: ModelDefaults,
+) -> dict[str, object]:
+    """锁定槽位的强制下发值：客户端同槽参数一律被忽略。
+
+    与 ``clear_generation_config_indexes``（清空）互补：``lock`` 只作用于
+    档案里确实给出了值的槽位，因此「锁定 16 号槽」等价于「思考强度以档案
+    为准，客户端传高/中都不生效」。同一槽位同时出现在 clear 与 lock 时以
+    clear 为准——值本身已被清除，没有可强制的对象。
+
+    返回值交给 wire_codec.build_request 在应用客户端参数之后再写入，
+    保证锁定值不会被请求覆盖；目录吸附（snap_thinking_wire_to_model）仍在
+    其后执行，避免把模型不支持的档位强推给上游换来 400。
+    """
+    locked = model_defaults.lock_generation_config_indexes
+    if not locked:
+        return {}
+    cleared = set(model_defaults.clear_generation_config_indexes)
+    forced: dict[str, object] = {}
+    for attr, value in model_defaults.generation_config_overrides().items():
+        idx = _GENERATION_CONFIG_INDEX_BY_ATTR.get(attr)
+        if idx is None or idx not in locked or idx in cleared:
+            continue
+        forced[attr] = value
+    return forced
+
+
+# ─── 思考强度面板（按模型设置 / 锁定思考档位）───
+# 面板数据 = 目录（model_discovery，定期自动拉取，新模型自动出现）×
+# config.yaml 里各模型的显式设置。这里只负责 config.yaml 一侧的读写与
+# 校验；目录一侧的拼装在 api/routes_config.py。
+
+# 思考档位在 generation_config 中的槽位（与 wire_codec.build_request 的锁定
+# 写入点同源），面板读写 lock_generation_config_indexes 时增删的就是它。
+_THINKING_CONFIG_SLOT = _GENERATION_CONFIG_INDEX_BY_ATTR["thinking_config"]
+# 面板写入时「未传 level 键 → 不改动」的哨兵（None 表示清除档位覆盖）。
+_KEEP: object = object()
+
+
+class ThinkingLevelConfigError(ValueError):
+    """思考强度面板写入值不合法（模型不支持思考 / 档位不在目录内）。"""
+
+
+def _thinking_level_from_wire(wire: object) -> ThinkingLevel | None:
+    """从 thinking_config 的 wire 数组读取档位（level 在 index 3）。
+
+    结构见 snap_thinking_wire_to_model：[mode, budget?, ..., level]；缺省、
+    空段或仅预算模式（无 level）均视为「未指定档位」。
+    """
+    if not isinstance(wire, (list, tuple)) or len(wire) <= 3:
+        return None
+    raw = wire[3]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    with contextlib.suppress(ValueError):
+        return ThinkingLevel(raw)
+    return None
+
+
+def _thinking_level_name(level: object) -> str | None:
+    return level.name if isinstance(level, ThinkingLevel) else None
+
+
+def _model_supported_thinking_levels(model: str) -> list[int] | None:
+    """目录里该模型支持的思考档位（wire 码，升序）；无目录元数据 → None。"""
+    info = _cached_model_info_for(model)
+    if not info:
+        return None
+    raw_levels = info.get("thinkingLevels")
+    if not isinstance(raw_levels, list):
+        return None
+    return sorted(
+        int(x) for x in raw_levels if isinstance(x, (int, float)) and not isinstance(x, bool)
+    )
+
+
+def _assert_thinking_level_supported(model: str, level: ThinkingLevel) -> None:
+    """面板写入前置校验：目录已知且不支持该档位时直接拒绝（HTTP 400）。
+
+    锁定档位会跳过目录吸附原样下发，写错档位只会在请求时换来上游 400
+    且难以定位；面板保存时即报错，比在运行期静默吸附或事后 400 更可控。
+    目录无该模型元数据（新模型尚未拉取 / 自定义名）时放行，信任调用方。
+    """
+    supported = _model_supported_thinking_levels(model)
+    if supported is None:
+        return
+    if not supported:
+        raise ThinkingLevelConfigError(f"模型 {model} 不支持思考等级")
+    if int(level) not in supported:
+        names = ", ".join(ThinkingLevel(code).name for code in supported)
+        raise ThinkingLevelConfigError(
+            f"模型 {model} 不支持档位 {level.name}，可用档位: {names}"
+        )
+
+
+def get_model_thinking_level_overrides(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, object]]:
+    """读取 config.yaml 中各模型显式写下的思考强度设置（未经档案合并）。
+
+    返回 ``{规范化模型名: {"level": ThinkingLevel | None, "locked": bool | None}}``：
+
+    - ``level``：模型级覆盖里 ``generation_config_defaults.thinking_config``
+      的档位；未写 → None，表示沿用档案 / 模型默认。
+    - ``locked``：模型级覆盖对思考槽位(16)的态度——True 显式锁定；False
+      写了 lock 列表但不含 16（明确不锁）；None 未写（沿用档案）。
+
+    只返回带思考相关配置的模型，目录外的历史条目也包含在内，供面板提示清理。
+    """
+    resolved_path = _resolve_config_path(config_path)
+    overrides = _compiled_model_overrides(
+        str(resolved_path), _cached_mtime(Path(resolved_path))
+    )
+    result: dict[str, dict[str, object]] = {}
+    for name, defaults in overrides.items():
+        has_level = "thinking_config" in defaults.generation_config_defaults
+        has_lock = "lock_generation_config_indexes" in defaults.specified_fields
+        if not has_level and not has_lock:
+            continue
+        result[name] = {
+            "level": _thinking_level_from_wire(
+                defaults.generation_config_defaults.get("thinking_config")
+            ),
+            "locked": (
+                _THINKING_CONFIG_SLOT in defaults.lock_generation_config_indexes
+                if has_lock
+                else None
+            ),
+        }
+    return result
+
+
+def resolve_model_thinking_level(
+    model: str, *, config_path: str | os.PathLike[str] | None = None
+) -> dict[str, object]:
+    """解析某模型思考强度的生效值（档案 + 模型级覆盖合并后）。
+
+    ``level`` 为 None 表示未配置，请求时按目录 ``defaultThinkingLevel``
+    的浏览器默认档下发（见 browser_default_thinking_wire）。
+    """
+    resolved = resolve_model_defaults(model, config_path=config_path)
+    wire = resolved.generation_config_defaults.get("thinking_config")
+    budget = (
+        wire[1]
+        if isinstance(wire, (list, tuple)) and len(wire) > 1 and wire[1] is not None
+        else None
+    )
+    return {
+        "level": _thinking_level_from_wire(wire),
+        "budget": budget if isinstance(budget, int) else None,
+        "locked": _THINKING_CONFIG_SLOT in resolved.lock_generation_config_indexes,
+    }
+
+
+def _existing_model_entry_key(raw_models: Mapping[object, object], key: str) -> str:
+    """找出 config.yaml models 段里与目标模型等价的既有键（大小写 / models/ 前缀）。
+
+    复用既有键而不是新建规范化键，避免同一模型出现两条大小写不同的条目
+    （读取侧按规范化名索引，后写的会覆盖先写的，肉眼却看不出来）。
+    """
+    for existing in raw_models:
+        if normalize_model_name(str(existing)) == key:
+            return str(existing)
+    return key
+
+
+def _clean_model_entry(entry: dict[str, object]) -> dict[str, object]:
+    """删掉空的 generation_config_defaults 外壳，条目本身为空时由调用方删除。"""
+    gcd = entry.get("generation_config_defaults")
+    if isinstance(gcd, dict) and not gcd:
+        entry.pop("generation_config_defaults", None)
+    return entry
+
+
+def update_model_thinking_levels(
+    entries: Sequence[Mapping[str, object]],
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, object]]:
+    """批量写入各模型的思考档位与锁定态度（思考强度面板的保存入口）。
+
+    每条 entry：``{"model": 模型ID, "level": 档位名/枚举值或 None, "locked": bool}``，
+    未出现的键不改动：
+
+    - ``level`` 为具体档位 → 写入
+      ``model_defaults.models.<model>.generation_config_defaults.thinking_config``
+      （保留该模型覆盖里其余生成参数与已有的 budget/mode）；目录已知且不含
+      该档位 → 抛 ThinkingLevelConfigError。
+    - ``level`` 为 None → 删除该模型的 thinking_config 覆盖（回落到档案 /
+      模型默认）。
+    - ``locked`` → 对该模型覆盖的 ``lock_generation_config_indexes`` 显式增删
+      16。解锁时写 ``[]`` 而不是删键：显式空列表才能覆盖档案上的锁定。
+    - 改完后条目为空则整条删除，避免配置文件堆积空壳。
+
+    写入在 config_file_write_lock 内完成并失效缓存；返回写入后的面板读取值。
+    """
+    normalized: list[tuple[str, str, object, bool | None]] = []
+    for raw in entries:
+        if not isinstance(raw, Mapping):
+            raise ThinkingLevelConfigError(f"非法的模型条目: {raw!r}")
+        model = str(raw.get("model") or "").strip()
+        if not model:
+            raise ThinkingLevelConfigError("缺少模型 ID")
+        key = normalize_model_name(model)
+        level: object = _KEEP
+        if "level" in raw and raw["level"] is not None:
+            try:
+                level = _coerce_thinking_level(raw["level"])
+            except ValueError as exc:
+                raise ThinkingLevelConfigError(
+                    f"模型 {model} 的思考档位不合法: {raw['level']!r}"
+                ) from exc
+            _assert_thinking_level_supported(model, level)
+        elif "level" in raw:
+            level = None
+        locked_raw = raw.get("locked")
+        locked = None if locked_raw is None else bool(locked_raw)
+        normalized.append((model, key, level, locked))
+
+    def _mutate(parsed: dict[str, object]) -> None:
+        raw_md = parsed.get("model_defaults")
+        if not isinstance(raw_md, dict):
+            raw_md = {}
+            parsed["model_defaults"] = raw_md
+        raw_models = raw_md.get("models")
+        if not isinstance(raw_models, dict):
+            raw_models = {}
+            raw_md["models"] = raw_models
+
+        for model, key, level, locked in normalized:
+            entry_key = _existing_model_entry_key(raw_models, key)
+            raw_entry = raw_models.get(entry_key)
+            entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+
+            if level is _KEEP:
+                pass
+            elif level is None:
+                gcd = entry.get("generation_config_defaults")
+                if isinstance(gcd, dict):
+                    gcd = dict(gcd)
+                    gcd.pop("thinking_config", None)
+                    if gcd:
+                        entry["generation_config_defaults"] = gcd
+                    else:
+                        entry.pop("generation_config_defaults", None)
+            else:
+                gcd = entry.get("generation_config_defaults")
+                gcd = dict(gcd) if isinstance(gcd, dict) else {}
+                existing = gcd.get("thinking_config")
+                thinking = dict(existing) if isinstance(existing, dict) else {}
+                thinking["level"] = _thinking_level_name(level)
+                gcd["thinking_config"] = thinking
+                entry["generation_config_defaults"] = gcd
+
+            if locked is not None:
+                raw_locks = entry.get("lock_generation_config_indexes")
+                locks = (
+                    [int(v) for v in raw_locks if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                    if isinstance(raw_locks, (list, tuple))
+                    else []
+                )
+                if locked and _THINKING_CONFIG_SLOT not in locks:
+                    locks.append(_THINKING_CONFIG_SLOT)
+                if not locked:
+                    locks = [v for v in locks if v != _THINKING_CONFIG_SLOT]
+                entry["lock_generation_config_indexes"] = sorted(locks)
+
+            _clean_model_entry(entry)
+            if entry:
+                raw_models[entry_key] = entry
+            elif entry_key in raw_models:
+                del raw_models[entry_key]
+
+    update_config_yaml_document(_mutate, config_path)
+    return get_model_thinking_level_overrides(config_path)
+
+
 def _coerce_thinking_level(value: object) -> ThinkingLevel:
     """config.yaml thinking level 值的宽松解析（别名 + 档位吸附前置容错）。
 
@@ -623,11 +911,16 @@ def _defaults_from_mapping(raw: dict[str, object] | None) -> ModelDefaults:
     clear_indexes_list = (
         raw_clear_indexes if isinstance(raw_clear_indexes, (list, tuple)) else ()
     )
+    raw_lock_indexes = raw_dict.get("lock_generation_config_indexes")
+    lock_indexes_list = (
+        raw_lock_indexes if isinstance(raw_lock_indexes, (list, tuple)) else ()
+    )
     return ModelDefaults(
         is_image_model=bool(raw_dict.get("is_image_model", False)),
         default_tools=tuple(str(x) for x in default_tools_list),
         generation_config_defaults=_coerce_generation_defaults(gen_defaults),
         clear_generation_config_indexes=tuple(int(str(v)) for v in clear_indexes_list),
+        lock_generation_config_indexes=tuple(int(str(v)) for v in lock_indexes_list),
         safety_settings=_coerce_safety_settings(raw_dict.get("safety_settings")),
         disable_safety_settings=bool(raw_dict.get("disable_safety_settings", False)),
         drop_unsupported_params=bool(raw_dict.get("drop_unsupported_params", False)),

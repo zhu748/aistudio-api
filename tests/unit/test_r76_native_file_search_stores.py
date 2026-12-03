@@ -219,7 +219,8 @@ async def test_existing_native_errors_win_even_after_a_store_is_found(
         ({"generationConfig": {"candidateCount": 2}}, "candidateCount"),
         ({"generationConfig": {"maxOutputTokens": 0}}, "maxOutputTokens"),
         (
-            {"generationConfig": {"responseModalities": ["AUDIO"]}},
+            # AUDIO/VIDEO 已是合法输出模态（TTS / Veo），这里用真正未知的模态
+            {"generationConfig": {"responseModalities": ["HOLOGRAM"]}},
             "Unsupported response modalities",
         ),
         (

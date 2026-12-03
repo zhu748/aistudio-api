@@ -118,10 +118,12 @@ Google AI Studio 在 Web 端（`alkalimakersuite-pa.clients6.google.com`）与�
 | **`11`** | `response_logprobs` | `bool \| null` | 是否返回 Logprobs |
 | **`12`** | `logprobs` | `int \| null` | Logprobs 候选数 |
 | **`13`** | `unknown_flag_13` | `int \| null` | 未知开关：**与模型相关**（2026-11 抓包 + ListModels 交叉验证，目录槽位 `[83]=1` 的模型恒携 `1`，知 3.8-flash / carbon / argon 等；3.5-flash-lite 等为 null） |
-| **`14`** | `image_output_mode` | `list[int] \| null` | 生图输出模式：`[2]` (仅图片) 或 `[2, 1]` (图文混合) |
+| **`14`** | `response_modalities` / `image_output_mode` | `list[int] \| null` | 多态输出模态槽（**与 `image_output_mode` 同槽**）：生图 `[2]` (仅图片) 或 `[2, 1]` (图文混合)；TTS 语音合成恒 `[3]`；Veo 视频 `[4]` (纯视频) 或 `[4, 1]` (视频+文本)。同一请求只能有一种语义 |
+| **`15`** | `speech_config` | `list \| null` | TTS 语音配置：`[voice, languageCode, multiSpeaker]`，其中 `voice = [[voiceName]]`、`multiSpeaker = [null, [[speaker, [[voiceName]]], ...], mode]`（`mode`：`1`=VERBATIM, `2`=CONVERSATIONAL）。缺省音色为 `Zephyr` |
 | **`16`** | `thinking_config` | `list \| null` | 思考模式：`[mode, null, null, level]`（`1`=LOW, `2`=MEDIUM, `3`=HIGH, `4`=MINIMAL） |
 | **`17`** | `media_resolution` | `int \| null` | 多模态输入分辨率：`1`=LOW, `2`=MEDIUM, `3`=HIGH |
 | **`18`** | `seed` | `int \| null` | 随机种子（Field 19） |
+| **`24`** | `video_config` | `list \| null` | Veo 视频生成参数：`[aspectRatio, duration, resolution]`，如 `["16:9", "8s", "1080p"]` |
 | **`26`** | `output_resolution` | `list[str] \| null` | 生图分辨率配置，如 `["1:1", "1K"]` |
 | **`45`** | `unknown_flag_45` | `int \| null` | 未知开关：**与模型家族相关**（2026-11-14 hybrid 多模型判别，目录槽位 `[85]` 非空的 gemini-4 三兄弟 hydrogen/carbon/argon 恒携 `1`；3.8-flash（新代但 `[85]=null`）与 3.5-flash-lite 不带 —— 与 `unknown_flag_13`（[83]）正交；同标记家族的浏览器默认 maxOutputTokens 恒 32768，即使 hydrogen 目录输出上限为 65536） |
 
@@ -463,7 +465,39 @@ gemini-4 系:    [null,null,null, 32768, 1, 0.95, 64, ...null..., 1,      null,n
   输出上限钳制：gemini-4 系 32768，其余 65536 或输出上限）；
 - 特殊输出模型（图像 / 视频 / 语音 / TTS / Live）通过 `aux_output_models`
   预设清除文本默认值（槽位 3/4/5/6/13/16），避免携带越界参数；
-- 用户显式传入的任何参数优先于浏览器形态默认值。
+- 用户显式传入的任何参数优先于浏览器形态默认值；
+- 例外：模型档案用 `lock_generation_config_indexes` 锁定的槽位（例如
+  `[16]` 锁定思考强度）在应用客户端参数之后强制写回档案值，客户端传入的
+  `thinkingLevel` / `reasoningEffort` 一律被忽略，且不再经过目录吸附——
+  模型不支持被锁定的档位时由上游返回 400，而不是被静默改写成其它档位。
+  纯语音（TTS）请求是唯一例外：语音净化会清掉槽位 3 与 16，锁定不生效。
+
+### 7.7 思考强度面板（按模型设置）
+
+控制台「系统配置 → 思考强度」页为**每个模型**单独设置思考档位，数据源是
+上游模型目录（`ListModels` 的 `thinkingLevels` / `defaultThinkingLevel`），
+每 10 分钟随目录刷新自动同步，新上架模型无需手工添加即出现在列表里。
+
+| 端点 | 说明 |
+|---|---|
+| `GET /config/thinking-levels` | 目录模型 + 各模型当前设置；`?refresh=true` 跳过缓存立即重拉 |
+| `PUT /config/thinking-levels` | 批量写入 `model_defaults.models.<id>` 的档位与锁定 |
+
+每个条目返回两组值，刻意区分「显式设置」与「生效值」：
+
+- `level` / `locked`：**模型级显式设置**，`null` 表示该键在 config.yaml 中
+  不存在（沿用档案 / 模型默认）；
+- `effectiveLevel` / `effectiveLocked` / `source`：档案合并后的**实际生效值**，
+  `source` 为 `model`（本模型覆盖）、`profile`（命中档案）、`default`（模型默认）。
+
+写入语义（`update_model_thinking_levels`）：
+
+- `level` 只写 `generation_config_defaults.thinking_config.level`，保留同槽位
+  的 `budget` / `mode` 与其它生成参数；显式 `null` 删除该档位覆盖；
+- `locked` 增删 `lock_generation_config_indexes` 中的 `16`；**显式解锁写
+  `[]` 而不是删键**，否则档案级锁定会重新生效；
+- 档位按该模型目录声明的 `thinkingLevels` 校验，不支持的档位直接 400
+  （消息里列出可用档位），整批不落盘；目录中不存在的模型放行（离线配置）。
 
 ## 8. 前端逆向未公开特性参考
 

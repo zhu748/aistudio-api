@@ -287,6 +287,12 @@ def prepare_anti_truncation(
     if overrides.get("image_output_mode") is not None:
         ctx.skip_reason = "image-output"
         return ctx
+    # 语音（[3]）/视频（[4]、[4,1]）输出同属媒体产物：续写会拼出半段音频或
+    # 第二个视频，且上游对纯语音请求禁止携带续写所需的 thinking 参数。
+    modalities = overrides.get("response_modalities")
+    if isinstance(modalities, list) and modalities:
+        ctx.skip_reason = "media-output"
+        return ctx
     if overrides.get("response_schema") is not None:
         ctx.skip_reason = "structured-output"
         return ctx

@@ -120,6 +120,22 @@ function updateModelThinkingConfig(modelKey: string, level: string | null) {
   }
   emit('update:models', next)
 }
+
+// 思考强度所在的 wire 下标（generationConfig[16]）。锁定后客户端传入的
+// thinkingLevel / reasoningEffort 会被忽略，始终按该模型的档案档位下发。
+const THINKING_CONFIG_SLOT = 16
+
+function isSlotLocked(indexes: number[] | undefined, slot: number): boolean {
+  return (indexes || []).includes(slot)
+}
+
+function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
+  const current = props.models?.[modelKey]?.lock_generation_config_indexes || []
+  const next = on
+    ? [...current.filter((idx) => idx !== slot), slot].sort((a, b) => a - b)
+    : current.filter((idx) => idx !== slot)
+  updateModelField(modelKey, 'lock_generation_config_indexes', next)
+}
 </script>
 
 <template>
@@ -249,6 +265,17 @@ function updateModelThinkingConfig(modelKey: string, level: string | null) {
                 :options="MEDIA_RESOLUTION_OPTIONS"
                 schema-key="generation.media_resolution"
                 @update:model-value="updateModelGenField(String(modelKey), 'media_resolution', $event)"
+              />
+            </div>
+
+            <div class="pt-1">
+              <ConfigSwitch
+                :model-value="isSlotLocked(override.lock_generation_config_indexes, THINKING_CONFIG_SLOT)"
+                :disabled="!override.generation_config_defaults?.thinking_config?.level"
+                label="锁定思考强度"
+                description="忽略客户端传入的档位，始终按上方「思考强度等级」下发（需先选择等级）"
+                schema-key="generation.lock_thinking_level"
+                @update:model-value="toggleLockedSlot(String(modelKey), THINKING_CONFIG_SLOT, $event)"
               />
             </div>
 

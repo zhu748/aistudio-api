@@ -377,6 +377,31 @@ class AistudioGenerationConfig:
         self._set_slot(GenerationConfigIndex.IMAGE_OUTPUT_MODE, value)
 
     @property
+    def response_modalities(self):
+        """输出模态槽（与 image_output_mode 同槽 14）：TTS [3] / Veo [4] 或 [4,1]。
+
+        图片生成走 ``image_output_mode``（收 AistudioImageOutputMode 枚举），
+        语音/视频生成收裸 int 数组 —— 两者互斥，同一请求只可能有一个生效。
+        """
+        idx = GenerationConfigIndex.RESPONSE_MODALITIES
+        return self.values[idx] if len(self.values) > idx else None
+
+    @response_modalities.setter
+    def response_modalities(self, value):
+        if isinstance(value, AistudioImageOutputMode):
+            value = value.to_wire()
+        self._set_slot(GenerationConfigIndex.RESPONSE_MODALITIES, value)
+
+    @property
+    def speech_config(self):
+        idx = GenerationConfigIndex.SPEECH_CONFIG
+        return self.values[idx] if len(self.values) > idx else None
+
+    @speech_config.setter
+    def speech_config(self, value):
+        self._set_slot(GenerationConfigIndex.SPEECH_CONFIG, value)
+
+    @property
     def thinking_config(self):
         idx = GenerationConfigIndex.THINKING_CONFIG
         return self.values[idx] if len(self.values) > idx else None
@@ -404,6 +429,15 @@ class AistudioGenerationConfig:
     @seed.setter
     def seed(self, value):
         self._set_slot(GenerationConfigIndex.SEED, value)
+
+    @property
+    def video_config(self):
+        idx = GenerationConfigIndex.VIDEO_CONFIG
+        return self.values[idx] if len(self.values) > idx else None
+
+    @video_config.setter
+    def video_config(self, value):
+        self._set_slot(GenerationConfigIndex.VIDEO_CONFIG, value)
 
     @property
     def output_resolution(self):

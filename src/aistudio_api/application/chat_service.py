@@ -81,13 +81,21 @@ __all__ = [
     "encode_function_declaration_to_wire",
     "encode_response_schema_to_wire",
     "encode_schema_to_wire",
+    "encode_speech_config_to_wire",
     "normalize_gemini_request",
 ]
 
 
 def _normalize_gemini_modalities(
     value: object, *, drop_unsupported: bool = True
-) -> AistudioImageOutputMode | None:
+) -> AistudioImageOutputMode | list[int] | None:
+    """``responseModalities`` → 图片枚举（图文/纯图）或裸模态数组（语音/视频）。
+
+    上游 generation_config 槽位 14 是多态输出模态槽：图片生成用
+    AistudioImageOutputMode 编码，语音合成恒为 ``[3]``，视频生成 ``[4]``
+    （纯视频）或 ``[4, 1]``（视频+文本）。语音/视频必须保留裸数组形态，
+    塞进图片枚举会被上游当成未知模态丢弃。
+    """
     if value is None:
         return None
     if not isinstance(value, list):
@@ -98,20 +106,138 @@ def _normalize_gemini_modalities(
     modalities = {str(item).strip().upper() for item in value if str(item).strip()}
     if not modalities:
         return None
-    unknown = modalities - {"TEXT", "IMAGE"}
+    unknown = modalities - {"TEXT", "IMAGE", "AUDIO", "VIDEO"}
     if unknown:
         if not drop_unsupported:
             raise ValueError(
                 f"Unsupported response modalities: {', '.join(sorted(unknown))}"
             )
-        modalities = modalities & {"TEXT", "IMAGE"}
+        modalities = modalities & {"TEXT", "IMAGE", "AUDIO", "VIDEO"}
         if not modalities:
             return None
+    # 语音优先于视频：TTS 模型同时给 AUDIO+VIDEO 属非法组合，按上游实测
+    # 行为取音频（纯语音生成不允许并出视频）。
+    if "AUDIO" in modalities:
+        return [3]
+    if "VIDEO" in modalities:
+        return [4, 1] if "TEXT" in modalities else [4]
     if "IMAGE" not in modalities:
         return None
     if "TEXT" in modalities:
         return AistudioImageOutputMode.text_and_image()
     return AistudioImageOutputMode.image_only()
+
+
+def _speech_voice_name(voice_config: object) -> str:
+    """从 voiceConfig 提取音色名（支持 prebuiltVoiceConfig 与 voice 简写）。"""
+    if not isinstance(voice_config, dict):
+        return ""
+    prebuilt = voice_config.get("prebuiltVoiceConfig") or voice_config.get(
+        "prebuilt_voice_config"
+    )
+    if isinstance(prebuilt, dict):
+        name = str(prebuilt.get("voiceName") or prebuilt.get("voice_name") or "")
+        if name.strip():
+            return name.strip()
+    return str(voice_config.get("voice") or "").strip()
+
+
+def encode_speech_config_to_wire(speech_config: object) -> list[object] | None:
+    """``speechConfig`` → generation_config 槽位 15 的 wire 数组。
+
+    形态（2026-11 AI Studio 抓包）：``[voice, languageCode, multiSpeaker]``，
+    其中 ``voice = [[voiceName]]``、``multiSpeaker = [null, [[speaker, [[voice]]]],
+    mode]``（mode：VERBATIM=1 / CONVERSATIONAL=2）。未指定音色时回落上游
+    TTS 默认音色 ``Zephyr``，避免上游按空音色 400。
+    """
+    if speech_config is None:
+        return None
+    if isinstance(speech_config, list):
+        return speech_config
+    model_dump_fn = getattr(speech_config, "model_dump", None)
+    if callable(model_dump_fn):
+        speech_config = model_dump_fn(mode="json", exclude_none=True)
+    if not isinstance(speech_config, dict):
+        return None
+
+    voice_name = _speech_voice_name(
+        speech_config.get("voiceConfig") or speech_config.get("voice_config")
+    )
+    lang_code = str(
+        speech_config.get("languageCode") or speech_config.get("language_code") or ""
+    ).strip()
+
+    multi = speech_config.get("multiSpeakerVoiceConfig") or speech_config.get(
+        "multi_speaker_voice_config"
+    )
+    multi_speakers: list[list[object]] = []
+    mode_val: int | None = None
+    if isinstance(multi, dict):
+        mode_str = str(multi.get("mode") or "").strip().upper()
+        if mode_str == "VERBATIM":
+            mode_val = 1
+        elif mode_str == "CONVERSATIONAL":
+            mode_val = 2
+        spk_list = (
+            multi.get("speakerVoiceConfigs") or multi.get("speaker_voice_configs") or []
+        )
+        if isinstance(spk_list, list):
+            for spk_item in spk_list:
+                if not isinstance(spk_item, dict):
+                    continue
+                s_name = str(spk_item.get("speaker") or "").strip()
+                s_vname = _speech_voice_name(
+                    spk_item.get("voiceConfig") or spk_item.get("voice_config")
+                )
+                if s_name and s_vname:
+                    multi_speakers.append([s_name, [[s_vname]]])
+
+    wire: list[object] = [None, None, None]
+    if voice_name:
+        wire[0] = [[voice_name]]
+    elif not multi_speakers:
+        wire[0] = [["Zephyr"]]
+    if lang_code:
+        wire[1] = lang_code
+    if multi_speakers:
+        multi_wire: list[object] = [None, multi_speakers]
+        if mode_val is not None:
+            multi_wire.append(mode_val)
+        wire[2] = multi_wire
+    while wire and wire[-1] is None:
+        wire.pop()
+    return wire or None
+
+
+def _normalize_gemini_video_config(
+    value: object, *, drop_unsupported: bool = True
+) -> dict[str, object]:
+    """``videoConfig`` → ``{"video_config": [aspectRatio, duration, resolution]}``。
+
+    槽位 24 只收这三元数组；``task`` 目前无对应槽位，按 drop 策略忽略
+    （不支持时仍不报错，与上游分支行为一致）。
+    """
+    if value is None:
+        return {}
+    model_dump_fn = getattr(value, "model_dump", None)
+    if callable(model_dump_fn):
+        value = model_dump_fn(mode="json", exclude_none=True)
+    if not isinstance(value, dict):
+        if drop_unsupported:
+            return {}
+        raise ValueError("generationConfig.videoConfig must be an object")
+
+    aspect_ratio = value.get("aspectRatio") or value.get("aspect_ratio")
+    duration = value.get("duration")
+    resolution = value.get("resolution")
+    normalized: dict[str, object] = {}
+    if aspect_ratio or duration or resolution:
+        normalized["video_config"] = [aspect_ratio, duration, resolution]
+    return normalized
+
+
+def _is_tts_model(model: str) -> bool:
+    return "tts" in model.lower()
 
 
 # thinkingLevel / reasoningEffort 中表示显式关闭的文本标签。
@@ -1424,16 +1550,34 @@ def _normalize_generation_overrides(
                 overrides["thinking_config"] = None
             # 其余（空 thinkingConfig 等）不注入 → profile 浏览器默认档生效
         if generation_config.responseModalities is not None:
-            image_output_mode = _normalize_gemini_modalities(
+            output_modalities = _normalize_gemini_modalities(
                 generation_config.responseModalities,
                 drop_unsupported=defaults.drop_unsupported_params,
             )
-            if image_output_mode is not None:
-                overrides["image_output_mode"] = image_output_mode
+            if isinstance(output_modalities, AistudioImageOutputMode):
+                overrides["image_output_mode"] = output_modalities
+            elif output_modalities is not None:
+                # 语音 [3] / 视频 [4]/[4,1] 走裸模态数组（同槽 14）。
+                overrides["response_modalities"] = output_modalities
         if generation_config.imageConfig is not None:
             overrides.update(
                 _normalize_gemini_image_config(
                     generation_config.imageConfig,
+                    drop_unsupported=defaults.drop_unsupported_params,
+                )
+            )
+        if generation_config.speechConfig is not None:
+            encoded_speech = encode_speech_config_to_wire(
+                generation_config.speechConfig
+            )
+            if encoded_speech is not None:
+                overrides["speech_config"] = encoded_speech
+                # 显式给 speechConfig 而未声明模态时按纯语音生成处理。
+                overrides.setdefault("response_modalities", [3])
+        if generation_config.videoConfig is not None:
+            overrides.update(
+                _normalize_gemini_video_config(
+                    generation_config.videoConfig,
                     drop_unsupported=defaults.drop_unsupported_params,
                 )
             )
@@ -1457,6 +1601,26 @@ def _normalize_generation_overrides(
         else:
             # reasoningEffort 显式为 none/off → 抑制 profile 默认档
             overrides["thinking_config"] = None
+    return overrides
+
+
+def _apply_speech_output_overrides(
+    overrides: dict[str, object], model: str
+) -> dict[str, object]:
+    """TTS 模型的默认参数补全与冲突参数清理。
+
+    1) TTS 模型未显式声明输出模态时按纯语音生成（``response_modalities=[3]``），
+       音色缺省回落上游默认 ``Zephyr``；
+    2) 纯语音生成时上游严格禁止携带 ``thinking_config`` 与通用
+       ``max_output_tokens``（会 400），这里显式置 None 抑制 profile 注入的
+       浏览器默认档与默认输出上限。
+    """
+    if _is_tts_model(model):
+        overrides.setdefault("response_modalities", [3])
+        overrides.setdefault("speech_config", [[["Zephyr"]]])
+    if overrides.get("response_modalities") == [3]:
+        overrides["thinking_config"] = None
+        overrides["max_tokens"] = None
     return overrides
 
 
@@ -1496,6 +1660,9 @@ def normalize_gemini_request(
     )
     generation_config_overrides = _normalize_generation_overrides(
         req, model, model_defaults, native_schema=native_schema
+    )
+    generation_config_overrides = _apply_speech_output_overrides(
+        generation_config_overrides, model
     )
     generation_config = req.generationConfig
 

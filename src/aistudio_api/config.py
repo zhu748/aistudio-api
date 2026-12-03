@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
@@ -415,6 +416,55 @@ def discover_auth_file() -> str | None:
     return None
 
 
+def _read_windows_system_proxy() -> str | None:
+    """读取 Windows 系统代理（IE/系统设置里的那个），仅 win32 生效。
+
+    很多 Windows 用户只在「设置 → 网络 → 代理」里配了本地端口（Clash/V2Ray
+    等），既没有环境变量也没有 config.yaml。上游分支用 winreg 直接读注册表，
+    这里同样处理：ProxyEnable=1 时把 ProxyServer 规范成 URL，并保留上游对
+    socks= 前缀的兼容（转成 socks5://）。
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0] or 0)
+            if not enabled:
+                return None
+            raw = str(winreg.QueryValueEx(key, "ProxyServer")[0] or "").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    # ProxyServer 可能是 "host:port"，也可能是
+    # "http=host:port;https=host:port;socks=host:port" 的按协议列表。
+    if "=" in raw:
+        entries: dict[str, str] = {}
+        for item in raw.split(";"):
+            if "=" not in item:
+                continue
+            scheme, _, target = item.partition("=")
+            target = target.strip()
+            if target:
+                entries[scheme.strip().lower()] = target
+        https_target = entries.get("https")
+        http_target = entries.get("http")
+        socks_target = entries.get("socks")
+        if https_target or http_target:
+            return f"http://{https_target or http_target}"
+        if socks_target:
+            return f"socks5://{socks_target}"
+        return None
+    return raw if "://" in raw else f"http://{raw}"
+
+
 def discover_proxy_url() -> str | None:
     env_proxy = (
         os.getenv("AISTUDIO_PROXY")
@@ -422,16 +472,20 @@ def discover_proxy_url() -> str | None:
         or os.getenv("https_proxy")
         or os.getenv("HTTP_PROXY")
         or os.getenv("http_proxy")
+        or os.getenv("ALL_PROXY")
+        or os.getenv("all_proxy")
     )
     if env_proxy:
         return env_proxy
     network = _network_settings()
     if "proxy_url" in network:
         return str(network["proxy_url"] or "").strip() or None
-    # 尝试自动探测本地代理（如 Termux 下的 Clash / v2ray）
+    if windows_proxy := _read_windows_system_proxy():
+        return windows_proxy
+    # 尝试自动探测本地代理（如 Termux 下的 Clash / v2ray / Mihomo）
     import socket
 
-    for port in (7890, 10808):
+    for port in (7890, 7897, 10808, 10809, 2080):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.05)

@@ -289,13 +289,36 @@ class AccountStats:
         self._check_date_reset(current_la)
 
         if model:
-            norm_m = normalize_model_key(model)
-            if norm_m and norm_m in self.daily_models:
-                m_stats = self.daily_models[norm_m]
-                if m_stats.cooldown_until > now:
+            # 上游按「配额家族」共享当日额度：同族兄弟任一模型 429 冷却后，
+            # 该账号在本模型上同样打不通，继续选它只会白烧一次请求。
+            for key in self._quota_siblings(model):
+                m_stats = self.daily_models.get(key)
+                if m_stats is not None and m_stats.cooldown_until > now:
                     return False
 
         return True
+
+    def _quota_siblings(self, model: str | None) -> tuple[str, ...]:
+        """返回与目标模型共享同一上游配额桶的模型键（含自身）。
+
+        目录未拉到配额分组时退化为「只有自己」，行为与移植前一致。
+        """
+        if not model:
+            return ()
+        norm_m = normalize_model_key(model)
+        if not norm_m:
+            return ()
+        try:
+            from aistudio_api.infrastructure.gateway.model_discovery import (
+                model_discovery,
+            )
+
+            siblings = model_discovery.get_quota_family_siblings(norm_m)
+            if siblings:
+                return tuple(normalize_model_key(s) or s for s in siblings)
+        except Exception:
+            pass
+        return (norm_m,)
 
     def get_cooldown_remaining(self, model: str | None = None) -> float:
         """获取距离配额刷新的剩余秒数。"""
@@ -303,11 +326,15 @@ class AccountStats:
             return 0.0
         now = time.time()
         if model:
-            norm_m = normalize_model_key(model)
-            if norm_m and norm_m in self.daily_models:
-                cd = self.daily_models[norm_m].cooldown_until
-                if cd > now:
-                    return max(0.0, cd - now)
+            # 与 is_available 同源：配额家族任一成员在冷却中，本模型的实际
+            # 可恢复时间就是兄弟里最晚的那个（否则会给客户端偏小的 Retry-After）。
+            remaining = 0.0
+            for key in self._quota_siblings(model):
+                m_stats = self.daily_models.get(key)
+                if m_stats is not None and m_stats.cooldown_until > now:
+                    remaining = max(remaining, m_stats.cooldown_until - now)
+            if remaining > 0:
+                return remaining
         return get_seconds_until_pacific_midnight()
 
     def record_success(

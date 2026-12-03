@@ -417,6 +417,151 @@ async def update_anti_truncation_config(
     return payload
 
 
+# ========== 思考强度面板配置 ==========
+
+
+class ThinkingLevelEntry(BaseModel):
+    """单个模型的思考强度设置；未出现的键表示不改动。
+
+    ``level`` 显式传 null 表示清除该模型的档位覆盖（回落到档案 / 模型默认）。
+    """
+
+    model: str
+    level: str | int | None = None
+    locked: bool | None = None
+
+
+class UpdateThinkingLevelsRequest(BaseModel):
+    models: list[ThinkingLevelEntry] = Field(default_factory=list)
+
+
+def _wire_codes(raw_levels: object) -> list[int]:
+    if not isinstance(raw_levels, list):
+        return []
+    return sorted(
+        int(x)
+        for x in raw_levels
+        if isinstance(x, (int, float)) and not isinstance(x, bool)
+    )
+
+
+def _thinking_levels_payload(
+    models: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    """组装思考强度面板数据：目录模型 × config.yaml 显式设置。
+
+    - 目录来自 model_discovery（定期自动拉取），新模型无需任何操作即出现在
+      列表里；config.yaml 里已配置但目录中不存在的模型单独放在 ``unlisted``。
+    - ``level`` / ``locked`` 是模型级覆盖里的显式值（None = 沿用档案）；
+      ``effectiveLevel`` / ``effectiveLocked`` 是档案合并后的生效值。
+    """
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_model_thinking_level_overrides,
+        normalize_model_name,
+        resolve_model_thinking_level,
+    )
+    from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel
+
+    raw_overrides = get_model_thinking_level_overrides()
+    items: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for item in models:
+        model_id = str(item.get("id") or item.get("name") or "").removeprefix(
+            "models/"
+        )
+        if not model_id:
+            continue
+        key = normalize_model_name(model_id)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        raw = raw_overrides.get(key, {})
+        raw_level = raw.get("level")
+        effective = resolve_model_thinking_level(model_id)
+        effective_level = effective.get("level")
+        if raw_level is not None:
+            source = "model"
+        elif effective_level is not None:
+            source = "profile"
+        else:
+            source = "default"
+        raw_default = item.get("defaultThinkingLevel")
+        locked = raw.get("locked")
+        items.append(
+            {
+                "id": model_id,
+                "displayName": str(item.get("displayName") or model_id),
+                "supportedLevels": _wire_codes(item.get("thinkingLevels")),
+                "defaultLevel": (
+                    int(raw_default)
+                    if isinstance(raw_default, (int, float))
+                    and not isinstance(raw_default, bool)
+                    else None
+                ),
+                "level": (
+                    raw_level.name
+                    if isinstance(raw_level, ThinkingLevel)
+                    else None
+                ),
+                "locked": locked,
+                "effectiveLevel": (
+                    effective_level.name
+                    if isinstance(effective_level, ThinkingLevel)
+                    else None
+                ),
+                "effectiveLocked": bool(effective.get("locked")),
+                "source": source,
+                "isImageModel": bool(item.get("is_image_model")),
+                "isVideoModel": bool(item.get("is_video_model")),
+                "isAudioModel": bool(item.get("is_audio_model")),
+            }
+        )
+    return {
+        "models": items,
+        "unlisted": sorted(k for k in raw_overrides if k not in seen),
+    }
+
+
+@protected_router.get("/config/thinking-levels")
+async def get_thinking_levels_config(refresh: bool = False) -> dict[str, object]:
+    """获取思考强度面板数据（目录模型列表 + 各模型当前设置）。
+
+    ``refresh=true`` 跳过目录缓存立即向上游重拉，用于面板「刷新」按钮；
+    默认走 600s 缓存，后台定时刷新后新模型自然出现在列表里。
+    """
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    models = await model_discovery.get_models(force_refresh=refresh)
+    return await asyncio.to_thread(_thinking_levels_payload, models)
+
+
+@protected_router.put("/config/thinking-levels")
+async def update_thinking_levels_config(
+    req: UpdateThinkingLevelsRequest,
+) -> dict[str, object]:
+    """批量保存各模型的思考档位 / 锁定设置并持久化到 config.yaml。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        ThinkingLevelConfigError,
+        update_model_thinking_levels,
+    )
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    # exclude_unset：区分「未传该键（不改动）」与「显式传 null（清除档位）」。
+    entries = [entry.model_dump(exclude_unset=True) for entry in req.models]
+    try:
+        # 同 update_anti_truncation_config：config.yaml 持久化下放线程池。
+        await asyncio.to_thread(update_model_thinking_levels, entries)
+    except ThinkingLevelConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.info("思考强度设置已更新: 模型数=%d", len(entries))
+
+    models = await model_discovery.get_models()
+    payload = await asyncio.to_thread(_thinking_levels_payload, models)
+    payload["ok"] = True
+    return payload
+
+
 # ========== API Key 备注与密钥管理 ==========
 
 

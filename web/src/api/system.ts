@@ -11,6 +11,8 @@ import type {
   UpdateLoggingConfigResponse,
   AntiTruncationConfig,
   UpdateAntiTruncationConfigRequest,
+  ThinkingLevelsConfig,
+  UpdateThinkingLevelsConfigRequest,
   KeepaliveConfig,
   UpdateKeepaliveConfigRequest,
   LogsResponse,
@@ -69,6 +71,22 @@ export const systemApi = {
 
   updateAntiTruncationConfig(req: UpdateAntiTruncationConfigRequest): Promise<AntiTruncationConfig & { ok: boolean }> {
     return request('/config/anti-truncation', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  /** `refresh=true` 跳过目录缓存立即向上游重拉（面板「刷新」按钮）。 */
+  getThinkingLevelsConfig(refresh = false): Promise<ThinkingLevelsConfig> {
+    return request<ThinkingLevelsConfig>(
+      `/config/thinking-levels${refresh ? '?refresh=true' : ''}`,
+    )
+  },
+
+  updateThinkingLevelsConfig(
+    req: UpdateThinkingLevelsConfigRequest,
+  ): Promise<ThinkingLevelsConfig & { ok: boolean }> {
+    return request('/config/thinking-levels', {
       method: 'PUT',
       body: JSON.stringify(req),
     })

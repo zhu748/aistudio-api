@@ -54,13 +54,23 @@ export const THINKING_LEVEL_OPTIONS = [
 ]
 
 // YAML 数字档位是后端枚举值，不是选项顺序；这里只转换下拉框的显示值。
-const THINKING_LEVEL_NAMES: Partial<Record<number, string>> = {
+export const THINKING_LEVEL_NAMES: Partial<Record<number, string>> = {
   1: 'LOW',
   2: 'MEDIUM',
   3: 'HIGH',
   4: 'MINIMAL',
   5: 'VERY_HIGH',
   6: 'EXTRA_HIGH',
+}
+
+/** 档位名 → 面向用户的中文说明；用于思考强度面板的行内标签。 */
+export const THINKING_LEVEL_LABELS: Record<string, string> = {
+  MINIMAL: '最小思考',
+  LOW: '轻度思考',
+  MEDIUM: '中度思考',
+  HIGH: '深度思考',
+  VERY_HIGH: '超深度思考',
+  EXTRA_HIGH: '极致思考',
 }
 
 export function thinkingLevelForSelect(value: unknown): string | null {
@@ -196,6 +206,17 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
       { value: 'HIGH', label: '深度思考 (HIGH)', description: '复杂逻辑/算法推导' },
     ],
     tags: ['思考模型', '推理速度'],
+  },
+  'generation.lock_thinking_level': {
+    key: 'generation.lock_thinking_level',
+    title: '锁定思考强度',
+    category: 'generation',
+    type: 'boolean',
+    description: '开启后忽略客户端传入的思考档位，始终按上方「思考强度等级」下发给上游。',
+    explanation:
+      '默认行为是「档案值只作为默认值」：客户端显式传 thinkingLevel / reasoningEffort 时以客户端为准。开启锁定后，无论客户端传 HIGH、MEDIUM 还是不传，发给 AI Studio 的都是档案里设定的档位（wire 下标 16 被强制覆盖）。',
+    defaultValue: false,
+    tags: ['思考模型', '强制生效'],
   },
   'generation.media_resolution': {
     key: 'generation.media_resolution',

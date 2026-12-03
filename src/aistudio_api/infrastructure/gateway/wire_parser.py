@@ -6,7 +6,9 @@ docs/WIRE_SPECIFICATION.md
 
 from __future__ import annotations
 
+import base64
 import json
+import struct
 from sys import float_info
 
 from aistudio_api.domain.models import (
@@ -822,9 +824,182 @@ def parse_text_output(raw: str) -> ModelOutput:
     merged.text = "".join(text_parts)
     merged.thinking = "".join(thinking_parts)
     merged.code_output = "\n".join(code_output_parts)
+    # TTS：非流式聚合把上游切分的裸 PCM 片段拼成单段 WAV，正文与思考两路
+    # 以及 ordered_parts 主下发通道都要合并（只合并 images 客户端仍会收到
+    # 一堆无法播放的片段）。
+    merged.ordered_parts = _merge_audio_response_parts(ordered_parts)
+    merged.images = merge_audio_images(merged.images)
+    merged.reasoning_images = merge_audio_images(merged.reasoning_images)
     if saw_candidate_row:
         output.candidates = [merged]
     return output
+
+
+# TTS 输出音频：上游把整段语音按 chunk 切成多个裸 PCM 片段下发
+# （audio/L16; rate=24000，16bit 单声道小端），非流式聚合时必须拼回一段
+# 并补 WAV 头，否则客户端拿到的是一堆无法播放的裸片段。
+_TTS_SAMPLE_RATE = 24000
+_TTS_CHANNELS = 1
+_TTS_BIT_DEPTH = 16
+
+
+def pcm_to_wav(
+    pcm_data: bytes,
+    sample_rate: int = _TTS_SAMPLE_RATE,
+    channels: int = _TTS_CHANNELS,
+    bit_depth: int = _TTS_BIT_DEPTH,
+) -> bytes:
+    """给裸 PCM 数据补 44 字节标准 WAV 头（RIFF/fmt/data）。"""
+    byte_rate = sample_rate * channels * bit_depth // 8
+    block_align = channels * bit_depth // 8
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(pcm_data),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bit_depth,
+        b"data",
+        len(pcm_data),
+    )
+    return header + pcm_data
+
+
+def _is_pcm_audio(mime: object) -> bool:
+    """判断 mime 是否为需要拼接的裸 PCM 音频（audio/L16; rate=24000 等）。
+
+    已经是容器格式的 ``audio/wav`` 不参与合并：多个 WAV 拼在一起不是合法
+    容器，单个 WAV 再套一层头会直接损坏音频，一律原样透传。
+    """
+    if not isinstance(mime, str):
+        return False
+    lowered = mime.strip().lower()
+    if not lowered.startswith("audio/"):
+        return False
+    if lowered in {"audio/wav", "audio/x-wav", "audio/wave"}:
+        return False
+    if lowered in {"audio/l16", "audio/pcm", "audio/raw"}:
+        return True
+    return "rate=24000" in lowered
+
+
+def _audio_payload(image: GeneratedImage) -> bytes | None:
+    """取出图片/音频部件的原始字节（优先 raw_b64，避免重复解码）。"""
+    raw = getattr(image, "raw_b64", "")
+    if isinstance(raw, str) and raw:
+        try:
+            return base64.b64decode(raw)
+        except (ValueError, TypeError):
+            return None
+    data = getattr(image, "data", None)
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    return None
+
+
+def _merge_audio_payloads(images: list[GeneratedImage]) -> list[GeneratedImage]:
+    """把连续的裸 PCM 片段合并为单个 audio/wav 部件；非音频原样保留。"""
+    if not any(_is_pcm_audio(img.mime) for img in images):
+        return images
+
+    merged: list[GeneratedImage] = []
+    pcm_chunks: list[bytes] = []
+    first_audio: GeneratedImage | None = None
+
+    def _flush() -> None:
+        nonlocal pcm_chunks, first_audio
+        if first_audio is None:
+            return
+        if pcm_chunks:
+            payload = pcm_to_wav(b"".join(pcm_chunks))
+            merged.append(
+                GeneratedImage(
+                    mime="audio/wav",
+                    raw_b64=base64.b64encode(payload).decode("ascii"),
+                    thought_signature=first_audio.thought_signature,
+                )
+            )
+        else:
+            merged.append(first_audio)
+        pcm_chunks = []
+        first_audio = None
+
+    for image in images:
+        if _is_pcm_audio(image.mime):
+            payload = _audio_payload(image)
+            if payload is None:
+                continue
+            if first_audio is None:
+                first_audio = image
+            pcm_chunks.append(payload)
+        else:
+            _flush()
+            merged.append(image)
+    _flush()
+    return merged
+
+
+def merge_audio_images(images: list[GeneratedImage]) -> list[GeneratedImage]:
+    """公开入口：合并音频片段（reasoning/正文两路都走这里）。"""
+    return _merge_audio_payloads(images)
+
+
+def _merge_audio_response_parts(parts: list[ResponsePart]) -> list[ResponsePart]:
+    """在 ordered_parts 层面合并音频：保留首个音频部件位置与签名。
+
+    ordered_parts 是 Gemini 响应的主下发通道，只合并 candidate.images 而
+    不动这里，客户端仍会收到 N 个裸 PCM 片段。
+    """
+    if not any(
+        part.image is not None and _is_pcm_audio(part.image.mime)
+        for part in parts
+    ):
+        return parts
+
+    result: list[ResponsePart] = []
+    buffer: list[ResponsePart] = []
+
+    def _flush() -> None:
+        nonlocal buffer
+        if not buffer:
+            return
+        payloads: list[bytes] = []
+        for buffered in buffer:
+            if buffered.image is None:
+                continue
+            data = _audio_payload(buffered.image)
+            if data is not None:
+                payloads.append(data)
+        head = buffer[0]
+        if head.image is None:
+            buffer = []
+            return
+        if payloads:
+            head.image = GeneratedImage(
+                mime="audio/wav",
+                raw_b64=base64.b64encode(pcm_to_wav(b"".join(payloads))).decode(
+                    "ascii"
+                ),
+                thought_signature=head.image.thought_signature,
+            )
+            head.inline_data = (head.image.mime, head.image.raw_b64)
+            result.append(head)
+        buffer = []
+
+    for part in parts:
+        if part.image is not None and _is_pcm_audio(part.image.mime):
+            buffer.append(part)
+        else:
+            _flush()
+            result.append(part)
+    _flush()
+    return result
 
 
 __all__ = [
@@ -856,7 +1031,9 @@ __all__ = [
     "WIRE_USAGE_VISIBLE_COMPLETION",
     "PositionalTextCall",
     "ResponsePart",
+    "merge_audio_images",
     "parse_chunk_usage",
+    "pcm_to_wav",
     "parse_response_chunk",
     "parse_response_part",
     "parse_text_output",

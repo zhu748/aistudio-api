@@ -69,10 +69,18 @@ class GenerationConfigIndex(IntEnum):
     # 其余（3.5-flash-lite 等）恒为 null。语义待逆向；定义常量以便透传保真，
     # 构造时由 model_defaults.model_unknown_flag_13 按元数据自动推导。
     UNKNOWN_FLAG_13 = 13
+    # 槽位 14 是多态输出模态槽：图片生成模型收 AistudioImageOutputMode
+    # 编码（[1] 仅图 / [1,1] 图文），TTS 收 [3]、Veo 收 [4]/[4,1] 的裸数组
+    # （上游 DeconstructedCube 分支 responseModalities 实现，2026-11 抓包）。
     IMAGE_OUTPUT_MODE = 14
+    RESPONSE_MODALITIES = 14
+    # TTS 音色/语种/多说话人配置：[voice, languageCode, multiSpeaker, ...]
+    SPEECH_CONFIG = 15
     THINKING_CONFIG = 16
     MEDIA_RESOLUTION = 17
     SEED = 18
+    # Veo 视频生成参数：[aspectRatio, duration, resolution]
+    VIDEO_CONFIG = 24
     OUTPUT_RESOLUTION = 26
     # 2026-11-14 hybrid 混合捕获实验（多模型判别）：目录槽位 [85] 非空的
     # 模型（gemini-4 三兄弟 hydrogen/carbon/argon，1M 上下文标记）请求恒携

@@ -192,6 +192,66 @@ class GeminiTool(BaseModel):
         return v
 
 
+class GeminiPrebuiltVoiceConfig(BaseModel):
+    """Gemini 预置音色（TTS）：``{"voiceName": "Zephyr"}``。"""
+
+    voiceName: str | None = Field(
+        default=None, validation_alias=AliasChoices("voiceName", "voice_name")
+    )
+
+
+class GeminiVoiceConfig(BaseModel):
+    prebuiltVoiceConfig: GeminiPrebuiltVoiceConfig | None = Field(
+        default=None,
+        validation_alias=AliasChoices("prebuiltVoiceConfig", "prebuilt_voice_config"),
+    )
+    # 兼容简写形态 ``{"voice": "Kore"}``（部分 SDK / 手写客户端）。
+    voice: str | None = None
+
+
+class GeminiSpeakerVoiceConfig(BaseModel):
+    speaker: str
+    voiceConfig: GeminiVoiceConfig = Field(
+        validation_alias=AliasChoices("voiceConfig", "voice_config")
+    )
+
+
+class GeminiMultiSpeakerVoiceConfig(BaseModel):
+    speakerVoiceConfigs: list[GeminiSpeakerVoiceConfig] = Field(
+        validation_alias=AliasChoices("speakerVoiceConfigs", "speaker_voice_configs")
+    )
+    # VERBATIM / CONVERSATIONAL（wire 侧编码为 1 / 2）。
+    mode: str | None = None
+
+
+class GeminiSpeechConfig(BaseModel):
+    """TTS 语音合成配置（``generationConfig.speechConfig``）。"""
+
+    voiceConfig: GeminiVoiceConfig | None = Field(
+        default=None, validation_alias=AliasChoices("voiceConfig", "voice_config")
+    )
+    languageCode: str | None = Field(
+        default=None, validation_alias=AliasChoices("languageCode", "language_code")
+    )
+    multiSpeakerVoiceConfig: GeminiMultiSpeakerVoiceConfig | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "multiSpeakerVoiceConfig", "multi_speaker_voice_config"
+        ),
+    )
+
+
+class GeminiVideoConfig(BaseModel):
+    """Veo 视频生成配置（``generationConfig.videoConfig``）。"""
+
+    aspectRatio: str | None = Field(
+        default=None, validation_alias=AliasChoices("aspectRatio", "aspect_ratio")
+    )
+    duration: str | None = None
+    resolution: str | None = None
+    task: str | None = None
+
+
 class GeminiGenerationConfig(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
@@ -264,6 +324,12 @@ class GeminiGenerationConfig(BaseModel):
     )
     imageConfig: dict[str, object] | None = Field(
         default=None, validation_alias=AliasChoices("imageConfig", "image_config")
+    )
+    speechConfig: GeminiSpeechConfig | dict[str, object] | None = Field(
+        default=None, validation_alias=AliasChoices("speechConfig", "speech_config")
+    )
+    videoConfig: GeminiVideoConfig | dict[str, object] | None = Field(
+        default=None, validation_alias=AliasChoices("videoConfig", "video_config")
     )
 
 

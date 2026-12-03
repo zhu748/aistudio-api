@@ -965,6 +965,121 @@ class ModelDiscoveryService:
         # 的 _get_client_lock 同方案。
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+        # 上游 ListQuotaModels 揭示的共享配额桶：同一 family 的模型共用当日
+        # 额度，任一模型 429 后同族兄弟也必须一起冷却（移植自上游分支）。
+        self._quota_family_map: dict[str, str] = {}
+        self._quota_family_members: dict[str, list[str]] = {}
+        self._quota_fetched_at: float = 0.0
+
+    def get_quota_family_siblings(self, model_id: str) -> tuple[str, ...]:
+        """返回与目标模型共享同一上游配额桶的模型列表（含自身）。"""
+        clean = model_id.strip().removeprefix("models/").lower()
+        if not clean:
+            return ()
+        family = self._quota_family_map.get(clean)
+        if not family:
+            return (clean,)
+        members = self._quota_family_members.get(family)
+        if not members:
+            return (clean,)
+        return tuple(members)
+
+    def _parse_quota_models(self, raw_data: object) -> dict[str, str]:
+        """解析 ListQuotaModels 响应，建立 model_id -> quota_family 映射。
+
+        形态：``raw[0]`` 为家族列表，每项 ``[family_id, ..., instances]``，
+        instances 每项 ``[model_id, ...]``（与 ListModels 同源 protobuf 数组）。
+        """
+        if (
+            not isinstance(raw_data, list)
+            or not raw_data
+            or not isinstance(raw_data[0], list)
+        ):
+            return {}
+
+        family_map: dict[str, str] = {}
+        for entry in raw_data[0]:
+            if not isinstance(entry, list) or not entry:
+                continue
+            if not isinstance(entry[0], str):
+                continue
+            family_id = entry[0].strip().lower()
+            if not family_id:
+                continue
+            raw_instances = (
+                entry[4] if len(entry) > 4 and isinstance(entry[4], list) else []
+            )
+            for inst in raw_instances:
+                if not isinstance(inst, list) or not inst:
+                    continue
+                if not isinstance(inst[0], str):
+                    continue
+                clean_id = inst[0].strip().removeprefix("models/").lower()
+                if clean_id:
+                    family_map[clean_id] = family_id
+        if family_map:
+            # 由最终归属重建成员表：后出现的归属覆盖先前的，避免同一模型
+            # 同时挂在两个家族下（上游返回重复条目时会出现）。
+            family_members: dict[str, list[str]] = {}
+            for model_id, family_id in family_map.items():
+                family_members.setdefault(family_id, []).append(model_id)
+            self._quota_family_map = family_map
+            self._quota_family_members = family_members
+            logger.debug(
+                "已同步上游配额分组: families=%d, models=%d",
+                len(family_members),
+                len(family_map),
+            )
+        return family_map
+
+    async def _fetch_quota_models_via_http(
+        self,
+        cookies: dict[str, str],
+        auth_user: str,
+        *,
+        tier: str = "Free",
+        proxy_url: str | None = None,
+    ) -> dict[str, str]:
+        """通过 ListQuotaModels RPC 拉取上游共享配额桶映射。"""
+        import httpx
+
+        headers = build_makersuite_headers(
+            cookies,
+            auth_user=auth_user or "0",
+            tier=tier,
+            include_visit_id=True,
+            visit_scope="default",
+        )
+        url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListQuotaModels"
+        from aistudio_api.infrastructure.gateway.transport import (
+            _http2_enabled,
+            _shared_ssl_context,
+        )
+        from aistudio_api.infrastructure.proxy_bridge import (
+            resolve_effective_proxy_async,
+        )
+
+        async with httpx.AsyncClient(
+            timeout=5.0,
+            proxy=await resolve_effective_proxy_async(proxy_url),
+            trust_env=False,
+            http2=_http2_enabled(),
+            verify=_shared_ssl_context(),
+        ) as client:
+            resp = await client.post(url, headers=headers, content="[]")
+            if resp.status_code != 200:
+                return {}
+            text = resp.text.strip()
+            if text.startswith(")]}'"):
+                text = text[4:].lstrip()
+            try:
+                raw_data = json.loads(text)
+            except json.JSONDecodeError as e:
+                logger.warning(
+                    "ListQuotaModels 响应 JSON 解析失败（已剥离 XSSI 前缀）: %s", e
+                )
+                return {}
+            return self._parse_quota_models(raw_data)
 
     def _get_lock(self) -> asyncio.Lock:
         """返回与当前事件循环绑定的拉取互斥锁。"""
@@ -1076,6 +1191,25 @@ class ModelDiscoveryService:
                         self._last_fetched_at = time.time()
                         self._fetched_generation = generation
                         logger.info("已更新上游模型列表: count=%d", len(merged))
+                        # 配额家族与模型列表同源、同刷新节奏；单独 try 包裹，
+                        # 该 RPC 失败绝不能影响目录本身（目录是硬依赖）。
+                        if (
+                            time.time() - self._quota_fetched_at > self._cache_ttl
+                        ):
+                            # 按「尝试」而非「成功」节流：失败时同样等一个
+                            # TTL 再重试，避免每次目录刷新都多挂一个 RPC。
+                            self._quota_fetched_at = time.time()
+                            try:
+                                quota_map = await self._fetch_quota_models_via_http(
+                                    effective_cookies,
+                                    effective_auth_user,
+                                    tier=effective_tier,
+                                    proxy_url=effective_proxy,
+                                )
+                                if not quota_map:
+                                    logger.debug("配额分组为空，维持单模型冷却")
+                            except Exception as e:
+                                logger.debug("拉取配额分组失败（忽略）: %s", e)
                         return merged
                 except Exception as e:
                     logger.warning(
@@ -1389,7 +1523,7 @@ class ModelDiscoveryService:
         )
 
         async with httpx.AsyncClient(
-            timeout=10.0,
+            timeout=5.0,
             proxy=await resolve_effective_proxy_async(proxy_url),
             trust_env=False,
             http2=_http2_enabled(),

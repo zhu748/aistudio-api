@@ -8,6 +8,7 @@ import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
 import KeepaliveCard from '@/components/settings/KeepaliveCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
+import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import {
   Server,
@@ -20,6 +21,7 @@ import {
   KeyRound,
   Key,
   SlidersHorizontal,
+  BrainCircuit,
 } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 
@@ -28,7 +30,7 @@ const toast = useToastStore()
 const config = ref<SystemConfig | null>(null)
 const loading = ref(false)
 
-type SettingsTab = 'general' | 'transport' | 'apikeys' | 'models'
+type SettingsTab = 'general' | 'transport' | 'thinking' | 'apikeys' | 'models'
 const activeTab = ref<SettingsTab>('general')
 // 懒挂载 + 保活：切回已访问过的 Tab 不再销毁重建组件（原先每个 Tab 用
 // v-if，切走即卸载，未保存的表单草稿丢失且每次回来都重新拉取配置）。
@@ -43,6 +45,7 @@ function switchTab(tab: SettingsTab) {
 const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activity }[] = [
   { key: 'general', label: '日志与调试', desc: '日志级别与请求报文转储', icon: Activity },
   { key: 'transport', label: '传输与保活', desc: '抗截断与出站保活', icon: KeyRound },
+  { key: 'thinking', label: '思考强度', desc: '按模型设置并锁定思考档位', icon: BrainCircuit },
   { key: 'apikeys', label: '客户端密钥', desc: '入站 API Keys 鉴权管理', icon: Key },
   { key: 'models', label: '模型与协议规则', desc: 'OpenAI/Claude 映射与 YAML', icon: SlidersHorizontal },
 ]
@@ -235,7 +238,15 @@ usePageRefresh(loadConfig)
       <AntiTruncationCard />
     </div>
 
-    <!-- Tab 3: Client API Keys -->
+    <!-- Tab 3: Thinking Levels -->
+    <div
+      v-if="mountedTabs.has('thinking')"
+      v-show="activeTab === 'thinking'"
+    >
+      <ThinkingLevelsCard />
+    </div>
+
+    <!-- Tab 4: Client API Keys -->
     <div
       v-if="mountedTabs.has('apikeys')"
       v-show="activeTab === 'apikeys'"
@@ -243,7 +254,7 @@ usePageRefresh(loadConfig)
       <ApiKeyManagerCard />
     </div>
 
-    <!-- Tab 4: Model Rules, Protocol Compat & YAML -->
+    <!-- Tab 5: Model Rules, Protocol Compat & YAML -->
     <div
       v-if="mountedTabs.has('models')"
       v-show="activeTab === 'models'"

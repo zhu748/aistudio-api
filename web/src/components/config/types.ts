@@ -33,6 +33,8 @@ export interface ModelProfileItem {
   default_tools?: string[]
   generation_config_defaults?: GenerationConfigDefaults
   clear_generation_config_indexes?: number[]
+  /** 锁定后客户端传入的同槽参数被忽略，始终按档案值下发（如 16=思考强度） */
+  lock_generation_config_indexes?: number[]
   disable_safety_settings?: boolean
   drop_unsupported_params?: boolean
   safety_settings?: SafetySettingsMap
@@ -43,6 +45,8 @@ export interface ModelOverrideItem {
   default_tools?: string[]
   generation_config_defaults?: GenerationConfigDefaults
   clear_generation_config_indexes?: number[]
+  /** 锁定后客户端传入的同槽参数被忽略，始终按档案值下发（如 16=思考强度） */
+  lock_generation_config_indexes?: number[]
   disable_safety_settings?: boolean
   drop_unsupported_params?: boolean
   safety_settings?: SafetySettingsMap

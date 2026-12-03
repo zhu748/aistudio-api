@@ -12,6 +12,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 from .model_defaults import (
     browser_default_max_tokens,
     browser_default_thinking_wire,
+    locked_generation_config_overrides,
     model_unknown_flag_13,
     model_unknown_flag_45,
     resolve_model_defaults,
@@ -365,6 +366,28 @@ class AistudioWireCodec:
                 continue
             setattr(gc, attr, value)
 
+        # 锁定槽位（lock_generation_config_indexes）：档案值在客户端参数之后
+        # 强制写入，等价于「不管客户端传高还是中，都以档案为准」。管理员显式
+        # 锁定即表示要原样下发，因此随后的目录吸附、占位档位替换与输出上限
+        # 钳制全部跳过这些槽位——模型不支持该档位时由上游返回 400，而不是被
+        # 静默改写成另一个档位（锁定失效却看不出来）。
+        locked_overrides = locked_generation_config_overrides(model_defaults)
+        if gc.response_modalities == [3] or gc.speech_config is not None:
+            # 纯语音（TTS）请求不接受思考预算与输出上限，上游会直接 400；
+            # 语音净化优先于锁定与档案默认值，否则「锁了思考强度就再也用不了
+            # TTS」。这里直接清槽位，同时覆盖 defaults / lock / 客户端三条来源。
+            for speech_attr in ("thinking_config", "max_tokens"):
+                locked_overrides.pop(speech_attr, None)
+            gc._set_slot(GenerationConfigIndex.THINKING_CONFIG, None)
+            gc._set_slot(GenerationConfigIndex.MAX_TOKENS, None)
+        for attr, value in locked_overrides.items():
+            if not hasattr(gc, attr):
+                continue
+            setattr(gc, attr, value)
+            get_logger("requests.parameters").debug(
+                "锁定生成参数槽位: model=%s attr=%s", model, attr
+            )
+
         # ── 浏览器形态默认值的模型自适应终化（2026-11 抓包逆向结论）──
         # 三条规则全部仅作用于「用户未显式指定」的默认槽位：
         # 1) 默认思考档位跟随 ListModels 元数据（3.5-lite 默认 MINIMAL=4，
@@ -378,10 +401,14 @@ class AistudioWireCodec:
         # 档案配置形同虚设（2026-11 审查修复）。
         if (
             "thinking_config" not in user_overrides
+            and "thinking_config" not in locked_overrides
             and gc.thinking_config == _SHIPPED_THINKING_PLACEHOLDER
         ):
             gc.thinking_config = browser_default_thinking_wire(model)
-        gc.thinking_config = snap_thinking_wire_to_model(model, gc.thinking_config)
+        if "thinking_config" not in locked_overrides:
+            gc.thinking_config = snap_thinking_wire_to_model(
+                model, gc.thinking_config
+            )
         if gc.unknown_flag_13 is None and (
             GenerationConfigIndex.UNKNOWN_FLAG_13
             not in model_defaults.clear_generation_config_indexes
@@ -397,7 +424,11 @@ class AistudioWireCodec:
             flag45 = model_unknown_flag_45(model)
             if flag45 is not None:
                 gc.unknown_flag_45 = flag45
-        if not user_specified_max_tokens and gc.max_tokens is not None:
+        if (
+            not user_specified_max_tokens
+            and "max_tokens" not in locked_overrides
+            and gc.max_tokens is not None
+        ):
             capped = browser_default_max_tokens(model)
             if isinstance(gc.max_tokens, (int, float)) and capped < gc.max_tokens:
                 gc.max_tokens = capped
@@ -468,6 +499,14 @@ class AistudioWireCodec:
                 "thinking_budget": None,
                 "thinking_mode": None,
             }
+            # 语音/视频生成的关键参数也记进请求历史：TTS/Veo 出问题时最需要
+            # 回看的是模态槽与音色/分辨率，而不是 temperature。
+            if gc.response_modalities is not None:
+                effective["response_modalities"] = gc.response_modalities
+            if gc.speech_config is not None:
+                effective["speech_config"] = gc.speech_config
+            if gc.video_config is not None:
+                effective["video_config"] = gc.video_config
             thinking = gc.thinking_config
             if isinstance(thinking, list):
                 if len(thinking) > ThinkingConfigIndex.MODE:

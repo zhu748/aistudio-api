@@ -138,3 +138,42 @@ export interface UpdateAntiTruncationConfigRequest {
   variants_enabled?: boolean
   models?: string[]
 }
+
+/** 思考强度面板：设置值的来源（模型级显式 / 模型档案 / 模型默认）。 */
+export type ThinkingLevelSource = 'model' | 'profile' | 'default'
+
+/** 思考强度面板中的单个模型条目（目录元数据 × 当前设置）。 */
+export interface ThinkingLevelModel {
+  id: string
+  displayName: string
+  /** 上游 ListModels 报告的可用档位（线上枚举值，升序）。 */
+  supportedLevels: number[]
+  /** 上游浏览器默认档位；null 表示无思考能力或未报告。 */
+  defaultLevel: number | null
+  /** 模型级显式档位；null 表示未设置（沿用档案 / 默认）。 */
+  level: string | null
+  /** 模型级显式锁定；null 表示未设置（沿用档案锁定）。 */
+  locked: boolean | null
+  /** 档案 + 模型级合并后的生效档位与锁定。 */
+  effectiveLevel: string | null
+  effectiveLocked: boolean
+  source: ThinkingLevelSource
+  isImageModel: boolean
+  isVideoModel: boolean
+  isAudioModel: boolean
+}
+
+export interface ThinkingLevelsConfig {
+  models: ThinkingLevelModel[]
+  /** 已在 config.yaml 中设置、但不在当前目录中的模型（供面板提示）。 */
+  unlisted: string[]
+}
+
+/** 批量保存请求：未出现的键表示不改动；`level: null` 表示清除档位覆盖。 */
+export interface UpdateThinkingLevelsConfigRequest {
+  models: {
+    model: string
+    level?: string | number | null
+    locked?: boolean
+  }[]
+}
