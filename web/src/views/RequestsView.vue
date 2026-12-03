@@ -204,16 +204,19 @@ watch(
   },
   { immediate: true },
 )
-async function loadOptions() {
+async function loadOptions(): Promise<boolean> {
   try {
     options.value = await operationsApi.options()
+    return true
   } catch {
     toast.error('筛选选项加载失败，可继续输入 ID 查询')
+    return false
   }
 }
 
-async function refresh() {
-  await Promise.all([load(), loadOptions()])
+async function refresh(): Promise<boolean> {
+  const [requestsOk, optionsOk] = await Promise.all([load(), loadOptions()])
+  return requestsOk && optionsOk
 }
 
 onMounted(() => {
