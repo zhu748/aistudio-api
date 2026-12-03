@@ -15,8 +15,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 from aistudio_api.config import resolve_data_dir, settings
 from aistudio_api.infrastructure.request_context import (
@@ -114,6 +115,11 @@ _TRIM_SCHEMA_DDL = (
     "CREATE INDEX requests_result ON requests(result)",
     f"CREATE INDEX {_FINISHED_ORDER_INDEX}",
 )
+_OPTIONS_SCHEMA_DDL = (
+    f"CREATE TABLE {_REQUESTS_TABLE}",
+    "CREATE INDEX requests_model ON requests(model)",
+    "CREATE INDEX requests_key_id ON requests(key_id)",
+)
 # Count the whole b-tree directly when only a few rows must be excluded.
 # Bound the exclusion probe: on dense stores the original predicate can
 # use the much smaller finished-order index. IS NULL preserves != semantics
@@ -169,6 +175,42 @@ def _sparse_export_rowids(
     return cursor.execute(
         f"SELECT rowid {source} AND {clauses[0]}" + _HISTORY_ORDER, params
     ).fetchall()
+
+
+def _option_values(
+    connection: sqlite3.Connection, column: Literal["model", "key_id"]
+) -> list[object]:
+    # Keep one snapshot per dimension, as in the original two DISTINCT reads.
+    with connection:
+        connection.execute("BEGIN DEFERRED")
+        if not connection.execute(
+            "SELECT COUNT(*) = 3 AND EXISTS(SELECT 1 FROM requests LIMIT 1 OFFSET 127) "
+            "FROM sqlite_master WHERE tbl_name = 'requests' AND sql IN (?, ?, ?)",
+            _OPTIONS_SCHEMA_DDL,
+        ).fetchone()[0]:
+            # Preserve the planner's DISTINCT representatives on legacy schemas.
+            return [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT DISTINCT {column} FROM requests WHERE {column} != '' ORDER BY {column}"
+                )
+            ]
+        # With the app's BINARY TEXT affinity, every nonempty value (including
+        # blobs) sorts after ''. Seek over repeated values instead of scanning them.
+        source = f"FROM requests INDEXED BY requests_{column} WHERE {column} > ? ORDER BY {column}"
+        prefix: list[tuple[object, ...]] = []
+        after: object = ""
+        for _ in range(16):
+            row = connection.execute(
+                f"SELECT {column} {source} LIMIT 1", (after,)
+            ).fetchone()
+            if row is None:
+                return [item[0] for item in prefix]
+            prefix.append(row)
+            after = row[0]
+        # Dense dimensions switch back to one ordered DISTINCT for the tail.
+        tail = connection.execute(f"SELECT DISTINCT {column} {source}", (after,))
+        return [row[0] for row in chain(prefix, tail)]
 
 
 def _trim_finished(connection: sqlite3.Connection, keep: int) -> None:
@@ -669,18 +711,8 @@ class RequestHistory:
         # 只读，不持写锁（同 query）
         with self._connect() as connection:
             return {
-                "models": [
-                    row[0]
-                    for row in connection.execute(
-                        "SELECT DISTINCT model FROM requests WHERE model != '' ORDER BY model"
-                    )
-                ],
-                "keys": [
-                    row[0]
-                    for row in connection.execute(
-                        "SELECT DISTINCT key_id FROM requests WHERE key_id != '' ORDER BY key_id"
-                    )
-                ],
+                "models": _option_values(connection, "model"),
+                "keys": _option_values(connection, "key_id"),
                 "history_days": settings.history_days,
                 "enabled": settings.request_history,
             }

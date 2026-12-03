@@ -6,6 +6,7 @@ import {
   IMAGE_MODE_OPTIONS,
   THINKING_LEVEL_OPTIONS,
   MEDIA_RESOLUTION_OPTIONS,
+  thinkingLevelForSelect,
 } from './schema.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import ConfigSwitch from './ConfigSwitch.vue'
@@ -70,24 +71,6 @@ function updateGenerationConfig<K extends keyof NonNullable<ModelProfileItem['ge
   const currentGen = props.profile.generation_config_defaults || {}
   const nextGen = { ...currentGen, [key]: val }
   updateField('generation_config_defaults', nextGen)
-}
-
-// 后端 ThinkingLevel 同时接受数字档位（yaml 中如 level: 2，实际枚举
-// LOW=1/MEDIUM=2/HIGH=3/MINIMAL=4/VERY_HIGH=5/EXTRA_HIGH=6）；面板下拉
-// 用名称匹配，数字值需先归一化否则显示为第一项（视觉谎报）。
-const THINKING_LEVEL_NAMES: Record<number, string> = {
-  1: 'LOW',
-  2: 'MEDIUM',
-  3: 'HIGH',
-  4: 'MINIMAL',
-  5: 'VERY_HIGH',
-  6: 'EXTRA_HIGH',
-}
-
-function normalizeThinkingLevel(value: unknown): string | null {
-  if (value === null || value === undefined || value === '') return null
-  if (typeof value === 'number') return THINKING_LEVEL_NAMES[value] ?? null
-  return String(value)
 }
 
 function updateThinkingConfig(level: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'VERY_HIGH' | 'EXTRA_HIGH' | null) {
@@ -267,7 +250,7 @@ function updateThinkingConfig(level: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'VE
           />
 
           <ConfigSelect
-            :model-value="normalizeThinkingLevel(profile.generation_config_defaults?.thinking_config?.level)"
+            :model-value="thinkingLevelForSelect(profile.generation_config_defaults?.thinking_config?.level)"
             label="思考强度等级"
             :options="THINKING_LEVEL_OPTIONS"
             schema-key="generation.thinking_level"

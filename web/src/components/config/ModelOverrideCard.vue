@@ -6,6 +6,7 @@ import {
   IMAGE_MODE_OPTIONS,
   THINKING_LEVEL_OPTIONS,
   MEDIA_RESOLUTION_OPTIONS,
+  thinkingLevelForSelect,
 } from './schema.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import ConfigSelect from './ConfigSelect.vue'
@@ -118,24 +119,6 @@ function updateModelThinkingConfig(modelKey: string, level: string | null) {
     generation_config_defaults: Object.keys(currentGen).length ? currentGen : undefined,
   }
   emit('update:models', next)
-}
-
-// 后端 ThinkingLevel 同时接受数字档位（LOW=1/MEDIUM=2/HIGH=3/MINIMAL=4/
-// VERY_HIGH=5/EXTRA_HIGH=6）：下拉用名称匹配，数字值先归一化，
-// 否则 yaml 里的 level: 2 会显示为第一项（视觉谎报）。
-const THINKING_LEVEL_NAMES: Record<number, string> = {
-  1: 'LOW',
-  2: 'MEDIUM',
-  3: 'HIGH',
-  4: 'MINIMAL',
-  5: 'VERY_HIGH',
-  6: 'EXTRA_HIGH',
-}
-
-function normalizeThinkingLevel(value: unknown): string | null {
-  if (value === null || value === undefined || value === '') return null
-  if (typeof value === 'number') return THINKING_LEVEL_NAMES[value] ?? null
-  return String(value)
 }
 </script>
 
@@ -253,7 +236,7 @@ function normalizeThinkingLevel(value: unknown): string | null {
               />
 
               <ConfigSelect
-                :model-value="normalizeThinkingLevel(override.generation_config_defaults?.thinking_config?.level)"
+                :model-value="thinkingLevelForSelect(override.generation_config_defaults?.thinking_config?.level)"
                 label="思考强度等级"
                 :options="THINKING_LEVEL_OPTIONS"
                 schema-key="generation.thinking_level"

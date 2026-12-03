@@ -53,6 +53,22 @@ export const THINKING_LEVEL_OPTIONS = [
   { value: null, label: '遵循模型默认 (Null)', description: '遵循模型默认' },
 ]
 
+// YAML 数字档位是后端枚举值，不是选项顺序；这里只转换下拉框的显示值。
+const THINKING_LEVEL_NAMES: Partial<Record<number, string>> = {
+  1: 'LOW',
+  2: 'MEDIUM',
+  3: 'HIGH',
+  4: 'MINIMAL',
+  5: 'VERY_HIGH',
+  6: 'EXTRA_HIGH',
+}
+
+export function thinkingLevelForSelect(value: unknown): string | null {
+  if (value === null || value === undefined || value === '') return null
+  if (typeof value === 'number') return THINKING_LEVEL_NAMES[value] ?? null
+  return String(value)
+}
+
 export const MEDIA_RESOLUTION_OPTIONS = [
   { value: 'HIGH', label: '高分辨率 (HIGH)', description: '原图细节，多模态推荐' },
   { value: 'MEDIUM', label: '标准清晰度 (MEDIUM)', description: '标准分辨率' },
