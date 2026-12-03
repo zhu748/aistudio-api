@@ -5,6 +5,7 @@ import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import StatCard from '@/components/ui/StatCard.vue'
 import ModelStatsTable from '@/components/dashboard/ModelStatsTable.vue'
+import { formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
 import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
 import RequestTrend from '@/components/dashboard/RequestTrend.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
@@ -32,8 +33,7 @@ const activeAccountMeta = computed(() => {
 
 const successRateDisplay = computed(() => {
   const total = systemStore.totalRequests
-  if (!total) return '—'
-  return `${((systemStore.totalSuccess / total) * 100).toFixed(1)}%`
+  return formatPercent(total ? (systemStore.totalSuccess / total) * 100 : null)
 })
 
 const reasoningTokens = computed(() => systemStore.stats?.totals?.reasoning_tokens || 0)
@@ -63,9 +63,6 @@ watch(
     if (value !== 'custom') void systemStore.applyStatsRange()
   },
 )
-function seconds(value?: number | null) {
-  return value == null ? '—' : `${(value / 1000).toFixed(2)}s`
-}
 const rangeQuery = computed(() => ({
   since: String(systemStore.stats?.since || ''),
   until: String(systemStore.stats?.until || ''),
@@ -320,19 +317,15 @@ const rangeQuery = computed(() => ({
       />
       <StatCard
         label="首包 P50"
-        :value="seconds(systemStore.stats?.totals.first_byte_p50_ms)"
+        :value="formatMsAsSeconds(systemStore.stats?.totals.first_byte_p50_ms)"
       />
       <StatCard
         label="总耗时 P95"
-        :value="seconds(systemStore.stats?.totals.latency_p95_ms)"
+        :value="formatMsAsSeconds(systemStore.stats?.totals.latency_p95_ms)"
       />
       <StatCard
         label="重试调用占比"
-        :value="
-          systemStore.stats?.totals.retry_rate == null
-            ? '—'
-            : `${systemStore.stats.totals.retry_rate.toFixed(1)}%`
-        "
+        :value="formatPercent(systemStore.stats?.totals.retry_rate)"
         :sub-value="`上游尝试 ${systemStore.stats?.totals.attempts || 0} 次`"
       />
     </div>
@@ -395,7 +388,7 @@ const rangeQuery = computed(() => ({
                   {{ item.requests }}
                 </td>
                 <td class="p-3 text-right tabular-nums">
-                  {{ item.success_rate == null ? '—' : `${item.success_rate.toFixed(1)}%` }}
+                  {{ formatPercent(item.success_rate) }}
                 </td>
                 <td class="p-3 text-right tabular-nums">
                   {{ item.total_tokens.toLocaleString() }}
@@ -455,7 +448,7 @@ const rangeQuery = computed(() => ({
                   {{ item.requests }}
                 </td>
                 <td class="p-3 text-right">
-                  {{ item.success_rate == null ? '—' : `${item.success_rate.toFixed(1)}%` }}
+                  {{ formatPercent(item.success_rate) }}
                 </td>
                 <td class="p-3 text-right">
                   {{ item.total_tokens.toLocaleString() }}

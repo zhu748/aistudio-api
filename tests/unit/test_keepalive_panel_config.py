@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -392,3 +394,165 @@ async def test_put_sets_override_and_restarts(tmp_path, monkeypatch):
     parsed = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert parsed["network"]["keepalive_url"] == "https://panel.example/healthz"
     assert parsed["network"]["keepalive_interval"] == 30
+
+
+async def test_conditional_keepalive_save_checks_yaml_not_runtime_or_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aistudio_api.api.app import app
+    from aistudio_api.infrastructure.outbound_keepalive import (
+        outbound_keepalive_service,
+    )
+
+    path = _write_config(tmp_path, "network: {keepalive_interval: 91}\nother: 3\n")
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(path))
+    monkeypatch.setenv("AISTUDIO_KEEPALIVE_INTERVAL", "401")
+    restarts = 0
+
+    async def restart() -> None:
+        nonlocal restarts
+        restarts += 1
+
+    monkeypatch.setattr(outbound_keepalive_service, "restart", restart)
+    route = "/config/keepalive"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        initial = (await client.get(route)).json()
+        assert (initial["interval"], initial["yaml_interval"]) == (401, 91)
+        form = {"url": "", "interval": 401, "allow_private": False}
+        # Only the three stored fields matter, not changes to another section.
+        unrelated = "network: {keepalive_interval: 91, extra: [7, 11]}\nother: 5\n"
+        assert (
+            await client.put("/config/yaml", json={"yaml_content": unrelated})
+        ).is_success
+        accepted = await client.put(
+            route, json={**form, "base_revision": initial["yaml_revision"]}
+        )
+        assert accepted.is_success
+        saved = accepted.json()
+        assert saved["yaml_interval"] == 401
+        disk = yaml.safe_load(path.read_text())
+        assert disk["other"] == 5 and disk["network"]["extra"] == [7, 11]
+        assert restarts == 1
+
+        # Whole-file editor writes a new disk value. Runtime override stays 401.
+        newer = "network: {keepalive_interval: 277}\nother: 5\n# external edit\n"
+        assert (
+            await client.put("/config/yaml", json={"yaml_content": newer})
+        ).is_success
+        conflict = await client.put(
+            route,
+            json={**form, "interval": 319, "base_revision": saved["yaml_revision"]},
+        )
+        assert conflict.status_code == 409
+        assert path.read_text() == newer
+        assert restarts == 1
+        latest = (await client.get(route)).json()
+        assert (latest["interval"], latest["yaml_interval"]) == (401, 277)
+
+        reapply = await client.put(
+            route,
+            json={**form, "interval": 319, "base_revision": latest["yaml_revision"]},
+        )
+        assert reapply.is_success and reapply.json()["yaml_interval"] == 319
+        assert restarts == 2
+
+        legacy = await client.put(route, json={**form, "interval": 88})
+        assert legacy.is_success and legacy.json()["yaml_interval"] == 88
+
+
+async def test_only_one_changed_keepalive_write_commits_from_same_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aistudio_api.api.app import app
+
+    path = _write_config(tmp_path, "other: 9\n")
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(path))
+    route = "/config/keepalive"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        revision = (await client.get(route)).json()["yaml_revision"]
+        results = await asyncio.gather(
+            *(
+                client.put(route, json={"base_revision": revision, "interval": i})
+                for i in range(110, 118)
+            )
+        )
+        assert sorted(r.status_code for r in results) == [200] + [409] * 7
+        (winner,) = (r.json() for r in results if r.is_success)
+        disk = yaml.safe_load(path.read_text())
+        assert disk["network"]["keepalive_interval"] == winner["interval"]
+        assert disk["other"] == 9
+        assert (await client.get(route)).json() == winner
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("{}", "{keepalive_url: '   '}"),
+        ("{keepalive_interval: 1}", "{keepalive_interval: 4}"),
+        ("{keepalive_allow_private: false}", "{keepalive_allow_private: 0}"),
+    ],
+)
+def test_keepalive_revision_precedes_display_normalization(
+    tmp_path: Path, before: str, after: str
+) -> None:
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        KeepaliveConfigChanged,
+    )
+
+    path = _write_config(tmp_path, f"network: {before}\n")
+    base = get_keepalive_settings(path, include_revision=True)
+    newer = f"network: {after}\n"
+    path.write_text(newer)
+    with pytest.raises(KeepaliveConfigChanged):
+        update_keepalive_settings(
+            "", 60, False, path, base_revision=str(base["yaml_revision"])
+        )
+    assert path.read_text() == newer
+
+
+async def test_keepalive_acknowledges_own_write_not_later_yaml_during_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aistudio_api.api.app import app
+    from aistudio_api.infrastructure.outbound_keepalive import (
+        outbound_keepalive_service,
+    )
+
+    path = _write_config(tmp_path, "network: {keepalive_interval: 91}\n")
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(path))
+    restarting, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold_restart() -> None:
+        restarting.set()
+        await resume.wait()
+
+    monkeypatch.setattr(outbound_keepalive_service, "restart", hold_restart)
+    route = "/config/keepalive"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        base = (await client.get(route)).json()["yaml_revision"]
+        saving = asyncio.create_task(
+            client.put(route, json={"base_revision": base, "interval": 163})
+        )
+        try:
+            await asyncio.wait_for(restarting.wait(), timeout=5)
+            later = "network: {keepalive_interval: 277}\n"
+            assert (
+                await client.put("/config/yaml", json={"yaml_content": later})
+            ).is_success
+        finally:
+            resume.set()
+            result = await saving
+        assert result.is_success
+        ack = result.json()
+        assert ack["yaml_interval"] == 163
+        again = await client.put(
+            route, json={"base_revision": ack["yaml_revision"], "interval": 163}
+        )
+        assert again.status_code == 409
+        assert path.read_text() == later

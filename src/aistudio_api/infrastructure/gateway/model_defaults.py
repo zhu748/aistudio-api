@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
@@ -834,6 +835,7 @@ def invalidate_config_cache() -> None:
         _TIER_QUOTA_CACHE.clear()
     _compiled_profiles.cache_clear()
     _compiled_model_overrides.cache_clear()
+    _keepalive_cache.clear()
     _anti_truncation_cache.clear()
     _compat_cache.clear()
 
@@ -912,35 +914,53 @@ _keepalive_cache: dict[str, tuple[int, dict[str, object]]] = {}
 _KEEPALIVE_MIN_INTERVAL = 5  # 与 outbound_keepalive._MIN_INTERVAL_SECONDS 一致
 
 
+class KeepaliveConfigChanged(ValueError):
+    """The persisted keepalive fields no longer match the panel's receipt."""
+
+
+def _keepalive_revision(network: object) -> str:
+    # Only the three stored fields, before defaults, clamping or env/runtime
+    # overrides. If network is not a mapping, a Save would replace it in full.
+    if isinstance(network, dict):
+        keys = ("keepalive_url", "keepalive_interval", "keepalive_allow_private")
+        network = {k: network[k] for k in keys if k in network}
+    elif network is None:
+        network = {}
+    return hashlib.sha256(yaml.safe_dump(network).encode()).hexdigest()
+
+
 def get_keepalive_settings(
     config_path: str | os.PathLike[str] | None = None,
+    *,
+    include_revision: bool = False,
 ) -> dict[str, object]:
-    """获取 config.yaml network.keepalive_* 出站保活设置。
-
-    返回固定形状::
-
-        {"url": "", "interval": 60, "allow_private": False}
-
-    面板读端点直接消费；环境变量覆盖（AISTUDIO_KEEPALIVE_URL 等）在
-    ``Settings`` 侧生效，此处只反映 YAML 文件值。
-    """
+    """读取 YAML 三项表单值；可附上同一文件快照的保活字段版本。"""
     resolved_path = _resolve_config_path(config_path)
-    result: dict[str, object] = {
-        "url": "",
-        "interval": 60,
-        "allow_private": False,
-    }
-    if not resolved_path.exists():
-        return result
-
     path_key = str(resolved_path.absolute())
     mtime = _cached_mtime(resolved_path)
     cached = _keepalive_cache.get(path_key)
     if cached is not None and _cache_fresh(cached[0], mtime):
-        return dict(cached[1])
+        result = dict(cached[1])
+    else:
+        try:
+            loaded = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+            config = loaded if isinstance(loaded, dict) else {}
+        except (FileNotFoundError, NotADirectoryError):
+            config = {"network": None}
+        raw = config.get("network")
+        # A missing section in an existing file uses the template defaults
+        # for display only. Do not mistake them for persisted values.
+        network = raw if "network" in config else _read_default_config().get("network")
+        result = _keepalive_form_values(network)
+        result["yaml_revision"] = _keepalive_revision(raw)
+        _keepalive_cache[path_key] = (mtime, dict(result))
+    if not include_revision:
+        result.pop("yaml_revision")
+    return result
 
-    config = _load_yaml_config(resolved_path)
-    raw_network = config.get("network")
+
+def _keepalive_form_values(raw_network: object) -> dict[str, object]:
+    result: dict[str, object] = {"url": "", "interval": 60, "allow_private": False}
     if isinstance(raw_network, dict):
         raw_url = raw_network.get("keepalive_url")
         if isinstance(raw_url, str):
@@ -951,8 +971,7 @@ def get_keepalive_settings(
         raw_allow = raw_network.get("keepalive_allow_private")
         if isinstance(raw_allow, bool):
             result["allow_private"] = raw_allow
-    _keepalive_cache[path_key] = (mtime, dict(result))
-    return dict(result)
+    return result
 
 
 def update_keepalive_settings(
@@ -960,6 +979,8 @@ def update_keepalive_settings(
     interval: int,
     allow_private: bool,
     config_path: str | os.PathLike[str] | None = None,
+    *,
+    base_revision: str | None = None,
 ) -> dict[str, object]:
     """更新 network.keepalive_* 三键并持久化（读改写统一走文档编辑器）。
 
@@ -970,22 +991,28 @@ def update_keepalive_settings(
     clamped_interval = min(86400, max(_KEEPALIVE_MIN_INTERVAL, int(interval)))
     allow_private = bool(allow_private)
 
+    fields = {
+        "keepalive_url": cleaned_url,
+        "keepalive_interval": clamped_interval,
+        "keepalive_allow_private": allow_private,
+    }
+
     def mutate(parsed: dict[str, object]) -> None:
         network = parsed.get("network")
-        if not isinstance(network, dict):
-            network = {}
-            parsed["network"] = network
-        network["keepalive_url"] = cleaned_url
-        network["keepalive_interval"] = clamped_interval
-        network["keepalive_allow_private"] = allow_private
+        if base_revision is not None and _keepalive_revision(network) != base_revision:
+            raise KeepaliveConfigChanged
+        parsed["network"] = {**(network if isinstance(network, dict) else {}), **fields}
 
     update_config_yaml_document(mutate, config_path)
-    _keepalive_cache.pop(str(_resolve_config_path(config_path).absolute()), None)
-    return {
+    result: dict[str, object] = {
         "url": cleaned_url,
         "interval": clamped_interval,
         "allow_private": allow_private,
     }
+    if base_revision is not None:
+        # Receipt for this write, not a later edit during the async restart.
+        result["yaml_revision"] = _keepalive_revision(fields)
+    return result
 
 
 def get_compat_settings(

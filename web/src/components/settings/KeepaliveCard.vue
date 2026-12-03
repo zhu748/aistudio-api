@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
+import { ApiError } from '@/api/client.ts'
+import type { KeepaliveConfig } from '@/types/keepalive.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
 import ConfigSwitch from '@/components/config/ConfigSwitch.vue'
@@ -23,6 +25,8 @@ interface KeepaliveYamlValues {
 
 const loading = ref(false)
 const saving = ref(false)
+const baseRevision = ref('')
+const comparing = ref(false)
 
 const keepaliveUrl = ref('')
 const interval = ref(60)
@@ -32,6 +36,8 @@ const envOverrides = ref<Record<string, string>>({})
 const runtimeOverrideActive = ref(false)
 const yamlValues = ref<KeepaliveYamlValues | null>(null)
 
+const editingDisabled = computed(() => !yamlValues.value || loading.value || saving.value)
+const showStored = computed(() => comparing.value || runtimeOverrideActive.value)
 const urlInjected = computed(() => 'url' in envOverrides.value)
 const intervalInjected = computed(() => 'interval' in envOverrides.value)
 const allowPrivateInjected = computed(() => 'allow_private' in envOverrides.value)
@@ -43,20 +49,15 @@ const intervalHint = computed(() => {
   return ''
 })
 
-function absorbResponse(res: {
-  url: string
-  interval: number
-  allow_private: boolean
-  running: boolean
-  env_overrides?: Record<string, string>
-  runtime_override_active?: boolean
-  yaml_url?: string
-  yaml_interval?: number
-  yaml_allow_private?: boolean
-}) {
-  keepaliveUrl.value = res.url
-  interval.value = res.interval
-  allowPrivate.value = res.allow_private
+function absorbResponse(res: KeepaliveConfig, keepDraft = false) {
+  if (!res.yaml_revision) throw new Error('未能读取保活配置版本，请重新读取')
+  baseRevision.value = res.yaml_revision
+  comparing.value = keepDraft
+  if (!keepDraft) {
+    keepaliveUrl.value = res.url
+    interval.value = res.interval
+    allowPrivate.value = res.allow_private
+  }
   running.value = res.running
   envOverrides.value = res.env_overrides || {}
   runtimeOverrideActive.value = Boolean(res.runtime_override_active)
@@ -67,10 +68,11 @@ function absorbResponse(res: {
   }
 }
 
-async function loadConfig() {
+async function loadConfig(keepDraft = false) {
+  if (loading.value || saving.value) return
   loading.value = true
   try {
-    absorbResponse(await systemApi.getKeepaliveConfig())
+    absorbResponse(await systemApi.getKeepaliveConfig(), keepDraft)
   } catch (err: unknown) {
     const msg = errorMessage(err, '获取保活配置失败')
     toast.error(msg)
@@ -80,13 +82,14 @@ async function loadConfig() {
 }
 
 async function handleSave() {
+  if (!baseRevision.value || loading.value || saving.value) return
   saving.value = true
   try {
     // 前端 clamp（后端 pydantic ge=5/le=86400 同口径）：min/max 只是
     // HTML 属性，手输越界值原先直接提交等 422。
     const clampedInterval = Math.min(86400, Math.max(5, Math.floor(Number(interval.value) || 60)))
-    if (clampedInterval !== interval.value) interval.value = clampedInterval
     absorbResponse(await systemApi.updateKeepaliveConfig({
+      base_revision: baseRevision.value,
       url: keepaliveUrl.value,
       interval: clampedInterval,
       allow_private: allowPrivate.value,
@@ -97,6 +100,10 @@ async function handleSave() {
         : '保活配置已保存（URL 为空，保活任务已停止）',
     )
   } catch (err: unknown) {
+    if (err instanceof ApiError && err.status === 409) {
+      baseRevision.value = ''
+      comparing.value = false
+    }
     const msg = errorMessage(err, '保存保活配置失败')
     toast.error(msg)
   } finally {
@@ -141,10 +148,43 @@ onMounted(() => {
           variant="primary"
           size="sm"
           :loading="saving || loading"
+          :disabled="!baseRevision"
           @click="handleSave"
         >
           <Save class="w-3.5 h-3.5" />
           <span>保存并生效</span>
+        </Button>
+      </div>
+    </div>
+
+    <div
+      v-if="!loading && (!baseRevision || comparing)"
+      role="status"
+      class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+    >
+      <p v-if="comparing">
+        已读取最新保活配置。草稿未写入，请核对下方落盘值，再决定是否保存。
+      </p>
+      <p v-else-if="yamlValues">
+        服务器保活配置已变化，草稿未写入。请先读取最新值。
+      </p>
+      <p v-else>
+        尚未读取保活配置，无法保存。
+      </p>
+      <div class="flex flex-wrap gap-2">
+        <Button
+          v-if="yamlValues && !baseRevision"
+          size="xs"
+          @click="loadConfig(true)"
+        >
+          保留草稿并读取最新值
+        </Button>
+        <Button
+          size="xs"
+          :disabled="saving"
+          @click="loadConfig()"
+        >
+          {{ yamlValues ? '载入最新表单值并替换草稿' : '重试读取保活配置' }}
         </Button>
       </div>
     </div>
@@ -195,13 +235,14 @@ onMounted(() => {
       </label>
       <input
         v-model="keepaliveUrl"
+        :disabled="editingDisabled"
         type="text"
         placeholder="https://your-app.onrender.com/healthz"
         class="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 transition-all"
         :class="urlInjected ? 'border-amber-300' : ''"
       >
       <p
-        v-if="urlInjected && yamlValues && yamlValues.url !== keepaliveUrl"
+        v-if="(showStored || urlInjected) && yamlValues && yamlValues.url !== keepaliveUrl"
         class="text-[11px] text-slate-400"
       >
         配置文件落盘值：<code class="font-mono">{{ yamlValues.url || '（空）' }}</code>（保存后将被面板值覆盖）
@@ -224,6 +265,7 @@ onMounted(() => {
       </div>
       <input
         v-model.number="interval"
+        :disabled="editingDisabled"
         type="number"
         min="5"
         max="86400"
@@ -238,7 +280,7 @@ onMounted(() => {
         {{ intervalHint }}
       </p>
       <p
-        v-if="intervalInjected && yamlValues && yamlValues.interval !== interval"
+        v-if="(showStored || intervalInjected) && yamlValues && yamlValues.interval !== interval"
         class="text-[11px] text-slate-400"
       >
         配置文件落盘值：<code class="font-mono">{{ yamlValues.interval }}s</code>（保存后将被面板值覆盖）
@@ -250,6 +292,7 @@ onMounted(() => {
       <div class="flex items-center gap-2 flex-wrap">
         <ConfigSwitch
           :model-value="allowPrivate"
+          :disabled="editingDisabled"
           label="允许私网 / 环回目标"
           description="保活目标为 127.0.0.1 / 内网地址时需开启（默认拒绝，防被劫持会话探测内网）"
           @update:model-value="allowPrivate = $event"
@@ -259,6 +302,12 @@ onMounted(() => {
           class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300/70"
         >环境变量注入</span>
       </div>
+      <p
+        v-if="(showStored || allowPrivateInjected) && yamlValues && yamlValues.allow_private !== allowPrivate"
+        class="mt-2 text-[11px] text-slate-400"
+      >
+        配置文件落盘值：{{ yamlValues.allow_private ? '允许' : '不允许' }}（保存后将被面板值覆盖）
+      </p>
     </div>
   </div>
 </template>

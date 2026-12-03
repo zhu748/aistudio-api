@@ -9,9 +9,15 @@ import pytest
 from aistudio_api.infrastructure.request_history import RequestHistory
 
 
-@pytest.mark.parametrize("running", [0, 5, 128, 129, 4090])
+@pytest.mark.parametrize(
+    ("running", "index_mode"),
+    [(n, "standard") for n in (0, 5, 128, 129, 4090)]
+    + [(5, "running_only"), (5, "unordered")],
+)
 @pytest.mark.parametrize("summary", [False, True])
-def test_unfiltered_count_work_and_projection(tmp_path, monkeypatch, running, summary):
+def test_unfiltered_count_work_and_projection(
+    tmp_path, monkeypatch, running, index_mode, summary
+):
     with closing(RequestHistory(tmp_path / "history.db")) as store:
         original = store._connect
         with original() as connection:
@@ -26,7 +32,16 @@ def test_unfiltered_count_work_and_projection(tmp_path, monkeypatch, running, su
                     for i in range(4096)
                 ),
             )
+            if index_mode == "running_only":
+                connection.execute("DROP INDEX requests_result")
+                connection.execute(
+                    "CREATE INDEX requests_result ON requests(result) WHERE result = 'running'"
+                )
             connection.execute("ANALYZE")
+            if index_mode == "unordered":
+                connection.execute(
+                    "UPDATE sqlite_stat1 SET stat = stat || ' unordered' WHERE idx = 'requests_result'"
+                )
 
         statements = []
 

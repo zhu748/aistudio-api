@@ -10,12 +10,14 @@ export interface KeepaliveConfig {
   /** 面板保存的运行时覆盖是否生效中 */
   runtime_override_active?: boolean
   /** config.yaml 落盘值（供前端展示「保存后将被面板值覆盖」） */
+  yaml_revision: string
   yaml_url?: string
   yaml_interval?: number
   yaml_allow_private?: boolean
 }
 
 export interface UpdateKeepaliveConfigRequest {
+  base_revision?: string
   url: string
   interval: number
   allow_private: boolean

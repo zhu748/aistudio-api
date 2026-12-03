@@ -18,6 +18,7 @@ from aistudio_api.config import settings
 from aistudio_api.infrastructure.gateway.model_defaults import (
     _resolve_config_path,
     config_file_write_lock,
+    get_keepalive_settings,
     invalidate_config_cache,
     update_config_yaml_document,
 )
@@ -451,6 +452,7 @@ class UpdateKeepaliveConfigRequest(BaseModel):
     url: str = ""
     interval: int = Field(default=60, ge=5, le=86400)
     allow_private: bool = False
+    base_revision: str | None = None
 
 
 def _keepalive_env_override() -> dict[str, str]:
@@ -487,17 +489,17 @@ def _keepalive_env_prefill() -> dict[str, object]:
     }
 
 
-def _keepalive_payload() -> dict[str, object]:
+def _keepalive_payload(
+    yaml_settings: dict[str, object] | None = None,
+) -> dict[str, object]:
     """组装保活卡片数据：表单值（env 注入优先预填）+ 注入标注 + 运行态。"""
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_keepalive_settings,
-    )
     from aistudio_api.infrastructure.outbound_keepalive import (
         keepalive_runtime_override_active,
         outbound_keepalive_service,
     )
 
-    yaml_settings = get_keepalive_settings()
+    if yaml_settings is None:
+        yaml_settings = get_keepalive_settings(include_revision=True)
     env_overrides = _keepalive_env_override()
     env_prefill = _keepalive_env_prefill()
     # 表单初值：运行时覆盖生效中（面板保存过）→ 覆盖值；否则环境变量
@@ -532,6 +534,7 @@ def _keepalive_payload() -> dict[str, object]:
     service = outbound_keepalive_service
     return {
         **form,
+        "yaml_revision": yaml_settings["yaml_revision"],
         "yaml_url": str(yaml_settings["url"]),
         "yaml_interval": int(yaml_settings["interval"]),  # type: ignore[arg-type]
         "yaml_allow_private": bool(yaml_settings["allow_private"]),
@@ -544,7 +547,8 @@ def _keepalive_payload() -> dict[str, object]:
 @protected_router.get("/config/keepalive")
 async def get_keepalive_config() -> dict[str, object]:
     """获取出站保活设置（URL / 间隔 / 私网许可）与服务运行态。"""
-    return _keepalive_payload()
+    stored = await asyncio.to_thread(get_keepalive_settings, include_revision=True)
+    return _keepalive_payload(stored)
 
 
 @protected_router.put("/config/keepalive")
@@ -557,6 +561,7 @@ async def update_keepalive_config(
     allow_private，否则 400 拒绝——保活任务可被劫持会话用于内网探测）。
     """
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        KeepaliveConfigChanged,
         update_keepalive_settings,
     )
     from aistudio_api.infrastructure.outbound_keepalive import (
@@ -577,12 +582,18 @@ async def update_keepalive_config(
             detail="保活 URL 必须是包含主机名的合法 http(s) 地址",
         )
     # 同 create_api_key：config.yaml 持久化全套同步 I/O 下放线程池。
-    await asyncio.to_thread(
-        update_keepalive_settings,
-        url=url,
-        interval=req.interval,
-        allow_private=req.allow_private,
-    )
+    try:
+        saved = await asyncio.to_thread(
+            update_keepalive_settings,
+            url=url,
+            interval=req.interval,
+            allow_private=req.allow_private,
+            base_revision=req.base_revision,
+        )
+    except KeepaliveConfigChanged as exc:
+        raise HTTPException(
+            409, "保活配置已变化，未写入；请先读取最新保活配置"
+        ) from exc
     # 运行时覆盖 > 环境变量：面板保存立即生效（含覆盖环境变量注入值），
     # 重启后回退环境变量/配置文件。之后按新配置重启保活任务（URL 清空
     # 时即为停止）。
@@ -598,7 +609,9 @@ async def update_keepalive_config(
         req.interval,
         req.allow_private,
     )
-    return _keepalive_payload()
+    if req.base_revision is not None:
+        return _keepalive_payload(saved)
+    return await get_keepalive_config()
 
 
 def _normalize_key_entries(raw: object) -> list[dict[str, str]]:

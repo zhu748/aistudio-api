@@ -129,11 +129,14 @@ _OPTIONS_SCHEMA_DDL = (
 # Bound the exclusion probe: on dense stores the original predicate can
 # use the much smaller finished-order index. IS NULL preserves != semantics
 # on pre-existing nullable tables (our schema rules it out).
+# Single-value ANALYZE stats can turn equality into a scan on older SQLite.
+# The closed range also permits a seek; keep equality for partial or unordered indexes.
 _UNFILTERED_COUNT = (
     "SELECT CASE WHEN n < 129 THEN (SELECT COUNT(*) FROM requests) - n "
     "ELSE (SELECT COUNT(*) FROM requests WHERE result != 'running') END "
     "FROM (SELECT COUNT(*) AS n FROM "
     "(SELECT 1 FROM requests WHERE result = 'running' "
+    "AND result BETWEEN 'running' AND 'running' "
     "UNION ALL SELECT 1 FROM requests WHERE result IS NULL LIMIT 129))"
 )
 _SUMMARY_JSON_KEYS = (*REQUEST_SUMMARY_FIELDS, "elapsed_ms", "total_tokens")

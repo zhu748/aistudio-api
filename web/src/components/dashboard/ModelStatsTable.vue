@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import type { ModelStatItem } from '@/types/stats.ts'
 import { Search, ArrowUpRight, ChevronDown } from 'lucide-vue-next'
+import { formatMsAsSeconds, formatPercent } from './metricFormat.ts'
 
 const props = defineProps<{ stats: Record<string, ModelStatItem>; since?: number; until?: number }>()
 const search = ref('')
@@ -19,9 +20,6 @@ const rows = computed(() =>
           : b.requests - a.requests,
     ),
 )
-function seconds(value?: number | null) {
-  return value == null ? '—' : `${(value / 1000).toFixed(2)}s`
-}
 function requestLink(model: string, failed = false) {
   return {
     path: '/requests',
@@ -125,7 +123,7 @@ function requestLink(model: string, failed = false) {
                   {{ row.requests.toLocaleString() }}
                 </router-link>
                 <div class="text-xs text-slate-500 mt-1">
-                  {{ row.success_rate == null ? '—' : `${row.success_rate.toFixed(1)}%` }}
+                  {{ formatPercent(row.success_rate) }}
                 </div>
               </td>
               <td class="p-3 text-right">
@@ -143,14 +141,14 @@ function requestLink(model: string, failed = false) {
               <td class="p-3 text-right tabular-nums">
                 {{ row.attempts || 0 }}
                 <div class="text-xs text-slate-500 mt-1">
-                  {{ row.retry_rate == null ? '—' : `${row.retry_rate.toFixed(1)}%` }}
+                  {{ formatPercent(row.retry_rate) }}
                 </div>
               </td>
               <td class="p-3 text-right tabular-nums">
-                {{ seconds(row.first_byte_p50_ms) }}
+                {{ formatMsAsSeconds(row.first_byte_p50_ms) }}
               </td>
               <td class="p-3 text-right tabular-nums">
-                {{ seconds(row.latency_p95_ms) }}
+                {{ formatMsAsSeconds(row.latency_p95_ms) }}
               </td>
               <td class="p-4 text-right tabular-nums">
                 {{ row.total_tokens.toLocaleString() }}
@@ -162,7 +160,7 @@ function requestLink(model: string, failed = false) {
                 class="bg-slate-50 px-6 py-4"
               >
                 <div class="flex flex-wrap gap-x-6 gap-y-3 text-xs text-slate-600">
-                  <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ seconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ seconds(row.first_byte_p95_ms) }}</span><router-link
+                  <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ formatMsAsSeconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ formatMsAsSeconds(row.first_byte_p95_ms) }}</span><router-link
                     :to="requestLink(row.name)"
                     class="inline-flex items-center gap-1 text-brand-700"
                   >
@@ -224,10 +222,10 @@ function requestLink(model: string, failed = false) {
                           {{ account.requests }}
                         </td>
                         <td class="p-3 text-right">
-                          {{ account.success_rate == null ? '—' : `${account.success_rate.toFixed(1)}%` }}
+                          {{ formatPercent(account.success_rate) }}
                         </td>
                         <td class="p-3 text-right">
-                          {{ seconds(account.latency_p95_ms) }}
+                          {{ formatMsAsSeconds(account.latency_p95_ms) }}
                         </td>
                         <td class="p-3 text-right">
                           {{ account.total_tokens.toLocaleString() }}
