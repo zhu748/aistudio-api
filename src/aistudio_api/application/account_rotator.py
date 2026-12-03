@@ -137,6 +137,21 @@ def normalize_model_key(model: str | None) -> str | None:
     return normalize_model_name(model)
 
 
+# Parse persisted stats through text: True is not 1, and 3.0 is not an integer counter.
+def _as_int(v: object) -> int:
+    try:
+        return int(str(v)) if v is not None else 0
+    except (ValueError, TypeError):
+        return 0
+
+
+def _as_float(v: object) -> float:
+    try:
+        return float(str(v)) if v is not None else 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+
 @dataclass(slots=True)
 class AccountModelDailyStats:
     """单账号在特定模型当天的统计数据。"""
@@ -171,18 +186,6 @@ class AccountModelDailyStats:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> AccountModelDailyStats:
-        def _as_int(v: object) -> int:
-            try:
-                return int(str(v)) if v is not None else 0
-            except (ValueError, TypeError):
-                return 0
-
-        def _as_float(v: object) -> float:
-            try:
-                return float(str(v)) if v is not None else 0.0
-            except (ValueError, TypeError):
-                return 0.0
-
         return cls(
             requests=_as_int(data.get("requests")),
             success=_as_int(data.get("success")),
@@ -468,18 +471,6 @@ class AccountStats:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> AccountStats:
-        def _as_int(v: object) -> int:
-            try:
-                return int(str(v)) if v is not None else 0
-            except (ValueError, TypeError):
-                return 0
-
-        def _as_float(v: object) -> float:
-            try:
-                return float(str(v)) if v is not None else 0.0
-            except (ValueError, TypeError):
-                return 0.0
-
         raw_daily = data.get("daily_models")
         daily_models: dict[str, AccountModelDailyStats] = {}
         if isinstance(raw_daily, dict):

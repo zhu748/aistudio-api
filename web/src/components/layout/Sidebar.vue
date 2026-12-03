@@ -48,13 +48,8 @@ function copyEndpoint(item: { id: string; label: string; copyPath: string }) {
 }
 
 const accountCountBadge = computed(() => {
-  const total = accountsStore.accountRows.length
-  if (!total) return ''
-  const ready = accountsStore.accountRows.filter(
-    (a) =>
-      a.enabled !== false && a.is_available !== false && a.availability !== 'partial' && !a.session_expired,
-  ).length
-  return `${ready}/${total}`
+  const total = accountsStore.poolHealth.all
+  return total ? `${accountsStore.sidebarReady}/${total}` : ''
 })
 
 const navItems = computed(() => [

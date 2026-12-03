@@ -13,7 +13,7 @@ import type {
 } from '@/types'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
-import { countAccountHealth } from '@/utils/accountHealth.ts'
+import { summarizeAccountPool, type AccountPoolSummary } from '@/utils/accountHealth.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 
 export const useAccountsStore = defineStore('accounts', () => {
@@ -98,7 +98,11 @@ export const useAccountsStore = defineStore('accounts', () => {
     return rows
   })
 
-  const poolHealth = computed(() => countAccountHealth(accountRows.value))
+  const summary = computed<AccountPoolSummary>((previous) =>
+    summarizeAccountPool(accounts.value, rotationAccounts.value, previous),
+  )
+  const poolHealth = computed(() => summary.value.counts)
+  const sidebarReady = computed(() => summary.value.sidebarReady)
 
   // 请求代次：轮询与操作后的 fetchAll 可能乱序返回，只让最新一次写状态。
   const fetchLatest = useLatest()
@@ -367,6 +371,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     rotationAccounts,
     accountRows,
     poolHealth,
+    sidebarReady,
     loading,
     activatingId,
     importing,

@@ -15,8 +15,55 @@ export function accountHealth(account: HealthFields): AccountHealthStatus {
   return 'ready'
 }
 
+function emptyCounts(all: number) {
+  return { all, ready: 0, limited: 0, verification: 0, expired: 0, disabled: 0 }
+}
+
 export function countAccountHealth(accounts: readonly HealthFields[]) {
-  const counts = { all: accounts.length, ready: 0, limited: 0, verification: 0, expired: 0, disabled: 0 }
+  const counts = emptyCounts(accounts.length)
   for (const account of accounts) counts[accountHealth(account)] += 1
   return counts
+}
+
+export interface AccountPoolSummary {
+  counts: ReturnType<typeof emptyCounts>
+  sidebarReady: number
+}
+
+type Source = Partial<HealthFields>
+
+function ownsField(source: Source | undefined, key: keyof HealthFields): source is Source {
+  // 展开运算符只取自有可枚举字段；in 让 Vue 也能追踪尚未出现的字段。
+  return source != null && typeof source === 'object' && key in source &&
+    Object.prototype.propertyIsEnumerable.call(source, key)
+}
+
+function field<K extends keyof HealthFields>(account: Source, rotation: Source | undefined, key: K) {
+  return ownsField(rotation, key) ? rotation[key] : ownsField(account, key) ? account[key] : undefined
+}
+
+/** 列表决定成员与顺序，调度快照可覆盖健康字段；汇总不构建详情行，也不读取模型配额。 */
+export function summarizeAccountPool(
+  accounts: readonly (Source & { id: string })[], rotations: Readonly<Record<string, Source>>,
+  previous?: AccountPoolSummary,
+): AccountPoolSummary {
+  const counts = emptyCounts(accounts.length)
+  // 循环复用四个标量，不复制每个账号的详情行或配额。
+  const scheduling: HealthFields = { enabled: true, verification_required: false }
+  let sidebarReady = 0
+  for (const account of accounts) {
+    const rotation = rotations[account.id]
+    scheduling.enabled = field(account, rotation, 'enabled') !== false
+    scheduling.session_expired = field(account, rotation, 'session_expired')
+    scheduling.availability = field(account, rotation, 'availability')
+    scheduling.is_available = field(account, rotation, 'is_available')
+    const status = accountHealth(scheduling)
+    // 侧栏徽标只反映四项调度状态；面板中待验证优先于这些状态。
+    if (status === 'ready') sidebarReady++
+    counts[field(account, rotation, 'verification_required') ? 'verification' : status]++
+  }
+  if (previous && (Object.keys(counts) as (keyof typeof counts)[]).every(k => previous.counts[k] === counts[k])) {
+    return previous.sidebarReady === sidebarReady ? previous : { counts: previous.counts, sidebarReady }
+  }
+  return { counts, sidebarReady }
 }

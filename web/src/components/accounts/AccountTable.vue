@@ -219,7 +219,7 @@ const filteredAccounts = computed<AccountWithStats[]>(() => {
     const inAuthUser = `u/${acc.auth_user}`.toLowerCase().includes(kw) || acc.auth_user === kw
     const inTier = (acc.tier || 'free').toLowerCase().includes(kw)
     const inVerify = Boolean(acc.verification_required && ('待验证'.includes(kw) || 'verify'.includes(kw)))
-    return inName || inEmail || inId || inAuthUser || inTier || inVerify
+    return inName || inEmail || inId || inAuthUser || inTier || inVerify || (acc.notes || '').toLowerCase().includes(kw)
   })
 })
 

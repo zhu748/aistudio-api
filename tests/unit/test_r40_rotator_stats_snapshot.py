@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from typing import cast
 from unittest.mock import Mock
 
+import pytest
+
 from aistudio_api.application import account_rotator
 from aistudio_api.application.account_rotator import (
     AccountModelDailyStats,
@@ -14,6 +16,23 @@ from aistudio_api.application.account_rotator import (
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.account.account_store import AccountMeta, AccountStore
 from aistudio_api.infrastructure.utils.common import atomic_write_json
+
+
+@pytest.mark.parametrize(
+    ("raw", "count", "stamp"),
+    [(True, 0, 0.0), (3.0, 0, 3.0), ("1e2", 0, 100.0), (" +007 ", 7, 7.0)],
+)
+def test_account_and_daily_model_restore_textual_numbers(raw, count, stamp):
+    account = account_rotator.AccountStats.from_dict(
+        {
+            "total_requests": raw,
+            "last_used": raw,
+            "daily_models": {"m": {"requests": raw, "last_used": raw}},
+        }
+    )
+    model = account.daily_models["m"]
+    assert account.total_requests == model.requests == count
+    assert account.last_used == model.last_used == stamp
 
 
 def test_scalar_snapshot_uses_declared_order_without_recursive_copy(monkeypatch):
