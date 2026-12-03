@@ -97,6 +97,10 @@ class RequestHistoryExport:
     total: int
 
 
+class HistoryExportStopped(Exception):
+    """The owner no longer needs this download."""
+
+
 _EXPORT_PAGE_SIZE = 5000
 _SPARSE_EXPORT_LIMIT = 96
 _HISTORY_ORDER = " ORDER BY started_at DESC, request_id DESC"
@@ -546,18 +550,33 @@ class RequestHistory:
         }
 
     def export(
-        self, filters: RequestHistoryFilters, items_only: bool
+        self,
+        filters: RequestHistoryFilters,
+        items_only: bool,
+        stop: threading.Event | None = None,
     ) -> RequestHistoryExport:
         """Create a bounded download, closing the SQLite snapshot before sending it."""
+        if stop is not None and stop.is_set():
+            raise HistoryExportStopped
         clauses, params = filters.conditions()
         where = " WHERE " + " AND ".join(clauses)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         output = tempfile.TemporaryFile(mode="w+b", dir=self.path.parent)  # noqa: SIM115
+        interrupted = False
         try:
             output.write(b"[" if items_only else b'{"items":[')
             count = 0
             capped = False
             with self._connect() as connection:
+                if stop is not None:
+                    # An unproductive SELECT or post-cap COUNT may spend a long
+                    # time inside SQLite without returning control to Python.
+                    def interrupt_if_stopped() -> bool:
+                        nonlocal interrupted
+                        interrupted = stop.is_set()
+                        return interrupted
+
+                    connection.set_progress_handler(interrupt_if_stopped, 8192)
                 connection.execute("BEGIN DEFERRED")
                 with contextlib.closing(connection.cursor()) as cursor:
                     rowids = _sparse_export_rowids(cursor, filters, clauses, params)
@@ -576,6 +595,8 @@ class RequestHistory:
                             for rid in rowids
                         )
                     for (raw,) in rows:
+                        if stop is not None and stop.is_set():
+                            raise HistoryExportStopped
                         encoded = json.dumps(
                             json.loads(raw),
                             ensure_ascii=False,
@@ -610,8 +631,14 @@ class RequestHistory:
             size = output.tell()
             output.seek(0)
             return RequestHistoryExport(output, size, count, total)
-        except BaseException:
+        except BaseException as exc:
             output.close()
+            if (
+                interrupted
+                and isinstance(exc, sqlite3.OperationalError)
+                and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+            ):
+                raise HistoryExportStopped from exc
             raise
 
     def get(self, request_id: str) -> dict[str, object] | None:

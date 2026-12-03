@@ -2,6 +2,7 @@
 import { onMounted, ref, watch } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import { operationsApi } from '@/api/operations.ts'
+import { useLoggingDraft } from './useLoggingDraft.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig } from '@/types/system.ts'
 import Button from '@/components/ui/Button.vue'
@@ -32,26 +33,15 @@ const emit = defineEmits<{
 
 const toast = useToastStore()
 
-const logLevel = ref(props.initialConfig.log_level || 'INFO')
-const dumpRequests = ref(Boolean(props.initialConfig.dump_requests))
-const dumpToFile = ref(Boolean(props.initialConfig.dump_to_file))
-const dumpDir = ref(props.initialConfig.dump_dir || 'dumps')
-const debugEnvActive = ref(Boolean(props.initialConfig.debug_env_active))
-const snapshotKeep = ref(String(props.initialConfig.upstream_snapshot_keep ?? 10))
+const draft = useLoggingDraft(props.initialConfig)
+const { form, debugEnvActive } = draft
 const snapshotStats = ref<{ success: number; error: number; bytes: number } | null>(null)
 const snapshotClearing = ref('')
 const saving = ref(false)
 
 watch(
   () => props.initialConfig,
-  (cfg) => {
-    logLevel.value = cfg.log_level || 'INFO'
-    dumpRequests.value = Boolean(cfg.dump_requests)
-    dumpToFile.value = Boolean(cfg.dump_to_file)
-    dumpDir.value = cfg.dump_dir || 'dumps'
-    debugEnvActive.value = Boolean(cfg.debug_env_active)
-    snapshotKeep.value = String(cfg.upstream_snapshot_keep ?? 10)
-  },
+  (cfg) => draft.receive(cfg),
   { deep: true },
 )
 
@@ -75,26 +65,19 @@ const logLevels = [
 ]
 
 async function handleSave() {
+  if (saving.value) return
+  const keep = Number.parseInt(form.value.upstream_snapshot_keep, 10)
+  if (Number.isNaN(keep) || keep < 0 || keep > 1000) {
+    toast.error('上游快照保留条数必须是 0-1000 之间的整数')
+    return
+  }
   saving.value = true
   try {
-    const keep = Number.parseInt(snapshotKeep.value, 10)
-    if (Number.isNaN(keep) || keep < 0 || keep > 1000) {
-      toast.error('上游快照保留条数必须是 0-1000 之间的整数')
-      return
-    }
     const res = await systemApi.updateLoggingConfig({
-      level: logLevel.value,
-      dump_requests: dumpRequests.value,
-      dump_to_file: dumpToFile.value,
-      dump_dir: dumpDir.value,
+      ...draft.beginSave(),
       upstream_snapshot_keep: keep,
     })
-    logLevel.value = res.log_level
-    dumpRequests.value = res.dump_requests
-    dumpToFile.value = res.dump_to_file
-    dumpDir.value = res.dump_dir
-    debugEnvActive.value = res.debug_env_active
-    snapshotKeep.value = String(res.upstream_snapshot_keep)
+    draft.receive(res, true)
     toast.success('日志与转储配置已更新')
     emit('saved')
     void loadSnapshotStats()
@@ -102,6 +85,7 @@ async function handleSave() {
     const msg = errorMessage(err, '保存配置失败')
     toast.error(msg)
   } finally {
+    draft.endSave()
     saving.value = false
   }
 }
@@ -179,10 +163,10 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
           <span>全局日志等级</span>
         </div>
         <ConfigSelect
-          :model-value="logLevel"
+          :model-value="form.level"
           label="日志输出级别"
           :options="logLevels"
-          @update:model-value="logLevel = String($event || 'INFO')"
+          @update:model-value="draft.edit('level', String($event || 'INFO'))"
         />
       </div>
 
@@ -193,10 +177,10 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
           <span>实时终端调试</span>
         </div>
         <ConfigSwitch
-          :model-value="dumpRequests"
+          :model-value="form.dump_requests"
           label="控制台报文转储"
           description="在终端打印脱敏后的客户端请求与响应摘要；不保存原文"
-          @update:model-value="dumpRequests = $event"
+          @update:model-value="draft.edit('dump_requests', $event)"
         />
       </div>
 
@@ -207,10 +191,10 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
           <span>报文持久化落盘</span>
         </div>
         <ConfigSwitch
-          :model-value="dumpToFile"
+          :model-value="form.dump_to_file"
           label="保存客户端原始请求"
           description="原样保存酒馆等客户端的请求正文、未知字段及格式；请求头和查询串中的凭据打码，正文不脱敏"
-          @update:model-value="dumpToFile = $event"
+          @update:model-value="draft.edit('dump_to_file', $event)"
         />
       </div>
 
@@ -221,10 +205,10 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
           <span>转储文件存储目录</span>
         </div>
         <ConfigInput
-          :model-value="dumpDir"
+          :model-value="form.dump_dir"
           label="相对或绝对目录路径"
           placeholder="dumps"
-          @update:model-value="dumpDir = String($event || 'dumps')"
+          @update:model-value="draft.edit('dump_dir', String($event || 'dumps'))"
         />
       </div>
     </div>
@@ -259,12 +243,12 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
       </div>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <ConfigInput
-          :model-value="snapshotKeep"
+          :model-value="form.upstream_snapshot_keep"
           type="number"
           label="成功快照保留条数（随保存日志配置生效）"
           placeholder="10"
           description="0 = 不采集成功快照；错误快照不受此限制"
-          @update:model-value="snapshotKeep = String($event ?? '10')"
+          @update:model-value="draft.edit('upstream_snapshot_keep', String($event ?? '10'))"
         />
         <div class="text-[11px] text-slate-400 leading-relaxed self-end">
           <template v-if="snapshotStats">

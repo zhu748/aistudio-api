@@ -7,16 +7,19 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Iterator
+from contextlib import ExitStack, suppress
 from functools import partial
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import anyio
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from aistudio_api.api.responses import ReportResponse
@@ -29,6 +32,7 @@ from aistudio_api.infrastructure.request_context import (
     active_requests,
 )
 from aistudio_api.infrastructure.request_history import (
+    HistoryExportStopped,
     RequestHistoryFilters,
     request_history,
 )
@@ -38,6 +42,7 @@ from aistudio_api.infrastructure.utils.client_dump import (
     preview_client_body,
     split_client_dump,
 )
+from aistudio_api.infrastructure.utils.common import drain_finalizer
 from aistudio_api.infrastructure.utils.log_files import read_log_history
 from aistudio_api.infrastructure.utils.logger import _mask_json_value, get_dump_dir
 from aistudio_api.infrastructure.utils.redaction import redact_text
@@ -110,23 +115,76 @@ class _HistoryExportResponse(Response):
                 headers={"Retry-After": "1", "Cache-Control": "no-store"},
             )(scope, receive, send)
             return
-        try:
-            export = await anyio.to_thread.run_sync(
-                request_history().export, self.filters, self.items_only
+        with ExitStack() as cleanup:
+            cleanup.callback(_history_export_slot.release)
+            stop = threading.Event()
+            worker = asyncio.create_task(
+                anyio.to_thread.run_sync(
+                    request_history().export, self.filters, self.items_only, stop
+                )
             )
-            with export.file as output:
-                await StreamingResponse(
-                    iter(lambda: output.read(64 * 1024), b""),
-                    media_type=self.media_type,
-                    headers={
-                        "Content-Length": str(export.size),
-                        "Cache-Control": "no-store",
-                        "X-AIStudio-Export-Count": str(export.count),
-                        "X-AIStudio-Export-Total": str(export.total),
-                    },
-                )(scope, receive, send)
-        finally:
-            _history_export_slot.release()
+            tasks: list[asyncio.Task[Any]] = [worker]
+            peer = None
+            if _bodyless_history_download(scope):
+                peer = asyncio.create_task(_wait_for_history_disconnect(receive))
+                tasks.append(peer)
+            try:
+                finished, _ = await asyncio.wait(
+                    tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                # The worker may still be writing or may already own a finished
+                # spool. Join it even on repeated host cancellation, then close
+                # the spool before returning the slot.
+                stop.set()
+                if peer is not None:
+                    peer.cancel()
+                cancelled = await drain_finalizer(
+                    asyncio.gather(*tasks, return_exceptions=True)
+                )
+                if not worker.cancelled() and worker.exception() is None:
+                    cleanup.callback(worker.result().file.close)
+                if cancelled:
+                    raise cancelled
+
+            if peer is not None and (peer in finished or not peer.cancelled()):
+                peer.result()  # A broken receive is not a reported disconnect.
+                with suppress(HistoryExportStopped):
+                    worker.result()  # Preserve unrelated reader/spool errors.
+                raise ClientDisconnect
+
+            # Starlette's streaming response now owns receive; no rival listener.
+            export = worker.result()
+            await StreamingResponse(
+                iter(lambda: export.file.read(64 * 1024), b""),
+                media_type=self.media_type,
+                headers={
+                    "Content-Length": str(export.size),
+                    "Cache-Control": "no-store",
+                    "X-AIStudio-Export-Count": str(export.count),
+                    "X-AIStudio-Export-Total": str(export.total),
+                },
+            )(scope, receive, send)
+
+
+def _bodyless_history_download(scope: Scope) -> bool:
+    # Receiving early can solicit 100 Continue or drain an upload. Leave such
+    # requests to StreamingResponse. HTTP/2+ can carry DATA without a length.
+    empty = False
+    for name, value in scope.get("headers", ()):
+        name = name.lower()
+        if name in (b"expect", b"transfer-encoding"):
+            return False
+        if name == b"content-length":
+            if value.strip() != b"0":
+                return False
+            empty = True
+    return empty or scope.get("http_version") in ("1.0", "1.1")
+
+
+async def _wait_for_history_disconnect(receive: Receive) -> None:
+    while (await receive())["type"] != "http.disconnect":
+        pass
 
 
 @router.get("/requests/export", response_class=JSONResponse)

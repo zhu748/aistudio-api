@@ -1,6 +1,6 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
-import type { ModelDailyDetail } from '@/types/rotation.ts'
 import { formatDate } from '@/utils/format.ts'
 import { Flame, RotateCcw, Brain, Database } from 'lucide-vue-next'
 
@@ -12,10 +12,14 @@ const emit = defineEmits<{
   clearModel: [model: string]
 }>()
 
-function getModelDetail(modelKey: string): ModelDailyDetail | null {
+const modelRows = computed(() => {
   const today = props.account.today_models || {}
-  return today[modelKey] || null
-}
+  return Object.entries(props.account.model_requests || {}).map(([modelKey, reqCount]) => ({
+    modelKey,
+    reqCount,
+    detail: today[modelKey] || null,
+  }))
+})
 </script>
 
 <template>
@@ -31,21 +35,21 @@ function getModelDetail(modelKey: string): ModelDailyDetail | null {
     </div>
 
     <div
-      v-if="account.model_requests && Object.keys(account.model_requests).length"
+      v-if="modelRows.length"
       class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-0.5"
     >
       <div
-        v-for="(reqCount, modelKey) in account.model_requests"
-        :key="String(modelKey)"
+        v-for="{ modelKey, reqCount, detail } in modelRows"
+        :key="modelKey"
         class="p-2.5 bg-white rounded-lg border border-slate-200/90 flex flex-col justify-between text-xs shadow-2xs gap-1.5 tabular-nums"
       >
         <div>
           <div class="flex items-center justify-between gap-1 font-mono">
             <span
               class="font-semibold text-slate-900 truncate text-[11px]"
-              :title="String(modelKey)"
+              :title="modelKey"
             >
-              {{ String(modelKey).replace(/^models\//, '') }}
+              {{ modelKey.replace(/^models\//, '') }}
             </span>
             <div class="shrink-0 flex items-center gap-1">
               <span
@@ -54,26 +58,26 @@ function getModelDetail(modelKey: string): ModelDailyDetail | null {
                 :class="account.verification_required ? 'text-orange-700 font-medium' : 'text-slate-500'"
               >{{ account.verification_required ? '待验证' : account.enabled === false ? '已停用' : '凭据失效' }}</span>
               <button
-                v-else-if="account.model_cooldowns && account.model_cooldowns[String(modelKey)]"
+                v-else-if="account.model_cooldowns && account.model_cooldowns[modelKey]"
                 type="button"
                 class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 cursor-pointer flex items-center gap-0.5"
                 title="点击重置该模型锁定"
-                @click="emit('clearModel', String(modelKey))"
+                @click="emit('clearModel', modelKey)"
               >
                 <RotateCcw class="w-2.5 h-2.5" />
-                <span>429 ({{ account.model_cooldowns[String(modelKey)] }}s)</span>
+                <span>429 ({{ account.model_cooldowns[modelKey] }}s)</span>
               </button>
               <span
-                v-else-if="account.model_drip_mode && account.model_drip_mode[String(modelKey)]"
+                v-else-if="account.model_drip_mode && account.model_drip_mode[modelKey]"
                 class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-50 text-sky-700 border border-sky-200"
               >
                 滴灌
               </span>
               <span
-                v-else-if="account.model_rate_limited && account.model_rate_limited[String(modelKey)]"
+                v-else-if="account.model_rate_limited && account.model_rate_limited[modelKey]"
                 class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200"
               >
-                429: {{ account.model_rate_limited[String(modelKey)] }}
+                429: {{ account.model_rate_limited[modelKey] }}
               </span>
               <span
                 v-else
@@ -86,26 +90,26 @@ function getModelDetail(modelKey: string): ModelDailyDetail | null {
 
           <!-- Usage & Quota Progress Bar -->
           <div
-            v-if="getModelDetail(String(modelKey))"
+            v-if="detail"
             class="mt-2 space-y-1 font-mono text-[10px]"
           >
             <div class="flex justify-between text-slate-500">
               <span>调度调用 <strong class="text-slate-800">{{ reqCount }}</strong> / 参考
-                {{ getModelDetail(String(modelKey))!.configured_quota }}</span>
-              <span>{{ Math.round(getModelDetail(String(modelKey))!.quota_used_percent) }}%</span>
+                {{ detail.configured_quota }}</span>
+              <span>{{ Math.round(detail.quota_used_percent) }}%</span>
             </div>
             <div class="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
               <div
                 class="h-1.5 rounded-full transition-all duration-300"
                 :class="[
-                  getModelDetail(String(modelKey))!.quota_used_percent >= 100
+                  detail.quota_used_percent >= 100
                     ? 'bg-amber-500'
-                    : getModelDetail(String(modelKey))!.quota_used_percent >= 80
+                    : detail.quota_used_percent >= 80
                       ? 'bg-amber-400'
                       : 'bg-brand-500',
                 ]"
                 :style="{
-                  width: `${Math.min(100, Math.round(getModelDetail(String(modelKey))!.quota_used_percent))}%`,
+                  width: `${Math.min(100, Math.round(detail.quota_used_percent))}%`,
                 }"
               />
             </div>
@@ -119,11 +123,11 @@ function getModelDetail(modelKey: string): ModelDailyDetail | null {
         </div>
 
         <div
-          v-if="getModelDetail(String(modelKey))"
+          v-if="detail"
           class="text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1"
         >
-          <span>成功 {{ getModelDetail(String(modelKey))!.success }}</span><span>今日 429 {{ getModelDetail(String(modelKey))!.rate_limited }}</span><span>错误 {{ getModelDetail(String(modelKey))!.errors }}</span><router-link
-            :to="{ path: '/requests', query: { model: String(modelKey), account_id: account.id } }"
+          <span>成功 {{ detail.success }}</span><span>今日 429 {{ detail.rate_limited }}</span><span>错误 {{ detail.errors }}</span><router-link
+            :to="{ path: '/requests', query: { model: modelKey, account_id: account.id } }"
             class="text-brand-700 hover:underline"
           >
             请求记录 ↗
@@ -131,28 +135,24 @@ function getModelDetail(modelKey: string): ModelDailyDetail | null {
         </div>
         <!-- Token breakdown pills if available -->
         <div
-          v-if="
-            getModelDetail(String(modelKey)) &&
-              (getModelDetail(String(modelKey))!.reasoning_tokens > 0 ||
-                getModelDetail(String(modelKey))!.cached_tokens > 0)
-          "
+          v-if="detail && (detail.reasoning_tokens > 0 || detail.cached_tokens > 0)"
           class="pt-1.5 border-t border-slate-100 flex items-center gap-1.5 flex-wrap font-mono text-[10px]"
         >
           <span
-            v-if="getModelDetail(String(modelKey))!.reasoning_tokens > 0"
+            v-if="detail.reasoning_tokens > 0"
             class="inline-flex items-center gap-0.5 text-brand-700 bg-brand-50 px-1.5 py-0.5 rounded border border-brand-200/50"
             title="思考推理 Token"
           >
             <Brain class="w-2.5 h-2.5" />
-            <span>{{ getModelDetail(String(modelKey))!.reasoning_tokens.toLocaleString() }}</span>
+            <span>{{ detail.reasoning_tokens.toLocaleString() }}</span>
           </span>
           <span
-            v-if="getModelDetail(String(modelKey))!.cached_tokens > 0"
+            v-if="detail.cached_tokens > 0"
             class="inline-flex items-center gap-0.5 text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200/50"
             title="命中缓存 Token"
           >
             <Database class="w-2.5 h-2.5" />
-            <span>{{ getModelDetail(String(modelKey))!.cached_tokens.toLocaleString() }}</span>
+            <span>{{ detail.cached_tokens.toLocaleString() }}</span>
           </span>
         </div>
       </div>

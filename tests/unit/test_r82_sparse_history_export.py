@@ -35,8 +35,23 @@ def _trace(store, monkeypatch, callback):
     def connect():
         with original() as connection:
             connection.set_trace_callback(callback)
-            connection.set_progress_handler(lambda: ticks.append(1) or 0, 100)
-            yield connection
+
+            class MeteredReader:
+                def __getattr__(self, name):
+                    return getattr(connection, name)
+
+                def set_progress_handler(self, callback, _interval):
+                    # SQLite has just one progress callback per connection. Keep
+                    # counting VM work at this test's finer resolution.
+                    def step():
+                        ticks.append(1)
+                        return callback()
+
+                    connection.set_progress_handler(step, 100)
+
+            reader = MeteredReader()
+            reader.set_progress_handler(lambda: False, 100)
+            yield reader
 
     monkeypatch.setattr(store, "_connect", connect)
     return ticks
