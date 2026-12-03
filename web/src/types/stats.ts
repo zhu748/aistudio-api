@@ -17,17 +17,8 @@ export interface AccountBreakdownItem {
   cooldown_remaining: number
 }
 
-export interface ModelStatItem {
+export interface ModelStatItem extends StatsTotals {
   accounts?: (ModelStatItem & { account_id: string; name: string })[]
-  requests: number
-  success: number
-  rate_limited: number
-  errors: number
-  prompt_tokens: number
-  completion_tokens: number
-  reasoning_tokens?: number
-  cached_tokens?: number
-  total_tokens: number
   finish_reasons?: Record<string, number>
   last_used?: string | null
   account_breakdown?: AccountBreakdownItem[]

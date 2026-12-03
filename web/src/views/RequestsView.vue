@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Download, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
 import { operationsApi, type RequestSummary } from '@/api/operations.ts'
@@ -53,6 +53,7 @@ const pages = computed(() => Math.max(1, Math.ceil(total.value / 50)))
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
 const selectedTab = computed(() => (typeof route.query.tab === 'string' ? route.query.tab : ''))
 const latestLoad = useLatest()
+const latestOptions = useLatest()
 
 function localDate(timestamp: string) {
   const date = new Date(Number(timestamp) * 1000)
@@ -205,11 +206,13 @@ watch(
   { immediate: true },
 )
 async function loadOptions(): Promise<boolean> {
+  const isLatest = latestOptions.begin()
   try {
-    options.value = await operationsApi.options()
+    const response = await operationsApi.options()
+    if (isLatest()) options.value = response
     return true
   } catch {
-    toast.error('筛选选项加载失败，可继续输入 ID 查询')
+    if (isLatest()) toast.error('筛选选项加载失败，可继续输入 ID 查询')
     return false
   }
 }
@@ -222,6 +225,7 @@ async function refresh(): Promise<boolean> {
 onMounted(() => {
   void loadOptions()
 })
+onUnmounted(latestOptions.invalidate)
 usePolling(
   async () => {
     if (autoRefresh.value) await load()
