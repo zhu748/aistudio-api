@@ -7,6 +7,7 @@ interface Props {
   description?: string
   placeholder?: string
   type?: 'text' | 'number'
+  preserveNumberText?: boolean
   disabled?: boolean
   schemaKey?: string
 }
@@ -26,6 +27,11 @@ const emit = defineEmits<{
 function handleInput(e: Event) {
   const target = e.target as HTMLInputElement
   const raw = target.value
+  if (props.preserveNumberText && props.type === 'number') {
+    // Keep an unfinished native number (e.g. '1e') distinct from an intentional clear.
+    emit('update:modelValue', target.validity?.badInput ? '' : raw || null)
+    return
+  }
   if (raw === '') {
     emit('update:modelValue', null)
     return

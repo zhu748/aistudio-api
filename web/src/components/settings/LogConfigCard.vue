@@ -242,10 +242,11 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
         <ConfigInput
           :model-value="form.upstream_snapshot_keep"
           type="number"
+          preserve-number-text
           label="成功快照保留条数（随保存日志配置生效）"
           placeholder="10"
           description="0 = 不采集成功快照；错误快照不受此限制"
-          @update:model-value="draft.edit('upstream_snapshot_keep', String($event ?? '10'))"
+          @update:model-value="draft.editSnapshotKeep"
         />
         <div class="text-[11px] text-slate-400 leading-relaxed self-end">
           <template v-if="snapshotStats">

@@ -181,3 +181,38 @@ test('retention is validated only when edited, without losing drafts on validati
   d.edit('upstream_snapshot_keep', '1000')
   expect(d.beginSave()).toEqual({ level: 'WARNING', upstream_snapshot_keep: 1000 })
 })
+
+test('fractional or incomplete retention never saves, even when Number rounds to an integer', () => {
+  const d = useLoggingDraft(initial)
+  d.edit('level', 'WARNING')
+  for (const raw of [
+    '-0.1', '1.5', '1000.9', '0.0000001', '1e-999', '-1e-400', '2.0000000000000001',
+    '1000.00000000000001', '1001', '1e100000', '', '-', '+1', '1e', '17x', '0x11',
+  ]) {
+    d.editSnapshotKeep(raw)
+    expect(() => d.beginSave()).toThrow('0-1000')
+    d.endSave()
+    expect(d.form.value.upstream_snapshot_keep).toBe(raw)
+  }
+  d.editSnapshotKeep('1e2')
+  expect(d.beginSave()).toEqual({ level: 'WARNING', upstream_snapshot_keep: 100 })
+})
+
+test('exact retention equivalents stay clean, including during a save; clearing is explicit', () => {
+  const d = useLoggingDraft(initial)
+  for (const raw of ['17.0', '0017', '1700e-2', '.17e2']) {
+    d.editSnapshotKeep(raw)
+    expect(d.beginSave()).toBeUndefined()
+  }
+  d.editSnapshotKeep('1.000e3')
+  expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 1000 })
+  d.editSnapshotKeep('170e-1') // Later edit returns to the pre-save count.
+  d.receive({ ...initial, upstream_snapshot_keep: 1000 }, true)
+  d.endSave()
+  expect(d.form.value.upstream_snapshot_keep).toBe('17')
+  d.editSnapshotKeep('-0.00')
+  expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 0 })
+  d.endSave()
+  d.editSnapshotKeep(null) // Only a genuinely empty native input emits null.
+  expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 10 })
+})

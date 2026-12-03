@@ -17,6 +17,19 @@ type Form = ReturnType<typeof formValues>
 type Field = keyof Form
 type ServerField = Field | 'debug_env_active'
 
+// Check decimal digits before accepting a Number: both 1e-999 and
+// 2.0000000000000001 round to integers, but neither is a retention count.
+function parseSnapshotKeep(raw: string): number | undefined {
+  const match = /^-?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(raw)
+  if (!match) return
+  const [, whole, fraction = '', exponent = '0'] = match
+  const digits = whole + fraction
+  const point = Math.max(0, whole.length + Number(exponent))
+  if (!digits || /[1-9]/.test(digits.slice(point))) return
+  const keep = Number(raw)
+  if (Number.isInteger(keep) && keep >= 0 && keep <= 1000) return keep
+}
+
 export function useLoggingDraft(initial: LoggingConfig) {
   const accepted = shallowRef(formValues(initial))
   const local = shallowReactive<Partial<Form>>({})
@@ -32,6 +45,11 @@ export function useLoggingDraft(initial: LoggingConfig) {
     const base = (changedByRead ? local[key] : undefined) ?? accepted.value[key]
     if (value === base) delete target[key]
     else target[key] = value
+  }
+
+  function editSnapshotKeep(value: string | number | null) {
+    const text = String(value ?? 10) // An intentional clear restores the displayed default.
+    edit('upstream_snapshot_keep', String(parseSnapshotKeep(text) ?? text))
   }
 
   function receive(cfg: LoggingConfig, saved = false) {
@@ -68,8 +86,8 @@ export function useLoggingDraft(initial: LoggingConfig) {
     const { upstream_snapshot_keep, ...fields } = local
     const payload: UpdateLoggingConfigRequest = fields
     if (upstream_snapshot_keep !== undefined) {
-      const keep = Number.parseInt(upstream_snapshot_keep, 10)
-      if (Number.isNaN(keep) || keep < 0 || keep > 1000) {
+      const keep = parseSnapshotKeep(upstream_snapshot_keep)
+      if (keep === undefined) {
         throw new Error('上游快照保留条数必须是 0-1000 之间的整数')
       }
       payload.upstream_snapshot_keep = keep
@@ -88,5 +106,5 @@ export function useLoggingDraft(initial: LoggingConfig) {
     }
   }
 
-  return { form, debugEnvActive, edit, receive, beginSave, endSave }
+  return { form, debugEnvActive, edit, editSnapshotKeep, receive, beginSave, endSave }
 }
