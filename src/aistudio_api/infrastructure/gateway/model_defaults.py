@@ -551,7 +551,9 @@ def _model_supported_thinking_levels(model: str) -> list[int] | None:
     if not isinstance(raw_levels, list):
         return None
     return sorted(
-        int(x) for x in raw_levels if isinstance(x, (int, float)) and not isinstance(x, bool)
+        int(x)
+        for x in raw_levels
+        if isinstance(x, (int, float)) and not isinstance(x, bool)
     )
 
 
@@ -707,7 +709,7 @@ def update_model_thinking_levels(
             raw_models = {}
             raw_md["models"] = raw_models
 
-        for model, key, level, locked in normalized:
+        for _model, key, level, locked in normalized:
             entry_key = _existing_model_entry_key(raw_models, key)
             raw_entry = raw_models.get(entry_key)
             entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
@@ -735,7 +737,11 @@ def update_model_thinking_levels(
             if locked is not None:
                 raw_locks = entry.get("lock_generation_config_indexes")
                 locks = (
-                    [int(v) for v in raw_locks if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                    [
+                        int(v)
+                        for v in raw_locks
+                        if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    ]
                     if isinstance(raw_locks, (list, tuple))
                     else []
                 )

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -18,14 +20,17 @@ import yaml
 
 from aistudio_api.api.app import app
 from aistudio_api.config import settings
-from aistudio_api.infrastructure.gateway import model_defaults as md
-from aistudio_api.infrastructure.gateway import model_discovery as discovery
+from aistudio_api.infrastructure.gateway import (
+    model_defaults as md,
+    model_discovery as discovery,
+)
 from aistudio_api.infrastructure.gateway.model_defaults import (
     ThinkingLevelConfigError,
     get_model_thinking_level_overrides,
     resolve_model_thinking_level,
     update_model_thinking_levels,
 )
+from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel
 
 FLASH = "gemini-3.8-flash"  # 静态目录 thinkingLevels=[1,2,3]
 NEON = "gemini-4-neon"  # 静态目录 thinkingLevels=[1,2,3,6]
@@ -101,10 +106,13 @@ def test_resolved_level_merges_profile_then_override(tmp_path):
     config = _write_config(tmp_path)
     update_model_thinking_levels([{"model": NEON, "level": "xhigh"}], config)
     resolved = resolve_model_thinking_level(NEON, config_path=config)
-    assert resolved["level"].name == "EXTRA_HIGH"
+    assert resolved["level"] is ThinkingLevel.EXTRA_HIGH
     assert resolved["locked"] is False  # 档位覆盖不等于锁定
     # 未单独设置的模型沿用档案档位。
-    assert resolve_model_thinking_level(FLASH, config_path=config)["level"].name == "MEDIUM"
+    assert (
+        resolve_model_thinking_level(FLASH, config_path=config)["level"]
+        is ThinkingLevel.MEDIUM
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -123,13 +131,19 @@ def test_set_level_and_lock_preserves_other_keys(tmp_path):
         "lock_generation_config_indexes": [16],
     }
     # 既有条目的其他生成参数与锁定槽位原样保留，只增删 16。
-    update_model_thinking_levels([{"model": FLASH, "level": "LOW", "locked": True}], config)
+    update_model_thinking_levels(
+        [{"model": FLASH, "level": "LOW", "locked": True}], config
+    )
     assert _load(config)["model_defaults"]["models"][FLASH] == {
-        "generation_config_defaults": {"temperature": 0.3, "thinking_config": {"level": "LOW"}},
+        "generation_config_defaults": {
+            "temperature": 0.3,
+            "thinking_config": {"level": "LOW"},
+        },
         "lock_generation_config_indexes": [4, 16],
     }
     resolved = resolve_model_thinking_level(FLASH, config_path=config)
-    assert (resolved["level"].name, resolved["locked"]) == ("LOW", True)
+    assert resolved["level"] is ThinkingLevel.LOW
+    assert resolved["locked"] is True
 
 
 def test_locked_flag_absent_leaves_lock_list_untouched(tmp_path):
@@ -138,7 +152,10 @@ def test_locked_flag_absent_leaves_lock_list_untouched(tmp_path):
     assert NEON not in get_model_thinking_level_overrides(config) or (
         get_model_thinking_level_overrides(config)[NEON]["locked"] is None
     )
-    assert "lock_generation_config_indexes" not in _load(config)["model_defaults"]["models"][NEON]
+    assert (
+        "lock_generation_config_indexes"
+        not in _load(config)["model_defaults"]["models"][NEON]
+    )
 
 
 def test_clear_level_removes_override_but_keeps_rest(tmp_path):
@@ -169,7 +186,8 @@ def test_explicit_unlock_overrides_profile_lock(tmp_path):
         "lock_generation_config_indexes": []
     }
     resolved = resolve_model_thinking_level(NEON, config_path=config)
-    assert (resolved["level"].name, resolved["locked"]) == ("MEDIUM", False)
+    assert resolved["level"] is ThinkingLevel.MEDIUM
+    assert resolved["locked"] is False
 
 
 def test_lock_with_inherited_level_is_allowed(tmp_path):
@@ -177,7 +195,8 @@ def test_lock_with_inherited_level_is_allowed(tmp_path):
     # 不写档位只加锁 → 锁住的是档案档位。
     update_model_thinking_levels([{"model": NEON, "locked": True}], config)
     resolved = resolve_model_thinking_level(NEON, config_path=config)
-    assert (resolved["level"].name, resolved["locked"]) == ("MEDIUM", True)
+    assert resolved["level"] is ThinkingLevel.MEDIUM
+    assert resolved["locked"] is True
 
 
 def test_reuses_existing_key_ignoring_case_and_prefix(tmp_path):
@@ -231,7 +250,8 @@ def test_missing_model_id_is_rejected(tmp_path):
 def test_bad_entry_shape_is_rejected(tmp_path):
     config = _write_config(tmp_path)
     with pytest.raises(ThinkingLevelConfigError, match="非法的模型条目"):
-        update_model_thinking_levels(["gemini-4-neon"], config)
+        malformed = cast("Sequence[Mapping[str, object]]", ["gemini-4-neon"])
+        update_model_thinking_levels(malformed, config)
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +297,12 @@ async def test_panel_api_round_trip(tmp_path, monkeypatch):
         data = resp.json()
         assert data["ok"] is True
         neon = {item["id"]: item for item in data["models"]}[NEON]
-        assert (neon["level"], neon["locked"], neon["effectiveLevel"], neon["effectiveLocked"]) == (
+        assert (
+            neon["level"],
+            neon["locked"],
+            neon["effectiveLevel"],
+            neon["effectiveLocked"],
+        ) == (
             "EXTRA_HIGH",
             True,
             "EXTRA_HIGH",
@@ -342,7 +367,9 @@ def test_panel_write_feeds_request_builder(tmp_path, monkeypatch):
 
     config = _write_config(tmp_path)
     monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(config))
-    update_model_thinking_levels([{"model": NEON, "level": "low", "locked": True}], config)
+    update_model_thinking_levels(
+        [{"model": NEON, "level": "low", "locked": True}], config
+    )
 
     codec = AistudioWireCodec()
     request = codec.build_request(

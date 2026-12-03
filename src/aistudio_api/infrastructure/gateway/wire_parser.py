@@ -957,8 +957,7 @@ def _merge_audio_response_parts(parts: list[ResponsePart]) -> list[ResponsePart]
     不动这里，客户端仍会收到 N 个裸 PCM 片段。
     """
     if not any(
-        part.image is not None and _is_pcm_audio(part.image.mime)
-        for part in parts
+        part.image is not None and _is_pcm_audio(part.image.mime) for part in parts
     ):
         return parts
 
@@ -1033,11 +1032,11 @@ __all__ = [
     "ResponsePart",
     "merge_audio_images",
     "parse_chunk_usage",
-    "pcm_to_wav",
     "parse_response_chunk",
     "parse_response_part",
     "parse_text_output",
     "parse_usage_metadata",
+    "pcm_to_wav",
     "wire_file_id",
     "wire_size_estimate",
 ]

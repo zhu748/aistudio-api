@@ -406,9 +406,7 @@ class AistudioWireCodec:
         ):
             gc.thinking_config = browser_default_thinking_wire(model)
         if "thinking_config" not in locked_overrides:
-            gc.thinking_config = snap_thinking_wire_to_model(
-                model, gc.thinking_config
-            )
+            gc.thinking_config = snap_thinking_wire_to_model(model, gc.thinking_config)
         if gc.unknown_flag_13 is None and (
             GenerationConfigIndex.UNKNOWN_FLAG_13
             not in model_defaults.clear_generation_config_indexes

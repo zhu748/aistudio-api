@@ -466,9 +466,7 @@ def _thinking_levels_payload(
     items: list[dict[str, object]] = []
     seen: set[str] = set()
     for item in models:
-        model_id = str(item.get("id") or item.get("name") or "").removeprefix(
-            "models/"
-        )
+        model_id = str(item.get("id") or item.get("name") or "").removeprefix("models/")
         if not model_id:
             continue
         key = normalize_model_name(model_id)
@@ -500,9 +498,7 @@ def _thinking_levels_payload(
                     else None
                 ),
                 "level": (
-                    raw_level.name
-                    if isinstance(raw_level, ThinkingLevel)
-                    else None
+                    raw_level.name if isinstance(raw_level, ThinkingLevel) else None
                 ),
                 "locked": locked,
                 "effectiveLevel": (

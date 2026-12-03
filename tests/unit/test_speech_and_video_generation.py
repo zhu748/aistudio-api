@@ -5,27 +5,20 @@
 """
 
 import base64
-import json
 
-import pytest
-
-from aistudio_api.api.schemas import (
-    GeminiContent,
-    GeminiGenerateContentRequest,
-    GeminiGenerationConfig,
-    GeminiPart,
-)
+from aistudio_api.api.schemas import GeminiGenerateContentRequest
 from aistudio_api.application.chat_service import (
     encode_speech_config_to_wire,
     normalize_gemini_request,
 )
+from aistudio_api.domain.models import GeneratedImage
 from aistudio_api.infrastructure.gateway.wire_codec import AistudioWireCodec
 from aistudio_api.infrastructure.gateway.wire_parser import (
     merge_audio_images,
     pcm_to_wav,
 )
 from aistudio_api.infrastructure.gateway.wire_spec import GenerationConfigIndex
-from aistudio_api.domain.models import GeneratedImage
+from aistudio_api.infrastructure.gateway.wire_types import AistudioImageOutputMode
 
 TTS_MODEL = "gemini-3.8-flash-tts"
 VEO_MODEL = "veo-3.1-generate-preview"
@@ -64,13 +57,16 @@ def test_wire_slot_indexes_match_upstream():
 
 def test_audio_modality_encodes_as_wire_three():
     overrides = _normalize(TTS_MODEL, {"responseModalities": ["AUDIO"]})
+    assert overrides.generation_config_overrides is not None
     assert overrides.generation_config_overrides["response_modalities"] == [3]
 
 
 def test_video_modality_encodes_as_wire_four():
     overrides = _normalize(VEO_MODEL, {"responseModalities": ["VIDEO"]})
+    assert overrides.generation_config_overrides is not None
     assert overrides.generation_config_overrides["response_modalities"] == [4]
     both = _normalize(VEO_MODEL, {"responseModalities": ["VIDEO", "TEXT"]})
+    assert both.generation_config_overrides is not None
     assert both.generation_config_overrides["response_modalities"] == [4, 1]
 
 
@@ -78,7 +74,9 @@ def test_image_modality_still_uses_image_output_mode():
     overrides = _normalize(
         "gemini-3.1-flash-image-preview", {"responseModalities": ["IMAGE", "TEXT"]}
     )
+    assert overrides.generation_config_overrides is not None
     mode = overrides.generation_config_overrides["image_output_mode"]
+    assert isinstance(mode, AistudioImageOutputMode)
     assert mode.include_text is True
     assert "response_modalities" not in overrides.generation_config_overrides
 
@@ -130,9 +128,14 @@ def test_speech_config_defaults_to_zephyr_when_voice_missing():
 def test_speech_config_sets_audio_modality_and_drops_thinking():
     overrides = _normalize(
         TTS_MODEL,
-        {"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}}},
+        {
+            "speechConfig": {
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}
+            }
+        },
     )
     params = overrides.generation_config_overrides
+    assert params is not None
     assert params["speech_config"] == [[["Kore"]]]
     assert params["response_modalities"] == [3]
     # 纯语音生成携带 thinking / maxOutputTokens 会被上游 400。
@@ -142,6 +145,7 @@ def test_speech_config_sets_audio_modality_and_drops_thinking():
 
 def test_tts_model_gets_speech_defaults_without_explicit_config():
     params = _normalize(TTS_MODEL).generation_config_overrides
+    assert params is not None
     assert params["response_modalities"] == [3]
     assert params["speech_config"] == [[["Zephyr"]]]
 
@@ -158,8 +162,15 @@ def test_text_model_keeps_no_speech_overrides():
 def test_video_config_encodes_three_element_array():
     params = _normalize(
         VEO_MODEL,
-        {"videoConfig": {"aspectRatio": "9:16", "duration": "6s", "resolution": "720p"}},
+        {
+            "videoConfig": {
+                "aspectRatio": "9:16",
+                "duration": "6s",
+                "resolution": "720p",
+            }
+        },
     ).generation_config_overrides
+    assert params is not None
     assert params["video_config"] == ["9:16", "6s", "720p"]
 
 
@@ -167,6 +178,7 @@ def test_video_config_task_is_dropped():
     params = _normalize(
         VEO_MODEL, {"videoConfig": {"aspectRatio": "16:9", "task": "text-to-video"}}
     ).generation_config_overrides
+    assert params is not None
     assert params["video_config"] == ["16:9", None, None]
 
 
@@ -187,7 +199,7 @@ def test_wire_generation_config_places_speech_slots():
     assert values[GenerationConfigIndex.SPEECH_CONFIG] == [[["Kore"]], "zh-CN"]
     # 尾部 None 会被裁掉：纯语音请求不应出现 thinking / maxOutputTokens 槽位。
     assert len(values) <= int(GenerationConfigIndex.SPEECH_CONFIG) + 1
-    assert GenerationConfigIndex.THINKING_CONFIG >= len(values)
+    assert len(values) <= GenerationConfigIndex.THINKING_CONFIG
 
 
 def test_wire_generation_config_places_video_slot():
@@ -221,9 +233,7 @@ def test_pcm_to_wav_writes_riff_header():
 
 
 def _pcm_image(payload: bytes, mime: str = "audio/L16; rate=24000"):
-    return GeneratedImage(
-        mime=mime, raw_b64=base64.b64encode(payload).decode("ascii")
-    )
+    return GeneratedImage(mime=mime, raw_b64=base64.b64encode(payload).decode("ascii"))
 
 
 def test_merge_audio_images_concatenates_pcm_chunks():
@@ -250,7 +260,9 @@ def test_merge_audio_images_is_noop_without_audio():
 
 
 def test_wav_audio_passes_through_unchanged():
-    original = GeneratedImage(mime="audio/wav", raw_b64=base64.b64encode(b"x" * 4).decode())
+    original = GeneratedImage(
+        mime="audio/wav", raw_b64=base64.b64encode(b"x" * 4).decode()
+    )
     merged = merge_audio_images([original])
     assert merged[0] is original
 
@@ -263,9 +275,7 @@ def test_end_to_end_tts_request_carries_no_thinking_or_max_tokens():
     ``build_request`` 之后依然有效（占位档位回填分支不得复活 thinking）。
     """
     normalized = _normalize(TTS_MODEL, {"speechConfig": {"languageCode": "zh-CN"}})
-    values = _wire_generation_config(
-        TTS_MODEL, normalized.generation_config_overrides
-    )
+    values = _wire_generation_config(TTS_MODEL, normalized.generation_config_overrides)
 
     assert values[GenerationConfigIndex.RESPONSE_MODALITIES] == [3]
     assert values[GenerationConfigIndex.SPEECH_CONFIG][1] == "zh-CN"

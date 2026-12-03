@@ -473,7 +473,7 @@ def discover_proxy_url() -> str | None:
         or os.getenv("HTTP_PROXY")
         or os.getenv("http_proxy")
         or os.getenv("ALL_PROXY")
-        or os.getenv("all_proxy")
+        or os.getenv("all_proxy")  # noqa: SIM112 - preserve lowercase proxy support
     )
     if env_proxy:
         return env_proxy

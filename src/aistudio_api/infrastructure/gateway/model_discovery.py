@@ -1193,9 +1193,7 @@ class ModelDiscoveryService:
                         logger.info("已更新上游模型列表: count=%d", len(merged))
                         # 配额家族与模型列表同源、同刷新节奏；单独 try 包裹，
                         # 该 RPC 失败绝不能影响目录本身（目录是硬依赖）。
-                        if (
-                            time.time() - self._quota_fetched_at > self._cache_ttl
-                        ):
+                        if time.time() - self._quota_fetched_at > self._cache_ttl:
                             # 按「尝试」而非「成功」节流：失败时同样等一个
                             # TTL 再重试，避免每次目录刷新都多挂一个 RPC。
                             self._quota_fetched_at = time.time()

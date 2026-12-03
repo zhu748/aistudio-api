@@ -176,6 +176,7 @@ async def test_model_discovery_merges_extra_models_into_upstream_list():
         {"id": "gemini-3.7-flash", "displayName": "Gemini 3.7 Flash"},
     ]
     service._fetch_via_http = AsyncMock(return_value=upstream_models)
+    service._fetch_quota_models_via_http = AsyncMock(return_value={})
 
     models = await service.get_models(cookies={"SAPISID": "test"}, force_refresh=True)
     ids = [str(m["id"]) for m in models]
@@ -209,6 +210,7 @@ async def test_model_discovery_does_not_duplicate_extra_models():
         },
     ]
     service._fetch_via_http = AsyncMock(return_value=upstream_models)
+    service._fetch_quota_models_via_http = AsyncMock(return_value={})
 
     models = await service.get_models(cookies={"SAPISID": "test"}, force_refresh=True)
     argon_entries = [m for m in models if str(m.get("id")) == "gemini-4-argon"]
@@ -234,6 +236,7 @@ async def test_model_discovery_skips_extra_model_known_by_alias():
         },
     ]
     service._fetch_via_http = AsyncMock(return_value=upstream_models)
+    service._fetch_quota_models_via_http = AsyncMock(return_value={})
 
     models = await service.get_models(cookies={"SAPISID": "test"}, force_refresh=True)
     ids = [str(m["id"]) for m in models]

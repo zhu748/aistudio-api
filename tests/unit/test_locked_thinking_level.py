@@ -30,7 +30,9 @@ def _defaults(
     lock: tuple[int, ...] = (),
     clear: tuple[int, ...] = (),
 ) -> ModelDefaults:
-    gen = {"thinking_config": thinking} if thinking is not None else {}
+    gen: dict[str, object] = (
+        {"thinking_config": thinking} if thinking is not None else {}
+    )
     return ModelDefaults(
         generation_config_defaults=gen,
         clear_generation_config_indexes=clear,
@@ -62,19 +64,27 @@ def _thinking(gc) -> object:
 def test_client_value_wins_without_lock():
     """未锁定：保持历史行为，客户端显式指定的档位优先于档案默认值。"""
     assert _thinking(_build(_defaults(), {"thinking_config": HIGH_WIRE})) == HIGH_WIRE
-    assert _thinking(_build(_defaults(), {"thinking_config": MEDIUM_WIRE})) == MEDIUM_WIRE
+    assert (
+        _thinking(_build(_defaults(), {"thinking_config": MEDIUM_WIRE})) == MEDIUM_WIRE
+    )
 
 
 def test_lock_forces_profile_level_over_client():
     """锁定 16 号槽：客户端传 HIGH / MEDIUM / 不传，一律下发档案的 LOW。"""
     locked = _defaults(lock=(GenerationConfigIndex.THINKING_CONFIG,))
-    for overrides in (None, {"thinking_config": HIGH_WIRE}, {"thinking_config": MEDIUM_WIRE}):
+    for overrides in (
+        None,
+        {"thinking_config": HIGH_WIRE},
+        {"thinking_config": MEDIUM_WIRE},
+    ):
         assert _thinking(_build(locked, overrides)) == LOW_WIRE
 
 
 def test_lock_does_not_depend_on_client_presence():
     """客户端完全不带 thinkingConfig 时，锁定值同样要写进 wire。"""
-    locked = _defaults(thinking=[1, 1024, None, 2], lock=(GenerationConfigIndex.THINKING_CONFIG,))
+    locked = _defaults(
+        thinking=[1, 1024, None, 2], lock=(GenerationConfigIndex.THINKING_CONFIG,)
+    )
     assert _thinking(_build(locked, None)) == [1, 1024, None, 2]
 
 
@@ -82,7 +92,9 @@ def test_lock_skips_directory_snapping():
     """锁定值原样下发：不被目录吸附改写成模型支持的其它档位。"""
     locked = _defaults(lock=(GenerationConfigIndex.THINKING_CONFIG,))
     with mock.patch.object(
-        wire_codec, "snap_thinking_wire_to_model", side_effect=AssertionError("不应吸附")
+        wire_codec,
+        "snap_thinking_wire_to_model",
+        side_effect=AssertionError("不应吸附"),
     ):
         assert _thinking(_build(locked, None)) == LOW_WIRE
 
@@ -237,7 +249,9 @@ def test_locked_value_reaches_encoded_body(tmp_path):
 @pytest.mark.parametrize("level_wire", [[1, None, None, 1], [1, None, None, 3]])
 def test_lock_is_idempotent(level_wire):
     """锁定同一档位多次构造请求，结果稳定（不累积、不被前一次污染）。"""
-    locked = _defaults(thinking=level_wire, lock=(GenerationConfigIndex.THINKING_CONFIG,))
+    locked = _defaults(
+        thinking=level_wire, lock=(GenerationConfigIndex.THINKING_CONFIG,)
+    )
     first = _thinking(_build(locked, {"thinking_config": HIGH_WIRE}))
     second = _thinking(_build(locked, {"thinking_config": HIGH_WIRE}))
     assert first == level_wire == second

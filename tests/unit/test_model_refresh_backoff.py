@@ -84,6 +84,10 @@ async def test_invalidate_cache_forces_immediate_refetch(monkeypatch):
     service = module.ModelDiscoveryService(cache_ttl_seconds=600)
     fetch = AsyncMock(return_value=[{"id": "m1"}])
     monkeypatch.setattr(service, "_fetch_via_http", fetch)
+    # The catalog mock must also isolate its quota-family side request.
+    monkeypatch.setattr(
+        service, "_fetch_quota_models_via_http", AsyncMock(return_value={})
+    )
 
     await service.get_models(cookies={"SAPISID": "test"})
     assert fetch.await_count == 1
@@ -114,6 +118,10 @@ async def test_switch_during_refresh_preserves_invalidation_and_replaces_index(
     service = module.ModelDiscoveryService()
     fetch = AsyncMock(return_value=[{"id": "before", "aliases": ["Latest"]}])
     monkeypatch.setattr(service, "_fetch_via_http", fetch)
+    # The catalog mock must also isolate its quota-family side request.
+    monkeypatch.setattr(
+        service, "_fetch_quota_models_via_http", AsyncMock(return_value={})
+    )
     cookies = {"SAPISID": "fixture"}
     await service.get_models(cookies=cookies)
     before = service.get_cached_model_info("models/LATEST")
