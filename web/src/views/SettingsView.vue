@@ -250,7 +250,7 @@ usePageRefresh(loadConfig)
     >
       <VisualConfigEditor
         v-if="config"
-        :initial-yaml="config.yaml_content"
+        :initial-config="config"
         @saved="loadConfig"
       />
     </div>

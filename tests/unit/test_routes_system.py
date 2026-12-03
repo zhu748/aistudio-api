@@ -159,3 +159,58 @@ async def test_rotation_and_model_breakdowns_reuse_quota_and_keep_sparse_rows(
     assert models["model"]["account_breakdown"] == rows
     assert models["unused"]["account_breakdown"] == []
     quota.assert_called_once_with("Pro", "model")
+
+
+async def test_stats_openapi_keeps_distinct_ordered_model_and_total_schemas():
+    async with _client() as client:
+        schemas = (
+            (await client.get("/openapi.json"))
+            .raise_for_status()
+            .json()["components"]["schemas"]
+        )
+
+    props = schemas["StatsResponse"]["properties"]
+    assert props["models"]["additionalProperties"] == {
+        "$ref": "#/components/schemas/ModelStatsResponse"
+    }
+    assert props["totals"] == {"$ref": "#/components/schemas/StatsTotalsResponse"}
+    model, totals = schemas["ModelStatsResponse"], schemas["StatsTotalsResponse"]
+    counts = [
+        "requests",
+        "success",
+        "rate_limited",
+        "errors",
+        "prompt_tokens",
+        "completion_tokens",
+        "reasoning_tokens",
+        "cached_tokens",
+        "total_tokens",
+    ]
+    assert list(totals["properties"]) == counts
+    assert list(model["properties"]) == [
+        *counts,
+        "finish_reasons",
+        "last_used",
+        "account_breakdown",
+    ]
+    for schema in (model, totals):
+        assert schema["required"] == [
+            key for key in counts if key not in {"reasoning_tokens", "cached_tokens"}
+        ]
+        for key in ("reasoning_tokens", "cached_tokens"):
+            assert schema["properties"][key]["default"] == 0
+
+
+def test_model_stats_and_totals_instances_are_not_interchangeable():
+    from pydantic import ValidationError
+
+    from aistudio_api.api.response_models import ModelStatsResponse, StatsTotalsResponse
+
+    counts = dict.fromkeys(StatsTotalsResponse.model_fields, 0)
+    for source, target in (
+        (ModelStatsResponse, StatsTotalsResponse),
+        (StatsTotalsResponse, ModelStatsResponse),
+    ):
+        with pytest.raises(ValidationError) as error:
+            target.model_validate(source.model_validate(counts))
+        assert error.value.title == target.__name__

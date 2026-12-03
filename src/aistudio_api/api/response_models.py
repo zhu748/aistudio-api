@@ -98,7 +98,7 @@ class AccountBreakdownItem(BaseModel):
     cooldown_remaining: int = 0
 
 
-class ModelStatsResponse(BaseModel):
+class _StatsCounts(BaseModel):
     requests: int
     success: int
     rate_limited: int
@@ -108,21 +108,16 @@ class ModelStatsResponse(BaseModel):
     reasoning_tokens: int = 0
     cached_tokens: int = 0
     total_tokens: int
+
+
+class ModelStatsResponse(_StatsCounts):
     finish_reasons: dict[str, int] = {}
     last_used: str | None = None
     account_breakdown: list[AccountBreakdownItem] = []
 
 
-class StatsTotalsResponse(BaseModel):
-    requests: int
-    success: int
-    rate_limited: int
-    errors: int
-    prompt_tokens: int
-    completion_tokens: int
-    reasoning_tokens: int = 0
-    cached_tokens: int = 0
-    total_tokens: int
+class StatsTotalsResponse(_StatsCounts):
+    pass
 
 
 class StatsResponse(BaseModel):

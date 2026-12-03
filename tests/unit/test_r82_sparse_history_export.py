@@ -1,4 +1,4 @@
-"""Exact sparse account/key downloads read only matching finished payloads."""
+"""Exact sparse dimension downloads read only matching finished payloads."""
 
 import json
 from contextlib import closing, contextmanager
@@ -167,3 +167,160 @@ async def test_probe_and_payload_reads_share_the_wal_snapshot(endpoint, monkeypa
     _assert_download(await client.get(url, params=params), [2, 1], 2, items_only=True)
     assert committed
     _assert_download(await client.get(url, params=params), [3], 1, items_only=True)
+
+
+_MODEL_INSERT = "INSERT INTO requests VALUES (?, ?, ?, 'a', 'k', ?, 200, ?)"
+
+
+@pytest.mark.parametrize("unordered", [False, True])
+async def test_sparse_model_aliases_keep_finished_order(
+    endpoint, monkeypatch, unordered
+):
+    store, client = endpoint
+    with store._connect() as db:
+        db.executemany(
+            _MODEL_INSERT,
+            ((str(i), i, "other", "success", "0") for i in range(2048)),
+        )
+        db.execute("ANALYZE")
+        if unordered:
+            # Even with custom planner hints, the population probe checks for
+            # existence only. Sorting the finished index here would scan it all.
+            db.execute(
+                "UPDATE sqlite_stat1 SET stat = stat || ' unordered' WHERE idx = 'requests_finished_order'"
+            )
+        # A TEXT PRIMARY KEY permits tied NULL ids. The old finished-order
+        # scan returns these in physical rowid order, not alias-group order.
+        db.executemany(
+            _MODEL_INSERT,
+            [
+                (None, 42, "r", "success", "1"),
+                (None, 42, "models/r", "future", "2"),
+                (None, 42, "r", "error", "3"),
+                ("active", 43, "models/r", "running", "not JSON"),
+                ("blank", 1, "", "success", "4"),
+                ("prefix", 2, "models/", "success", "5"),
+                ("literal", 3, "__unknown__", "success", "6"),
+            ],
+        )
+    sql = []
+    ticks = _trace(store, monkeypatch, sql.append)
+    for model, items in [
+        ("models/r", [1, 2, 3]),
+        ("r", [1, 2, 3]),
+        ("__unknown__", [4]),
+        ("models/", [5, 4]),
+        ("models/__unknown__", [6]),
+        ("absent", []),
+    ]:
+        sql.clear()
+        ticks.clear()
+        response = await client.get("/api/requests/export", params={"model": model})
+        _assert_download(response, items, len(items))
+        assert len(ticks) < 20  # No 2,048-row finished scan, even with stale stats.
+        assert sum(q.startswith("SELECT payload") for q in sql) == len(items)
+
+
+@pytest.mark.parametrize(
+    ("running", "background", "sparse"),
+    [(1, 673, True), (1, 672, False), (2, 1000, False)],
+)
+async def test_model_cutoffs_include_both_aliases_and_running(
+    endpoint, monkeypatch, running, background, sparse
+):
+    store, client = endpoint
+    with store._connect() as db:
+        db.executemany(
+            _MODEL_INSERT,
+            ((str(i), i, "ordinary", "success", "0") for i in range(background)),
+        )
+        db.executemany(
+            _MODEL_INSERT,
+            ((None, i, "r", "success", str(i)) for i in range(95)),
+        )
+        db.executemany(
+            _MODEL_INSERT,
+            ((None, 99, "models/r", "running", "invalid") for _ in range(running)),
+        )
+    sql = []
+    _trace(store, monkeypatch, sql.append)
+    monkeypatch.setattr(request_history.settings, "history_export_max_bytes", 140)
+    response = await client.get("/api/requests/export", params={"model": "r"})
+    _assert_download(response, [94], 95)
+    assert (
+        any(q.startswith("SELECT payload FROM requests WHERE rowid") for q in sql)
+        == sparse
+    )
+
+
+async def test_model_export_schema_swap_in_wal_snapshot(endpoint, monkeypatch):
+    store, client = endpoint
+    connect = store._connect
+    with connect() as db:
+        db.executemany(
+            _MODEL_INSERT, ((str(i), i, "other", "success", "0") for i in range(100))
+        )
+        db.executemany(
+            _MODEL_INSERT,
+            [(None, 0, "r", "success", "1"), (None, 0, "models/r", "error", "2")],
+        )
+
+    sql = []
+
+    def swap_before_payload(statement):
+        if not sql and statement.startswith("SELECT payload"):
+            with connect() as writer:
+                writer.execute("UPDATE requests SET payload='3' WHERE model='r'")
+                writer.execute("DROP INDEX requests_finished_order")
+                writer.execute(
+                    "CREATE INDEX requests_finished_order ON requests(started_at, request_id) WHERE result != 'running'"
+                )
+            sql.append(statement)
+
+    _trace(store, monkeypatch, swap_before_payload)
+    url = "/api/requests/export"
+    params = {"model": "r", "items_only": "true"}
+    with connect() as observer:
+        observer.execute("BEGIN")
+        before = "SELECT payload FROM requests WHERE model='r'"
+        assert observer.execute(before).fetchone() == ("1",)
+        _assert_download(
+            await client.get(url, params=params), [1, 2], 2, items_only=True
+        )
+        assert sql and "WHERE rowid" in sql[0]
+        # The next download sees the replacement ASC index: its reverse
+        # traversal also reverses rowid ties. Don't impose the canonical tie.
+        _assert_download(
+            await client.get(url, params=params), [2, 3], 2, items_only=True
+        )
+        assert observer.execute(before).fetchone() == ("1",)
+
+
+@pytest.mark.parametrize("partial_index", [False, True])
+async def test_model_byte_limit_precedes_older_invalid_payload(
+    endpoint, monkeypatch, partial_index
+):
+    store, client = endpoint
+    with store._connect() as db:
+        db.executemany(
+            _MODEL_INSERT, ((str(i), i, "other", "success", "0") for i in range(100))
+        )
+        db.executemany(
+            _MODEL_INSERT,
+            [
+                (None, 3, "r", "success", '"雪"'),
+                (None, 2, "models/r", "future", json.dumps("x" * 512)),
+                (None, 1, "r", "error", "not JSON"),
+            ],
+        )
+        if partial_index:
+            db.execute("DROP INDEX requests_model")
+            db.execute(
+                "CREATE INDEX requests_model ON requests(model) WHERE result='success'"
+            )
+    url = "/api/requests/export"
+    params = {"model": "r", "items_only": "true"}
+    monkeypatch.setattr(request_history.settings, "history_export_max_bytes", 140)
+    _assert_download(await client.get(url, params=params), ["雪"], 3, items_only=True)
+    monkeypatch.setattr(request_history.settings, "history_export_max_bytes", 4096)
+    assert (await client.get(url, params=params)).status_code == 500

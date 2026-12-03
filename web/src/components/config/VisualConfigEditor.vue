@@ -11,6 +11,8 @@ import ConfigSwitch from './ConfigSwitch.vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 import Button from '@/components/ui/Button.vue'
 import { systemApi } from '@/api/system.ts'
+import { ApiError } from '@/api/client.ts'
+import type { ConfigYamlSource } from '@/types/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import {
@@ -29,7 +31,7 @@ import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 
 const props = defineProps<{
-  initialYaml?: string
+  initialConfig: ConfigYamlSource
 }>()
 
 const emit = defineEmits<{
@@ -45,11 +47,12 @@ const editorTabs = [
 ]
 
 const draft = useConfigYamlDraft(
-  () => props.initialYaml,
+  () => props.initialConfig,
   () => toast.warning('服务器配置已变化，已保留本地修改'),
 )
-const { activeTab, rawYaml, externalYaml, config: parsedConfig, parseError: yamlParseError } = draft
+const { activeTab, rawYaml, external, config: parsedConfig, parseError: yamlParseError } = draft
 const saving = ref(false)
+const fetchingExternal = ref(false)
 const dictModalOpen = ref(false)
 const filterKeyword = ref('')
 const forceAllProfilesExpanded = ref<boolean | undefined>(undefined)
@@ -79,12 +82,26 @@ const filteredProfilesWithIndex = computed(() => {
 const allModelOverrides = computed(() => parsedConfig.value.model_defaults?.models || {})
 
 async function loadExternalYaml() {
-  if (externalYaml.value !== undefined && await confirm({
-    title: '载入最新配置',
-    message: '载入服务器版本会替换当前草稿。请先复制要保留的修改。',
-    confirmText: '放弃草稿并载入',
-    variant: 'warning',
-  }) && externalYaml.value !== undefined) draft.accept(externalYaml.value)
+  if (fetchingExternal.value || external.value === undefined) return
+  fetchingExternal.value = true
+  try {
+    if (external.value === null) {
+      // Refresh only this editor, not the unrelated mounted Logging form.
+      const latest = await systemApi.getConfig()
+      if (!latest.yaml_revision) throw new Error('未能读取最新配置版本，已保留本地修改')
+      if (external.value === null) draft.receive(latest, true)
+    }
+    if (external.value && await confirm({
+      title: '载入最新配置',
+      message: '载入服务器版本会替换当前草稿。请先复制要保留的修改。',
+      confirmText: '放弃草稿并载入',
+      variant: 'warning',
+    }) && external.value) draft.accept(external.value)
+  } catch (err) {
+    toast.error(errorMessage(err, '获取最新配置失败'))
+  } finally {
+    fetchingExternal.value = false
+  }
 }
 
 function switchTab(tab: 'visual' | 'yaml') {
@@ -257,11 +274,12 @@ async function handleSave() {
       return
     }
     saving.value = true
-    await systemApi.updateConfigYaml(submitted.text)
-    draft.saved(submitted)
+    const result = await systemApi.updateConfigYaml(submitted.text, submitted.baseRevision)
+    draft.saved(submitted, result.yaml_revision)
     toast.success('配置已保存并完成热重载')
     emit('saved')
   } catch (err: unknown) {
+    if (err instanceof ApiError && err.status === 409) draft.rejectedStaleSave()
     const msg = errorMessage(err, '保存配置失败')
     toast.error(msg)
   } finally {
@@ -374,13 +392,14 @@ onBeforeRouteLeave(async (_to, _from, next) => {
     </div>
 
     <div
-      v-if="externalYaml !== undefined"
+      v-if="external !== undefined"
       class="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900"
     >
       服务器配置已变化，尚未覆盖本地草稿。请先在 YAML 源码中复制要保留的修改，再载入最新配置并合并。
       <Button
         variant="secondary"
         size="xs"
+        :loading="fetchingExternal"
         @click="loadExternalYaml"
       >
         载入最新配置

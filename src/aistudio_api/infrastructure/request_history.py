@@ -115,6 +115,11 @@ _TRIM_SCHEMA_DDL = (
     "CREATE INDEX requests_result ON requests(result)",
     f"CREATE INDEX {_FINISHED_ORDER_INDEX}",
 )
+_MODEL_EXPORT_SCHEMA_DDL = (
+    f"CREATE TABLE {_REQUESTS_TABLE}",
+    "CREATE INDEX requests_model ON requests(model)",
+    f"CREATE INDEX {_FINISHED_ORDER_INDEX}",
+)
 _OPTIONS_SCHEMA_DDL = (
     f"CREATE TABLE {_REQUESTS_TABLE}",
     "CREATE INDEX requests_model ON requests(model)",
@@ -156,12 +161,23 @@ def _sparse_export_rowids(
     params: list[object],
 ) -> list[tuple[int]] | None:
     """Return ordered finished rowids, or None to keep the general export plan."""
-    if len(clauses) != 2 or not (filters.account_id or filters.key_id):
+    if len(clauses) != 2:
         return None
-    # The only extra clause is the dimension equality, already normalized by
-    # conditions() for the empty-value sentinels. Include running rows in the
-    # covering-index probe, so its work is bounded even for an all-running key.
-    column = "account_id" if filters.account_id else "key_id"
+    if filters.model:
+        # Legacy tables and same-name, nonstandard indexes retain the exact
+        # order (and errors) of the original finished-order scan.
+        if not cursor.execute(
+            "SELECT COUNT(*) = 3 FROM sqlite_master WHERE tbl_name = 'requests' AND sql IN (?, ?, ?)",
+            _MODEL_EXPORT_SCHEMA_DDL,
+        ).fetchone()[0]:
+            return None
+        column = "model"
+    elif filters.account_id or filters.key_id:
+        column = "account_id" if filters.account_id else "key_id"
+    else:
+        return None
+    # Use the same aliases/empty-value predicates as the download. Include
+    # running rows to bound the probe even when no match is finished.
     source = f"FROM requests INDEXED BY requests_{column} WHERE {clauses[1]}"
     n = cursor.execute(
         f"SELECT COUNT(*) FROM (SELECT 1 {source} LIMIT ?)",
@@ -171,9 +187,22 @@ def _sparse_export_rowids(
         return None
     if n == 0:
         return []
+    order = _HISTORY_ORDER
+    if filters.model:
+        # Prefer one ordered scan when many finished rows could match. Check
+        # for at most 8 * 96 entries in the partial index, without sorting.
+        if not cursor.execute(
+            "SELECT 1 FROM requests INDEXED BY requests_finished_order "
+            "WHERE result != 'running' LIMIT 1 OFFSET ?",
+            (8 * n - 1,),
+        ).fetchone():
+            return None
+        # Both model aliases may contain tied NULL request_ids. Match the
+        # final (implicit) ascending rowid key of our finished-order index.
+        order += ", rowid ASC"
     # Keep payloads out of the sorter, including on older SQLite versions.
     return cursor.execute(
-        f"SELECT rowid {source} AND {clauses[0]}" + _HISTORY_ORDER, params
+        f"SELECT rowid {source} AND {clauses[0]}" + order, params
     ).fetchall()
 
 

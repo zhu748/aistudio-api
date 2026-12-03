@@ -10,10 +10,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -227,6 +230,105 @@ async def test_update_api_key_name_is_atomic_and_preserves_other_fields(
     assert [
         p.name for p in _isolated_config.parent.iterdir() if ".tmp." in p.name
     ] == []
+
+
+@pytest.mark.parametrize("masked", [False, True])
+async def test_conditional_yaml_save_refuses_stale_card_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, masked: bool
+) -> None:
+    from aistudio_api.api import dependencies
+    from aistudio_api.api.app import app
+
+    path = tmp_path / "config.yaml"
+    path.write_bytes(b"# before\r\nnetwork: {keepalive_interval: 30}\r\n")
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(path))
+    monkeypatch.setattr(dependencies, "is_admin_password_session", lambda _: not masked)
+    writes: list[None] = []
+    monkeypatch.setattr(
+        routes_config, "invalidate_config_cache", lambda: writes.append(None)
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        before = (await client.get("/config")).json()
+        attempting = threading.Event()
+
+        @contextmanager
+        def observed_lock():
+            attempting.set()
+            with model_defaults.config_file_write_lock():
+                yield
+
+        monkeypatch.setattr(routes_config, "config_file_write_lock", observed_lock)
+        with model_defaults.config_file_write_lock():
+            # The full save is waiting to acquire the lock; a real card write
+            # completes first. Checking before the lock would miss this change.
+            stale_request = asyncio.create_task(
+                client.put(
+                    "/config/yaml",
+                    json={
+                        "yaml_content": before["yaml_content"] + "model_defaults: {}\n",
+                        "base_revision": before["yaml_revision"],
+                    },
+                )
+            )
+            assert await asyncio.to_thread(attempting.wait, 5)
+            model_defaults.update_keepalive_settings("", 173, False)
+            actual = path.read_bytes()
+        stale = await stale_request
+        assert stale.status_code == 409
+        assert path.read_bytes() == actual and writes == []
+        assert yaml.safe_load(actual)["network"]["keepalive_interval"] == 173
+
+        latest = (await client.get("/config")).json()
+        merged = latest["yaml_content"] + "# 已合并\r\nmodel_defaults: {}\r\n"
+        saved = await client.put(
+            "/config/yaml",
+            json={"yaml_content": merged, "base_revision": latest["yaml_revision"]},
+        )
+        assert saved.status_code == 200 and len(writes) == 1
+        assert path.read_bytes() == merged.replace("\n", os.linesep).encode()
+        revision = saved.json()["yaml_revision"]
+        assert revision == (await client.get("/config")).json()["yaml_revision"]
+        follow_up = await client.put(
+            "/config/yaml",
+            json={"yaml_content": "next: true\n", "base_revision": revision},
+        )
+        assert follow_up.status_code == 200
+        legacy = await client.put(
+            "/config/yaml", json={"yaml_content": "legacy: true\n"}
+        )
+        assert legacy.status_code == 200
+        assert path.read_text(encoding="utf-8") == "legacy: true\n"
+
+
+async def test_two_yaml_writers_with_same_base_cannot_both_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aistudio_api.api.app import app
+
+    path = tmp_path / "new.yaml"
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(path))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        revision = (await client.get("/config")).json()["yaml_revision"]
+        assert revision
+        results = await asyncio.gather(
+            *(
+                client.put(
+                    "/config/yaml",
+                    json={"base_revision": revision, "yaml_content": f"winner: {i}\n"},
+                )
+                for i in range(8)
+            )
+        )
+        assert [response.status_code for response in results].count(409) == 7
+        (winner,) = (
+            i for i, response in enumerate(results) if response.status_code == 200
+        )
+        assert path.read_text(encoding="utf-8") == f"winner: {winner}\n"
 
 
 # ========== 调度器状态落盘频率 ==========

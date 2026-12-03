@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import os
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
@@ -101,6 +102,30 @@ def _mask_yaml_api_keys(yaml_content: str) -> str:
 
 class ConfigYamlUpdateRequest(BaseModel):
     yaml_content: str
+    base_revision: str | None = (
+        None  # Older API clients may still replace unconditionally.
+    )
+
+
+def _editor_yaml(path: Path, *, masked: bool) -> tuple[str, str]:
+    # Bind the revision to this read, not a second open after an atomic rename.
+    stamp = "missing"
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            raw = stream.read()
+            if masked:
+                stat = os.fstat(stream.fileno())
+                stamp = f"{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}:{stat.st_mtime_ns}:{stat.st_size}"
+    except FileNotFoundError:
+        raw = ""
+    # Preserve the GET's existing universal-newline text. Do not publish a
+    # fingerprint of hidden YAML in a masked response: file generation also
+    # detects a replacement whose *visible* projection did not change.
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if masked:
+        text = _mask_yaml_api_keys(text)
+    versioned = f"{stamp}\0{text}" if masked else raw
+    return text, hashlib.sha256(versioned.encode("utf-8")).hexdigest()
 
 
 @protected_router.get("/config")
@@ -130,11 +155,11 @@ async def get_system_config(request: Request) -> dict[str, object]:
 
     config_yaml_path = _resolve_config_path(None)
     yaml_content = ""
-    if config_yaml_path.exists():
-        with contextlib.suppress(Exception):
-            yaml_content = config_yaml_path.read_text(encoding="utf-8")
-    if not is_admin_password_session(request):
-        yaml_content = _mask_yaml_api_keys(yaml_content)
+    yaml_revision = None
+    with contextlib.suppress(Exception):
+        yaml_content, yaml_revision = _editor_yaml(
+            config_yaml_path, masked=not is_admin_password_session(request)
+        )
 
     active_waa = get_local_waa_server()
     return {
@@ -144,6 +169,7 @@ async def get_system_config(request: Request) -> dict[str, object]:
         "proxy_configured": bool(settings.proxy_url),
         "auth_enabled": web_auth_required(),
         "yaml_content": yaml_content,
+        "yaml_revision": yaml_revision,
         "log_level": get_log_level(),
         "dump_requests": is_dump_requests_enabled(),
         "debug_env_active": is_debug_env_active(),
@@ -154,8 +180,11 @@ async def get_system_config(request: Request) -> dict[str, object]:
 
 
 @protected_router.put("/config/yaml")
-async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
+async def update_config_yaml(
+    req: ConfigYamlUpdateRequest, request: Request
+) -> dict[str, object]:
     """更新 config.yaml 文件内容并热重载默认配置。"""
+    from aistudio_api.api.dependencies import is_admin_password_session
 
     try:
         parsed = yaml.safe_load(req.yaml_content)
@@ -172,12 +201,25 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
         # 写盘（fsync + rename）是同步 I/O：与 API Key 端点同款下放线程池，
         # 避免保存期间拖停在途模型请求/SSE 流（写锁为 threading.Lock，
         # 跨线程语义不变）。
-        def _persist_yaml() -> None:
+        masked = req.base_revision is not None and not is_admin_password_session(
+            request
+        )
+
+        def _persist_yaml() -> str | None:
             with config_file_write_lock():
+                if req.base_revision is not None:
+                    _, current = _editor_yaml(config_yaml_path, masked=masked)
+                    if current != req.base_revision:
+                        raise HTTPException(
+                            409, "服务器配置已变化，未写入；请先复制草稿并载入最新配置"
+                        )
                 atomic_write_text(config_yaml_path, req.yaml_content)
                 invalidate_config_cache()
+                if req.base_revision is not None:
+                    return _editor_yaml(config_yaml_path, masked=masked)[1]
+            return None
 
-        await asyncio.to_thread(_persist_yaml)
+        revision = await asyncio.to_thread(_persist_yaml)
 
         if isinstance(parsed, dict) and "logging" in parsed:
             raw_logging = parsed["logging"]
@@ -198,7 +240,12 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
                 if "dump_dir" in raw_logging:
                     set_dump_dir(str(raw_logging["dump_dir"]))
         logger.info("已更新并重载 config.yaml")
-        return {"ok": True, "message": "配置已保存并重载"}
+        result: dict[str, object] = {"ok": True, "message": "配置已保存并重载"}
+        if revision is not None:
+            result["yaml_revision"] = revision
+        return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, detail=f"写入配置文件失败: {e}") from e
 

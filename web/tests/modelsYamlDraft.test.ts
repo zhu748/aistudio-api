@@ -5,8 +5,9 @@ import { useConfigYamlDraft } from '../src/components/config/useConfigYamlDraft.
 import { applyVisualEdit, parseConfig } from '../src/components/config/configYamlDraft.ts'
 
 const source = '# operator note\nmodel_defaults:\n  profiles: [{ name: existing }]\n  drop_unsupported_params: false\nother: { quoted: "off", code: 0012 }\n'
+const snapshot = (yaml_content: string, yaml_revision: string | null = yaml_content + '-rev') => ({ yaml_content, yaml_revision })
 function setup(text?: string) {
-  const prop = ref(text)
+  const prop = ref(text === undefined ? undefined : snapshot(text))
   const scope = effectScope()
   const draft = scope.run(() => useConfigYamlDraft(() => prop.value, () => {}))!
   return { draft, prop, scope }
@@ -27,12 +28,12 @@ describe('Models & Protocols YAML draft', () => {
   test('an empty loaded file can be edited; an undefined source cannot be saved', async () => {
     const { draft, prop, scope } = setup()
     expect(draft.prepareSave()).toBeUndefined()
-    prop.value = ''
+    prop.value = snapshot('')
     await nextTick()
     draft.updateForm({ model_defaults: { profiles: [{ name: 'first' }] } })
     const submitted = draft.prepareSave()!
     expect(parseConfig(submitted.text).model_defaults?.profiles?.[0].name).toBe('first')
-    draft.saved(submitted)
+    draft.saved(submitted, snapshot(submitted.text).yaml_revision!)
     expect(draft.prepareSave()).toBeUndefined()
     scope.stop()
   })
@@ -63,17 +64,17 @@ describe('Models & Protocols YAML draft', () => {
 
   test('clean refresh adopts incoming text; changed incoming empty text cannot erase a local edit', async () => {
     const { draft, prop, scope } = setup(source)
-    prop.value = 'next: 1\n'
+    prop.value = snapshot('next: 1\n')
     await nextTick()
     expect(draft.config.value.next).toBe(1)
     draft.selectTab('yaml')
     draft.rawYaml.value = 'local: 2\n'
-    prop.value = ''
+    prop.value = snapshot('')
     await nextTick()
     expect(draft.rawYaml.value).toBe('local: 2\n')
-    expect(draft.externalYaml.value).toBe('')
+    expect(draft.external.value?.yaml_content).toBe('')
     expect(() => draft.prepareSave()).toThrow()
-    draft.accept('')
+    draft.accept(snapshot(''))
     expect(draft.prepareSave()).toBeUndefined()
     scope.stop()
   })
@@ -85,11 +86,87 @@ describe('Models & Protocols YAML draft', () => {
     const submitted = draft.prepareSave()!
     expect(draft.prepareSave()!.text).toBe(submitted.text) // no success acknowledgment
     draft.rawYaml.value = ''
-    draft.saved(submitted)
-    prop.value = submitted.text
+    draft.saved(submitted, snapshot(submitted.text).yaml_revision!)
+    prop.value = snapshot(submitted.text)
     await nextTick()
     expect(draft.rawYaml.value).toBe('')
     expect(draft.prepareSave()!.text).toBe('')
+    scope.stop()
+  })
+
+  test('two saves before refresh use the revision of each accepted submission', () => {
+    const { draft, scope } = setup(source)
+    draft.selectTab('yaml')
+    draft.rawYaml.value = 'first: true\n'
+    const first = draft.prepareSave()!
+    expect(first.baseRevision).toBe(snapshot(source).yaml_revision!)
+    draft.rawYaml.value = 'second: true\n'
+    draft.saved(first, 'first-ack')
+    expect(draft.prepareSave()!.baseRevision).toBe('first-ack')
+    expect(draft.prepareSave()!.text).toBe('second: true\n')
+    scope.stop()
+  })
+
+  test('a server conflict blocks repeat writes; an unrelated refresh cannot rebase a dirty draft', async () => {
+    const { draft, prop, scope } = setup(source)
+    draft.selectTab('yaml')
+    draft.rawYaml.value = 'my: draft\n'
+    draft.rejectedStaleSave()
+    expect(() => draft.prepareSave()).toThrow()
+    prop.value = snapshot(source) // a parent GET already in flight before the 409
+    await nextTick()
+    expect(draft.external.value).toBeNull()
+    prop.value = snapshot('my: draft\n', 'delayed-match')
+    await nextTick()
+    expect(draft.external.value).toBeNull()
+    draft.receive(snapshot(source, 'same-display-new-generation'), true)
+    expect(() => draft.prepareSave()).toThrow()
+    expect(draft.rawYaml.value).toBe('my: draft\n')
+    draft.accept(draft.external.value!)
+    draft.rawYaml.value = 'my: merged\n'
+    expect(draft.prepareSave()!.baseRevision).toBe('same-display-new-generation')
+    scope.stop()
+  })
+
+  test('a late 409 invalidates a previously fetched conflict candidate', async () => {
+    const { draft, prop, scope } = setup('interval: 91\n')
+    draft.selectTab('yaml')
+    draft.rawYaml.value += 'model: edited\n'
+    const submitted = draft.prepareSave()!
+    prop.value = snapshot('interval: 277\n', 'first-read')
+    await nextTick()
+    expect(draft.external.value?.yaml_revision).toBe('first-read')
+    draft.rejectedStaleSave()
+    expect(draft.external.value).toBeNull()
+    expect(draft.rawYaml.value).toBe(submitted.text)
+    expect(() => draft.prepareSave()).toThrow()
+    draft.receive(snapshot('interval: 411\n', 'recovery-read'), true)
+    draft.accept(draft.external.value!)
+    draft.rawYaml.value += 'model: merged\n'
+    expect(draft.prepareSave()!.baseRevision).toBe('recovery-read')
+    scope.stop()
+  })
+
+  test('an unreadable refresh is not an authoritative empty replacement', async () => {
+    const { draft, prop, scope } = setup(source)
+    prop.value = snapshot('', null)
+    await nextTick()
+    expect(draft.rawYaml.value).toBe(source)
+    draft.selectTab('yaml')
+    draft.rawYaml.value = 'local: true\n'
+    prop.value = snapshot('', null)
+    await nextTick()
+    expect(draft.external.value).toBeUndefined()
+    expect(draft.prepareSave()!.baseRevision).toBe(snapshot(source).yaml_revision!)
+    scope.stop()
+  })
+
+  test('no unconditional write when the source has no usable revision', () => {
+    const { draft, scope } = setup()
+    draft.receive(snapshot('', null))
+    expect(draft.prepareSave()).toBeUndefined()
+    draft.updateForm({ model_defaults: { profiles: [{ name: 'first' }] } })
+    expect(() => draft.prepareSave()).toThrow()
     scope.stop()
   })
 
@@ -102,7 +179,7 @@ describe('Models & Protocols YAML draft', () => {
     draft.rawYaml.value = newer
     draft.selectTab('visual')
     const orig = draft.config.value
-    draft.saved(submitted)
+    draft.saved(submitted, snapshot(submitted.text).yaml_revision!)
     draft.updateForm({ ...orig, model_defaults: { ...orig.model_defaults, drop_unsupported_params: true } })
     draft.updateForm(orig)
     expect(draft.rawYaml.value).toBe(newer)

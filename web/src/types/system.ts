@@ -1,9 +1,12 @@
-export interface SystemConfig {
+export interface ConfigYamlSource {
+  yaml_content: string
+  yaml_revision: string | null
+}
+export interface SystemConfig extends ConfigYamlSource {
   port: number
   proof_server_url?: string
   proxy_configured: boolean
   auth_enabled: boolean
-  yaml_content: string
   log_level?: string
   dump_requests?: boolean
   debug_env_active?: boolean

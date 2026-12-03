@@ -49,10 +49,10 @@ export const systemApi = {
     return request<SystemConfig>('/config')
   },
 
-  updateConfigYaml(yamlContent: string): Promise<{ ok: boolean; message: string }> {
+  updateConfigYaml(yamlContent: string, baseRevision: string): Promise<{ ok: boolean; message: string; yaml_revision: string }> {
     return request('/config/yaml', {
       method: 'PUT',
-      body: JSON.stringify({ yaml_content: yamlContent }),
+      body: JSON.stringify({ yaml_content: yamlContent, base_revision: baseRevision }),
     })
   },
 
