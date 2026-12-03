@@ -73,7 +73,8 @@ async function runTask(task: ActiveTask) {
     task.running = false
     if (task.rerunPending) {
       task.rerunPending = false
-      void runTask(task)
+      // 卸载只丢弃本注册项的补跑；仍挂载且暂停的任务允许手动刷新。
+      if (activeTasks.has(task)) void runTask(task)
     }
   }
 }

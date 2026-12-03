@@ -1,5 +1,5 @@
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
-import type { UpdateLoggingConfigResponse } from '@/types/system.ts'
+import type { UpdateLoggingConfigRequest, UpdateLoggingConfigResponse } from '@/types/system.ts'
 
 type LoggingConfig = Partial<UpdateLoggingConfigResponse>
 
@@ -61,9 +61,21 @@ export function useLoggingDraft(initial: LoggingConfig) {
     debugEnvActive.value = serverValue('debug_env_active', debugEnvActive.value, Boolean(cfg.debug_env_active))
   }
 
-  function beginSave() {
+  function beginSave(): UpdateLoggingConfigRequest | undefined {
+    if (!Object.keys(local).length) return
+    // GET includes effective environment values and the resolved directory.
+    // Only the pending edits belong in the write, never the whole display form.
+    const { upstream_snapshot_keep, ...fields } = local
+    const payload: UpdateLoggingConfigRequest = fields
+    if (upstream_snapshot_keep !== undefined) {
+      const keep = Number.parseInt(upstream_snapshot_keep, 10)
+      if (Number.isNaN(keep) || keep < 0 || keep > 1000) {
+        throw new Error('上游快照保留条数必须是 0-1000 之间的整数')
+      }
+      payload.upstream_snapshot_keep = keep
+    }
     changedByRead = new Set()
-    return form.value
+    return payload
   }
 
   function endSave() {

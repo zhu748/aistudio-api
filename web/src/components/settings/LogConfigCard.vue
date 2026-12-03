@@ -66,17 +66,14 @@ const logLevels = [
 
 async function handleSave() {
   if (saving.value) return
-  const keep = Number.parseInt(form.value.upstream_snapshot_keep, 10)
-  if (Number.isNaN(keep) || keep < 0 || keep > 1000) {
-    toast.error('上游快照保留条数必须是 0-1000 之间的整数')
-    return
-  }
-  saving.value = true
   try {
-    const res = await systemApi.updateLoggingConfig({
-      ...draft.beginSave(),
-      upstream_snapshot_keep: keep,
-    })
+    const changes = draft.beginSave()
+    if (!changes) {
+      toast.info('没有需要保存的修改')
+      return
+    }
+    saving.value = true
+    const res = await systemApi.updateLoggingConfig(changes)
     draft.receive(res, true)
     toast.success('日志与转储配置已更新')
     emit('saved')
