@@ -30,28 +30,6 @@ const activeAccountMeta = computed(() => {
   }
 })
 
-const poolSummary = computed(() => {
-  const rows = accountsStore.accountRows
-  const total = rows.length
-  let ready = 0
-  let limited = 0
-  let verificationRequired = 0
-  let disabledOrExpired = 0
-
-  for (const a of rows) {
-    if (a.verification_required) {
-      verificationRequired += 1
-    } else if (a.enabled === false || a.session_expired) {
-      disabledOrExpired += 1
-    } else if (a.availability === 'partial' || a.is_available === false) {
-      limited += 1
-    } else {
-      ready += 1
-    }
-  }
-  return { total, ready, limited, verificationRequired, disabledOrExpired }
-})
-
 const successRateDisplay = computed(() => {
   const total = systemStore.totalRequests
   if (!total) return '—'
@@ -82,7 +60,7 @@ usePageRefresh(loadData)
 watch(
   () => systemStore.statsRange,
   (value) => {
-    if (value !== 'custom') void systemStore.fetchStats()
+    if (value !== 'custom') void systemStore.applyStatsRange()
   },
 )
 function seconds(value?: number | null) {
@@ -140,13 +118,20 @@ const rangeQuery = computed(() => ({
             class="field-input"
           ><button
             class="px-3 py-2 bg-slate-900 text-white rounded-lg text-xs"
-            @click="systemStore.fetchStats()"
+            @click="systemStore.applyStatsRange()"
           >
             查询
           </button>
         </template>
       </div>
     </div>
+    <p
+      v-if="systemStore.statsRangeError"
+      role="alert"
+      class="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm"
+    >
+      {{ systemStore.statsRangeError }}
+    </p>
     <p
       v-if="systemStore.statsError"
       role="alert"
@@ -173,7 +158,7 @@ const rangeQuery = computed(() => ({
       >
         <template #action>
           <button
-            v-if="poolSummary.total > 1"
+            v-if="accountsStore.poolHealth.all > 1"
             type="button"
             :disabled="systemStore.switchingNext"
             class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 transition-colors cursor-pointer disabled:opacity-50"
@@ -216,7 +201,7 @@ const rangeQuery = computed(() => ({
       <!-- 2. Account Pool Health -->
       <StatCard
         label="凭据池健康水位"
-        :value="`${poolSummary.ready} / ${poolSummary.total}`"
+        :value="`${accountsStore.poolHealth.ready} / ${accountsStore.poolHealth.all}`"
         sub-value="凭据就绪且无已知冷却"
         color="default"
       >
@@ -227,31 +212,31 @@ const rangeQuery = computed(() => ({
           <div class="flex items-center flex-wrap gap-x-2 gap-y-1 pt-1 text-[11px] font-mono tabular-nums">
             <span class="inline-flex items-center gap-1 text-emerald-700 whitespace-nowrap">
               <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-              就绪 {{ poolSummary.ready }}
+              就绪 {{ accountsStore.poolHealth.ready }}
             </span>
             <span class="text-slate-300">·</span>
             <span
               class="inline-flex items-center gap-1 whitespace-nowrap"
-              :class="poolSummary.limited > 0 ? 'text-amber-700 font-semibold' : 'text-slate-400'"
+              :class="accountsStore.poolHealth.limited > 0 ? 'text-amber-700 font-semibold' : 'text-slate-400'"
             >
               <span class="w-1.5 h-1.5 rounded-full bg-amber-500" />
-              模型冷却 {{ poolSummary.limited }}
+              模型冷却 {{ accountsStore.poolHealth.limited }}
             </span>
             <span
-              v-if="poolSummary.verificationRequired > 0"
+              v-if="accountsStore.poolHealth.verification > 0"
               class="text-slate-300"
             >·</span>
             <span
-              v-if="poolSummary.verificationRequired > 0"
+              v-if="accountsStore.poolHealth.verification > 0"
               class="inline-flex items-center gap-1 text-orange-700 font-semibold whitespace-nowrap"
             >
               <span class="w-1.5 h-1.5 rounded-full bg-orange-500" />
-              待验证 {{ poolSummary.verificationRequired }}
+              待验证 {{ accountsStore.poolHealth.verification }}
             </span>
             <span class="text-slate-300">·</span>
             <span class="inline-flex items-center gap-1 text-slate-400 whitespace-nowrap">
               <span class="w-1.5 h-1.5 rounded-full bg-slate-300" />
-              停用/失效 {{ poolSummary.disabledOrExpired }}
+              停用/失效 {{ accountsStore.poolHealth.disabled + accountsStore.poolHealth.expired }}
             </span>
           </div>
         </template>

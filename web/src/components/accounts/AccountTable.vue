@@ -8,6 +8,7 @@ import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import { duration, resultLabels } from '@/utils/requests.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
+import { accountHealth, countAccountHealth, type AccountHealthStatus } from '@/utils/accountHealth.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -53,7 +54,8 @@ function closeDetails() {
 
 // Search & status filter
 const searchKeyword = ref('')
-const statusFilter = ref<'all' | 'ready' | 'limited' | 'verification' | 'expired' | 'disabled'>('all')
+type StatusKey = 'all' | AccountHealthStatus
+const statusFilter = ref<StatusKey>('all')
 const selectedIds = ref<Set<string>>(new Set())
 const batchMode = ref(false)
 const batching = ref(false)
@@ -151,36 +153,7 @@ async function batch(action: 'enable' | 'disable' | 'probe') {
   }
 }
 
-const statusCounts = computed(() => {
-  let ready = 0
-  let limited = 0
-  let verification = 0
-  let expired = 0
-  let disabled = 0
-  for (const acc of props.accounts) {
-    if (acc.verification_required) {
-      verification += 1
-    } else if (acc.enabled === false) {
-      disabled += 1
-    } else if (acc.session_expired) {
-      expired += 1
-    } else if (acc.availability === 'partial' || acc.is_available === false) {
-      limited += 1
-    } else {
-      ready += 1
-    }
-  }
-  return {
-    all: props.accounts.length,
-    ready,
-    limited,
-    verification,
-    expired,
-    disabled,
-  }
-})
-
-type StatusKey = 'all' | 'ready' | 'limited' | 'verification' | 'expired' | 'disabled'
+const statusCounts = computed(() => countAccountHealth(props.accounts))
 
 const statusOptions = computed<
   { value: StatusKey; label: string; count: number; activeClass: string; idleClass?: string; itemClass?: string }[]
@@ -235,31 +208,9 @@ function setStatusFilter(value: string) {
 
 const filteredAccounts = computed<AccountWithStats[]>(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
+  const status = statusFilter.value
   return props.accounts.filter((acc) => {
-    if (statusFilter.value === 'verification') {
-      if (!acc.verification_required) return false
-    } else if (statusFilter.value === 'disabled') {
-      if (acc.enabled !== false || acc.verification_required) return false
-    } else if (statusFilter.value === 'expired') {
-      if (acc.enabled === false || acc.verification_required || !acc.session_expired) return false
-    } else if (statusFilter.value === 'limited') {
-      if (
-        acc.enabled === false ||
-        acc.verification_required ||
-        acc.session_expired ||
-        (acc.availability !== 'partial' && acc.is_available !== false)
-      )
-        return false
-    } else if (statusFilter.value === 'ready') {
-      if (
-        acc.enabled === false ||
-        acc.verification_required ||
-        acc.session_expired ||
-        acc.availability === 'partial' ||
-        acc.is_available === false
-      )
-        return false
-    }
+    if (status !== 'all' && accountHealth(acc) !== status) return false
 
     if (!kw) return true
     const inName = (acc.name || '').toLowerCase().includes(kw)

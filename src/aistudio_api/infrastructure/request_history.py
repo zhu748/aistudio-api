@@ -100,6 +100,20 @@ _EXPORT_PAGE_SIZE = 5000
 _SPARSE_EXPORT_LIMIT = 96
 _HISTORY_ORDER = " ORDER BY started_at DESC, request_id DESC"
 _ORDERED_WINDOW = _HISTORY_ORDER + " LIMIT ? OFFSET ?"
+_REQUESTS_TABLE = (
+    "requests (request_id TEXT PRIMARY KEY, started_at REAL NOT NULL, "
+    "model TEXT NOT NULL, account_id TEXT NOT NULL, key_id TEXT NOT NULL, "
+    "result TEXT NOT NULL, status_code INTEGER NOT NULL, payload TEXT NOT NULL)"
+)
+_FINISHED_ORDER_INDEX = (
+    "requests_finished_order ON requests("
+    "started_at DESC, request_id DESC) WHERE result != 'running'"
+)
+_TRIM_SCHEMA_DDL = (
+    f"CREATE TABLE {_REQUESTS_TABLE}",
+    "CREATE INDEX requests_result ON requests(result)",
+    f"CREATE INDEX {_FINISHED_ORDER_INDEX}",
+)
 # Count the whole b-tree directly when only a few rows must be excluded.
 # Bound the exclusion probe: on dense stores the original predicate can
 # use the much smaller finished-order index. IS NULL preserves != semantics
@@ -157,6 +171,37 @@ def _sparse_export_rowids(
     ).fetchall()
 
 
+def _trim_finished(connection: sqlite3.Connection, keep: int) -> None:
+    window, bound = _HISTORY_ORDER + " LIMIT -1 OFFSET ?", keep
+    # Near the cap, walking past every retained row to delete a handful
+    # dominates the history write. Use the inverse order only when the cheap
+    # finished-row count is exact and the table and indexes match our schema.
+    if (
+        keep >= 1024
+        and connection.execute(
+            "SELECT COUNT(*) = 3 FROM sqlite_master WHERE tbl_name = 'requests' AND sql IN (?, ?, ?)",
+            _TRIM_SCHEMA_DDL,
+        ).fetchone()[0]
+    ):
+        # Our result column is NOT NULL. A closed range seeks the running key
+        # even when single-value ANALYZE statistics make equality scan it all.
+        excess = connection.execute(
+            "SELECT CASE WHEN n < 129 THEN (SELECT COUNT(*) FROM requests) - n - ? END "
+            "FROM (SELECT COUNT(*) AS n FROM (SELECT 1 FROM requests "
+            "WHERE result >= 'running' AND result <= 'running' LIMIT 129))",
+            (keep,),
+        ).fetchone()[0]
+        if excess is not None and excess <= keep // 8:
+            if excess <= 0:
+                return
+            window, bound = " ORDER BY started_at, request_id LIMIT ?", excess
+    connection.execute(
+        "DELETE FROM requests WHERE request_id IN ("
+        "SELECT request_id FROM requests WHERE result != 'running'" + window + ")",
+        (bound,),
+    )
+
+
 class RequestHistory:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -205,12 +250,7 @@ class RequestHistory:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA secure_delete=ON")
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS requests ("
-                "request_id TEXT PRIMARY KEY, started_at REAL NOT NULL, "
-                "model TEXT NOT NULL, account_id TEXT NOT NULL, key_id TEXT NOT NULL, "
-                "result TEXT NOT NULL, status_code INTEGER NOT NULL, payload TEXT NOT NULL)"
-            )
+            connection.execute("CREATE TABLE IF NOT EXISTS " + _REQUESTS_TABLE)
             for column in (
                 "started_at",
                 "model",
@@ -221,10 +261,7 @@ class RequestHistory:
                 connection.execute(
                     f"CREATE INDEX IF NOT EXISTS requests_{column} ON requests({column})"
                 )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS requests_finished_order ON requests("
-                "started_at DESC, request_id DESC) WHERE result != 'running'"
-            )
+            connection.execute("CREATE INDEX IF NOT EXISTS " + _FINISHED_ORDER_INDEX)
             self.path.chmod(0o600)
             self._schema_ready = True
 
@@ -296,12 +333,7 @@ class RequestHistory:
                     "DELETE FROM requests WHERE result != 'running' AND started_at < ?",
                     (now - settings.history_days * 86400,),
                 )
-                connection.execute(
-                    "DELETE FROM requests WHERE request_id IN ("
-                    "SELECT request_id FROM requests WHERE result != 'running' "
-                    "ORDER BY started_at DESC, request_id DESC LIMIT -1 OFFSET ?)",
-                    (settings.history_max_rows,),
-                )
+                _trim_finished(connection, settings.history_max_rows)
                 self._last_cleanup = now
 
     def query(

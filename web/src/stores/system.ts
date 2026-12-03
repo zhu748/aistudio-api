@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { RotationStatusResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
@@ -8,11 +8,18 @@ import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 
+type StatsPreset = 'today' | '24h' | '7d' | '14d'
+type AppliedStatsRange = StatsPreset | { since: string; until: string }
+
 export const useSystemStore = defineStore('system', () => {
   const stats = ref<RequestMetricsResponse | null>(null)
-  const statsRange = ref('24h')
+  const statsRange = ref<StatsPreset | 'custom'>('24h')
   const customSince = ref('')
   const customUntil = ref('')
+  const statsRangeError = ref<string | null>(null)
+  watch([customSince, customUntil], () => { statsRangeError.value = null }, { flush: 'sync' })
+  // 轮询只读已提交的范围；预设保留为预设，以便跨过本地午夜时重新计算。
+  const appliedStatsRange = ref<AppliedStatsRange>('24h')
   const rotationError = ref<string | null>(null)
   const statsLatest = useLatest()
   // 与 statsLatest 同款：轮换状态会被布局/视图轮询与操作后刷新并发触发，
@@ -32,27 +39,41 @@ export const useSystemStore = defineStore('system', () => {
   const totalTokens = computed(() => stats.value?.totals?.total_tokens ?? 0)
   const promptTokens = computed(() => stats.value?.totals?.prompt_tokens ?? 0)
   const completionTokens = computed(() => stats.value?.totals?.completion_tokens ?? 0)
+
+  function applyStatsRange() {
+    if (statsRange.value === 'custom') {
+      const since = new Date(customSince.value).getTime() / 1000
+      const until = new Date(customUntil.value).getTime() / 1000
+      if (!Number.isFinite(since) || !Number.isFinite(until) || since > until) {
+        const msg = '请选择有效的开始和结束时间'
+        if (!statsRangeError.value) useToastStore().error(msg)
+        statsRangeError.value = msg
+        return false
+      }
+      appliedStatsRange.value = { since: String(since), until: String(until) }
+    } else {
+      appliedStatsRange.value = statsRange.value
+    }
+    statsRangeError.value = null
+    return fetchStats()
+  }
+
+  function statsParams() {
+    const range = appliedStatsRange.value
+    if (typeof range !== 'string') return new URLSearchParams(range)
+    if (range === 'today') {
+      const midnight = new Date().setHours(0, 0, 0, 0)
+      return new URLSearchParams({ since: String(midnight / 1000) })
+    }
+    const hours = range === '7d' ? 168 : range === '14d' ? 336 : 24
+    return new URLSearchParams({ lookback_hours: String(hours) })
+  }
+
   async function fetchStats() {
     const isLatest = statsLatest.begin()
     loading.value = true
     try {
-      const params = new URLSearchParams()
-      if (statsRange.value === 'today') {
-        const midnight = new Date()
-        midnight.setHours(0, 0, 0, 0)
-        params.set('since', String(midnight.getTime() / 1000))
-      } else if (statsRange.value === 'custom') {
-        const since = new Date(customSince.value).getTime() / 1000
-        const until = new Date(customUntil.value).getTime() / 1000
-        if (!Number.isFinite(since) || !Number.isFinite(until) || since > until)
-          throw new Error('请选择有效的开始和结束时间')
-        params.set('since', String(since))
-        params.set('until', String(until))
-      } else {
-        const hours = statsRange.value === '7d' ? 168 : statsRange.value === '14d' ? 336 : 24
-        params.set('lookback_hours', String(hours))
-      }
-      const response = await operationsApi.metrics(params)
+      const response = await operationsApi.metrics(statsParams())
       if (!isLatest()) return false
       stats.value = response
       statsError.value = null
@@ -123,6 +144,8 @@ export const useSystemStore = defineStore('system', () => {
     statsRange,
     customSince,
     customUntil,
+    statsRangeError,
+    appliedStatsRange,
     rotationError,
     rotation,
     loading,
@@ -136,6 +159,7 @@ export const useSystemStore = defineStore('system', () => {
     promptTokens,
     completionTokens,
     statsError,
+    applyStatsRange,
     fetchStats,
     fetchRotation,
     clearCooldown,

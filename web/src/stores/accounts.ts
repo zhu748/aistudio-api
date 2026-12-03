@@ -13,6 +13,7 @@ import type {
 } from '@/types'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import { countAccountHealth } from '@/utils/accountHealth.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 
 export const useAccountsStore = defineStore('accounts', () => {
@@ -96,6 +97,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     for (const [k, v] of nextCache) rowCache.set(k, v)
     return rows
   })
+
+  const poolHealth = computed(() => countAccountHealth(accountRows.value))
 
   // 请求代次：轮询与操作后的 fetchAll 可能乱序返回，只让最新一次写状态。
   const fetchLatest = useLatest()
@@ -363,6 +366,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     activeId,
     rotationAccounts,
     accountRows,
+    poolHealth,
     loading,
     activatingId,
     importing,
