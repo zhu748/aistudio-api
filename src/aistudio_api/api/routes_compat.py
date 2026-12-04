@@ -29,6 +29,7 @@ from aistudio_api.api.keepalive import (
     HeartbeatStreamingResponse,
     keepalive_response,
 )
+from aistudio_api.api.request_resume import activate_resume, reject_resume
 from aistudio_api.api.response_models import GeminiGenerateContentResponse
 from aistudio_api.api.schemas_compat import (
     ClaudeMessagesCreateRequest,
@@ -218,6 +219,8 @@ async def openai_chat_completions(
     client: AIStudioClient = Depends(get_client),
 ):
     """OpenAI Chat Completions 兼容端点。"""
+    if req.messages and req.n in (None, 1):
+        activate_resume(http_request)
     # 思考强度统一归一化后记录（优先），同时保留客户端原始形态便于面板排查
     record_requested_parameters(
         {
@@ -240,6 +243,7 @@ async def openai_chat_completions(
         try:
             gemini_req, resolved_model = await openai_to_gemini_request(req)
         except ValueError as exc:
+            reject_resume(http_request)
             raise HTTPException(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
@@ -249,6 +253,11 @@ async def openai_chat_completions(
             include_usage = _truthy(req.stream_options.get("include_usage"))
         # 响应侧停止词防御需要原始 stop（上游不执行 stopSequences 时截断）
         stop_sequences = _normalized_stop_sequences(req.stop)
+
+        # Empty transformed history is rejected by Gemini normalization.
+        # Let that unchanged error formatter send the original POST response.
+        if not gemini_req.contents:
+            reject_resume(http_request)
 
         logger.info(
             "OpenAI 兼容请求: model=%s → %s, stream=%s, 轮数=%d",
@@ -324,7 +333,8 @@ async def openai_responses(
         observation.requested_model = req.model
         observation.is_stream = req.stream
 
-    if req.background is True or req._literal_store_true:
+    unsupported_mode = req.background is True or req._literal_store_true
+    if unsupported_mode:
         # Neither jobs nor stored responses can be retrieved. Preserve earlier
         # input errors, but never commit inline keepalives for these requests.
         try:
@@ -333,6 +343,9 @@ async def openai_responses(
             raise HTTPException(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
+
+    if not unsupported_mode and not req.previous_response_id:
+        activate_resume(http_request)
 
     def register_failure(handler: ResponsesFailure) -> None:
         http_request.state.stream_failure = handler
@@ -376,6 +389,7 @@ async def openai_responses(
         try:
             gemini_req, resolved_model = await responses_to_gemini_request(req)
         except ValueError as exc:
+            reject_resume(http_request)
             raise HTTPException(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
@@ -500,13 +514,22 @@ async def claude_messages(
             },
         )
 
+    if req.messages:
+        activate_resume(http_request)
+
     async def respond():
         try:
             gemini_req, resolved_model = await claude_to_gemini_request(req)
         except ValueError as exc:
+            reject_resume(http_request)
             raise HTTPException(
                 400, detail={"message": str(exc), "type": "bad_request"}
             ) from exc
+
+        # Empty transformed history is rejected by Gemini normalization.
+        # Let that unchanged error formatter send the original POST response.
+        if not gemini_req.contents:
+            reject_resume(http_request)
 
         logger.info(
             "Claude 兼容请求: model=%s → %s, stream=%s, 轮数=%d",

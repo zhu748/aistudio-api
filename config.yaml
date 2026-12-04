@@ -1,4 +1,7 @@
 api_keys: []
+network:
+  # 仅启用续接的生成请求；0 表示断线即取消，不延长请求总时限。
+  disconnect_grace_seconds: 30
 anti_truncation:
   enabled: false
   tool_name: router_emit

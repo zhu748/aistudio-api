@@ -11,10 +11,11 @@ from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from aistudio_api import reconnect_config as reconnect
 from aistudio_api.api.state import runtime_state
-from aistudio_api.config import settings
+from aistudio_api.config import config_file_path, settings
 from aistudio_api.infrastructure.gateway.model_defaults import (
     _resolve_config_path,
     config_file_write_lock,
@@ -188,9 +189,11 @@ async def update_config_yaml(
     from aistudio_api.api.dependencies import is_admin_password_session
 
     try:
-        parsed = yaml.safe_load(req.yaml_content)
+        parsed = await asyncio.to_thread(reconnect.load_yaml_update, req.yaml_content)
         if parsed is not None and not isinstance(parsed, dict):
             raise HTTPException(400, detail="YAML 顶层必须为字典结构")
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e)) from e
     except yaml.YAMLError as e:
         raise HTTPException(400, detail=f"YAML 语法格式错误: {e}") from e
     config_yaml_path = _resolve_config_path(None)
@@ -249,6 +252,36 @@ async def update_config_yaml(
         raise
     except Exception as e:
         raise HTTPException(500, detail=f"写入配置文件失败: {e}") from e
+
+
+class UpdateReconnectConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    disconnect_grace_seconds: int = Field(strict=True, ge=0, le=reconnect.MAX_SECONDS)
+    base_revision: str = Field(strict=True, pattern="^[0-9a-f]{64}$")
+
+
+@protected_router.get("/config/reconnect")
+def get_reconnect_config() -> reconnect.GraceConfig:
+    try:
+        return reconnect.read_grace(config_file_path())
+    except (ValueError, yaml.YAMLError, RecursionError, OverflowError) as e:
+        raise HTTPException(400, reconnect.EDITOR_ERROR) from e
+    except OSError as e:
+        raise HTTPException(503, "无法读取配置文件，请检查文件权限后重试") from e
+
+
+@protected_router.put("/config/reconnect")
+def update_reconnect_config(req: UpdateReconnectConfigRequest) -> reconnect.GraceConfig:
+    try:
+        return reconnect.save_grace(
+            config_file_path(), req.disconnect_grace_seconds, req.base_revision
+        )
+    except reconnect.GraceConflict as e:
+        raise HTTPException(409, str(e)) from e
+    except (ValueError, yaml.YAMLError, RecursionError, OverflowError) as e:
+        raise HTTPException(400, reconnect.EDITOR_ERROR) from e
+    except OSError as e:
+        raise HTTPException(503, "无法保存断线宽限期，请检查文件权限后重试") from e
 
 
 class LoggingConfigRequest(BaseModel):

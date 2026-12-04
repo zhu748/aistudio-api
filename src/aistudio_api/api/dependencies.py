@@ -377,13 +377,13 @@ def is_admin_password_session(request: Request) -> bool:
     return validate_web_session(token, web_password)
 
 
-def require_api_key(request: Request) -> None:
-    """保护对外 Gemini API 路由 (通过 config.yaml 中的 api_keys 配置)。"""
+def authenticated_api_key(request: Request) -> bytes | None:
+    """Return only the validated credential, or None for explicit open mode."""
     all_valid_keys = _all_configured_api_keys()
 
     web_password = (settings.web_password or "").strip()
     if not all_valid_keys and not web_password and settings.allow_no_auth:
-        return
+        return None
     if not all_valid_keys and not web_password:
         raise HTTPException(503, "Authentication is not configured")
 
@@ -410,7 +410,7 @@ def require_api_key(request: Request) -> None:
         context = current_request.get()
         if context is not None:
             context.key_id = hashlib.sha256(token_bytes).hexdigest()[:12]
-        return
+        return token_bytes
 
     # 匹配管理密码（管理员具备超级 API 访问权限），同样用 bytes 常量时间比较
     web_password = settings.web_password
@@ -422,7 +422,7 @@ def require_api_key(request: Request) -> None:
         context = current_request.get()
         if context is not None:
             context.key_id = "admin"
-        return
+        return token_bytes
     client_ip = request.client.host if request.client else "unknown"
     logger.warning("API 鉴权失败: 客户端=%s, API Key 无效", client_ip)
     raise HTTPException(
@@ -433,6 +433,10 @@ def require_api_key(request: Request) -> None:
         },
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def require_api_key(request: Request) -> None:
+    authenticated_api_key(request)
 
 
 def get_client(request: Request) -> AIStudioClient:

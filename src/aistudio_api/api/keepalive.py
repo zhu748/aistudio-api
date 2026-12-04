@@ -15,6 +15,8 @@ from aistudio_api.config import settings
 from aistudio_api.domain.errors import RequestMemoryLimitExceeded
 from aistudio_api.infrastructure.request_context import record_result
 
+from .request_resume import managed_send
+
 STREAM_HEADERS = {
     "Cache-Control": "no-cache, no-transform",
     "X-Accel-Buffering": "no",
@@ -35,6 +37,9 @@ class HeartbeatStreamingResponse(StreamingResponse):
         lock = anyio.Lock()
 
         async def bounded_send(message: Message) -> None:
+            if managed_send.get():
+                await send(message)
+                return
             try:
                 with anyio.fail_after(settings.stream_send_timeout):
                     await send(message)

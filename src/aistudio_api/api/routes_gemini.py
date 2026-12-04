@@ -27,6 +27,7 @@ from aistudio_api.infrastructure.signature_trace import (
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .dependencies import get_client
+from .request_resume import activate_resume
 from .schemas import GeminiCountTokensRequest, GeminiGenerateContentRequest
 
 logger = get_logger("routes.gemini")
@@ -367,6 +368,8 @@ async def generate_content(
     client: AIStudioClient = Depends(get_client),
 ):
     clean_model = _validate_generation_model(model_path, req)
+    if req.contents:
+        activate_resume(http_request)
     set_trace_protocol("gemini")
     logger.debug("收到 generateContent 请求: model=%s", clean_model)
 
@@ -414,6 +417,8 @@ async def stream_generate_content(
     client: AIStudioClient = Depends(get_client),
 ):
     clean_model = _validate_generation_model(model_path, req)
+    if req.contents:
+        activate_resume(http_request)
     set_trace_protocol("gemini")
     logger.debug("收到 streamGenerateContent 请求: model=%s", clean_model)
     return await handle_gemini_generate_content(

@@ -2,6 +2,11 @@ export interface ConfigYamlSource {
   yaml_content: string
   yaml_revision: string | null
 }
+export interface ReconnectConfig {
+  disconnect_grace_seconds: number
+  source: 'default' | 'yaml' | 'invalid'
+  base_revision: string | null
+}
 export interface SystemConfig extends ConfigYamlSource {
   port: number
   proof_server_url?: string

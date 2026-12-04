@@ -329,6 +329,12 @@ If you do not need new snapshots of successful upstream model calls, set `AISTUD
 
 Changing settings, clearing snapshots, or switching directories does not cancel writes already in progress. To remove existing snapshots, pause traffic and let captures finish, then clear snapshots and check the inventory with `GET /api/requests/upstream-snapshots`. The inventory covers only the current directory. Switching directories does not clear the previous one, so check it separately.
 
+### Keeping a generation after disconnect
+
+In **Settings → Transport & keepalive → Keep generation after disconnect**, set `network.disconnect_grace_seconds` to an integer from 0 to 120. An omitted setting means 30 seconds; 0 cancels immediately. Saving affects only newly admitted generations that opt in with a reconnect key. Ordinary requests still cancel on disconnect. The window does not extend the original request deadline or change outbound keepalive or SSE heartbeats.
+
+Resuming requires a client that implements the gateway's reconnect protocol and reaches the same process. An ordinary SDK retry can start and bill another generation. The control is available in a source build or an image containing the updated dashboard. Keep the same configuration file or persistent volume to retain the setting across restarts; restarting loses the generation itself.
+
 ### OpenAI / Claude Compatibility Layer (compat)
 
 Model-name mapping for the `/v1/chat/completions` and `/v1/messages` endpoints (hot-reloaded with `config.yaml`):

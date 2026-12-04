@@ -14,6 +14,7 @@ import type {
   ThinkingLevelsConfig,
   UpdateThinkingLevelsConfigRequest,
   KeepaliveConfig,
+  ReconnectConfig,
   UpdateKeepaliveConfigRequest,
   LogsResponse,
 } from '@/types'
@@ -94,6 +95,17 @@ export const systemApi = {
 
   getKeepaliveConfig(): Promise<KeepaliveConfig> {
     return request<KeepaliveConfig>('/config/keepalive')
+  },
+
+  getReconnectConfig(): Promise<ReconnectConfig> {
+    return request('/config/reconnect')
+  },
+
+  updateReconnectConfig(seconds: number, revision: string): Promise<ReconnectConfig> {
+    return request('/config/reconnect', {
+      method: 'PUT',
+      body: JSON.stringify({ disconnect_grace_seconds: seconds, base_revision: revision }),
+    })
   },
 
   updateKeepaliveConfig(req: UpdateKeepaliveConfigRequest): Promise<KeepaliveConfig> {

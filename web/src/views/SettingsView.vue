@@ -7,6 +7,7 @@ import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
 import KeepaliveCard from '@/components/settings/KeepaliveCard.vue'
+import ReconnectCard from '@/components/settings/ReconnectCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
 import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
@@ -44,7 +45,7 @@ function switchTab(tab: SettingsTab) {
 
 const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activity }[] = [
   { key: 'general', label: '日志与调试', desc: '日志级别与请求报文转储', icon: Activity },
-  { key: 'transport', label: '传输与保活', desc: '抗截断与出站保活', icon: KeyRound },
+  { key: 'transport', label: '传输与保活', desc: '断线保留、抗截断与出站保活', icon: KeyRound },
   { key: 'thinking', label: '思考强度', desc: '按模型设置并锁定思考档位', icon: BrainCircuit },
   { key: 'apikeys', label: '客户端密钥', desc: '入站 API Keys 鉴权管理', icon: Key },
   { key: 'models', label: '模型与协议规则', desc: 'OpenAI/Claude 映射与 YAML', icon: SlidersHorizontal },
@@ -235,6 +236,7 @@ usePageRefresh(loadConfig)
       class="space-y-5"
     >
       <KeepaliveCard />
+      <ReconnectCard />
       <AntiTruncationCard />
     </div>
 

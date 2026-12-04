@@ -113,16 +113,26 @@ _TEMPLATE_CONFIG_PATHS = (
 )
 
 
+def config_file_path(config_path: str | os.PathLike[str] | None = None) -> Path:
+    """Active path without first-run seeding (read-only settings)."""
+    if config_path is not None:
+        return Path(config_path)
+    return Path(os.getenv("AISTUDIO_CONFIG_FILE") or _DEFAULT_CONFIG_PATH)
+
+
+def get_disconnect_grace_seconds() -> int:
+    """Snapshot once when accepting a new keyed generation, never on a reattach."""
+    from aistudio_api.reconnect_config import effective_grace
+
+    return effective_grace(config_file_path().absolute())
+
+
 def resolve_config_file(config_path: str | os.PathLike[str] | None = None) -> Path:
     """解析配置文件路径（优先使用 AISTUDIO_CONFIG_FILE 环境变量）。
 
     若目标路径配置文件不存在，则自动从内置配置模板初始化复制，绝不覆盖已有配置文件。
     """
-    if config_path is not None:
-        target = Path(config_path)
-    else:
-        override = os.getenv("AISTUDIO_CONFIG_FILE")
-        target = Path(override) if override else _DEFAULT_CONFIG_PATH
+    target = config_file_path(config_path)
 
     if not target.exists():
         for template in _TEMPLATE_CONFIG_PATHS:

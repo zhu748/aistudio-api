@@ -421,6 +421,29 @@ class RequestHistory:
                 _trim_finished(connection, settings.history_max_rows)
                 self._last_cleanup = now
 
+    def update_delivery(
+        self,
+        request_id: str,
+        result: str,
+        status: int,
+        first_byte_ms: float | None,
+        state: str,
+    ) -> None:
+        """Update an existing logical run, never resurrect a cleared history row."""
+        with self._lock, self._write_connect() as connection:
+            changed = connection.execute(
+                """
+                UPDATE requests SET result = ?, status_code = ?, payload = json_set(
+                    payload, '$.result', ?, '$.status_code', ?, '$.first_byte_ms', ?,
+                    '$.delivery_state', ?
+                ) WHERE request_id = ? AND json_valid(payload)
+                  AND json_type(payload, '$.producer_result') = 'text'
+                """,
+                (result, status, result, status, first_byte_ms, state, request_id),
+            ).rowcount
+            if changed:
+                self._metrics_revision += 1
+
     def query(
         self,
         *,
@@ -673,7 +696,7 @@ class RequestHistory:
     def recover_interrupted(self) -> int:
         """Called once at server startup, before accepting new requests."""
         with self._lock, self._write_connect() as connection:
-            return connection.execute(
+            running = connection.execute(
                 """
                 UPDATE requests SET result = 'interrupted', status_code = 0,
                     payload = json_set(
@@ -688,6 +711,16 @@ class RequestHistory:
                 """,
                 ("服务重启前调用未完成",),
             ).rowcount
+
+            awaiting = connection.execute(
+                """
+                UPDATE requests SET result = 'cancelled', payload = json_set(
+                    payload, '$.result', 'cancelled', '$.delivery_state', 'expired'
+                ) WHERE result = 'awaiting_delivery' AND json_valid(payload)
+                  AND json_extract(payload, '$.delivery_state') = 'awaiting_delivery'
+                """
+            ).rowcount
+            return running + awaiting
 
     def dashboard_metrics(
         self,

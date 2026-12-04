@@ -290,6 +290,8 @@ account_presets:
 # 保存即写此文件并自动重启保活任务；环境变量 AISTUDIO_KEEPALIVE_URL /
 # _INTERVAL / _ALLOW_PRIVATE 优先级更高（面板无法覆盖，仅展示）。
 network:
+  # 断线后保留生成的最长时间（0–120 秒）；与下方出站保活无关。
+  disconnect_grace_seconds: 30
   keepalive_url: ""
   keepalive_interval: 60
   keepalive_allow_private: false

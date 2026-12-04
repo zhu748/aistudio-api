@@ -37,6 +37,7 @@ from aistudio_api.infrastructure.utils.logger import (
 
 from .dependencies import require_api_key, require_web_auth
 from .request_middleware import RequestMiddleware
+from .request_resume import ResumeRegistry
 from .routes_account_imports import router as account_imports_router
 from .routes_accounts import router as accounts_router
 from .routes_compat import router as compat_router
@@ -476,6 +477,7 @@ async def _start_signer() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_auth_configured()
+    _resume_registry.closed = False
     from aistudio_api.infrastructure.utils.log_files import start_file_logging
 
     start_file_logging()
@@ -546,12 +548,16 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        # A cancelled to_thread await cannot stop a child from starting later.
-        # Wait for launch ownership before the shutdown path stops the daemon.
+        # Fence and drain producers before shutting down shared resources.
         try:
-            await asyncio.shield(signer_task)
+            await _resume_registry.drain()
         finally:
-            await _graceful_shutdown(tier_task, rotate_task, env_probe_task, client)
+            # A cancelled to_thread await cannot prevent a child from starting
+            # later. Preserve launch ownership before stopping the daemon.
+            try:
+                await asyncio.shield(signer_task)
+            finally:
+                await _graceful_shutdown(tier_task, rotate_task, env_probe_task, client)
 
 
 async def _graceful_shutdown(
@@ -920,7 +926,12 @@ async def compat_cors_middleware(request: Request, call_next):
     return response
 
 
-app.add_middleware(RequestMiddleware, memory_budget=runtime_state.request_memory)
+_resume_registry = ResumeRegistry()
+app.add_middleware(
+    RequestMiddleware,
+    memory_budget=runtime_state.request_memory,
+    resume_registry=_resume_registry,
+)
 
 
 def ensure_auth_configured() -> None:

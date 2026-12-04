@@ -54,6 +54,14 @@ from aistudio_api.infrastructure.utils.logger import (
 )
 from aistudio_api.infrastructure.utils.redaction import redact_text
 
+from .request_resume import (
+    ATTACH_PATH,
+    RUN_HEADER,
+    ResumeRegistry,
+    Run,
+    generation_path,
+)
+
 logger = get_logger("requests")
 _DOWNSTREAM_DISCONNECT = "Downstream disconnected (client or reverse proxy)"
 _CHAT_DONE = b"data: [DONE]\n\n"
@@ -287,9 +295,14 @@ class _ResponseObserver:
 
 class RequestMiddleware:
     def __init__(
-        self, app: ASGIApp, *, memory_budget: RequestMemoryBudget | None = None
+        self,
+        app: ASGIApp,
+        *,
+        memory_budget: RequestMemoryBudget | None = None,
+        resume_registry: ResumeRegistry | None = None,
     ) -> None:
         self.app = app
+        self.resume_registry = resume_registry or ResumeRegistry()
         self.active = 0
         self.memory_budget = memory_budget or RequestMemoryBudget(
             settings.inflight_memory_bytes
@@ -318,6 +331,36 @@ class RequestMiddleware:
                 # 编码重建（raw_path 仅信息性字段，路由按 path 进行）。
                 raw_path = urllib.parse.quote(path, safe="/%").encode("ascii")
             scope = {**scope, "path": path, "raw_path": raw_path}
+        keys = (
+            [v for k, v in scope["headers"] if k.lower() == RUN_HEADER]
+            if (scope["method"] == "GET" and path == ATTACH_PATH)
+            or (scope["method"] == "POST" and generation_path(path))
+            else []
+        )
+        if keys or (scope["method"] == "GET" and path == ATTACH_PATH):
+            # Do not keep the physical send or mutable original request state
+            # in the detached task. Only the upload reader survives until EOF.
+            async def produce(run: Run, upload: Receive) -> None:
+                producer_scope = {
+                    **scope,
+                    "state": {**scope["state"], "resume_run": run},
+                }
+                await self._process(original_scope, upload, run, scope=producer_scope)
+
+            if await self.resume_registry.dispatch(scope, keys, receive, send, produce):
+                return
+        await self._process(original_scope, receive, None, scope=scope, send=send)
+
+    async def _process(
+        self,
+        original_scope: Scope,
+        receive: Receive,
+        run: Run | None,
+        *,
+        scope: Scope,
+        send: Send | None = None,
+    ) -> None:
+        path = scope["path"]
         # /v1/messages/count_tokens 是纯本地 token 估算接口（routes_compat 的
         # claude_count_tokens），不产生上游模型调用，不应占并发名额或进历史统计。
         model_call = (
@@ -360,15 +403,22 @@ class RequestMiddleware:
             context.requested_model = path.removeprefix("/v1beta/").split(":", 1)[0]
             context.model = context.requested_model
         observer = _ResponseObserver()
+        if run is not None:
+            run.context = context
+            context.status_code, context.first_byte_ms = run.status, run.first_byte_ms
         token = current_request.set(context)
         started_at, started = time.time(), time.perf_counter()
         headers = {k.decode("latin1"): v.decode("latin1") for k, v in scope["headers"]}
         admitted = False
         memory = RequestMemory(self.memory_budget) if model_call else None
         memory_token = current_request_memory.set(memory) if memory else None
-        request_timeout = asyncio.timeout(settings.request_timeout)
+        request_timeout = (
+            asyncio.timeout_at(run.deadline)
+            if run is not None
+            else asyncio.timeout(settings.request_timeout)
+        )
         history_start: asyncio.Task[None] | None = None
-        disconnect_scope = anyio.CancelScope() if model_call else None
+        disconnect_scope = anyio.CancelScope() if model_call and run is None else None
         disconnect_watch: asyncio.Task[Message] | None = None
 
         async def reply(code: int, message: str) -> None:
@@ -557,70 +607,20 @@ class RequestMiddleware:
                     )
             return message
 
-        async def observed_send(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                observer.response_started = True
-                observer.status = message["status"]
-                raw_headers = list(message.get("headers", []))
-                raw_headers = [
-                    (k, v) for k, v in raw_headers if k.lower() != b"x-request-id"
-                ]
-                raw_headers.append((b"x-request-id", context.request_id.encode()))
-                message = {**message, "headers": raw_headers}
-                observer.response_headers = {
-                    k.decode("latin1"): v.decode("latin1") for k, v in raw_headers
-                }
-                observer.is_stream = "text/event-stream" in (
-                    observer.response_headers.get("content-type", "")
-                )
-                context.is_stream = observer.is_stream
-            elif message["type"] == "http.response.body":
-                body = message.get("body", b"")
-                observer.sent_bytes += len(body)
-                if (
-                    dump_enabled
-                    and not observer.is_stream
-                    and not observer.response_body_truncated
-                ):
-                    if (
-                        len(observer.response_body) + len(body)
-                        <= settings.dump_max_bytes
-                    ):
-                        observer.response_body.extend(body)
-                    else:
-                        observer.response_body.clear()
-                        observer.response_body_truncated = True
-            observer.sending = True
-            if model_call:
-                try:
-                    # Bound the actual socket send outside BaseHTTPMiddleware's
-                    # memory channels, including the final timeout error body.
-                    async with asyncio.timeout(settings.stream_send_timeout):
-                        try:
-                            await send(message)
-                        except BaseException:
-                            if native is not None:
-                                native.close()
-                            raise
-                except TimeoutError as exc:
-                    detail = "Downstream response send timed out"
-                    if not observer.response_delivered:
-                        context.result, context.error = "cancelled", detail
-                    raise OSError(detail) from exc
-            else:
-                await send(message)
-            observer.sending = False
+        def observe_accepted(message: Message) -> None:
             if message["type"] == "http.response.start":
                 # History reports only headers accepted by the outer ASGI send.
-                context.status_code = message["status"]
+                if run is None:
+                    context.status_code = message["status"]
             elif message["type"] == "http.response.body":
                 body = message.get("body", b"")
                 # Count any accepted bytes, including keepalives, but not a
                 # blocked or rejected write. Model content timing is separate.
                 if body and observer.first_byte_ms is None:
                     observer.first_byte_ms = (time.perf_counter() - started) * 1000
-                    context.first_byte_ms = observer.first_byte_ms
-                    if model_call:
+                    if run is None:
+                        context.first_byte_ms = observer.first_byte_ms
+                    if model_call and run is None:
                         request_event(
                             "streaming" if observer.is_stream else "response",
                             "首个响应数据已发送",
@@ -644,8 +644,8 @@ class RequestMiddleware:
                     ):
                         observer.chat_choice_finished = True
                     if responses_call and body.startswith(b"event: response."):
-                        # Internal ASGI channels may run ahead. Commit protocol
-                        # progress only after the outer transport accepted it.
+                        # Legacy commits after the physical write. A keyed run
+                        # commits once when this frame enters its durable journal.
                         accepted = scope["state"].get("responses_accept_event")
                         if callable(accepted):
                             accepted(body)
@@ -680,6 +680,66 @@ class RequestMiddleware:
                         context.error,
                         context.finish_reason,
                     )
+
+        async def observed_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                observer.response_started = True
+                observer.status = message["status"]
+                raw_headers = list(message.get("headers", []))
+                raw_headers = [
+                    (k, v) for k, v in raw_headers if k.lower() != b"x-request-id"
+                ]
+                raw_headers.append((b"x-request-id", context.request_id.encode()))
+                message = {**message, "headers": raw_headers}
+                observer.response_headers = {
+                    k.decode("latin1"): v.decode("latin1") for k, v in raw_headers
+                }
+                observer.is_stream = "text/event-stream" in (
+                    observer.response_headers.get("content-type", "")
+                )
+                context.is_stream = observer.is_stream
+            elif message["type"] == "http.response.body":
+                body = message.get("body", b"")
+                observer.sent_bytes += len(body)
+                if (
+                    dump_enabled
+                    and not observer.is_stream
+                    and not observer.response_body_truncated
+                ):
+                    if (
+                        len(observer.response_body) + len(body)
+                        <= settings.dump_max_bytes
+                    ):
+                        observer.response_body.extend(body)
+                    else:
+                        observer.response_body.clear()
+                        observer.response_body_truncated = True
+            observer.sending = True
+            if run is not None:
+                await run.replay.publish(message, observe_accepted)
+            elif model_call:
+                assert send is not None
+                try:
+                    # Bound the actual socket send outside BaseHTTPMiddleware's
+                    # memory channels, including the final timeout error body.
+                    async with asyncio.timeout(settings.stream_send_timeout):
+                        try:
+                            await send(message)
+                        except BaseException:
+                            if native is not None:
+                                native.close()
+                            raise
+                except TimeoutError as exc:
+                    detail = "Downstream response send timed out"
+                    if not observer.response_delivered:
+                        context.result, context.error = "cancelled", detail
+                    raise OSError(detail) from exc
+            else:
+                assert send is not None
+                await send(message)
+            observer.sending = False
+            if run is None:
+                observe_accepted(message)
 
         try:
             # Reserve a slot before the first await, including history I/O.
@@ -727,15 +787,17 @@ class RequestMiddleware:
                         context.error = "Request body exceeds configured limit"
                         await reply(413, context.error)
                         return
-                    assert disconnect_scope is not None
-                    with disconnect_scope:
+                    with disconnect_scope or contextlib.nullcontext():
                         await self.app(scope, observed_receive, observed_send)
                         if (
                             observer.responses_completed_sent
                             and observer.completed
-                            and context.status_code == 200
+                            and observer.status == 200
                             and not observer.client_disconnected
-                            and not disconnect_scope.cancel_called
+                            and (
+                                disconnect_scope is None
+                                or not disconnect_scope.cancel_called
+                            )
                             and not request_timeout.expired()
                         ):
                             # The Responses producer returned after both its success
@@ -752,7 +814,7 @@ class RequestMiddleware:
             if observer.client_disconnected:
                 return
             if observer.response_delivered:
-                if observer.sending:
+                if run is None and observer.sending:
                     # The earlier terminal/JSON send succeeded. The trailing
                     # write may have partially completed: don't try it again.
                     raise OSError(
@@ -769,7 +831,7 @@ class RequestMiddleware:
                 else:
                     raise
                 return
-            if observer.sending:
+            if run is None and observer.sending:
                 # The transport may have delivered part of this frame already.
                 # Never append an error to an interrupted JSON/SSE write.
                 context.result = "cancelled"
@@ -906,10 +968,25 @@ class RequestMiddleware:
                         context.account_name = (
                             account.email or account.name or account.id
                         )
+                    receipt = (
+                        run.prepare_record(
+                            context.request_id,
+                            context.result,
+                            produced=observer.response_delivered,
+                        )
+                        if run is not None and run.activated
+                        else {}
+                    )
+                    if receipt:
+                        outcome = (
+                            f"生产结束 · 生产结果={receipt['producer_result']}"
+                            f" · 下行状态={receipt['delivery_state']}"
+                        )
+                    else:
+                        outcome = f"调用结束 · {context.result}"
                     request_event(
                         "finished",
-                        f"调用结束 · {context.result}"
-                        + (f" · {context.error}" if context.error else ""),
+                        outcome + (f" · {context.error}" if context.error else ""),
                     )
                     # Interrupted streams can bypass the adapter's final trace log.
                     # Persist what was observed without reporting a successful finish.
@@ -932,6 +1009,7 @@ class RequestMiddleware:
                         if context.first_content_ms is not None
                         else None,
                         "first_byte_ms": observer.first_byte_ms,
+                        **receipt,
                     }
                     # Drain bookkeeping, then preserve cancellation semantics.
                     task = asyncio.create_task(
@@ -949,6 +1027,9 @@ class RequestMiddleware:
                     )
                     persist_cancel = await drain_finalizer(task)
                     cancelled = cancelled or persist_cancel
+                    if run is not None and run.activated and settings.request_history:
+                        run.history_ready = True
+                        run.reconcile()
                 if cancelled is not None:
                     raise cancelled
             finally:
@@ -958,6 +1039,8 @@ class RequestMiddleware:
                     memory.close()
                     current_request_memory.reset(memory_token)
                 observer.close_request_body_file()
+                if run is not None:
+                    scope["state"].pop("resume_run", None)
                 if model_call:
                     # Idle connections retain the last scope. Release gateway
                     # callbacks after timeout replies and history have finished
@@ -1116,18 +1199,37 @@ class RequestMiddleware:
                 await asyncio.to_thread(_write_dump)
             except Exception:
                 logger.exception("Failed to persist request dump")
-        logger.info(
-            "%s %s -> %d model=%s account=%s result=%s duration=%.1fms attempts=%d request_id=%s",
-            record["method"],
-            path,
-            observer.status,
-            context.model,
-            context.account_name or context.account_id,
-            context.result,
-            elapsed_ms,
-            len(context.attempts),
-            context.request_id,
-        )
+        if "producer_result" in record:
+            # This is the receipt at production completion, not a later replay
+            # or a claim that the downstream application consumed the bytes.
+            logger.info(
+                "%s %s physical_status=%s model=%s account=%s result=%s "
+                "producer_result=%s delivery_state=%s duration=%.1fms attempts=%d request_id=%s",
+                record["method"],
+                path,
+                record["status_code"] or "not_sent",
+                context.model,
+                context.account_name or context.account_id,
+                record["result"],
+                record["producer_result"],
+                record["delivery_state"],
+                elapsed_ms,
+                len(context.attempts),
+                context.request_id,
+            )
+        else:
+            logger.info(
+                "%s %s -> %d model=%s account=%s result=%s duration=%.1fms attempts=%d request_id=%s",
+                record["method"],
+                path,
+                observer.status,
+                context.model,
+                context.account_name or context.account_id,
+                context.result,
+                elapsed_ms,
+                len(context.attempts),
+                context.request_id,
+            )
         details = context.usage.get("completion_tokens_details")
         logger.info(
             "调用计量: 首包=%sms 首段回复=%sms 总耗时=%.1fms Token(输入/输出/思考/缓存)=%s/%s/%s/%s",
