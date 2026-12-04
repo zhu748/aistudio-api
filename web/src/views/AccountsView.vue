@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
+import { useLatest } from '@/composables/useLatest.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
@@ -33,6 +34,15 @@ const editingAccount = ref<AccountWithStats | null>(null)
 const snapshotModalOpen = ref(false)
 const snapshotName = ref('')
 const snapshotDesc = ref('')
+const snapshotSaving = ref(false)
+const snapshotOwner = useLatest()
+watch([snapshotModalOpen, snapshotName, snapshotDesc], snapshotOwner.invalidate, { flush: 'sync' })
+
+function trackSnapshotInput(event: Event, committed: string) {
+  // 输入法组合期间 v-model 还没提交；旧回执也不能关掉正在输入的草稿。
+  if ((event.target as HTMLInputElement).value !== committed) snapshotOwner.invalidate()
+}
+
 // SegmentedControl 用字符串做标识；每个业务组名都加前缀，不会与全池选项碰撞。
 const ALL_GROUPS_KEY = 'all'
 const NAMED_GROUP_PREFIX = 'group:'
@@ -119,11 +129,19 @@ async function handleApplyPreset(presetId: string) {
 }
 
 async function handleSaveSnapshot() {
-  if (!snapshotName.value.trim()) return
-  await accountsStore.createSnapshotPreset(snapshotName.value.trim(), snapshotDesc.value.trim())
-  snapshotName.value = ''
-  snapshotDesc.value = ''
-  snapshotModalOpen.value = false
+  if (!snapshotModalOpen.value || !snapshotName.value.trim() || snapshotSaving.value) return
+  const isCurrent = snapshotOwner.begin()
+  snapshotSaving.value = true
+  try {
+    const created = await accountsStore.createSnapshotPreset(snapshotName.value.trim(), snapshotDesc.value.trim())
+    if (created && isCurrent()) {
+      snapshotName.value = ''
+      snapshotDesc.value = ''
+      snapshotModalOpen.value = false
+    }
+  } finally {
+    snapshotSaving.value = false
+  }
 }
 
 async function handleDeletePreset(presetId: string, name: string) {
@@ -262,6 +280,7 @@ async function handleDeletePreset(presetId: string, name: string) {
             type="text"
             placeholder="如：主力高并发池、夜间备份池"
             class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            @input="trackSnapshotInput($event, snapshotName)"
           >
         </div>
         <div class="space-y-1.5">
@@ -271,6 +290,7 @@ async function handleDeletePreset(presetId: string, name: string) {
             type="text"
             placeholder="说明此预设方案的适用场景"
             class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            @input="trackSnapshotInput($event, snapshotDesc)"
           >
         </div>
       </div>
@@ -287,6 +307,7 @@ async function handleDeletePreset(presetId: string, name: string) {
           variant="primary"
           size="sm"
           :disabled="!snapshotName.trim()"
+          :loading="snapshotSaving"
           @click="handleSaveSnapshot"
         >
           <Check class="w-3.5 h-3.5" />
