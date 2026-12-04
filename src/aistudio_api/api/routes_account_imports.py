@@ -38,6 +38,7 @@ logger = get_logger("routes.account_imports")
 
 router = APIRouter(prefix="/accounts")
 _bundle_file_reader = anyio.CapacityLimiter(1)
+_EXPORT_TIERS = {"TIER0": "Free", "TIER1": "Pro", "TIER2": "Ultra"}
 
 
 def _read_bundle_file(file_path: str) -> object:
@@ -77,7 +78,19 @@ def _bundle_items(data: object) -> list[dict[str, object]]:
     )
     if not isinstance(rows, list):
         return []
-    return [item for item in rows if isinstance(item, dict) and item.get("cookies")]
+    items = []
+    for item in rows:
+        if not isinstance(item, dict) or not item.get("cookies"):
+            continue
+        # Raw exports may use camelCase. Keep an explicit index 0 and leave a
+        # missing tier unset so the normal per-account probe can still run.
+        if item.get("auth_user") in (None, "") and "authUser" in item:
+            item["auth_user"] = item["authUser"]
+        if not item.get("tier") and (export_tier := item.get("g1Tier")):
+            tier = str(export_tier)
+            item["tier"] = _EXPORT_TIERS.get(tier.upper(), tier)
+        items.append(item)
+    return items
 
 
 def _masked_proxy_for_request(

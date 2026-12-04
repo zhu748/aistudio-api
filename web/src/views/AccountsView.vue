@@ -33,7 +33,10 @@ const editingAccount = ref<AccountWithStats | null>(null)
 const snapshotModalOpen = ref(false)
 const snapshotName = ref('')
 const snapshotDesc = ref('')
-const selectedGroup = ref<string>('ALL')
+// SegmentedControl 用字符串做标识；每个业务组名都加前缀，不会与全池选项碰撞。
+const ALL_GROUPS_KEY = 'all'
+const NAMED_GROUP_PREFIX = 'group:'
+const selectedGroupKey = ref(ALL_GROUPS_KEY)
 
 // 轮询降频拆分（P8）：账号列表/活跃账号/调度统计是离频变化数据，8s 轮询；
 // 预设方案与分组只在用户操作后变化（各 mutation 已自行刷新），降到 60s
@@ -57,7 +60,7 @@ const allGroups = computed(() => {
 
 const groupOptions = computed(() => [
   {
-    value: 'ALL',
+    value: ALL_GROUPS_KEY,
     label: '全部分组',
     count: accountsStore.accounts.length,
     activeClass: 'bg-slate-900 text-white shadow-2xs',
@@ -65,7 +68,7 @@ const groupOptions = computed(() => [
     itemClass: 'px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer tabular-nums',
   },
   ...allGroups.value.map((grp) => ({
-    value: grp,
+    value: NAMED_GROUP_PREFIX + grp,
     label: grp,
     icon: Folder,
     iconClass: 'w-3 h-3 opacity-75',
@@ -77,10 +80,11 @@ const groupOptions = computed(() => [
 ])
 
 const filteredAccounts = computed(() => {
-  if (selectedGroup.value === 'ALL') {
+  if (selectedGroupKey.value === ALL_GROUPS_KEY) {
     return accountsStore.accountRows
   }
-  return accountsStore.accountRows.filter((a) => (a.group || 'default') === selectedGroup.value)
+  const name = selectedGroupKey.value.slice(NAMED_GROUP_PREFIX.length)
+  return accountsStore.accountRows.filter((a) => (a.group || 'default') === name)
 })
 
 const enabledCount = computed(() => {
@@ -142,10 +146,9 @@ async function handleDeletePreset(presetId: string, name: string) {
       <!-- Row 1: Group Filter Tabs & Primary Action Buttons -->
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <SegmentedControl
-          :model-value="selectedGroup"
+          v-model="selectedGroupKey"
           :options="groupOptions"
           variant="dark"
-          @update:model-value="selectedGroup = $event"
         />
 
         <!-- Primary Action Cluster -->

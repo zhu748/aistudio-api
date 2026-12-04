@@ -1,4 +1,4 @@
-"""A deterministic failure rejects the bundle, not just its unprocessed suffix."""
+"""Validate import preflight, export metadata, and reimports against local storage."""
 
 from __future__ import annotations
 
@@ -257,3 +257,116 @@ async def test_recognized_bundle_write_failure_cannot_fall_back_to_single_import
     # No filesystem-transaction guarantee: the first successful write remains,
     # but the rejected wrapper must not create an additional, spurious account.
     assert [row.name for row in panel.service.list_accounts()] == [_ALPHA["name"]]
+
+
+async def _listed_metadata(panel):
+    def metadata(row):
+        return row["auth_user"], row["tier"]
+
+    listed = await panel.client.get("/api/accounts")
+    assert listed.status_code == 200
+    rows = {a["id"]: metadata(a) for a in listed.json()}
+    assert rows == {
+        p.parent.name: metadata(json.loads(p.read_bytes()))
+        for p in panel.directory.glob("*/meta.json")
+    }
+    return rows
+
+
+@pytest.mark.parametrize("form", ["content", "file_path"])
+async def test_raw_export_fields_before_probe_and_save(panel, form):
+    cases = [
+        ({"authUser": 4, "g1Tier": "tier1"}, "4", "Pro"),
+        ({"authUser": 0, "g1Tier": "TiEr2"}, "0", "Ultra"),
+        ({"g1Tier": "TIER0"}, "0", "Free"),
+        (
+            {"auth_user": "", "authUser": 2, "tier": "", "g1Tier": "NewPlan"},
+            "2",
+            "NewPlan",
+        ),
+        (
+            {"auth_user": "0", "authUser": 4, "tier": "TIER2", "g1Tier": "TIER1"},
+            "0",
+            "TIER2",
+        ),
+        ({"auth_user": 0, "authUser": 4, "tier": "Legacy"}, "0", "Legacy"),
+        ({"authUser": 6}, "6", "Plus"),
+    ]
+    rows = [
+        {"email": f"case{i}@example.invalid", "cookies": "fixture=export", **fields}
+        for i, (fields, _, _) in enumerate(cases)
+    ]
+    response = await panel.submit(form, rows)
+    assert response.status_code == 200
+    saved = response.json()["accounts"]
+    expected = [(index, tier) for _, index, tier in cases]
+    assert [(a["auth_user"], a["tier"]) for a in saved] == expected
+    assert await _listed_metadata(panel) == dict(
+        zip((a["id"] for a in saved), expected, strict=True)
+    )
+    panel.tier.assert_awaited_once_with(
+        {"fixture": "export"}, auth_user="6", proxy_url=None
+    )
+    panel.email.assert_not_awaited()
+
+
+@pytest.mark.parametrize("form", _FORMS)
+@pytest.mark.parametrize("tier_fields", [{}, {"tier": ""}])
+async def test_absent_bundle_tier_keeps_route_default(panel, form, tier_fields):
+    row = {
+        "email": _ALPHA["email"],
+        "cookies": "fixture=export",
+        "auth_user": "4",
+        **tier_fields,
+    }
+    response = await panel.submit(form, [row])
+    assert response.status_code == 200
+    raw = form in ("content", "file_path")
+    assert list((await _listed_metadata(panel)).values()) == [
+        ("4", "Plus" if raw else "Free")
+    ]
+    assert panel.tier.await_count == int(raw)
+
+
+@pytest.mark.parametrize(
+    "order", [("content", "paste-object"), ("paste-object", "content")]
+)
+@pytest.mark.parametrize("with_legacy", [False, True])
+async def test_export_reimport_reuses_id_without_migrating_legacy_rows(
+    panel, order, with_legacy
+):
+    row = {
+        "email": "same@example.invalid",
+        "cookies": "fixture=export",
+        "authUser": 4,
+        "g1Tier": "TIER1",
+    }
+    previous = {}
+    legacy_snapshot = None
+    if with_legacy:
+        old = panel.service.save_account_from_cookies(
+            name="Legacy",
+            email=row["email"],
+            auth_user="0",
+            tier="Ultra",
+            notes="Keep",
+            storage_state={"cookies": [{"name": "fixture", "value": "legacy"}]},
+        )
+        previous[old.id] = ("0", "Ultra")
+        directory = panel.directory / old.id
+        legacy_snapshot = directory, _files(directory)
+    ids = []
+    for form in order:
+        response = await panel.submit(form, [row])
+        assert response.status_code == 200
+        body = response.json()
+        account_id = (
+            body["account_id"] if form == "paste-object" else body["accounts"][0]["id"]
+        )
+        ids.append(account_id)
+        assert await _listed_metadata(panel) == {**previous, account_id: ("4", "Pro")}
+        if legacy_snapshot is not None:
+            directory, before = legacy_snapshot
+            assert _files(directory) == before
+    assert ids[0] == ids[1]
+    panel.tier.assert_not_awaited()
