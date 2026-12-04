@@ -300,6 +300,11 @@ The service exposes three protocol entry points — pick whichever your client s
 Open `http://localhost:8080` in your browser to access the Web Console.
 
 ### Environment Variables
+
+Source and editable installs keep `config.yaml` and `data/` in the project root; Docker still uses `/app/data`. An ordinary wheel includes the web console and clean default config, but not the native service binaries. A fresh wheel install uses `~/.aistudio-api/config.yaml` for configuration and `~/.aistudio-api/` for logs, history, and stats. Existing `config.yaml` and `data/` paths at the old installation location take precedence independently, even if the config file is empty. Nothing is moved or overwritten. For an explicit new config path, ordinary installs use an existing deployment template first, then a readable old installation config; a source checkout’s active config is never copied as a template. If an older installation only has a working-directory `defaults/config.yaml` and no active configuration, that file remains a runtime fallback; it is neither copied nor masked by a newly seeded config.
+
+Accounts and presets are located separately: `AISTUDIO_ACCOUNTS_DIR` first, then an existing `data/accounts` in the working directory or at the old installation location. For read-only or changing working directories, or multiple instances under one user, set absolute paths for all three: `AISTUDIO_ACCOUNTS_DIR`, `AISTUDIO_DATA_DIR`, and `AISTUDIO_CONFIG_FILE`. If old state cannot be read or written, stop the service and have someone with read access copy the state you want to keep to writable storage, then point the matching overrides at those copies.
+
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `AISTUDIO_PORT` | int | `8080` | HTTP service listening port |

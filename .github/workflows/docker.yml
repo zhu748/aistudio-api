@@ -1,115 +1,118 @@
 name: Docker
 
 on:
-  # 推送与 PR 都构建：验证 Dockerfile 改动，避免镜像只在每日定时任务里
-  # 才被真正编译一次（旧写法 latest 滞后 24h、Dockerfile 错误长期不暴露）。
   push:
-    branches:
-      - main
-      - master
-    tags:
-      - "v*"
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 env:
   DOCKERHUB_REPO: bedrockblock/aistudio-api
 
 jobs:
   docker:
+    # Keep the existing PR check name. This job can only build, never publish.
     name: Build and Push Docker Image
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: docker-pr-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  quality:
+    name: Release Quality
+    if: github.event_name != 'pull_request' && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  publish:
+    name: Publish Verified Docker Image
+    needs: quality
+    if: >-
+      github.event_name != 'pull_request' && !github.event.deleted &&
+      needs.quality.result == 'success' && needs.quality.outputs.verified-sha == github.sha
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
+    # Only the writer is serialized; checks and PR builds remain independent.
+    # A queued or re-run old SHA must still pass the live ref check below.
+    concurrency:
+      group: docker-image-publish
+      queue: max
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # ghcr.io 要求仓库名全小写；github.repository 可能含大写字母
-      # （例如 DeconstructedCube），直接拼进镜像引用会报
-      # "invalid reference format: repository name must be lowercase"。
-      - name: Compute lowercase GHCR repository
-        run: |
-          echo "GHCR_REPO=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-
-      # Docker Hub 凭证是可选的：未配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
-      # secrets 时（fork、或仅用 GHCR 的部署）优雅降级为只推 GHCR，
-      # 而不是在登录一步硬性失败导致连 GHCR 镜像也发不出去。
-      - name: Detect Docker Hub credentials
-        id: dh
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=Docker Hub skipped::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets 未配置，本次只发布到 GHCR。"
-          fi
-
-      - name: Compute image list
-        run: |
-          {
-            echo "IMAGES<<EOF"
-            echo "${GHCR_REPO}"
-            if [ "${{ steps.dh.outputs.available }}" = "true" ]; then
-              echo "${DOCKERHUB_REPO}"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_ENV"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          images: ${{ env.IMAGES }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref_name == 'main' || github.ref_name == 'master' }}
-
-      # PR 只构建不登录、不推送：既验证 Dockerfile，又不让 fork PR 拿到
-      # 仓库 secrets / packages: write 权限。
-      - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+          ref: ${{ github.sha }}
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Select image registries
+        id: images
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "ghcr=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          if [[ -n $HUB_USER && -n $HUB_TOKEN ]]; then
+            echo 'hub=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'hub=false' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request' && steps.dh.outputs.available == 'true'
-        uses: docker/login-action@v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: steps.images.outputs.hub == 'true'
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+      - name: Require current ref and choose release aliases
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/docker-release-ref.sh
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: |
+            ${{ steps.images.outputs.ghcr }}
+            name=${{ env.DOCKERHUB_REPO }},enable=${{ steps.images.outputs.hub }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ steps.ref.outputs.alias }}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ steps.ref.outputs.latest }}
+      - name: Build and push the verified checkout
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64

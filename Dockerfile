@@ -131,7 +131,8 @@ COPY src/ src/
 COPY main.py .
 # 注意：镜像内嵌 defaults/config.yaml 纯净模板，而非仓库根目录的开发用
 # config.yaml（后者可能含本地调试配置，不应进入分发镜像）。
-COPY defaults/config.yaml /app/defaults/config.yaml
+# 保留 shell 的 /app/defaults 路径，Python 与 shell 读取同一份文件。
+RUN ln -s /app/src/aistudio_api/defaults /app/defaults
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 # Create necessary directories
 RUN mkdir -p /app/data /tmp

@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -15,6 +14,8 @@ from pathlib import Path
 
 import yaml
 from dotenv import load_dotenv
+
+from aistudio_api.config_yaml import load_config_yaml
 
 # 加载 .env 文件（如果存在）
 load_dotenv()
@@ -104,20 +105,91 @@ def _load_dump_to_file_env() -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on", "dump", "y", "t")
 
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
-_DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.yaml"
-_TEMPLATE_CONFIG_PATHS = (
-    _PROJECT_ROOT / "defaults" / "config.yaml",
-    _DEFAULT_CONFIG_PATH,
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _PACKAGE_DIR.parents[1]
+_SOURCE_LAYOUT = _PACKAGE_DIR.parent.name == "src" and (
+    (_PROJECT_ROOT / "pyproject.toml").is_file()
+    or (_PROJECT_ROOT / "main.py").is_file()
 )
+
+
+_TEMPLATE_NAME = Path("defaults/config.yaml")
+_PACKAGED_TEMPLATE = _PACKAGE_DIR / _TEMPLATE_NAME
+_PROJECT_TEMPLATE = _PROJECT_ROOT / _TEMPLATE_NAME
+_CWD_TEMPLATE = Path.cwd() / _TEMPLATE_NAME
+# A checkout always shipped a project template. In an ordinary wheel that
+# lacked one, model defaults could come from a deployment-specific CWD file.
+MODEL_CONFIG_TEMPLATES = (
+    (_PROJECT_TEMPLATE, _PACKAGED_TEMPLATE, _CWD_TEMPLATE)
+    if _SOURCE_LAYOUT
+    else (_PROJECT_TEMPLATE, _CWD_TEMPLATE, _PACKAGED_TEMPLATE)
+)
+
+
+_LEGACY_CONFIG = _PROJECT_ROOT / "config.yaml"
+_STANDARD_INSTALL = _PACKAGE_DIR.parent.name in {"site-packages", "dist-packages"}
+
+
+def _read_seed_config(*, explicit_path: bool) -> tuple[bytes, Path] | None:
+    templates = (_PROJECT_TEMPLATE,)
+    if _STANDARD_INSTALL and explicit_path:
+        # Historically an ordinary install copied its existing operator
+        # settings to a new explicit destination when no deployment template
+        # could be read. Never use a developer checkout's config.yaml here.
+        templates += (_LEGACY_CONFIG,)
+
+    found_local_path = False
+    for template in templates:
+        try:
+            template.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found_local_path = True
+            continue
+        found_local_path = True
+        try:
+            if template.is_file():  # Also keep working symlinks to regular files.
+                return template.read_bytes(), template
+        except OSError:
+            continue
+
+    if found_local_path or (not _SOURCE_LAYOUT and _CWD_TEMPLATE.is_file()):
+        # Do not lay down pristine defaults over an unreadable/broken local
+        # config or mask the old read-only inheritance from a CWD template.
+        return None
+    return _PACKAGED_TEMPLATE.read_bytes(), _PACKAGED_TEMPLATE
+
+
+@lru_cache(maxsize=2)
+def _default_state_path(name: str) -> Path:
+    """Keep source/container paths and existing wheel state; never move data."""
+    legacy = _PROJECT_ROOT / name
+    if not _SOURCE_LAYOUT:
+        try:
+            legacy.lstat()  # Includes empty files and symlinks; don't hide access errors.
+        except FileNotFoundError:
+            home = Path.home() / ".aistudio-api"
+            return home if name == "data" else home / name
+    return legacy
+
+
+def _mkdir_state_dir(path: Path) -> None:
+    # Preserve source/explicit directory permissions; make the new per-user
+    # state location private (the configuration can later contain API keys).
+    private = (
+        not _SOURCE_LAYOUT
+        and path.name == ".aistudio-api"
+        and path == Path.home() / ".aistudio-api"
+    )
+    path.mkdir(mode=0o700 if private else 0o777, parents=True, exist_ok=True)
 
 
 def config_file_path(config_path: str | os.PathLike[str] | None = None) -> Path:
     """Active path without first-run seeding (read-only settings)."""
     if config_path is not None:
         return Path(config_path)
-    return Path(os.getenv("AISTUDIO_CONFIG_FILE") or _DEFAULT_CONFIG_PATH)
+    return Path(os.getenv("AISTUDIO_CONFIG_FILE") or _default_state_path("config.yaml"))
 
 
 def get_disconnect_grace_seconds() -> int:
@@ -127,27 +199,33 @@ def get_disconnect_grace_seconds() -> int:
     return effective_grace(config_file_path().absolute())
 
 
+def _private_seed_open(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
 def resolve_config_file(config_path: str | os.PathLike[str] | None = None) -> Path:
     """解析配置文件路径（优先使用 AISTUDIO_CONFIG_FILE 环境变量）。
 
-    若目标路径配置文件不存在，则自动从内置配置模板初始化复制，绝不覆盖已有配置文件。
+    若配置不存在，使用部署模板、旧安装配置或包内模板；绝不覆盖已有文件。
     """
     target = config_file_path(config_path)
 
     if not target.exists():
-        for template in _TEMPLATE_CONFIG_PATHS:
-            if template.is_file():
-                try:
-                    if template.resolve() == target.resolve():
-                        break
-                except OSError:
-                    pass
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(template, target)
-                    break
-                except OSError:
-                    pass
+        try:
+            seed = _read_seed_config(
+                explicit_path=config_path is not None
+                or bool(os.getenv("AISTUDIO_CONFIG_FILE"))
+            )
+            if seed is not None:
+                content, origin = seed
+                _mkdir_state_dir(target.parent)
+                # Legacy operator settings may contain credentials. Also
+                # never truncate a destination created by a concurrent writer.
+                opener = _private_seed_open if origin == _LEGACY_CONFIG else None
+                with open(target, "xb", opener=opener) as dest:
+                    dest.write(content)
+        except OSError:
+            pass
     return target
 
 
@@ -157,10 +235,10 @@ def _resolved_data_dir(raw: str) -> Path:
 
     ``raw`` 必须是绝对路径文本：传空串会被 ``Path("").resolve()`` 解释成
     进程当前工作目录，从而把数据目录从 ``<repo>/data`` 悄悄挪到 CWD。
-    调用方负责把默认值展开成 ``str(_DEFAULT_DATA_DIR)``。
+    调用方负责传入已选定的默认目录。
     """
     path = Path(raw).resolve()
-    path.mkdir(parents=True, exist_ok=True)
+    _mkdir_state_dir(path)
     return path
 
 
@@ -172,7 +250,7 @@ def resolve_data_dir() -> Path:
     循环上每请求要取一次路径。
     """
     override = os.getenv("AISTUDIO_DATA_DIR")
-    return _resolved_data_dir(override or str(_DEFAULT_DATA_DIR))
+    return _resolved_data_dir(override or str(_default_state_path("data")))
 
 
 def detect_memory_budget_mb() -> int | None:
@@ -399,7 +477,7 @@ def resolve_rotator_state_file() -> Path:
 
 
 _AUTH_SEARCH_ROOTS = [
-    _DEFAULT_DATA_DIR,  # 项目内 data/ 目录
+    _PROJECT_ROOT / "data",  # 保留现有账号发现位置（独立于运行状态目录）
 ]
 
 
@@ -409,20 +487,20 @@ def discover_auth_file() -> str | None:
         return override
 
     for root in _AUTH_SEARCH_ROOTS:
-        if not root.is_dir():
-            continue
-        # 优先从 registry.json 读取活跃账号
-        registry_path = root / "accounts" / "registry.json"
-        if registry_path.exists():
-            try:
-                registry = json.loads(registry_path.read_text(encoding="utf-8"))
-                active_id = registry.get("active_account_id")
-                if active_id:
-                    auth_path = root / "accounts" / active_id / "auth.json"
-                    if auth_path.exists():
-                        return str(auth_path)
-            except (json.JSONDecodeError, KeyError, UnicodeDecodeError, OSError):
-                pass
+        # Discovery is optional. A protected old registry must not prevent
+        # startup with explicit configuration, data, and accounts overrides.
+        try:
+            accounts = root / "accounts"
+            registry = json.loads(
+                (accounts / "registry.json").read_text(encoding="utf-8")
+            )
+            active_id = registry.get("active_account_id")
+            if active_id:
+                auth_path = accounts / active_id / "auth.json"
+                if auth_path.exists():
+                    return str(auth_path)
+        except (json.JSONDecodeError, KeyError, UnicodeDecodeError, OSError):
+            pass
     return None
 
 
@@ -510,7 +588,7 @@ def discover_proxy_url() -> str | None:
 def _load_network_settings(
     path: Path, _version: tuple[int, int, int, int]
 ) -> dict[str, object]:
-    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config = load_config_yaml(path.read_text(encoding="utf-8"))
     network = config.get("network") if isinstance(config, dict) else None
     return network if isinstance(network, dict) else {}
 

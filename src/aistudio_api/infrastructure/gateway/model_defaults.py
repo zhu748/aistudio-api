@@ -16,9 +16,11 @@ import yaml
 
 from aistudio_api.config import (
     DEFAULT_TEXT_MODEL,
+    MODEL_CONFIG_TEMPLATES as _TEMPLATE_CONFIG_CANDIDATES,
     config_file_path,
     resolve_config_file,
 )
+from aistudio_api.config_yaml import load_config_yaml
 from aistudio_api.infrastructure.utils.common import atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -956,22 +958,10 @@ def _profile_from_mapping(raw: dict[str, object]) -> ModelProfile:
     )
 
 
-# ─── 默认配置模板：defaults/config.yaml 单一真相源 ───
-# 审查报告指出 _default_config 的 233 行内嵌 dict 与 defaults/config.yaml 已
-# 实测漂移（两份数据不一致）。修复方向：以内嵌 dict（运行时实际生效）为真相
-# 源，先把差异逐项修入 defaults/config.yaml（见 scripts/default_config_drift.md
-# 漂移清单），然后切换为从模板文件加载——此后默认值只有一份，天然不再漂移。
-# 兜底：模板文件读失败（打包缺文件/损坏等）时回退到内置最小默认块，保证
-# 缺文件也能启动；仅 warning 一次，避免热路径刷屏。
+# 默认配置只维护一份；缺失/损坏时回退最小默认块。
 _default_config_template: dict[str, object] | None = None
 _default_config_template_lock = threading.Lock()
 _default_config_warned = False
-# 模板定位：与 config.py 的 _TEMPLATE_CONFIG_PATHS 第一项一致（项目根
-# defaults/config.yaml）；多候选是打包形态（PyInstaller 等）的容错。
-_TEMPLATE_CONFIG_CANDIDATES = (
-    Path(__file__).resolve().parents[4] / "defaults" / "config.yaml",
-    Path.cwd() / "defaults" / "config.yaml",
-)
 
 
 def _load_default_config_template() -> dict[str, object]:
@@ -981,8 +971,8 @@ def _load_default_config_template() -> dict[str, object]:
         try:
             if not candidate.is_file():
                 continue
-            loaded = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError) as exc:
+            loaded = load_config_yaml(candidate.read_text(encoding="utf-8")) or {}
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
             logger.warning("默认配置模板读取失败，回退内置默认: %s: %s", candidate, exc)
             _default_config_warned = True
             continue
@@ -1196,7 +1186,7 @@ def update_config_yaml_document(
         content = (
             resolved_path.read_text(encoding="utf-8") if resolved_path.exists() else ""
         )
-        parsed = yaml.safe_load(content) or {}
+        parsed = load_config_yaml(content) or {}
         if not isinstance(parsed, dict):
             parsed = {}
 
@@ -1246,7 +1236,7 @@ def get_keepalive_settings(
         result = dict(cached[1])
     else:
         try:
-            loaded = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+            loaded = load_config_yaml(resolved_path.read_text(encoding="utf-8"))
             config = loaded if isinstance(loaded, dict) else {}
         except (FileNotFoundError, NotADirectoryError):
             config = {"network": None}
@@ -1457,7 +1447,7 @@ def _read_anti_truncation_document(path: Path) -> object:
     except FileNotFoundError:
         return _MISSING_TRANSPORT_DOCUMENT
     try:
-        parsed = yaml.safe_load(text)
+        parsed = load_config_yaml(text)
     except (
         yaml.YAMLError,
         ValueError,
@@ -1626,7 +1616,7 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
         content = config_path.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError):
         return _read_default_config()
-    loaded = yaml.safe_load(content) or {}
+    loaded = load_config_yaml(content) or {}
     if not isinstance(loaded, dict):
         loaded = {}
     merged: dict[str, object] = _default_config()
@@ -1843,7 +1833,7 @@ def update_configured_logging_settings(
         content = (
             resolved_path.read_text(encoding="utf-8") if resolved_path.exists() else ""
         )
-        parsed = yaml.safe_load(content) or {}
+        parsed = load_config_yaml(content) or {}
         if not isinstance(parsed, dict):
             parsed = {}
 

@@ -647,3 +647,42 @@ async def test_put_receipt_describes_its_write_not_a_later_yaml_edit(
             json={"enabled": True, "base_revision": receipt.json()["yaml_revision"]},
         )
     ).status_code == 409
+
+
+async def test_runtime_and_panels_agree_on_yaml_merge_before_and_after_save(
+    client, path, monkeypatch
+):
+    from aistudio_api.config import (
+        discover_keepalive_interval,
+        get_disconnect_grace_seconds,
+    )
+
+    monkeypatch.delenv("AISTUDIO_KEEPALIVE_INTERVAL", raising=False)
+    raw = """\
+net: &net {disconnect_grace_seconds: 22, keepalive_interval: 91}
+network: {<<: [*net, {disconnect_grace_seconds: 55, keepalive_interval: 42}]}
+logging: {<<: [{upstream_snapshot_keep: 8}, {upstream_snapshot_keep: 19}]}
+anti_truncation: {<<: [{tool_name: first_tool}, {tool_name: last_tool}]}
+"""
+    written = await client.put("/config/yaml", json={"yaml_content": raw})
+    assert written.is_success and path.read_text() == raw
+    reconnect = (await client.get("/config/reconnect")).json()
+    assert reconnect["disconnect_grace_seconds"] == get_disconnect_grace_seconds() == 22
+    assert reconnect["base_revision"] is None
+    keepalive = (await client.get("/config/keepalive")).json()
+    assert keepalive["yaml_interval"] == discover_keepalive_interval() == 91
+    transport = (await client.get(URL)).json()
+    assert transport["tool_name"] == md.get_anti_truncation_settings()["tool_name"]
+    assert transport["tool_name"] == "first_tool"
+    assert md.get_configured_logging_settings()["upstream_snapshot_keep"] == 8
+
+    # A card reserializes the config. It must not persist another section's
+    # lower-priority values while changing just one transport field.
+    saved = await client.put(
+        URL, json={"tool_name": "new_tool", "base_revision": transport["yaml_revision"]}
+    )
+    assert saved.is_success
+    disk = yaml.safe_load(path.read_text())  # the writer materializes all merges
+    assert disk["network"] == {"disconnect_grace_seconds": 22, "keepalive_interval": 91}
+    assert disk["logging"]["upstream_snapshot_keep"] == 8
+    assert disk["anti_truncation"]["tool_name"] == "new_tool"

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from aistudio_api import reconnect_config as reconnect
 from aistudio_api.api.state import runtime_state
 from aistudio_api.config import config_file_path, settings
+from aistudio_api.config_yaml import load_config_yaml
 from aistudio_api.infrastructure.gateway.model_defaults import (
     _resolve_config_path,
     config_file_write_lock,
@@ -60,7 +61,7 @@ def _mask_yaml_api_keys(yaml_content: str) -> str:
         return item
 
     try:
-        parsed = yaml.safe_load(yaml_content)
+        parsed = load_config_yaml(yaml_content)
     except yaml.YAMLError:
         return "(配置解析失败，已隐藏)"
     if parsed is None:

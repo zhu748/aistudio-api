@@ -17,6 +17,8 @@ from typing_extensions import TypedDict
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 from yaml.tokens import AliasToken, AnchorToken
 
+from aistudio_api.config_yaml import ConfigLoader, load_config_yaml
+
 KEY = "disconnect_grace_seconds"
 DEFAULT_SECONDS = 30
 MAX_SECONDS = 120
@@ -80,7 +82,7 @@ def _field(mapping: MappingNode, name: str) -> Node | None:
 
 def load_yaml_update(text: str) -> object:
     """Validate only the new field; leave all older document shapes alone."""
-    loader = yaml.SafeLoader(text)
+    loader = ConfigLoader(text)
     try:
         root = loader.get_single_node()
         if root is None:
@@ -128,7 +130,7 @@ class _Document:
     def parse(cls, text: str) -> _Document:
         # Take source marks before SafeLoader flattens mappings. One parser for
         # the source positions and the actual typed values (including YAML 1.1).
-        loader = yaml.SafeLoader(text)
+        loader = ConfigLoader(text)
         try:
             root = loader.get_single_node()
             if root is None:
@@ -244,7 +246,7 @@ class _Document:
         }
         # Type-sensitive (False != 0 here; NaNs can be unchanged). Dump only
         # for this invariant, never for persistence; keep comments and CRLF.
-        if yaml.safe_dump(yaml.safe_load(updated)) != yaml.safe_dump(expected):
+        if yaml.safe_dump(load_config_yaml(updated)) != yaml.safe_dump(expected):
             raise ValueError(EDITOR_ERROR)
         return updated
 

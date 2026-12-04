@@ -1,0 +1,3 @@
+# The project-root config is a developer/instance file, never a distribution default.
+exclude config.yaml .env
+prune data

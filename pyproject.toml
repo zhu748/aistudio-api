@@ -61,7 +61,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-aistudio_api = ["THIRD_PARTY_NOTICES.md"]
+aistudio_api = ["THIRD_PARTY_NOTICES.md", "defaults/config.yaml", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
