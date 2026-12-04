@@ -15,7 +15,7 @@ const emit = defineEmits<{
   'update:modelValue': [val: boolean]
 }>()
 
-const { inputName, inputProxy, inputNotes, saving, testing, checks, testProxy, handleSave } =
+const { inputName, inputProxy, inputNotes, proxyError, saving, testing, checks, testProxy, handleSave } =
   useAccountEdit(props, () => emit('update:modelValue', false))
 </script>
 
@@ -44,6 +44,7 @@ const { inputName, inputProxy, inputNotes, saving, testing, checks, testProxy, h
         <div class="flex flex-wrap gap-2 items-start">
           <div class="flex-1 min-w-56">
             <ProxyInputField
+              :key="account?.id"
               v-model="inputProxy"
               placeholder="留空使用全局代理；支持 socks5://、127.0.0.1:7890 或 turn:host:3478"
             />
@@ -61,6 +62,13 @@ const { inputName, inputProxy, inputNotes, saving, testing, checks, testProxy, h
         <p class="text-[11px] text-slate-400 leading-relaxed">
           该账号的模型请求、Cookie 续期与等级探测均走此独立代理；留空则自动回退至全局
           <code class="font-mono">AISTUDIO_PROXY</code>（测试连通留空时同样走全局出口）。
+        </p>
+        <p
+          v-if="proxyError"
+          role="alert"
+          class="text-[11px] text-rose-700 leading-relaxed"
+        >
+          {{ proxyError }}
         </p>
         <div
           v-if="testing || checks.length"

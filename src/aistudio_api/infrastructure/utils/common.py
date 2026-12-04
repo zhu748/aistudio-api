@@ -21,6 +21,16 @@ _PROXY_USERINFO = re.compile(r"//[^@/]+@")
 _T = TypeVar("_T")
 
 
+def _safe_int(value: object, default: int) -> int:
+    """按整数文本解析；布尔值、None 和无效文本回退，不截断浮点数。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def mask_proxy_userinfo(uri: str) -> str:
     """遮蔽代理 URI 中的账号密码（日志 / 诊断展示用）。"""
     return _PROXY_USERINFO.sub("//***@", uri)

@@ -21,7 +21,7 @@ from aistudio_api.config import (
     resolve_config_file,
 )
 from aistudio_api.config_yaml import load_config_yaml
-from aistudio_api.infrastructure.utils.common import atomic_write_text
+from aistudio_api.infrastructure.utils.common import _safe_int, atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .wire_types import (
@@ -159,20 +159,6 @@ def normalize_model_name(model: str) -> str:
 
 
 _normalize_model_name = normalize_model_name
-
-
-def _safe_int(value: object, default: int) -> int:
-    """把配置里的数值字段稳妥转成 int，坏值回退默认值而不是抛异常。
-
-    config.yaml 由用户手写，``daily_limit: "20/天"`` 这类脏值会直接让
-    ``/api/stats`` 与选路热路径 500，因此这里统一兜底。
-    """
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        return int(str(value))
-    except (TypeError, ValueError):
-        return default
 
 
 def canonicalize_model_alias(model: str) -> str:

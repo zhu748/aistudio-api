@@ -71,7 +71,8 @@ const composed = computed(() => {
 })
 
 watch(composed, (val) => {
-  emit('update:modelValue', val)
+  // 外部回填只更新显示；不要把去空白后的值当成用户编辑。
+  if (val !== (props.modelValue ?? '').trim()) emit('update:modelValue', val)
 })
 
 // 粘贴/输入时自动切换类型（协议头优先于手动选择）
@@ -89,6 +90,7 @@ watch(
     selectedType.value = detectType(t) ?? 'auto'
     text.value = t
   },
+  { immediate: true },
 )
 
 interface Hint {

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import threading
 import time
 from collections.abc import Iterator
@@ -736,13 +737,22 @@ async def readiness() -> JSONResponse:
     )
     # 本地签名引擎（127.0.0.1:8081）是唯一签名方式：探活直连本机
     # 回环，不走出站代理（代理只会把回环请求发往代理侧的 localhost）。
-    url = str(get_local_waa_server().get("url") or "")
+    health_url = str(get_local_waa_server().get("url") or "").rstrip("/") + "/health"
     signer_ok = False
     signer_starting = runtime_state.signer_starting
     if not signer_starting:
         try:
-            async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
-                response = await client.get(url.rstrip("/") + "/health")
+            # HTTPX 构造客户端时就加载 CA。仅这个不跟随重定向的明文请求
+            # 不会使用 TLS；地址若改变，仍交给 HTTPX 选择默认受信 CA。
+            verify = (
+                ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                if health_url == "http://127.0.0.1:8081/health"
+                else True
+            )
+            async with httpx.AsyncClient(
+                timeout=3, trust_env=False, follow_redirects=False, verify=verify
+            ) as client:
+                response = await client.get(health_url)
                 signer_ok = response.is_success
         except httpx.HTTPError:
             pass

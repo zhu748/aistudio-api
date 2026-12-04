@@ -372,3 +372,145 @@ for (const withSibling of [false, true]) {
     expect(writes.notes.mock.calls).toEqual(withSibling ? [['A', 'later note']] : [])
   })
 }
+
+test('restoring the trimmed opening mask leaves the proxy untouched and only submits notes', async () => {
+  const { pinia, store, db, writes } = setup()
+  const mask = 'https://***@masked.invalid:8443'
+  db.A.proxy_url = '  ' + mask + '  '
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  d.inputProxy.value = 'http://discarded.invalid:8123'
+  d.inputProxy.value = mask
+  d.inputNotes.value = 'keep this note'
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([])
+  expect(writes.notes.mock.calls).toEqual([['A', 'keep this note']])
+  expect(db.A.proxy_url).toBe('  ' + mask + '  ')
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test.each([
+  ['https://***@masked.invalid:8443', 'https://***@masked.invalid:9443'],
+  ['http://***@opaque@masked.invalid:8080', 'http://***@opaque@other.invalid:8080'],
+  ['socks5h://***@masked.invalid:1080', 'socks5h://chosen:***@other.invalid:1080'],
+  ['socks5h://***@masked.invalid:1080', 'socks5h://***:chosen@other.invalid:1080'],
+  ['socks5h://***@masked.invalid:1080', 'other.invalid:8080:chosen:***'],
+  ['***@bare.invalid:8080', '***@bare.invalid:8181'],
+  ['turn://***@t.invalid:3478', 'turn:***@other.invalid:3479'],
+  ['turn:legacy.invalid:3478?username=old&password=***', 'turn:legacy.invalid:3479?username=old&password=***'],
+  [null, 'https://***@pasted-mask.invalid:8443'],
+])('reject a retained or pasted mask before any field writes or test (%j)', async (before, masked) => {
+  const { pinia, store, db, writes } = setup()
+  db.A.proxy_url = before
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  const check = spyOn(operationsApi, 'testProxy').mockResolvedValue({ proxy: '', checks: [] })
+  d.inputProxy.value = masked
+  d.inputNotes.value = 'not lost'
+  d.inputName.value = 'also a draft'
+  await d.handleSave()
+  expect(d.props.modelValue).toBe(true)
+  expect([d.inputProxy.value, d.inputNotes.value, d.inputName.value]).toEqual([masked, 'not lost', 'also a draft'])
+  expect(d.proxyError.value).toContain('代理凭据已隐藏')
+  expect([writes.proxy.mock.calls, writes.notes.mock.calls, writes.name.mock.calls]).toEqual([[], [], []])
+  await d.testProxy()
+  expect(check.mock.calls).toEqual([])
+  const complete = 'https://new:pa***ss@other.invalid:9443'
+  d.inputProxy.value = complete
+  expect(d.proxyError.value).toBe('')
+  await d.testProxy()
+  expect(check.mock.calls).toEqual([[{ proxy_url: complete }]])
+  await d.handleSave()
+  expect([writes.proxy.mock.calls, writes.notes.mock.calls, writes.name.mock.calls]).toEqual([
+    [['A', complete]], [['A', 'not lost']], [['A', 'also a draft']],
+  ])
+})
+
+test('an unchanged mask is not sent by diagnostics but does not stop a notes-only or explicit clear save', async () => {
+  const { pinia, store, db, writes } = setup()
+  const original = 'https://***@masked.invalid:8443'
+  db.A.proxy_url = original
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  const check = spyOn(operationsApi, 'testProxy').mockResolvedValue({ proxy: '', checks: [] })
+  await d.testProxy()
+  expect(check.mock.calls).toEqual([])
+  expect(d.proxyError.value).toContain('清空')
+  d.inputNotes.value = 'notes only'
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([])
+  expect(writes.notes.mock.calls).toEqual([['A', 'notes only']])
+  d.reopen()
+  d.inputProxy.value = ''
+  await d.testProxy()
+  expect(check.mock.calls).toEqual([[{}]])
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([['A', null]])
+})
+
+test('an opening mask is not a restorable value after a replacement settles in the same editor', async () => {
+  const { pinia, store, db, update, writes } = setup()
+  const opening = 'http://***@previous.invalid:8080'
+  const replacement = 'http://complete.invalid:8081'
+  db.A.proxy_url = opening
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  const receipt = gate<Account>()
+  writes.proxy.mockImplementationOnce((id, url) => { update(id, { proxy_url: url }); return receipt.promise })
+  d.inputProxy.value = replacement
+  const pending = d.handleSave()
+  d.inputProxy.value = opening
+  d.inputNotes.value = 'later note'
+  receipt.resolve({ ...db.A })
+  await pending
+  expect(d.props.modelValue).toBe(true)
+  await d.handleSave()
+  expect(d.proxyError.value).toContain('代理凭据已隐藏')
+  expect([writes.proxy.mock.calls, writes.notes.mock.calls, db.A.proxy_url]).toEqual([
+    [['A', replacement]], [], replacement,
+  ])
+  d.inputProxy.value = ''
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([['A', replacement], ['A', null]])
+  expect(writes.notes.mock.calls).toEqual([['A', 'later note']])
+})
+
+test('a failed replacement does not retire the opening mask; after restore a note can be saved', async () => {
+  const { pinia, store, db, writes } = setup()
+  const opening = 'http://***@previous.invalid:8080'
+  const attempt = 'http://replacement.invalid:8081'
+  db.A.proxy_url = opening
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  writes.proxy.mockRejectedValueOnce(new Error('fixture failure'))
+  d.inputProxy.value = attempt
+  await d.handleSave()
+  expect(d.props.modelValue).toBe(true)
+  d.inputProxy.value = opening
+  d.inputNotes.value = 'note after failure'
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([['A', attempt]])
+  expect(writes.notes.mock.calls).toEqual([['A', 'note after failure']])
+  expect(db.A.proxy_url).toBe(opening)
+})
+
+test('switching owners discards the mask error; preserve real partial asterisks and non-credential stars', async () => {
+  const { pinia, store, db, writes } = setup()
+  db.A.proxy_url = 'https://***@masked.invalid:8080'
+  // An unmasked response with a literal password and a bridge fragment with stars.
+  db.B.proxy_url = 'http://known:***@raw.invalid:8080'
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  d.inputProxy.value = 'https://***@masked.invalid:8081'
+  await d.handleSave()
+  expect(d.proxyError.value).not.toBe('')
+  d.reopen({ ...db.B })
+  expect(d.proxyError.value).toBe('')
+  d.inputProxy.value = 'http://known:***@raw.invalid:8081'
+  await d.handleSave()
+  d.reopen({ ...db.B })
+  const literalFragment = 'turn://relay.invalid:3478#password=***'
+  d.inputProxy.value = literalFragment
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([['B', 'http://known:***@raw.invalid:8081'], ['B', literalFragment]])
+})

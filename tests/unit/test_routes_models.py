@@ -384,3 +384,6 @@ def test_to_gemini_model_limits_are_parsed_and_bad_values_fall_back():
     assert _safe_int(True, 7) == 7
     assert _safe_int(None, 7) == 7
     assert _safe_int("42", 7) == 42
+    # 遵循整数文本规则：接受下划线，但不把浮点数直接转成整数。
+    assert _safe_int("1_024", 7) == 1024
+    assert _safe_int(2.0, 7) == 7

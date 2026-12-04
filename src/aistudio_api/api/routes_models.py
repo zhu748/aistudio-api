@@ -20,6 +20,7 @@ from aistudio_api.application.anti_truncation import (
     get_selected_variant_models,
     resolve_model_variant,
 )
+from aistudio_api.infrastructure.utils.common import _safe_int
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("routes.models")
@@ -27,19 +28,6 @@ logger = get_logger("routes.models")
 if TYPE_CHECKING:
     from aistudio_api.api.state import RuntimeState
 router = APIRouter()
-
-
-def _safe_int(value: object, default: int) -> int:
-    """把上游可能为字符串/脏值的整数配置转为 int，失败回退安全默认值。
-
-    上游若返回非数字字符串（脏数据/协议变更），映射不应 500。
-    """
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        return int(str(value))
-    except (TypeError, ValueError):
-        return default
 
 
 def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
