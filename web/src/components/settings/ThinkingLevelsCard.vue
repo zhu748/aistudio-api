@@ -1,52 +1,31 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
 import { systemApi } from '@/api/system.ts'
-import type { ThinkingLevelModel } from '@/types/system.ts'
+import type { ThinkingLevelModel, ThinkingLevelsConfig } from '@/types/system.ts'
+import { chipLabel, useThinkingLevelDrafts } from './useThinkingLevelDrafts.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
-import { THINKING_LEVEL_LABELS, THINKING_LEVEL_NAMES } from '@/components/config/schema.ts'
+import { THINKING_LEVEL_LABELS } from '@/components/config/schema.ts'
 import { BrainCircuit, RefreshCw, Save, Search, Info, RotateCcw, Lock } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { useLatest } from '@/composables/useLatest.ts'
 
 const toast = useToastStore()
 
 /** 下拉框「遵循档案 / 默认」的占位值（空串），与 null 档位区分。 */
 const INHERIT = ''
 
-interface Draft {
-  level: string
-  locked: boolean
-}
-
-const loading = ref(false)
-const refreshing = ref(false)
-const saving = ref(false)
+const reading = ref<'load' | 'refresh' | null>(null)
+const pendingSave = shallowRef<Promise<ThinkingLevelsConfig> | null>(null)
+const saving = computed(() => !!pendingSave.value)
 const models = ref<ThinkingLevelModel[]>([])
 const unlisted = ref<string[]>([])
-const drafts = ref(new Map<string, Draft>())
+const drafts = useThinkingLevelDrafts()
+const { level, locked, isDirty, resetRow, resetAll } = drafts
 const searchKeyword = ref('')
 const filter = ref<'all' | 'set' | 'locked' | 'unsupported'>('all')
-
-function draftOf(m: ThinkingLevelModel): Draft {
-  let d = drafts.value.get(m.id)
-  if (!d) {
-    // 显式值优先；否则以生效值为草稿初值，便于「在档案基础上只改锁定」。
-    d = { level: m.level ?? INHERIT, locked: m.effectiveLocked }
-    drafts.value.set(m.id, d)
-  }
-  return d
-}
-
-function isDirty(m: ThinkingLevelModel): boolean {
-  const d = drafts.value.get(m.id)
-  if (!d) return false
-  const levelChanged = d.level !== (m.level ?? INHERIT)
-  // 锁定：显式值直接比对；未显式（null）时沿用档案视为基线。
-  const baseLocked = m.locked ?? m.effectiveLocked
-  return levelChanged || d.locked !== baseLocked
-}
 
 const supportedLevels = (m: ThinkingLevelModel) => m.supportedLevels.length > 0
 
@@ -60,7 +39,7 @@ const filteredModels = computed(() => {
       case 'set':
         return (m.level !== null && m.level !== undefined) || isDirty(m)
       case 'locked':
-        return m.effectiveLocked || (drafts.value.get(m.id)?.locked ?? false)
+        return m.effectiveLocked || locked.value(m)
       case 'unsupported':
         return !supportedLevels(m)
       default:
@@ -87,9 +66,6 @@ function levelLabel(name: string | null | undefined): string {
   return `${THINKING_LEVEL_LABELS[name] ?? name} (${name})`
 }
 
-function chipLabel(code: number): string {
-  return THINKING_LEVEL_NAMES[code] ?? String(code)
-}
 
 /** 下拉框选项：仅列出该模型目录声明的档位。 */
 function selectOptions(m: ThinkingLevelModel) {
@@ -103,66 +79,58 @@ function selectOptions(m: ThinkingLevelModel) {
   ]
 }
 
-function setLevel(m: ThinkingLevelModel, value: string) {
-  const d = draftOf(m)
-  drafts.value.set(m.id, { ...d, level: value })
-}
+const reads = useLatest()
+let active = true
+onScopeDispose(() => { active = false; reads.invalidate() })
 
-function toggleLocked(m: ThinkingLevelModel) {
-  const d = draftOf(m)
-  drafts.value.set(m.id, { ...d, locked: !d.locked })
-}
-
-function resetRow(m: ThinkingLevelModel) {
-  drafts.value.set(m.id, { level: m.level ?? INHERIT, locked: m.locked ?? m.effectiveLocked })
-}
-
-function resetAll() {
-  drafts.value = new Map()
-}
-
-function applyPayload(payload: Awaited<ReturnType<typeof systemApi.getThinkingLevelsConfig>>) {
+function applyPayload(payload: ThinkingLevelsConfig) {
   models.value = payload.models
   unlisted.value = payload.unlisted
-  drafts.value = new Map()
+  drafts.receive(payload.models)
 }
 
 async function loadConfig(force = false) {
-  if (force) refreshing.value = true
-  else loading.value = true
+  const current = reads.begin()
+  // A refresh requested during a PUT must read after that write, not deliver
+  // a pre-write snapshot after the PUT's acknowledgement.
+  if (pendingSave.value) await pendingSave.value.catch(() => {})
+  if (!current()) return refreshSuperseded
+  reading.value = force ? 'refresh' : 'load'
   try {
     const res = await systemApi.getThinkingLevelsConfig(force)
+    if (!current()) return refreshSuperseded
     applyPayload(res)
     if (force) toast.success(`已刷新模型目录，共 ${res.models.length} 个模型`)
+    return true
   } catch (err: unknown) {
+    if (!current()) return refreshSuperseded
     toast.error(errorMessage(err, '获取思考强度设置失败'))
+    return false
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (current()) reading.value = null
   }
 }
 
 async function handleSave() {
-  const dirty = models.value.filter(isDirty)
-  if (dirty.length === 0) return
-  saving.value = true
+  if (!active || saving.value) return
+  const payload = drafts.submit(models.value)
+  if (!payload.models.length) return
+  reads.invalidate()
+  reading.value = null
   try {
-    const entries: { model: string; level?: string | null; locked?: boolean }[] = dirty.map((m) => {
-      const d = drafts.value.get(m.id)!
-      const entry: { model: string; level?: string | null; locked?: boolean } = { model: m.id }
-      if (d.level !== (m.level ?? INHERIT)) entry.level = d.level === INHERIT ? null : d.level
-      if (d.locked !== (m.locked ?? m.effectiveLocked)) entry.locked = d.locked
-      return entry
-    })
-    const res = await systemApi.updateThinkingLevelsConfig({ models: entries })
+    pendingSave.value = systemApi.updateThinkingLevelsConfig(payload)
+    const res = await pendingSave.value
+    if (!active) return
+    drafts.settle(true)
     applyPayload(res)
-    toast.success(`已保存 ${entries.length} 个模型的思考强度设置`)
+    toast.success(`已保存 ${payload.models.length} 个模型的思考强度设置`)
   } catch (err: unknown) {
+    if (!active) return
+    drafts.settle(false)
     toast.error(errorMessage(err, '保存思考强度设置失败'))
-    // 保存失败后重新拉取，避免草稿与服务端状态脱节。
     void loadConfig()
   } finally {
-    saving.value = false
+    pendingSave.value = null
   }
 }
 
@@ -204,7 +172,7 @@ usePageRefresh(() => loadConfig())
         <Button
           variant="secondary"
           size="sm"
-          :loading="refreshing"
+          :loading="reading === 'refresh'"
           :disabled="saving"
           title="跳过缓存，立即向上游重新拉取模型列表与各模型支持的档位"
           @click="loadConfig(true)"
@@ -215,7 +183,7 @@ usePageRefresh(() => loadConfig())
         <Button
           variant="primary"
           size="sm"
-          :loading="saving || loading"
+          :loading="saving || reading === 'load'"
           :disabled="dirtyCount === 0"
           @click="handleSave"
         >
@@ -303,7 +271,7 @@ usePageRefresh(() => loadConfig())
                 colspan="6"
                 class="px-3 py-8 text-center text-slate-400"
               >
-                {{ loading ? '加载模型目录中…' : '无匹配模型' }}
+                {{ reading === 'load' ? '加载模型目录中…' : '无匹配模型' }}
               </td>
             </tr>
             <tr
@@ -360,10 +328,10 @@ usePageRefresh(() => loadConfig())
               <td class="px-3 py-2.5 align-top">
                 <select
                   v-if="supportedLevels(m)"
-                  :value="draftOf(m).level"
+                  :value="level.value(m)"
                   class="w-full px-2 py-1.5 text-xs bg-white border rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 transition-all cursor-pointer"
                   :class="isDirty(m) ? 'border-brand-400' : 'border-slate-200'"
-                  @change="setLevel(m, ($event.target as HTMLSelectElement).value)"
+                  @change="level.set(m, ($event.target as HTMLSelectElement).value)"
                 >
                   <option
                     v-for="opt in selectOptions(m)"
@@ -377,6 +345,12 @@ usePageRefresh(() => loadConfig())
                   v-else
                   class="text-slate-400"
                 >—</span>
+                <p
+                  v-if="level.paused(m)"
+                  class="mt-1 text-[10px] text-amber-700"
+                >
+                  原选档位 {{ level.paused(m) }} 暂不可用，不会提交。
+                </p>
               </td>
 
               <!-- 锁定 -->
@@ -388,18 +362,18 @@ usePageRefresh(() => loadConfig())
                   <button
                     type="button"
                     role="switch"
-                    :aria-checked="draftOf(m).locked"
-                    :disabled="!draftOf(m).level && !m.effectiveLevel"
+                    :aria-checked="locked.value(m)"
+                    :disabled="!level.value(m) && !m.effectiveLevel"
                     class="relative inline-flex h-4.5 w-8 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:cursor-not-allowed disabled:opacity-40"
-                    :class="draftOf(m).locked ? 'bg-brand-600' : 'bg-slate-300'"
-                    :title="draftOf(m).level || m.effectiveLevel
+                    :class="locked.value(m) ? 'bg-brand-600' : 'bg-slate-300'"
+                    :title="level.value(m) || m.effectiveLevel
                       ? '锁定后忽略客户端传入的档位'
                       : '请先选择档位'"
-                    @click="toggleLocked(m)"
+                    @click="locked.set(m, !locked.value(m))"
                   >
                     <span
                       class="pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-2xs transition duration-200 ease-in-out"
-                      :class="draftOf(m).locked ? 'translate-x-3.5' : 'translate-x-0'"
+                      :class="locked.value(m) ? 'translate-x-3.5' : 'translate-x-0'"
                     />
                   </button>
                   <Lock
@@ -435,7 +409,7 @@ usePageRefresh(() => loadConfig())
               <!-- 行操作 -->
               <td class="px-3 py-2.5 align-top text-right">
                 <button
-                  v-if="isDirty(m)"
+                  v-if="isDirty(m) || level.paused(m)"
                   type="button"
                   class="text-[11px] text-slate-400 hover:text-slate-700 cursor-pointer"
                   title="撤销此行的未保存更改"

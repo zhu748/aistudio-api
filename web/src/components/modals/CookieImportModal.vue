@@ -37,16 +37,48 @@ const singleEmail = ref('')
 const autoProbe = ref(true)
 const proxyInput = ref('')
 
+// v-model 尚未收到的输入也属于草稿：例如中文组词，或只选了代理协议、还没填地址。
+const textPanel = ref<HTMLElement | null>(null)
+const proxyPanel = ref<HTMLElement | null>(null)
+type TextControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
+type Fields = WeakMap<TextControl, string | boolean>
+const controlValue = (field: TextControl) => 'checked' in field && field.type === 'checkbox'
+  ? field.checked : field.value
+function snapshot(panel: HTMLElement | null): Fields {
+  return new WeakMap(Array.from(panel?.querySelectorAll<TextControl>('input, textarea, select') ?? [],
+    (field) => [field, controlValue(field)] as const))
+}
+function changed(fields: Fields | undefined, field: TextControl) {
+  return fields?.has(field) && fields.get(field) !== controlValue(field)
+}
+let submittedFields: Fields | undefined
+let checkedFields: Fields | undefined
+
 // Proxy connectivity test state（复用 /api/proxies/test，草稿地址不入库）
 const testing = ref(false)
 const checks = ref<ProxyCheck[]>([])
+const checkOwner = useLatest()
+
+// 诊断只属于本次打开的文本页和当前代理；换回相同地址也不能复用旧结果。
+function resetCheck() {
+  checkOwner.invalidate()
+  checkedFields = undefined
+  checks.value = []
+  testing.value = false
+}
+watch([proxyInput, activeTab, () => props.modelValue], resetCheck, { flush: 'sync' })
+onScopeDispose(resetCheck)
 
 async function testProxy() {
+  if (!props.modelValue || activeTab.value !== 'text' || testing.value) return
+  const isCurrent = checkOwner.begin()
+  checkedFields = snapshot(proxyPanel.value)
   const raw = proxyInput.value.trim()
   checks.value = []
   testing.value = true
   try {
     const result = await operationsApi.testProxy(raw ? { proxy_url: raw } : {})
+    if (!isCurrent()) return
     checks.value = result.checks
     const failed = result.checks.filter((c) => !c.ok)
     if (failed.length) {
@@ -55,9 +87,9 @@ async function testProxy() {
       toast.success('代理连通性测试全部通过')
     }
   } catch (err) {
-    toast.error(errorMessage(err, '诊断失败'))
+    if (isCurrent()) toast.error(errorMessage(err, '诊断失败'))
   } finally {
-    testing.value = false
+    if (isCurrent()) testing.value = false
   }
 }
 
@@ -65,6 +97,15 @@ async function testProxy() {
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const { selectedFile, localFilePath, filePayload, selectFile, clearSelectedFile } = useBundleFile()
 const submitOwner = useLatest()
+
+function onTextInput(event: Event) {
+  const field = event.target as TextControl
+  if (changed(checkedFields, field)) resetCheck()
+  if (changed(submittedFields, field)) {
+    submittedFields = undefined
+    submitOwner.invalidate()
+  }
+}
 
 function onFileChange(event: Event) {
   const input = fileInputRef.value
@@ -80,6 +121,7 @@ function resetFileDraft() {
 }
 
 function leaveModal() {
+  submittedFields = undefined
   submitOwner.invalidate()
   resetFileDraft()
 }
@@ -89,7 +131,10 @@ watch(() => props.modelValue, (open) => {
 onScopeDispose(leaveModal)
 
 function switchTab(tab: 'text' | 'file') {
-  if (activeTab.value !== tab) submitOwner.invalidate()
+  if (activeTab.value !== tab) {
+    submittedFields = undefined
+    submitOwner.invalidate()
+  }
   activeTab.value = tab
   checks.value = []
 }
@@ -112,36 +157,34 @@ async function handleSubmit() {
   const raw = cookieInput.value.trim()
   if (!raw) return
 
-  if (raw.startsWith('{') && (raw.includes('"accounts"') || raw.includes('"bundle"'))) {
-    const ok = await accountsStore.importBundle({ content: raw })
+  const fields = snapshot(textPanel.value)
+  submittedFields = fields
+  const bundle = raw.startsWith('{') && (raw.includes('"accounts"') || raw.includes('"bundle"'))
+  const proxy = proxyInput.value.trim() || undefined
+  try {
+    const ok = bundle
+      ? await accountsStore.importBundle({ content: raw })
+      : autoProbe.value
+        ? await accountsStore.probeAndImport({
+            cookies: raw,
+            name_prefix: namePrefix.value.trim() || undefined,
+            proxy_url: proxy,
+          })
+        : await accountsStore.importCookies({
+            cookies: raw,
+            name: namePrefix.value.trim() || undefined,
+            email: singleEmail.value.trim() || undefined,
+            proxy_url: proxy,
+          })
     if (ok && isCurrent()) {
       cookieInput.value = ''
       namePrefix.value = ''
       singleEmail.value = ''
+      if (!bundle) proxyInput.value = ''
       emit('update:modelValue', false)
     }
-    return
-  }
-  const proxy = proxyInput.value.trim() || undefined
-  const ok = autoProbe.value
-    ? await accountsStore.probeAndImport({
-        cookies: raw,
-        name_prefix: namePrefix.value.trim() || undefined,
-        proxy_url: proxy,
-      })
-    : await accountsStore.importCookies({
-        cookies: raw,
-        name: namePrefix.value.trim() || undefined,
-        email: singleEmail.value.trim() || undefined,
-        proxy_url: proxy,
-      })
-
-  if (ok && isCurrent()) {
-    cookieInput.value = ''
-    namePrefix.value = ''
-    singleEmail.value = ''
-    proxyInput.value = ''
-    emit('update:modelValue', false)
+  } finally {
+    if (submittedFields === fields) submittedFields = undefined
   }
 }
 </script>
@@ -265,7 +308,10 @@ async function handleSubmit() {
       <!-- Mode: Text Paste -->
       <div
         v-else
+        ref="textPanel"
         class="space-y-3.5"
+        @input="onTextInput"
+        @change="onTextInput"
       >
         <div class="space-y-1.5">
           <label class="text-xs font-semibold text-slate-700 flex items-center justify-between">
@@ -286,7 +332,10 @@ async function handleSubmit() {
             <span class="text-[11px] text-slate-400 font-normal">粘贴自动识别类型，也可直接附在 Cookie 文本首尾</span>
           </label>
           <div class="flex flex-wrap gap-2 items-start">
-            <div class="flex-1 min-w-56">
+            <div
+              ref="proxyPanel"
+              class="flex-1 min-w-56"
+            >
               <ProxyInputField
                 v-model="proxyInput"
                 placeholder="socks5://user:pass@127.0.0.1:1080、127.0.0.1:7890 或 turn:host:3478"
