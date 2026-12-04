@@ -5,7 +5,6 @@ import Button from '@/components/ui/Button.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
-import { useDebouncedWatch } from '@/composables/useDebouncedWatch.ts'
 
 const props = defineProps<{
   category: string
@@ -13,6 +12,7 @@ const props = defineProps<{
   model: string
   accountId: string
   initialSearch?: string
+  linkedSearchRevision: number
 }>()
 const search = ref(props.initialSearch || '')
 const level = ref('INFO')
@@ -32,19 +32,26 @@ function filterByFp(fp: string) {
   void load(1)
 }
 usePageRefresh(load)
+let scopePending = false
 watch(
-  () => props.initialSearch,
-  (val) => {
-    if (typeof val === 'string' && val !== search.value) {
-      search.value = val
+  [() => props.initialSearch, () => props.linkedSearchRevision,
+    () => props.category, () => props.requestId, () => props.model, () => props.accountId],
+  ([text, linked, ...scope], [oldText, oldLinked, ...previous], onCleanup) => {
+    // Archive search can be an unsubmitted local draft. Unrelated URL fields don't own it.
+    if (text !== oldText || linked !== oldLinked) search.value = text ?? ''
+    clear()
+    if (!scopePending && scope.every((value, i) => value === previous[i])) {
       void load(1)
+      return
     }
+    scopePending = true
+    const timer = setTimeout(() => {
+      scopePending = false
+      void load(1)
+    }, 300)
+    onCleanup(() => clearTimeout(timer))
   },
-)
-useDebouncedWatch(
-  () => [props.category, props.requestId, props.model, props.accountId],
-  () => void load(1),
-  { immediate: true, onChange: clear },
+  { immediate: true },
 )
 onUnmounted(invalidate)
 </script>

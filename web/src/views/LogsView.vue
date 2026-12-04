@@ -15,18 +15,38 @@ import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 import { useDebouncedWatch } from '@/composables/useDebouncedWatch.ts'
 
 const route = useRoute()
-const category = ref(typeof route.query.category === 'string' ? route.query.category : 'model')
-const requestFilter = ref(String(route.query.request_id || ''))
-const modelFilter = ref(String(route.query.model || ''))
-const accountFilter = ref(String(route.query.account_id || ''))
+function linkedValue(key: string) {
+  const raw = route.query[key]
+  if (raw === undefined) return undefined
+  return key === 'category' && typeof raw !== 'string' ? 'model' : String(raw || '')
+}
+function watchLinked(key: string, apply: (value: string | undefined) => void) {
+  watch(() => route.query[key], (next, prev) => {
+    // Vue Router may recreate an equal array on an unrelated navigation.
+    if (Array.isArray(next) && Array.isArray(prev) && next.length === prev.length
+      && next.every((value, i) => value === prev[i])) return
+    apply(linkedValue(key))
+  })
+}
+// Only a change to this URL field replaces its local edit; removal restores its default.
+function linkedFilter(key: string, fallback = '') {
+  const field = ref(linkedValue(key) ?? fallback)
+  watchLinked(key, value => { field.value = value ?? fallback })
+  return field
+}
+const category = linkedFilter('category', 'model')
+const requestFilter = linkedFilter('request_id')
+const modelFilter = linkedFilter('model')
+const accountFilter = linkedFilter('account_id')
 const historical = ref(false)
 const entries = ref<LogEntry[]>([])
 const total = ref(0)
 const capacity = ref(0)
 const loadError = ref('')
 const level = ref<string>('INFO')
-const searchInput = ref(String(route.query.search || ''))
-const search = ref(String(route.query.search || ''))
+const linkedSearchRevision = ref(0)
+const searchInput = ref(linkedValue('search') ?? '')
+const search = ref(searchInput.value)
 const order = ref<'desc' | 'asc'>('desc')
 const live = ref(true)
 const autoScroll = ref(false)
@@ -327,21 +347,13 @@ const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
   open: openStream,
   close: closeStream,
   idle: () => { connState.value = 'idle' },
-  clearScope: () => { entries.value = [] },
+  clearScope: () => { entries.value = []; loadError.value = '' },
 })
 
-watch(
-  () => [route.query.request_id, route.query.category, route.query.search],
-  ([reqId, cat, qSearch]) => {
-    if (reqId !== undefined) requestFilter.value = String(reqId || '')
-    if (typeof cat === 'string' && cat) category.value = cat
-    if (qSearch !== undefined) {
-      const val = String(qSearch || '')
-      searchInput.value = val
-      search.value = val
-    }
-  },
-)
+watchLinked('search', value => {
+  searchInput.value = search.value = value ?? ''
+  linkedSearchRevision.value++
+})
 watch(order, () => {
   if (autoScroll.value && order.value === 'asc') scrollToEnd()
 })
@@ -413,6 +425,7 @@ usePageRefresh(async () => {
       :model="modelFilter"
       :account-id="accountFilter"
       :initial-search="search"
+      :linked-search-revision="linkedSearchRevision"
     />
     <template v-else>
       <!-- Consolidated Log Control Bar -->

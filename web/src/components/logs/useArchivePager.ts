@@ -39,6 +39,8 @@ export function useArchivePager(readPage: (page: number) => Promise<Page<LogEntr
   function clear() {
     latest.invalidate()
     displayed.value = emptyPage()
+    loading.value = false
+    error.value = ''
     submittedPage = 1
   }
 
