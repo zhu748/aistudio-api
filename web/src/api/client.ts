@@ -19,6 +19,12 @@ const TOKEN_KEY = 'asp_api_token'
 // 是这枚可撤销凭据而非密码本身——免密体验回归，安全考量不丢。
 // 首次读取时顺带把 3.17 的 sessionStorage 令牌迁移过来。
 let cachedToken: string | null = null
+let tokenGeneration = 0
+
+// 即使退出后又登录了相同凭据，也是新会话，旧请求不能替它注销。
+export function getTokenGeneration(): number {
+  return tokenGeneration
+}
 
 export function getToken(): string {
   if (cachedToken !== null) return cachedToken
@@ -43,6 +49,7 @@ export function getToken(): string {
 
 export function setToken(token: string): void {
   const trimmed = token.trim()
+  tokenGeneration++
   cachedToken = trimmed
   try {
     if (trimmed) {
@@ -52,16 +59,6 @@ export function setToken(token: string): void {
     }
   } catch {
     /* 存储不可用时仅保留内存缓存 */
-  }
-  sessionStorage.removeItem(TOKEN_KEY)
-}
-
-export function clearToken(): void {
-  cachedToken = ''
-  try {
-    localStorage.removeItem(TOKEN_KEY)
-  } catch {
-    /* ignore */
   }
   sessionStorage.removeItem(TOKEN_KEY)
 }
@@ -87,6 +84,9 @@ export interface RequestOptions extends RequestInit {
   /** 覆盖默认超时（毫秒）。 */
   timeoutMs?: number
   acceptableStatuses?: number[]
+  expectedStatus?: number
+  /** 公开探测、密码交换和显式会话校验各自处理 401。 */
+  logoutOn401?: boolean
 }
 
 async function readResponse<T>(
@@ -94,9 +94,10 @@ async function readResponse<T>(
   options: RequestOptions,
   read: (response: Response) => Promise<T>,
 ): Promise<T> {
-  const { timeoutMs, acceptableStatuses = [], ...init } = options
+  const { timeoutMs, acceptableStatuses = [], expectedStatus, logoutOn401 = true, ...init } = options
   const headers = new Headers(init.headers || {})
   const token = getToken()
+  const owner = tokenGeneration
 
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`)
@@ -122,14 +123,17 @@ async function readResponse<T>(
   try {
     const response = await fetch(url, { ...init, headers, signal })
 
-    if (!response.ok && !acceptableStatuses.includes(response.status)) {
-      if (response.status === 401) {
-        clearToken()
+    if (expectedStatus !== undefined ? response.status !== expectedStatus : !response.ok && !acceptableStatuses.includes(response.status)) {
+      if (response.status === 401 && logoutOn401 && owner === tokenGeneration
+        && headers.get('Authorization') === (token ? `Bearer ${token}` : null)) {
         if (onUnauthorizedHandler) {
           onUnauthorizedHandler()
-        } else if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
-          const redirect = encodeURIComponent(window.location.pathname + window.location.search)
-          window.location.href = `/login?redirect=${redirect}`
+        } else {
+          setToken('')
+          if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+            const { pathname, search, hash } = window.location
+            window.location.href = `/login?redirect=${encodeURIComponent(pathname + search + hash)}`
+          }
         }
       }
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { loginDestination } from '@/router/sessionGuard.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
@@ -17,29 +18,16 @@ const showPassword = ref(false)
 const loading = ref(false)
 const errorMsg = ref('')
 
-/** Only allow relative in-app paths to prevent open redirect via ?redirect=//evil.com. */
-function safeRedirect(raw: unknown): string {
-  const value = typeof raw === 'string' ? raw : ''
-  if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) {
-    return '/'
-  }
-  return value
+function retrySession() {
+  if (loading.value || authStore.checking) return
+  errorMsg.value = ''
+  // 显式重试跳过冷却；目标路由守卫等待同一探测，不在登录页自动循环。
+  void authStore.checkAuth()
+  void router.replace(loginDestination(router, route.query.redirect))
 }
 
-onMounted(async () => {
-  if (authStore.token) {
-    // 持久会话令牌不回显到输入框（它是随机会话凭据，不是密码）：
-    // 直接验证并恢复登录态，失败（过期/换过密码）则留在登录页
-    loading.value = true
-    const ok = await authStore.restoreSession()
-    loading.value = false
-    if (ok) {
-      router.replace(safeRedirect(route.query.redirect))
-    }
-  }
-})
-
 async function handleLogin() {
+  if (loading.value || authStore.checking) return
   const token = inputToken.value.trim()
   if (!token) {
     errorMsg.value = '请输入控制台访问密码'
@@ -50,17 +38,17 @@ async function handleLogin() {
   loading.value = true
 
   try {
-    const ok = await authStore.login(token)
-    if (ok) {
+    const result = await authStore.login(token)
+    if (route.name !== 'login' || result === 'superseded') return
+    if (result === 'success') {
       toast.success('身份验证通过')
-      router.replace(safeRedirect(route.query.redirect))
-    } else {
+      void router.replace(loginDestination(router, route.query.redirect))
+    } else if (result === 'denied') {
       errorMsg.value = '管理密码校验失败，请检查 AISTUDIO_WEB_PASSWORD 配置'
       toast.error('密码错误或无权访问')
+    } else {
+      errorMsg.value = result === 'limited' ? '登录请求过于频繁，请稍后重试' : '暂时无法登录，请确认网关服务在线后重试'
     }
-  } catch {
-    errorMsg.value = '网络请求异常，请确认后端网关服务在线'
-    toast.error('登录请求失败')
   } finally {
     loading.value = false
   }
@@ -88,11 +76,21 @@ async function handleLogin() {
       <!-- 服务不可达提示（L16）：被重定向到登录页但真实原因是后端探测失败时，
            必须明确告知“服务不可达”而非让用户误以为密码错误 -->
       <div
-        v-if="authStore.checkFailed"
+        v-if="authStore.state === 'unavailable' || authStore.checking"
         class="mb-5 p-3 bg-amber-50 border border-amber-200/80 rounded-xl text-xs font-medium text-amber-900 flex items-start gap-2"
       >
         <AlertCircle class="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-        <span>后端服务暂时不可达，无法确认是否需要登录。请确认网关服务已启动，刷新页面重试——这不是密码错误。</span>
+        <div>
+          <p>{{ authStore.token ? '暂时无法验证已保存的会话。重试时无需重新输入密码。' : '暂时无法确认是否需要登录，请稍后重试。' }}</p>
+          <button
+            type="button"
+            class="mt-2 font-semibold underline"
+            :disabled="loading || authStore.checking"
+            @click="retrySession"
+          >
+            {{ authStore.checking ? '正在验证…' : '重试验证' }}
+          </button>
+        </div>
       </div>
 
       <!-- Error Alert -->
@@ -148,7 +146,7 @@ async function handleLogin() {
           size="lg"
           class="w-full justify-center text-xs font-semibold"
           :loading="loading"
-          :disabled="!inputToken.trim()"
+          :disabled="authStore.checking || !inputToken.trim()"
         >
           <ShieldCheck class="w-4 h-4" />
           <span>进入控制台</span>
