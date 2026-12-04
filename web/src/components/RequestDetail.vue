@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
 import { operationsApi } from '@/api/operations.ts'
-import type { LogEntry } from '@/types'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import ThoughtSignaturePanel from '@/components/ThoughtSignaturePanel.vue'
@@ -20,6 +19,7 @@ import {
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
+import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
 const props = defineProps<{ requestId: string; initialTab?: string; keyNames?: Record<string, string> }>()
@@ -29,19 +29,17 @@ const { record, loading, error, load } = useRequestDetailRecord(
   () => props.requestId,
   operationsApi.detail,
 )
-const logsError = ref('')
+const tab = ref('overview')
+const {
+  displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
+} = useRequestDetailLogs(() => props.requestId, () => tab.value === 'logs', operationsApi.logs)
 const payloadError = ref('')
-const logs = ref<LogEntry[]>([])
-const logsTotal = ref(0)
-const logsPage = ref(1)
-const logsLoading = ref(false)
 const payload = ref<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
 const clientRequest = computed(() => payload.value?.payload?.client_request)
 const upstream = ref<Awaited<ReturnType<typeof operationsApi.upstream>> | null>(null)
 const upstreamError = ref('')
 const upstreamDownloading = ref(false)
 const clientDownloading = ref(false)
-const tab = ref('overview')
 const detailUrl = computed(
   () => `${window.location.origin}/requests?request_id=${encodeURIComponent(props.requestId)}`,
 )
@@ -91,32 +89,6 @@ const signatureHasRisk = computed(() => {
 })
 const latestPayload = useLatest()
 
-async function loadLogs() {
-  const id = props.requestId
-  const page = logsPage.value
-  logsLoading.value = true
-  try {
-    const response = await operationsApi.logs(
-      new URLSearchParams({
-        request_id: id,
-        category: 'model',
-        level: 'DEBUG',
-        order: 'asc',
-        page: String(page),
-        page_size: '100',
-      }),
-    )
-    if (id !== props.requestId || page !== logsPage.value) return
-    logs.value = response.items
-    logsTotal.value = response.total
-    logsError.value = ''
-  } catch (err) {
-    if (id === props.requestId) logsError.value = errorMessage(err, '关联日志加载失败')
-  } finally {
-    if (id === props.requestId) logsLoading.value = false
-  }
-}
-
 async function loadCurrentTab() {
   const id = props.requestId
   if (!id) return
@@ -149,12 +121,8 @@ watch(
       latestPayload.invalidate()
       payload.value = null
       upstream.value = null
-      logs.value = []
-      logsTotal.value = 0
-      logsError.value = ''
       payloadError.value = ''
       upstreamError.value = ''
-      logsPage.value = 1
       tab.value = initTab && validTabIds.has(initTab) ? initTab : 'overview'
     } else if (initTab && validTabIds.has(initTab)) {
       tab.value = initTab
@@ -162,7 +130,8 @@ watch(
   },
   { immediate: true },
 )
-watch([() => props.requestId, tab], loadCurrentTab, { immediate: true })
+// 同一轮更新中离开日志又切回，也需要接替已经作废的读取。
+watch(() => [props.requestId, tab.value], loadCurrentTab, { immediate: true })
 usePolling(
   async () => {
     if (props.requestId && record.value?.result === 'running' && !loading.value) await refresh()
@@ -183,10 +152,6 @@ const usage = computed(() => {
 })
 function value(number: unknown) {
   return typeof number === 'number' ? number.toLocaleString() : '—'
-}
-async function turnLogs(delta: number) {
-  logsPage.value += delta
-  await loadLogs()
 }
 async function downloadUpstream() {
   const id = props.requestId
@@ -735,7 +700,7 @@ async function downloadClientCapture() {
         class="space-y-3"
       >
         <div class="flex flex-wrap justify-between gap-2 text-xs text-slate-500">
-          <span>按时间正序 · {{ logsTotal }} 条</span><router-link
+          <span>按时间正序 · {{ logPage.total }} 条</span><router-link
             :to="{ path: '/logs', query: { request_id: requestId } }"
             class="text-brand-700"
           >
@@ -752,30 +717,30 @@ async function downloadClientCapture() {
           class="bg-slate-950 text-slate-200 p-4 rounded-lg max-h-96 overflow-auto font-mono text-xs whitespace-pre-wrap break-words"
         >
           <LogRow
-            v-for="(log, logIndex) in logs"
+            v-for="(log, logIndex) in logPage.items"
             :key="logIndex"
             :entry="log"
             compact
           />
           <p
-            v-if="!logs.length"
+            v-if="!logPage.items.length"
             class="text-slate-400 py-8 text-center"
           >
             {{ logsLoading ? '加载中…' : '暂无关联日志，或归档已轮转。' }}
           </p>
         </div>
         <div class="flex justify-between items-center text-xs text-slate-500">
-          <span>第 {{ logsPage }} / {{ Math.max(1, Math.ceil(logsTotal / 100)) }} 页</span>
+          <span>第 {{ logPage.page }} / {{ logPages }} 页</span>
           <div class="flex gap-2">
             <Button
               size="xs"
-              :disabled="logsPage <= 1 || logsLoading"
+              :disabled="logPage.page <= 1 || logsLoading"
               @click="turnLogs(-1)"
             >
               上一页
             </Button><Button
               size="xs"
-              :disabled="logsPage * 100 >= logsTotal || logsLoading"
+              :disabled="logPage.page >= logPages || logsLoading"
               @click="turnLogs(1)"
             >
               下一页

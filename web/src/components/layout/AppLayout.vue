@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { refreshCurrentPage } from '@/composables/usePageRefresh.ts'
+import { refreshCurrentPage, refreshSuperseded } from '@/composables/usePageRefresh.ts'
 import { useRoute } from 'vue-router'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
@@ -55,6 +55,7 @@ async function handleRefresh() {
   refreshing.value = true
   try {
     const ok = await refreshCurrentPage()
+    if (ok === refreshSuperseded) return
     if (ok) toast.success('当前页面数据已刷新')
     else toast.error('部分数据刷新失败，请查看页面提示')
   } finally {

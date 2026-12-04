@@ -6,7 +6,7 @@ import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import RequestDetail from '@/components/RequestDetail.vue'
 import Button from '@/components/ui/Button.vue'
 import { usePolling } from '@/composables/usePolling.ts'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import {
@@ -20,14 +20,13 @@ import {
 import { historyTimeBound, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
+import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
 
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
 const { confirm } = useConfirm()
-const rows = ref<RequestSummary[]>([])
 const active = ref<RequestSummary[]>([])
-const total = ref(0)
 const loading = ref(false)
 const exporting = ref(false)
 const error = ref('')
@@ -49,33 +48,59 @@ const filters = ref({
   min_elapsed_ms: '',
 })
 const filterKeys = Object.keys(filters.value) as (keyof typeof filters.value)[]
-const page = computed(() => Math.max(1, Math.floor(Number(route.query.page) || 1)))
-const pages = computed(() => Math.max(1, Math.ceil(total.value / 50)))
+const appliedFilters = computed(() => {
+  const result: Record<string, string> = {}
+  for (const key of filterKeys) {
+    const value = route.query[key]
+    if (typeof value === 'string' && value) result[key] = value
+  }
+  return result
+})
+const submitted = computed(() => ({
+  page: Math.max(1, Math.floor(Number(route.query.page) || 1)),
+  scope: JSON.stringify(appliedFilters.value),
+}))
+const { displayed, pages, sameFilters, accept, target, turn, loadRoute } = useRequestListPager<RequestSummary>(
+  () => submitted.value,
+  (page) => router.replace({ query: { ...route.query, page: String(page) } }),
+  load,
+)
+const rows = computed(() => displayed.value?.items ?? [])
+const total = computed(() => displayed.value?.total ?? 0)
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
 const selectedTab = computed(() => (typeof route.query.tab === 'string' ? route.query.tab : ''))
 const latestLoad = useLatest()
 const latestOptions = useLatest()
 
 function params() {
-  const query = new URLSearchParams({ page: String(page.value), page_size: '50' })
-  for (const key of filterKeys)
-    if (typeof route.query[key] === 'string' && route.query[key]) query.set(key, String(route.query[key]))
-  return query
+  return new URLSearchParams({
+    page: String(submitted.value.page), page_size: String(requestListPageSize), ...appliedFilters.value,
+  })
 }
-async function load() {
+// 这个信号只决定是否反馈本次刷新，不取消共享数据的独立读取。
+let currentRefresh: AbortController | null = null
+function abandonRefresh() {
+  currentRefresh?.abort()
+  currentRefresh = null
+}
+
+async function load(feedback?: AbortSignal): Promise<boolean> {
+  if (feedback?.aborted) return false
+  if (feedback !== currentRefresh?.signal) abandonRefresh()
   const isLatest = latestLoad.begin()
+  const { scope } = submitted.value
   loading.value = true
   const outcomes = await Promise.allSettled([
     operationsApi
       .requests(params())
-      .then((response) => {
-        if (!isLatest()) return
-        rows.value = response.items
-        total.value = response.total
-        error.value = ''
-        updatedAt.value = new Date().toLocaleTimeString()
-        if (page.value > pages.value)
-          void router.replace({ query: { ...route.query, page: String(pages.value) } })
+      .then(async (response) => {
+        if (!isLatest()) return false
+        const ok = await accept(response, scope, feedback)
+        if (ok && isLatest()) {
+          error.value = ''
+          updatedAt.value = new Date().toLocaleTimeString()
+        }
+        return ok
       })
       .catch((err) => {
         if (isLatest()) error.value = errorMessage(err, '请求历史加载失败')
@@ -95,7 +120,7 @@ async function load() {
       }),
   ])
   if (isLatest()) loading.value = false
-  return outcomes.every((item) => item.status === 'fulfilled')
+  return outcomes.every((item) => item.status === 'fulfilled' && item.value !== false)
 }
 async function apply() {
   const query: Record<string, string> = {}
@@ -116,9 +141,6 @@ async function reset() {
   const previous = route.fullPath
   await router.replace({ path: '/requests', query: {} })
   if (route.fullPath === previous) await load()
-}
-async function turn(delta: number) {
-  await router.replace({ query: { ...route.query, page: String(page.value + delta) } })
 }
 function showDetail(row: RequestSummary) {
   void router.replace({ query: { ...route.query, request_id: row.request_id } })
@@ -191,31 +213,46 @@ watch(
     }
     if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
       advanced.value = true
-    void load()
+    void loadRoute()
   },
   { immediate: true },
 )
-async function loadOptions(): Promise<boolean> {
+async function loadOptions(feedback?: AbortSignal): Promise<boolean> {
   const isLatest = latestOptions.begin()
   try {
     const response = await operationsApi.options()
     if (isLatest()) options.value = response
     return true
   } catch {
-    if (isLatest()) toast.error('筛选选项加载失败，可继续输入 ID 查询')
+    if (isLatest() && !feedback?.aborted) toast.error('筛选选项加载失败，可继续输入 ID 查询')
     return false
   }
 }
 
-async function refresh(): Promise<boolean> {
-  const [requestsOk, optionsOk] = await Promise.all([load(), loadOptions()])
-  return requestsOk && optionsOk
+async function refresh(): Promise<boolean | typeof refreshSuperseded> {
+  abandonRefresh()
+  const owner = new AbortController()
+  currentRefresh = owner
+  const { signal } = owner
+  const abandoned = new Promise<typeof refreshSuperseded>(resolve =>
+    signal.addEventListener('abort', () => resolve(refreshSuperseded), { once: true }),
+  )
+  try {
+    return await Promise.race([
+      abandoned,
+      Promise.all([load(signal), loadOptions(signal)]).then(([requestsOk, optionsOk]) => requestsOk && optionsOk),
+    ])
+  } finally {
+    if (currentRefresh === owner) currentRefresh = null
+  }
 }
 
 onMounted(() => {
   void loadOptions()
 })
 onUnmounted(latestOptions.invalidate)
+onUnmounted(latestLoad.invalidate)
+onUnmounted(abandonRefresh)
 usePolling(
   async () => {
     if (autoRefresh.value) await load()
@@ -550,20 +587,21 @@ usePageRefresh(refresh)
         v-if="!rows.length"
         class="p-12 text-center text-slate-400 text-sm"
       >
-        {{ loading ? '正在加载请求记录…' : '当前筛选条件下暂无已完成请求' }}
+        {{ loading ? '正在加载请求记录…' : !sameFilters ? '尚未取得当前筛选的请求记录' : '当前筛选条件下暂无已完成请求' }}
       </div>
       <div
         class="flex flex-wrap justify-between items-center gap-2 p-4 border-t border-slate-100 text-xs text-slate-500"
       >
-        <span>第 {{ page }} / {{ pages }} 页 · 每页 50 条</span>
+        <span v-if="displayed">第 {{ displayed.page }} / {{ pages }} 页 · 每页 {{ requestListPageSize }} 条<span v-if="!sameFilters">（上次筛选结果）</span></span>
+        <span v-else>每页 {{ requestListPageSize }} 条</span>
         <div class="flex gap-2">
           <Button
-            :disabled="page <= 1 || loading"
+            :disabled="loading || target(-1) === null"
             @click="turn(-1)"
           >
             上一页
           </Button><Button
-            :disabled="page >= pages || loading"
+            :disabled="loading || target(1) === null"
             @click="turn(1)"
           >
             下一页
