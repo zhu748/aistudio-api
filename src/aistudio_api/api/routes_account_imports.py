@@ -171,6 +171,7 @@ async def import_cookies(
         if effective_proxy is None:
             raise HTTPException(status_code=400, detail="代理地址格式无法识别")
     raw_text = req.cookies.strip()
+    bundle_req = None
     if raw_text.startswith(("{", "[")):
         with contextlib.suppress(Exception):
             parsed_json = json.loads(raw_text)
@@ -221,22 +222,8 @@ async def import_cookies(
                         if isinstance(a, dict) and a.get("cookies")
                     ]
                 )
-                bundle_res = await import_bundle(
-                    bundle_req, request, account_service, runtime_state
-                )
-                first_id = (
-                    bundle_res.accounts[0].id if bundle_res.accounts else "bundle"
-                )
-                return ImportCookiesResponse(
-                    account_id=first_id,
-                    name=f"已成功批量导入 {bundle_res.imported_count} 个账号",
-                    cookie_count=bundle_res.imported_count,
-                    auth_user="0",
-                    proxy_url=_masked_proxy_for_request(request, effective_proxy),
-                )
-
             # Single account JSON export
-            if isinstance(parsed_json, dict):
+            elif isinstance(parsed_json, dict):
                 if "authUser" in parsed_json and req.auth_user == "0":
                     req.auth_user = str(parsed_json["authUser"])
                 if "g1Tier" in parsed_json and not req.tier:
@@ -249,6 +236,19 @@ async def import_cookies(
                         req.tier = "Free"
                 if "email" in parsed_json and not req.email:
                     req.email = str(parsed_json["email"])
+    # 已识别的 Bundle 不能在导入失败后重新当作单账号 Cookie 解析、写入。
+    if bundle_req is not None:
+        bundle_res = await import_bundle(
+            bundle_req, request, account_service, runtime_state
+        )
+        first_id = bundle_res.accounts[0].id if bundle_res.accounts else "bundle"
+        return ImportCookiesResponse(
+            account_id=first_id,
+            name=f"已成功批量导入 {bundle_res.imported_count} 个账号",
+            cookie_count=bundle_res.imported_count,
+            auth_user="0",
+            proxy_url=_masked_proxy_for_request(request, effective_proxy),
+        )
     had_active_account = account_service.get_active_account() is not None
     storage_state = parse_cookie_string(req.cookies)
     raw_cookies = storage_state.get("cookies")
@@ -458,6 +458,17 @@ async def import_bundle(
 
     from aistudio_api.api.dependencies import is_admin_password_session
 
+    # get_active_account 也可能修复并写回 active；先校验整批的显式代理。
+    # 只保留有效覆盖值，不同时展开所有账号的 Cookie。空原文仍直接跳过。
+    proxy_overrides: dict[int, str] = {}
+    for idx, item in enumerate(items_to_import):
+        item_proxy = item.get("proxy_url")
+        if item.get("cookies") and isinstance(item_proxy, str) and item_proxy.strip():
+            normalized = normalize_proxy_url(item_proxy)
+            if normalized is None:
+                raise HTTPException(status_code=400, detail="代理地址格式无法识别")
+            proxy_overrides[idx] = normalized
+
     had_active_account = account_service.get_active_account() is not None
     is_admin = is_admin_password_session(request)
     imported_accounts: list[AccountResponse] = []
@@ -466,12 +477,7 @@ async def import_bundle(
         if not raw_cookie_str:
             continue
         auto_proxy, cookie_text = split_proxy_from_paste(raw_cookie_str)
-        item_proxy = item.get("proxy_url")
-        effective_proxy = auto_proxy
-        if isinstance(item_proxy, str) and item_proxy.strip():
-            effective_proxy = normalize_proxy_url(item_proxy)
-            if effective_proxy is None:
-                raise HTTPException(status_code=400, detail="代理地址格式无法识别")
+        effective_proxy = proxy_overrides.get(idx, auto_proxy)
         storage_state = parse_cookie_string(cookie_text)
         if not storage_state.get("cookies"):
             continue

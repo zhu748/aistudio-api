@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
+import { useLatest } from '@/composables/useLatest.ts'
+import { useBundleFile } from './useBundleFile.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { operationsApi, type ProxyCheck } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
-import { Sparkles, FileText, Upload, FolderOpen, CheckCircle2, PlugZap } from 'lucide-vue-next'
+import { Sparkles, FileText, Upload, FolderOpen, FileWarning, Loader2, CheckCircle2, PlugZap } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 
-defineProps<{
+const props = defineProps<{
   modelValue: boolean
 }>()
 
@@ -61,69 +63,47 @@ async function testProxy() {
 
 // File import state
 const fileInputRef = ref<HTMLInputElement | null>(null)
-const selectedFileName = ref('')
-const selectedFileSize = ref('')
-const selectedFileContent = ref('')
-const localFilePath = ref('')
-const detectedCount = ref<number | null>(null)
+const { selectedFile, localFilePath, filePayload, selectFile, clearSelectedFile } = useBundleFile()
+const submitOwner = useLatest()
 
 function onFileChange(event: Event) {
-  const target = event.target as HTMLInputElement
-  const file = target.files?.[0]
-  if (!file) return
-
-  selectedFileName.value = file.name
-  selectedFileSize.value = `${(file.size / 1024).toFixed(1)} KB`
-
-  const reader = new FileReader()
-  reader.onload = (e) => {
-    const text = (e.target?.result as string) || ''
-    selectedFileContent.value = text
-    try {
-      const parsed = JSON.parse(text)
-      if (Array.isArray(parsed)) {
-        detectedCount.value = parsed.length
-      } else if (Array.isArray(parsed.cookies)) {
-        detectedCount.value = 1
-      } else {
-        const list = parsed.accounts || parsed.profiles || []
-        detectedCount.value = Array.isArray(list) ? list.length : 1
-      }
-    } catch {
-      detectedCount.value = null
-    }
-  }
-  reader.readAsText(file)
+  const input = fileInputRef.value
+  if (!props.modelValue || activeTab.value !== 'file' || !input || event.target !== input) return
+  const file = input.files?.[0]
+  input.value = '' // 读取失败后重新选择同一个文件也能触发 change。
+  selectFile(file)
 }
 
-function clearSelectedFile() {
-  selectedFileName.value = ''
-  selectedFileSize.value = ''
-  selectedFileContent.value = ''
-  detectedCount.value = null
-  if (fileInputRef.value) {
-    fileInputRef.value.value = ''
-  }
+function resetFileDraft() {
+  clearSelectedFile()
+  localFilePath.value = ''
 }
+
+function leaveModal() {
+  submitOwner.invalidate()
+  resetFileDraft()
+}
+watch(() => props.modelValue, (open) => {
+  if (!open) leaveModal()
+}, { flush: 'sync' })
+onScopeDispose(leaveModal)
 
 function switchTab(tab: 'text' | 'file') {
+  if (activeTab.value !== tab) submitOwner.invalidate()
   activeTab.value = tab
   checks.value = []
 }
 
 async function handleSubmit() {
+  if (!props.modelValue || accountsStore.importing) return
+  const isCurrent = submitOwner.begin()
   if (activeTab.value === 'file') {
-    const content = selectedFileContent.value.trim()
-    const path = localFilePath.value.trim()
-    if (!content && !path) return
-
-    const ok = await accountsStore.importBundle({
-      content: content || undefined,
-      file_path: path || undefined,
-    })
-    if (ok) {
-      clearSelectedFile()
-      localFilePath.value = ''
+    // 按下确认时锁定来源；旧回执不能清除新选择或关闭重新打开的弹窗。
+    const payload = filePayload.value
+    if (!payload) return
+    const ok = await accountsStore.importBundle(payload)
+    if (ok && isCurrent() && filePayload.value === payload) {
+      resetFileDraft()
       emit('update:modelValue', false)
     }
     return
@@ -134,7 +114,7 @@ async function handleSubmit() {
 
   if (raw.startsWith('{') && (raw.includes('"accounts"') || raw.includes('"bundle"'))) {
     const ok = await accountsStore.importBundle({ content: raw })
-    if (ok) {
+    if (ok && isCurrent()) {
       cookieInput.value = ''
       namePrefix.value = ''
       singleEmail.value = ''
@@ -156,7 +136,7 @@ async function handleSubmit() {
         proxy_url: proxy,
       })
 
-  if (ok) {
+  if (ok && isCurrent()) {
     cookieInput.value = ''
     namePrefix.value = ''
     singleEmail.value = ''
@@ -200,7 +180,7 @@ async function handleSubmit() {
             @change="onFileChange"
           >
           <div
-            v-if="!selectedFileName"
+            v-if="!selectedFile"
             class="flex flex-col items-center gap-2"
           >
             <div class="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center">
@@ -221,19 +201,35 @@ async function handleSubmit() {
             class="flex items-center justify-between bg-white p-3 rounded-lg border border-slate-200"
           >
             <div class="flex items-center gap-2.5 text-left">
-              <div class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 border border-emerald-200/70 flex items-center justify-center">
-                <CheckCircle2 class="w-4 h-4" />
+              <div class="w-8 h-8 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-center">
+                <Loader2
+                  v-if="selectedFile.status === 'reading'"
+                  class="w-4 h-4 animate-spin text-slate-500"
+                />
+                <FileWarning
+                  v-else-if="selectedFile.status === 'failed'"
+                  class="w-4 h-4 text-rose-600"
+                />
+                <CheckCircle2
+                  v-else
+                  class="w-4 h-4 text-emerald-600"
+                />
               </div>
               <div>
                 <p class="text-xs font-semibold text-slate-800 font-mono">
-                  {{ selectedFileName }}
+                  {{ selectedFile.name }}
                 </p>
                 <p class="text-[11px] text-slate-400 tabular-nums">
-                  {{ selectedFileSize }}
+                  {{ (selectedFile.size / 1024).toFixed(1) }} KB
+                  <span v-if="selectedFile.status === 'reading'">· 读取中…</span>
                   <span
-                    v-if="detectedCount !== null"
+                    v-else-if="selectedFile.status === 'failed'"
+                    class="ml-1 text-rose-600"
+                  >· {{ selectedFile.message }}</span>
+                  <span
+                    v-else-if="selectedFile.count !== null"
                     class="ml-1 text-brand-600 font-medium"
-                  >· 识别到 {{ detectedCount }} 个账号</span>
+                  >· 识别到 {{ selectedFile.count }} 个账号</span>
                 </p>
               </div>
             </div>
@@ -254,11 +250,13 @@ async function handleSubmit() {
           </label>
           <input
             v-model="localFilePath"
+            :disabled="!!selectedFile"
             type="text"
             placeholder="data/aistudio_accounts.json"
             class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
           >
           <p class="text-[11px] text-slate-400 leading-relaxed">
+            <span v-if="selectedFile">移除所选文件后可改用服务端路径。</span>
             仅可读取服务端 <code class="font-mono">data/</code> 目录（或 <code class="font-mono">AISTUDIO_IMPORT_ROOTS</code> 白名单目录）下的 .json 文件。
           </p>
         </div>
@@ -405,7 +403,7 @@ async function handleSubmit() {
         variant="primary"
         size="sm"
         :loading="accountsStore.importing"
-        :disabled="activeTab === 'file' ? (!selectedFileContent && !localFilePath.trim()) : !cookieInput.trim()"
+        :disabled="activeTab === 'file' ? !filePayload : !cookieInput.trim()"
         @click="handleSubmit"
       >
         <span v-if="activeTab === 'file'">确认批量导入</span>

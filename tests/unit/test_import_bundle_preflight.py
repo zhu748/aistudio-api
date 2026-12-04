@@ -1,0 +1,259 @@
+"""A deterministic failure rejects the bundle, not just its unprocessed suffix."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
+
+import httpx
+import pytest
+
+from aistudio_api.api import routes_account_imports
+from aistudio_api.api.app import app
+from aistudio_api.api.dependencies import get_account_service, get_runtime_state
+from aistudio_api.application.account_service import AccountService
+from aistudio_api.config import settings
+from aistudio_api.infrastructure.account.account_store import AccountStore
+
+_FORMS = ("accounts", "content", "file_path", "paste-object", "paste-array")
+_ALPHA = {
+    "name": "Alpha",
+    "email": "alpha@example.invalid",
+    "cookies": "SID=a",
+    "tier": "Pro",
+}
+_BRAVO = {
+    "name": "Bravo",
+    "email": "bravo@example.invalid",
+    "cookies": "SID=b",
+    "tier": "Free",
+}
+
+
+def _files(directory):
+    return {
+        path.relative_to(directory): path.read_bytes() if path.is_file() else None
+        for path in directory.rglob("*")
+    }
+
+
+@pytest.fixture
+async def panel(tmp_path, monkeypatch):
+    accounts_dir = tmp_path / "accounts"
+    service = AccountService(AccountStore(accounts_dir))
+    rotator, session = Mock(), AsyncMock()
+    runtime = SimpleNamespace(rotator=rotator, client=SimpleNamespace(session=session))
+    monkeypatch.setitem(app.dependency_overrides, get_account_service, lambda: service)
+    monkeypatch.setitem(app.dependency_overrides, get_runtime_state, lambda: runtime)
+    monkeypatch.setattr(settings, "web_password", "test-bundle")
+    monkeypatch.setenv("AISTUDIO_IMPORT_ROOTS", str(tmp_path))
+    email = AsyncMock(return_value="discovered@example.invalid")
+    tier = AsyncMock(return_value="Plus")
+    monkeypatch.setattr(routes_account_imports, "probe_account_email", email)
+    monkeypatch.setattr(routes_account_imports, "probe_account_benefit_tier", tier)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers={"Authorization": "Bearer test-bundle"},
+    ) as client:
+
+        async def submit(form, rows):
+            if form.startswith("paste-"):
+                value = rows if form == "paste-array" else {"accounts": rows}
+                return await client.post(
+                    "/api/accounts/import-cookies", json={"cookies": json.dumps(value)}
+                )
+            if form == "accounts":
+                payload = {"accounts": rows}
+            elif form == "content":
+                payload = {"content": json.dumps({"accounts": rows})}
+            else:
+                path = tmp_path / "bundle.json"
+                path.write_text(json.dumps({"profiles": rows}), encoding="utf-8")
+                payload = {"file_path": str(path)}
+            return await client.post("/api/accounts/import-bundle", json=payload)
+
+        yield SimpleNamespace(
+            submit=submit,
+            client=client,
+            service=service,
+            directory=accounts_dir,
+            rotator=rotator,
+            session=session,
+            email=email,
+            tier=tier,
+        )
+
+
+@pytest.mark.parametrize("form", _FORMS)
+@pytest.mark.parametrize("bad_first", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_invalid_proxy_leaves_no_account_or_runtime_changes(
+    panel, form, bad_first, existing
+):
+    if existing:
+        panel.service.save_account_from_cookies(
+            name="Original",
+            email=_ALPHA["email"],
+            storage_state={"cookies": [{"name": "SID", "value": "original"}]},
+            notes="Keep this account",
+            proxy_url="http://localhost:3128",
+        )
+    before_files = _files(panel.directory)
+    before_accounts = [row.to_dict() for row in panel.service.list_accounts()]
+    before_active = panel.service.get_active_account()
+    # The second good row would normally discover its email. NID parses to no
+    # retained cookies, but its non-empty source still requires proxy validation.
+    rows = [_ALPHA, {"name": "Needs discovery", "cookies": "SID=other"}]
+    rows.insert(
+        0 if bad_first else len(rows),
+        {**_BRAVO, "cookies": "NID=ignored", "proxy_url": "invalid address"},
+    )
+    response = await panel.submit(form, rows)
+    assert response.status_code == 400
+    assert response.json()["error"] == {
+        "code": 400,
+        "message": "代理地址格式无法识别",
+        "status": "INVALID_ARGUMENT",
+    }
+    assert _files(panel.directory) == before_files
+    assert [row.to_dict() for row in panel.service.list_accounts()] == before_accounts
+    assert panel.service.get_active_account() == before_active
+    assert not panel.rotator.mock_calls and not panel.session.mock_calls
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()
+
+
+async def test_invalid_proxy_does_not_even_repair_missing_active_id(panel):
+    # A cold get_active_account() would select and persist the enabled account.
+    registry = panel.directory / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "active_account_id": None,
+                "accounts": {"seed": {"id": "seed", "name": "Seed"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = _files(panel.directory)
+    response = await panel.submit(
+        "accounts", [{**_BRAVO, "proxy_url": "invalid address"}]
+    )
+    assert response.status_code == 400
+    assert _files(panel.directory) == before
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_valid_rows_keep_proxy_precedence_order_dedupe_and_activation(
+    panel, form
+):
+    skipped = {**_BRAVO, "cookies": "", "proxy_url": "invalid address"}
+    a = {**_ALPHA, "cookies": "127.0.0.1:8081+SID=a", "proxy_url": "  "}
+    b = {**_BRAVO, "cookies": "127.0.0.1:8082|SID=b", "proxy_url": "127.0.0.1:8083"}
+    replacement = {**_ALPHA, "name": "Alpha 2", "cookies": "SID=new"}
+    response = await panel.submit(
+        form, [skipped, a, {"cookies": "NID=discard"}, b, replacement]
+    )
+    assert response.status_code == 200
+    result = response.json()
+    persisted = panel.service.list_accounts()
+    first, second = (
+        next(row for row in persisted if row.email == target["email"])
+        for target in (_ALPHA, _BRAVO)
+    )
+    assert len(persisted) == 2 and first.name == "Alpha 2" and second.name == "Bravo"
+    assert (first.proxy_url, second.proxy_url) == (
+        "http://127.0.0.1:8081",
+        "http://127.0.0.1:8083",
+    )
+    auth = panel.directory / first.id / "auth.json"
+    assert json.loads(auth.read_bytes()) == {
+        "cookies": [{"name": "SID", "value": "new"}]
+    }
+    assert panel.service.get_active_account().id == first.id
+    if form.startswith("paste-"):
+        assert result == {
+            "account_id": first.id,
+            "name": "已成功批量导入 3 个账号",
+            "cookie_count": 3,
+            "auth_user": "0",
+            "tier": "Free",
+            "proxy_url": None,
+        }
+    else:
+        assert result["imported_count"] == 3
+        assert [(a["id"], a["name"]) for a in result["accounts"]] == [
+            (first.id, "Alpha"),
+            (second.id, "Bravo"),
+            (first.id, "Alpha 2"),
+        ]
+    expected = [
+        c
+        for account_id in (first.id, second.id, first.id)
+        for c in (call.add_account(account_id), call.clear_cooldown(account_id))
+    ]
+    assert panel.rotator.mock_calls == expected
+    panel.session.switch_auth.assert_awaited_once_with(str(auth))
+    panel.session.ensure_ready.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_only_empty_raw_cookies(panel, form):
+    response = await panel.submit(
+        form, [{"cookies": "", "proxy_url": "invalid address"}]
+    )
+    if form == "accounts":
+        assert response.status_code == 200 and response.json() == {
+            "imported_count": 0,
+            "accounts": [],
+        }
+    else:
+        assert response.status_code == 400
+        assert "代理" not in response.json()["error"]["message"]
+    assert not panel.service.list_accounts() and not panel.rotator.mock_calls
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "SID=solo",
+        [{"name": "SID", "value": "solo"}, {"cookies": "SID=not-an-account"}],
+        {"cookies": {"SID": "solo"}, "accounts": []},
+        {"cookies": "SID=solo", "profiles": [_BRAVO]},
+    ],
+)
+async def test_nonbundle_paste_remains_single_cookie_import(panel, value):
+    response = await panel.client.post(
+        "/api/accounts/import-cookies",
+        json={
+            **_ALPHA,
+            "cookies": value if isinstance(value, str) else json.dumps(value),
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["cookie_count"] == 1 and result["name"] == _ALPHA["name"]
+    assert json.loads(
+        (panel.directory / result["account_id"] / "auth.json").read_bytes()
+    ) == {"cookies": [{"name": "SID", "value": "solo"}]}
+
+
+async def test_recognized_bundle_write_failure_cannot_fall_back_to_single_import(
+    panel, monkeypatch
+):
+    save = panel.service.save_account_from_cookies
+
+    def fail_second(**fields):
+        if fields["name"] == _BRAVO["name"]:
+            raise OSError("simulated write failure")
+        return save(**fields)
+
+    monkeypatch.setattr(panel.service, "save_account_from_cookies", fail_second)
+    response = await panel.submit("paste-object", [_ALPHA, _BRAVO])
+    assert response.status_code == 500
+    # No filesystem-transaction guarantee: the first successful write remains,
+    # but the rejected wrapper must not create an additional, spurious account.
+    assert [row.name for row in panel.service.list_accounts()] == [_ALPHA["name"]]

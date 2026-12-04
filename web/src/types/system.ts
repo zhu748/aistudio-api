@@ -128,6 +128,7 @@ export interface LogsResponse {
 }
 
 export interface AntiTruncationConfig {
+  yaml_revision: string | null
   enabled: boolean
   tool_name: string
   variants: {
@@ -138,6 +139,7 @@ export interface AntiTruncationConfig {
 }
 
 export interface UpdateAntiTruncationConfigRequest {
+  base_revision: string
   enabled?: boolean
   tool_name?: string
   variants_enabled?: boolean

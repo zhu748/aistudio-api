@@ -294,8 +294,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     await withAction(() => accountsApi.delete(id), { success: '账号已删除', failure: '删除失败' })
   }
 
-  async function deleteCookieGroup(cookieId: string) {
-    await withAction(() => accountsApi.deleteCookieGroup(cookieId), {
+  async function deleteCookieGroup(cookieId: string, revision: string) {
+    await withAction(() => accountsApi.deleteCookieGroup(cookieId, revision), {
       success: (res) => `已成功删除该 Cookie 凭据下的全部 ${res.deleted} 个子账号`,
       failure: '删除失败',
     })

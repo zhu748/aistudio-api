@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -247,6 +248,36 @@ class AccountMeta:
         )
 
 
+def cookie_group_id(account: AccountMeta) -> str:
+    """Use the same identity for account listings, previews and deletion, including legacy imports."""
+    return getattr(account, "cookie_id", None) or (
+        f"cookie_{account.created_at[:16]}"
+        if getattr(account, "created_at", None)
+        else f"cookie_{account.id}"
+    )
+
+
+@dataclass(frozen=True)
+class CookieGroupMember:
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class CookieGroupPreview:
+    revision: str
+    members: list[CookieGroupMember]
+
+
+def _membership_revision(cookie_id: str, members: list[AccountMeta]) -> str:
+    # created_at identifies a new registration even if it reuses a deleted id.
+    # Display edits, enabled/active state and member order do not change membership.
+    identity = (cookie_id, sorted((a.id, a.created_at) for a in members))
+    return hashlib.sha256(
+        json.dumps(identity, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 @dataclass
 class AccountPreset:
     """账号调度预设方案。"""
@@ -447,8 +478,8 @@ class AccountStore:
         """
         self._safe_dir_cache.pop(account_id, None)
 
-    def _load_registry(self) -> Registry:
-        """加载注册表（线程安全）。"""
+    def _load_registry(self, *, read_only: bool = False) -> Registry:
+        """Load registry. A cold read-only preview must not repair or quarantine files."""
         with self._lock:
             if self._registry is not None:
                 return self._registry
@@ -469,13 +500,19 @@ class AccountStore:
                         "账号注册表 registry.json 已被隔离但尚未人工恢复；"
                         "请恢复备份后重启（拒绝静默清空以免丢失全部账号）"
                     )
-                self._registry = Registry(accounts={})
-                return self._registry
+                empty = Registry(accounts={})
+                if not read_only:
+                    self._registry = empty
+                return empty
             try:
                 raw_text = self._registry_path.read_text(encoding="utf-8")
                 data = json.loads(raw_text)
                 registry = Registry.from_dict(data)
             except Exception as e:
+                if read_only:
+                    raise RuntimeError(
+                        "无法读取 registry.json 以核对成员；未执行删除或隔离"
+                    ) from e
                 # 损坏/不可解析的注册表绝不静默重置为空：那样下一次
                 # _save_registry 会把 {"accounts": {}} 写回，永久丢失全部账号。
                 # 隔离坏文件 + 抛错，让启动/写入失败而非静默抹除数据。
@@ -486,6 +523,9 @@ class AccountStore:
                     "请人工恢复后重启（拒绝静默清空以免丢失全部账号）"
                 ) from e
 
+            if read_only:
+                # Don't cache this cold snapshot: a later normal load still reconciles it.
+                return registry
             self._registry = registry
             # 以下为一致的尽力补齐（补齐邮箱/档位/兄弟账号 Cookie）。
             # 失败不应被当成「注册表损坏」——否则会隔离一个好文件并阻断启动。
@@ -779,6 +819,53 @@ class AccountStore:
             self._forget_safe_dir(safe_id)
             self._save_registry(registry)
             return True
+
+    def _cookie_group_members(
+        self, cookie_id: str, *, read_only: bool
+    ) -> list[AccountMeta]:
+        # Caller holds the store lock until the snapshot or the batch is complete.
+        registry = self._load_registry(read_only=read_only)
+        members = []
+        for registered_id, account in registry.accounts.items():
+            if cookie_group_id(account) == cookie_id:
+                if account.id != registered_id:
+                    raise RuntimeError("注册表账号 ID 不一致，无法核对凭据组成员")
+                members.append(account)
+        return members
+
+    def preview_cookie_group(self, cookie_id: str) -> CookieGroupPreview:
+        with self._lock:
+            members = self._cookie_group_members(cookie_id, read_only=True)
+            return CookieGroupPreview(
+                revision=_membership_revision(cookie_id, members),
+                members=[CookieGroupMember(a.id, a.name) for a in members],
+            )
+
+    def delete_cookie_group(
+        self, cookie_id: str, expected_revision: str | None = None
+    ) -> tuple[list[str], bool] | None:
+        """Compare before any write, then delete under the same lock as save_account.
+
+        None signals a changed membership, not an empty group. Per-account file
+        writes retain delete_account's semantics; they are not a disk transaction.
+        """
+        with self._lock:
+            members = self._cookie_group_members(
+                cookie_id, read_only=expected_revision is not None
+            )
+            if expected_revision is not None and (
+                not members
+                or _membership_revision(cookie_id, members) != expected_revision
+            ):
+                return None
+            if not members:
+                return [], False
+            # Cold reconciliation only updates email/tier/cookie freshness, never
+            # membership. get_active_account may also repair the active id, so
+            # neither normal load nor active lookup can run before the guard.
+            active = self.get_active_account()
+            deleted = [a.id for a in members if self.delete_account(a.id)]
+            return deleted, active is not None and active.id in deleted
 
     def _update_account_fields(
         self, account_id: str, mutate: Callable[[AccountMeta], bool]

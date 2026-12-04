@@ -14,7 +14,8 @@ import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
-import { useCookieGroups, type CookieGroup } from './useCookieGroups.ts'
+import { useCookieGroups } from './useCookieGroups.ts'
+import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
 import Button from '@/components/ui/Button.vue'
@@ -340,17 +341,7 @@ async function handleDeleteAccount(acc: AccountWithStats) {
   }
 }
 
-async function handleDeleteCookieGroup(group: CookieGroup) {
-  const ok = await confirm({
-    title: '删除整组 Cookie 凭据',
-    message: `确定要删除凭据组「${group.name}」及其关联的全部 ${group.accounts.length} 个子账号吗？`,
-    confirmText: '删除整组',
-    variant: 'danger',
-  })
-  if (ok) {
-    await accountsStore.deleteCookieGroup(group.id)
-  }
-}
+const { groupDelete, previewGroupDelete, confirmGroupDelete, cancelGroupDelete } = useCookieGroupDelete()
 
 async function handleReverifyAccount(acc: AccountWithStats) {
   await systemStore.clearCooldown({ account_id: acc.id })
@@ -493,7 +484,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         :group="group"
         :collapsed="isGroupCollapsed(group.id)"
         @toggle="toggleCookieGroup(group.id)"
-        @delete-group="handleDeleteCookieGroup(group)"
+        @delete-group="previewGroupDelete(group.id)"
       >
         <AccountRow
           v-for="acc in group.accounts"
@@ -550,6 +541,51 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </div>
       </div>
     </div>
+    <Modal
+      :model-value="!!groupDelete"
+      title="删除整组 Cookie 凭据"
+      :subtitle="groupDelete?.id"
+      @update:model-value="cancelGroupDelete"
+    >
+      <div
+        v-if="groupDelete?.preview"
+        class="space-y-3 text-sm"
+      >
+        <p>将永久删除该凭据组的全部 {{ groupDelete.preview.members.length }} 个子账号，不受当前筛选条件影响。此操作不可撤销。</p>
+        <ul class="max-h-48 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 px-3">
+          <li
+            v-for="member in groupDelete.preview.members"
+            :key="member.id"
+            class="py-1.5 break-all"
+          >
+            {{ member.name }} <span class="font-mono text-xs text-slate-500">{{ member.id }}</span>
+          </li>
+        </ul>
+      </div>
+      <p
+        v-else
+        class="text-sm text-slate-500"
+      >
+        正在核对整组成员…
+      </p>
+      <template #footer>
+        <Button
+          size="sm"
+          variant="ghost"
+          @click="cancelGroupDelete"
+        >
+          取消
+        </Button>
+        <Button
+          size="sm"
+          variant="danger"
+          :disabled="!groupDelete?.preview"
+          @click="confirmGroupDelete"
+        >
+          删除整组
+        </Button>
+      </template>
+    </Modal>
     <Modal
       :model-value="!!detailAccount"
       title="账号详情"

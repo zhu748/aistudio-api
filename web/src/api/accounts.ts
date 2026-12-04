@@ -1,4 +1,4 @@
-import { request } from './client.ts'
+import { ApiError, request } from './client.ts'
 import type {
   Account,
   ImportCookiesRequest,
@@ -13,13 +13,26 @@ import type {
   ApplyPresetResponse,
 } from '@/types'
 
+export interface CookieGroupPreview {
+  revision: string
+  members: Pick<Account, 'id' | 'name'>[]
+}
+
+const groupMembersPath = (cookieId: string) => `/api/accounts/group/${encodeURIComponent(cookieId)}/members`
+
 export const accountsApi = {
   list(): Promise<Account[]> {
     return request<Account[]>('/api/accounts')
   },
 
-  getActive(): Promise<Account> {
-    return request<Account>('/api/accounts/active')
+  async getActive(): Promise<Account | null> {
+    try {
+      return await request<Account>('/api/accounts/active')
+    } catch (err) {
+      // An empty/disabled pool is authoritative; a transient or unrelated 404 is not.
+      if (err instanceof ApiError && err.status === 404 && err.detail === '没有活跃账号') return null
+      throw err
+    }
   },
 
   activate(id: string): Promise<Account> {
@@ -64,8 +77,11 @@ export const accountsApi = {
       body: JSON.stringify(req),
     })
   },
-  deleteCookieGroup(cookieId: string): Promise<{ deleted: number }> {
-    return request<{ deleted: number }>(`/api/accounts/group/${encodeURIComponent(cookieId)}`, {
+  previewCookieGroup(cookieId: string): Promise<unknown> {
+    return request<unknown>(groupMembersPath(cookieId))
+  },
+  deleteCookieGroup(cookieId: string, revision: string): Promise<{ deleted: number }> {
+    return request<{ deleted: number }>(`${groupMembersPath(cookieId)}?expected_revision=${encodeURIComponent(revision)}`, {
       method: 'DELETE',
     })
   },

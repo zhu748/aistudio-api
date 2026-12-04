@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onScopeDispose, ref } from 'vue'
+import type { AntiTruncationConfig, AvailableModelItem } from '@/types/system.ts'
+import { transportPatch, type TransportForm } from './transportDraft.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
@@ -16,19 +18,20 @@ import { errorMessage } from '@/utils/errors.ts'
 
 const toast = useToastStore()
 
-interface AvailableModel {
-  id: string
-  displayName: string
-}
-
-const loading = ref(false)
-const saving = ref(false)
-
-const globalEnabled = ref(false)
-const variantsEnabled = ref(false)
-const selectedModels = ref<string[]>([])
-const availableModels = ref<AvailableModel[]>([])
+const current = ref<TransportForm | null>(null)
+const draft = ref<TransportForm>({ enabled: false, variants_enabled: false, models: [] })
+const revision = ref<string | null>(null)
+const busy = ref(false)
+const problem = ref('')
+const reconciled = ref(false)
+const availableModels = ref<AvailableModelItem[]>([])
 const searchKeyword = ref('')
+let active = true
+onScopeDispose(() => { active = false })
+
+const editable = computed(() => !!revision.value && !busy.value)
+const changes = computed(() => current.value ? transportPatch(current.value, draft.value) : {})
+const canSave = computed(() => editable.value && Object.keys(changes.value).length > 0)
 
 const filteredModels = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
@@ -40,59 +43,74 @@ const filteredModels = computed(() => {
   )
 })
 
-const selectedCount = computed(() => selectedModels.value.length)
+const selectedCount = computed(() => draft.value.models.length)
 
 function isSelected(id: string): boolean {
-  return selectedModels.value.includes(id)
+  return draft.value.models.includes(id)
+}
+
+function setSwitch(key: 'enabled' | 'variants_enabled', value: boolean) {
+  if (active && editable.value) draft.value[key] = value
 }
 
 function toggleModel(id: string) {
-  if (isSelected(id)) {
-    selectedModels.value = selectedModels.value.filter((m) => m !== id)
-  } else {
-    selectedModels.value = [...selectedModels.value, id]
-  }
+  if (!editable.value || !draft.value.variants_enabled) return
+  draft.value.models = isSelected(id)
+    ? draft.value.models.filter(m => m !== id)
+    : [...draft.value.models, id]
 }
 
-async function loadConfig() {
-  loading.value = true
+function accept(res: AntiTruncationConfig, keepDraft: boolean) {
+  if (typeof res?.yaml_revision !== 'string' || !/^[0-9a-f]{64}$/.test(res.yaml_revision) ||
+    typeof res.enabled !== 'boolean' || typeof res.variants?.enabled !== 'boolean' ||
+    !Array.isArray(res.variants.models) || !res.variants.models.every(id => typeof id === 'string') ||
+    !Array.isArray(res.available_models) || !res.available_models.every(m =>
+      typeof m?.id === 'string' && typeof m.displayName === 'string')) {
+    throw new Error('未能安全读取传输配置或版本，请检查 config.yaml 原文后重试')
+  }
+  const next = { enabled: res.enabled, variants_enabled: res.variants.enabled, models: res.variants.models }
+  const edits = keepDraft && current.value ? transportPatch(current.value, draft.value, next) : {}
+  draft.value = { ...next, ...edits }
+  current.value = next
+  availableModels.value = res.available_models
+  revision.value = res.yaml_revision
+  problem.value = ''
+  reconciled.value = keepDraft
+}
+
+async function loadConfig(keepDraft = false) {
+  if (!active || busy.value) return
+  busy.value = true
   try {
     const res = await systemApi.getAntiTruncationConfig()
-    globalEnabled.value = Boolean(res.enabled)
-    variantsEnabled.value = Boolean(res.variants?.enabled)
-    selectedModels.value = [...(res.variants?.models || [])]
-    availableModels.value = res.available_models || []
-  } catch (err: unknown) {
-    const msg = errorMessage(err, '获取抗截断配置失败')
-    toast.error(msg)
-  } finally {
-    loading.value = false
-  }
+    if (active) accept(res, keepDraft)
+  } catch (err) {
+    if (active) {
+      revision.value = null
+      problem.value = errorMessage(err, '获取抗截断配置失败')
+    }
+  } finally { busy.value = false }
 }
 
 async function handleSave() {
-  saving.value = true
+  if (!active || !canSave.value || !revision.value) return
+  busy.value = true
   try {
-    const res = await systemApi.updateAntiTruncationConfig({
-      enabled: globalEnabled.value,
-      variants_enabled: variantsEnabled.value,
-      models: selectedModels.value,
-    })
-    globalEnabled.value = Boolean(res.enabled)
-    variantsEnabled.value = Boolean(res.variants?.enabled)
-    selectedModels.value = [...(res.variants?.models || [])]
-    toast.success('抗截断传输配置已保存')
-  } catch (err: unknown) {
-    const msg = errorMessage(err, '保存抗截断配置失败')
-    toast.error(msg)
-  } finally {
-    saving.value = false
-  }
+    const res = await systemApi.updateAntiTruncationConfig({ ...changes.value, base_revision: revision.value })
+    if (active) {
+      accept(res, false)
+      toast.success('抗截断传输配置已保存')
+    }
+  } catch (err) {
+    if (active) {
+      // A lost response can mean a committed write. Reload before resubmitting.
+      revision.value = null
+      problem.value = errorMessage(err, '未能确认保存结果')
+    }
+  } finally { busy.value = false }
 }
 
-onMounted(() => {
-  void loadConfig()
-})
+onMounted(() => { void loadConfig() })
 </script>
 
 <template>
@@ -115,9 +133,18 @@ onMounted(() => {
 
       <div class="flex items-center gap-2">
         <Button
+          v-if="current && !problem"
+          size="sm"
+          :disabled="busy"
+          @click="loadConfig(canSave)"
+        >
+          刷新传输配置
+        </Button>
+        <Button
           variant="primary"
           size="sm"
-          :loading="saving || loading"
+          :loading="busy"
+          :disabled="!canSave"
           @click="handleSave"
         >
           <Save class="w-3.5 h-3.5" />
@@ -126,29 +153,63 @@ onMounted(() => {
       </div>
     </div>
 
+    <div
+      v-if="problem"
+      role="alert"
+      class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+    >
+      <p>{{ problem }}。{{ current ? '草稿已保留，请读取最新配置后核对。' : '未读取有效配置前无法编辑或保存。' }}</p>
+      <div class="flex flex-wrap gap-2">
+        <Button
+          v-if="current"
+          size="xs"
+          :disabled="busy"
+          @click="loadConfig(true)"
+        >
+          保留修改并读取最新传输配置
+        </Button>
+        <Button
+          size="xs"
+          :disabled="busy"
+          @click="loadConfig()"
+        >
+          {{ current ? '放弃草稿并载入最新值' : '重试读取传输配置' }}
+        </Button>
+      </div>
+    </div>
+    <p
+      v-else-if="reconciled"
+      role="status"
+      class="text-xs text-slate-600"
+    >
+      {{ canSave ? '已载入最新配置并保留你改动的选项。请核对后再保存。' : '已载入最新配置；当前选项与服务器一致。' }}
+    </p>
+
     <!-- Mode Switches -->
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
       <div class="p-3.5 bg-slate-50/70 border border-slate-200/80 rounded-xl">
         <ConfigSwitch
-          :model-value="globalEnabled"
+          :disabled="!editable"
+          :model-value="draft.enabled"
           label="全局开启（所有模型）"
-          description="所有模型请求默认启用抗截断传输，无需选择后缀变体"
-          @update:model-value="globalEnabled = $event"
+          description="显示当前生效值；若已设置 AISTUDIO_ANTI_TRUNCATION，环境变量优先于配置文件"
+          @update:model-value="setSwitch('enabled', $event)"
         />
       </div>
       <div class="p-3.5 bg-slate-50/70 border border-slate-200/80 rounded-xl">
         <ConfigSwitch
-          :model-value="variantsEnabled"
+          :disabled="!editable"
+          :model-value="draft.variants_enabled"
           label="模型变体模式（按模型挂载后缀）"
           description="为下方勾选的模型暴露 -at-stream（流式）与 -at（非流式）两个变体"
-          @update:model-value="variantsEnabled = $event"
+          @update:model-value="setSwitch('variants_enabled', $event)"
         />
       </div>
     </div>
 
     <!-- Variant Explanation -->
     <div
-      v-if="variantsEnabled"
+      v-if="draft.variants_enabled"
       class="p-3 bg-brand-50/60 border border-brand-200/70 rounded-lg flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed"
     >
       <Info class="w-4 h-4 text-brand-600 shrink-0 mt-0.5" />
@@ -161,7 +222,7 @@ onMounted(() => {
     <!-- Model Multi-Select -->
     <div
       class="p-4 bg-slate-50/70 border border-slate-200/80 rounded-xl space-y-3 transition-opacity"
-      :class="{ 'opacity-50 pointer-events-none': !variantsEnabled }"
+      :class="{ 'opacity-50 pointer-events-none': !editable || !draft.variants_enabled }"
     >
       <div class="flex items-center justify-between gap-3">
         <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
@@ -181,6 +242,7 @@ onMounted(() => {
         <Search class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
         <input
           v-model="searchKeyword"
+          :disabled="!editable || !draft.variants_enabled"
           type="text"
           placeholder="搜索模型 ID 或名称…"
           class="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 transition-all"
@@ -193,7 +255,7 @@ onMounted(() => {
         class="flex flex-wrap gap-1.5"
       >
         <span
-          v-for="id in selectedModels"
+          v-for="id in draft.models"
           :key="id"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-medium bg-white text-slate-800 border border-slate-200 shadow-2xs"
         >
@@ -201,6 +263,7 @@ onMounted(() => {
           <button
             type="button"
             class="text-slate-400 hover:text-rose-600 cursor-pointer ml-0.5"
+            :disabled="!editable || !draft.variants_enabled"
             @click="toggleModel(id)"
           >
             ×
@@ -214,7 +277,7 @@ onMounted(() => {
           v-if="filteredModels.length === 0"
           class="px-3 py-6 text-center text-xs text-slate-400"
         >
-          {{ loading ? '加载模型列表中…' : '无匹配模型' }}
+          {{ !current && busy ? '加载模型列表中…' : '无匹配模型' }}
         </div>
         <button
           v-for="m in filteredModels"
@@ -222,6 +285,7 @@ onMounted(() => {
           type="button"
           class="w-full flex items-center justify-between gap-3 px-3 py-2 text-left hover:bg-slate-50 cursor-pointer transition-colors"
           :class="{ 'bg-brand-50/40': isSelected(m.id) }"
+          :disabled="!editable || !draft.variants_enabled"
           @click="toggleModel(m.id)"
         >
           <div class="min-w-0">

@@ -20,7 +20,11 @@ from aistudio_api.api.dependencies import (
     get_account_service,
     get_runtime_state,
 )
-from aistudio_api.infrastructure.account.account_store import AccountMeta
+from aistudio_api.infrastructure.account.account_store import (
+    AccountMeta,
+    CookieGroupPreview,
+    cookie_group_id,
+)
 from aistudio_api.infrastructure.account.cookie_parser import (
     load_cookies_from_auth_file,
     normalize_benefit_tier,
@@ -69,11 +73,6 @@ def to_account_response(
     同一信任边界），管理密码会话保持明文便于面板复制。不传（测试/内部调用）
     保持原样。
     """
-    cid = getattr(account, "cookie_id", None) or (
-        f"cookie_{account.created_at[:16]}"
-        if getattr(account, "created_at", None)
-        else f"cookie_{account.id}"
-    )
     proxy_url = getattr(account, "proxy_url", None)
     if proxy_url and (is_admin is not None or request is not None):
         if is_admin is None:
@@ -90,7 +89,7 @@ def to_account_response(
         created_at=account.created_at or "",
         last_used=account.last_used,
         auth_user=getattr(account, "auth_user", "0") or "0",
-        cookie_id=cid,
+        cookie_id=cookie_group_id(account),
         tier=getattr(account, "tier", "Free") or "Free",
         enabled=getattr(account, "enabled", True),
         group=getattr(account, "group", "default") or "default",
@@ -444,35 +443,67 @@ async def delete_account(
     return {"ok": True}
 
 
-@router.delete("/group/{cookie_id}")
-async def delete_cookie_group(
-    cookie_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+# Old imports without an explicit cookie_id are grouped by their ISO creation
+# minute; its colon is part of the id, not a path separator.
+_COOKIE_GROUP_PATTERN = r"^[a-zA-Z0-9_\-\.@:]+$"
+
+
+@router.get("/group/{cookie_id}/members")
+async def preview_cookie_group(
+    cookie_id: str = FastApiPath(..., pattern=_COOKIE_GROUP_PATTERN),
+    account_service: AccountService = Depends(get_account_service),
+) -> CookieGroupPreview:
+    preview = await asyncio.to_thread(account_service.preview_cookie_group, cookie_id)
+    if not preview.members:
+        raise HTTPException(status_code=404, detail="凭据组已不存在，请刷新后重试")
+    return preview
+
+
+@router.delete("/group/{cookie_id}/members")
+async def delete_confirmed_cookie_group(
+    expected_revision: str,
+    cookie_id: str = FastApiPath(..., pattern=_COOKIE_GROUP_PATTERN),
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, int]:
-    """按 Cookie 组批量删除该 Cookie 下的所有子账号。"""
-    active_account = account_service.get_active_account()
-    active_id = active_account.id if active_account is not None else None
-    active_deleted = False
+    """Require the preview's revision even if a proxy drops the query string."""
+    return await _delete_cookie_group(
+        cookie_id, expected_revision, account_service, runtime_state
+    )
 
-    accounts = await asyncio.to_thread(account_service.list_accounts)
-    deleted_count = 0
-    rotator = runtime_state.rotator
-    for a in accounts:
-        acc_cid = getattr(a, "cookie_id", None) or f"cookie_{a.created_at[:16]}"
-        if acc_cid == cookie_id:
-            if a.id == active_id:
-                active_deleted = True
-            if await asyncio.to_thread(account_service.delete_account, a.id):
-                deleted_count += 1
-                if rotator:
-                    await asyncio.to_thread(rotator.remove_account, a.id)
-                logger.info("已删除子账号: cookie_id=%s, id=%s", cookie_id, a.id)
 
+@router.delete("/group/{cookie_id}")
+async def delete_cookie_group(
+    cookie_id: str = FastApiPath(..., pattern=_COOKIE_GROUP_PATTERN),
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, int]:
+    """Legacy unconditional whole-group deletion."""
+    return await _delete_cookie_group(cookie_id, None, account_service, runtime_state)
+
+
+async def _delete_cookie_group(
+    cookie_id: str,
+    expected_revision: str | None,
+    account_service: AccountService,
+    runtime_state: RuntimeState,
+) -> dict[str, int]:
+    result = await asyncio.to_thread(
+        account_service.delete_cookie_group, cookie_id, expected_revision
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=409,
+            detail="凭据组成员已变化，本次未删除任何账号。请重新核对并确认。",
+        )
+    deleted_ids, active_deleted = result
+    for account_id in deleted_ids:
+        if runtime_state.rotator:
+            await asyncio.to_thread(runtime_state.rotator.remove_account, account_id)
+        logger.info("已删除子账号: cookie_id=%s, id=%s", cookie_id, account_id)
     if active_deleted:
         await _switch_after_active_deletion(account_service, runtime_state)
-
-    return {"deleted": deleted_count}
+    return {"deleted": len(deleted_ids)}
 
 
 @router.put("/{account_id}", response_model=AccountResponse)

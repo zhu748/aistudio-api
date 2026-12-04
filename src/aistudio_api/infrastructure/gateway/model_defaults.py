@@ -14,7 +14,11 @@ from pathlib import Path
 
 import yaml
 
-from aistudio_api.config import DEFAULT_TEXT_MODEL, resolve_config_file
+from aistudio_api.config import (
+    DEFAULT_TEXT_MODEL,
+    config_file_path,
+    resolve_config_file,
+)
 from aistudio_api.infrastructure.utils.common import atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -1384,14 +1388,8 @@ def get_anti_truncation_settings(
     支持环境变量 ``AISTUDIO_ANTI_TRUNCATION`` 强制覆盖 enabled 开关
     (``1/true/on`` 开启，``0/false/off`` 关闭)，便于容器化部署场景。
     """
-    import os as _os
-
     resolved_path = _resolve_config_path(config_path)
-    settings: dict[str, object] = {
-        "enabled": False,
-        "tool_name": "router_emit",
-        "model_variants": {"enabled": False, "models": []},
-    }
+    settings = _anti_truncation_defaults()
     if resolved_path.exists():
         path_key = str(resolved_path.absolute())
         mtime = _cached_mtime(resolved_path)
@@ -1405,7 +1403,21 @@ def get_anti_truncation_settings(
                 settings.update(raw_at)
             _anti_truncation_cache[path_key] = (mtime, dict(settings))
 
-    env_value = _os.getenv("AISTUDIO_ANTI_TRUNCATION")
+    return _effective_anti_truncation_settings(settings)
+
+
+def _anti_truncation_defaults() -> dict[str, object]:
+    return {
+        "enabled": False,
+        "tool_name": "router_emit",
+        "model_variants": {"enabled": False, "models": []},
+    }
+
+
+def _effective_anti_truncation_settings(
+    settings: dict[str, object],
+) -> dict[str, object]:
+    env_value = os.getenv("AISTUDIO_ANTI_TRUNCATION")
     if env_value is not None and env_value.strip():
         settings["enabled"] = env_value.strip().lower() in (
             "1",
@@ -1432,12 +1444,90 @@ def get_anti_truncation_settings(
     return settings
 
 
+class AntiTruncationConfigChanged(ValueError):
+    """The stored transport fields no longer match the panel's receipt."""
+
+
+_MISSING_TRANSPORT_DOCUMENT = object()
+
+
+def _read_anti_truncation_document(path: Path) -> object:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _MISSING_TRANSPORT_DOCUMENT
+    try:
+        parsed = yaml.safe_load(text)
+    except (
+        yaml.YAMLError,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+        AttributeError,
+        OverflowError,
+    ) as exc:
+        raise ValueError("无法读取传输配置，请检查 config.yaml 原文") from exc
+    return {} if parsed is None else parsed
+
+
+def _anti_truncation_source(document: object) -> tuple[str | None, object]:
+    if document is _MISSING_TRANSPORT_DOCUMENT:
+        return "missing", {}
+    if isinstance(document, dict):
+        if "anti_truncation" in document:
+            return "yaml", document["anti_truncation"]
+        # The runtime merges this section at the top level, not field by field.
+        return "template", _read_default_config().get("anti_truncation", {})
+    return None, _read_default_config().get("anti_truncation")
+
+
+def _anti_truncation_revision(source: str | None, section: object) -> str | None:
+    # Scoped to this endpoint's fields, before normalization or environment
+    # overrides. Binding their source prevents an explicit block taking over
+    # a receipt for inherited values, or a stale write after file deletion.
+    if source is None or not isinstance(section, dict):
+        return None
+    variants = section.get("model_variants", {})
+    if not isinstance(variants, dict):
+        return None
+    fields = [
+        {k: section[k] for k in ("enabled", "tool_name") if k in section},
+        {k: variants[k] for k in ("enabled", "models") if k in variants},
+    ]
+    text = f"{source}\0{yaml.safe_dump(fields)}"
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _anti_truncation_panel_settings(
+    section: object, revision: str | None
+) -> dict[str, object]:
+    values = _anti_truncation_defaults()
+    if isinstance(section, dict):
+        values.update(section)
+    values = _effective_anti_truncation_settings(values)
+    values["yaml_revision"] = revision
+    return values
+
+
+def get_anti_truncation_panel_settings() -> dict[str, object]:
+    # The receipt and displayed fields must come from the same raw YAML read.
+    # Do not use the mtime/default-merged runtime cache for a writable receipt.
+    with config_file_write_lock():
+        document = _read_anti_truncation_document(_resolve_config_path(None))
+    source, section = _anti_truncation_source(document)
+    return _anti_truncation_panel_settings(
+        section, _anti_truncation_revision(source, section)
+    )
+
+
 def update_anti_truncation_settings(
     *,
     enabled: bool | None = None,
     tool_name: str | None = None,
     variants_enabled: bool | None = None,
     models: list[str] | None = None,
+    base_revision: str | None = None,
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """更新 config.yaml 中的 anti_truncation 设置并刷新缓存。
@@ -1445,17 +1535,47 @@ def update_anti_truncation_settings(
     面板"抗截断传输"卡片持久化入口：全局开关、合成工具名、模型变体
     开关与选中模型列表。仅写入显式传入的字段，其余保持原值。
     """
-    resolved_path = _resolve_config_path(config_path)
     with config_file_write_lock():
-        content = (
-            resolved_path.read_text(encoding="utf-8") if resolved_path.exists() else ""
+        # A stale versioned PUT must not seed a file that has since been deleted.
+        resolved_path = (
+            config_file_path(config_path)
+            if base_revision is not None
+            else _resolve_config_path(config_path)
         )
-        parsed = yaml.safe_load(content) or {}
-        if not isinstance(parsed, dict):
-            parsed = {}
+        try:
+            document = _read_anti_truncation_document(resolved_path)
+        except ValueError as exc:
+            if base_revision is not None:
+                raise AntiTruncationConfigChanged from exc
+            raise
+        parsed = document if isinstance(document, dict) else {}
+        source, raw_at = (
+            _anti_truncation_source(document)
+            if base_revision is not None
+            else (None, parsed.get("anti_truncation"))
+        )
+        if (
+            base_revision is not None
+            and _anti_truncation_revision(source, raw_at) != base_revision
+        ):
+            raise AntiTruncationConfigChanged
+        if (
+            base_revision is not None
+            and enabled is None
+            and variants_enabled is None
+            and models is None
+            and not (tool_name or "").strip()
+        ):
+            return _anti_truncation_panel_settings(raw_at, base_revision)
 
-        raw_at = parsed.get("anti_truncation")
-        at_dict = dict(raw_at) if isinstance(raw_at, dict) else {}
+        # Creating an explicit section shadows the template wholesale. Start
+        # with the inherited raw block when it is in effect, NOT the form
+        # values (which may include an environment-only global switch).
+        if base_revision is not None and source == "template":
+            section = copy.deepcopy(raw_at)
+            at_dict = section if isinstance(section, dict) else {}
+        else:
+            at_dict = dict(raw_at) if isinstance(raw_at, dict) else {}
         if enabled is not None:
             at_dict["enabled"] = bool(enabled)
         if tool_name is not None and tool_name.strip():
@@ -1471,11 +1591,18 @@ def update_anti_truncation_settings(
                 ]
             at_dict["model_variants"] = variants_dict
 
+        revision = None
+        if base_revision is not None:
+            if _anti_truncation_revision(source, at_dict) == base_revision:
+                return _anti_truncation_panel_settings(raw_at, base_revision)
+            revision = _anti_truncation_revision("yaml", at_dict)
         parsed["anti_truncation"] = at_dict
         atomic_write_text(
             resolved_path, yaml.dump(parsed, allow_unicode=True, sort_keys=False)
         )
-    invalidate_config_cache()
+        invalidate_config_cache()
+        if base_revision is not None:
+            return _anti_truncation_panel_settings(at_dict, revision)
     return get_anti_truncation_settings(config_path)
 
 

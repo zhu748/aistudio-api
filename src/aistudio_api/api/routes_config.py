@@ -369,17 +369,16 @@ class UpdateAntiTruncationConfigRequest(BaseModel):
     tool_name: str | None = None
     variants_enabled: bool | None = None
     models: list[str] | None = None
+    base_revision: str | None = Field(
+        default=None, strict=True, pattern="^[0-9a-f]{64}$"
+    )
 
 
 def _anti_truncation_payload(
     models: Sequence[Mapping[str, object]],
+    settings: Mapping[str, object],
 ) -> dict[str, object]:
     """组装面板所需的抗截断配置 + 可选模型列表（过滤生图/视频/音频）。"""
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_anti_truncation_settings,
-    )
-
-    settings = get_anti_truncation_settings()
     raw_variants = settings.get("model_variants")
     variants = raw_variants if isinstance(raw_variants, dict) else {}
     available: list[dict[str, str]] = []
@@ -413,10 +412,20 @@ def _anti_truncation_payload(
 @protected_router.get("/config/anti-truncation")
 async def get_anti_truncation_config() -> dict[str, object]:
     """获取抗截断传输配置与可选模型列表（面板"抗截断传输"卡片数据源）。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_anti_truncation_panel_settings,
+    )
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     models = await model_discovery.get_models()
-    return _anti_truncation_payload(models)
+    try:
+        stored = await asyncio.to_thread(get_anti_truncation_panel_settings)
+    except ValueError as exc:
+        raise HTTPException(400, "无法读取传输配置，请检查 config.yaml 原文") from exc
+    return {
+        **_anti_truncation_payload(models, stored),
+        "yaml_revision": stored["yaml_revision"],
+    }
 
 
 @protected_router.put("/config/anti-truncation")
@@ -425,18 +434,26 @@ async def update_anti_truncation_config(
 ) -> dict[str, object]:
     """更新抗截断传输配置（全局开关 / 变体开关 / 选中模型）并持久化。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        AntiTruncationConfigChanged,
+        get_anti_truncation_settings,
         update_anti_truncation_settings,
     )
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     # 同 create_api_key：config.yaml 持久化全套同步 I/O 下放线程池。
-    await asyncio.to_thread(
-        update_anti_truncation_settings,
-        enabled=req.enabled,
-        tool_name=req.tool_name,
-        variants_enabled=req.variants_enabled,
-        models=req.models,
-    )
+    try:
+        saved = await asyncio.to_thread(
+            update_anti_truncation_settings,
+            enabled=req.enabled,
+            tool_name=req.tool_name,
+            variants_enabled=req.variants_enabled,
+            models=req.models,
+            base_revision=req.base_revision,
+        )
+    except AntiTruncationConfigChanged as exc:
+        raise HTTPException(
+            409, "服务器传输配置已变化，未写入；请先读取最新值"
+        ) from exc
     logger.info(
         "抗截断配置已更新: 全局=%s, 变体=%s, 模型数=%d",
         req.enabled,
@@ -445,7 +462,14 @@ async def update_anti_truncation_config(
     )
 
     models = await model_discovery.get_models()
-    payload = _anti_truncation_payload(models)
+    # Do not pair an earlier write with a later editor's revision after discovery.
+    if req.base_revision is None:
+        return {
+            **_anti_truncation_payload(models, get_anti_truncation_settings()),
+            "ok": True,
+        }
+    payload = _anti_truncation_payload(models, saved)
+    payload["yaml_revision"] = saved["yaml_revision"]
     payload["ok"] = True
     return payload
 

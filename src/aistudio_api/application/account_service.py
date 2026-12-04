@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         AccountMeta,
         AccountPreset,
         AccountStore,
+        CookieGroupPreview,
     )
     from aistudio_api.infrastructure.gateway.session import GatewaySession
 
@@ -85,6 +86,14 @@ class AccountService:
     def delete_account(self, account_id: str) -> bool:
         """删除账号。"""
         return self._store.delete_account(account_id)
+
+    def preview_cookie_group(self, cookie_id: str) -> CookieGroupPreview:
+        return self._store.preview_cookie_group(cookie_id)
+
+    def delete_cookie_group(
+        self, cookie_id: str, expected_revision: str | None = None
+    ) -> tuple[list[str], bool] | None:
+        return self._store.delete_cookie_group(cookie_id, expected_revision)
 
     def update_account(self, account_id: str, name: str) -> AccountMeta | None:
         """更新账号名称。"""
