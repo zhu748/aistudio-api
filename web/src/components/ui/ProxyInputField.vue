@@ -25,17 +25,6 @@ const emit = defineEmits<{
   'update:modelValue': [val: string]
 }>()
 
-const TYPE_OPTIONS: Array<{ value: ProxyType, label: string }> = [
-  { value: 'auto', label: '自动识别' },
-  { value: 'http', label: 'HTTP' },
-  { value: 'https', label: 'HTTPS' },
-  { value: 'socks5', label: 'SOCKS5' },
-  { value: 'socks5h', label: 'SOCKS5 远程DNS' },
-  { value: 'turn', label: 'TURN' },
-  { value: 'turns', label: 'TURNS' },
-  { value: 'sstp', label: 'SSTP' },
-]
-
 const TYPE_LABELS: Record<ProxyType, string> = {
   auto: '自动识别',
   http: 'HTTP',
@@ -158,11 +147,11 @@ const hint = computed<Hint | null>(() => {
         class="shrink-0 px-2 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-600 outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all cursor-pointer"
       >
         <option
-          v-for="opt in TYPE_OPTIONS"
-          :key="opt.value"
-          :value="opt.value"
+          v-for="(label, value) in TYPE_LABELS"
+          :key="value"
+          :value="value"
         >
-          {{ opt.label }}
+          {{ label }}
         </option>
       </select>
       <div class="relative flex-1">

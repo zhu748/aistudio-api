@@ -105,7 +105,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   })
 
   const summary = computed<AccountPoolSummary>((previous) =>
-    summarizeAccountPool(accounts.value, rotationAccounts.value, previous),
+    summarizeAccountPool(accounts.value, systemStore.rotationHealth, previous),
   )
   const poolHealth = computed(() => summary.value.counts)
   const sidebarReady = computed(() => summary.value.sidebarReady)
@@ -126,7 +126,15 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function fetchAll() {
+  function fetchAll() {
+    return fetchAccounts(systemStore.fetchRotation)
+  }
+
+  function fetchDashboard() {
+    return fetchAccounts(systemStore.fetchRotationSummary)
+  }
+
+  async function fetchAccounts(readRotation: () => Promise<boolean>) {
     const isLatest = fetchLatest.begin()
     const receiptsAtStart = receiptVersion
     loading.value = true
@@ -134,7 +142,7 @@ export const useAccountsStore = defineStore('accounts', () => {
       const [accsRes, activeRes, rotationRes] = await Promise.allSettled([
         accountsApi.list(),
         accountsApi.getActive(),
-        systemStore.fetchRotation(),
+        readRotation(),
       ])
       if (!isLatest()) return
 
@@ -439,6 +447,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     activatingId,
     importing,
     fetchAll,
+    fetchDashboard,
     activateAccount,
     deleteAccount,
     deleteCookieGroup,

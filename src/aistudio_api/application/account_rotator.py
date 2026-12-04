@@ -152,6 +152,14 @@ def _as_float(v: object) -> float:
         return 0.0
 
 
+def _report_availability(enabled: bool, expired: bool, cooling: bool) -> str:
+    if not enabled:
+        return "disabled"
+    if expired:
+        return "expired"
+    return "partial" if cooling else "ready"
+
+
 @dataclass(slots=True)
 class AccountModelDailyStats:
     """单账号在特定模型当天的统计数据。"""
@@ -225,6 +233,12 @@ class AccountStats:
     last_session_expired: float = 0.0
     daily_date_la: str = ""
     daily_models: dict[str, AccountModelDailyStats] = field(default_factory=dict)
+
+    def _report_models(self, day: str) -> dict[str, AccountModelDailyStats]:
+        # 只读视图，报告调用方持统计锁；过期日不参与，未标记或未来日沿用原语义。
+        return (
+            {} if self.daily_date_la and self.daily_date_la < day else self.daily_models
+        )
 
     # 快捷属性，保持调用方代码简洁
     @property
@@ -811,6 +825,39 @@ class AccountRotator:
         with self._get_stats_lock():
             return stats.is_available(model)
 
+    def get_health_summary(self) -> dict[str, dict[str, object]]:
+        """只读取池健康字段，不创建统计记录、计算配额或构建模型明细。"""
+        accounts = self._store.list_accounts()
+        current_la = get_pacific_date_key()
+        now = time.time()
+        result: dict[str, dict[str, object]] = {}
+        with self._get_stats_lock():
+            for account in accounts:
+                stats = self._stats.get(account.id)
+                expired = stats.session_expired if stats is not None else False
+                available = account.enabled and not expired
+                # 完整报告按剩余整秒判断；不足一秒不算冷却。
+                cooling = (
+                    available
+                    and stats is not None
+                    and any(
+                        model.cooldown_until - now >= 1
+                        for model in stats._report_models(current_la).values()
+                    )
+                )
+                result[account.id] = {
+                    "enabled": account.enabled,
+                    "verification_required": bool(
+                        getattr(account, "verification_required", False)
+                    ),
+                    "availability": _report_availability(
+                        account.enabled, expired, cooling
+                    ),
+                    "is_available": available,
+                    "session_expired": expired,
+                }
+        return result
+
     def get_all_stats(self) -> dict[str, dict[str, object]]:
         """获取所有账号的运行透视与配额状态。"""
         from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -831,10 +878,7 @@ class AccountRotator:
                 if stats is None:
                     stats = AccountStats(account_id=account.id)
                 tier_str = getattr(account, "tier", "Free") or "Free"
-                is_stale_day = bool(
-                    stats.daily_date_la and stats.daily_date_la < current_la
-                )
-                active_daily = {} if is_stale_day else stats.daily_models
+                active_daily = stats._report_models(current_la)
 
                 today_models_data: dict[str, dict[str, object]] = {}
                 model_cooldowns_dict: dict[str, int] = {}
@@ -912,13 +956,11 @@ class AccountRotator:
                         else None
                     ),
                     "is_available": acc_available,
-                    "availability": "disabled"
-                    if not account.enabled
-                    else "expired"
-                    if stats.session_expired
-                    else "partial"
-                    if model_cooldowns_dict
-                    else "ready",
+                    "availability": _report_availability(
+                        account.enabled,
+                        stats.session_expired,
+                        bool(model_cooldowns_dict),
+                    ),
                     "session_expired": stats.session_expired,
                     "auth_errors": stats.auth_errors,
                     "cooldown_remaining": cooldown_rem,

@@ -2,6 +2,7 @@ import { request } from './client.ts'
 import type {
   StatsResponse,
   RotationStatusResponse,
+  RotationSummaryResponse,
   ClearCooldownRequest,
   SystemConfig,
   ApiKeyItem,
@@ -27,6 +28,10 @@ export const systemApi = {
 
   getRotation(): Promise<RotationStatusResponse> {
     return request<RotationStatusResponse>('/rotation')
+  },
+
+  getRotationSummary(): Promise<RotationSummaryResponse> {
+    return request<RotationSummaryResponse>('/rotation/summary')
   },
 
   clearCooldown(req: ClearCooldownRequest = {}): Promise<{ ok: boolean; accounts: Record<string, unknown> }> {

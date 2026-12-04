@@ -61,6 +61,12 @@ export interface RotationStatusResponse {
   message?: string
 }
 
+export type RotationSummaryResponse = Omit<RotationStatusResponse, 'accounts'> & {
+  accounts: Record<string, Pick<AccountRotationStats,
+    'enabled' | 'verification_required' | 'availability' | 'is_available' | 'session_expired'
+  >>
+}
+
 export interface ClearCooldownRequest {
   account_id?: string
   model?: string

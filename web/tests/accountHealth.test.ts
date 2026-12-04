@@ -1,9 +1,13 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createPinia } from 'pinia'
 import { watchSyncEffect } from 'vue'
+import { systemApi } from '../src/api/system.ts'
+import type { RotationStatusResponse, RotationSummaryResponse } from '../src/types/rotation.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
 import { useSystemStore } from '../src/stores/system.ts'
 import { accountHealth, countAccountHealth, summarizeAccountPool } from '../src/utils/accountHealth.ts'
+
+afterEach(() => mock.restore())
 
 test('overlapping account states count once across rows and pool totals', () => {
   const rows = Array.from({ length: 32 }, (_, mask) => ({
@@ -77,7 +81,7 @@ test('dashboard and sidebar read only own enumerable health fields, including ex
   })
 })
 
-test('fresh snapshots retain counts; in-place additions, undefined and removals update the right consumers', () => {
+test('fresh snapshots retain counts; in-place additions, undefined and removals update the right consumers', async () => {
   const pinia = createPinia(), pool = useAccountsStore(pinia), system = useSystemStore(pinia)
   const account = { id: 'a', name: 'fixture', email: null, created_at: '', auth_user: '0', group: '', enabled: true, verification_required: true }
   let detailReads = 0
@@ -88,14 +92,15 @@ test('fresh snapshots retain counts; in-place additions, undefined and removals 
     } },
   })
   pool.accounts = [account]
-  system.rotation = snapshot()
+  spyOn(systemApi, 'getRotation').mockImplementation(async () => snapshot())
+  await system.fetchRotation()
   const original = pool.poolHealth
   let renders = 0
   const stop = watchSyncEffect(() => { void pool.poolHealth; renders++ })
   try {
     expect([original.verification, pool.sidebarReady]).toEqual([1, 1])
     pool.accounts = [{ ...account, name: 'new name' }]
-    system.rotation = snapshot()
+    await system.fetchRotation()
     expect(pool.poolHealth).toBe(original)
     const rot = system.rotation!.accounts.a
     rot.enabled = false
@@ -114,4 +119,79 @@ test('fresh snapshots retain counts; in-place additions, undefined and removals 
     expect(pool.accountRows[0].model_requests).toEqual({ model: 3 })
     expect(detailReads).toBeGreaterThan(0)
   } finally { stop() }
+})
+
+function pending<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('the first complete snapshot can land after a newer summary, without reverting visible health', async () => {
+  const pinia = createPinia(), pool = useAccountsStore(pinia), system = useSystemStore(pinia)
+  pool.accounts = [{ id: 'a', name: 'test', email: null, created_at: '', auth_user: '0', group: '', enabled: true }]
+  const detail = pending<RotationStatusResponse>()
+  spyOn(systemApi, 'getRotation').mockReturnValueOnce(detail.promise)
+  spyOn(systemApi, 'getRotationSummary').mockResolvedValue({
+    enabled: true, mode: 'sticky', accounts: { a: { availability: 'partial' } },
+  })
+  const reading = system.fetchRotation()
+  expect(await system.fetchRotationSummary()).toBe(true)
+  detail.resolve({
+    enabled: true, mode: 'sticky', accounts: { a: {
+      availability: 'ready', requests: 2, success: 2, rate_limited: 0, errors: 0, model_requests: { first: 2 },
+    } },
+  })
+  expect(await reading).toBe(true)
+  expect(pool.poolHealth.limited).toBe(1)
+  expect(pool.sidebarReady).toBe(0)
+  expect(pool.accountRows[0].model_requests).toEqual({ first: 2 })
+})
+
+test('old summary and full responses cannot mask a later complete success; a subsequent failure retains it', async () => {
+  const pinia = createPinia(), pool = useAccountsStore(pinia), system = useSystemStore(pinia)
+  pool.accounts = [{ id: 'a', name: 'test', email: null, created_at: '', auth_user: '0', group: '', enabled: true }]
+  const oldDetail = pending<RotationStatusResponse>(), oldSummary = pending<RotationSummaryResponse>()
+  const newer = { enabled: true, mode: 'sticky', accounts: { a: {
+    requests: 1, success: 1, rate_limited: 0, errors: 0, session_expired: true, model_requests: { kept: 1 },
+  } } }
+  const api = spyOn(systemApi, 'getRotation').mockReturnValueOnce(oldDetail.promise).mockResolvedValueOnce(newer)
+  spyOn(systemApi, 'getRotationSummary').mockReturnValueOnce(oldSummary.promise)
+  const detail = system.fetchRotation(), summary = system.fetchRotationSummary()
+  expect(await system.fetchRotation()).toBe(true)
+  oldSummary.resolve({ enabled: true, mode: 'sticky', accounts: {} })
+  oldDetail.resolve({ ...newer, accounts: {} })
+  expect(await Promise.all([summary, detail])).toEqual([false, false])
+  api.mockRejectedValueOnce(new Error('detail unavailable'))
+  expect(await system.fetchRotation()).toBe(false)
+  expect(pool.poolHealth.expired).toBe(1)
+  expect(pool.accountRows[0].model_requests).toEqual({ kept: 1 })
+})
+
+test('empty pool responses replace stale health; incomplete responses retain the original list fallback', async () => {
+  const pinia = createPinia(), pool = useAccountsStore(pinia), system = useSystemStore(pinia)
+  const account = { id: 'a', name: 'test', email: null, created_at: '', auth_user: '0', group: '', enabled: true }
+  pool.accounts = [account]
+  const full = { enabled: true, mode: 'sticky', accounts: { a: {
+    requests: 2, success: 2, rate_limited: 0, errors: 0, enabled: false, model_requests: { kept: 2 },
+  } } }
+  const getFull = spyOn(systemApi, 'getRotation').mockResolvedValue(full)
+  const getSummary = spyOn(systemApi, 'getRotationSummary')
+  // An empty pool has accounts: {}. Also preserve the old full-reader fallback for
+  // a 204/empty response (parsed as {}), JSON null or an absent/null accounts field.
+  for (const raw of [{ accounts: {} }, {}, null, { accounts: null }, { accounts: [] }, []]) {
+    expect(await system.fetchRotation()).toBe(true)
+    expect(pool.poolHealth.disabled).toBe(1)
+    getSummary.mockResolvedValueOnce(raw as unknown as RotationSummaryResponse)
+    expect(await system.fetchRotationSummary()).toBe(true)
+    expect(pool.poolHealth.ready).toBe(1)
+    expect(pool.accountRows[0].model_requests).toEqual({ kept: 2 })
+    getFull.mockResolvedValueOnce(raw as unknown as RotationStatusResponse)
+    expect(await system.fetchRotation()).toBe(true)
+    expect(pool.poolHealth.ready).toBe(1)
+    expect(pool.accountRows[0].model_requests).toBeUndefined()
+  }
+  expect(await system.fetchRotation()).toBe(true)
+  pool.accounts = []
+  expect([pool.poolHealth.all, pool.sidebarReady]).toEqual([0, 0])
 })

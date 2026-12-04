@@ -203,6 +203,20 @@ async def get_rotation_status(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ReportResponse:
     """获取账号黏性调度与配额状态。"""
+    return await _rotation_report(runtime_state, summary=False)
+
+
+@protected_router.get("/rotation/summary", response_model=dict[str, object])
+async def get_rotation_summary(
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> ReportResponse:
+    """获取账号池健康摘要；不包含逐模型配额与用量。"""
+    return await _rotation_report(runtime_state, summary=True)
+
+
+async def _rotation_report(
+    runtime_state: RuntimeState, *, summary: bool
+) -> ReportResponse:
     rotator = runtime_state.rotator
     if rotator is None:
         return ReportResponse(
@@ -220,7 +234,9 @@ async def get_rotation_status(
             {
                 "enabled": True,
                 "mode": "sticky",
-                "accounts": rotator.get_all_stats(),
+                "accounts": rotator.get_health_summary()
+                if summary
+                else rotator.get_all_stats(),
                 "upstream_keepalive": get_upstream_keepalive_status(),
             }
         )

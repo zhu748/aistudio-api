@@ -50,11 +50,11 @@ async function handleQuickResetCooldown() {
 }
 
 async function loadData() {
-  const results = await Promise.all([accountsStore.fetchAll(), systemStore.fetchStats()])
+  const results = await Promise.all([accountsStore.fetchDashboard(), systemStore.fetchStats()])
   return results.every(Boolean)
 }
 
-usePolling(accountsStore.fetchAll, 10000)
+usePolling(accountsStore.fetchDashboard, 10000)
 usePolling(systemStore.fetchStats, 30000)
 usePageRefresh(loadData)
 watch(

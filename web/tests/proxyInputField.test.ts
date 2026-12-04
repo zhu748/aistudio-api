@@ -15,6 +15,7 @@ const { default: Field } = await import('../src/components/ui/ProxyInputField.vu
 class Control extends EventTarget {
   constructor(readonly tag = '') { super() }
   value = ''
+  textContent = ''
   selected = false
   selectedIndex = -1
   parent: Control | null = null
@@ -48,7 +49,7 @@ function mount(initial: string) {
     patchProp(el, key, _, value) { if (key === 'value') el.value = value },
     parentNode: node => node.parent, nextSibling: () => null,
     createText: () => new Control(), createComment: () => new Control(),
-    remove() {}, setText() {}, setElementText() {},
+    remove() {}, setText() {}, setElementText(node, text) { node.textContent = text },
   })
   const model = ref(initial), emitted: string[] = []
   const app = renderer.createApp({ setup: () => () => h(Field, {
@@ -59,6 +60,7 @@ function mount(initial: string) {
   const input = controls.get('input')!, select = controls.get('select')!
   return {
     emitted, model, state: () => [input.value, select.options[select.selectedIndex]?.value],
+    choices: () => select.options.map(o => [o.value, o.textContent]),
     async type(value: string) { input.value = value; input.dispatchEvent(new Event('input')); await nextTick() },
     async choose(scheme: string) {
       select.selectedIndex = select.options.findIndex(o => o.value === scheme)
@@ -68,6 +70,24 @@ function mount(initial: string) {
     },
   }
 }
+
+test('menu order and labels stay paired with the values sent by v-model', async () => {
+  const ui = mount('')
+  const choices = [
+    ['auto', '自动识别'], ['http', 'HTTP'], ['https', 'HTTPS'], ['socks5', 'SOCKS5'],
+    ['socks5h', 'SOCKS5 远程DNS'], ['turn', 'TURN'], ['turns', 'TURNS'], ['sstp', 'SSTP'],
+  ] as const
+  expect(ui.choices()).toEqual(choices)
+  expect(ui.state()).toEqual(['', 'auto'])
+  const address = 'relay.invalid:9011'
+  await ui.type(address)
+  for (const [scheme] of choices) {
+    await ui.choose(scheme)
+    expect(ui.state()).toEqual([address, scheme])
+    expect(ui.model.value).toBe(scheme === 'auto' ? address : `${scheme}://${address}`)
+  }
+  expect(ui.emitted).toHaveLength(choices.length) // Reselecting the initial "auto" emitted nothing.
+})
 
 test.each([
   ['', 'auto'], ['relay.invalid:3128', 'auto'], [' ftp://legacy.invalid:21 ', 'auto'],

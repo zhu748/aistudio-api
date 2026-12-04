@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import { systemApi } from '@/api/system.ts'
-import type { RotationStatusResponse, ClearCooldownRequest } from '@/types'
+import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
 import { operationsApi } from '@/api/operations.ts'
 import { useToastStore } from './toast.ts'
@@ -22,10 +22,11 @@ export const useSystemStore = defineStore('system', () => {
   const appliedStatsRange = ref<AppliedStatsRange>('24h')
   const rotationError = ref<string | null>(null)
   const statsLatest = useLatest()
-  // 与 statsLatest 同款：轮换状态会被布局/视图轮询与操作后刷新并发触发，
-  // 乱序返回时旧响应不得覆盖新状态。
-  const rotationLatest = useLatest()
+  // 两类读取共享健康展示的代次；完整详情只与另一次完整读取竞争。
+  const healthLatest = useLatest()
+  const detailsLatest = useLatest()
   const rotation = ref<RotationStatusResponse | null>(null)
+  const rotationHealth = ref<RotationSummaryResponse['accounts']>({})
   const loading = ref(false)
   // 最近一次统计请求的错误；持续失败时只提示一次，避免轮询刷屏
   const statsError = ref<string | null>(null)
@@ -90,12 +91,22 @@ export const useSystemStore = defineStore('system', () => {
     }
   }
 
-  async function fetchRotation() {
-    const isLatest = rotationLatest.begin()
+  async function readRotation(scope: 'full' | 'summary') {
+    const isLatest = healthLatest.begin()
+    const ownsDetails = scope === 'full' ? detailsLatest.begin() : undefined
     try {
-      const response = await systemApi.getRotation()
-      if (!isLatest()) return false
-      rotation.value = response
+      let response: RotationSummaryResponse
+      if (ownsDetails) {
+        const full = await systemApi.getRotation()
+        if (!ownsDetails()) return false
+        rotation.value = full
+        response = full
+      } else {
+        response = await systemApi.getRotationSummary()
+      }
+      // 新摘要不会令仍有效的完整读取失败，但它的健康展示不能被旧完整响应覆盖。
+      if (!isLatest()) return ownsDetails !== undefined
+      rotationHealth.value = response?.accounts || {}
       rotationError.value = null
       return true
     } catch (err: unknown) {
@@ -107,6 +118,15 @@ export const useSystemStore = defineStore('system', () => {
       return false
     }
   }
+
+  function fetchRotation() {
+    return readRotation('full')
+  }
+
+  function fetchRotationSummary() {
+    return readRotation('summary')
+  }
+
   async function clearCooldown(req: ClearCooldownRequest = {}) {
     const toast = useToastStore()
     resettingCooldown.value = true
@@ -148,6 +168,7 @@ export const useSystemStore = defineStore('system', () => {
     appliedStatsRange,
     rotationError,
     rotation,
+    rotationHealth,
     loading,
     resettingCooldown,
     switchingNext,
@@ -162,6 +183,7 @@ export const useSystemStore = defineStore('system', () => {
     applyStatsRange,
     fetchStats,
     fetchRotation,
+    fetchRotationSummary,
     clearCooldown,
     forceNextAccount,
   }
