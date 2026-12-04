@@ -80,16 +80,31 @@ async function load() {
   }
 }
 
-async function save() {
+// 父级的 proxy 已经去掉空白、合并了协议；只有原始控件能区分同值的新编辑。
+type DraftField = HTMLInputElement | HTMLSelectElement
+let submittedFields: Map<DraftField, string> | undefined
+
+function onDraftEdit({ target }: Event) {
+  const field = target as DraftField
+  if (submittedFields?.has(field) && submittedFields.get(field) !== field.value) {
+    submittedFields = undefined
+  }
+}
+
+async function save({ currentTarget }: SubmitEvent) {
+  const fields = (currentTarget as HTMLFormElement).querySelectorAll<DraftField>('input, select')
+  const submitted = new Map(Array.from(fields, field => [field, field.value] as const))
+  submittedFields = submitted
   saving.value = true
   try {
     const result = await operationsApi.saveProxy(proxy.value.trim())
     toast.success(result.note)
-    proxy.value = ''
+    if (submittedFields === submitted) proxy.value = ''
     await load()
   } catch (err) {
     toast.error(errorMessage(err, '保存失败'))
   } finally {
+    if (submittedFields === submitted) submittedFields = undefined
     saving.value = false
   }
 }
@@ -156,6 +171,8 @@ usePageRefresh(load)
       </div>
       <form
         class="space-y-2"
+        @input="onDraftEdit"
+        @change="onDraftEdit"
         @submit.prevent="save"
       >
         <div class="flex flex-wrap gap-2 items-start">
