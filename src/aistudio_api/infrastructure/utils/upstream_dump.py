@@ -348,14 +348,14 @@ def _rpc_name_from_url(url: str) -> str:
     return path.rsplit("/", 1)[-1] if "/" in path else path
 
 
+def is_model_rpc(url: str) -> bool:
+    return _rpc_name_from_url(url) == _MODEL_RPC_NAME
+
+
 def begin_model_exchange(url: str) -> str | None:
     """Mark the actual model POST (even without a response), not preparation/aux RPCs."""
     ctx = current_request.get()
-    if (
-        ctx is None
-        or ctx.category != "model"
-        or _rpc_name_from_url(url) != _MODEL_RPC_NAME
-    ):
+    if ctx is None or ctx.category != "model" or not is_model_rpc(url):
         return None
     ctx.last_model_exchange += 1
     return f"{ctx.request_id}:{ctx.last_model_exchange}"
@@ -470,7 +470,7 @@ def should_save_exchange(url: str, status: int) -> bool:
     if not 200 <= status < 300:
         # 失败快照无条件保留（错误现场诊断价值最高，不受 keep 限制）。
         return True
-    if _rpc_name_from_url(url) != _MODEL_RPC_NAME:
+    if not is_model_rpc(url):
         return False
     return upstream_snapshot_keep() > 0
 

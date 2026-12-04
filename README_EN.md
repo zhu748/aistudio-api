@@ -338,6 +338,8 @@ Changing settings, clearing snapshots, or switching directories does not cancel 
 
 In **Settings → Transport & keepalive → Keep generation after disconnect**, set `network.disconnect_grace_seconds` to an integer from 0 to 120. An omitted setting means 30 seconds; 0 cancels immediately. Saving affects only newly admitted generations that opt in with a reconnect key. Ordinary requests still cancel on disconnect. The window does not extend the original request deadline or change outbound keepalive or SSE heartbeats.
 
+Use `GET /v1/request-resume?after=N` with the original key to resume. Add `&replace=1` if the gateway still sees the old connection as attached. To stop generation immediately, send `DELETE /v1/request-resume` with the original key and API credentials.
+
 Resuming requires a client that implements the gateway's reconnect protocol and reaches the same process. An ordinary SDK retry can start and bill another generation. The control is available in a source build or an image containing the updated dashboard. Keep the same configuration file or persistent volume to retain the setting across restarts; restarting loses the generation itself.
 
 ### OpenAI / Claude Compatibility Layer (compat)

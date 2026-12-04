@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
 from aistudio_api import config
@@ -104,20 +104,30 @@ async def _error(
     code: str,
     headers: dict[str, str] | None = None,
 ) -> None:
-    headers = {"Cache-Control": "no-store", **(headers or {})}
+    await _control_reply(
+        scope,
+        receive,
+        send,
+        JSONResponse(
+            {"error": {"code": code, "message": code.replace("_", " ")}},
+            status_code=status,
+            headers=headers,
+        ),
+    )
+
+
+async def _control_reply(
+    scope: Scope, receive: Receive, send: Send, response: Response
+) -> None:
+    response.headers["Cache-Control"] = "no-store"
     if origin := allowed_origin(Request(scope)):
-        headers.update(
+        response.headers.update(
             {
                 "Access-Control-Allow-Origin": origin,
                 "Access-Control-Allow-Credentials": "true",
                 "Vary": "Origin",
             }
         )
-    response = JSONResponse(
-        {"error": {"code": code, "message": code.replace("_", " ")}},
-        status_code=status,
-        headers=headers,
-    )
     try:
         async with asyncio.timeout(config.settings.stream_send_timeout):
             await response(scope, receive, send)
@@ -133,8 +143,9 @@ class Upload:
     can then disappear without remaining reachable from a detached producer.
     """
 
-    def __init__(self, source: Receive):
+    def __init__(self, source: Receive, run: Run):
         self.source: Receive | None = source
+        self.run = run
         self.complete = asyncio.Event()
         self.disconnected = False
 
@@ -147,6 +158,7 @@ class Upload:
         if message["type"] == "http.disconnect" or not message.get("more_body", False):
             self.source = None
             self.disconnected = message["type"] == "http.disconnect"
+            self.run.upload_complete = not self.disconnected
             self.complete.set()
         return message
 
@@ -155,11 +167,12 @@ class Run:
     def __init__(self, registry: ResumeRegistry, key: Identity, grace: int, path: str):
         self.registry, self.key, self.grace, self.path = registry, key, grace, path
         self.activated = False
+        self.upload_complete = False
         self.closed = False
+        self.cancel_reason = ""
         self.finished = False
-        self.deadline = (
-            asyncio.get_running_loop().time() + config.settings.request_timeout
-        )
+        timeout = config.settings.request_timeout
+        self.deadline = asyncio.get_running_loop().time() + timeout if timeout else None
         self.started = time.perf_counter()
         self.expires: float | None = None
         self.timer: asyncio.TimerHandle | None = None
@@ -296,7 +309,7 @@ class Run:
         def expire() -> None:
             if self.expires == deadline:
                 if self.registry.now() >= deadline:
-                    self.registry.retire(self)
+                    self.expire()
                 else:  # loop may dispatch a timer up to one clock tick early
                     self.schedule(deadline)
 
@@ -306,15 +319,20 @@ class Run:
             context=contextvars.Context(),
         )
 
-    def attach(self, after: int, *, initial: bool = False) -> int:
+    def expire(self) -> None:
+        self.registry.retire(self, "Reconnect grace period elapsed")
+
+    def attach(
+        self, after: int, *, initial: bool = False, replace: bool = False
+    ) -> int:
         if not initial and not self.activated:
             raise ReplayError(404, "run_not_found")
         if self.closed or (
             self.expires is not None and self.registry.now() >= self.expires
         ):
-            self.registry.retire(self)
+            self.expire()
             raise ReplayError(410, "run_expired")
-        epoch = self.replay.attach(after, initial=initial)
+        epoch = self.replay.attach(after, initial=initial, replace=replace)
         # A completed run has a fixed result TTL, not a polling lease.
         if not (self.finished or self.replay.complete):
             self.unschedule()
@@ -330,8 +348,10 @@ class Run:
         # physical detach cannot retry its SQLite update after shutdown.
         if self.closed or self.registry.closed:
             return
-        if not self.activated:
+        if not self.activated and not self.upload_complete:
             self.registry.retire(self)
+        elif not self.grace and not self.replay.complete:
+            self.expire()
         elif self.expires is None:
             self.schedule(self.registry.now() + self.grace)
         self.reconcile()
@@ -378,13 +398,15 @@ class ResumeRegistry:
         task.add_done_callback(self.tasks.discard, context=contextvars.Context())
         return task
 
-    def retire(self, run: Run) -> None:
+    def retire(self, run: Run, reason: str = "") -> None:
         if run.closed:
             return
         run.closed = True
+        if not run.replay.complete:
+            run.cancel_reason = reason
         run.unschedule()
         self.runs.pop(run.key, None)
-        if run.activated:
+        if run.activated or run.cancel_reason:
             # Bounded negative cache. Unknown/wrong-worker GET never creates a
             # producer; POST is not a permanent distributed idempotency key.
             self.tombstones[run.key] = self.now() + 120
@@ -417,7 +439,7 @@ class ResumeRegistry:
             self.tombstones.popitem(last=False)
         run = self.runs.get(identity)
         if run is not None and run.expires is not None and now >= run.expires:
-            self.retire(run)
+            run.expire()
             run = None
         if identity in self.tombstones:
             raise ReplayError(410, "run_expired")
@@ -436,25 +458,18 @@ class ResumeRegistry:
         send: Send,
         produce: Producer,
     ) -> bool:
-        """False selects the unmodified legacy path (only for a fresh disabled POST)."""
+        """False selects the legacy path for non-participating requests."""
         request = Request(scope)
-        create = scope["method"] == "POST"
+        method = scope["method"]
+        create = method == "POST"
         grace = None
         try:
             if self.closed:
                 raise ReplayError(503, "service_stopping")
             if create:
                 grace = await asyncio.to_thread(config.get_disconnect_grace_seconds)
-                if not grace:
-                    # Turning it off leaves previously negotiated leases
-                    # attachable but makes all fresh POSTs ordinary calls.
-                    if len(keys) != 1 or not _UUID4.fullmatch(keys[0]):
-                        return False
-                    candidate = self._run_key(keys)
-                    if not any(
-                        k[1] == candidate for k in (*self.runs, *self.tombstones)
-                    ):
-                        return False
+                if grace == 0 and (len(keys) != 1 or not _UUID4.fullmatch(keys[0])):
+                    return False
             credential = await asyncio.to_thread(authenticated_api_key, request)
             if credential is None:
                 if create and grace == 0:
@@ -469,12 +484,20 @@ class ResumeRegistry:
             if self.closed:  # authentication may have yielded through shutdown
                 raise ReplayError(503, "service_stopping")
             if not create:
-                if existing is None or not existing.activated:
+                if existing is None or not (
+                    existing.activated or existing.upload_complete
+                ):
                     raise ReplayError(404, "run_not_found")
-                values = request.query_params.getlist("after")
-                after = values[0] if values else "0"
-                if len(values) > 1 or not re.fullmatch(r"0|[1-9][0-9]{0,8}", after):
-                    raise ReplayError(400, "invalid_cursor")
+                after, replace = "0", False
+                if method == "GET":
+                    values = request.query_params.getlist("after")
+                    after = values[0] if values else "0"
+                    if len(values) > 1 or not re.fullmatch(r"0|[1-9][0-9]{0,8}", after):
+                        raise ReplayError(400, "invalid_cursor")
+                    replacement = request.query_params.getlist("replace")
+                    if replacement not in ([], ["1"]):
+                        raise ReplayError(400, "invalid_replace")
+                    replace = bool(replacement)
                 if (
                     request.headers.get("content-length", "0") != "0"
                     or "transfer-encoding" in request.headers
@@ -497,15 +520,28 @@ class ResumeRegistry:
                         del self.checks[owner]
                 if not has_eof:
                     return True
-                epoch = existing.attach(int(after))
+                # The control request's body check may have yielded through
+                # producer completion, expiry, or a concurrent cancellation.
+                if self.lookup(identity) is not existing:
+                    raise ReplayError(404, "run_not_found")
+                if method == "DELETE":
+                    self.retire(existing, "Cancelled by client")
+                    await _control_reply(
+                        scope, receive, send, Response(status_code=204)
+                    )
+                    return True
+                if not existing.activated:
+                    if existing.replay.complete:
+                        raise ReplayError(404, "run_not_found")
+                    raise ReplayError(409, "run_pending")
+                epoch = existing.attach(int(after), replace=replace)
                 await self._serve(
                     existing, epoch, receive, send, allowed_origin(request)
                 )
                 return True
             if existing is not None:
                 raise ReplayError(409, "use_attach")
-            if not grace:
-                return False
+            assert grace is not None
             if (
                 len(self.runs) >= self.max_runs
                 or len(self.tasks) >= self.max_runs * 2
@@ -515,7 +551,7 @@ class ResumeRegistry:
             run = Run(self, identity, grace, scope["path"])
             epoch = run.attach(0, initial=True)
             self.runs[identity] = run
-            upload = Upload(receive)
+            upload = Upload(receive, run)
 
             async def monitor() -> Message:
                 await upload.complete.wait()
@@ -565,7 +601,10 @@ class ResumeRegistry:
                 dict(exc.headers or {}),
             )
         except ReplayError as exc:
-            await _error(scope, receive, send, exc.status, exc.code)
+            if method == "DELETE" and exc.code == "run_expired":
+                await _control_reply(scope, receive, send, Response(status_code=204))
+            else:
+                await _error(scope, receive, send, exc.status, exc.code)
         return True
 
     async def _serve(
@@ -578,14 +617,20 @@ class ResumeRegistry:
                 send,
                 origin=origin,
                 send_timeout=config.settings.stream_send_timeout,
+                on_disconnect=run.detach,
             )
         except asyncio.CancelledError:
             # Host shutdown/cancellation is not a peer asking for grace.
-            self.retire(run)
+            if run.epoch == epoch:
+                self.retire(run)
             raise
         finally:
             run.detach(epoch)
-            if run.closed and run.task is not None:
+            # Rejected requests have no reusable producer. Finish releasing
+            # their admission slot and key after sending their original error.
+            if run.task is not None and (
+                run.closed or (not run.activated and run.replay.complete)
+            ):
                 cancelled = await drain_finalizer(
                     asyncio.gather(run.task, return_exceptions=True)
                 )

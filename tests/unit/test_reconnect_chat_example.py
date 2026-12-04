@@ -39,7 +39,9 @@ async def test_exact_application_cursor_and_same_identity_after_busy_race() -> N
         assert seen[-1][1] == seen[0][1]
         assert not req.content
         if len(seen) == 2:
+            assert "replace" not in req.url.params
             return httpx.Response(409, json={"error": {"code": "still_attached"}})
+        assert req.url.params["replace"] == "1"
         return httpx.Response(200, headers=HEADERS, content=SECOND + DONE)
 
     async with httpx.AsyncClient(
@@ -60,6 +62,57 @@ async def test_exact_application_cursor_and_same_identity_after_busy_race() -> N
         ("GET", "1"),
     ]
     assert output == [FIRST, SECOND, DONE]
+
+
+async def test_premature_eof_resumes_and_explicit_stop_cancels_same_run() -> None:
+    seen: list[tuple[str, str, str | None]] = []
+    output: list[bytes] = []
+    receiving = asyncio.Event()
+
+    class Partial(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield FIRST + SECOND[:5]
+
+    class Waiting(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield SECOND
+            receiving.set()
+            await asyncio.Future()
+
+    def fixture(req: httpx.Request) -> httpx.Response:
+        seen.append(
+            (req.method, req.headers["x-aistudio-run-key"], req.url.params.get("after"))
+        )
+        if req.method == "POST":
+            return httpx.Response(200, headers=HEADERS, stream=Partial())
+        if req.method == "GET":
+            return httpx.Response(200, headers=HEADERS, stream=Waiting())
+        return httpx.Response(204)
+
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1", transport=httpx.MockTransport(fixture)
+        ) as client,
+        asyncio.TaskGroup() as group,
+    ):
+        task = group.create_task(
+            chat(
+                client,
+                credential="fixture-only",
+                model="inert",
+                prompt="inert",
+                deliver=output.append,
+            )
+        )
+        async with asyncio.timeout(1):
+            await receiving.wait()
+        task.cancel()
+    assert [(method, after) for method, _, after in seen] == [
+        ("POST", None),
+        ("GET", "1"),
+        ("DELETE", None),
+    ]
+    assert len({key for _, key, _ in seen}) == 1 and output == [FIRST, SECOND]
 
 
 @pytest.mark.parametrize("status", [404, 410])

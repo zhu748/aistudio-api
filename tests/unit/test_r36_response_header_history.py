@@ -58,7 +58,7 @@ async def test_response_status_at_outer_send(
     monkeypatch.setitem(app.dependency_overrides, get_client, local_client)
     monkeypatch.setattr(settings, "nonstream_keepalive", False)
     if code == 504:
-        monkeypatch.setattr(settings, "request_timeout", 0)
+        monkeypatch.setattr(settings, "request_timeout", 0.01)
     if code == 413:
         client.scope["headers"].append(
             (b"content-length", str(settings.max_request_bytes + 1).encode())

@@ -37,7 +37,7 @@ from aistudio_api.infrastructure.utils.logger import (
 
 from .dependencies import require_api_key, require_web_auth
 from .request_middleware import RequestMiddleware
-from .request_resume import ResumeRegistry
+from .request_resume import ATTACH_PATH, ResumeRegistry
 from .routes_account_imports import router as account_imports_router
 from .routes_accounts import router as accounts_router
 from .routes_compat import router as compat_router
@@ -899,7 +899,11 @@ async def compat_cors_middleware(request: Request, call_next):
         if allowed_origin:
             preflight.headers["Access-Control-Allow-Origin"] = allowed_origin
             preflight.headers["Access-Control-Allow-Credentials"] = "true"
-            preflight.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            preflight.headers["Access-Control-Allow-Methods"] = (
+                "GET, DELETE, OPTIONS"
+                if request.url.path == ATTACH_PATH
+                else "GET, POST, OPTIONS"
+            )
             preflight.headers["Access-Control-Allow-Headers"] = (
                 request.headers.get("access-control-request-headers")
                 or "Authorization, Content-Type, x-api-key, anthropic-version, "

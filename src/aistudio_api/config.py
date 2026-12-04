@@ -38,11 +38,12 @@ def _load_bool_env(*names: str, default: bool) -> bool:
     return value not in ("0", "false", "False")
 
 
-def _positive_seconds(name: str, default: float) -> float:
+def _seconds(name: str, default: float, *, allow_zero: bool = False) -> float:
     raw = _load_env(name)
     value = float(raw) if raw is not None else default
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a finite positive number")
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        minimum = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a finite {minimum} number")
     return value
 
 
@@ -731,15 +732,13 @@ class Settings:
     max_stream_chunk_bytes: int = max(
         1024, int(os.getenv("AISTUDIO_MAX_STREAM_CHUNK_BYTES", str(64 * 1024 * 1024)))
     )
-    request_timeout: float = max(
-        1.0, float(os.getenv("AISTUDIO_REQUEST_TIMEOUT", "600"))
-    )
-    stream_heartbeat_interval: float = _positive_seconds(
+    request_timeout: float = _seconds("AISTUDIO_REQUEST_TIMEOUT", 0.0, allow_zero=True)
+    stream_heartbeat_interval: float = _seconds(
         "AISTUDIO_STREAM_HEARTBEAT_INTERVAL", 15.0
     )
-    stream_send_timeout: float = _positive_seconds("AISTUDIO_STREAM_SEND_TIMEOUT", 30.0)
-    upstream_read_timeout: float = _positive_seconds(
-        "AISTUDIO_UPSTREAM_READ_TIMEOUT", 300.0
+    stream_send_timeout: float = _seconds("AISTUDIO_STREAM_SEND_TIMEOUT", 30.0)
+    upstream_read_timeout: float | None = (
+        _seconds("AISTUDIO_UPSTREAM_READ_TIMEOUT", 0.0, allow_zero=True) or None
     )
     nonstream_keepalive: bool = _load_bool_env(
         "AISTUDIO_NONSTREAM_KEEPALIVE", default=True

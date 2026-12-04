@@ -331,13 +331,13 @@ class RequestMiddleware:
                 # 编码重建（raw_path 仅信息性字段，路由按 path 进行）。
                 raw_path = urllib.parse.quote(path, safe="/%").encode("ascii")
             scope = {**scope, "path": path, "raw_path": raw_path}
+        resume_control = path == ATTACH_PATH and scope["method"] in {"GET", "DELETE"}
         keys = (
             [v for k, v in scope["headers"] if k.lower() == RUN_HEADER]
-            if (scope["method"] == "GET" and path == ATTACH_PATH)
-            or (scope["method"] == "POST" and generation_path(path))
+            if resume_control or (scope["method"] == "POST" and generation_path(path))
             else []
         )
-        if keys or (scope["method"] == "GET" and path == ATTACH_PATH):
+        if keys or resume_control:
             # Do not keep the physical send or mutable original request state
             # in the detached task. Only the upload reader survives until EOF.
             async def produce(run: Run, upload: Receive) -> None:
@@ -415,7 +415,7 @@ class RequestMiddleware:
         request_timeout = (
             asyncio.timeout_at(run.deadline)
             if run is not None
-            else asyncio.timeout(settings.request_timeout)
+            else asyncio.timeout(settings.request_timeout or None)
         )
         history_start: asyncio.Task[None] | None = None
         disconnect_scope = anyio.CancelScope() if model_call and run is None else None
@@ -809,6 +809,8 @@ class RequestMiddleware:
         except asyncio.CancelledError:
             if not observer.response_delivered:
                 context.result = "cancelled"
+                if run is not None and run.cancel_reason:
+                    context.error = run.cancel_reason
             raise
         except TimeoutError:
             if observer.client_disconnected:

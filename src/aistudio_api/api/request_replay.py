@@ -117,6 +117,7 @@ class _Attachment:
     writer: asyncio.Task[None] | None = None
     writing: bool = False
     close_aborted: bool = False
+    replaced: bool = False
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -203,7 +204,9 @@ class Replay:
         if not self._done:
             self.close()
 
-    def attach(self, after: int, *, initial: bool = False) -> int:
+    def attach(
+        self, after: int, *, initial: bool = False, replace: bool = False
+    ) -> int:
         if self._broken:
             raise ReplayError(410, "replay_unavailable")
         if (
@@ -212,8 +215,12 @@ class Replay:
             or (after and (initial or self._sse is None))
         ):
             raise ReplayError(400, "invalid_cursor")
-        if self._active is not None:
-            raise ReplayError(409, "still_attached")
+        if previous := self._active:
+            if not replace:
+                raise ReplayError(409, "still_attached")
+            previous.replaced = True
+            previous.close_aborted = previous.writing
+            self.detach(previous.epoch)
         self._epoch += 1
         self._active = _Attachment(self._epoch, after)
         self._wake()
@@ -363,6 +370,7 @@ class Replay:
         *,
         origin: str | None,
         send_timeout: float,
+        on_disconnect: Callable[[int], None] | None = None,
     ) -> None:
         """Write the requested suffix then follow live, observing only actual sends.
 
@@ -454,6 +462,8 @@ class Replay:
             while (await receive())["type"] != "http.disconnect":
                 pass
             lease.stopped.set()
+            if on_disconnect is not None:
+                on_disconnect(epoch)
 
         reader = asyncio.create_task(disconnected())
         writer = asyncio.create_task(write())
@@ -462,6 +472,10 @@ class Replay:
         tasks = (writer, reader, stopped)
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if lease.replaced and not lease.completed:
+                if lease.started or lease.close_aborted:
+                    raise OSError("downstream attachment replaced")
+                raise ReplayError(409, "attachment_replaced")
             if writer in done:
                 if writer.cancelled() and lease.close_aborted:
                     raise OSError("incomplete replay")

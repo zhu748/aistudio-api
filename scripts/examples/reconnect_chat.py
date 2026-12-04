@@ -19,6 +19,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 
 import httpx
 
@@ -58,9 +59,10 @@ async def chat(
     request_id: str | None = None
     terminal = False
     outage_deadline: float | None = None
+    replace = False
 
     async def read_once(*, create: bool) -> None:
-        nonlocal cursor, request_id, terminal, outage_deadline
+        nonlocal cursor, request_id, terminal, outage_deadline, replace
         if create:
             wire = client.stream(
                 "POST",
@@ -74,11 +76,14 @@ async def chat(
                 follow_redirects=False,
             )
         else:
+            params = {"after": str(cursor)}
+            if replace:
+                params["replace"] = "1"
             wire = client.stream(
                 "GET",
                 ATTACH_PATH,
                 headers=headers,
-                params={"after": str(cursor)},
+                params=params,
                 follow_redirects=False,
             )
         async with (
@@ -91,9 +96,13 @@ async def chat(
                 and "X-Request-Id" not in response.headers
             ):
                 await response.aread()
-                if response.json().get("error", {}).get("code") == "still_attached":
-                    raise _StillAttached
+                code = response.json().get("error", {}).get("code")
+                if code == "still_attached":
+                    replace = True
+                if code in {"still_attached", "run_pending"}:
+                    raise _RetryAttach
             response.raise_for_status()
+            replace = False
             actual = response.headers.get("X-Request-Id")
             if not actual or (request_id is not None and actual != request_id):
                 raise RuntimeError("Resume did not return the same gateway request")
@@ -130,39 +139,51 @@ async def chat(
                     accept(raw)
                     if terminal:
                         return
-            for raw in parser.feed(b"", final=True):
+            try:
+                final_records = list(parser.feed(b"", final=True))
+            except ReplayError as exc:
+                raise _RetryAttach from exc
+            for raw in final_records:
                 accept(raw)
                 if terminal:
                     return
-            raise RuntimeError("Chat stream ended without its [DONE] record")
+            raise _RetryAttach("Chat stream ended without its [DONE] record")
 
     # The first POST is deliberately outside the reconnect time budget.
     # Losing the connection does not tell us whether the run was admitted.
     loop = asyncio.get_running_loop()
     create = True
     delay = 0.05
-    while True:
-        try:
-            if outage_deadline is not None and loop.time() >= outage_deadline:
-                raise TimeoutError("Reconnect window elapsed")
-            await read_once(create=create)
-            return
-        except (*_TRANSPORT_BREAKS, _StillAttached):
-            if terminal:  # an error on the close after the callback is irrelevant
+    try:
+        while True:
+            try:
+                if outage_deadline is not None and loop.time() >= outage_deadline:
+                    raise TimeoutError("Reconnect window elapsed")
+                await read_once(create=create)
                 return
-            if outage_deadline is None:
-                outage_deadline = loop.time() + attach_seconds
-                delay = 0.05
-            else:
-                # The old socket can still be fencing the one permitted writer.
-                # 404/410 and other real HTTP errors are not retried.
-                async with asyncio.timeout_at(outage_deadline):
-                    await asyncio.sleep(delay)
-                delay = min(delay * 2, 0.5)
-            create = False
+            except (*_TRANSPORT_BREAKS, _RetryAttach):
+                if terminal:  # an error on the close after the callback is irrelevant
+                    return
+                if outage_deadline is None:
+                    outage_deadline = loop.time() + attach_seconds
+                    delay = 0.05
+                else:
+                    async with asyncio.timeout_at(outage_deadline):
+                        await asyncio.sleep(delay)
+                    delay = min(delay * 2, 0.5)
+                create = False
+    except asyncio.CancelledError:
+        # Deliberate cancellation (including Ctrl+C) ends the logical run.
+        if not terminal:
+            with suppress(httpx.HTTPError, TimeoutError):
+                async with asyncio.timeout(2):
+                    await client.delete(
+                        ATTACH_PATH, headers=headers, follow_redirects=False
+                    )
+        raise
 
 
-class _StillAttached(Exception):
+class _RetryAttach(Exception):
     pass
 
 

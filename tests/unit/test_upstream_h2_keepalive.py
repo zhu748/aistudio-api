@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import anyio
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
 import httpcore
 import pytest
@@ -26,6 +27,10 @@ from httpcore._async.http2 import AsyncHTTP2Connection
 from httpcore._backends.base import AsyncNetworkStream
 
 from aistudio_api.infrastructure.gateway import transport
+from aistudio_api.infrastructure.gateway.session import (
+    COUNT_TOKENS_URL,
+    GENERATE_CONTENT_URL,
+)
 
 
 class H2Peer(AsyncNetworkStream):
@@ -40,6 +45,7 @@ class H2Peer(AsyncNetworkStream):
         self.incoming.put_nowait(self.server.data_to_send())
         self.on_request = on_request
         self.pings: list[bytes] = []
+        self.resets: list[h2.events.StreamReset] = []
         self.closed = False
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
@@ -54,6 +60,8 @@ class H2Peer(AsyncNetworkStream):
                 self.pings.append(event.ping_data)
             if isinstance(event, h2.events.RequestReceived):
                 self.on_request(event.stream_id)
+            if isinstance(event, h2.events.StreamReset):
+                self.resets.append(event)
         self.flush()
 
     def flush(self) -> None:
@@ -70,7 +78,7 @@ class H2Peer(AsyncNetworkStream):
         self.closed = True
 
 
-def request(read_timeout: float = 0.08) -> httpcore.Request:
+def request(read_timeout: float | None = 0.08) -> httpcore.Request:
     return httpcore.Request(
         "GET",
         "https://alkalimakersuite-pa.clients6.google.com/rpc",
@@ -134,8 +142,7 @@ async def test_ping_ack_does_not_extend_pre_header_business_timeout(
 
 
 async def test_pre_header_silence_exceeding_read_timeout_still_completes() -> None:
-    # 0.14 秒按 PING 周期比例代表 350 秒（> 300s 读超时），但响应在
-    # 读超时 0.36s 内到达：PING 期间到达的数据必须正常消费。
+    # 0.14 秒按 PING 周期比例代表 350 秒，超过原 300 秒的读时限。
     loop = asyncio.get_running_loop()
 
     def schedule(stream_id: int) -> None:
@@ -144,14 +151,16 @@ async def test_pre_header_silence_exceeding_read_timeout_still_completes() -> No
     peer = H2Peer(schedule)
     conn = connection(peer)
     before = transport.get_upstream_keepalive_status()
-    response = await conn.handle_async_request(request(read_timeout=0.36))
-    assert await response.aread() == b"complete"
+    async with asyncio.timeout(0.4):
+        response = await conn.handle_async_request(request(read_timeout=None))
+        assert await response.aread() == b"complete"
     await response.aclose()
     after = transport.get_upstream_keepalive_status()
     assert len(peer.pings) >= 5
     assert len(set(peer.pings)) == len(peer.pings)
     assert after["pings_sent"] > before["pings_sent"]
     assert after["acks_received"] > before["acks_received"]
+    assert not peer.resets
     assert not peer.closed
 
 
@@ -229,13 +238,52 @@ async def test_cancellation_leaves_no_background_ping_or_connection_poison() -> 
     assert conn._read_exception is None
     assert not conn._events
     assert not peer.closed
+    (reset,) = peer.resets
+    assert reset.stream_id == 1 and reset.error_code == h2.errors.ErrorCodes.CANCEL
 
 
 def test_business_read_timeout_default_follows_settings() -> None:
-    # fork 默认从 settings.upstream_read_timeout（300s）取，而非补丁的 900。
     from aistudio_api.config import settings
 
     assert transport.HTTPStreamTransport().timeout == settings.upstream_read_timeout
+
+
+@pytest.mark.parametrize("timeout", [None, 42.0])
+async def test_rpc_read_timeout_configuration(timeout: float | None) -> None:
+    import httpx
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=15)) as client:
+        model = transport._build_rpc_request(client, GENERATE_CONTENT_URL, [], b"[]")
+        auxiliary = transport._build_rpc_request(client, COUNT_TOKENS_URL, [], b"[]")
+    assert model.extensions["timeout"]["read"] == timeout
+    assert model.extensions["timeout"]["connect"] == 15
+    assert auxiliary.extensions["timeout"]["read"] == (
+        300 if timeout is None else timeout
+    )
+
+
+async def test_early_close_resets_only_that_stream() -> None:
+    seen: list[int] = []
+
+    def start_body(stream_id: int) -> None:
+        seen.append(stream_id)
+        peer.server.send_headers(stream_id, [(b":status", b"200")])
+
+    peer = H2Peer(start_body)
+    conn = connection(peer)
+    first = await conn.handle_async_request(request(read_timeout=None))
+    second = await conn.handle_async_request(request(read_timeout=None))
+    await first.aclose()
+    (reset,) = peer.resets
+    assert (
+        reset.stream_id == seen[0] and reset.error_code == h2.errors.ErrorCodes.CANCEL
+    )
+
+    peer.server.send_data(seen[1], b"complete", end_stream=True)
+    peer.flush()
+    assert await second.aread() == b"complete"
+    await second.aclose()
+    assert not peer.closed and not conn._events
 
 
 @pytest.mark.parametrize("value", ["5", "120", "240", "25.5"])

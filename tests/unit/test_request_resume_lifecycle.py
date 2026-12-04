@@ -44,7 +44,7 @@ class Connection:
         if body is not None:
             self.input.put_nowait(
                 {"type": "http.request", "body": b""}
-                if method == "GET" and body is BODY
+                if method != "POST" and body is BODY
                 else body
             )
         self.head = asyncio.Event()
@@ -103,10 +103,14 @@ async def harness(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(request_middleware, "request_history", lambda: history)
     monkeypatch.setattr(request_resume, "request_history", lambda: history)
-    scenario = SimpleNamespace(early_head=False, stream=False)
+    scenario = SimpleNamespace(early_head=False, stream=False, activate_after=None)
+    uploaded = asyncio.Event()
 
     async def endpoint(scope, receive, send):
         await Request(scope, receive).body()
+        uploaded.set()
+        if scenario.activate_after is not None:
+            await scenario.activate_after.wait()
         activate_resume(Request(scope))
         context = current_request.get()
         assert context is not None
@@ -149,6 +153,7 @@ async def harness(monkeypatch, tmp_path):
         clock=clock,
         grace=grace,
         started=started,
+        uploaded=uploaded,
         release=release,
         finalized=finalized,
         calls=calls,
@@ -265,6 +270,133 @@ async def test_expiry_is_exact_and_cannot_restart_a_run(harness):
     assert h.registry.bytes == 0
 
 
+async def test_takeover_fences_old_socket_and_rearms_grace(harness):
+    h = harness
+    h.scenario.early_head = True
+    h.registry.now = asyncio.get_running_loop().time
+    h.grace[0] = 1
+    async with asyncio.timeout(2):
+        first = Connection(h.app, h.key)
+        await first.head.wait()
+        for query, status in ((b"after=0", 409), (b"after=1&replace=1", 400)):
+            denied = Connection(h.app, h.key, method="GET", query=query)
+            await denied.task
+            assert denied.status == status and not first.task.done()
+
+        second = Connection(h.app, h.key, method="GET", query=b"after=0&replace=1")
+        await second.head.wait()
+        with pytest.raises(OSError, match="attachment replaced"):
+            await first.task
+        assert len(h.calls) == 1 and not h.finalized.is_set()
+        for socket in (first, second):
+            assert (
+                dict(socket.output[0]["headers"])[b"x-request-id"].decode()
+                == h.calls[0]
+            )
+        (run,) = h.registry.runs.values()
+        producer = run.task
+        assert producer is not None
+        await second.close()
+        assert h.app.active == 1
+        await h.finalized.wait()  # The timer cancels without any further requests.
+        with pytest.raises(asyncio.CancelledError):
+            await producer
+        row = await _row(h, "cancelled")
+    assert row["error"] == "Reconnect grace period elapsed"
+    assert h.app.active == 0 and h.registry.bytes == 0
+
+
+async def test_cancel_is_keyed_and_stops_generation_before_grace(harness):
+    h = harness
+    initial = Connection(h.app, h.key)
+    async with asyncio.timeout(1):
+        await h.started.wait()
+        other = Connection(h.app, h.key, method="DELETE", owner=b"other")
+        await other.task
+        assert other.status == 404 and not h.finalized.is_set()
+
+        for _ in range(2):
+            cancel = Connection(h.app, h.key, method="DELETE")
+            await cancel.task
+            assert cancel.status == 204
+        await initial.task
+        assert initial.status == 410
+        row = await _row(h, "cancelled")
+        retry = Connection(h.app, h.key)
+        await retry.task
+    assert row["error"] == "Cancelled by client"
+    assert retry.status == 410 and len(h.calls) == 1
+    assert h.app.active == 0 and h.app.memory_budget.used == 0
+
+
+async def test_disconnect_releases_attachment_before_stalled_write_finishes(harness):
+    h = harness
+    h.scenario.early_head = True
+    writing, interrupted, unblock = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def sink(_message):
+        writing.set()
+        try:
+            await unblock.wait()
+        except asyncio.CancelledError:
+            interrupted.set()
+            await unblock.wait()
+
+    first = Connection(h.app, h.key, sink=sink)
+    try:
+        async with asyncio.timeout(1):
+            await writing.wait()
+            first.input.put_nowait(END)
+            await interrupted.wait()
+            assert not first.task.done()
+            second = Connection(h.app, h.key, method="GET")
+            await second.head.wait()
+            h.release.set()
+            await second.task
+            assert second.status == 200 and second.body == b'{"ok":true}'
+    finally:
+        unblock.set()
+        await first.task
+    assert len(h.calls) == 1
+    assert (await _row(h, "success"))["delivery_state"] == "delivered"
+
+
+async def test_disconnect_between_upload_and_validation_can_resume(harness):
+    h = harness
+    h.scenario.activate_after = asyncio.Event()
+    async with asyncio.timeout(1):
+        first = Connection(h.app, h.key)
+        await h.uploaded.wait()
+        await first.close()
+        pending = Connection(h.app, h.key, method="GET")
+        await pending.task
+        assert pending.status == 409 and b"run_pending" in pending.body
+        h.scenario.activate_after.set()
+        await h.started.wait()
+        h.release.set()
+        second = Connection(h.app, h.key, method="GET")
+        await second.task
+    assert second.status == 200 and second.body == b'{"ok":true}'
+    assert len(h.calls) == 1
+
+
+async def test_zero_grace_cancels_and_still_rejects_duplicate_post(harness):
+    h = harness
+    h.grace[0] = 0
+    async with asyncio.timeout(1):
+        initial = Connection(h.app, h.key)
+        await h.started.wait()
+        duplicate = Connection(h.app, h.key)
+        await duplicate.task
+        assert duplicate.status == 409
+        await initial.close()
+        await h.finalized.wait()
+        retry = Connection(h.app, h.key)
+        await retry.task
+    assert retry.status == 410 and len(h.calls) == 1
+    assert h.app.active == 0 and h.app.memory_budget.used == 0
+
+
 async def test_partial_upload_does_not_make_an_attachable_job(harness):
     h = harness
     post = Connection(
@@ -294,6 +426,28 @@ async def test_send_only_failure_detaches_and_keeps_producer(harness):
     assert replay.status == 200 and replay.body == b'{"ok":true}'
     assert (await _row(h, "success"))["delivery_state"] == "delivered"
     assert len(h.calls) == 1
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+async def test_disabled_deadline_allows_generation_past_old_limit(
+    harness, monkeypatch, keyed
+):
+    h = harness
+    monkeypatch.setattr(config.settings, "request_timeout", 0)
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    async with asyncio.timeout(1):
+        post = Connection(h.app, h.key if keyed else None)
+        await h.started.wait()
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: clock() + 601)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not h.finalized.is_set()
+        h.release.set()
+        async with asyncio.timeout(1):
+            await post.task
+    assert post.status == 200 and post.body == b'{"ok":true}'
 
 
 async def test_original_deadline_applies_while_away(harness, monkeypatch):

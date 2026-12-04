@@ -53,6 +53,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.utils.upstream_dump import (
     UpstreamResponseCapture,
     begin_model_exchange,
+    is_model_rpc,
     run_upstream_capture_io,
     save_upstream_exchange,
     should_save_exchange,
@@ -65,6 +66,7 @@ logger = get_logger("transport")
 # 足以容纳合法的大体积多模态响应，同时防住异常上游/中间层用巨型错误
 # 页按并发数放大内存占用（流式路径的错误样本硬限 64KiB，aread 无界）。
 _MAX_NONSTREAM_BODY_BYTES = 64 * 1024 * 1024
+_AUX_READ_TIMEOUT = 300.0
 
 __all__ = [
     "HTTPStreamTransport",
@@ -330,8 +332,8 @@ def _install_http2_ping_keepalive() -> None:
       改变契约时回退原实现（fail-open），不留半安装状态；
     - 另给 ``_receive_stream_event`` 包一层流级截止：PING ACK 等控制帧
       不再重置业务读超时——否则每 25s 一帧 ACK 会让切片循环反复
-      break/re-enter，deadline 被无限顺延，静默但存活的流要挂到外层
-      请求超时才被杀，300s 读超时形同虚设。
+      break/re-enter，显式配置的读时限会被无限顺延。
+    - 提前关闭的流发送 RST_STREAM(CANCEL)，让上游停止生成并保留同连接其他流。
     """
     global _h2_last_error, _h2_ping_installed
     if _h2_ping_installed:
@@ -339,7 +341,9 @@ def _install_http2_ping_keepalive() -> None:
     try:
         import h2.config
         import h2.connection
+        import h2.errors
         import h2.events
+        import h2.exceptions
         import httpcore  # pyright: ignore[reportUnusedImport]
         from httpcore._async import http2 as hc_http2
     except Exception:
@@ -357,6 +361,7 @@ def _install_http2_ping_keepalive() -> None:
         for method, parameters in (
             (conn_cls._read_incoming_data, ["self", "request"]),
             (conn_cls._receive_stream_event, ["self", "request", "stream_id"]),
+            (conn_cls._response_closed, ["self", "stream_id"]),
         ):
             if list(inspect.signature(method).parameters) != parameters:
                 raise RuntimeError("不支持的 httpcore HTTP/2 钩子签名")
@@ -382,6 +387,7 @@ def _install_http2_ping_keepalive() -> None:
         return
 
     original_receive_stream_event = conn_cls._receive_stream_event
+    original_response_closed = conn_cls._response_closed
 
     async def _receive_stream_event_with_deadline(
         self: object, request: httpcore.Request, stream_id: int
@@ -396,6 +402,45 @@ def _install_http2_ping_keepalive() -> None:
             raise httpcore.ReadTimeout(
                 "Timed out waiting for HTTP/2 response data"
             ) from exc
+
+    async def _response_closed_with_reset(self: object, stream_id: int) -> None:
+        global _h2_last_error
+        write_started = False
+        try:
+            state = self._h2_state  # type: ignore[attr-defined]
+            stream = state.streams.get(stream_id)
+            if stream is None or stream.closed:
+                return
+            with anyio.fail_after(1, shield=True):
+                async with self._write_lock:  # type: ignore[attr-defined]
+                    if (
+                        stream.closed
+                        or getattr(self, "_connection_terminated", None) is not None
+                        or getattr(self, "_connection_error", False)
+                    ):
+                        return
+                    state.reset_stream(
+                        stream_id, error_code=h2.errors.ErrorCodes.CANCEL
+                    )
+                    write_started = True
+                    await self._network_stream.write(state.data_to_send(), 1.0)  # type: ignore[attr-defined]
+        except (
+            h2.exceptions.H2Error,
+            httpcore.NetworkError,
+            httpcore.TimeoutException,
+            TimeoutError,
+        ) as exc:
+            if write_started:
+                write_error = (
+                    exc
+                    if not isinstance(exc, TimeoutError)
+                    else httpcore.WriteTimeout()
+                )
+                self._write_exception = write_error  # type: ignore[attr-defined]
+                self._connection_error = True  # type: ignore[attr-defined]
+            _h2_last_error = f"HTTP/2 流取消失败（{type(exc).__name__}）"
+        finally:
+            await original_response_closed(self, stream_id)
 
     async def _read_incoming_data_with_ping(
         self: object, request: httpcore.Request
@@ -471,6 +516,7 @@ def _install_http2_ping_keepalive() -> None:
 
     conn_cls._read_incoming_data = _read_incoming_data_with_ping  # type: ignore[method-assign]
     conn_cls._receive_stream_event = _receive_stream_event_with_deadline  # type: ignore[method-assign]
+    conn_cls._response_closed = _response_closed_with_reset  # type: ignore[method-assign]
     conn_cls._aistudio_h2_ping_installed = True  # type: ignore[attr-defined]
     _h2_ping_installed = True
 
@@ -812,6 +858,9 @@ def _build_rpc_request(
     body: bytes,
 ) -> httpx.Request:
     request = client.build_request("POST", url, headers=headers, content=body)
+    timeouts = request.extensions.get("timeout")
+    if timeouts is not None and timeouts.get("read") is None and not is_model_rpc(url):
+        timeouts["read"] = _AUX_READ_TIMEOUT
     if not any(name.lower() == "cookie" for name, _ in headers):
         # Pools are shared across accounts. Only explicit request credentials
         # are authoritative; httpx's cookie jar is not an account fallback.
@@ -1241,6 +1290,9 @@ class HTTPStreamTransport:
         max_age = self._PREFLIGHT_FALLBACK_MAX_AGE
         try:
             request = client.build_request("OPTIONS", url, headers=preflight_headers)
+            timeouts = request.extensions.get("timeout")
+            if timeouts is not None and timeouts.get("read") is None:
+                timeouts["read"] = _AUX_READ_TIMEOUT
             # httpx automatically merges its cookie jar/default auth into
             # requests. Browser preflights must always be anonymous.
             request.headers.pop("cookie", None)

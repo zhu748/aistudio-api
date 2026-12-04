@@ -398,10 +398,10 @@ Web 面板在「导入账号」「编辑账号」与「全局代理」处提供*
 | `AISTUDIO_HISTORY_DAYS` / `AISTUDIO_HISTORY_MAX_ROWS` | int | `14` / `100000` | 请求历史保留天数和最大记录数 |
 | `AISTUDIO_MAX_REQUEST_BYTES` | int | `33554432` | 单个模型请求正文上限（字节） |
 | `AISTUDIO_MAX_CONCURRENT_REQUESTS` | int | `50` | 同时处理的模型请求上限，超出时返回 HTTP 429 |
-| `AISTUDIO_REQUEST_TIMEOUT` | int | `600` | 模型请求总超时（秒）；流式响应从请求开始计时 |
+| `AISTUDIO_REQUEST_TIMEOUT` | float | `0` | 模型请求总时限（秒），0 表示禁用 |
 | `AISTUDIO_STREAM_HEARTBEAT_INTERVAL` | float | `15` | 下行保活周期（秒，>0）：SSE 注释心跳；非流式等待超过此周期后发送 JSON 空白 |
 | `AISTUDIO_STREAM_SEND_TIMEOUT` | float | `30` | 单次下行写入超时（秒，>0），限制慢客户端占用 |
-| `AISTUDIO_UPSTREAM_READ_TIMEOUT` | float | `300` | 上游连续无数据读取超时（秒，>0），不替代整请求总超时 |
+| `AISTUDIO_UPSTREAM_READ_TIMEOUT` | float | `0` | 上游连续无数据读取超时（秒），0 表示禁用生成读超时；辅助 RPC 和预检仍有读取超时 |
 | `AISTUDIO_NONSTREAM_KEEPALIVE` | bool | `true` | 默认开启非流式保活；开始保活后 HTTP 200 已发送，迟到的失败以 JSON 错误体返回 |
 | `AISTUDIO_KEEPALIVE_URL` | string | `""` | 出站保活目标 URL：定期 GET（默认 60s 一次，间隔用 `AISTUDIO_KEEPALIVE_INTERVAL` 调整，下限 5s），防 Render / HuggingFace Space 等免费平台冻结闲置实例，填自己的 `https://域名/healthz` 即可自我唤醒；留空不启动。直连出站不走代理、失败仅记日志 |
 | `AISTUDIO_KEEPALIVE_ALLOW_PRIVATE` | bool | `false` | 允许私网/环回保活目标（默认拒绝，防内网探测）；仅内网监控等场景显式开启 |
@@ -437,6 +437,8 @@ Web 面板在「导入账号」「编辑账号」与「全局代理」处提供*
 ### 断线后保留生成
 
 在「设置 → 传输与保活 → 断线后保留生成」调整 `network.disconnect_grace_seconds`。取值为 0–120 的整数，省略时为 30 秒，0 表示立即取消。保存只影响之后新接纳、显式携带续接键的生成；普通请求断线后仍取消。宽限期不重置请求总时限，不是出站保活或 SSE 心跳间隔。
+
+用原续接键发起 `GET /v1/request-resume?after=N` 即可接回同一次生成。旧连接未被网关识别为断开时，可追加 `&replace=1` 替换它。主动停止时发起 `DELETE /v1/request-resume`，并使用原续接键和原认证凭据。
 
 恢复原生成需要支持服务端续接协议的客户端回到同一进程；不要指望标准 SDK 重新发送普通 POST 会自动续接。源码或带有更新管理面板的镜像可用此控件；保留同一个配置文件或持久卷才能跨重启保留设置。服务重启不会保留生成本身。
 
@@ -783,7 +785,7 @@ if response.function_calls:
 - **请求历史 (Requests)**：展示执行中的调用及每次调用的最终记录；支持失败、慢请求、有重试等筛选。详情包含请求与实际思考配置、首包/首次思考/首段回复/总耗时、各类 Token、时间线、上游尝试和关联日志，并支持脱敏正文查看、详情链接及 JSON 导出。
 - **代理诊断 (Proxies)**：显示全局/账号级代理生效来源，可测试当前或草稿代理到 Google、AI Studio 与出口 IP；可在线更新全局代理。请求历史只显示脱敏代理地址。
 - **历史日志**：JSONL 后台线程轮转写入 `data/logs/`，最多约 30 MiB，按请求 ID、级别和关键字查询，并保留实时日志页面。
-- **服务保护**：请求正文默认限制 32 MiB、最大并发 50、总超时 600 秒。阈值均可通过环境变量调整。
+- **服务保护**：请求正文默认限制 32 MiB、最大并发 50。阈值可通过环境变量调整。
 - **长请求保活**：思考、工具调用和抗截断缓冲生成默认持续保活，覆盖 OpenAI Chat / Responses、Claude 和 Gemini 的流式与非流式生成接口。Render + Cloudflare + 酒馆部署的配置、超时边界和排查步骤见 [长请求与断流处理](docs/STREAMING_RELIABILITY.md)。
 - **系统设置 (Settings)**：在线编辑 `config.yaml`（支持配置 profiles 与 models 默认规则），保存后服务端即时热重载。
 - **访问鉴权**：管理 API 与控制台受管理密码或有效 API Key 保护。未配置凭据时服务会生成随机管理密码；如仅在可信内网开放，可显式设置 `AISTUDIO_ALLOW_NO_AUTH=1`。

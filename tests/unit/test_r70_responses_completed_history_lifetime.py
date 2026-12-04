@@ -260,7 +260,7 @@ async def test_other_exits_keep_recovery_until_final_cleanup(monkeypatch, cut, r
     monkeypatch.setattr(middleware.RequestMiddleware, "_persist", inspect_persist)
     if cut.startswith("deadline-"):
         # The in-process sends don't suspend; expire at the deliberate wait.
-        monkeypatch.setattr(settings, "request_timeout", 0)
+        monkeypatch.setattr(settings, "request_timeout", 0.01)
     async with asyncio.timeout(5):
         with pytest.raises(raises) if raises else nullcontext():
             await middleware.RequestMiddleware(inner)(

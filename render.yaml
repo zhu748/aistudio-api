@@ -55,9 +55,9 @@ services:
       - key: AISTUDIO_NONSTREAM_KEEPALIVE
         value: "1"
       - key: AISTUDIO_UPSTREAM_READ_TIMEOUT
-        value: "300"
+        value: "0"
       - key: AISTUDIO_REQUEST_TIMEOUT
-        value: "600"
+        value: "0"
       # 关闭上游成功快照（面板改不持久：重启即被 defaults 覆盖回 10）。
       # 长会话每轮请求体 MB 级，快照线程整体解析+序列化会放大 3～4 倍正文。
       # 需要抓错误现场时不受影响：失败快照不受此开关限制。
