@@ -1014,15 +1014,43 @@ class GlobalProxyRequest(BaseModel):
     proxy_url: str = ""
 
 
+_pending_proxy_update: asyncio.Task[None] | None = None
+
+
+def _finish_proxy_update(task: asyncio.Task[None]) -> None:
+    global _pending_proxy_update
+    if _pending_proxy_update is task:
+        _pending_proxy_update = None
+    if not task.cancelled():
+        # 客户端离开后仍须取回结果；在线请求仍从 await 正常得到原异常。
+        task.exception()
+
+
 @protected_router.put("/api/proxies/global")
 async def update_global_proxy(req: GlobalProxyRequest) -> dict[str, object]:
     """更新全局出站代理（写 config.yaml + 当前进程即时生效）。"""
     from aistudio_api.infrastructure.account.cookie_parser import normalize_proxy_url
 
+    global _pending_proxy_update
     proxy = normalize_proxy_url(req.proxy_url) if req.proxy_url.strip() else None
     if req.proxy_url.strip() and proxy is None:
         raise HTTPException(400, "代理地址无效")
 
+    # 仅串行本服务循环的代理写入，不把异步 session/守护进程操作纳入 YAML
+    # 文件锁。排队时可取消；一旦开始，客户端离开也不能让后一次写入越过它。
+    while (pending := _pending_proxy_update) is not None and not pending.done():
+        await asyncio.wait((pending,))
+    update = _pending_proxy_update = asyncio.create_task(_save_global_proxy(proxy))
+    update.add_done_callback(_finish_proxy_update)
+    await asyncio.shield(update)
+    return {
+        "ok": True,
+        "global_proxy": redact_text(proxy or ""),
+        "note": "当前进程立即生效；重启时环境变量代理配置优先。",
+    }
+
+
+async def _save_global_proxy(proxy: str | None) -> None:
     def save(parsed: dict[str, object]) -> None:
         network = parsed.get("network")
         if not isinstance(network, dict):
@@ -1045,8 +1073,3 @@ async def update_global_proxy(req: GlobalProxyRequest) -> dict[str, object]:
         await asyncio.to_thread(
             restart_signer_daemon_if_managed, default_proxy=proxy or ""
         )
-    return {
-        "ok": True,
-        "global_proxy": redact_text(proxy or ""),
-        "note": "当前进程立即生效；重启时环境变量代理配置优先。",
-    }
