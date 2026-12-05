@@ -10,7 +10,14 @@ type SelectedFile = Pick<File, 'name' | 'size'> & (
 function previewCount(content: string): number | null {
   try {
     const parsed = JSON.parse(content)
-    if (Array.isArray(parsed)) return parsed.length
+    if (Array.isArray(parsed)) {
+      const isCookie = (row: unknown) => row !== null && typeof row === 'object'
+        && !('cookies' in row) && 'name' in row && typeof row.name === 'string'
+        && 'value' in row && typeof row.value === 'string'
+      if (parsed.length && parsed.every(isCookie)) return 1
+      // An ambiguous mix isn't a reliable account-count preview. Submit the original file.
+      return parsed.some(isCookie) ? null : parsed.length
+    }
     if (Array.isArray(parsed.cookies)) return 1
     const list = parsed.accounts || parsed.profiles || []
     return Array.isArray(list) ? list.length : 1

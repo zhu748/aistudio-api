@@ -513,3 +513,115 @@ async def test_framed_pasted_account_bundle_keeps_batch_dispatch(panel, prefix):
         _ALPHA["email"],
         _BRAVO["email"],
     }
+
+
+async def _submit_raw_file(panel, form, data, prefix=""):
+    text = prefix + json.dumps(data, ensure_ascii=False)
+    if form == "content":
+        payload = {"content": text}
+    else:
+        path = panel.directory.parent / "browser.json"
+        path.write_text(text, encoding="utf-8")
+        payload = {"file_path": str(path)}
+    return await panel.client.post("/api/accounts/import-bundle", json=payload)
+
+
+@pytest.mark.parametrize("form", ["content", "file_path"])
+@pytest.mark.parametrize("count", [1, 2, 4])
+@pytest.mark.parametrize("prefix", ["", "\ufeff"])
+async def test_plain_cookie_file_is_one_account_without_discovery(
+    panel, form, count, prefix
+):
+    before = await panel.submit("accounts", [_ALPHA])
+    old_id = before.json()["accounts"][0]["id"]
+    old_files = _files(panel.directory / old_id)
+    panel.rotator.reset_mock()
+    panel.session.reset_mock()
+    rows = [
+        {"name": f"color{i}", "value": f"blå={i};濃", "domain": ".example.invalid"}
+        for i in range(count)
+    ]
+    # A browser row's extra fields are never account metadata or a proxy.
+    rows[0].update(email=_ALPHA["email"], tier="Pro", proxy_url="not-an-address")
+    response = await _submit_raw_file(panel, form, rows, prefix)
+    assert response.status_code == 200 and response.json()["imported_count"] == 1
+    (account,) = response.json()["accounts"]
+    assert account["id"] != old_id and account["auth_user"] == "0"
+    assert account["email"] is None and account["tier"] == "Free"
+    assert not account["proxy_url"] and panel.service.get_active_account().id == old_id
+    assert _files(panel.directory / old_id) == old_files
+    auth = panel.directory / account["id"] / "auth.json"
+    assert json.loads(auth.read_bytes())["cookies"] == [
+        {"name": r["name"], "value": r["value"]} for r in rows
+    ]
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()
+    assert panel.rotator.mock_calls == [
+        call.add_account(account["id"]),
+        call.clear_cooldown(account["id"]),
+    ]
+    assert not panel.session.mock_calls
+
+
+@pytest.mark.parametrize("form", ["content", "file_path"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [],
+        [{"name": "shade", "value": "", "path": "/x=y"}],
+        [{"name": "_ga", "value": "tracking"}, {"name": "NID", "value": "unused"}],
+        [{"name": "shade", "value": {"bad": "x=y"}}],
+        [{"name": "shade", "value": "blue"}, None],
+        {"profiles": [{"name": "shade", "value": "not-an-account"}]},
+    ],
+)
+async def test_no_usable_cookie_file_cannot_write_or_probe(panel, form, data):
+    assert (await panel.submit("accounts", [_ALPHA])).status_code == 200
+    before = _files(panel.directory)
+    panel.rotator.reset_mock()
+    panel.session.reset_mock()
+    response = await _submit_raw_file(panel, form, data)
+    assert response.status_code == 400
+    assert _files(panel.directory) == before
+    assert not panel.rotator.mock_calls and not panel.session.mock_calls
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()
+
+
+@pytest.mark.parametrize("form", ["content", "file_path"])
+async def test_cookie_and_account_mixture_keeps_existing_account_bundle_contract(
+    panel, form
+):
+    rows = [
+        {"name": "plain", "value": "unused"},
+        {"name": "Discover this account", "cookies": "shade=blue"},
+    ]
+    response = await _submit_raw_file(panel, form, rows)
+    assert response.status_code == 200 and response.json()["imported_count"] == 1
+    (account,) = response.json()["accounts"]
+    assert (
+        account["email"] == "discovered@example.invalid" and account["tier"] == "Plus"
+    )
+    assert json.loads((panel.directory / account["id"] / "auth.json").read_bytes()) == {
+        "cookies": [{"name": "shade", "value": "blue"}]
+    }
+    panel.email.assert_awaited_once_with(
+        {"shade": "blue"}, auth_user="0", proxy_url=None
+    )
+    panel.tier.assert_awaited_once_with(
+        {"shade": "blue"}, auth_user="0", proxy_url=None
+    )
+
+
+@pytest.mark.parametrize("form", ["content", "file_path"])
+@pytest.mark.parametrize(
+    "rows", [[_ALPHA], [{"name": "shade", "value": "blue"}, _ALPHA]]
+)
+async def test_bom_does_not_expand_raw_account_bundle_discovery(panel, form, rows):
+    before = _files(panel.directory)
+    response = await _submit_raw_file(panel, form, rows, "\ufeff")
+    assert response.status_code == 400
+    assert _files(panel.directory) == before
+    assert not panel.rotator.mock_calls and not panel.session.mock_calls
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()

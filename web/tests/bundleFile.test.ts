@@ -109,3 +109,25 @@ test('nonempty content, including invalid JSON, reaches the server alone; previe
     expect(d.selectedFile.value).toMatchObject({ status: 'ready', count })
   }
 })
+
+test('browser Cookie exports preview as one account, retaining the original upload and draft ownership', () => {
+  const d = useBundleFile()
+  for (const n of [1, 2, 4]) {
+    const rows = Array.from({ length: n }, (_, i) => ({ name: `cookie${i}`, value: `blå=${i};濃`, domain: '.example.invalid' }))
+    const raw = JSON.stringify(rows, null, 2)
+    d.selectFile(file('cookies.json'))
+    readers.at(-1)!.load(raw)
+    expect(d.selectedFile.value).toMatchObject({ status: 'ready', count: 1 })
+    expect(d.filePayload.value).toEqual({ content: raw })
+  }
+  const cookie = { name: 'one', value: 'blue' }, account = { name: 'Two', cookies: 'shade=grey' }
+  for (const [data, count] of [
+    [[account, account], 2], [{ profiles: [account, account] }, 2], [[], 0],
+    [[cookie, account], null], [[account, cookie], null], [[cookie, { name: 'incomplete' }], null],
+  ] as const) {
+    d.selectFile(file('next.json'))
+    readers.at(-1)!.load(JSON.stringify(data))
+    expect(d.selectedFile.value).toMatchObject({ status: 'ready', count })
+    expect(d.filePayload.value).toEqual({ content: JSON.stringify(data) })
+  }
+})

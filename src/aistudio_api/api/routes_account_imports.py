@@ -44,7 +44,7 @@ _EXPORT_TIERS = {"TIER0": "Free", "TIER1": "Pro", "TIER2": "Ultra"}
 _COOKIE_PREFIX = re.compile(r"^[\s\ufeff]*(?:cookie:[\s\ufeff]*)*", re.IGNORECASE)
 
 
-def _read_bundle_file(file_path: str) -> object:
+def _read_bundle_file(file_path: str) -> tuple[object, str | None]:
     """Read at most the configured bytes from an allowed JSON file."""
     project_root = Path(__file__).resolve().parents[3]
     allowed_roots = [(Path.cwd() / "data").resolve(), (project_root / "data").resolve()]
@@ -69,7 +69,7 @@ def _read_bundle_file(file_path: str) -> object:
             raw = source.read(limit + 1)
         if len(raw) > limit:
             raise HTTPException(413, "本地导入文件超过大小上限")
-        return json.loads(raw.decode("utf-8"))
+        return _decode_file_input(raw.decode("utf-8"))
     except (OSError, ValueError, RecursionError) as exc:
         logger.warning("导入文件读取/解析失败: %s", type(exc).__name__)
         raise HTTPException(400, "读取或解析导入文件失败") from exc
@@ -160,6 +160,39 @@ def _checked_cookie_text(text: str, *, single_paste: bool = False) -> str:
             else ""
         )
     raise HTTPException(400, "账号条目的 Cookie JSON 格式无效")
+
+
+def _file_cookie_array(data: object, content: str) -> str | None:
+    """A plain browser export is one account, not a list of account profiles."""
+    if not (
+        isinstance(data, list)
+        and data
+        and all(
+            isinstance(row, dict)
+            and "cookies" not in row
+            and isinstance(row.get("name"), str)
+            and isinstance(row.get("value"), str)
+            for row in data
+        )
+    ):
+        return None
+    # With no usable pair, never let '=' in ancillary browser metadata become KV.
+    if not any(row["name"].strip() and row["value"].strip() for row in data):
+        return ""
+    return content
+
+
+def _decode_file_input(text: str) -> tuple[object, str | None]:
+    # Browser file selection strips a UTF-8 BOM. Give plain Cookie arrays the
+    # same behavior on both raw routes, without enabling new probed bundles.
+    if text.startswith("\ufeff"):
+        source = text[1:]
+        with contextlib.suppress(ValueError, RecursionError):
+            cookie_array = _file_cookie_array(json.loads(source), source)
+            if cookie_array is not None:
+                return None, cookie_array
+    data = json.loads(text)
+    return data, _file_cookie_array(data, text)
 
 
 def _bundle_items(data: object) -> list[dict[str, object]]:
@@ -521,6 +554,7 @@ async def import_bundle(
     )
 
     items_to_import: list[dict[str, object]] = []
+    cookie_array: str | None = None
 
     if req.accounts:
         for a in req.accounts:
@@ -534,26 +568,27 @@ async def import_bundle(
                     "proxy_url": a.proxy_url,
                 }
             )
-    elif req.content:
-        try:
-            raw_data = json.loads(req.content)
-        except Exception as e:
-            raise HTTPException(
-                status_code=400, detail=f"JSON 内容解析失败: {e}"
-            ) from e
-        items_to_import = _bundle_items(raw_data)
-    elif req.file_path:
-        data = await anyio.to_thread.run_sync(
-            _read_bundle_file, req.file_path, limiter=_bundle_file_reader
-        )
-        items_to_import = _bundle_items(data)
     else:
-        raise HTTPException(
-            status_code=400,
-            detail="请提供 accounts 列表、content JSON 文本或 file_path 本地文件路径",
-        )
+        if req.content:
+            try:
+                raw_data, cookie_array = _decode_file_input(req.content)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=400, detail=f"JSON 内容解析失败: {e}"
+                ) from e
+        elif req.file_path:
+            raw_data, cookie_array = await anyio.to_thread.run_sync(
+                _read_bundle_file, req.file_path, limiter=_bundle_file_reader
+            )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="请提供 accounts 列表、content JSON 文本或 file_path 本地文件路径",
+            )
+        if cookie_array is None:
+            items_to_import = _bundle_items(raw_data)
 
-    if not items_to_import:
+    if not items_to_import and cookie_array is None:
         raise HTTPException(
             status_code=400, detail="未解析到任何包含有效 cookies 的账号条目"
         )
@@ -563,6 +598,8 @@ async def import_bundle(
     # get_active_account 也可能修复并写回 active。先校验整批的代理和结构化输入；
     # 只保留原始文本，不同时展开所有账号的 Cookie。
     prepared: list[tuple[int, dict[str, object], str | None, str]] = []
+    if cookie_array is not None:
+        prepared.append((0, {}, None, cookie_array))
     for idx, item in enumerate(items_to_import):
         text = _bundle_cookie_field(item)
         if not text:
@@ -585,6 +622,8 @@ async def import_bundle(
     for idx, item, effective_proxy, cookie_text in prepared:
         storage_state = parse_cookie_string(cookie_text)
         if not storage_state.get("cookies"):
+            if cookie_array is not None:
+                raise HTTPException(400, "未解析到有效 cookie")
             continue
         if not imported_accounts:
             had_active_account = account_service.get_active_account() is not None
@@ -593,7 +632,8 @@ async def import_bundle(
         acc_email = str(item["email"]) if item.get("email") else None
         acc_auth_user = str(item.get("auth_user") or "0")
         acc_tier = str(item.get("tier") or "")
-        if not acc_email or not acc_tier:
+        # A plain Cookie file has no account metadata or discovery opt-in.
+        if cookie_array is None and (not acc_email or not acc_tier):
             raw_cookies_list = storage_state.get("cookies")
             if isinstance(raw_cookies_list, list):
                 cookie_dict = {

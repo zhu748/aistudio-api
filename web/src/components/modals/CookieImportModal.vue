@@ -234,7 +234,7 @@ async function handleSubmit() {
                 点击选择凭据包文件 (.json)
               </p>
               <p class="text-[11px] text-slate-400 mt-0.5">
-                支持批量账号凭据包 (.json) 或 Cookie JSON 数组文件
+                支持批量账号凭据包 (.json) 或 Cookie JSON 数组。普通数组只导入一个账号，不自动探测邮箱、等级或其他登录身份。
               </p>
             </div>
           </div>
