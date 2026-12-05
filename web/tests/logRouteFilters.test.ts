@@ -86,3 +86,22 @@ test('archive preserves a manual search on unrelated scope but an explicitly add
   expect(read.mock.calls[0]![0].get('search')).toBe('local'); props.linkedSearchRevision++; await nextTick()
   expect(d.search.value).toBe(''); expect(read.mock.calls[1]![0].get('search')).toBe('')
 })
+
+test('only paging and retries reuse sent filters; delayed scope queries and row filters still sample the form', async () => {
+  const { props, d, read } = panel(); jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  const sent = () => Object.fromEntries(read.mock.calls.at(-1)![0])
+  props.model = ' B '; await nextTick()
+  d.search.value = 'first'; d.level.value = 'WARNING'
+  jest.advanceTimersByTime(300); await nextTick()
+  expect(sent()).toEqual({ page: '1', search: 'first', level: 'WARNING', model: 'B', category: 'model', request_id: '', account_id: '' })
+  d.search.value = 'draft'; d.level.value = 'ERROR'
+  await d.turn(1)
+  expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
+  await d.load()
+  expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
+  expect([d.search.value, d.level.value]).toEqual(['draft', 'ERROR'])
+  d.filterByFp('abc01234'); await nextTick()
+  expect(sent()).toMatchObject({ page: '1', search: 'abc01234', level: 'ERROR' })
+  d.level.value = 'DEBUG'; props.initialSearch = 'linked'; props.linkedSearchRevision++; await nextTick()
+  expect(sent()).toMatchObject({ page: '1', search: 'linked', level: 'DEBUG' })
+})

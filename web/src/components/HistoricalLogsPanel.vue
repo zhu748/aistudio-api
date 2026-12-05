@@ -16,20 +16,26 @@ const props = defineProps<{
 }>()
 const search = ref(props.initialSearch || '')
 const level = ref('INFO')
-const { displayed, loading, error, load, turn, clear, invalidate } = useArchivePager((page) =>
-  operationsApi.logs(new URLSearchParams({
-    page: String(page),
+function archiveFilters() {
+  return {
     search: search.value,
     request_id: props.requestId.trim(),
     category: props.category,
     model: props.model.trim(),
     account_id: props.accountId.trim(),
     level: level.value,
-  })),
+  }
+}
+const { displayed, loading, error, load, turn, clear, invalidate } = useArchivePager(
+  archiveFilters(),
+  (page, filters) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters })),
 )
+function submitDraft() {
+  return load(1, archiveFilters())
+}
 function filterByFp(fp: string) {
   search.value = fp
-  void load(1)
+  void submitDraft()
 }
 usePageRefresh(load)
 let scopePending = false
@@ -39,7 +45,7 @@ watch(
   ([text, linked, ...scope], [oldText, oldLinked, ...previous], onCleanup) => {
     // Archive search can be an unsubmitted local draft. Unrelated URL fields don't own it.
     if (text !== oldText || linked !== oldLinked) search.value = text ?? ''
-    clear()
+    clear(archiveFilters())
     if (!scopePending && scope.every((value, i) => value === previous[i])) {
       void load(1)
       return
@@ -47,7 +53,7 @@ watch(
     scopePending = true
     const timer = setTimeout(() => {
       scopePending = false
-      void load(1)
+      void submitDraft()
     }, 300)
     onCleanup(() => clearTimeout(timer))
   },
@@ -60,7 +66,7 @@ onUnmounted(invalidate)
   <div class="space-y-3">
     <form
       class="flex flex-wrap gap-2 bg-white border border-slate-200 rounded-xl p-4"
-      @submit.prevent="load(1)"
+      @submit.prevent="submitDraft"
     >
       <input
         v-model="search"

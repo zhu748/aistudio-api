@@ -3,11 +3,12 @@ import type { Page } from '../src/api/operations.ts'
 import type { LogEntry } from '../src/types'
 import { useArchivePager } from '../src/components/logs/useArchivePager.ts'
 
+const initial = { search: '', level: 'INFO', model: 'model-A' }
 function fixture() {
-  const calls: { page: number; ok: (total?: number) => void; fail: () => void }[] = []
-  const pager = useArchivePager((page) => new Promise<Page<LogEntry>>((resolve, reject) => {
+  const calls: { page: number; filters: typeof initial; ok: (total?: number) => void; fail: () => void }[] = []
+  const pager = useArchivePager(initial, (page, filters) => new Promise<Page<LogEntry>>((resolve, reject) => {
     calls.push({
-      page,
+      page, filters,
       ok(total = 237) {
         const offset = (page - 1) * 100
         const items = Array.from({ length: Math.max(0, Math.min(100, total - offset)) }, (_, i) => {
@@ -19,9 +20,9 @@ function fixture() {
       fail: () => reject(new Error('archive unavailable')),
     })
   }))
-  function request(page: number) {
+  function request(page: number, filters = initial) {
     const next = calls.shift()
-    expect(next?.page).toBe(page)
+    expect([next?.page, next?.filters]).toEqual([page, filters])
     return next!
   }
   async function show(page: number) {
@@ -87,20 +88,41 @@ test('replacing a filter clears its page metadata and prevents late rows or erro
   expect(await failed).toBe(false)
   const old = pager.turn(1)
   const stale = request(3)
-  pager.clear()
+  const nextScope = { ...initial, model: 'model-B' }
+  pager.clear(nextScope)
   expect(pager.displayed.value).toEqual({ page: 1, total: 0, items: [] })
   expect([pager.error.value, pager.loading.value]).toEqual(['', false])
   const retry = pager.load()
-  request(1).ok(1)
+  request(1, nextScope).ok(1)
   expect(await retry).toBe(true)
   stale.fail()
   expect(await old).toBe(false)
   expect(pager.error.value).toBe('')
   const current = pager.displayed.value
   const abandoned = pager.load()
-  const late = request(1)
+  const late = request(1, nextScope)
   pager.invalidate()
   late.ok(237)
   expect(await abandoned).toBe(false)
   expect(pager.displayed.value).toBe(current)
+})
+
+test('failed new query: refresh retries its filters, arrows still belong to the displayed rows', async () => {
+  const { pager, request, show } = fixture()
+  await show(2)
+  const previous = pager.displayed.value
+  const filters = { ...initial, search: 'amber', level: 'WARNING' }
+  const query = pager.load(1, filters)
+  request(1, filters).fail()
+  expect(await query).toBe(false)
+  const refresh = pager.load()
+  request(1, filters).fail()
+  expect(await refresh).toBe(false)
+  expect(pager.displayed.value).toBe(previous)
+  const turn = pager.turn(1)
+  request(3).ok()
+  expect(await turn).toBe(true)
+  const retry = pager.load()
+  request(3).ok()
+  expect(await retry).toBe(true)
 })

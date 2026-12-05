@@ -6,21 +6,25 @@ import { errorMessage } from '@/utils/errors.ts'
 
 const emptyPage = () => ({ page: 1, total: 0, items: [] as LogEntry[] })
 
-export function useArchivePager(readPage: (page: number) => Promise<Page<LogEntry>>) {
+export function useArchivePager<Filters>(
+  initial: Filters, readPage: (page: number, filters: Filters) => Promise<Page<LogEntry>>,
+) {
   const displayed = ref(emptyPage())
   const loading = ref(false)
   const error = ref('')
   const latest = useLatest()
-  // 刷新重试最近一次提交的页；前后翻页以实际显示的结果为准。
-  let submittedPage = 1
+  // 刷新属于最近提交的完整目标；前后翻页属于实际显示的结果，即使新查询失败。
+  let submitted = { page: 1, filters: initial }
+  let displayedFilters = initial
 
-  async function load(page = submittedPage) {
+  async function load(page = submitted.page, filters = submitted.filters) {
     const isLatest = latest.begin()
-    submittedPage = page
+    submitted = { page, filters }
     loading.value = true
     try {
-      const result = await readPage(page)
+      const result = await readPage(page, filters)
       if (!isLatest()) return false
+      displayedFilters = filters
       displayed.value = result
       error.value = ''
       return true
@@ -33,15 +37,16 @@ export function useArchivePager(readPage: (page: number) => Promise<Page<LogEntr
   }
 
   function turn(delta: -1 | 1) {
-    return load(displayed.value.page + delta)
+    return load(displayed.value.page + delta, displayedFilters)
   }
 
-  function clear() {
+  function clear(filters: Filters) {
     latest.invalidate()
+    submitted = { page: 1, filters }
+    displayedFilters = filters
     displayed.value = emptyPage()
     loading.value = false
     error.value = ''
-    submittedPage = 1
   }
 
   return { displayed, loading, error, load, turn, clear, invalidate: latest.invalidate }
