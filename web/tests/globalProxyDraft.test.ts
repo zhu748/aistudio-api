@@ -5,6 +5,7 @@ import { createRenderer, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { operationsApi } from '../src/api/operations.ts'
 import { useToastStore } from '../src/stores/toast.ts'
+import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 
 // Mount the real page; stub the field boundary so raw controls and the composed model can vary independently.
 plugin({ name: 'proxy-page-setup-test', setup(build) {
@@ -29,6 +30,7 @@ async function form() {
   class Host {
     constructor(readonly tag: string) {}
     parent: Host | null = null
+    text = ''
     props: Record<string, unknown> = {}
     fire(name: string, value: unknown): unknown {
       const handler = this.props[name]
@@ -42,7 +44,8 @@ async function form() {
     createElement(tag) { const el = new Host(tag); nodes.push(el); return el },
     insert(child, parent) { child.parent = parent }, patchProp(el, key, _, value) { el.props[key] = value },
     parentNode: node => node.parent, nextSibling: () => null,
-    createText: () => new Host(''), createComment: () => new Host(''), remove() {}, setText() {}, setElementText() {},
+    createText: () => new Host(''), createComment: () => new Host(''), remove(node) { node.parent = null },
+    setText(node, text) { node.text = text }, setElementText(node, text) { node.text = text },
   })
   const read = spyOn(operationsApi, 'proxies').mockResolvedValue(status)
   const app = renderer.createApp(Page)
@@ -56,8 +59,12 @@ async function form() {
     form.fire('onInput', { target: input }); form.fire('onChange', { target: select })
     field.fire('onUpdate:modelValue', composed); await nextTick()
   }
+  const refresh = nodes.find(n => n.tag === 'button' && 'loading' in n.props)!
+  const displayed = nodes.find(n => n.tag === 'code')!
   await edit(a)
   return { read, edit, model: () => field.props.modelValue, saving: () => button.props.loading,
+    localRefresh: () => refresh.fire('onClick', {}), busy: () => refresh.props.loading,
+    displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
     submit: () => form.fire('onSubmit', { currentTarget: form, preventDefault() {} }),
   }
 }
@@ -98,4 +105,66 @@ test.each([false, true])('failed write leaves the current draft and skips the re
   expect([ui.model(), ui.saving()]).toEqual([changed ? b : a, false])
   expect(ui.read).not.toHaveBeenCalled()
   expect(useToastStore().toasts.map(t => [t.type, t.message])).toEqual([['error', 'save rejected']])
+})
+
+for (const oldFirst of [true, false]) {
+  for (const oldOK of [true, false]) {
+    for (const nextOK of [true, false]) {
+      for (const topbarFirst of [true, false]) {
+        test(`status overlap: oldFirst=${oldFirst}, oldOK=${oldOK}, nextOK=${nextOK}, topbarFirst=${topbarFirst}`, async () => {
+          const ui = await form()
+          await ui.edit(b)
+          const put = spyOn(operationsApi, 'saveProxy')
+          const old = Promise.withResolvers<typeof status>()
+          const next = Promise.withResolvers<typeof status>()
+          ui.read.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise)
+          const oldRead = topbarFirst ? refreshCurrentPage() : ui.localRefresh()
+          const nextRead = topbarFirst ? ui.localRefresh() : refreshCurrentPage()
+          const finishOld = () => oldOK ? old.resolve({ ...status, global_proxy: 'http://old.invalid' })
+            : old.reject(new Error('older status failed'))
+          const finishNext = () => nextOK ? next.resolve({ ...status, global_proxy: '' })
+            : next.reject(new Error('current status failed'))
+          if (oldFirst) {
+            finishOld()
+            expect(await oldRead).toBe(refreshSuperseded)
+            await nextTick()
+            expect([ui.busy(), ui.displayed(), ui.alert()]).toEqual([true, a, undefined])
+            finishNext()
+            expect(await nextRead).toBe(nextOK)
+          } else {
+            finishNext()
+            expect(await nextRead).toBe(nextOK)
+            finishOld()
+            expect(await oldRead).toBe(refreshSuperseded)
+          }
+          await nextTick()
+          expect([ui.busy(), ui.displayed(), ui.alert(), ui.model()]).toEqual([
+            false, nextOK ? '直连' : a, nextOK ? undefined : 'current status failed', b,
+          ])
+          expect(ui.read).toHaveBeenCalledTimes(2)
+          expect(put).not.toHaveBeenCalled()
+        })
+      }
+    }
+  }
+}
+
+test('read after save supersedes an older Topbar refresh without writing a new draft', async () => {
+  const ui = await form()
+  const old = Promise.withResolvers<typeof status>()
+  const latest = Promise.withResolvers<typeof status>()
+  const ack = Promise.withResolvers<{ note: string }>()
+  const put = spyOn(operationsApi, 'saveProxy').mockReturnValue(ack.promise)
+  ui.read.mockReturnValueOnce(old.promise).mockReturnValueOnce(latest.promise)
+  const refreshing = refreshCurrentPage()
+  const saving = ui.submit()
+  await ui.edit(b, 'https')
+  ack.resolve({ note: 'saved' }); await ack.promise; await nextTick()
+  old.resolve({ ...status, global_proxy: 'http://old.invalid' })
+  expect(await refreshing).toBe(refreshSuperseded)
+  await nextTick()
+  expect([ui.busy(), ui.saving(), ui.displayed(), ui.model()]).toEqual([true, true, a, b])
+  latest.resolve(status); await saving; await nextTick()
+  expect([ui.busy(), ui.saving(), ui.displayed(), ui.model()]).toEqual([false, false, a, b])
+  expect(put.mock.calls).toEqual([[a]])
 })

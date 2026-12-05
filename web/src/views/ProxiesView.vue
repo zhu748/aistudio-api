@@ -5,7 +5,8 @@ import { operationsApi, type ProxyStatus, type ProxyCheck, type ProxyAccount } f
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { useLatest } from '@/composables/useLatest.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 const toast = useToastStore()
@@ -66,17 +67,23 @@ function groupSourceLabel(group: ExitGroup) {
   return [...group.sources].map(sourceLabel).join(' + ')
 }
 
-async function load() {
+const reads = useLatest()
+
+async function load(): Promise<boolean | typeof refreshSuperseded> {
+  const current = reads.begin()
   loading.value = true
   try {
-    status.value = await operationsApi.proxies()
+    const next = await operationsApi.proxies()
+    if (!current()) return refreshSuperseded
+    status.value = next
     error.value = ''
     return true
   } catch (err) {
+    if (!current()) return refreshSuperseded
     error.value = errorMessage(err, '加载失败')
     return false
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
