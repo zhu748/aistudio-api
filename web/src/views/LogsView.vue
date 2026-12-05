@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, ArrowDownToLine, Radio, Pause } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { systemApi } from '@/api/system.ts'
@@ -39,7 +39,9 @@ const requestFilter = linkedFilter('request_id')
 const modelFilter = linkedFilter('model')
 const accountFilter = linkedFilter('account_id')
 const historical = ref(false)
-const entries = ref<LogEntry[]>([])
+// Position only exists on the opt-in live stream, never on disk or in search text.
+type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number }
+const entries = ref<LiveEntry[]>([])
 const total = ref(0)
 const capacity = ref(0)
 const loadError = ref('')
@@ -154,10 +156,31 @@ interface StreamStats {
   total?: number
   size?: number
   capacity?: number
+  ring_id?: string
+  ring_seq?: number
 }
 
-function applyStats(data: StreamStats | null) {
+const clearedThrough = new Map<string, number>()
+let statsRing: string | undefined
+let statsSeq = -1
+let disposed = false
+onUnmounted(() => { disposed = true })
+
+function survivesClear(row: { ring_id?: string; ring_seq?: number }) {
+  return row.ring_id === undefined || row.ring_seq === undefined
+    || row.ring_seq > (clearedThrough.get(row.ring_id) ?? -1)
+}
+
+function applyStats(data: StreamStats | null, ring: string | undefined) {
   if (!data) return
+  if (statsRing !== ring) {
+    statsRing = ring
+    statsSeq = -1
+  }
+  const position = data.ring_seq
+  if (ring !== undefined && position !== undefined
+    && (position < (clearedThrough.get(ring) ?? -1) || position < statsSeq)) return
+  statsSeq = position ?? -1
   if (typeof data.total === 'number') total.value = data.total
   else if (typeof data.size === 'number') total.value = data.size
   if (typeof data.capacity === 'number') capacity.value = data.capacity
@@ -170,7 +193,7 @@ function scrollToEnd() {
   })
 }
 
-function appendEntries(incoming: LogEntry[]) {
+function appendEntries(incoming: LiveEntry[]) {
   if (!incoming.length) return
   const merged = entries.value.concat(incoming)
   entries.value = merged.length > MAX_LOCAL_ENTRIES ? merged.slice(-MAX_LOCAL_ENTRIES) : merged
@@ -182,7 +205,7 @@ function appendEntries(incoming: LogEntry[]) {
 // 会被渲染打爆。这里攒批 ~100ms 后一次性 appendEntries；断流/卸载前先冲刷
 // 余量，保证日志不丢且与后续 snapshot 顺序不乱。
 const FLUSH_INTERVAL_MS = 100
-const pendingEntries: LogEntry[] = []
+let pendingEntries: LiveEntry[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 
 function flushPendingEntries() {
@@ -194,7 +217,7 @@ function flushPendingEntries() {
   appendEntries(pendingEntries.splice(0, pendingEntries.length))
 }
 
-function queueLogEntry(entry: LogEntry) {
+function queueLogEntry(entry: LiveEntry) {
   pendingEntries.push(entry)
   if (flushTimer === null) {
     flushTimer = setTimeout(flushPendingEntries, FLUSH_INTERVAL_MS)
@@ -220,6 +243,7 @@ async function openStream(seq: number) {
   loadError.value = ''
   const params = new URLSearchParams()
   params.set('level', level.value)
+  params.set('with_cursor', '1')
   params.set('limit', String(SNAPSHOT_LIMIT))
   params.set('category', category.value)
   if (requestFilter.value.trim()) params.set('request_id', requestFilter.value.trim())
@@ -250,6 +274,7 @@ async function openStream(seq: number) {
   if (!canOpen(seq)) return
   const source = new EventSource(`/api/logs/stream?${params.toString()}`)
   es = source
+  let ring: string | undefined
 
   source.onopen = () => {
     if (!isCurrent(seq)) return
@@ -258,23 +283,39 @@ async function openStream(seq: number) {
   source.addEventListener('ready', (ev) => {
     if (!isCurrent(seq)) return
     connState.value = 'open'
-    applyStats(parseEventData<StreamStats>(ev))
+    // Native EventSource can reopen without closeStream(); finish the old
+    // connection's batch before the new connection replaces it with a snapshot.
+    if (ring !== undefined) flushPendingEntries()
+    const data = parseEventData<StreamStats>(ev)
+    ring = data?.ring_id
+    applyStats(data, ring)
   })
   source.addEventListener('snapshot', (ev) => {
     if (!isCurrent(seq)) return
-    const data = parseEventData<{ logs?: LogEntry[] }>(ev)
-    const logs = data?.logs
-    entries.value = Array.isArray(logs) ? logs.slice(-MAX_LOCAL_ENTRIES) : []
+    const data = parseEventData<{ logs?: LiveEntry[]; ring_seq?: number }>(ev)
+    const logs = Array.isArray(data?.logs) ? data.logs.slice(-MAX_LOCAL_ENTRIES) : []
+    // A clear empties the entire ring under the snapshot lock: none of these
+    // rows can straddle it. One position is sufficient for the whole snapshot.
+    const mark = { ring_id: ring, ring_seq: data?.ring_seq }
+    if (survivesClear(mark)) {
+      if (ring !== undefined) for (const row of logs) Object.assign(row, mark)
+      entries.value = logs
+    } else {
+      entries.value = []
+    }
     if (autoScroll.value && order.value === 'asc') scrollToEnd()
   })
   source.addEventListener('log', (ev) => {
     if (!isCurrent(seq)) return
-    const entry = parseEventData<LogEntry>(ev)
-    if (entry) queueLogEntry(entry)
+    const entry = parseEventData<LiveEntry>(ev)
+    if (entry) {
+      entry.ring_id = ring
+      if (survivesClear(entry)) queueLogEntry(entry)
+    }
   })
   source.addEventListener('ping', (ev) => {
     if (!isCurrent(seq)) return
-    applyStats(parseEventData<StreamStats>(ev))
+    applyStats(parseEventData<StreamStats>(ev), ring)
   })
   source.onerror = () => {
     if (!isCurrent(seq)) return
@@ -325,16 +366,35 @@ function scheduleTicketRetry(seq: number) {
 async function handleClear() {
   try {
     const res = await systemApi.clearLogs()
-    // 丢弃已缓冲未提交的旧日志并取消定时冲刷，避免清空后又被余量回填
-    pendingEntries.length = 0
-    if (flushTimer) {
+    if (disposed) return
+    if (!res?.ok) throw new Error('清空日志的服务器回执无效')
+    const ring = res.ring_id
+    const cut = res.cleared_through
+    const pos = res.ring_seq
+    if (ring !== undefined || cut !== undefined || pos !== undefined) {
+      if (typeof ring !== 'string' || !ring || cut === undefined || !Number.isSafeInteger(cut) || cut < 0
+        || pos === undefined || !Number.isSafeInteger(pos) || pos < cut) {
+        throw new Error('清空日志的服务器回执无效')
+      }
+      // Responses to two clears can arrive in either order. The server cut,
+      // not receipt time, owns both already rendered and still queued rows.
+      clearedThrough.set(ring, Math.max(clearedThrough.get(ring) ?? -1, cut))
+      entries.value = entries.value.filter(survivesClear)
+      pendingEntries = pendingEntries.filter(survivesClear)
+      if (statsRing === undefined || statsRing === ring) applyStats(res, ring)
+    } else if (statsRing === undefined) {
+      // A console served alongside an older API keeps its original clear behavior.
+      entries.value = []
+      pendingEntries.length = 0
+      total.value = res.total ?? 0
+    }
+    if (!pendingEntries.length && flushTimer !== null) {
       clearTimeout(flushTimer)
       flushTimer = null
     }
-    entries.value = []
-    total.value = res.total ?? 0
     toast.success('环形日志缓冲区已清空')
   } catch (err: unknown) {
+    if (disposed) return
     const msg = errorMessage(err, '清空日志失败')
     toast.error(msg)
   }

@@ -128,21 +128,31 @@ async def get_runtime_logs(
 
 
 @protected_router.delete("/api/logs")
-async def clear_runtime_logs() -> dict[str, object]:
-    """清空内存日志缓冲。"""
+async def clear_runtime_logs(with_cursor: bool = False) -> dict[str, object]:
+    """清空内存日志缓冲。with_cursor=1 另返回本进程环标识、清空界线及统计采样位置。"""
     from aistudio_api.infrastructure.utils.logger import (
-        clear_recent_logs,
+        clear_recent_logs_at_position,
         get_log_buffer_stats,
+        log_ring_id,
     )
 
-    removed = clear_recent_logs()
+    removed, boundary = clear_recent_logs_at_position()
     logger.info("内存日志缓冲已清空: 清除条数=%d", removed)
-    stats = get_log_buffer_stats()
+    stats = get_log_buffer_stats(with_cursor=with_cursor)
     return {
         "ok": True,
         "removed": removed,
         "total": stats["size"],
         "capacity": stats["capacity"],
+        **(
+            {
+                "ring_id": log_ring_id(),
+                "cleared_through": boundary,
+                "ring_seq": stats["ring_seq"],
+            }
+            if with_cursor
+            else {}
+        ),
     }
 
 
@@ -168,6 +178,7 @@ async def stream_runtime_logs(
     model: str = "",
     account_id: str = "",
     search: str = "",
+    with_cursor: bool = False,
 ) -> StreamingResponse:
     """SSE 实时日志流：连接后先下发历史快照，随后持续增量推送新日志。
 
@@ -184,6 +195,9 @@ async def stream_runtime_logs(
     ``snapshot``  历史快照（正序日志数组，重连时前端用它整体替换本地列表）
     ``log``       单条增量日志
     ``ping``      心跳（附带缓冲统计）
+
+    ``with_cursor=1`` 额外返回 ready.ring_id 及各帧的 ring_seq，配合同参数 DELETE 的
+    cleared_through 区分清空前后的记录。序号仅在同一进程环内可比较，不是重放游标。
     """
     import json as _json
     from collections.abc import AsyncIterator
@@ -191,6 +205,7 @@ async def stream_runtime_logs(
     from aistudio_api.infrastructure.utils.logger import (
         LogStreamSubscription,
         get_log_buffer_stats,
+        log_ring_id,
         matches_log_entry,
         select_recent_logs,
     )
@@ -202,9 +217,14 @@ async def stream_runtime_logs(
         data = _json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         return f"event: {event}\ndata: {data}\n\n"
 
+    def _stats() -> dict[str, int]:
+        stats = get_log_buffer_stats(with_cursor=with_cursor)
+        return {"total": stats.pop("size"), **stats}
+
     def _snapshot(subscription: LogStreamSubscription) -> str:
+        rows, position = subscription.take_snapshot()
         snapshot = select_recent_logs(
-            subscription.take_snapshot(),
+            rows,
             min_level=clean_level_value,
             limit=clean_limit_value,
             order="asc",
@@ -214,12 +234,19 @@ async def stream_runtime_logs(
             account_id=account_id,
             search=search,
         )
-        return _sse("snapshot", {"count": len(snapshot), "logs": snapshot})
+        return _sse(
+            "snapshot",
+            {
+                "count": len(snapshot),
+                "logs": snapshot,
+                **({"ring_seq": position} if with_cursor else {}),
+            },
+        )
 
     async def _event_stream() -> AsyncIterator[str]:
         mailbox = _LogMailbox()
 
-        def _on_entry(entry: dict[str, object]) -> None:
+        def _on_entry(seq: int, entry: dict[str, object]) -> None:
             # 级别过滤在入队前完成，低于订阅级别的日志不占用连接带宽
             if not matches_log_entry(
                 entry,
@@ -232,7 +259,7 @@ async def stream_runtime_logs(
             ):
                 return
 
-            mailbox.put(entry)
+            mailbox.put({**entry, "ring_seq": seq} if with_cursor else entry)
 
         subscription = LogStreamSubscription(_on_entry)
         pushed = 0
@@ -243,14 +270,13 @@ async def stream_runtime_logs(
         )
         try:
             # 1) ready：连接确认 + 缓冲统计（字段命名与 /api/logs 响应保持一致）
-            stats = get_log_buffer_stats()
             yield _sse(
                 "ready",
                 {
                     "ok": True,
                     "level": clean_level_value,
-                    "total": stats["size"],
-                    "capacity": stats["capacity"],
+                    **_stats(),
+                    **({"ring_id": log_ring_id()} if with_cursor else {}),
                 },
             )
             # 2) 历史快照：在订阅之后读取，保证快照与增量流无缝衔接
@@ -269,15 +295,7 @@ async def stream_runtime_logs(
                     async with asyncio.timeout(20):
                         entry = await mailbox.get()
                 except TimeoutError:
-                    stats = get_log_buffer_stats()
-                    yield _sse(
-                        "ping",
-                        {
-                            "ok": True,
-                            "total": stats["size"],
-                            "capacity": stats["capacity"],
-                        },
-                    )
+                    yield _sse("ping", {"ok": True, **_stats()})
                     continue
                 yield _sse("log", entry)
                 del entry

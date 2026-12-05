@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
+from uuid import uuid4
 
 from aistudio_api.infrastructure.utils.common import (
     atomic_write_json,
@@ -58,8 +59,14 @@ _log_ring: deque[dict[str, object]] = deque(maxlen=_LOG_RING_CAPACITY)
 # daemon 线程等），而面板查询/SSE 快照在事件循环线程读取。deque 在迭代
 # 期间被其他线程 append 会抛 RuntimeError，必须用锁串行化读写。
 _log_ring_lock = threading.Lock()
-# Append order, including entries since evicted or cleared. Never reset on clear.
-_log_append_seq = 0
+# Both appends and clears advance the local ring position; neither resets it.
+_log_seq = 0
+_ring_instance = uuid4().hex
+
+
+def log_ring_id() -> str:
+    # Distinguish restarts and forked workers; their positions are unrelated.
+    return f"{_ring_instance}:{os.getpid()}"
 
 
 class RingBufferHandler(logging.Handler):
@@ -229,16 +236,26 @@ def matches_log_entry(
 
 def clear_recent_logs() -> int:
     """清空内存日志缓冲，返回清空前条数。"""
+    return clear_recent_logs_at_position()[0]
+
+
+def clear_recent_logs_at_position() -> tuple[int, int]:
+    """Return the removed count and the exact boundary, in the same critical section."""
+    global _log_seq
     with _log_ring_lock:
         count = len(_log_ring)
         _log_ring.clear()
-    return count
+        _log_seq += 1
+        return count, _log_seq
 
 
-def get_log_buffer_stats() -> dict[str, int]:
+def get_log_buffer_stats(*, with_cursor: bool = False) -> dict[str, int]:
     """返回日志环形缓冲的容量与当前条数。"""
     with _log_ring_lock:
-        return {"capacity": _LOG_RING_CAPACITY, "size": len(_log_ring)}
+        stats = {"capacity": _LOG_RING_CAPACITY, "size": len(_log_ring)}
+        if with_cursor:
+            stats["ring_seq"] = _log_seq
+        return stats
 
 
 # ---------------------------------------------------------------------------
@@ -285,25 +302,25 @@ def get_log_subscriber_count() -> int:
 class LogStreamSubscription:
     """Deliver only appends after this subscription's snapshot, even if callbacks lag."""
 
-    def __init__(self, callback: _LogSubscriber) -> None:
+    def __init__(self, callback: _AppendSubscriber) -> None:
         self._watermark: int | None = None
 
         def forward(seq: int, entry: dict[str, object]) -> None:
             watermark = self._watermark
             if watermark is not None and seq > watermark:
-                callback(entry)
+                callback(seq, entry)
 
         self._handle = _subscribe_log_appends(forward)
 
-    def take_snapshot(self) -> list[dict[str, object]]:
+    def take_snapshot(self) -> tuple[list[dict[str, object]], int]:
         with _log_ring_lock:
             if self._watermark is not None:
                 raise RuntimeError("log stream snapshot already taken")
             snapshot = list(_log_ring)
             # Set before the next append can acquire the lock. Earlier appends
             # belong exclusively to history, even if not in the visible window.
-            self._watermark = _log_append_seq
-            return snapshot
+            self._watermark = _log_seq
+            return snapshot, _log_seq
 
     def close(self) -> None:
         unsubscribe_log_entries(self._handle)
@@ -311,11 +328,11 @@ class LogStreamSubscription:
 
 def _append_log_entry(entry: dict[str, object]) -> None:
     """Stamp the append under the ring lock, then broadcast outside it."""
-    global _log_append_seq
+    global _log_seq
     with _log_ring_lock:
         _log_ring.append(entry)
-        _log_append_seq += 1
-        seq = _log_append_seq
+        _log_seq += 1
+        seq = _log_seq
     if not _log_subscribers:
         return
     with _log_subscriber_lock:

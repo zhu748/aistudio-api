@@ -159,8 +159,11 @@ export const systemApi = {
     return request<LogsResponse>(`/api/logs${qs ? `?${qs}` : ''}`)
   },
 
-  clearLogs(): Promise<{ ok: boolean; removed: number; total: number; capacity: number }> {
-    return request('/api/logs', { method: 'DELETE' })
+  clearLogs(): Promise<{
+    ok: boolean; removed: number; total: number; capacity: number
+    ring_id?: string; cleared_through?: number; ring_seq?: number
+  }> {
+    return request('/api/logs?with_cursor=1', { method: 'DELETE' })
   },
 
   /**

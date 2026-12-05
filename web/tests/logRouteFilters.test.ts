@@ -5,6 +5,7 @@ import { createRenderer, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
+import { systemApi } from '../src/api/system.ts'
 import { operationsApi } from '../src/api/operations.ts'
 
 // Exercise the actual SFC setup; full router and rendered controls are integration concerns.
@@ -104,4 +105,119 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   expect(sent()).toMatchObject({ page: '1', search: 'abc01234', level: 'ERROR' })
   d.level.value = 'DEBUG'; props.initialSearch = 'linked'; props.linkedSearchRevision++; await nextTick()
   expect(sent()).toMatchObject({ page: '1', search: 'linked', level: 'DEBUG' })
+})
+
+const eventSourceDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
+afterEach(() => {
+  if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
+  else Reflect.deleteProperty(globalThis, 'EventSource')
+})
+function liveRows() {
+  const sources: Source[] = []
+  class Source extends EventTarget {
+    constructor(public url: string) { super(); sources.push(this) }
+    closed = false
+    close() { this.closed = true }
+    frame(type: string, value: unknown) {
+      this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) }))
+    }
+  }
+  Object.defineProperty(globalThis, 'EventSource', { value: Source, configurable: true })
+  const ui = filters()
+  Object.assign(document, { hidden: false })
+  document.dispatchEvent(new Event('visibilitychange'))
+  const source = () => sources.at(-1)!
+  const ready = (ring_id = 'A', ring_seq = 0) => {
+    source().frame('ready', { ring_id, ring_seq, total: ring_seq, capacity: 100 })
+  }
+  const row = (ring_seq: number, message: string) => {
+    source().frame('log', { ts: 'fixed', ts_ms: 1000, level: 'INFO', name: 'test', message, ring_seq })
+  }
+  const snapshot = (ring_seq: number, messages: string[]) => source().frame('snapshot', {
+    ring_seq, logs: messages.map(message => ({ ts_ms: 1000, message })),
+  })
+  const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
+  return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
+}
+const cleared = (cleared_through: number, ring_id = 'A', ring_seq = cleared_through) => ({
+  ok: true, removed: 1, total: 0, capacity: 100, ring_id, cleared_through, ring_seq,
+})
+for (const flushBeforeClear of [true, false]) {
+  test(`late clear removes pre-cut logs but retains new logs (already flushed=${flushBeforeClear})`, async () => {
+    const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old snapshot'])
+    expect(new URL(ui.source().url, 'http://local').searchParams.get('with_cursor')).toBe('1')
+    const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+    const remove = spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+    const wait = ui.d.handleClear(); ui.row(2, 'old queued'); ui.row(4, 'new')
+    if (flushBeforeClear) ui.flush()
+    reply.resolve(cleared(3)); await wait
+    ui.row(2, 'old delivered after 200'); ui.row(5, 'new delivered after 200'); ui.flush()
+    expect(ui.shown()).toEqual(['new', 'new delivered after 200']); expect(remove).toHaveBeenCalledTimes(1)
+  })
+}
+for (const reverse of [true, false]) {
+  test(`two clear replies cannot weaken the server cut (reversed=${reverse})`, async () => {
+    const ui = liveRows(); ui.ready()
+    const early = Promise.withResolvers<ReturnType<typeof cleared>>()
+    const late = Promise.withResolvers<ReturnType<typeof cleared>>()
+    spyOn(systemApi, 'clearLogs').mockReturnValueOnce(early.promise).mockReturnValueOnce(late.promise)
+    const first = ui.d.handleClear(), second = ui.d.handleClear()
+    ui.row(1, 'old'); ui.row(3, 'middle'); ui.row(5, 'new'); ui.flush()
+    if (reverse) {
+      late.resolve(cleared(4)); await second; expect(ui.shown()).toEqual(['new'])
+      early.resolve(cleared(2)); await first
+    } else {
+      early.resolve(cleared(2)); await first; expect(ui.shown()).toEqual(['middle', 'new'])
+      late.resolve(cleared(4)); await second
+    }
+    ui.row(3, 'late old'); ui.flush(); expect(ui.shown()).toEqual(['new'])
+  })
+}
+test('snapshot copied before a clear cannot resurrect old rows; next ring owns its own sequence', async () => {
+  const ui = liveRows(); ui.ready()
+  spyOn(systemApi, 'clearLogs').mockResolvedValue(cleared(8))
+  await ui.d.handleClear(); ui.snapshot(7, ['old']); expect(ui.shown()).toEqual([])
+  ui.snapshot(8, []); ui.row(9, 'new on A'); ui.flush()
+  expect(ui.shown()).toEqual(['new on A'])
+  ui.row(10, 'pending A'); ui.ready('B', 0); ui.snapshot(1, ['new process B'])
+  ui.row(2, 'new on B'); ui.flush()
+  expect(ui.shown()).toEqual(['new process B', 'new on B'])
+  await ui.d.handleClear()
+  expect(ui.shown()).toEqual(['new process B', 'new on B'])
+})
+test('failed clear does not remove rows already displayed or pending', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(2, ['old'])
+  spyOn(systemApi, 'clearLogs').mockRejectedValue(new Error('503'))
+  ui.row(3, 'queued'); await ui.d.handleClear(); ui.flush()
+  expect(ui.shown()).toEqual(['old', 'queued'])
+})
+
+test('late receipt respects a new filter scope; late old source events are ignored', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['scope A'])
+  const old = ui.source()
+  const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+  spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+  const wait = ui.d.handleClear()
+  await ui.navigate({ model: 'B' }); jest.advanceTimersByTime(300); await nextTick()
+  ui.ready('A', 5); ui.snapshot(5, ['scope B']); ui.row(6, 'new B')
+  reply.resolve(cleared(4)); await wait
+  old.frame('log', { message: 'scope A', ring_seq: 10 })
+  ui.flush(); expect(ui.shown()).toEqual(['scope B', 'new B'])
+})
+test('newer stats survive stale receipts and older elapsed heartbeats', async () => {
+  const ui = liveRows(); ui.ready('A', 3)
+  const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+  spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+  const wait = ui.d.handleClear()
+  ui.source().frame('ping', { ring_seq: 9, total: 4, capacity: 100 })
+  reply.resolve(cleared(4)); await wait
+  ui.source().frame('ping', { ring_seq: 2, total: 2, capacity: 100 })
+  expect(ui.d.total.value).toBe(4)
+})
+test('cursorless backend keeps the original clear semantics', async () => {
+  const ui = liveRows()
+  ui.source().frame('ready', { total: 2, capacity: 100 })
+  ui.snapshot(2, ['old']); ui.row(3, 'queued')
+  spyOn(systemApi, 'clearLogs').mockResolvedValue({ ok: true, removed: 2, total: 0, capacity: 100 })
+  await ui.d.handleClear(); ui.flush(); expect(ui.shown()).toEqual([])
 })
