@@ -64,6 +64,34 @@ test('unchanged query values do not overwrite manual filters, including equivale
   await ui.navigate({ ...initial, model: ['a,b'], account_id: 'B' })
   expect(ui.d.modelFilter.value).toBe('a,b')
 })
+test('CLOSED reconnect probes the current session without delaying the next stream', () => {
+  const sources: Source[] = []
+  class Source extends EventTarget {
+    static CLOSED = 2
+    readyState = Source.CLOSED
+    onerror?: () => void
+    close() {}
+    constructor() { super(); sources.push(this) }
+  }
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
+  Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Source })
+  try {
+    filters()
+    const read = spyOn(client, 'request').mockImplementation(() => new Promise<never>(() => {}))
+    Object.assign(document, { hidden: false }); document.dispatchEvent(new Event('visibilitychange'))
+    expect(sources).toHaveLength(1)
+    sources[0]!.onerror!()
+    jest.advanceTimersByTime(4999)
+    expect(read).not.toHaveBeenCalled(); expect(sources).toHaveLength(1)
+    jest.advanceTimersByTime(1)
+    expect(read.mock.calls).toEqual([['/auth/verify']])
+    expect(sources).toHaveLength(2)
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'EventSource', previous)
+    else Reflect.deleteProperty(globalThis, 'EventSource')
+  }
+})
+
 function panel() {
   jest.useFakeTimers()
   const props = reactive({ category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })

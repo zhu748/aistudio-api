@@ -2,6 +2,7 @@
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, ArrowDownToLine, Radio, Pause } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
+import { authApi } from '@/api/auth.ts'
 import { systemApi } from '@/api/system.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -328,7 +329,7 @@ async function openStream(seq: number) {
       if (retryTimer) clearTimeout(retryTimer)
       retryTimer = setTimeout(() => {
         retryTimer = null
-        void systemApi.getStats().catch(() => {})
+        void authApi.probeSession().catch(() => {})
         void connectStream()
       }, 5000)
     } else if (authRequired) {

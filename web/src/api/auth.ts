@@ -18,6 +18,11 @@ export const authApi = {
     })
   },
 
+  /** 后台探测沿用普通请求的超时与当前会话 401 处理，不走显式令牌核验。 */
+  probeSession(): Promise<void> {
+    return request<void>('/auth/verify')
+  },
+
   async verifyToken(token: string): Promise<void> {
     await request('/auth/verify', {
       timeoutMs: 8000,
