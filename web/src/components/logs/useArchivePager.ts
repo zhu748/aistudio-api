@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import type { Page } from '@/api/operations.ts'
 import type { LogEntry } from '@/types'
+import { refreshSuperseded } from '@/composables/usePageRefresh.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
@@ -17,23 +18,38 @@ export function useArchivePager<Filters>(
   let submitted = { page: 1, filters: initial }
   let displayedFilters = initial
 
-  async function load(page = submitted.page, filters = submitted.filters) {
+  async function read(page: number, filters: Filters) {
     const isLatest = latest.begin()
     submitted = { page, filters }
     loading.value = true
     try {
-      const result = await readPage(page, filters)
-      if (!isLatest()) return false
+      let result = await readPage(page, filters)
+      if (!isLatest()) return refreshSuperseded
+      if (result.page > 1 && (result.page - 1) * result.page_size >= result.total) {
+        // 轮转后末页可能再次消失。只补读首页；确认零条时无需再读。
+        result = result.total === 0 ? { ...result, page: 1 } : await readPage(1, filters)
+        if (!isLatest()) return refreshSuperseded
+        submitted.page = 1
+      }
       displayedFilters = filters
       displayed.value = result
       error.value = ''
       return true
     } catch (err) {
-      if (isLatest()) error.value = errorMessage(err, '历史日志加载失败')
+      if (!isLatest()) return refreshSuperseded
+      error.value = errorMessage(err, '历史日志加载失败')
       return false
     } finally {
       if (isLatest()) loading.value = false
     }
+  }
+
+  async function load(page = submitted.page, filters = submitted.filters) {
+    return await read(page, filters) === true
+  }
+
+  function refresh() {
+    return read(submitted.page, submitted.filters)
   }
 
   function turn(delta: -1 | 1) {
@@ -49,5 +65,5 @@ export function useArchivePager<Filters>(
     error.value = ''
   }
 
-  return { displayed, loading, error, load, turn, clear, invalidate: latest.invalidate }
+  return { displayed, loading, error, load, refresh, turn, clear, invalidate: latest.invalidate }
 }

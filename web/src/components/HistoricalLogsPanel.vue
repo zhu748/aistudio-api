@@ -26,7 +26,7 @@ function archiveFilters() {
     level: level.value,
   }
 }
-const { displayed, loading, error, load, turn, clear, invalidate } = useArchivePager(
+const { displayed, loading, error, load, refresh, turn, clear, invalidate } = useArchivePager(
   archiveFilters(),
   (page, filters) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters })),
 )
@@ -37,7 +37,7 @@ function filterByFp(fp: string) {
   search.value = fp
   void submitDraft()
 }
-usePageRefresh(load)
+usePageRefresh(refresh)
 let scopePending = false
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
@@ -92,7 +92,7 @@ onUnmounted(invalidate)
       </Button>
     </form>
     <p class="text-xs text-slate-500">
-      归档随服务重启保留，最多保留 6 个 5MB 日志文件。当前匹配 {{ displayed.total }} 条。
+      归档随服务重启保留，最多保留 6 个 5MB 日志文件。若当前页已滚出归档，会回到首页。当前匹配 {{ displayed.total }} 条。
     </p>
     <p
       v-if="error"

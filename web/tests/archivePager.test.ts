@@ -1,21 +1,22 @@
 import { expect, test } from 'bun:test'
 import type { Page } from '../src/api/operations.ts'
 import type { LogEntry } from '../src/types'
+import { refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { useArchivePager } from '../src/components/logs/useArchivePager.ts'
 
 const initial = { search: '', level: 'INFO', model: 'model-A' }
 function fixture() {
-  const calls: { page: number; filters: typeof initial; ok: (total?: number) => void; fail: () => void }[] = []
+  const calls: { page: number; filters: typeof initial; ok: (total?: number, size?: number) => void; fail: () => void }[] = []
   const pager = useArchivePager(initial, (page, filters) => new Promise<Page<LogEntry>>((resolve, reject) => {
     calls.push({
       page, filters,
-      ok(total = 237) {
-        const offset = (page - 1) * 100
-        const items = Array.from({ length: Math.max(0, Math.min(100, total - offset)) }, (_, i) => {
+      ok(total = 237, size = 100) {
+        const offset = (page - 1) * size
+        const items = Array.from({ length: Math.max(0, Math.min(size, total - offset)) }, (_, i) => {
           const id = offset + i + 1
           return { ts: '', ts_ms: id, level: 'INFO', name: 'fixture', message: String(id) }
         })
-        resolve({ page, items, total, page_size: 100 })
+        resolve({ page, items, total, page_size: size })
       },
       fail: () => reject(new Error('archive unavailable')),
     })
@@ -25,12 +26,12 @@ function fixture() {
     expect([next?.page, next?.filters]).toEqual([page, filters])
     return next!
   }
-  async function show(page: number) {
+  async function show(page: number, total = 237) {
     const pending = pager.load(page)
-    request(page).ok()
+    request(page).ok(total)
     expect(await pending).toBe(true)
   }
-  return { pager, request, show }
+  return { pager, request, show, calls }
 }
 
 test.each([[1, 1, 2], [3, -1, 2]] as const)(
@@ -125,4 +126,118 @@ test('failed new query: refresh retries its filters, arrows still belong to the 
   const retry = pager.load()
   request(3).ok()
   expect(await retry).toBe(true)
+})
+
+test.each([11, 0, 237])('a lost page is replaced by page 1 even if the total changes again to %i', async total => {
+  const { pager, request, show, calls } = fixture()
+  await show(3, 209)
+  const previous = pager.displayed.value
+  const refresh = pager.refresh()
+  request(3).ok(101)
+  await Promise.resolve()
+  expect(pager.displayed.value).toBe(previous)
+  expect(pager.loading.value).toBe(true)
+  expect(pager.error.value).toBe('')
+  request(1).ok(total)
+  expect(await refresh).toBe(true)
+  const page = pager.displayed.value
+  expect([page.page, page.total, page.items.length]).toEqual([1, total, Math.min(100, total)])
+  expect(calls).toHaveLength(0)
+  const repeat = pager.refresh()
+  request(1).ok(total)
+  expect(await repeat).toBe(true)
+  expect(calls).toHaveLength(0)
+})
+
+test.each([
+  [0, 1, 0], [201, 3, 1], [209, 3, 9],
+])('zero or still-valid last page at %i needs only its original read', async (total, target, count) => {
+  const { pager, request, show, calls } = fixture()
+  await show(3, 209)
+  const current = pager.refresh()
+  request(3).ok(total)
+  await Promise.resolve()
+  expect(calls).toHaveLength(0)
+  expect(await current).toBe(true)
+  expect([pager.displayed.value.page, pager.displayed.value.items.length]).toEqual([target, count])
+  const repeat = pager.refresh()
+  request(target).ok(total)
+  expect(await repeat).toBe(true)
+})
+
+test('rollover uses the returned page size, including a full final page', async () => {
+  const { pager, request, calls } = fixture()
+  const valid = pager.load(3)
+  request(3).ok(75, 25)
+  await Promise.resolve()
+  expect(calls).toHaveLength(0)
+  expect(await valid).toBe(true)
+  const rollover = pager.refresh()
+  request(3).ok(50, 25)
+  await Promise.resolve()
+  request(1).ok(50, 25)
+  expect(await rollover).toBe(true)
+  expect(pager.displayed.value.items).toHaveLength(25)
+})
+
+test('failed correction keeps rows and their arrows; refresh retries the submitted page and filters', async () => {
+  const { pager, request, show } = fixture()
+  await show(2)
+  const previous = pager.displayed.value
+  const next = { ...initial, search: 'amber', model: 'model-B' }
+  const query = pager.load(3, next)
+  request(3, next).ok(101)
+  await Promise.resolve()
+  request(1, next).fail()
+  expect(await query).toBe(false)
+  expect(pager.displayed.value).toBe(previous)
+  expect(pager.error.value).toBe('archive unavailable')
+  const retry = pager.refresh()
+  request(3, next).fail()
+  expect(await retry).toBe(false)
+  expect(pager.displayed.value).toBe(previous)
+  const back = pager.turn(-1)
+  request(1, initial).ok(11)
+  expect(await back).toBe(true)
+  expect(pager.error.value).toBe('')
+})
+
+test.each(['success', 'failure'] as const)('superseded correction %s cannot settle the replacement or toast', async outcome => {
+  const { pager, request, show, calls } = fixture()
+  await show(3, 209)
+  const abandoned = pager.refresh()
+  request(3).ok(101)
+  await Promise.resolve()
+  const stale = request(1)
+  const filters = { ...initial, model: 'model-B' }
+  pager.clear(filters)
+  const pending = pager.refresh()
+  const current = request(1, filters)
+  if (outcome === 'success') stale.ok(11)
+  else stale.fail()
+  expect(await abandoned).toBe(refreshSuperseded)
+  expect(pager.displayed.value.items).toHaveLength(0)
+  expect([pager.loading.value, pager.error.value]).toEqual([true, ''])
+  current.ok(4)
+  expect(await pending).toBe(true)
+  expect(pager.displayed.value.items).toHaveLength(4)
+  expect(calls).toHaveLength(0)
+})
+
+test.each(['first', 'follow-up'] as const)('unmount during the %s read suppresses a late result', async stage => {
+  const { pager, request, show, calls } = fixture()
+  await show(3, 209)
+  const previous = pager.displayed.value
+  const abandoned = pager.refresh()
+  let stale = request(3)
+  if (stage === 'follow-up') {
+    stale.ok(101)
+    await Promise.resolve()
+    stale = request(1)
+  }
+  pager.invalidate()
+  stale.ok(11)
+  expect(await abandoned).toBe(refreshSuperseded)
+  expect(pager.displayed.value).toBe(previous)
+  expect(calls).toHaveLength(0)
 })
