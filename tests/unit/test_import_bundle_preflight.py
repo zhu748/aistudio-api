@@ -370,3 +370,146 @@ async def test_export_reimport_reuses_id_without_migrating_legacy_rows(
             assert _files(directory) == before
     assert ids[0] == ids[1]
     panel.tier.assert_not_awaited()
+
+
+@pytest.mark.parametrize("form", _FORMS)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"color": "blue=1", "size": "large"},
+        [{"name": "color", "value": "blue=1"}],
+        '{"color":"blue=1","size":"large"}',
+        '\ufeff{"color":"blue=1","size":"large"}',
+        'Cookie: \ufeff{"color":"blue=1"}',
+        json.dumps({"cookie": '\ufeff{"color":"blue=1"}'}),
+        json.dumps({"cookies": 'Cookie: \ufeff{"color":"blue=1"}'}),
+        '{"cookies":{"color":{"unexpected":"blue=1"}}}',
+        '[{"name":"color","value":"blue=1"},{"unexpected":"size"}]',
+    ],
+)
+async def test_invalid_bundle_cookie_field_cannot_overwrite_saved_accounts(
+    panel, form, invalid
+):
+    assert (await panel.submit("accounts", [_ALPHA, _BRAVO])).status_code == 200
+    before = _files(panel.directory)
+    prior = [row.to_dict() for row in panel.service.list_accounts()]
+    panel.rotator.reset_mock()
+    panel.session.reset_mock()
+    # The first valid row would replace Alpha's saved state if validation
+    # were postponed until the second row. The second targets Bravo's old ID.
+    result = await panel.submit(
+        form,
+        [
+            {**_ALPHA, "cookies": "shade=red", "name": "Replace Alpha"},
+            {**_BRAVO, "cookies": invalid, "name": "Replace Bravo"},
+        ],
+    )
+    assert result.status_code == 400
+    assert _files(panel.directory) == before
+    reopened = AccountService(AccountStore(panel.directory))
+    assert [row.to_dict() for row in reopened.list_accounts()] == prior
+    assert not panel.rotator.mock_calls and not panel.session.mock_calls
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "color=blue=1; size=large",
+        'Cookie: [{"name":"color","value":"blue=1"},{"name":"size","value":"large"}]',
+        '{"cookies":{"color":"blue=1","size":"large"}}',
+        '\ufeff{"cookies":{"color":"blue=1","size":"large"}}',
+        'Cookie: \ufeff[{"name":"color","value":"blue=1"},{"name":"size","value":"large"}]',
+        '{"cookies":[{"name":"color","value":"blue=1"},{"name":"size","value":"large"}]}',
+        '{"cookie":"color=blue=1; size=large"}',
+        json.dumps({"cookie": "Cookie: \ufeffcolor=blue=1; size=large"}),
+        "[::1]\tFALSE\t/\tFALSE\t0\tcolor\tblue=1\n[::1]\tFALSE\t/\tFALSE\t0\tsize\tlarge",
+    ],
+)
+async def test_recognized_cookie_text_preserves_keys_on_reimport(panel, value):
+    resp = await panel.submit("content", [_ALPHA, _BRAVO])
+    assert resp.status_code == 200
+    first, other = (item["id"] for item in resp.json()["accounts"])
+    before_other = _files(panel.directory / other)
+    resp = await panel.submit("paste-object", [{**_ALPHA, "cookies": value}])
+    assert resp.status_code == 200 and resp.json()["account_id"] == first
+    assert json.loads((panel.directory / first / "auth.json").read_bytes()) == {
+        "cookies": [
+            {"name": "color", "value": "blue=1"},
+            {"name": "size", "value": "large"},
+        ]
+    }
+    assert _files(panel.directory / other) == before_other
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        '{"color":"blue=1","size":"large"}',
+        '\ufeff{"color":"blue=1","size":"large"}',
+        'Cookie: \ufeff{"color":"blue=1"}',
+        json.dumps({"cookie": '\ufeff{"color":"blue=1"}'}),
+        json.dumps({"cookies": 'Cookie: \ufeff{"color":"blue=1"}'}),
+        '{"color":"blue=1"',
+        '{"cookies":{"color":{"unexpected":"blue=1"}}}',
+    ],
+)
+async def test_single_text_refuses_unrecognized_json_before_reading_active(
+    panel, invalid
+):
+    imported = await panel.submit("accounts", [_ALPHA, _BRAVO])
+    assert imported.status_code == 200
+    target = imported.json()["accounts"][0]["id"]
+    # Re-opening a store with no selected (persisted) account must not repair
+    # the registry as a side effect of rejecting bad text.
+    registry = panel.directory / "registry.json"
+    values = json.loads(registry.read_bytes())
+    values["active_account_id"] = None
+    registry.write_text(json.dumps(values), encoding="utf-8")
+    before = _files(panel.directory)
+    panel.rotator.reset_mock()
+    panel.session.reset_mock()
+    response = await panel.client.post(
+        "/api/accounts/import-cookies",
+        json={**_ALPHA, "account_id": target, "cookies": invalid},
+    )
+    assert response.status_code == 400
+    assert _files(panel.directory) == before
+    assert not panel.rotator.mock_calls and not panel.session.mock_calls
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cookie_text", ['{"cookies":{}}', "NID=ignored", "[]"])
+async def test_empty_cookie_result_does_not_repair_cold_registry(panel, cookie_text):
+    registry = panel.directory / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "active_account_id": None,
+                "accounts": {"seed": {"id": "seed", "name": "Seed"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = _files(panel.directory)
+    response = await panel.submit("accounts", [{**_ALPHA, "cookies": cookie_text}])
+    assert response.status_code == 200 and response.json()["imported_count"] == 0
+    assert _files(panel.directory) == before
+    assert not panel.rotator.mock_calls and not panel.session.mock_calls
+    panel.email.assert_not_awaited()
+    panel.tier.assert_not_awaited()
+
+
+@pytest.mark.parametrize("prefix", ["\ufeff", "Cookie: \ufeff"])
+async def test_framed_pasted_account_bundle_keeps_batch_dispatch(panel, prefix):
+    text = json.dumps({"accounts": [_ALPHA, _BRAVO]})
+    response = await panel.client.post(
+        "/api/accounts/import-cookies", json={"cookies": prefix + text}
+    )
+    assert response.status_code == 200 and response.json()["cookie_count"] == 2
+    assert {row.email for row in panel.service.list_accounts()} == {
+        _ALPHA["email"],
+        _BRAVO["email"],
+    }

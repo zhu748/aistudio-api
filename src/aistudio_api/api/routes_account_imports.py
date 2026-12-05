@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -39,6 +40,8 @@ logger = get_logger("routes.account_imports")
 router = APIRouter(prefix="/accounts")
 _bundle_file_reader = anyio.CapacityLimiter(1)
 _EXPORT_TIERS = {"TIER0": "Free", "TIER1": "Pro", "TIER2": "Ultra"}
+# Treat the optional HTTP header and a text file's BOM as transport framing.
+_COOKIE_PREFIX = re.compile(r"^[\s\ufeff]*(?:cookie:[\s\ufeff]*)*", re.IGNORECASE)
 
 
 def _read_bundle_file(file_path: str) -> object:
@@ -72,6 +75,93 @@ def _read_bundle_file(file_path: str) -> object:
         raise HTTPException(400, "读取或解析导入文件失败") from exc
 
 
+def _bundle_cookie_field(item: dict) -> str:
+    value = item.get("cookies")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise HTTPException(400, "账号条目的 cookies 必须是文本")
+    return value
+
+
+def _cookie_payload(text: str) -> str:
+    return _COOKIE_PREFIX.sub("", text, count=1)
+
+
+def _looks_like_cookie_json(text: str) -> bool:
+    if text.startswith("{"):
+        return True
+    if not text.startswith("["):
+        return False
+    # Netscape exports may use a bracketed IPv6 domain in the first column.
+    host, tab, rest = text.partition("\t")
+    return not (tab and host.endswith("]") and rest.startswith(("TRUE\t", "FALSE\t")))
+
+
+def _split_import_text(text: str) -> tuple[str | None, str]:
+    from aistudio_api.infrastructure.account.cookie_parser import split_proxy_from_paste
+
+    # As in the original splitter, a JSON document is opaque to proxy detection.
+    # Recognize its framing first so a BOM/header cannot change that decision.
+    source = _cookie_payload(text)
+    if _looks_like_cookie_json(source):
+        return None, source
+    return split_proxy_from_paste(text)
+
+
+def _checked_cookie_text(text: str, *, single_paste: bool = False) -> str:
+    """Never allow bytes of an unrecognized JSON document to be parsed as KV."""
+    source = _cookie_payload(text)
+    if not _looks_like_cookie_json(source):
+        return source
+    try:
+        data = json.loads(source)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "账号条目的 Cookie JSON 格式无效") from None
+    if isinstance(data, dict):
+        # Match the text parser's wrapper precedence (cookie before cookies).
+        inner = data.get("cookie")
+        if not isinstance(inner, str):
+            inner = data.get("cookies")
+        if isinstance(inner, str):
+            payload = _cookie_payload(inner)
+            if not _looks_like_cookie_json(payload):
+                return payload
+        if isinstance(inner, dict) and all(
+            not isinstance(value, (dict, list)) for value in inner.values()
+        ):
+            return source
+        data = inner
+    if isinstance(data, list) and single_paste:
+        # A plain cookie export can include unrelated non-cookie entries. They
+        # are ignored by the existing single-account parser, not account rows.
+        data = [
+            row
+            for row in data
+            if isinstance(row, dict) and ("name" in row or "value" in row)
+        ]
+    if isinstance(data, list) and all(
+        isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and "value" in row
+        and not isinstance(row["value"], (dict, list))
+        for row in data
+    ):
+        # An empty cookie array can still have '=' in surrounding JSON metadata.
+        # It is an empty input, never a KV line made out of that metadata.
+        return (
+            source
+            if any(
+                row["name"].strip()
+                and row["value"] is not None
+                and str(row["value"]).strip()
+                for row in data
+            )
+            else ""
+        )
+    raise HTTPException(400, "账号条目的 Cookie JSON 格式无效")
+
+
 def _bundle_items(data: object) -> list[dict[str, object]]:
     rows = (
         data.get("accounts") or data.get("profiles") if isinstance(data, dict) else data
@@ -80,7 +170,7 @@ def _bundle_items(data: object) -> list[dict[str, object]]:
         return []
     items = []
     for item in rows:
-        if not isinstance(item, dict) or not item.get("cookies"):
+        if not isinstance(item, dict) or not _bundle_cookie_field(item):
             continue
         # Raw exports may use camelCase. Keep an explicit index 0 and leave a
         # missing tier unset so the normal per-account probe can still run.
@@ -171,22 +261,19 @@ async def import_cookies(
     分隔符支持 ``+``、换行、``|``、逗号、空格；也可用 ``proxy_url`` 显式
     指定（显式参数优先）。识别到的代理会随账号一起入库。
     """
-    from aistudio_api.infrastructure.account.cookie_parser import (
-        normalize_proxy_url,
-        split_proxy_from_paste,
-    )
+    from aistudio_api.infrastructure.account.cookie_parser import normalize_proxy_url
 
-    auto_proxy, cookie_text = split_proxy_from_paste(req.cookies)
+    auto_proxy, cookie_text = _split_import_text(req.cookies)
     req.cookies = cookie_text
     effective_proxy = auto_proxy
     if req.proxy_url:
         effective_proxy = normalize_proxy_url(req.proxy_url)
         if effective_proxy is None:
             raise HTTPException(status_code=400, detail="代理地址格式无法识别")
-    raw_text = req.cookies.strip()
+    raw_text = _cookie_payload(req.cookies)
     bundle_req = None
-    if raw_text.startswith(("{", "[")):
-        with contextlib.suppress(Exception):
+    if _looks_like_cookie_json(raw_text):
+        with contextlib.suppress(ValueError, RecursionError):
             parsed_json = json.loads(raw_text)
             # Check if this is a multi-account bundle
             bundle_list: list[object] | None = None
@@ -212,7 +299,7 @@ async def import_cookies(
                             email=a.get("email")
                             if isinstance(a.get("email"), str)
                             else None,
-                            cookies=str(a.get("cookies") or ""),
+                            cookies=cookie_text,
                             auth_user=str(
                                 a.get("auth_user") or a.get("authUser") or "0"
                             ),
@@ -232,7 +319,8 @@ async def import_cookies(
                             or None,
                         )
                         for a in bundle_list
-                        if isinstance(a, dict) and a.get("cookies")
+                        if isinstance(a, dict)
+                        and (cookie_text := _bundle_cookie_field(a))
                     ]
                 )
             # Single account JSON export
@@ -262,8 +350,9 @@ async def import_cookies(
             auth_user="0",
             proxy_url=_masked_proxy_for_request(request, effective_proxy),
         )
-    had_active_account = account_service.get_active_account() is not None
-    storage_state = parse_cookie_string(req.cookies)
+    storage_state = parse_cookie_string(
+        _checked_cookie_text(req.cookies, single_paste=True)
+    )
     raw_cookies = storage_state.get("cookies")
     cookie_list: list[dict[str, object]] = (
         raw_cookies if isinstance(raw_cookies, list) else []
@@ -273,6 +362,7 @@ async def import_cookies(
     if cookie_count == 0:
         raise HTTPException(status_code=400, detail="未解析到有效 cookie")
 
+    had_active_account = account_service.get_active_account() is not None
     name = req.name or (
         f"Google Account (u/{req.auth_user})" if req.auth_user != "0" else "导入的账号"
     )
@@ -428,7 +518,6 @@ async def import_bundle(
     from aistudio_api.infrastructure.account.cookie_parser import (
         normalize_proxy_url,
         parse_cookie_string,
-        split_proxy_from_paste,
     )
 
     items_to_import: list[dict[str, object]] = []
@@ -471,29 +560,34 @@ async def import_bundle(
 
     from aistudio_api.api.dependencies import is_admin_password_session
 
-    # get_active_account 也可能修复并写回 active；先校验整批的显式代理。
-    # 只保留有效覆盖值，不同时展开所有账号的 Cookie。空原文仍直接跳过。
-    proxy_overrides: dict[int, str] = {}
+    # get_active_account 也可能修复并写回 active。先校验整批的代理和结构化输入；
+    # 只保留原始文本，不同时展开所有账号的 Cookie。
+    prepared: list[tuple[int, dict[str, object], str | None, str]] = []
     for idx, item in enumerate(items_to_import):
+        text = _bundle_cookie_field(item)
+        if not text:
+            continue
+        auto_proxy, cookie_text = _split_import_text(text)
+        effective_proxy = auto_proxy
         item_proxy = item.get("proxy_url")
-        if item.get("cookies") and isinstance(item_proxy, str) and item_proxy.strip():
-            normalized = normalize_proxy_url(item_proxy)
-            if normalized is None:
+        if isinstance(item_proxy, str) and item_proxy.strip():
+            effective_proxy = normalize_proxy_url(item_proxy)
+            if effective_proxy is None:
                 raise HTTPException(status_code=400, detail="代理地址格式无法识别")
-            proxy_overrides[idx] = normalized
+        if cookie_text := _checked_cookie_text(cookie_text):
+            prepared.append((idx, item, effective_proxy, cookie_text))
 
-    had_active_account = account_service.get_active_account() is not None
+    if not prepared:
+        return ImportBundleResponse(imported_count=0, accounts=[])
+    had_active_account = False
     is_admin = is_admin_password_session(request)
     imported_accounts: list[AccountResponse] = []
-    for idx, item in enumerate(items_to_import):
-        raw_cookie_str = str(item.get("cookies") or "")
-        if not raw_cookie_str:
-            continue
-        auto_proxy, cookie_text = split_proxy_from_paste(raw_cookie_str)
-        effective_proxy = proxy_overrides.get(idx, auto_proxy)
+    for idx, item, effective_proxy, cookie_text in prepared:
         storage_state = parse_cookie_string(cookie_text)
         if not storage_state.get("cookies"):
             continue
+        if not imported_accounts:
+            had_active_account = account_service.get_active_account() is not None
 
         acc_name = str(item.get("name") or f"Account {idx + 1}")
         acc_email = str(item["email"]) if item.get("email") else None
