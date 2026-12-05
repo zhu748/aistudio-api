@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { refreshCurrentPage, refreshSuperseded } from '@/composables/usePageRefresh.ts'
+import { useRefreshFeedback } from '@/composables/usePageRefresh.ts'
 import { useRoute } from 'vue-router'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
@@ -15,7 +15,10 @@ const toast = useToastStore()
 
 const sidebarOpen = ref(false)
 const tokenModalOpen = ref(false)
-const refreshing = ref(false)
+const { refreshing, refresh: handleRefresh } = useRefreshFeedback(() => route.name, (ok) => {
+  if (ok) toast.success('当前页面数据已刷新')
+  else toast.error('部分数据刷新失败，请查看页面提示')
+})
 
 const routeMetaMap: Record<string, { title: string; subtitle: string }> = {
   '/requests': { title: '请求记录', subtitle: '查询最终结果、重试链路、耗时和关联日志' },
@@ -50,18 +53,6 @@ const currentHeader = computed(() => {
   )
 })
 
-async function handleRefresh() {
-  if (refreshing.value) return
-  refreshing.value = true
-  try {
-    const ok = await refreshCurrentPage()
-    if (ok === refreshSuperseded) return
-    if (ok) toast.success('当前页面数据已刷新')
-    else toast.error('部分数据刷新失败，请查看页面提示')
-  } finally {
-    refreshing.value = false
-  }
-}
 onMounted(() => {
   // 首帧去重：控制面板/账号池等视图挂载时已通过 usePolling(immediate) 拉起
   // fetchAll（子组件先于本布局 mounted，此时 loading 必为 true），布局层仅在

@@ -1,4 +1,4 @@
-import { onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onScopeDispose, onUnmounted, shallowRef, watch, type WatchSource } from 'vue'
 
 // 旧页面/筛选已被替换：既不是当前页面刷新成功，也不是需要提示的失败。
 export const refreshSuperseded = Symbol('refreshSuperseded')
@@ -12,8 +12,28 @@ export function usePageRefresh(refresh: Refresh) {
 }
 
 export async function refreshCurrentPage(): Promise<boolean | typeof refreshSuperseded> {
-  const results = await Promise.allSettled([...handlers].map((refresh) => refresh()))
+  const results = await Promise.allSettled([...handlers].map(async (refresh) => refresh()))
   if (results.some(result => result.status === 'fulfilled' && result.value === refreshSuperseded))
     return refreshSuperseded
   return results.every((result) => result.status === 'fulfilled' && result.value !== false)
+}
+
+// A route query may change without replacing its view (e.g. opening request details).
+export function useRefreshFeedback(page: WatchSource, report: (ok: boolean) => void) {
+  const pending = shallowRef<symbol>()
+  const abandon = () => { pending.value = undefined }
+  watch(page, abandon, { flush: 'sync' })
+  onScopeDispose(abandon)
+
+  async function refresh() {
+    if (pending.value) return
+    const owner = Symbol()
+    pending.value = owner
+    const result = await refreshCurrentPage()
+    if (pending.value !== owner) return
+    pending.value = undefined
+    if (result !== refreshSuperseded) report(result)
+  }
+
+  return { refreshing: computed(() => pending.value !== undefined), refresh }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onScopeDispose, ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig } from '@/types/system.ts'
@@ -52,6 +52,7 @@ const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activi
 ]
 
 let readVersion = 0
+onScopeDispose(() => { readVersion++ })
 
 async function loadConfig() {
   const version = ++readVersion
