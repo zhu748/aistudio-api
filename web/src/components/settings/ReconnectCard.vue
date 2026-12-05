@@ -1,65 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref } from 'vue'
-import { ApiError } from '@/api/client.ts'
-import { disconnectGraceInput } from './disconnectGraceInput.ts'
 import { systemApi } from '@/api/system.ts'
-import type { ReconnectConfig } from '@/types/system.ts'
 import Button from '@/components/ui/Button.vue'
 import { useToastStore } from '@/stores/toast.ts'
-import { errorMessage } from '@/utils/errors.ts'
+import { useReconnectSettings } from './useReconnectSettings.ts'
 
+const props = defineProps<{ visible: boolean }>()
 const toast = useToastStore()
-const current = ref<ReconnectConfig | null>(null)
-const draft = ref('')
-const busy = ref(false)
-const problem = ref('')
-const revision = ref<string | null>(null)
-let active = true
-onScopeDispose(() => { active = false })
-const seconds = computed(() => disconnectGraceInput(draft.value))
-const canSave = computed(() => !!revision.value && !busy.value && seconds.value !== null && (
-  current.value?.source === 'invalid' || seconds.value !== current.value?.disconnect_grace_seconds
-))
-
-function receive(data: ReconnectConfig, keepDraft: boolean) {
-  current.value = data
-  revision.value = data.base_revision
-  if (!keepDraft) draft.value = String(data.disconnect_grace_seconds)
-  problem.value = data.base_revision ? '' : '无法安全地只改这个字段，请在 config.yaml 原文中编辑。'
-}
-
-async function load(keepDraft = false) {
-  if (busy.value) return
-  busy.value = true
-  try {
-    const data = await systemApi.getReconnectConfig()
-    if (active) receive(data, keepDraft)
-  } catch (err) {
-    if (active) {
-      revision.value = null
-      problem.value = errorMessage(err, '未能读取断线宽限期')
-    }
-  } finally { busy.value = false }
-}
-
-async function save() {
-  if (!canSave.value || seconds.value === null || !revision.value) return
-  busy.value = true
-  try {
-    const data = await systemApi.updateReconnectConfig(seconds.value, revision.value)
-    if (active) {
-      receive(data, false)
-      toast.success('断线宽限期已保存，对新请求生效')
-    }
-  } catch (err) {
-    if (active) {
-      if (err instanceof ApiError && err.status === 409) revision.value = null
-      problem.value = errorMessage(err, '未能保存断线宽限期')
-    }
-  } finally { busy.value = false }
-}
-
-onMounted(() => { void load() })
+const { current, draft, busy, problem, unread, seconds, canSave, reload, save } =
+  useReconnectSettings(() => props.visible, systemApi, () => toast.success('断线宽限期已保存，对新请求生效'))
 </script>
 
 <template>
@@ -107,15 +55,16 @@ onMounted(() => { void load() })
       <span v-if="seconds === null">请输入 0 至 120 的整数。</span>
     </p>
     <div
-      v-if="problem"
-      role="alert"
-      class="space-y-2 text-xs text-amber-800"
+      v-if="problem || unread"
+      :role="problem ? 'alert' : 'status'"
+      class="space-y-2 text-xs"
+      :class="problem ? 'text-amber-800' : 'text-slate-600'"
     >
-      <p>{{ problem }}</p>
+      <p>{{ problem || '尚未读取断线宽限期。' }}</p>
       <Button
         size="xs"
         :disabled="busy"
-        @click="load(!!current)"
+        @click="reload"
       >
         {{ current ? '读取最新宽限期并保留草稿' : '重试读取宽限期' }}
       </Button>

@@ -237,7 +237,7 @@ usePageRefresh(loadConfig)
       class="space-y-5"
     >
       <KeepaliveCard />
-      <ReconnectCard />
+      <ReconnectCard :visible="activeTab === 'transport'" />
       <AntiTruncationCard />
     </div>
 
