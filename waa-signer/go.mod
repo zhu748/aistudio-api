@@ -7,7 +7,7 @@ require (
 	github.com/Mag1cFall/uquic v0.0.6-firefox.6
 	github.com/Mag1cFall/utls v1.8.2-firefox.3
 	github.com/bogdanfinn/tls-client v1.15.1
-	github.com/bogdanfinn/utls v1.7.7-barnius
+	github.com/bogdanfinn/utls v1.8.2-barnius
 	github.com/brainplusplus/go-browserforge v0.1.0
 	github.com/nlnwa/whatwg-url v0.6.2
 	golang.org/x/net v0.59.0
