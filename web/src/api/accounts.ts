@@ -1,0 +1,163 @@
+import { ApiError, request } from './client.ts'
+import type {
+  Account,
+  ImportCookiesRequest,
+  ImportCookiesResponse,
+  ProbeAndImportRequest,
+  ProbeAndImportResponse,
+  ImportBundleRequest,
+  ImportBundleResponse,
+  AccountPreset,
+  CreatePresetRequest,
+  SnapshotPresetRequest,
+  ApplyPresetResponse,
+} from '@/types'
+
+export interface CookieGroupPreview {
+  revision: string
+  members: Pick<Account, 'id' | 'name'>[]
+}
+
+const groupMembersPath = (cookieId: string) => `/api/accounts/group/${encodeURIComponent(cookieId)}/members`
+
+export const accountsApi = {
+  list(): Promise<Account[]> {
+    return request<Account[]>('/api/accounts')
+  },
+
+  async getActive(): Promise<Account | null> {
+    try {
+      return await request<Account>('/api/accounts/active')
+    } catch (err) {
+      // An empty/disabled pool is authoritative; a transient or unrelated 404 is not.
+      if (err instanceof ApiError && err.status === 404 && err.detail === '没有活跃账号') return null
+      throw err
+    }
+  },
+
+  activate(id: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/activate`, {
+      method: 'POST',
+    })
+  },
+  detectEmail(id: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/detect-email`, {
+      method: 'POST',
+    })
+  },
+  detectTier(id: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/detect-tier`, {
+      method: 'POST',
+    })
+  },
+
+  delete(id: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  update(id: string, name: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ name }),
+    })
+  },
+
+  importCookies(req: ImportCookiesRequest): Promise<ImportCookiesResponse> {
+    return request<ImportCookiesResponse>('/api/accounts/import-cookies', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  probeAndImport(req: ProbeAndImportRequest): Promise<ProbeAndImportResponse> {
+    return request<ProbeAndImportResponse>('/api/accounts/probe-import', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  previewCookieGroup(cookieId: string): Promise<unknown> {
+    return request<unknown>(groupMembersPath(cookieId))
+  },
+  deleteCookieGroup(cookieId: string, revision: string): Promise<{ deleted: number }> {
+    return request<{ deleted: number }>(`${groupMembersPath(cookieId)}?expected_revision=${encodeURIComponent(revision)}`, {
+      method: 'DELETE',
+    })
+  },
+  importBundle(req: ImportBundleRequest): Promise<ImportBundleResponse> {
+    return request<ImportBundleResponse>('/api/accounts/import-bundle', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  toggle(id: string, enabled?: boolean): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    })
+  },
+
+  updateGroup(id: string, group: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/group`, {
+      method: 'PUT',
+      body: JSON.stringify({ group }),
+    })
+  },
+
+  updateNotes(id: string, notes: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/notes`, {
+      method: 'PUT',
+      body: JSON.stringify({ notes }),
+    })
+  },
+
+  updateProxy(id: string, proxyUrl: string | null): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/proxy`, {
+      method: 'PUT',
+      body: JSON.stringify({ proxy_url: proxyUrl }),
+    })
+  },
+
+  listGroups(): Promise<string[]> {
+    return request<string[]>('/api/accounts/groups/list')
+  },
+
+  batchToggleGroup(group: string, enabled: boolean): Promise<{ ok: boolean; count: number; group: string; enabled: boolean }> {
+    return request(`/api/accounts/groups/${encodeURIComponent(group)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    })
+  },
+
+  listPresets(): Promise<AccountPreset[]> {
+    return request<AccountPreset[]>('/api/accounts/presets/list')
+  },
+
+  createPreset(req: CreatePresetRequest): Promise<AccountPreset> {
+    return request<AccountPreset>('/api/accounts/presets', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  createSnapshotPreset(req: SnapshotPresetRequest): Promise<AccountPreset> {
+    return request<AccountPreset>('/api/accounts/presets/snapshot', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  deletePreset(id: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/api/accounts/presets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  applyPreset(id: string): Promise<ApplyPresetResponse> {
+    return request<ApplyPresetResponse>(`/api/accounts/presets/${encodeURIComponent(id)}/apply`, {
+      method: 'POST',
+    })
+  },
+}

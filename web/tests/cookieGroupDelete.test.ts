@@ -1,0 +1,151 @@
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { createPinia, setActivePinia } from 'pinia'
+import { effectScope } from 'vue'
+import { accountsApi, type CookieGroupPreview } from '../src/api/accounts.ts'
+import { useCookieGroupDelete } from '../src/components/accounts/useCookieGroupDelete.ts'
+import { systemApi } from '../src/api/system.ts'
+import { useToastStore } from '../src/stores/toast.ts'
+
+function gate<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (err: Error) => void
+  const promise = new Promise<T>((a, b) => { resolve = a; reject = b })
+  return { promise, resolve, reject }
+}
+const snapshot = (digit = 'a'): CookieGroupPreview => ({
+  revision: digit.repeat(64),
+  members: ['A', 'B', 'C'].map((id) => ({ id, name: `Name ${id}` })),
+})
+function setup() {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const scope = effectScope()
+  const ui = scope.run(useCookieGroupDelete)!
+  const preview = spyOn(accountsApi, 'previewCookieGroup').mockResolvedValue(snapshot())
+  const write = spyOn(accountsApi, 'deleteCookieGroup').mockResolvedValue({ deleted: 3 })
+  spyOn(accountsApi, 'list').mockResolvedValue([])
+  spyOn(accountsApi, 'getActive').mockResolvedValue(null)
+  spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
+  const errors = () => useToastStore(pinia).toasts.filter((item) => item.type === 'error')
+  return { ...ui, scope, preview, write, errors }
+}
+afterEach(() => mock.restore())
+
+for (const late of ['success', 'failure'] as const) {
+  test(`cancel then reopen same target: ignore late ${late} and double submit`, async () => {
+    const ui = setup()
+    const old = gate<CookieGroupPreview>()
+    ui.preview.mockReturnValueOnce(old.promise)
+    const first = ui.previewGroupDelete('inside')
+    await ui.previewGroupDelete('inside')
+    await ui.confirmGroupDelete()
+    expect(ui.preview).toHaveBeenCalledTimes(1)
+    ui.cancelGroupDelete()
+    await ui.confirmGroupDelete()
+    expect(ui.write).not.toHaveBeenCalled()
+    await ui.previewGroupDelete('inside')
+    if (late === 'success') old.resolve(snapshot('b'))
+    else old.reject(new Error('stale failed read'))
+    await first
+    expect(ui.groupDelete.value?.preview).toEqual(snapshot())
+    expect(ui.errors()).toHaveLength(0)
+    const pending = gate<{ deleted: number }>()
+    ui.write.mockReturnValueOnce(pending.promise)
+    const confirmed = ui.confirmGroupDelete()
+    await ui.confirmGroupDelete()
+    await ui.previewGroupDelete('other')
+    expect(ui.groupDelete.value).toBeNull()
+    expect(ui.preview).toHaveBeenCalledTimes(2)
+    expect(ui.write.mock.calls).toEqual([['inside', snapshot().revision]])
+    pending.resolve({ deleted: 3 })
+    await confirmed
+    await ui.previewGroupDelete('other')
+    expect(ui.groupDelete.value?.id).toBe('other')
+    ui.scope.stop()
+  })
+}
+
+for (const fault of ['read fails', 'empty members', 'missing revision']) {
+  test(`${fault}: no fallback to cached table or unconditional DELETE`, async () => {
+    const ui = setup()
+    if (fault === 'read fails') ui.preview.mockRejectedValueOnce(new Error('preview unavailable'))
+    else ui.preview.mockResolvedValueOnce(fault === 'empty members'
+      ? { ...snapshot(), members: [] } : { ...snapshot(), revision: '' })
+    await ui.previewGroupDelete('inside')
+    expect(ui.groupDelete.value).toBeNull()
+    await ui.confirmGroupDelete()
+    expect(ui.errors()).toHaveLength(1)
+    expect(ui.write).not.toHaveBeenCalled()
+    ui.scope.stop()
+  })
+}
+
+const malformedPreviews: [string, unknown][] = [
+  ['null response', null],
+  ['array revision coercible to hex', { ...snapshot(), revision: [snapshot().revision] }],
+  ['non-array member list', { ...snapshot(), members: { 0: snapshot().members[0], length: 1 } }],
+  ['missing member fields', { ...snapshot(), members: [{}] }],
+  ['null member', { ...snapshot(), members: [null] }],
+  ['blank member ID', { ...snapshot(), members: [{ id: ' ', name: 'Blank id' }] }],
+  ['numeric member ID', { ...snapshot(), members: [{ id: 1, name: 'Numeric id' }] }],
+  ['non-string member name', { ...snapshot(), members: [{ id: 'A', name: false }] }],
+  ['duplicate member IDs', { ...snapshot(), members: [{ id: 'A', name: 'One' }, { id: 'A', name: 'Two' }] }],
+  ['an invalid member among valid members', { ...snapshot(), members: [...snapshot().members, {}] }],
+]
+for (const [label, body] of malformedPreviews) {
+  test(`${label}: a successful but malformed preview cannot authorize deletion`, async () => {
+    const ui = setup()
+    ui.preview.mockResolvedValueOnce(body)
+    await ui.previewGroupDelete('inside')
+    const offered = ui.groupDelete.value?.preview !== undefined
+    await ui.confirmGroupDelete()
+    expect(ui.write).not.toHaveBeenCalled()
+    expect(offered).toBe(false)
+    expect(ui.groupDelete.value).toBeNull()
+    expect(ui.errors().map((item) => item.message)).toEqual(['无法核对凭据组成员，未执行删除'])
+    ui.scope.stop()
+  })
+}
+
+test('unchanged member identity and a legacy empty display name are accepted', async () => {
+  const ui = setup()
+  const sample = { ...snapshot(), members: [{ id: 'Old.Id@Example', name: '' }] }
+  ui.preview.mockResolvedValueOnce(sample)
+  await ui.previewGroupDelete('inside')
+  expect(ui.groupDelete.value?.preview).toEqual(sample)
+  await ui.confirmGroupDelete()
+  expect(ui.write.mock.calls).toEqual([['inside', sample.revision]])
+  expect(ui.errors()).toHaveLength(0)
+  ui.scope.stop()
+})
+
+test('navigating away while the preview is pending cannot reopen or authorize a deletion', async () => {
+  const ui = setup()
+  const read = gate<CookieGroupPreview>()
+  ui.preview.mockReturnValueOnce(read.promise)
+  const p = ui.previewGroupDelete('inside')
+  ui.scope.stop()
+  read.resolve(snapshot())
+  await p
+  expect(ui.groupDelete.value).toBeNull()
+  await ui.confirmGroupDelete()
+  expect(ui.write).not.toHaveBeenCalled()
+})
+
+// Exercise the real transport normalization used by the app's /api/accounts/active.
+test('only the backend’s specific no-active 404 clears the active account', async () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  if (!storage) Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: () => null } })
+  const response = (status: number, message: string) => new Response(JSON.stringify({ error: { code: status, message } }), { status })
+  const fetch = spyOn(globalThis, 'fetch')
+  try {
+    fetch.mockResolvedValueOnce(response(404, '没有活跃账号'))
+    expect(await accountsApi.getActive()).toBeNull()
+    for (const [status, message] of [[404, 'Not Found'], [503, '临时不可用']] as const) {
+      fetch.mockResolvedValueOnce(response(status, message))
+      await expect(accountsApi.getActive()).rejects.toMatchObject({ status, message })
+    }
+  } finally {
+    if (!storage) Reflect.deleteProperty(globalThis, 'sessionStorage')
+  }
+})

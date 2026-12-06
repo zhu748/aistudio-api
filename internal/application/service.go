@@ -1,0 +1,1316 @@
+package application
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/config"
+	"aistudioapi/internal/domain"
+	"aistudioapi/internal/gateway"
+	"aistudioapi/internal/logging"
+	"aistudioapi/internal/requestctx"
+	"aistudioapi/internal/rotator"
+	"aistudioapi/internal/signatures"
+	"aistudioapi/internal/waa"
+	"aistudioapi/internal/wire"
+)
+
+// Service orchestrates accounts, retries and the Gemini lifecycle.
+type Service struct {
+	Store     *accounts.Store
+	Rotator   *rotator.Rotator
+	Client    *gateway.Client
+	Discovery *gateway.Discovery
+	Settings  *config.Settings
+	Stats     *Stats
+
+	mu sync.Mutex
+}
+
+// NewService creates the application service.
+func NewService(store *accounts.Store, rot *rotator.Rotator, client *gateway.Client, discovery *gateway.Discovery, settings *config.Settings) *Service {
+	return &Service{Store: store, Rotator: rot, Client: client, Discovery: discovery, Settings: settings}
+}
+
+func (s *Service) maxRetries() int {
+	if s.Rotator != nil {
+		return s.Rotator.MaxRetries()
+	}
+	return 3
+}
+
+func (s *Service) activeProxy() string {
+	if s == nil || s.Client == nil || s.Client.Session == nil {
+		return ""
+	}
+	return s.Client.Session.Context().ProxyURL
+}
+
+var compatProviderPrefixes = []string{
+	"anthropic/",
+	"openai/",
+	"google/",
+	"gcp/",
+	"meta/",
+	"mistral/",
+	"mistralai/",
+	"qwen/",
+	"deepseek/",
+	"zhipu/",
+	"moonshot/",
+	"moonshotai/",
+	"grok/",
+	"x-ai/",
+	"xai/",
+	"amazon/",
+	"openrouter/",
+}
+
+func stripCompatProviderPrefix(model string) string {
+	trimmed := strings.TrimSpace(model)
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range compatProviderPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return trimmed[len(prefix):]
+		}
+	}
+	return trimmed
+}
+
+// ResolveCompatModel maps an OpenAI/Claude model identifier using compat
+// config rules (model_mapping with exact, hyphen-prefix & longest-prefix
+// wildcard matching, provider prefix stripping, and default_model /
+// AISTUDIO_DEFAULT_TEXT_MODEL fallback for non-Gemini names).
+func (s *Service) ResolveCompatModel(protocol, model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return trimmed
+	}
+	bare := stripCompatProviderPrefix(trimmed)
+	doc := config.Get()
+	compat, _ := doc["compat"].(map[string]any)
+	section, _ := compat[protocol].(map[string]any)
+	if section != nil {
+		if mapping, _ := section["model_mapping"].(map[string]any); len(mapping) > 0 {
+			for _, candidate := range []string{trimmed, bare} {
+				if candidate == "" {
+					continue
+				}
+				if target := lookupModelMapping(mapping, candidate); target != "" {
+					return target
+				}
+				variant, suffix := splitVariantSuffix(candidate)
+				if suffix != "" {
+					if target := lookupModelMapping(mapping, variant); target != "" {
+						return target + suffix
+					}
+				}
+			}
+		}
+	}
+	lower := strings.ToLower(strings.TrimPrefix(bare, "models/"))
+	if strings.HasPrefix(lower, "gemini") || strings.HasPrefix(lower, "gemma") ||
+		strings.HasPrefix(lower, "imagen") || strings.HasPrefix(lower, "veo") ||
+		strings.HasPrefix(lower, "lyria") || strings.HasPrefix(lower, "learnlm") {
+		return bare
+	}
+	if s != nil && s.Discovery != nil {
+		if _, ok := s.Discovery.GetModel(bare); ok {
+			return bare
+		}
+	}
+	_, suffix := splitVariantSuffix(bare)
+	if section != nil {
+		if def, ok := section["default_model"].(string); ok && strings.TrimSpace(def) != "" {
+			return strings.TrimSpace(def) + suffix
+		}
+	}
+	if envDef := strings.TrimSpace(os.Getenv("AISTUDIO_DEFAULT_TEXT_MODEL")); envDef != "" {
+		return envDef + suffix
+	}
+	return bare
+}
+
+func lookupModelMapping(mapping map[string]any, model string) string {
+	if v, ok := mapping[model].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	stripped := strings.TrimPrefix(model, "models/")
+	if v, ok := mapping[stripped].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	lowerModel := strings.ToLower(model)
+	lowerStripped := strings.ToLower(stripped)
+	bestPrefixLen := -1
+	bestPrefix := ""
+	for k, raw := range mapping {
+		v, ok := raw.(string)
+		v = strings.TrimSpace(v)
+		if !ok || v == "" {
+			continue
+		}
+		if strings.EqualFold(k, model) || strings.EqualFold(k, stripped) {
+			return v
+		}
+		if strings.HasSuffix(k, "*") {
+			prefix := strings.ToLower(strings.TrimSuffix(k, "*"))
+			if prefix != "" && (strings.HasPrefix(lowerModel, prefix) || strings.HasPrefix(lowerStripped, prefix)) {
+				if len(prefix) > bestPrefixLen {
+					bestPrefixLen = len(prefix)
+					bestPrefix = v
+				}
+			}
+			continue
+		}
+		lowerKey := strings.ToLower(strings.TrimPrefix(k, "models/"))
+		if lowerKey != "" {
+			boundary := lowerKey + "-"
+			if strings.HasPrefix(lowerModel, boundary) || strings.HasPrefix(lowerStripped, boundary) {
+				if len(boundary) > bestPrefixLen {
+					bestPrefixLen = len(boundary)
+					bestPrefix = v
+				}
+			}
+		}
+	}
+	return bestPrefix
+}
+
+func splitVariantSuffix(model string) (string, string) {
+	lower := strings.ToLower(model)
+	if strings.HasSuffix(lower, "-at-stream") {
+		return model[:len(model)-len("-at-stream")], model[len(model)-len("-at-stream"):]
+	}
+	if strings.HasSuffix(lower, "-at") {
+		return model[:len(model)-len("-at")], model[len(model)-len("-at"):]
+	}
+	if strings.HasSuffix(model, " [防截断]") {
+		return model[:len(model)-len(" [防截断]")], " [防截断]"
+	}
+	if strings.HasSuffix(model, "[防截断]") {
+		return model[:len(model)-len("[防截断]")], "[防截断]"
+	}
+	return model, ""
+}
+
+func (s *Service) requiredTiers(model string) []string {
+	if s.Discovery == nil {
+		return nil
+	}
+	return s.Discovery.GetRequiredTiers(model)
+}
+
+func (s *Service) switchToAccountLocked(next accounts.Meta) bool {
+	if s.Store == nil || s.Client == nil || s.Client.Session == nil {
+		return false
+	}
+	if _, err := s.Client.Session.ActivateAccount(s.Store, next.ID); err != nil {
+		return false
+	}
+	if s.Discovery != nil {
+		s.Discovery.InvalidateCache()
+	}
+	return true
+}
+
+// selectAccount chooses the next serving account under the rotation lock.
+func (s *Service) selectAccount(model string) (accounts.Meta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	active, ok := s.Store.Active()
+	if !ok {
+		if s.Settings != nil && s.Settings.AuthFile != "" {
+			return accounts.Meta{}, nil
+		}
+		return accounts.Meta{}, domain.SessionExpiredf("All accounts have expired sessions. Please import fresh cookies.")
+	}
+	required := s.requiredTiers(model)
+	if s.Rotator != nil {
+		// Consult the rotator so strategy (sticky/least_used) and tier_weights
+		// take effect even when the currently active account is still healthy.
+		if next := s.Rotator.GetNextAccount(model, active.ID, "", required, nil, false); next != nil && next.ID != active.ID && s.Rotator.IsAccountAvailable(next.ID, model) {
+			if s.switchToAccountLocked(*next) {
+				active = *next
+			}
+		}
+	}
+	if len(required) > 0 && !tierAllowed(required, active.Tier) {
+		if !s.trySwitchAccountLocked(model, "", required, false, false) {
+			return accounts.Meta{}, domain.AuthErrorf("模型 '%s' 需要 Google AI Studio %s 订阅，当前账号池中无就绪的付费账号。", model, strings.Join(required, " / "))
+		}
+		active, _ = s.Store.Active()
+	}
+	if s.Rotator != nil {
+		if !active.Enabled || active.VerificationRequired || !s.Rotator.IsAccountAvailable(active.ID, model) {
+			if s.trySwitchAccountLocked(model, active.ID, required, false, false) {
+				active, _ = s.Store.Active()
+			}
+		}
+	}
+	if !active.Enabled || active.VerificationRequired {
+		return accounts.Meta{}, domain.SessionExpiredf("No enabled and verified accounts are available.")
+	}
+	if s.Rotator != nil {
+		if s.Rotator.IsSessionExpired(active.ID) {
+			return accounts.Meta{}, domain.SessionExpiredf("All eligible accounts have expired sessions")
+		}
+		if !s.Rotator.IsAccountAvailable(active.ID, model) {
+			return accounts.Meta{}, domain.UsageLimitf("All eligible accounts are in cooldown for this model")
+		}
+	}
+	if len(required) > 0 && !tierAllowed(required, active.Tier) {
+		return accounts.Meta{}, domain.AuthErrorf("No eligible account tier for model '%s'.", model)
+	}
+	return active, nil
+}
+
+func (s *Service) captureAccount(model string) (accounts.Meta, gateway.SessionContext, error) {
+	required := s.requiredTiers(model)
+	const maxCredentialAttempts = 4
+	var lastErr error
+	for i := 0; i < maxCredentialAttempts; i++ {
+		active, err := s.selectAccount(model)
+		if err != nil {
+			if lastErr != nil {
+				return accounts.Meta{}, gateway.SessionContext{}, lastErr
+			}
+			return accounts.Meta{}, gateway.SessionContext{}, err
+		}
+		authPath := s.Store.AuthPath(active.ID)
+		meta := &active
+		if active.ID == "" {
+			authPath = s.Settings.AuthFile
+			meta = nil
+		}
+		sess, err := s.Client.Session.AccountContext(authPath, meta)
+		if err != nil {
+			lastErr = domain.TransportErrorf("failed to load account credentials: %s", err.Error())
+			if active.ID != "" && s.TrySwitchAccount(model, active.ID, required, false, false) {
+				continue
+			}
+			return accounts.Meta{}, gateway.SessionContext{}, lastErr
+		}
+		if len(sess.Cookies) == 0 {
+			lastErr = domain.SessionExpiredf("Account has no cookies")
+			if active.ID != "" && s.TrySwitchAccount(model, active.ID, required, true, false) {
+				continue
+			}
+			return accounts.Meta{}, gateway.SessionContext{}, lastErr
+		}
+		return active, sess, nil
+	}
+	if lastErr == nil {
+		lastErr = domain.SessionExpiredf("No usable account credentials available")
+	}
+	return accounts.Meta{}, gateway.SessionContext{}, lastErr
+}
+
+func tierAllowed(required []string, tier string) bool {
+	for _, t := range required {
+		if strings.EqualFold(t, tier) {
+			return true
+		}
+	}
+	return false
+}
+
+// TrySwitchAccount moves the active account to the next candidate.
+func (s *Service) TrySwitchAccount(model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trySwitchAccountLocked(model, failedID, requiredTiers, sessionExpired, verification)
+}
+
+func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
+	if s.Rotator == nil {
+		return false
+	}
+	if len(requiredTiers) == 0 {
+		requiredTiers = s.requiredTiers(model)
+	}
+	if verification && failedID != "" {
+		_, err := s.Store.Edit(failedID, func(meta *accounts.Meta) {
+			meta.VerificationRequired = true
+			meta.Enabled = false
+		})
+		if err == nil {
+			s.Rotator.RecordAuthError(failedID, model)
+		}
+	}
+	if sessionExpired && failedID != "" {
+		s.Rotator.RecordSessionExpired(failedID, true)
+	}
+	next := s.Rotator.GetNextAccount(model, s.Store.ActiveID(), failedID, requiredTiers, nil, sessionExpired)
+	if next == nil || (failedID != "" && next.ID == failedID) || !s.Rotator.IsAccountAvailable(next.ID, model) {
+		return false
+	}
+	return s.switchToAccountLocked(*next)
+}
+
+func (s *Service) rotateAccountCookies(ctx context.Context, accountID string) {
+	if s == nil || s.Store == nil || accountID == "" {
+		return
+	}
+	cookies, err := s.Store.LoadCookies(accountID)
+	if err != nil || len(cookies) == 0 {
+		return
+	}
+	proxy := ""
+	if meta, ok := s.Store.Get(accountID); ok && meta.ProxyURL != nil && strings.TrimSpace(*meta.ProxyURL) != "" {
+		proxy = strings.TrimSpace(*meta.ProxyURL)
+	} else if s.Client != nil && s.Client.Session != nil {
+		proxy = s.Client.Session.GlobalProxy()
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	updated, err := accounts.RotateCookies(rctx, cookies, proxy)
+	if err != nil {
+		return
+	}
+	if s.Client != nil && s.Client.Session != nil {
+		session := s.Client.Session
+		var changed []string
+		changed, err = session.CommitCookieRotation(s.Store, accountID, cookies, updated)
+		if err == nil && len(changed) == 0 && s.Store.ActiveID() == accountID {
+			// The auth retry still needs a fresh proof when cookies did not change.
+			session.InvalidateProofCache()
+		}
+	} else {
+		_, err = s.Store.CommitCookieRotation(accountID, cookies, updated)
+	}
+	if err != nil && !errors.Is(err, accounts.ErrCookiesChanged) && !errors.Is(err, accounts.ErrAccountNotFound) {
+		logging.Warning("accounts", "failed to save cookie rotation for %s: %v", accountID, err)
+	}
+}
+
+func (s *Service) recordAccountMeta(ctx context.Context, serving accounts.Meta, sess gateway.SessionContext, model string) {
+	tracker := requestctx.GetTracker(ctx)
+	if tracker == nil {
+		return
+	}
+	tracker.SetAccount(serving.ID, serving.Name, sess.ProxyURL)
+	if s.Client != nil && s.Client.Signer != nil {
+		tracker.SetSigner(s.Client.Signer.ServerURL())
+	}
+	tracker.SetModel(strings.TrimPrefix(model, "models/"), "")
+}
+
+func (s *Service) recordStatsAndRotator(servingID, model string, success bool, usage map[string]any, finish string) {
+	if s.Rotator != nil && servingID != "" {
+		s.Rotator.RecordOutcome(servingID, model, success, usage)
+	}
+	if s.Stats != nil {
+		status := "error"
+		if success {
+			status = "success"
+		}
+		s.Stats.Record(model, status, usage, finish)
+	}
+}
+
+func (s *Service) recordTerminalError(servingID, model string, err error) {
+	if err == nil {
+		return
+	}
+	e := domain.AsError(err)
+	// Rate limits were already counted in handleAttemptError (RecordRateLimited + RecordRequest + Stats).
+	if e.Kind == domain.KindUsageLimit {
+		return
+	}
+	s.recordStatsAndRotator(servingID, model, false, nil, "")
+}
+
+// traceFromContext extracts the per-request signature trace (nil outside
+// model calls).
+func traceFromContext(ctx context.Context) *signatures.Trace {
+	if v, ok := requestctx.Trace(ctx).(*signatures.Trace); ok {
+		return v
+	}
+	return nil
+}
+
+func partSignatureCarrier(part map[string]any) (string, string, string) {
+	if part == nil {
+		return "unknown", "", ""
+	}
+	if fc, ok := part["functionCall"].(map[string]any); ok {
+		name, _ := fc["name"].(string)
+		callID, _ := fc["id"].(string)
+		return "function_call", name, callID
+	}
+	if thought, _ := part["thought"].(bool); thought {
+		return "thought", "", ""
+	}
+	if _, ok := part["inlineData"]; ok {
+		return "inline_data", "", ""
+	}
+	if _, ok := part["text"]; ok {
+		return "text", "", ""
+	}
+	return "part", "", ""
+}
+
+// generationScope derives the model-turn replay scope for a request.
+func generationScope(ctx context.Context, sess gateway.SessionContext, req *GeminiRequest, tools, toolConfig []any) string {
+	var systemInstruction any
+	if req.SystemInstruction != nil {
+		role := req.SystemInstruction.Role
+		if role == "" {
+			role = "user"
+		}
+		content := &wire.Content{Role: role}
+		for _, part := range req.SystemInstruction.Parts {
+			content.Parts = append(content.Parts, convertPart(part))
+		}
+		systemInstruction = content.ToWire()
+	}
+	return gateway.ComputeTurnScope(requestctx.KeyID(ctx), sess.AuthFile, sess.AuthUser, req.Model, systemInstruction, tools, toolConfig)
+}
+
+func sendFrame(ctx context.Context, out chan<- map[string]any, frame map[string]any) bool {
+	select {
+	case out <- frame:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// GenerateContent performs a unary generation with retries and failover.
+func (s *Service) GenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool) (map[string]any, error) {
+	requestedModel := strings.TrimPrefix(model, "models/")
+	variant, _ := ResolveModelVariant(model)
+	model = variant.ModelPath
+	req.Model = model
+	tracker := requestctx.GetTracker(ctx)
+	if tracker != nil {
+		tracker.SetModel(strings.TrimPrefix(model, "models/"), requestedModel)
+	}
+	wireReq, normTools, normToolConfig, err := BuildWireRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	override := antiOverride
+	if variant.AntiTruncation && override == nil {
+		v := true
+		override = &v
+	}
+	atCtx := PrepareAntiTruncation(req, wireReq, override)
+	var migration *gateway.HistorySignatureMigration
+	if req.MigrateHistory {
+		migration = gateway.NewHistorySignatureMigration()
+	}
+	trace := traceFromContext(ctx)
+	if trace != nil {
+		trace.RecordClientContents(wireReq.Contents)
+	}
+	attempts := s.maxRetries() + 5
+	auth403Count := 0
+	transientRetries := 0
+	var lastErr error
+	var lastServingID string
+	var prevServingID string
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, domain.AsError(ctx.Err())
+		}
+		serving, sess, err := s.captureAccount(model)
+		if err != nil {
+			return nil, err
+		}
+		servingID := serving.ID
+		if prevServingID != "" && servingID != prevServingID {
+			auth403Count = 0
+			transientRetries = 0
+			if req.MigrateHistory {
+				migration = gateway.NewHistorySignatureMigration()
+			}
+		}
+		prevServingID = servingID
+		lastServingID = servingID
+		s.recordAccountMeta(ctx, serving, sess, model)
+		scope := ""
+		if !atCtx.Active {
+			scope = generationScope(ctx, sess, req, normTools, normToolConfig)
+		}
+		if trace != nil {
+			trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
+			trace.ResetAttempt()
+		}
+		attemptStart := time.Now()
+		output, err := s.Client.GenerateContent(ctx, wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: migration, Trace: trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
+		if err == nil && len(output.Candidates) == 0 {
+			err = domain.TransportErrorf("upstream returned no usable content or finish reason on HTTP 200")
+		}
+		if err == nil {
+			waa.Default.RecordProofAccepted(servingID)
+			if tracker != nil {
+				tracker.MarkFirstByte()
+				tracker.AddAttempt(requestctx.AttemptInfo{
+					AccountID:  servingID,
+					Proxy:      sess.ProxyURL,
+					StatusCode: 200,
+					ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+				})
+			}
+			RestoreAntiTruncationOutput(output, atCtx)
+			if trace != nil && len(output.Candidates) > 0 {
+				trace.RecordClientOutParts(output.Candidates[0].OrderedParts)
+				trace.EmitInboundLog()
+			}
+			responseModel := output.Model
+			if responseModel == "" {
+				responseModel = strings.TrimPrefix(model, "models/")
+			}
+			resp := BuildGeminiResponse(output, responseModel)
+			finish := domain.ToGeminiFinishReason(output.Candidates[0].FinishReason, output.Candidates[0].FinishReasonSet)
+			if tracker != nil {
+				tracker.SetFinishReason(finish)
+				tracker.SetUsage(output.Usage)
+			}
+			if !HasBufferedOutput(resp) {
+				resp = appendDiagnostic(resp, fmt.Sprintf(EmptyOutputDiagnostic, finish))
+				s.recordStatsAndRotator(servingID, model, false, nil, finish)
+			} else {
+				s.recordStatsAndRotator(servingID, model, true, output.Usage, finish)
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if tracker != nil {
+			status, msg, _ := domain.ClassifyPayload(err)
+			tracker.AddAttempt(requestctx.AttemptInfo{
+				AccountID:  servingID,
+				Proxy:      sess.ProxyURL,
+				StatusCode: status,
+				ErrorCode:  status,
+				ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+				Error:      msg,
+			})
+		}
+		if domain.IsCorruptedThoughtSignature(err) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
+			// Upstream rejected an externally-imported history
+			// signature: retry once with SKIP-migrated turns.
+			migration.Retrying = true
+			continue
+		}
+		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &transientRetries, false, &auth403Count)
+		if !retry {
+			s.recordTerminalError(servingID, model, httpErr)
+			if tracker != nil {
+				_, msg, _ := domain.ClassifyPayload(httpErr)
+				tracker.SetError(msg)
+			}
+			return nil, httpErr
+		}
+		if httpErr != nil {
+			lastErr = httpErr
+		}
+	}
+	if lastErr == nil {
+		lastErr = domain.TransportErrorf("upstream request failed after retries")
+	}
+	s.recordTerminalError(lastServingID, model, lastErr)
+	if tracker != nil {
+		_, msg, _ := domain.ClassifyPayload(lastErr)
+		tracker.SetError(msg)
+	}
+	return nil, lastErr
+}
+
+func appendDiagnostic(resp map[string]any, text string) map[string]any {
+	candidates, _ := resp["candidates"].([]any)
+	if len(candidates) > 0 {
+		if cm, ok := candidates[0].(map[string]any); ok {
+			content, _ := cm["content"].(map[string]any)
+			parts, _ := content["parts"].([]any)
+			parts = append(parts, map[string]any{"text": text})
+			content["parts"] = parts
+			cm["content"] = content
+			candidates[0] = cm
+			resp["candidates"] = candidates
+		}
+	}
+	return resp
+}
+
+func (s *Service) handleAttemptError(ctx context.Context, err error, model, servingID string, transientRetries *int, yielded bool, auth403Count *int) (bool, error) {
+	e := domain.AsError(err)
+	required := s.requiredTiers(model)
+	nextTransient := func() int {
+		if transientRetries == nil {
+			return 0
+		}
+		cur := *transientRetries
+		*transientRetries++
+		return cur
+	}
+	switch {
+	case e.Kind == domain.KindSessionExpired:
+		if !yielded && s.TrySwitchAccount(model, servingID, required, true, false) {
+			return true, nil
+		}
+		if yielded && s.Rotator != nil && servingID != "" {
+			s.Rotator.RecordSessionExpired(servingID, true)
+		}
+		return false, e
+	case e.Kind == domain.KindVerificationRequired:
+		if !yielded && s.TrySwitchAccount(model, servingID, required, false, true) {
+			return true, nil
+		}
+		if yielded && servingID != "" {
+			if s.Store != nil {
+				_, _ = s.Store.Edit(servingID, func(meta *accounts.Meta) {
+					meta.VerificationRequired = true
+					meta.Enabled = false
+				})
+			}
+			if s.Rotator != nil {
+				s.Rotator.RecordAuthError(servingID, model)
+			}
+		}
+		return false, e
+	case e.Kind == domain.KindAuth:
+		if yielded {
+			waa.Default.RecordProofAccepted(servingID)
+			return false, e
+		}
+		if domain.IsPermanentForbiddenMessage(e.Message) {
+			if s.Rotator != nil && servingID != "" {
+				s.Rotator.RecordAuthError(servingID, model)
+			}
+			if s.TrySwitchAccount(model, servingID, required, false, false) {
+				return true, nil
+			}
+			return false, e
+		}
+		count := 1
+		if auth403Count != nil {
+			*auth403Count++
+			count = *auth403Count
+		}
+		waa.Default.RecordProofRejected(servingID)
+		if count == 1 && !waa.Default.IsDegraded() && s.Rotator != nil && servingID != "" {
+			s.Rotator.RecordAuthError(servingID, model)
+		}
+		if waa.Default.IsDegraded() && count >= 3 {
+			return false, domain.AuthErrorf("WAA proof signer circuit breaker open (cooldown %ds): %s", waa.Default.CooldownRemaining(), e.Message)
+		}
+		switch count {
+		case 1, 2:
+			if s.Client != nil && s.Client.Session != nil {
+				s.Client.Session.InvalidateProofCache()
+			}
+			return true, nil
+		case 3, 4:
+			s.rotateAccountCookies(ctx, servingID)
+			return true, nil
+		case 5:
+			if s.TrySwitchAccount(model, servingID, required, false, false) {
+				return true, nil
+			}
+			return false, e
+		default:
+			return false, e
+		}
+	case e.Kind == domain.KindUsageLimit:
+		if s.Rotator != nil && servingID != "" {
+			s.Rotator.RecordRateLimited(servingID, model)
+			s.Rotator.RecordRequest(servingID, model, false)
+		}
+		if s.Stats != nil {
+			s.Stats.Record(model, "rate_limited", nil, "")
+		}
+		if !yielded && s.TrySwitchAccount(model, servingID, required, false, false) {
+			return true, nil
+		}
+		return false, e
+	case e.Kind == domain.KindMemory || e.Kind == domain.KindSize:
+		return false, e
+	case e.Kind == domain.KindTransport:
+		if !yielded {
+			if tr := nextTransient(); tr < 2 {
+				if !sleepBackoff(ctx, tr) {
+					return false, domain.AsError(ctx.Err())
+				}
+				return true, nil
+			}
+		}
+		return false, e
+	case e.Kind == domain.KindRequest:
+		if !yielded && e.Status == 204 {
+			if tr := nextTransient(); tr == 0 {
+				return true, nil
+			}
+		}
+		if !yielded && (e.Status == 502 || e.Status == 503 || e.Status == 504) {
+			if tr := nextTransient(); tr < 2 {
+				if !sleepBackoff(ctx, tr) {
+					return false, domain.AsError(ctx.Err())
+				}
+				return true, nil
+			}
+		}
+		if !yielded && domain.IsTransientRPCError(e) {
+			if tr := nextTransient(); tr < 2 {
+				return true, nil
+			}
+		}
+		return false, e
+	default:
+		if !yielded && domain.IsRetryableUpstreamError(e) {
+			if tr := nextTransient(); tr < 2 {
+				if !sleepBackoff(ctx, tr) {
+					return false, domain.AsError(ctx.Err())
+				}
+				return true, nil
+			}
+		}
+		return false, e
+	}
+}
+
+func sleepBackoff(ctx context.Context, attempt int) bool {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 6 {
+		attempt = 6
+	}
+	delay := 0.5 * float64(int(1)<<uint(attempt)) * (0.8 + 0.4*rand.Float64())
+	timer := time.NewTimer(time.Duration(delay * float64(time.Second)))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// CountTokens performs the CountTokens RPC with retries.
+func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequest) (map[string]any, error) {
+	variant, _ := ResolveModelVariant(model)
+	model = variant.ModelPath
+	if len(req.Contents) == 0 {
+		return nil, domain.RequestError(400, "contents is required")
+	}
+	var contents []*wire.Content
+	if req.SystemInstruction != nil {
+		sc := &wire.Content{Role: "user"}
+		for _, part := range req.SystemInstruction.Parts {
+			sc.Parts = append(sc.Parts, convertPart(part))
+		}
+		contents = append(contents, sc)
+	}
+	for _, c := range req.Contents {
+		role := c.Role
+		if role == "" {
+			role = "user"
+		}
+		wc := &wire.Content{Role: role}
+		for _, part := range c.Parts {
+			wc.Parts = append(wc.Parts, convertPart(part))
+		}
+		contents = append(contents, wc)
+	}
+	required := s.requiredTiers(model)
+	attempts := s.maxRetries() + 2
+	transientRetries := 0
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, domain.AsError(ctx.Err())
+		}
+		serving, sess, err := s.captureAccount(model)
+		if err != nil {
+			return nil, err
+		}
+		servingID := serving.ID
+		total, err := s.Client.CountTokens(ctx, model, contents, sess)
+		if err == nil {
+			return map[string]any{"totalTokens": total}, nil
+		}
+		e := domain.AsError(err)
+		lastErr = e
+		switch {
+		case e.Kind == domain.KindVerificationRequired:
+			if s.TrySwitchAccount(model, servingID, required, false, true) {
+				continue
+			}
+			return nil, e
+		case e.Kind == domain.KindSessionExpired:
+			if s.TrySwitchAccount(model, servingID, required, true, false) {
+				continue
+			}
+			return nil, e
+		case e.Kind == domain.KindAuth:
+			if attempt == 0 && s.TrySwitchAccount(model, servingID, required, false, false) {
+				continue
+			}
+			return nil, e
+		case e.Kind == domain.KindUsageLimit:
+			if s.Rotator != nil && servingID != "" {
+				s.Rotator.RecordRateLimited(servingID, model)
+			}
+			if s.TrySwitchAccount(model, servingID, required, false, false) {
+				continue
+			}
+			return nil, e
+		default:
+			if domain.IsRetryableUpstreamError(e) && transientRetries < 2 {
+				tr := transientRetries
+				transientRetries++
+				if !sleepBackoff(ctx, tr) {
+					return nil, domain.AsError(ctx.Err())
+				}
+				continue
+			}
+			return nil, e
+		}
+	}
+	if lastErr == nil {
+		lastErr = domain.TransportErrorf("countTokens failed after retries")
+	}
+	return nil, lastErr
+}
+
+// StreamGenerateContent performs a streaming generation with retries.
+func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool, includeStartUsage bool) (<-chan map[string]any, error) {
+	requestedModel := strings.TrimPrefix(model, "models/")
+	variant, _ := ResolveModelVariant(model)
+	model = variant.ModelPath
+	req.Model = model
+	tracker := requestctx.GetTracker(ctx)
+	if tracker != nil {
+		tracker.SetModel(strings.TrimPrefix(model, "models/"), requestedModel)
+	}
+	wireReq, normTools, normToolConfig, err := BuildWireRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	override := antiOverride
+	if variant.AntiTruncation && override == nil {
+		v := true
+		override = &v
+	}
+	atCtx := PrepareAntiTruncation(req, wireReq, override)
+	var migration *gateway.HistorySignatureMigration
+	if req.MigrateHistory {
+		migration = gateway.NewHistorySignatureMigration()
+	}
+	trace := traceFromContext(ctx)
+	if trace != nil {
+		trace.RecordClientContents(wireReq.Contents)
+	}
+	out := make(chan map[string]any, 1)
+	if variant.Buffered && atCtx.Active {
+		go s.streamBufferedAntiTruncation(ctx, model, req, wireReq, normTools, normToolConfig, atCtx, migration, trace, out)
+		return out, nil
+	}
+	go func() {
+		defer close(out)
+		attempts := s.maxRetries() + 5
+		auth403Count := 0
+		transientRetries := 0
+		var lastErr error
+		var lastServingID string
+		var prevServingID string
+		for attempt := 0; attempt < attempts; attempt++ {
+			if ctx.Err() != nil {
+				sendFrame(ctx, out, errorFrame(domain.AsError(ctx.Err())))
+				return
+			}
+			serving, sess, err := s.captureAccount(model)
+			if err != nil {
+				sendFrame(ctx, out, errorFrame(err))
+				return
+			}
+			servingID := serving.ID
+			if prevServingID != "" && servingID != prevServingID {
+				auth403Count = 0
+				transientRetries = 0
+				if req.MigrateHistory {
+					migration = gateway.NewHistorySignatureMigration()
+				}
+			}
+			prevServingID = servingID
+			lastServingID = servingID
+			s.recordAccountMeta(ctx, serving, sess, model)
+			scope := ""
+			if !atCtx.Active {
+				scope = generationScope(ctx, sess, req, normTools, normToolConfig)
+			}
+			if trace != nil {
+				trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
+				trace.ResetAttempt()
+			}
+			attemptStart := time.Now()
+			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			events, err := s.Client.StreamGenerateContent(attemptCtx, wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: migration, Trace: trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
+			if err != nil {
+				cancelAttempt()
+				lastErr = err
+				if tracker != nil {
+					status, msg, _ := domain.ClassifyPayload(err)
+					tracker.AddAttempt(requestctx.AttemptInfo{
+						AccountID:  servingID,
+						Proxy:      sess.ProxyURL,
+						StatusCode: status,
+						ErrorCode:  status,
+						ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+						Error:      msg,
+					})
+				}
+				retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &transientRetries, false, &auth403Count)
+				if retry {
+					if httpErr != nil {
+						lastErr = httpErr
+					}
+					continue
+				}
+				s.recordTerminalError(servingID, model, httpErr)
+				if tracker != nil {
+					_, msg, _ := domain.ClassifyPayload(httpErr)
+					tracker.SetError(msg)
+				}
+				sendFrame(ctx, out, errorFrame(httpErr))
+				return
+			}
+			atStream := NewAntiTruncationStream(atCtx)
+			yielded := false
+			var lastUsage map[string]any
+			var responseID string
+			finishReason := 0
+			finishSet := false
+			completed := false
+			non200Status := 0
+			var streamErr error
+			for ev := range events {
+				switch ev.Type {
+				case "status":
+					if ev.Status != 200 {
+						// Do not break here: the client emits the typed
+						// error event (429/401/403/400) right after status.
+						non200Status = ev.Status
+					}
+				case "usage":
+					if len(ev.Usage) > 0 {
+						lastUsage = ev.Usage
+					}
+				case "response_id":
+					responseID = ev.ResponseID
+				case "ordered_parts":
+					for _, outPart := range atStream.FeedParts(ev.Parts) {
+						if len(outPart.Part) == 0 {
+							continue
+						}
+						if !yielded {
+							waa.Default.RecordProofAccepted(servingID)
+							if tracker != nil {
+								tracker.MarkFirstByte()
+							}
+						}
+						if trace != nil && outPart.ThoughtSignature != "" {
+							carrier, name, callID := partSignatureCarrier(outPart.Part)
+							trace.RecordClientOutSig(carrier, "thoughtSignature", outPart.ThoughtSignature, name, callID)
+						}
+						frame := map[string]any{
+							"candidates": []any{map[string]any{
+								"content": map[string]any{"role": "model", "parts": []any{outPart.Part}},
+								"index":   0,
+							}},
+						}
+						if responseID != "" {
+							frame["responseId"] = responseID
+						}
+						if !sendFrame(ctx, out, frame) {
+							cancelAttempt()
+							return
+						}
+						yielded = true
+					}
+				case "tool_interruption":
+					atStream.Interrupt()
+				case "finish_reason":
+					finishReason, finishSet, _ = atStream.RewriteFinish(ev.FinishReason, ev.FinishSet)
+				case "error":
+					streamErr = ev.Err
+				case "done":
+					completed = true
+				}
+				if streamErr != nil {
+					break
+				}
+			}
+			cancelAttempt()
+			if ctx.Err() != nil {
+				return
+			}
+			if streamErr == nil && non200Status != 0 {
+				streamErr = domain.RequestError(non200Status, "upstream rejected the stream")
+			}
+			if streamErr == nil && !completed {
+				streamErr = domain.TransportErrorf("upstream stream closed without a terminal event")
+			}
+			if streamErr == nil {
+				if !yielded {
+					waa.Default.RecordProofAccepted(servingID)
+				}
+				for _, outPart := range atStream.Done() {
+					if len(outPart.Part) == 0 {
+						continue
+					}
+					if !yielded && tracker != nil {
+						tracker.MarkFirstByte()
+					}
+					if trace != nil && outPart.ThoughtSignature != "" {
+						carrier, name, callID := partSignatureCarrier(outPart.Part)
+						trace.RecordClientOutSig(carrier, "thoughtSignature", outPart.ThoughtSignature, name, callID)
+					}
+					frame := map[string]any{
+						"candidates": []any{map[string]any{
+							"content": map[string]any{"role": "model", "parts": []any{outPart.Part}},
+							"index":   0,
+						}},
+					}
+					if responseID != "" {
+						frame["responseId"] = responseID
+					}
+					if !sendFrame(ctx, out, frame) {
+						return
+					}
+					yielded = true
+				}
+				if includeStartUsage && len(lastUsage) > 0 && !finishSet {
+					// Emit a leading usage-only frame for clients that request it.
+					terminal := map[string]any{
+						"candidates":    []any{map[string]any{"content": map[string]any{"role": "model", "parts": []any{}}, "index": 0}},
+						"usageMetadata": EncodeUsageMetadata(lastUsage),
+					}
+					if responseID != "" {
+						terminal["responseId"] = responseID
+					}
+					if !sendFrame(ctx, out, terminal) {
+						return
+					}
+				}
+				finishStr := domain.ToGeminiFinishReason(finishReason, finishSet)
+				terminal := map[string]any{
+					"candidates": []any{map[string]any{
+						"content":      map[string]any{"role": "model", "parts": []any{}},
+						"finishReason": finishStr,
+						"index":        0,
+					}},
+					"usageMetadata": EncodeUsageMetadata(lastUsage),
+				}
+				if responseID != "" {
+					terminal["responseId"] = responseID
+				}
+				if !sendFrame(ctx, out, terminal) {
+					return
+				}
+				if trace != nil {
+					trace.EmitInboundLog()
+				}
+				if tracker != nil {
+					tracker.MarkFirstByte()
+					tracker.SetFinishReason(finishStr)
+					tracker.SetUsage(lastUsage)
+					tracker.AddAttempt(requestctx.AttemptInfo{
+						AccountID:  servingID,
+						Proxy:      sess.ProxyURL,
+						StatusCode: 200,
+						ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+					})
+				}
+				s.recordStatsAndRotator(servingID, model, yielded, lastUsage, finishStr)
+				return
+			}
+			lastErr = streamErr
+			if tracker != nil {
+				status, msg, _ := domain.ClassifyPayload(streamErr)
+				tracker.AddAttempt(requestctx.AttemptInfo{
+					AccountID:  servingID,
+					Proxy:      sess.ProxyURL,
+					StatusCode: status,
+					ErrorCode:  status,
+					ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+					Error:      msg,
+				})
+			}
+			if yielded {
+				_, httpErr := s.handleAttemptError(ctx, streamErr, model, servingID, &transientRetries, true, &auth403Count)
+				s.recordTerminalError(servingID, model, httpErr)
+				if tracker != nil {
+					_, msg, _ := domain.ClassifyPayload(httpErr)
+					tracker.SetError(msg)
+				}
+				sendFrame(ctx, out, errorFrame(httpErr))
+				return
+			}
+			if domain.IsCorruptedThoughtSignature(streamErr) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
+				migration.Retrying = true
+				continue
+			}
+			retry, httpErr := s.handleAttemptError(ctx, streamErr, model, servingID, &transientRetries, false, &auth403Count)
+			if !retry {
+				s.recordTerminalError(servingID, model, httpErr)
+				if tracker != nil {
+					_, msg, _ := domain.ClassifyPayload(httpErr)
+					tracker.SetError(msg)
+				}
+				sendFrame(ctx, out, errorFrame(httpErr))
+				return
+			}
+			if httpErr != nil {
+				lastErr = httpErr
+			}
+		}
+		if lastErr == nil {
+			lastErr = domain.TransportErrorf("upstream request failed after retries")
+		}
+		s.recordTerminalError(lastServingID, model, lastErr)
+		if tracker != nil {
+			_, msg, _ := domain.ClassifyPayload(lastErr)
+			tracker.SetError(msg)
+		}
+		sendFrame(ctx, out, errorFrame(lastErr))
+	}()
+	return out, nil
+}
+
+// streamBufferedAntiTruncation serves the buffered (-at) variant on stream
+// endpoints: one complete frame instead of incremental SSE events.
+func (s *Service) streamBufferedAntiTruncation(ctx context.Context, model string, req *GeminiRequest, wireReq *wire.Request, normTools, normToolConfig []any, atCtx *AntiTruncationContext, migration *gateway.HistorySignatureMigration, trace *signatures.Trace, out chan map[string]any) {
+	defer close(out)
+	tracker := requestctx.GetTracker(ctx)
+	attempts := s.maxRetries() + 5
+	auth403Count := 0
+	transientRetries := 0
+	var lastErr error
+	var lastServingID string
+	var prevServingID string
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			sendFrame(ctx, out, errorFrame(domain.AsError(ctx.Err())))
+			return
+		}
+		serving, sess, err := s.captureAccount(model)
+		if err != nil {
+			sendFrame(ctx, out, errorFrame(err))
+			return
+		}
+		servingID := serving.ID
+		if prevServingID != "" && servingID != prevServingID {
+			auth403Count = 0
+			transientRetries = 0
+			if req.MigrateHistory {
+				migration = gateway.NewHistorySignatureMigration()
+			}
+		}
+		prevServingID = servingID
+		lastServingID = servingID
+		s.recordAccountMeta(ctx, serving, sess, model)
+		scope := ""
+		if !atCtx.Active {
+			scope = generationScope(ctx, sess, req, normTools, normToolConfig)
+		}
+		if trace != nil {
+			trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
+			trace.ResetAttempt()
+		}
+		attemptStart := time.Now()
+		output, err := s.Client.GenerateContent(ctx, wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: migration, Trace: trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
+		if err == nil && len(output.Candidates) == 0 {
+			err = domain.TransportErrorf("upstream returned no usable content or finish reason on HTTP 200")
+		}
+		if err == nil {
+			waa.Default.RecordProofAccepted(servingID)
+			RestoreAntiTruncationOutput(output, atCtx)
+			if trace != nil && len(output.Candidates) > 0 {
+				trace.RecordClientOutParts(output.Candidates[0].OrderedParts)
+			}
+			responseModel := output.Model
+			if responseModel == "" {
+				responseModel = strings.TrimPrefix(model, "models/")
+			}
+			resp := BuildGeminiResponse(output, responseModel)
+			finish := domain.ToGeminiFinishReason(output.Candidates[0].FinishReason, output.Candidates[0].FinishReasonSet)
+			if tracker != nil {
+				tracker.MarkFirstByte()
+				tracker.SetFinishReason(finish)
+				tracker.SetUsage(output.Usage)
+				tracker.AddAttempt(requestctx.AttemptInfo{
+					AccountID:  servingID,
+					Proxy:      sess.ProxyURL,
+					StatusCode: 200,
+					ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+				})
+			}
+			if !HasBufferedOutput(resp) {
+				resp = appendDiagnostic(resp, fmt.Sprintf(EmptyOutputDiagnostic, finish))
+				s.recordStatsAndRotator(servingID, model, false, nil, finish)
+			} else {
+				s.recordStatsAndRotator(servingID, model, true, output.Usage, finish)
+			}
+			if trace != nil {
+				trace.EmitInboundLog()
+			}
+			sendFrame(ctx, out, resp)
+			return
+		}
+		lastErr = err
+		if tracker != nil {
+			status, msg, _ := domain.ClassifyPayload(err)
+			tracker.AddAttempt(requestctx.AttemptInfo{
+				AccountID:  servingID,
+				Proxy:      sess.ProxyURL,
+				StatusCode: status,
+				ErrorCode:  status,
+				ElapsedMs:  time.Since(attemptStart).Milliseconds(),
+				Error:      msg,
+			})
+		}
+		if domain.IsCorruptedThoughtSignature(err) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
+			migration.Retrying = true
+			continue
+		}
+		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &transientRetries, false, &auth403Count)
+		if !retry {
+			s.recordTerminalError(servingID, model, httpErr)
+			if tracker != nil {
+				_, msg, _ := domain.ClassifyPayload(httpErr)
+				tracker.SetError(msg)
+			}
+			sendFrame(ctx, out, errorFrame(httpErr))
+			return
+		}
+		if httpErr != nil {
+			lastErr = httpErr
+		}
+	}
+	if lastErr == nil {
+		lastErr = domain.TransportErrorf("upstream request failed after retries")
+	}
+	s.recordTerminalError(lastServingID, model, lastErr)
+	if tracker != nil {
+		_, msg, _ := domain.ClassifyPayload(lastErr)
+		tracker.SetError(msg)
+	}
+	sendFrame(ctx, out, errorFrame(lastErr))
+}
+
+func errorFrame(err error) map[string]any {
+	status, message, statusStr := domain.ClassifyPayload(err)
+	return map[string]any{"error": map[string]any{
+		"code": status, "message": message, "status": statusStr,
+	}}
+}

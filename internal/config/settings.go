@@ -1,0 +1,941 @@
+// Package config implements runtime settings, config.yaml loading and hot reload.
+package config
+
+import (
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"aistudioapi/internal/memorybudget"
+)
+
+// Settings mirrors the Python Settings dataclass.
+type Settings struct {
+	Port                    int
+	AuthFile                string
+	TmpDir                  string
+	ProxyURL                string
+	WebPassword             string
+	APIKeys                 map[string]struct{}
+	Timezone                string
+	DataDir                 string
+	AccountsDir             string
+	StatsFile               string
+	RotatorStateFile        string
+	ConfigFile              string
+	PersistStats            bool
+	PersistRotator          bool
+	DumpRequests            bool
+	DumpToFile              bool
+	DumpDir                 string
+	AllowNoAuth             bool
+	SignerSecret            string
+	RequestHistory          bool
+	HistoryDays             int
+	HistoryMaxRows          int
+	HistoryExportMaxBytes   int
+	ImportBundleMaxBytes    int
+	UpstreamCaptureMaxBytes int
+	DumpMaxBytes            int
+	DumpMaxFiles            int
+	DumpMaxAgeDays          int
+	DumpMaxTotalBytes       int
+	MaxRequestBytes         int
+	MaxConcurrentRequests   int
+	InflightMemoryBytes     int
+	MaxStreamChunkBytes     int
+	RequestTimeout          float64
+	StreamHeartbeatInterval float64
+	StreamSendTimeout       float64
+	UpstreamReadTimeout     float64 // 0 = none
+	NonstreamKeepalive      bool
+	KeepaliveURL            string
+	KeepaliveInterval       int
+	DisconnectGraceSeconds  int
+	KeepaliveAllowPrivate   bool
+}
+
+func env(names ...string) string {
+	for _, n := range names {
+		v := os.Getenv(n)
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func envBool(defaultValue bool, names ...string) bool {
+	v := strings.ToLower(strings.TrimSpace(env(names...)))
+	if v == "" {
+		return defaultValue
+	}
+	switch v {
+	case "0", "false", "no", "off", "n", "f":
+		return false
+	case "1", "true", "yes", "on", "y", "t":
+		return true
+	}
+	return defaultValue
+}
+
+func envInt(def int, names ...string) int {
+	v := env(names...)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func envFloat(def float64, names ...string) float64 {
+	v := env(names...)
+	if v == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64)/float64(time.Second) {
+		return def
+	}
+	return f
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func loadEnvAPIKeys() map[string]struct{} {
+	keys := map[string]struct{}{}
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if strings.HasPrefix(raw, "[") {
+			var arr []any
+			if err := yaml.Unmarshal([]byte(raw), &arr); err == nil && arr != nil {
+				for _, k := range arr {
+					if k == nil {
+						continue
+					}
+					s := strings.TrimSpace(fmt.Sprint(k))
+					if s != "" {
+						keys[s] = struct{}{}
+					}
+				}
+				return
+			}
+		}
+		normalized := strings.ReplaceAll(raw, `\n`, "\n")
+		for _, part := range strings.FieldsFunc(normalized, func(r rune) bool { return r == ',' || r == '\n' }) {
+			s := strings.TrimSpace(part)
+			if s != "" {
+				keys[s] = struct{}{}
+			}
+		}
+	}
+	for _, name := range []string{"AISTUDIO_API_KEYS", "AISTUDIO_API_KEY"} {
+		add(os.Getenv(name))
+	}
+	return keys
+}
+
+// ConfigFileResolution returns the effective config path.
+func ConfigFileResolution() string {
+	if p := env("AISTUDIO_CONFIG_FILE"); p != "" {
+		return p
+	}
+	return "config.yaml"
+}
+
+// DataDir returns the effective data directory.
+func DataDir() string {
+	if p := env("AISTUDIO_DATA_DIR"); p != "" {
+		return p
+	}
+	return "data"
+}
+
+func inflightMemoryBytes() int {
+	if v := strings.TrimSpace(env("AISTUDIO_INFLIGHT_MEMORY_MB")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 && n <= math.MaxInt/(1024*1024) {
+			return n * 1024 * 1024
+		}
+	}
+	container := memorybudget.DetectMB()
+	budget := 256
+	if container > 0 {
+		budget = clampInt(container/2, 1, 1024)
+	}
+	return budget * 1024 * 1024
+}
+
+func resolveTimezone() string {
+	if v := strings.TrimSpace(env("AISTUDIO_TIMEZONE")); v != "" {
+		return v
+	}
+	return "America/Los_Angeles"
+}
+
+// Load builds the runtime settings.
+func Load() *Settings {
+	dataDir := DataDir()
+	port := envInt(8080, "AISTUDIO_PORT", "PORT")
+	if port < 1 || port > 65535 {
+		port = 8080
+	}
+	s := &Settings{
+		Port:                    port,
+		AuthFile:                strings.TrimSpace(env("AISTUDIO_AUTH_FILE")),
+		TmpDir:                  env("AISTUDIO_TMP_DIR"),
+		ProxyURL:                discoverProxyURL(),
+		WebPassword:             strings.TrimSpace(env("AISTUDIO_WEB_PASSWORD", "AISTUDIO_ADMIN_PASSWORD")),
+		APIKeys:                 loadEnvAPIKeys(),
+		Timezone:                resolveTimezone(),
+		DataDir:                 dataDir,
+		AccountsDir:             env("AISTUDIO_ACCOUNTS_DIR"),
+		StatsFile:               env("AISTUDIO_STATS_FILE"),
+		RotatorStateFile:        env("AISTUDIO_ROTATOR_STATE_FILE"),
+		ConfigFile:              ConfigFileResolution(),
+		PersistStats:            envBool(true, "AISTUDIO_PERSIST_STATS"),
+		PersistRotator:          envBool(true, "AISTUDIO_PERSIST_ROTATOR"),
+		DumpRequests:            isTruthyEnv("DEBUG", "AISTUDIO_DEBUG", "AISTUDIO_DUMP_REQUESTS"),
+		DumpToFile:              isTruthyEnv("AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE"),
+		DumpDir:                 env("AISTUDIO_DUMP_DIR"),
+		AllowNoAuth:             envBool(false, "AISTUDIO_ALLOW_NO_AUTH"),
+		SignerSecret:            env("AISTUDIO_SIGNER_SECRET"),
+		RequestHistory:          envBool(true, "AISTUDIO_REQUEST_HISTORY"),
+		HistoryDays:             clampInt(envInt(14, "AISTUDIO_HISTORY_DAYS"), 1, 100000),
+		HistoryMaxRows:          clampInt(envInt(100000, "AISTUDIO_HISTORY_MAX_ROWS"), 1, 1<<30),
+		HistoryExportMaxBytes:   clampInt(envInt(64<<20, "AISTUDIO_HISTORY_EXPORT_MAX_BYTES"), 1024, math.MaxInt32),
+		ImportBundleMaxBytes:    clampInt(envInt(8<<20, "AISTUDIO_IMPORT_BUNDLE_MAX_BYTES"), 1024, math.MaxInt32),
+		UpstreamCaptureMaxBytes: clampInt(envInt(64<<20, "AISTUDIO_UPSTREAM_CAPTURE_MAX_BYTES"), 1024, math.MaxInt32),
+		DumpMaxBytes:            clampInt(envInt(1<<20, "AISTUDIO_DUMP_MAX_BYTES"), 1024, math.MaxInt32),
+		DumpMaxFiles:            clampInt(envInt(1000, "AISTUDIO_DUMP_MAX_FILES"), 1, 1<<30),
+		DumpMaxAgeDays:          clampInt(envInt(7, "AISTUDIO_DUMP_MAX_AGE_DAYS"), 1, 100000),
+		DumpMaxTotalBytes:       clampInt(envInt(256<<20, "AISTUDIO_DUMP_MAX_TOTAL_BYTES"), 1<<20, math.MaxInt32),
+		MaxRequestBytes:         clampInt(envInt(32<<20, "AISTUDIO_MAX_REQUEST_BYTES"), 1024, math.MaxInt32),
+		MaxConcurrentRequests:   clampInt(envInt(50, "AISTUDIO_MAX_CONCURRENT_REQUESTS"), 1, 100000),
+		InflightMemoryBytes:     inflightMemoryBytes(),
+		MaxStreamChunkBytes:     clampInt(envInt(64<<20, "AISTUDIO_MAX_STREAM_CHUNK_BYTES"), 1024, math.MaxInt32),
+		RequestTimeout:          envFloat(0, "AISTUDIO_REQUEST_TIMEOUT"),
+		StreamHeartbeatInterval: envFloat(15, "AISTUDIO_STREAM_HEARTBEAT_INTERVAL"),
+		StreamSendTimeout:       envFloat(30, "AISTUDIO_STREAM_SEND_TIMEOUT"),
+		UpstreamReadTimeout:     envFloat(0, "AISTUDIO_UPSTREAM_READ_TIMEOUT"),
+		NonstreamKeepalive:      envBool(true, "AISTUDIO_NONSTREAM_KEEPALIVE"),
+	}
+	if s.TmpDir == "" {
+		s.TmpDir = os.TempDir()
+	}
+	if s.StatsFile == "" {
+		s.StatsFile = filepath.Join(dataDir, "stats.json")
+	}
+	if s.RotatorStateFile == "" {
+		s.RotatorStateFile = filepath.Join(dataDir, "rotator_state.json")
+	}
+	if s.StreamHeartbeatInterval < 1 {
+		s.StreamHeartbeatInterval = 15
+	}
+	if s.StreamSendTimeout < 1 {
+		s.StreamSendTimeout = 30
+	}
+	if s.RequestTimeout < 0 {
+		s.RequestTimeout = 0
+	}
+	if s.UpstreamReadTimeout < 0 {
+		s.UpstreamReadTimeout = 0
+	}
+	// network config values (proxy may be overridden by YAML)
+	network := NetworkSettings()
+	if s.ProxyURL == "" {
+		if v, _ := network["proxy_url"].(string); strings.TrimSpace(v) != "" {
+			s.ProxyURL = strings.TrimSpace(v)
+		}
+	}
+	keepalive := KeepaliveFromYAML(network).WithEnvironment()
+	s.KeepaliveURL = keepalive.URL
+	s.KeepaliveInterval = keepalive.Interval
+	s.KeepaliveAllowPrivate = keepalive.AllowPrivate
+	s.DisconnectGraceSeconds, _ = DisconnectGrace(network)
+	return s
+}
+
+// KeepaliveSettings describes the outbound keepalive job.
+type KeepaliveSettings struct {
+	URL          string
+	Interval     int
+	AllowPrivate bool
+}
+
+func KeepaliveFromYAML(network map[string]any) KeepaliveSettings {
+	target, _ := network["keepalive_url"].(string)
+	allow, _ := network["keepalive_allow_private"].(bool)
+	interval, ok := asIntOK(network["keepalive_interval"])
+	if !ok || interval <= 0 {
+		interval = 60
+	}
+	return KeepaliveSettings{URL: strings.TrimSpace(target), Interval: clampInt(interval, 5, 86400), AllowPrivate: allow}
+}
+
+func (k KeepaliveSettings) WithEnvironment() KeepaliveSettings {
+	if raw := strings.TrimSpace(env("AISTUDIO_KEEPALIVE_URL")); raw != "" {
+		k.URL = raw
+	}
+	if raw := strings.TrimSpace(env("AISTUDIO_KEEPALIVE_INTERVAL")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			k.Interval = clampInt(n, 5, 86400)
+		}
+	}
+	if raw := strings.TrimSpace(env("AISTUDIO_KEEPALIVE_ALLOW_PRIVATE")); raw != "" {
+		k.AllowPrivate = envBool(k.AllowPrivate, "AISTUDIO_KEEPALIVE_ALLOW_PRIVATE")
+	}
+	return k
+}
+
+// DisconnectGrace reports the effective window and its source. An invalid
+// configured value disables the grace window.
+func DisconnectGrace(network map[string]any) (int, string) {
+	source := "yaml"
+	raw := network["disconnect_grace_seconds"]
+	if v := strings.TrimSpace(env("AISTUDIO_DISCONNECT_GRACE_SECONDS")); v != "" {
+		raw = v
+		source = "env"
+	}
+	if raw == nil {
+		return 30, "default"
+	}
+	n, ok := asIntOK(raw)
+	if f, isFloat := raw.(float64); isFloat && f != float64(n) {
+		ok = false
+	}
+	if !ok || n < 0 || n > 120 {
+		return 0, "invalid"
+	}
+	return n, source
+}
+
+func isTruthyEnv(names ...string) bool {
+	v := env(names...)
+	if v == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on", "dump", "y", "t":
+		return true
+	}
+	return false
+}
+
+func asIntOK(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case string:
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		return i, err == nil
+	}
+	return 0, false
+}
+
+func asInt(v any) int {
+	n, _ := asIntOK(v)
+	return n
+}
+
+func discoverProxyURL() string {
+	for _, n := range []string{"AISTUDIO_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v
+		}
+	}
+	// Local proxy auto-detection is intentionally omitted; env/config is authoritative.
+	return ""
+}
+
+// NetworkSettings returns config.yaml network section (cached by mtime).
+func NetworkSettings() map[string]any {
+	cfg := Current()
+	if cfg == nil {
+		return map[string]any{}
+	}
+	if n, ok := cfg.doc["network"].(map[string]any); ok {
+		return n
+	}
+	return map[string]any{}
+}
+
+// config document cache
+
+// ErrConfigConflict indicates a compare-and-swap revision mismatch when saving config.yaml.
+var ErrConfigConflict = fmt.Errorf("config revision conflict")
+
+type document struct {
+	path     string
+	doc      map[string]any
+	revision string
+	fileInfo os.FileInfo
+	raw      string
+}
+
+var (
+	cfgMu    sync.RWMutex
+	writeMu  sync.Mutex
+	cfgCache *document
+	cfgGen   uint64
+)
+
+// Current loads (or reloads when changed) config.yaml into memory.
+func Current() *document {
+	path := ConfigFileResolution()
+	cfgMu.RLock()
+	c := cfgCache
+	gen := cfgGen
+	cfgMu.RUnlock()
+
+	st, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			cfgMu.Lock()
+			if cfgGen == gen && cfgCache == c {
+				cfgCache = nil
+			}
+			cfgMu.Unlock()
+			return nil
+		}
+		if c != nil && c.path == path {
+			return c
+		}
+		return nil
+	}
+	if c != nil && c.path == path && os.SameFile(c.fileInfo, st) &&
+		c.fileInfo.ModTime().Equal(st.ModTime()) && c.fileInfo.Size() == st.Size() {
+		return c
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		if c != nil && c.path == path {
+			return c
+		}
+		return nil
+	}
+	defer file.Close()
+	// Stat the opened file so an atomic rename cannot pair a revision with
+	// the metadata of a different file.
+	st, err = file.Stat()
+	if err != nil {
+		if c != nil && c.path == path {
+			return c
+		}
+		return nil
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		if c != nil && c.path == path {
+			return c
+		}
+		return nil
+	}
+	doc, parseErr := ParseYAML(raw)
+	var nd *document
+	if parseErr != nil && c != nil && c.path == path {
+		// Keep the last readable configuration and remember the rejected file
+		// generation so readers don't repeatedly parse it until it changes.
+		rejected := *c
+		rejected.fileInfo = st
+		nd = &rejected
+	} else {
+		if doc == nil {
+			doc = map[string]any{}
+		}
+		nd = &document{path: path, doc: doc, revision: yamlRevision(raw), fileInfo: st, raw: string(raw)}
+	}
+	cfgMu.Lock()
+	if cfgGen == gen && cfgCache == c {
+		cfgCache = nd
+	}
+	cfgMu.Unlock()
+	return nd
+}
+
+// ParseYAML decodes a single configuration mapping. An empty file uses defaults.
+func ParseYAML(raw []byte) (map[string]any, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("config.yaml must contain a single YAML document")
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	return doc, nil
+}
+
+func yamlRevision(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// Snapshot binds the original YAML text and its parsed document to a revision.
+// The Document map is read-only.
+type Snapshot struct {
+	Document map[string]any
+	Raw      string
+	Revision string
+}
+
+func Read() Snapshot {
+	if c := Current(); c != nil {
+		return Snapshot{Document: c.doc, Raw: c.raw, Revision: c.revision}
+	}
+	return Snapshot{Document: map[string]any{}}
+}
+
+// Revision returns the current config revision.
+func Revision() string { return Read().Revision }
+
+// RawYAML returns the raw config text.
+func RawYAML() string { return Read().Raw }
+
+// Get returns the read-only config document. Callers must NOT mutate the
+// returned map; use Update to perform serialized read-modify-write mutations.
+func Get() map[string]any { return Read().Document }
+
+// Invalidate drops the config cache.
+func Invalidate() {
+	cfgMu.Lock()
+	cfgGen++
+	cfgCache = nil
+	cfgMu.Unlock()
+}
+
+// Update serializes a read-modify-write cycle against config.yaml on a fresh
+// parsed map so concurrent readers of Get() never observe in-place mutation.
+func Update(fn func(doc map[string]any) error) error {
+	_, err := Edit(nil, fn)
+	return err
+}
+
+// Edit compares the optional base revision against the exact document being
+// edited and returns the revision assigned to this write.
+func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, error) {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+
+	path := ConfigFileResolution()
+	raw, currentRevision, err := readForWrite(path)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if baseRevision != nil && *baseRevision != "" && *baseRevision != currentRevision {
+		return Snapshot{}, ErrConfigConflict
+	}
+	doc, err := ParseYAML(raw)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("failed to parse config.yaml: %w", err)
+	}
+	if err := fn(doc); err != nil {
+		return Snapshot{}, err
+	}
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := writeYAMLLocked(path, string(out)); err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Document: doc, Raw: string(out), Revision: yamlRevision(out)}, nil
+}
+
+// UpdateRawYAML replaces config.yaml and returns the revision of the saved text.
+func UpdateRawYAML(text string, baseRevision *string) (string, error) {
+	raw := []byte(text)
+	if _, err := ParseYAML(raw); err != nil {
+		return "", err
+	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
+
+	path := ConfigFileResolution()
+	if baseRevision != nil && *baseRevision != "" {
+		_, currentRev, err := readForWrite(path)
+		if err != nil {
+			return "", err
+		}
+		if *baseRevision != currentRev {
+			return "", ErrConfigConflict
+		}
+	}
+	if err := writeYAMLLocked(path, text); err != nil {
+		return "", err
+	}
+	return yamlRevision(raw), nil
+}
+
+func readForWrite(path string) ([]byte, string, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, yamlRevision(raw), nil
+}
+
+// WriteYAML atomically replaces config.yaml with the given text.
+func WriteYAML(text string) error {
+	_, err := UpdateRawYAML(text, nil)
+	return err
+}
+
+func writeYAMLLocked(path, text string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.yaml")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(text); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	Invalidate()
+	return nil
+}
+
+// APIKeyItem is a configured key entry.
+type APIKeyItem struct {
+	Key       string `json:"key"`
+	Name      string `json:"name"`
+	CreatedAt string `json:"created_at"`
+}
+
+func stringField(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+// APIKeyItems parses config.yaml api_keys.
+func APIKeyItems() []APIKeyItem {
+	return Read().APIKeyItems()
+}
+
+// APIKeyItems parses the keys from this snapshot.
+func (s Snapshot) APIKeyItems() []APIKeyItem {
+	var items []APIKeyItem
+	raw, _ := s.Document["api_keys"].([]any)
+	for _, k := range raw {
+		switch v := k.(type) {
+		case map[string]any:
+			key := stringField(v, "key")
+			if key == "" {
+				continue
+			}
+			name := stringField(v, "name")
+			if name == "" {
+				name = "API Key"
+			}
+			created := stringField(v, "created_at")
+			items = append(items, APIKeyItem{Key: key, Name: name, CreatedAt: created})
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				items = append(items, APIKeyItem{Key: s, Name: "API Key"})
+			}
+		}
+	}
+	return items
+}
+
+// AllAPIKeys merges env keys and config keys.
+func AllAPIKeys(s *Settings) map[string]struct{} {
+	out := map[string]struct{}{}
+	for k := range s.APIKeys {
+		out[k] = struct{}{}
+	}
+	for _, item := range APIKeyItems() {
+		if item.Key != "" {
+			out[item.Key] = struct{}{}
+		}
+	}
+	return out
+}
+
+// LoggingSettings mirrors Python's logging config block.
+type LoggingSettings struct {
+	Level                string
+	DumpRequests         bool
+	DumpToFile           bool
+	DumpDir              string
+	UpstreamSnapshotKeep int
+}
+
+// DebugEnabled reports whether the environment forces debug logging.
+func DebugEnabled() bool { return isTruthyEnv("DEBUG", "AISTUDIO_DEBUG") }
+
+// Logging returns the logging settings block.
+func Logging() LoggingSettings {
+	return Read().Logging()
+}
+
+// Logging resolves logging settings from this snapshot and environment overrides.
+func (s Snapshot) Logging() LoggingSettings {
+	def := LoggingSettings{Level: "INFO", UpstreamSnapshotKeep: 10}
+	if m, ok := s.Document["logging"].(map[string]any); ok {
+		if v, ok := m["level"].(string); ok && strings.TrimSpace(v) != "" {
+			def.Level = strings.ToUpper(strings.TrimSpace(v))
+		}
+		def.DumpRequests, _ = m["dump_requests"].(bool)
+		def.DumpToFile, _ = m["dump_to_file"].(bool)
+		if v, ok := m["dump_dir"].(string); ok {
+			def.DumpDir = strings.TrimSpace(v)
+		}
+		if n, ok := asIntOK(m["upstream_snapshot_keep"]); ok {
+			def.UpstreamSnapshotKeep = clampInt(n, 0, 1000)
+		}
+	}
+	if DebugEnabled() {
+		def.Level = "DEBUG"
+		def.DumpRequests = true
+	} else if raw := strings.TrimSpace(os.Getenv("AISTUDIO_DUMP_REQUESTS")); raw != "" {
+		def.DumpRequests = envBool(def.DumpRequests, "AISTUDIO_DUMP_REQUESTS")
+	}
+	def.DumpToFile = envBool(def.DumpToFile, "AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE")
+	if raw := strings.TrimSpace(os.Getenv("AISTUDIO_DUMP_DIR")); raw != "" {
+		def.DumpDir = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("AISTUDIO_UPSTREAM_SNAPSHOT_KEEP")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			def.UpstreamSnapshotKeep = clampInt(n, 0, 1000)
+		}
+	}
+	return def
+}
+
+// UpdateLogging updates the logging block while preserving the rest of the YAML.
+func UpdateLogging(level *string, dumpRequests, dumpToFile *bool, dumpDir *string, keep *int) (LoggingSettings, error) {
+	if keep != nil && (*keep < 0 || *keep > 1000) {
+		return LoggingSettings{}, fmt.Errorf("上游成功快照保留条数必须在 0-1000 之间")
+	}
+	var normalizedLevel string
+	if level != nil {
+		normalizedLevel = strings.ToUpper(strings.TrimSpace(*level))
+		if normalizedLevel == "WARN" {
+			normalizedLevel = "WARNING"
+		}
+		switch normalizedLevel {
+		case "DEBUG", "INFO", "WARNING", "ERROR":
+		default:
+			return LoggingSettings{}, fmt.Errorf("日志级别无效（仅支持 DEBUG / INFO / WARNING / ERROR）")
+		}
+	}
+	var cleanDumpDir string
+	if dumpDir != nil {
+		cleanDumpDir = strings.TrimSpace(*dumpDir)
+		if cleanDumpDir != "" {
+			if err := validateDumpDir(cleanDumpDir); err != nil {
+				return LoggingSettings{}, err
+			}
+		}
+	}
+	saved, err := Edit(nil, func(doc map[string]any) error {
+		m, ok := doc["logging"].(map[string]any)
+		if !ok || m == nil {
+			m = map[string]any{}
+		}
+		if level != nil {
+			m["level"] = normalizedLevel
+		}
+		if dumpRequests != nil {
+			m["dump_requests"] = *dumpRequests
+		}
+		if dumpToFile != nil {
+			m["dump_to_file"] = *dumpToFile
+		}
+		if dumpDir != nil {
+			m["dump_dir"] = cleanDumpDir
+		}
+		if keep != nil {
+			m["upstream_snapshot_keep"] = *keep
+		}
+		doc["logging"] = m
+		return nil
+	})
+	if err != nil {
+		return LoggingSettings{}, err
+	}
+	return saved.Logging(), nil
+}
+
+func validateDumpDir(dir string) error {
+	clean := filepath.Clean(dir)
+	if clean == "." || clean == "/" || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("dump_dir 路径不合法")
+	}
+	if filepath.IsAbs(clean) {
+		dataAbs, err1 := filepath.Abs(DataDir())
+		dirAbs, err2 := filepath.Abs(clean)
+		if err1 != nil || err2 != nil {
+			return fmt.Errorf("dump_dir 路径无法解析")
+		}
+		rel, err := filepath.Rel(dataAbs, dirAbs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("dump_dir 必须位于数据目录内或使用相对路径")
+		}
+	}
+	return nil
+}
+
+//go:embed defaults.yaml
+var defaultYAML []byte
+
+// EnsureConfigFile seeds config.yaml from the embedded template when missing.
+func EnsureConfigFile() error {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	path := ConfigFileResolution()
+	if info, err := os.Stat(path); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("config path %q is a directory", path)
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeYAMLLocked(path, string(defaultYAML))
+}
+
+// WAAServer is a configured signer node.
+type WAAServer struct {
+	ID        string
+	URL       string
+	UserAgent string
+	Headers   map[string]string
+}
+
+func parseWAAServer(m map[string]any) WAAServer {
+	out := WAAServer{}
+	out.ID, _ = m["id"].(string)
+	out.URL, _ = m["url"].(string)
+	out.UserAgent, _ = m["user_agent"].(string)
+	if headers, ok := m["headers"].(map[string]any); ok {
+		out.Headers = map[string]string{}
+		for k, v := range headers {
+			if s, ok := v.(string); ok {
+				out.Headers[k] = s
+			}
+		}
+	}
+	return out
+}
+
+// ActiveWAAServer returns the configured active signer node, honoring
+// AISTUDIO_WAA_SERVER (which may be a configured server ID or a direct URL),
+// AISTUDIO_PROOF_SERVER_URL, and AISTUDIO_WAA_URL overrides.
+func ActiveWAAServer() WAAServer {
+	return Read().ActiveWAAServer()
+}
+
+// ActiveWAAServer resolves the configured signer from this snapshot.
+func (s Snapshot) ActiveWAAServer() WAAServer {
+	waaCfg, _ := s.Document["waa"].(map[string]any)
+	active, _ := waaCfg["active_server"].(string)
+	servers, _ := waaCfg["servers"].([]any)
+
+	byID := map[string]map[string]any{}
+	var first map[string]any
+	for _, item := range servers {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if first == nil {
+			first = m
+		}
+		if id, _ := m["id"].(string); id != "" {
+			byID[id] = m
+		}
+	}
+
+	if override := strings.TrimSpace(env("AISTUDIO_WAA_SERVER", "AISTUDIO_PROOF_SERVER_URL", "AISTUDIO_WAA_URL")); override != "" {
+		if m, ok := byID[override]; ok {
+			out := parseWAAServer(m)
+			if out.URL == "" {
+				out.URL = "http://127.0.0.1:8081"
+			}
+			return out
+		}
+		if strings.HasPrefix(override, "http://") || strings.HasPrefix(override, "https://") {
+			return WAAServer{ID: "env_override", URL: strings.TrimRight(override, "/")}
+		}
+	}
+
+	chosen := byID[active]
+	if chosen == nil {
+		chosen = first
+	}
+	out := WAAServer{ID: "local_spidermonkey", URL: "http://127.0.0.1:8081"}
+	if chosen != nil {
+		out = parseWAAServer(chosen)
+	}
+	if out.URL == "" {
+		out.URL = "http://127.0.0.1:8081"
+	}
+	return out
+}

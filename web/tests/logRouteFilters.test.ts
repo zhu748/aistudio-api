@@ -1,0 +1,251 @@
+import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
+import { plugin } from 'bun'
+import { createPinia } from 'pinia'
+import { createRenderer, nextTick, reactive } from 'vue'
+import { compileScript, parse } from 'vue/compiler-sfc'
+import { routeLocationKey } from 'vue-router'
+import * as client from '../src/api/client.ts'
+import { systemApi } from '../src/api/system.ts'
+import { operationsApi } from '../src/api/operations.ts'
+
+// Exercise the actual SFC setup; full router and rendered controls are integration concerns.
+plugin({ name: 'log-route-fixture', setup(build) {
+  build.onLoad({ filter: /.*/, namespace: 'log-scope' }, async ({ path }) => {
+    const file = `${import.meta.dir}/../src/${path}.vue`
+    const { descriptor } = parse(await Bun.file(file).text(), { filename: file })
+    return { contents: compileScript(descriptor, { id: 'log-scope' }).content, loader: 'ts' }
+  })
+  build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) =>
+    importer.startsWith('log-scope:') ? { path, namespace: 'log-route-child' } : undefined)
+  build.onLoad({ filter: /.*/, namespace: 'log-route-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
+} })
+const { default: View } = await import('log-scope:views/LogsView')
+const { default: Archive } = await import('log-scope:components/HistoricalLogsPanel')
+const renderer = createRenderer<object, object>({
+  createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
+  remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
+})
+let stop: (() => void) | undefined
+const doc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+afterEach(() => {
+  stop?.(); stop = undefined
+  if (doc) Object.defineProperty(globalThis, 'document', doc)
+  else Reflect.deleteProperty(globalThis, 'document')
+  jest.useRealTimers(); mock.restore()
+})
+const initial = { category: 'system', request_id: 'req-A', model: 'model-A', account_id: 'acct-A', search: 'term-A' }
+const defaults = { category: 'model', request_id: '', model: '', account_id: '', search: '' }
+function filters(query: Record<string, unknown> = {}) {
+  jest.useFakeTimers()
+  spyOn(client, 'getToken').mockReturnValue('')
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: Object.assign(new EventTarget(), { hidden: true }) })
+  const route = reactive({ query }), app = renderer.createApp({ setup() {
+    d = View.setup({}, { expose() {} }); return () => null
+  } }).use(createPinia())
+  let d!: ReturnType<typeof View.setup>
+  app.provide(routeLocationKey, route as never); app.mount({}); stop = () => app.unmount()
+  const state = () => ({ category: d.category.value, request_id: d.requestFilter.value, model: d.modelFilter.value,
+    account_id: d.accountFilter.value, search: d.searchInput.value })
+  return { d, state, async navigate(q: Record<string, unknown>) { route.query = q; await nextTick() } }
+}
+for (const key of Object.keys(initial) as (keyof typeof initial)[]) {
+  test(`same-view URL adds, replaces and removes ${key} without changing other fields`, async () => {
+    const ui = filters()
+    await ui.navigate({ [key]: initial[key] }); expect(ui.state()).toEqual({ ...defaults, [key]: initial[key] })
+    await ui.navigate({ [key]: 'other' }); expect(ui.state()).toEqual({ ...defaults, [key]: 'other' })
+    await ui.navigate({}); expect(ui.state()).toEqual(defaults)
+  })
+}
+test('unchanged query values do not overwrite manual filters, including equivalent array query values', async () => {
+  const ui = filters({ ...initial, model: ['a', 'b'] })
+  ui.d.requestFilter.value = 'local'; ui.d.modelFilter.value = 'typed'; ui.d.searchInput.value = 'draft'
+  await ui.navigate({ ...initial, model: ['a', 'b'], account_id: 'B', other: 'x' })
+  expect(ui.state()).toEqual({ ...initial, request_id: 'local', model: 'typed', account_id: 'B', search: 'draft' })
+  await ui.navigate({ ...initial, model: ['a,b'], account_id: 'B' })
+  expect(ui.d.modelFilter.value).toBe('a,b')
+})
+test('CLOSED reconnect probes the current session without delaying the next stream', () => {
+  const sources: Source[] = []
+  class Source extends EventTarget {
+    static CLOSED = 2
+    readyState = Source.CLOSED
+    onerror?: () => void
+    close() {}
+    constructor() { super(); sources.push(this) }
+  }
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
+  Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Source })
+  try {
+    filters()
+    const read = spyOn(client, 'request').mockImplementation(() => new Promise<never>(() => {}))
+    Object.assign(document, { hidden: false }); document.dispatchEvent(new Event('visibilitychange'))
+    expect(sources).toHaveLength(1)
+    sources[0]!.onerror!()
+    jest.advanceTimersByTime(4999)
+    expect(read).not.toHaveBeenCalled(); expect(sources).toHaveLength(1)
+    jest.advanceTimersByTime(1)
+    expect(read.mock.calls).toEqual([['/auth/verify']])
+    expect(sources).toHaveLength(2)
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'EventSource', previous)
+    else Reflect.deleteProperty(globalThis, 'EventSource')
+  }
+})
+
+function panel() {
+  jest.useFakeTimers()
+  const props = reactive({ category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
+  const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 1, total: 0, page_size: 100, items: [] })
+  let d!: ReturnType<typeof Archive.setup>
+  const app = renderer.createApp({ setup() { d = Archive.setup(props, { expose() {} }); return () => null } })
+  app.mount({}); stop = () => app.unmount()
+  return { props, d, read }
+}
+test('archive coalesces compound route edits, with no trailing read after a new keyword replaces a pending scope', async () => {
+  const { props, read } = panel(); jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  Object.assign(props, { model: 'B', accountId: 'acct', initialSearch: 'B', linkedSearchRevision: 1 }); await nextTick()
+  jest.advanceTimersByTime(100); props.initialSearch = 'C'; props.linkedSearchRevision++; await nextTick()
+  jest.advanceTimersByTime(299); expect(read).not.toHaveBeenCalled(); jest.advanceTimersByTime(1)
+  expect(read).toHaveBeenCalledTimes(1); expect(read.mock.calls[0]![0].get('search')).toBe('C'); expect(read.mock.calls[0]![0].get('model')).toBe('B')
+  jest.advanceTimersByTime(300); expect(read).toHaveBeenCalledTimes(1)
+})
+test('archive preserves a manual search on unrelated scope but an explicitly added URL search wins even with an unchanged initial value', async () => {
+  const { props, d, read } = panel(); jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  d.search.value = 'local'; props.model = 'B'; await nextTick(); jest.advanceTimersByTime(300); await nextTick()
+  expect(read.mock.calls[0]![0].get('search')).toBe('local'); props.linkedSearchRevision++; await nextTick()
+  expect(d.search.value).toBe(''); expect(read.mock.calls[1]![0].get('search')).toBe('')
+})
+
+test('only paging and retries reuse sent filters; delayed scope queries and row filters still sample the form', async () => {
+  const { props, d, read } = panel(); jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  const sent = () => Object.fromEntries(read.mock.calls.at(-1)![0])
+  props.model = ' B '; await nextTick()
+  d.search.value = 'first'; d.level.value = 'WARNING'
+  jest.advanceTimersByTime(300); await nextTick()
+  expect(sent()).toEqual({ page: '1', search: 'first', level: 'WARNING', model: 'B', category: 'model', request_id: '', account_id: '' })
+  d.search.value = 'draft'; d.level.value = 'ERROR'
+  await d.turn(1)
+  expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
+  await d.load()
+  expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
+  expect([d.search.value, d.level.value]).toEqual(['draft', 'ERROR'])
+  d.filterByFp('abc01234'); await nextTick()
+  expect(sent()).toMatchObject({ page: '1', search: 'abc01234', level: 'ERROR' })
+  d.level.value = 'DEBUG'; props.initialSearch = 'linked'; props.linkedSearchRevision++; await nextTick()
+  expect(sent()).toMatchObject({ page: '1', search: 'linked', level: 'DEBUG' })
+})
+
+const eventSourceDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
+afterEach(() => {
+  if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
+  else Reflect.deleteProperty(globalThis, 'EventSource')
+})
+function liveRows() {
+  const sources: Source[] = []
+  class Source extends EventTarget {
+    constructor(public url: string) { super(); sources.push(this) }
+    closed = false
+    close() { this.closed = true }
+    frame(type: string, value: unknown) {
+      this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) }))
+    }
+  }
+  Object.defineProperty(globalThis, 'EventSource', { value: Source, configurable: true })
+  const ui = filters()
+  Object.assign(document, { hidden: false })
+  document.dispatchEvent(new Event('visibilitychange'))
+  const source = () => sources.at(-1)!
+  const ready = (ring_id = 'A', ring_seq = 0) => {
+    source().frame('ready', { ring_id, ring_seq, total: ring_seq, capacity: 100 })
+  }
+  const row = (ring_seq: number, message: string) => {
+    source().frame('log', { ts: 'fixed', ts_ms: 1000, level: 'INFO', name: 'test', message, ring_seq })
+  }
+  const snapshot = (ring_seq: number, messages: string[]) => source().frame('snapshot', {
+    ring_seq, logs: messages.map(message => ({ ts_ms: 1000, message })),
+  })
+  const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
+  return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
+}
+const cleared = (cleared_through: number, ring_id = 'A', ring_seq = cleared_through) => ({
+  ok: true, removed: 1, total: 0, capacity: 100, ring_id, cleared_through, ring_seq,
+})
+for (const flushBeforeClear of [true, false]) {
+  test(`late clear removes pre-cut logs but retains new logs (already flushed=${flushBeforeClear})`, async () => {
+    const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old snapshot'])
+    expect(new URL(ui.source().url, 'http://local').searchParams.get('with_cursor')).toBe('1')
+    const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+    const remove = spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+    const wait = ui.d.handleClear(); ui.row(2, 'old queued'); ui.row(4, 'new')
+    if (flushBeforeClear) ui.flush()
+    reply.resolve(cleared(3)); await wait
+    ui.row(2, 'old delivered after 200'); ui.row(5, 'new delivered after 200'); ui.flush()
+    expect(ui.shown()).toEqual(['new', 'new delivered after 200']); expect(remove).toHaveBeenCalledTimes(1)
+  })
+}
+for (const reverse of [true, false]) {
+  test(`two clear replies cannot weaken the server cut (reversed=${reverse})`, async () => {
+    const ui = liveRows(); ui.ready()
+    const early = Promise.withResolvers<ReturnType<typeof cleared>>()
+    const late = Promise.withResolvers<ReturnType<typeof cleared>>()
+    spyOn(systemApi, 'clearLogs').mockReturnValueOnce(early.promise).mockReturnValueOnce(late.promise)
+    const first = ui.d.handleClear(), second = ui.d.handleClear()
+    ui.row(1, 'old'); ui.row(3, 'middle'); ui.row(5, 'new'); ui.flush()
+    if (reverse) {
+      late.resolve(cleared(4)); await second; expect(ui.shown()).toEqual(['new'])
+      early.resolve(cleared(2)); await first
+    } else {
+      early.resolve(cleared(2)); await first; expect(ui.shown()).toEqual(['middle', 'new'])
+      late.resolve(cleared(4)); await second
+    }
+    ui.row(3, 'late old'); ui.flush(); expect(ui.shown()).toEqual(['new'])
+  })
+}
+test('snapshot copied before a clear cannot resurrect old rows; next ring owns its own sequence', async () => {
+  const ui = liveRows(); ui.ready()
+  spyOn(systemApi, 'clearLogs').mockResolvedValue(cleared(8))
+  await ui.d.handleClear(); ui.snapshot(7, ['old']); expect(ui.shown()).toEqual([])
+  ui.snapshot(8, []); ui.row(9, 'new on A'); ui.flush()
+  expect(ui.shown()).toEqual(['new on A'])
+  ui.row(10, 'pending A'); ui.ready('B', 0); ui.snapshot(1, ['new process B'])
+  ui.row(2, 'new on B'); ui.flush()
+  expect(ui.shown()).toEqual(['new process B', 'new on B'])
+  await ui.d.handleClear()
+  expect(ui.shown()).toEqual(['new process B', 'new on B'])
+})
+test('failed clear does not remove rows already displayed or pending', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(2, ['old'])
+  spyOn(systemApi, 'clearLogs').mockRejectedValue(new Error('503'))
+  ui.row(3, 'queued'); await ui.d.handleClear(); ui.flush()
+  expect(ui.shown()).toEqual(['old', 'queued'])
+})
+
+test('late receipt respects a new filter scope; late old source events are ignored', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['scope A'])
+  const old = ui.source()
+  const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+  spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+  const wait = ui.d.handleClear()
+  await ui.navigate({ model: 'B' }); jest.advanceTimersByTime(300); await nextTick()
+  ui.ready('A', 5); ui.snapshot(5, ['scope B']); ui.row(6, 'new B')
+  reply.resolve(cleared(4)); await wait
+  old.frame('log', { message: 'scope A', ring_seq: 10 })
+  ui.flush(); expect(ui.shown()).toEqual(['scope B', 'new B'])
+})
+test('newer stats survive stale receipts and older elapsed heartbeats', async () => {
+  const ui = liveRows(); ui.ready('A', 3)
+  const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+  spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+  const wait = ui.d.handleClear()
+  ui.source().frame('ping', { ring_seq: 9, total: 4, capacity: 100 })
+  reply.resolve(cleared(4)); await wait
+  ui.source().frame('ping', { ring_seq: 2, total: 2, capacity: 100 })
+  expect(ui.d.total.value).toBe(4)
+})
+test('cursorless backend keeps the original clear semantics', async () => {
+  const ui = liveRows()
+  ui.source().frame('ready', { total: 2, capacity: 100 })
+  ui.snapshot(2, ['old']); ui.row(3, 'queued')
+  spyOn(systemApi, 'clearLogs').mockResolvedValue({ ok: true, removed: 2, total: 0, capacity: 100 })
+  await ui.d.handleClear(); ui.flush(); expect(ui.shown()).toEqual([])
+})

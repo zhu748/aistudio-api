@@ -1,0 +1,402 @@
+package application
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"aistudioapi/internal/config"
+	"aistudioapi/internal/domain"
+)
+
+func TestStatsSnapshotOwnsItsValuesAcrossSaveAndReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.json")
+	stats := NewStats(path, true, "UTC")
+	stats.Record("models/fixture", "success", map[string]any{"total_tokens": 9}, "STOP")
+
+	item := stats.Snapshot()["fixture"]
+	lastUsed := *item.LastUsed
+	*item.LastUsed = "mutated timestamp"
+	item.FinishReasons["STOP"] = 999
+	if err := stats.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := NewStats(path, true, "UTC")
+	reloaded.Load()
+	saved := reloaded.Snapshot()["fixture"]
+	if saved.LastUsed == nil || *saved.LastUsed != lastUsed || saved.FinishReasons["STOP"] != 1 || saved.TotalTokens != 9 {
+		t.Fatalf("persisted statistics changed through a snapshot: %+v", saved)
+	}
+}
+
+func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) {
+	frames := make(chan map[string]any, 2)
+	frames <- map[string]any{
+		"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "call_1", "name": "lookup"}},
+			map[string]any{"text": "unfinished message"},
+		}}}},
+		"usageMetadata": map[string]any{"promptTokenCount": 17},
+	}
+	frames <- map[string]any{"error": map[string]any{"code": 429, "message": "rate limited"}}
+	close(frames)
+
+	var created, failed, done map[string]any
+	for event := range ResponsesStream(frames, "fixture-model") {
+		switch event.Event {
+		case "response.created":
+			created = pickMap(event.Data, "response")
+		case "response.output_item.done":
+			done = pickMap(event.Data, "item")
+		case "response.failed":
+			failed = pickMap(event.Data, "response")
+		case "response.completed", "response.incomplete":
+			t.Fatalf("unexpected terminal event: %s", event.Event)
+		}
+	}
+	if failed["id"] == nil || failed["id"] != created["id"] ||
+		failed["created_at"] == nil || failed["created_at"] != created["created_at"] ||
+		failed["model"] != "fixture-model" || failed["status"] != "failed" {
+		t.Fatalf("inconsistent response metadata: created=%+v failed=%+v", created, failed)
+	}
+	items := pickList(failed, "output")
+	if len(items) != 1 || done["type"] != "function_call" || asMap(items[0])["id"] != done["id"] {
+		t.Fatalf("failed output = %+v, want the completed tool call %+v", items, done)
+	}
+	if pickMap(failed, "error")["code"] != "rate_limit_exceeded" || pickMap(failed, "usage")["input_tokens"] != 17 {
+		t.Fatalf("missing error or usage: %+v", failed)
+	}
+}
+
+func TestContentDecoderUnicodeAndSurrogates(t *testing.T) {
+	var dec ContentDecoder
+	got := dec.Feed(`{"content":"Hello \u4e2d\u6587 \uD83D\uDE00"}`, 16)
+	if dec.invalid || !dec.complete {
+		t.Fatalf("expected valid complete decode, invalid=%v complete=%v", dec.invalid, dec.complete)
+	}
+	if got != "Hello 中文 😀" {
+		t.Fatalf("got %q, want %q", got, "Hello 中文 😀")
+	}
+
+	// Lone high surrogate followed by normal char must not emit NUL byte.
+	var dec2 ContentDecoder
+	got2 := dec2.Feed(`{"content":"\uD83Da"}`, 16)
+	if strings.ContainsRune(got2, 0) {
+		t.Fatalf("lone high surrogate emitted NUL rune: %q", got2)
+	}
+	if !strings.HasSuffix(got2, "a") {
+		t.Fatalf("expected trailing 'a' preserved, got %q", got2)
+	}
+}
+
+func TestNormalizeThinkingConfigIntAndDisable(t *testing.T) {
+	if got := normalizeThinkingConfig(map[string]any{"thinkingLevel": 3}); len(got) != 4 || got[3] != 3 {
+		t.Fatalf("int thinkingLevel failed: %#v", got)
+	}
+	if got := normalizeThinkingConfig(map[string]any{"thinkingLevel": "NONE"}); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("explicit NONE disable failed: %#v", got)
+	}
+	if got := normalizeThinkingConfig(map[string]any{"include_thoughts": true}); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("snake_case include_thoughts failed: %#v", got)
+	}
+	ov := generationOverrides(&GeminiRequest{ReasoningEffort: "none"})
+	tc, _ := ov["thinking_config"].([]any)
+	if len(tc) != 1 || tc[0] != 0 {
+		t.Fatalf("ReasoningEffort=none expected [0], got %#v", ov["thinking_config"])
+	}
+}
+
+func TestOpenAICompatRegressions(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte("compat:\n  openai:\n    default_model: gemini-3.7-flash\n    model_mapping:\n      gpt-4o: gemini-3.8-flash\n"), 0o600)
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	svc := &Service{}
+	body := []byte(`{
+		"model": "gpt-4o",
+		"messages": [
+			{"role": "system", "content": [{"type": "text", "text": "Be concise"}]},
+			{"role": "user", "content": [{"type": "text", "text": "Part 1"}, {"type": "text", "text": "Part 2"}]},
+			{"role": "assistant", "tool_calls": [
+				{"id": "c1", "type": "function", "extra_content": {"google": {"thought_signature": "SIG_ONE_1234567890"}}, "function": {"name": "get_a", "arguments": "{}"}},
+				{"id": "c2", "type": "function", "function": {"name": "get_b", "arguments": "{}"}}
+			]},
+			{"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "{\"a\":1}"}]},
+			{"role": "tool", "tool_call_id": "c2", "content": "ok"}
+		]
+	}`)
+	req, requestedModel, err := svc.OpenAIGeminiRequest(context.Background(), body)
+	if err != nil {
+		t.Fatalf("OpenAIGeminiRequest: %v", err)
+	}
+	if requestedModel != "gpt-4o" {
+		t.Fatalf("requestedModel = %q, want gpt-4o", requestedModel)
+	}
+	if req.Model != "gemini-3.8-flash" {
+		t.Fatalf("resolved req.Model = %q, want gemini-3.8-flash", req.Model)
+	}
+	if req.SystemInstruction == nil || len(req.SystemInstruction.Parts) != 1 || req.SystemInstruction.Parts[0]["text"] != "Be concise" {
+		t.Fatalf("system array text lost: %+v", req.SystemInstruction)
+	}
+	// User content array must have 2 text parts (not empty!).
+	if len(req.Contents) != 3 {
+		t.Fatalf("expected 3 contents (user, model, merged tool user), got %d: %+v", len(req.Contents), req.Contents)
+	}
+	if len(req.Contents[0].Parts) != 2 || req.Contents[0].Parts[0]["text"] != "Part 1" || req.Contents[0].Parts[1]["text"] != "Part 2" {
+		t.Fatalf("user array content lost: %+v", req.Contents[0].Parts)
+	}
+	// Thought signature passthrough on assistant functionCall part.
+	if req.Contents[1].Parts[0]["thoughtSignature"] != "SIG_ONE_1234567890" {
+		t.Fatalf("missing thoughtSignature passthrough: %+v", req.Contents[1].Parts[0])
+	}
+	// Adjacent tool responses merged into single user turn with 2 parts.
+	if req.Contents[2].Role != "user" || len(req.Contents[2].Parts) != 2 {
+		t.Fatalf("expected merged tool response turn with 2 parts, got %+v", req.Contents[2])
+	}
+
+	// Gemini usageMetadata reports visible candidatesTokenCount and thoughtsTokenCount separately;
+	// OpenAI completion_tokens includes both (no double-counting through EncodeUsageMetadata).
+	encodedUsage := EncodeUsageMetadata(map[string]any{
+		"prompt_tokens":     100,
+		"completion_tokens": 50,
+		"total_tokens":      150,
+		"completion_tokens_details": map[string]any{
+			"visible_tokens":   30,
+			"reasoning_tokens": 20,
+		},
+	})
+	if encodedUsage["candidatesTokenCount"] != 30 || encodedUsage["thoughtsTokenCount"] != 20 {
+		t.Fatalf("EncodeUsageMetadata must separate visible and thoughts tokens, got %#v", encodedUsage)
+	}
+	gemini := map[string]any{
+		"candidates": []any{map[string]any{
+			"finishReason": "STOP",
+			"content": map[string]any{
+				"role": "model",
+				"parts": []any{
+					map[string]any{
+						"functionCall":     map[string]any{"id": "c1", "name": "fn", "args": map[string]any{"x": 1}},
+						"thoughtSignature": "OUT_SIG_1234567890",
+					},
+				},
+			},
+		}},
+		"usageMetadata": encodedUsage,
+	}
+	resp := OpenAIResponse(gemini, "gpt-4o")
+	usage := resp["usage"].(map[string]any)
+	if usage["completion_tokens"] != 50 {
+		t.Fatalf("expected completion_tokens=50 (visible 30 + thoughts 20, no double-count), got %v", usage["completion_tokens"])
+	}
+	// OpenAIStream must set finish_reason="tool_calls" when tools were streamed.
+	frames := make(chan map[string]any, 2)
+	frames <- gemini
+	close(frames)
+	var lastFinish any
+	for ev := range OpenAIStream(frames, "gpt-4o", false) {
+		if choices, ok := ev.Data["choices"].([]any); ok && len(choices) > 0 {
+			if fr := choices[0].(map[string]any)["finish_reason"]; fr != nil {
+				lastFinish = fr
+			}
+		}
+	}
+	if lastFinish != "tool_calls" {
+		t.Fatalf("OpenAIStream finish_reason = %v, want tool_calls", lastFinish)
+	}
+}
+
+func TestClaudeCompatRegressions(t *testing.T) {
+	svc := &Service{}
+	body := []byte(`{
+		"model": "gemini-3.7-flash",
+		"thinking": {"type": "adaptive", "effort": "high"},
+		"messages": [
+			{"role": "system", "content": [{"type": "text", "text": "Sys A"}]},
+			{"role": "assistant", "content": [
+				{"type": "tool_use", "id": "t1", "name": "search", "input": {"q": "go"}, "thoughtSignature": "CLAUDE_SIG_1234567890"}
+			]},
+			{"role": "user", "content": "hi"}
+		]
+	}`)
+	req, _, err := svc.ClaudeGeminiRequest(context.Background(), body)
+	if err != nil {
+		t.Fatalf("ClaudeGeminiRequest: %v", err)
+	}
+	if req.SystemInstruction == nil || len(req.SystemInstruction.Parts) != 1 || req.SystemInstruction.Parts[0]["text"] != "Sys A" {
+		t.Fatalf("claudeTexts system block lost: %+v", req.SystemInstruction)
+	}
+	// thoughtSignature must be at top-level part, NOT inside functionCall.
+	fcPart := req.Contents[0].Parts[0]
+	if fcPart["thoughtSignature"] != "CLAUDE_SIG_1234567890" {
+		t.Fatalf("thoughtSignature missing at part level: %+v", fcPart)
+	}
+	if fcMap, _ := fcPart["functionCall"].(map[string]any); fcMap["thoughtSignature"] != nil {
+		t.Fatalf("thoughtSignature must not be nested inside functionCall")
+	}
+	if tc, _ := req.GenerationConfig["thinkingConfig"].(map[string]any); tc["thinkingLevel"] != 3 {
+		t.Fatalf("adaptive thinking expected level 3, got %#v", req.GenerationConfig["thinkingConfig"])
+	}
+
+	// ClaudeResponse clamps negative input_tokens and ClaudeStream returns tool_use stop_reason.
+	gemini := map[string]any{
+		"candidates": []any{map[string]any{
+			"finishReason": "STOP",
+			"content": map[string]any{
+				"role":  "model",
+				"parts": []any{map[string]any{"functionCall": map[string]any{"id": "t1", "name": "f", "args": map[string]any{}}}},
+			},
+		}},
+		"usageMetadata": map[string]any{
+			"promptTokenCount":        10,
+			"cachedContentTokenCount": 50,
+			"candidatesTokenCount":    5,
+		},
+	}
+	cresp := ClaudeResponse(gemini, "claude-test")
+	if cresp["usage"].(map[string]any)["input_tokens"] != 0 {
+		t.Fatalf("expected input_tokens clamped to 0, got %v", cresp["usage"])
+	}
+	frames := make(chan map[string]any, 1)
+	frames <- gemini
+	close(frames)
+	stopReason := ""
+	for ev := range ClaudeStream(frames, "claude-test") {
+		if ev.Event == "message_delta" {
+			stopReason, _ = ev.Data["delta"].(map[string]any)["stop_reason"].(string)
+		}
+	}
+	if stopReason != "tool_use" {
+		t.Fatalf("ClaudeStream stop_reason = %q, want tool_use", stopReason)
+	}
+}
+
+func TestResponsesCompatRegressions(t *testing.T) {
+	svc := &Service{}
+	body := []byte(`{
+		"model": "gemini-3.7-flash",
+		"input": [
+			{"type": "message", "role": "developer", "content": "Dev rules"},
+			{"type": "message", "role": "user", "content": "hello"},
+			{"type": "function_call", "call_id": "call_9", "name": "lookup", "arguments": "{\"k\":1}"},
+			{"type": "function_call_output", "call_id": "call_9", "output": "{\"ok\":true}"}
+		]
+	}`)
+	req, _, err := svc.ResponsesGeminiRequest(context.Background(), body)
+	if err != nil {
+		t.Fatalf("ResponsesGeminiRequest: %v", err)
+	}
+	if req.SystemInstruction == nil || req.SystemInstruction.Parts[0]["text"] != "Dev rules" {
+		t.Fatalf("developer message not added to SystemInstruction: %+v", req.SystemInstruction)
+	}
+	if len(req.Contents) != 3 {
+		t.Fatalf("expected 3 turns, got %d", len(req.Contents))
+	}
+	fr := req.Contents[2].Parts[0]["functionResponse"].(map[string]any)
+	if fr["name"] != "lookup" {
+		t.Fatalf("function_call_output failed to resolve call name from call_id: %+v", fr)
+	}
+
+	// ResponsesStream: stable msgID, incrementing output_index, and done events.
+	frames := make(chan map[string]any, 2)
+	frames <- map[string]any{
+		"candidates": []any{map[string]any{
+			"content": map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Hello "}}},
+		}},
+	}
+	frames <- map[string]any{
+		"candidates": []any{map[string]any{
+			"finishReason": "STOP",
+			"content": map[string]any{"role": "model", "parts": []any{
+				map[string]any{"text": "world"},
+				map[string]any{"functionCall": map[string]any{"id": "c1", "name": "ping", "args": map[string]any{}}},
+			}},
+		}},
+	}
+	close(frames)
+
+	var msgID string
+	sawTextDone := false
+	sawPartDone := false
+	sawMsgItemDone := false
+	fcOutputIdx := -1
+	for ev := range ResponsesStream(frames, "gpt-5") {
+		switch ev.Event {
+		case "response.output_item.added":
+			item := ev.Data["item"].(map[string]any)
+			if item["type"] == "message" {
+				msgID = item["id"].(string)
+			}
+			if item["type"] == "function_call" {
+				fcOutputIdx = ev.Data["output_index"].(int)
+			}
+		case "response.output_text.delta":
+			if ev.Data["item_id"] != msgID {
+				t.Fatalf("delta item_id %v != message id %q", ev.Data["item_id"], msgID)
+			}
+		case "response.output_text.done":
+			sawTextDone = ev.Data["item_id"] == msgID && ev.Data["text"] == "Hello world"
+		case "response.content_part.done":
+			sawPartDone = ev.Data["item_id"] == msgID
+		case "response.output_item.done":
+			item := ev.Data["item"].(map[string]any)
+			if item["type"] == "message" && item["id"] == msgID {
+				sawMsgItemDone = true
+			}
+		}
+	}
+	if !sawTextDone || !sawPartDone || !sawMsgItemDone {
+		t.Fatalf("missing message done events: text=%v part=%v item=%v", sawTextDone, sawPartDone, sawMsgItemDone)
+	}
+	if fcOutputIdx != 1 {
+		t.Fatalf("expected function_call output_index=1 after message 0, got %d", fcOutputIdx)
+	}
+}
+
+func TestMediaSSRFAndDataURLAndResponseEnumsAndStats(t *testing.T) {
+	// SSRF protection: loopback server must be blocked.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("secret"))
+	}))
+	defer ts.Close()
+	if _, _, err := FetchRemoteMedia(context.Background(), ts.URL+"/secret.png", ""); err == nil {
+		t.Fatalf("expected SSRF block for loopback URL %s", ts.URL)
+	}
+
+	mime, data, err := ParseDataURL("DATA:text/plain;charset=utf-8;base64,SGVsbG8=")
+	if err != nil || mime != "text/plain" || data != "SGVsbG8=" {
+		t.Fatalf("ParseDataURL = (%q, %q, %v)", mime, data, err)
+	}
+
+	// Executable code & result enum strings.
+	part := EncodeResponsePart(domain.ResponsePart{
+		ExecutableCode:      []any{1, "print(1)"},
+		CodeExecutionResult: []any{1, "1"},
+	})
+	ec := part["executableCode"].(map[string]any)
+	cer := part["codeExecutionResult"].(map[string]any)
+	if ec["language"] != "PYTHON" || cer["outcome"] != "OUTCOME_OK" {
+		t.Fatalf("unexpected code execution encoding: %#v", part)
+	}
+
+	// Stats.Report models must be a map keyed by model ID.
+	st := NewStats("", false, "UTC")
+	st.Record("models/gemini-3.7-flash", "success", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, "STOP")
+	report := st.Report()
+	raw, _ := json.Marshal(report)
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	modelsMap, ok := decoded["models"].(map[string]any)
+	if !ok || modelsMap["gemini-3.7-flash"] == nil {
+		t.Fatalf("expected models as map keyed by model id, got %T: %#v", decoded["models"], decoded["models"])
+	}
+}

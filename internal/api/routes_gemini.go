@@ -1,0 +1,819 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"aistudioapi/internal/application"
+	"aistudioapi/internal/domain"
+	"aistudioapi/internal/logging"
+	"aistudioapi/internal/requestctx"
+)
+
+func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	// Model actions may also live under /v1beta/models/{model}:action —
+	// the standard Gemini client path — so check the action suffix first.
+	if strings.Contains(path, ":") {
+		s.handleGeminiAction(w, r)
+		return
+	}
+	if strings.HasPrefix(path, "/v1beta/models") {
+		s.handleGeminiModels(w, r)
+		return
+	}
+	s.handleGeminiAction(w, r)
+}
+
+// handleGeminiAction dispatches :generateContent / :streamGenerateContent /
+// :countTokens requests.
+func (s *Server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, 405, "Method not allowed", "INVALID_ARGUMENT")
+		return
+	}
+	modelPath, action := splitGeminiAction(r.URL.Path)
+	if modelPath == "" {
+		s.writeError(w, 404, "Not found", "NOT_FOUND")
+		return
+	}
+	switch action {
+	case "generateContent":
+		s.handleGenerateContent(w, r, modelPath, false)
+	case "streamGenerateContent":
+		s.handleGenerateContent(w, r, modelPath, true)
+	case "countTokens":
+		s.handleCountTokens(w, r, modelPath)
+	default:
+		s.writeError(w, 404, "Unknown action", "NOT_FOUND")
+	}
+}
+
+func splitGeminiAction(path string) (string, string) {
+	path = strings.TrimPrefix(path, "/v1beta/")
+	for _, action := range []string{"generateContent", "streamGenerateContent", "countTokens"} {
+		if strings.HasSuffix(path, ":"+action) {
+			return strings.TrimSuffix(path, ":"+action), action
+		}
+	}
+	return path, ""
+}
+
+func (s *Server) listModelsWithVariants() []map[string]any {
+	base := s.Discovery.ListModelsResponse()
+	atCfg := application.AntiTruncationSettings()
+	if !atCfg.Variants || len(atCfg.Models) == 0 {
+		return base
+	}
+	variantSet := map[string]bool{}
+	for _, m := range atCfg.Models {
+		variantSet[strings.ToLower(m)] = true
+	}
+	out := make([]map[string]any, 0, len(base)+len(atCfg.Models)*2)
+	for _, m := range base {
+		out = append(out, m)
+		rawName := strings.TrimPrefix(stringValue(m["name"]), "models/")
+		if !variantSet[strings.ToLower(rawName)] {
+			continue
+		}
+		for _, suffix := range []struct {
+			id    string
+			label string
+		}{
+			{application.BufferVariantSuffix, " [防截断]"},
+			{application.StreamVariantSuffix, " [防截断流式]"},
+		} {
+			cloned := make(map[string]any, len(m))
+			for k, v := range m {
+				cloned[k] = v
+			}
+			cloned["name"] = "models/" + rawName + suffix.id
+			if dn := stringValue(m["displayName"]); dn != "" {
+				cloned["displayName"] = dn + suffix.label
+			}
+			out = append(out, cloned)
+		}
+	}
+	return out
+}
+
+func (s *Server) getModelWithVariants(id string) (map[string]any, bool) {
+	if model, ok := s.Discovery.GetModel(id); ok {
+		return model, true
+	}
+	variant, ok := application.ResolveModelVariant(id)
+	if !ok || !variant.AntiTruncation {
+		return nil, false
+	}
+	base, ok := s.Discovery.GetModel(variant.ModelPath)
+	if !ok {
+		return nil, false
+	}
+	cloned := make(map[string]any, len(base))
+	for k, v := range base {
+		cloned[k] = v
+	}
+	clean := strings.TrimPrefix(id, "models/")
+	cloned["name"] = "models/" + clean
+	if dn := stringValue(base["displayName"]); dn != "" {
+		if variant.Buffered {
+			cloned["displayName"] = dn + " [防截断]"
+		} else {
+			cloned["displayName"] = dn + " [防截断流式]"
+		}
+	}
+	return cloned, true
+}
+
+func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, 405, "Method not allowed", "INVALID_ARGUMENT")
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/v1beta/models")
+	rest = strings.TrimPrefix(rest, "/")
+	if rest == "" {
+		q := r.URL.Query()
+		if rawRefresh := strings.ToLower(strings.TrimSpace(q.Get("force_refresh"))); rawRefresh == "true" || rawRefresh == "1" {
+			if !s.isManagementSession(r) {
+				s.writeError(w, 403, "force_refresh requires management privileges", "PERMISSION_DENIED")
+				return
+			}
+			if s.Discovery != nil {
+				s.Discovery.InvalidateCache()
+				s.Discovery.Refresh(r.Context())
+			}
+		}
+		models := s.listModelsWithVariants()
+		pageSize := 0
+		if rawSize := strings.TrimSpace(q.Get("pageSize")); rawSize != "" {
+			n, err := strconv.Atoi(rawSize)
+			if err != nil || n <= 0 {
+				s.writeError(w, 400, "pageSize must be a positive integer", "INVALID_ARGUMENT")
+				return
+			}
+			pageSize = n
+		}
+		offset := 0
+		if rawTok := strings.TrimSpace(q.Get("pageToken")); rawTok != "" {
+			n, err := strconv.Atoi(rawTok)
+			if err != nil || n < 0 {
+				s.writeError(w, 400, "invalid pageToken", "INVALID_ARGUMENT")
+				return
+			}
+			offset = n
+		}
+		resp := map[string]any{}
+		if pageSize > 0 {
+			if offset > len(models) {
+				offset = len(models)
+			}
+			end := offset + min(pageSize, len(models)-offset)
+			resp["models"] = models[offset:end]
+			if end < len(models) {
+				resp["nextPageToken"] = strconv.Itoa(end)
+			}
+		} else {
+			if offset > 0 && offset < len(models) {
+				resp["models"] = models[offset:]
+			} else if offset >= len(models) && offset > 0 {
+				resp["models"] = []map[string]any{}
+			} else {
+				resp["models"] = models
+			}
+		}
+		s.writeJSON(w, 200, resp)
+		return
+	}
+	model, ok := s.getModelWithVariants(rest)
+	if !ok {
+		s.writeError(w, 404, "Model not found", "NOT_FOUND")
+		return
+	}
+	s.writeJSON(w, 200, model)
+}
+
+func (s *Server) parseGeminiBody(w http.ResponseWriter, r *http.Request, modelPath string) *application.GeminiRequest {
+	body, err := readBody(r)
+	if err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			s.writeError(w, 413, "Request body exceeds configured limit", "INVALID_ARGUMENT")
+			return nil
+		}
+		s.writeError(w, 400, "Unable to read request body", "INVALID_ARGUMENT")
+		return nil
+	}
+	req, err := application.ParseGeminiRequest(modelPath, body)
+	if err != nil {
+		s.writeError(w, 400, err.Error(), "INVALID_ARGUMENT")
+		return nil
+	}
+	req.MigrateHistory = true
+	if s.validateGeminiRequest(w, req) {
+		return nil
+	}
+	return req
+}
+
+func (s *Server) validateGeminiRequest(w http.ResponseWriter, req *application.GeminiRequest) bool {
+	if len(req.Contents) == 0 {
+		s.writeError(w, 400, "contents is required", "INVALID_ARGUMENT")
+		return true
+	}
+	if gc := req.GenerationConfig; gc != nil {
+		if _, ok := gc["responseJsonSchema"]; ok {
+			s.writeError(w, 400, "generationConfig.responseJsonSchema is not supported; use responseSchema for a Gemini Schema", "INVALID_ARGUMENT")
+			return true
+		}
+		if _, ok := gc["response_json_schema"]; ok {
+			s.writeError(w, 400, "generationConfig.response_json_schema is not supported; use responseSchema for a Gemini Schema", "INVALID_ARGUMENT")
+			return true
+		}
+		candidateCount := gc["candidateCount"]
+		if candidateCount == nil {
+			candidateCount = gc["candidate_count"]
+		}
+		if n, ok := application.AsInt(candidateCount); candidateCount != nil && (!ok || n != 1) {
+			s.writeError(w, 400, "generationConfig.candidateCount: this proxy supports only 1 candidate", "INVALID_ARGUMENT")
+			return true
+		}
+	}
+	if req.Raw["cachedContent"] != nil || req.Raw["cached_content"] != nil {
+		s.writeError(w, 400, "cachedContent is not supported: the proxy cannot load stored prompt context. Send the history in contents and any system instruction in systemInstruction inline instead", "INVALID_ARGUMENT")
+		return true
+	}
+	for _, content := range req.Contents {
+		for _, part := range content.Parts {
+			for _, key := range []string{"videoMetadata", "video_metadata", "mediaResolution", "media_resolution"} {
+				if _, ok := part[key]; ok {
+					s.writeError(w, 400, "contents.parts."+key+" is not supported on a Gemini Part", "INVALID_ARGUMENT")
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) handleGenerateContent(w http.ResponseWriter, r *http.Request, modelPath string, stream bool) {
+	req := s.parseGeminiBody(w, r, modelPath)
+	if req == nil {
+		return
+	}
+	anti := parseAntiTruncationHeader(r)
+	if stream {
+		s.serveModelStream(w, r, req, anti, req.Model, false)
+		return
+	}
+	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
+		return s.Service.GenerateContent(ctx, req.Model, req, anti)
+	}, func(resp map[string]any) any {
+		return resp
+	})
+}
+
+func parseAntiTruncationHeader(r *http.Request) *bool {
+	raw := strings.ToLower(strings.TrimSpace(r.Header.Get("x-anti-truncation")))
+	if raw == "" {
+		return nil
+	}
+	switch raw {
+	case "1", "true", "yes", "on", "y", "t":
+		v := true
+		return &v
+	case "0", "false", "no", "off", "n", "f":
+		v := false
+		return &v
+	}
+	return nil
+}
+
+func (s *Server) heartbeatInterval() time.Duration {
+	if s.Settings != nil {
+		if duration := time.Duration(s.Settings.StreamHeartbeatInterval * float64(time.Second)); duration > 0 {
+			return duration
+		}
+	}
+	return 15 * time.Second
+}
+
+func (s *Server) streamSendTimeout() time.Duration {
+	if s.Settings != nil {
+		return time.Duration(s.Settings.StreamSendTimeout * float64(time.Second))
+	}
+	return 0
+}
+
+type sseWriter struct {
+	mu          sync.Mutex
+	w           http.ResponseWriter
+	sendTimeout time.Duration
+	closed      bool
+}
+
+func (sw *sseWriter) applyDeadlineLocked() {
+	if sw.sendTimeout <= 0 {
+		return
+	}
+	_ = http.NewResponseController(sw.w).SetWriteDeadline(time.Now().Add(sw.sendTimeout))
+}
+
+func (sw *sseWriter) write(data string) error {
+	return sw.writeBytes([]byte(data))
+}
+
+func (sw *sseWriter) writeBytes(data []byte) error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if sw.closed {
+		return errors.New("stream closed")
+	}
+	sw.applyDeadlineLocked()
+	if len(data) > 0 {
+		if _, err := sw.w.Write(data); err != nil {
+			sw.closed = true
+			return err
+		}
+	}
+	return sw.flushLocked()
+}
+
+func (sw *sseWriter) flushLocked() error {
+	err := http.NewResponseController(sw.w).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		sw.closed = true
+		return err
+	}
+	return nil
+}
+
+func (sw *sseWriter) event(name string, data any) error {
+	var frame bytes.Buffer
+	if name != "" {
+		frame.WriteString("event: ")
+		frame.WriteString(name)
+		frame.WriteByte('\n')
+	}
+	frame.WriteString("data: ")
+	if s, ok := data.(string); ok {
+		frame.WriteString(s)
+		frame.WriteByte('\n')
+	} else {
+		enc := json.NewEncoder(&frame)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(data); err != nil {
+			return err
+		}
+	}
+	frame.WriteByte('\n')
+	return sw.writeBytes(frame.Bytes())
+}
+
+func startHeartbeat(sw *sseWriter, interval time.Duration, ping bool, onFailure func()) func() {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if rec := recover(); rec != nil {
+				logging.Error("server", "panic in SSE heartbeat goroutine: %v\n%s", rec, debug.Stack())
+				if onFailure != nil {
+					onFailure()
+				}
+			}
+		}()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				var err error
+				if ping {
+					err = sw.event("ping", map[string]any{"type": "ping"})
+				} else {
+					err = sw.write(": keepalive\n\n")
+				}
+				if err != nil {
+					if onFailure != nil {
+						onFailure()
+					}
+					return
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		close(stop)
+		<-done
+	})
+}
+
+func extractFrameError(frame map[string]any) (int, string, string, bool) {
+	errObj, ok := frame["error"].(map[string]any)
+	if !ok {
+		return 0, "", "", false
+	}
+	code := 500
+	if n, ok := application.AsInt(errObj["code"]); ok && n >= 400 && n < 600 {
+		code = n
+	}
+	msg := stringValue(errObj["message"])
+	if msg == "" {
+		msg = "upstream error"
+	}
+	statusStr := stringValue(errObj["status"])
+	if statusStr == "" {
+		statusStr = domain.GeminiStatus(code)
+	}
+	return code, msg, statusStr, true
+}
+
+// beginSSEStream waits up to one heartbeat interval for the first frame so
+// pre-first-byte upstream errors (400/401/403/429/500/503) return their real
+// HTTP status code instead of HTTP 200 OK. If generation takes longer than one
+// heartbeat interval (e.g. slow thinking TTFT), HTTP 200 SSE headers and a
+// keepalive comment/ping are committed immediately to prevent proxy timeouts.
+func (s *Server) beginSSEStream(
+	w http.ResponseWriter,
+	ctx context.Context,
+	frames <-chan map[string]any,
+	ping bool,
+	onWriteFailure func(),
+	writeErr func(status int, message, statusStr string),
+) (*sseWriter, <-chan map[string]any, func(), bool) {
+	interval := s.heartbeatInterval()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	commit := func(sendKeepalive bool) (*sseWriter, func()) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
+		if sendKeepalive {
+			var err error
+			if ping {
+				err = sw.event("ping", map[string]any{"type": "ping"})
+			} else {
+				err = sw.write(": keepalive\n\n")
+			}
+			if err != nil && onWriteFailure != nil {
+				onWriteFailure()
+			}
+		}
+		stop := startHeartbeat(sw, interval, ping, onWriteFailure)
+		return sw, stop
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, nil, nil, false
+	case first, ok := <-frames:
+		if !ok {
+			writeErr(502, "upstream stream closed without response", "UNAVAILABLE")
+			return nil, nil, nil, false
+		}
+		if code, msg, statusStr, isErr := extractFrameError(first); isErr {
+			writeErr(code, msg, statusStr)
+			return nil, nil, nil, false
+		}
+		sw, stop := commit(false)
+		merged := make(chan map[string]any)
+		go func() {
+			defer close(merged)
+			defer func() {
+				if rec := recover(); rec != nil {
+					logging.Error("server", "panic in SSE frame forwarder: %v\n%s", rec, debug.Stack())
+				}
+			}()
+			select {
+			case merged <- first:
+			case <-ctx.Done():
+				return
+			}
+			for {
+				select {
+				case f, ok := <-frames:
+					if !ok {
+						return
+					}
+					select {
+					case merged <- f:
+					case <-ctx.Done():
+						return
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		return sw, merged, stop, true
+	case <-timer.C:
+		sw, stop := commit(true)
+		return sw, frames, stop, true
+	}
+}
+
+// serveUnary writes one JSON response. Whitespace heartbeats can commit the
+// status early, in which case a late error is written as the JSON body.
+func (s *Server) serveUnary(
+	w http.ResponseWriter,
+	r *http.Request,
+	run func(ctx context.Context) (map[string]any, error),
+	formatOK func(resp map[string]any) any,
+) {
+	sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
+	respond := func(result map[string]any, err error, committed bool) {
+		status := http.StatusOK
+		var body any
+		if err != nil {
+			var message, statusStr string
+			status, message, statusStr = domain.ClassifyPayload(err)
+			if tracker := requestctx.GetTracker(r.Context()); tracker != nil {
+				tracker.SetError(message)
+			}
+			body = modelErrorBody(r, status, message, statusStr)
+		} else {
+			body = formatOK(result)
+		}
+		sw.applyDeadlineLocked()
+		if !committed {
+			s.writeJSON(w, status, body)
+			return
+		}
+		if data, err := marshalJSONNoEscape(body); err == nil {
+			_ = sw.writeBytes(append(data, '\n'))
+		}
+	}
+	if s.Settings == nil || !s.Settings.NonstreamKeepalive {
+		resp, err := run(r.Context())
+		if err == nil && r.Context().Err() != nil {
+			err = r.Context().Err()
+		}
+		respond(resp, err, false)
+		return
+	}
+	type unaryOutcome struct {
+		resp map[string]any
+		err  error
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	ch := make(chan unaryOutcome, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if rec := recover(); rec != nil {
+				logging.Error("server", "panic in unary request worker: %v\n%s", rec, debug.Stack())
+				ch <- unaryOutcome{err: domain.RequestError(500, "internal server error")}
+			}
+		}()
+		resp, err := run(ctx)
+		ch <- unaryOutcome{resp: resp, err: err}
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	interval := s.heartbeatInterval()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	committed := false
+	for {
+		select {
+		case out := <-ch:
+			if out.err == nil && ctx.Err() != nil {
+				out.err = ctx.Err()
+			}
+			respond(out.resp, out.err, committed)
+			return
+		case <-ticker.C:
+			if !committed {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-cache, no-transform")
+				w.Header().Set("X-Accel-Buffering", "no")
+				sw.applyDeadlineLocked()
+				w.WriteHeader(http.StatusOK)
+				committed = true
+			}
+			if err := sw.write(" \n"); err != nil {
+				return
+			}
+		case <-ctx.Done():
+			respond(nil, ctx.Err(), committed)
+			return
+		}
+	}
+}
+
+// forwardModelFrames lets the last error reach a writable downstream when
+// the producer deadline expires, even though the upstream context is done.
+func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]any) <-chan map[string]any {
+	out := make(chan map[string]any)
+	go func() {
+		defer close(out)
+		defer func() {
+			if rec := recover(); rec != nil {
+				logging.Error("server", "panic in forwardModelFrames: %v\n%s", rec, debug.Stack())
+			}
+		}()
+		terminalSent := false
+		send := func(frame map[string]any) bool {
+			select {
+			case out <- frame:
+				return true
+			case <-delivery.Done():
+				return false
+			}
+		}
+		finish := func() {
+			if terminalSent {
+				return
+			}
+			err := ctx.Err()
+			if err == nil {
+				err = domain.TransportErrorf("upstream stream closed without a terminal response")
+			}
+			status, message, kind := domain.ClassifyPayload(err)
+			if tracker := requestctx.GetTracker(ctx); tracker != nil {
+				tracker.SetError(message)
+			}
+			send(map[string]any{"error": map[string]any{"code": status, "message": message, "status": kind}})
+		}
+		relay := func(frame map[string]any) bool {
+			if !send(frame) {
+				return false
+			}
+			terminalSent = terminalSent || hasFinishReason(frame)
+			_, terminalError := frame["error"]
+			return !terminalError
+		}
+		for {
+			select {
+			case <-delivery.Done():
+				return
+			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					// Drain only the frames already queued at the deadline.
+					// A queued finish or error owns the terminal outcome.
+				drain:
+					for range len(source) {
+						select {
+						case frame, ok := <-source:
+							if !ok {
+								break drain
+							}
+							if !relay(frame) {
+								return
+							}
+						default:
+							break drain
+						}
+					}
+				}
+				finish()
+				return
+			case frame, ok := <-source:
+				if !ok {
+					finish()
+					return
+				}
+				if !relay(frame) {
+					return
+				}
+			}
+		}
+	}()
+	return out
+}
+
+func hasFinishReason(frame map[string]any) bool {
+	candidates, _ := frame["candidates"].([]any)
+	for _, candidate := range candidates {
+		data, _ := candidate.(map[string]any)
+		if stringValue(data["finishReason"]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *application.GeminiRequest, anti *bool, model string, includeUsage bool) {
+	producer, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	original, err := s.Service.StreamGenerateContent(producer, req.Model, req, anti, false)
+	if err != nil {
+		status, message, statusStr := domain.ClassifyPayload(err)
+		s.writeModelError(w, r, status, message, statusStr)
+		return
+	}
+	defer func() {
+		cancel()
+		for range original {
+		}
+	}()
+	delivery, stopDelivery := context.WithCancel(context.WithoutCancel(r.Context()))
+	defer stopDelivery()
+	frames := forwardModelFrames(producer, delivery, original)
+	protocol := protocolFromPath(r.URL.Path)
+	onWriteFailure := func() {
+		cancel()
+		stopDelivery()
+	}
+	sw, streamFrames, stop, ok := s.beginSSEStream(w, delivery, frames, protocol == "claude", onWriteFailure, func(status int, message, statusStr string) {
+		s.writeModelError(w, r, status, message, statusStr)
+	})
+	if !ok {
+		return
+	}
+	defer stop()
+
+	stopSeqs := application.ExtractStopSequences(req)
+	var events <-chan application.StreamEvent
+	switch protocol {
+	case "openai":
+		events = application.OpenAIStreamWithContext(delivery, streamFrames, model, includeUsage, stopSeqs...)
+	case "claude":
+		events = application.ClaudeStreamWithContext(delivery, streamFrames, model, stopSeqs...)
+	case "responses":
+		events = application.ResponsesStreamWithContext(delivery, streamFrames, model)
+	default:
+		for frame := range streamFrames {
+			if _, _, _, isErr := extractFrameError(frame); isErr || hasFinishReason(frame) {
+				stop()
+			}
+			if err := sw.event("", frame); err != nil {
+				return
+			}
+		}
+		return
+	}
+
+	hadError := false
+	for event := range events {
+		var payload any = event.Data
+		if code, message, statusStr, isErr := extractFrameError(event.Data); protocol == "openai" && isErr {
+			payload = modelErrorBody(r, code, message, statusStr)
+			hadError = true
+			stop()
+		}
+		switch event.Event {
+		case "message_stop", "error", "response.completed", "response.incomplete", "response.failed":
+			stop()
+		}
+		if err := sw.event(event.Event, payload); err != nil {
+			return
+		}
+	}
+	if protocol == "openai" && !hadError && !errors.Is(producer.Err(), context.Canceled) {
+		stop()
+		_ = sw.write("data: [DONE]\n\n")
+	}
+}
+
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request, modelPath string) {
+	body, err := readBody(r)
+	if err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			s.writeError(w, 413, "Request body exceeds configured limit", "INVALID_ARGUMENT")
+			return
+		}
+		s.writeError(w, 400, "Unable to read request body", "INVALID_ARGUMENT")
+		return
+	}
+	req, err := application.ParseGeminiRequest(modelPath, body)
+	if err != nil {
+		s.writeError(w, 400, err.Error(), "INVALID_ARGUMENT")
+		return
+	}
+	if s.validateGeminiRequest(w, req) {
+		return
+	}
+	resp, err := s.Service.CountTokens(r.Context(), req.Model, req)
+	if err != nil {
+		status, message, statusStr := domain.ClassifyPayload(err)
+		s.writeError(w, status, message, statusStr)
+		return
+	}
+	s.writeJSON(w, 200, resp)
+}
+
+func stringValue(v any) string {
+	s, _ := v.(string)
+	return s
+}

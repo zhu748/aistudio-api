@@ -1,0 +1,880 @@
+package application
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	"aistudioapi/internal/domain"
+	"aistudioapi/internal/requestctx"
+	"aistudioapi/internal/requestmemory"
+)
+
+// ResponsesGeminiRequest converts an OpenAI Responses request to Gemini.
+func (s *Service) ResponsesGeminiRequest(ctx context.Context, body []byte) (*GeminiRequest, string, error) {
+	raw, err := decodeObject(body)
+	if err != nil {
+		return nil, "", err
+	}
+	return s.ResponsesRequestFromObject(ctx, raw)
+}
+
+func validateResponsesInput(input any) error {
+	switch data := input.(type) {
+	case string:
+		return nil
+	case []any:
+		if len(data) == 0 {
+			return domain.RequestError(400, "input cannot be empty")
+		}
+		for i, item := range data {
+			m := asMap(item)
+			switch pickString(m, "type") {
+			case "item_reference":
+				return domain.RequestError(400, fmt.Sprintf("input[%d] (item_reference) is not supported; provide the referenced item inline", i))
+			case "compaction":
+				return domain.RequestError(400, fmt.Sprintf("input[%d] (compaction) is not supported on this proxy", i))
+			}
+			if role := pickString(m, "role"); role != "" && role != "user" {
+				continue
+			}
+			for j, block := range pickList(m, "content") {
+				bm := asMap(block)
+				var inline string
+				switch pickString(bm, "type") {
+				case "input_image":
+					inline = pickString(bm, "image_url")
+				case "input_file":
+					inline = pickString(bm, "file_data")
+				default:
+					continue
+				}
+				if inline == "" && pickString(bm, "file_id", "file_url") != "" {
+					return domain.RequestError(400, fmt.Sprintf("input[%d].content[%d] contains an unsupported file reference; provide image_url or inline file_data", i, j))
+				}
+			}
+		}
+		return nil
+	default:
+		return domain.RequestError(400, "input must be a string or an array of items")
+	}
+}
+
+func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string]any) (*GeminiRequest, string, error) {
+	if pickString(raw, "previous_response_id") != "" {
+		return nil, "", domain.RequestError(400, "previous_response_id is not supported: this stateless proxy cannot load prior response state; send conversation history inline in input")
+	}
+	if raw["conversation"] != nil {
+		return nil, "", domain.RequestError(400, "conversation is not supported: send conversation history inline in input")
+	}
+	if raw["prompt"] != nil {
+		return nil, "", domain.RequestError(400, "hosted prompt references are not supported; provide instructions and input inline")
+	}
+	if raw["input"] == nil {
+		return nil, "", domain.RequestError(400, "input is required")
+	}
+	if err := validateResponsesInput(raw["input"]); err != nil {
+		return nil, "", err
+	}
+	if bg, ok := raw["background"].(bool); ok && bg {
+		return nil, "", domain.RequestError(400, "background mode is not supported on this proxy")
+	}
+	if store, ok := raw["store"].(bool); ok && store {
+		return nil, "", domain.RequestError(400, "store=true is not supported; set store=false and pass prior input and output inline")
+	}
+	requestedModel := pickString(raw, "model")
+	if requestedModel == "" {
+		return nil, "", domain.RequestError(400, "model is required")
+	}
+	resolvedModel := s.ResolveCompatModel("openai", requestedModel)
+	req := &GeminiRequest{Model: resolvedModel, Raw: raw}
+	proxy := s.activeProxy()
+	var systemParts []map[string]any
+	hasExplicitSig := false
+	if instructions := pickString(raw, "instructions"); instructions != "" {
+		systemParts = append(systemParts, map[string]any{"text": instructions})
+	}
+	var items []any
+	switch v := raw["input"].(type) {
+	case string:
+		items = []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": v}}}}
+	case []any:
+		items = v
+	}
+	callNames := map[string]string{}
+	draftCalls := map[string]bool{}
+	replayableCalls := map[string]bool{}
+	for _, item := range items {
+		m := asMap(item)
+		if pickString(m, "type") != "function_call" {
+			continue
+		}
+		id := pickString(m, "call_id", "id")
+		if id == "" {
+			continue
+		}
+		if unfinishedResponseToolItem(m) {
+			draftCalls[id] = true
+			continue
+		}
+		replayableCalls[id] = true
+		if name := pickString(m, "name"); name != "" {
+			callNames[id] = name
+		}
+	}
+	for _, item := range items {
+		m := asMap(item)
+		if m == nil {
+			continue
+		}
+		switch pickString(m, "type") {
+		case "function_call":
+			if unfinishedResponseToolItem(m) {
+				continue
+			}
+			args := map[string]any{}
+			argsRewritten := false
+			if rawArgs, ok := m["arguments"].(string); ok {
+				if strings.TrimSpace(rawArgs) != "" {
+					if parsed, err := decodeObject([]byte(rawArgs)); err == nil {
+						args = parsed
+					} else {
+						argsRewritten = true
+					}
+				}
+			} else if pm, ok := m["arguments"].(map[string]any); ok {
+				args = pm
+			} else if m["arguments"] != nil {
+				argsRewritten = true
+			}
+			call := map[string]any{"name": pickString(m, "name"), "args": args}
+			if id := pickString(m, "call_id", "id"); id != "" {
+				call["id"] = id
+			}
+			part := map[string]any{"functionCall": call}
+			if argsRewritten {
+				part["_compat_args_rewritten"] = true
+			}
+			if sig := claudeBlockSignature(m); sig != "" {
+				part["thoughtSignature"] = sig
+				hasExplicitSig = true
+			}
+			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "model" {
+				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, part)
+			} else {
+				req.Contents = append(req.Contents, GeminiContent{Role: "model", Parts: []map[string]any{part}})
+			}
+		case "function_call_output":
+			callID := pickString(m, "call_id")
+			if unfinishedResponseToolItem(m) || (draftCalls[callID] && !replayableCalls[callID]) {
+				continue
+			}
+			text, media, err := responsesToolOutput(m["output"])
+			if err != nil {
+				return nil, "", err
+			}
+			name := pickString(m, "name")
+			if name == "" && callID != "" {
+				name = callNames[callID]
+			}
+			nameRewritten := false
+			if name == "" {
+				name = "unknown"
+				nameRewritten = true
+			}
+			response := map[string]any{"result": text}
+			trimmed := strings.TrimSpace(text)
+			if strings.HasPrefix(trimmed, "{") {
+				if parsed, err := decodeObject([]byte(trimmed)); err == nil {
+					response = parsed
+				}
+			}
+			resp := map[string]any{"name": name, "response": response}
+			if callID != "" {
+				resp["id"] = callID
+			}
+			part := map[string]any{"functionResponse": resp}
+			if nameRewritten {
+				part["_compat_name_rewritten"] = true
+			}
+			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "user" && isFunctionResponseTurn(req.Contents[n-1]) {
+				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, part)
+				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, media...)
+			} else {
+				req.Contents = append(req.Contents, GeminiContent{Role: "user", Parts: append([]map[string]any{part}, media...)})
+			}
+		case "reasoning":
+			var texts []string
+			for _, sItem := range pickList(m, "summary") {
+				sm := asMap(sItem)
+				if sm == nil {
+					continue
+				}
+				if s, ok := sm["text"].(string); ok {
+					texts = append(texts, s)
+				}
+			}
+			part := map[string]any{"text": joinTexts(texts, "\n"), "thought": true}
+			if sig := decodeSignatureEnvelope(pickString(m, "encrypted_content")); sig != "" {
+				part["thoughtSignature"] = sig
+				hasExplicitSig = true
+			} else if sig := pickString(m, "thought_signature"); sig != "" {
+				part["thoughtSignature"] = sig
+				hasExplicitSig = true
+			}
+			if part["text"] == "" && part["thoughtSignature"] == nil {
+				continue
+			}
+			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "model" {
+				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, part)
+			} else {
+				req.Contents = append(req.Contents, GeminiContent{Role: "model", Parts: []map[string]any{part}})
+			}
+		case "message", "":
+			role := strings.ToLower(pickString(m, "role"))
+			var blocks []any
+			if s, ok := m["content"].(string); ok {
+				blocks = []any{map[string]any{"type": "input_text", "text": s}}
+			} else {
+				blocks = pickList(m, "content")
+			}
+			if role == "system" || role == "developer" {
+				for _, block := range blocks {
+					bm := asMap(block)
+					if bm == nil {
+						continue
+					}
+					if s, ok := bm["text"].(string); ok && s != "" {
+						systemParts = append(systemParts, map[string]any{"text": s})
+					}
+				}
+				continue
+			}
+			content := GeminiContent{Role: "user"}
+			if role == "assistant" {
+				content.Role = "model"
+			}
+			for _, block := range blocks {
+				bm := asMap(block)
+				if bm == nil {
+					continue
+				}
+				switch pickString(bm, "type") {
+				case "input_text", "text", "output_text":
+					if s, ok := bm["text"].(string); ok {
+						content.Parts = append(content.Parts, map[string]any{"text": s})
+					}
+				case "refusal":
+					if s, ok := bm["refusal"].(string); ok {
+						content.Parts = append(content.Parts, map[string]any{"text": s})
+					}
+				case "input_image":
+					imgURL := pickString(bm, "image_url")
+					if imgURL == "" {
+						return nil, "", domain.RequestError(400, "input_image requires image_url")
+					}
+					mimeType, data, err := mediaToInline(ctx, imgURL, proxy)
+					if err != nil {
+						return nil, "", mediaRequestError(err)
+					}
+					content.Parts = append(content.Parts, map[string]any{"inlineData": map[string]any{"mimeType": mimeType, "data": data}})
+				case "input_audio":
+					audio := pickMap(bm, "input_audio")
+					if audio == nil {
+						audio = bm
+					}
+					part, err := audioInputPart(audio)
+					if err != nil {
+						return nil, "", err
+					}
+					content.Parts = append(content.Parts, part)
+				case "input_file":
+					data, _ := bm["file_data"].(string)
+					part, err := fileInputPart(data, pickString(bm, "filename"))
+					if err != nil {
+						return nil, "", mediaRequestError(err)
+					}
+					content.Parts = append(content.Parts, part)
+				}
+			}
+			if len(content.Parts) > 0 {
+				if content.Role == "model" {
+					if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "model" {
+						req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, content.Parts...)
+						continue
+					}
+				}
+				req.Contents = append(req.Contents, content)
+			}
+		}
+	}
+	if len(systemParts) > 0 {
+		req.SystemInstruction = &GeminiContent{Role: "user", Parts: systemParts}
+	}
+	if hasExplicitSig {
+		req.MigrateHistory = true
+	}
+	req.Tools = openAITools(pickList(raw, "tools"))
+	req.ToolConfig = openAIToolChoice(raw["tool_choice"])
+	gc := map[string]any{}
+	if n, ok := asInt(raw["max_output_tokens"]); ok {
+		gc["maxOutputTokens"] = n
+	}
+	if v, ok := asFloat(raw["temperature"]); ok {
+		gc["temperature"] = v
+	}
+	if v, ok := asFloat(raw["top_p"]); ok {
+		gc["topP"] = v
+	}
+	if text := pickMap(raw, "text"); text != nil {
+		if format := pickMap(text, "format"); format != nil {
+			switch pickString(format, "type") {
+			case "json_object":
+				gc["responseMimeType"] = "application/json"
+			case "json_schema":
+				gc["responseMimeType"] = "application/json"
+				if schema := pickMap(format, "schema"); schema != nil {
+					gc["responseSchema"] = schema
+				}
+			}
+		}
+	}
+	req.GenerationConfig = gc
+	if reasoning := pickMap(raw, "reasoning"); reasoning != nil {
+		if effort := pickString(reasoning, "effort"); effort != "" {
+			req.ReasoningEffort = effort
+		}
+	}
+	return req, requestedModel, nil
+}
+
+func unfinishedResponseToolItem(item map[string]any) bool {
+	switch pickString(item, "status") {
+	case "in_progress", "incomplete":
+		return true
+	}
+	return false
+}
+
+// responsesToolOutput restores inline media beside its tool result in the same user turn.
+func responsesToolOutput(output any) (string, []map[string]any, error) {
+	switch value := output.(type) {
+	case string:
+		return value, nil, nil
+	case []any:
+		var texts []string
+		var media []map[string]any
+		for _, item := range value {
+			part := asMap(item)
+			switch pickString(part, "type") {
+			case "input_image", "input_file":
+				image := pickString(part, "type") == "input_image"
+				field, omitted := "file_data", "[file omitted]"
+				if image {
+					field, omitted = "image_url", "[image omitted]"
+				}
+				encoded := strings.TrimSpace(pickString(part, field))
+				if !hasDataScheme(encoded) {
+					texts = append(texts, omitted)
+					continue
+				}
+				inline, err := fileInputPart(encoded, pickString(part, "filename"))
+				if err != nil {
+					return "", nil, mediaRequestError(err)
+				}
+				if image && !strings.HasPrefix(strings.ToLower(pickString(pickMap(inline, "inlineData"), "mimeType")), "image/") {
+					return "", nil, domain.RequestError(400, "tool result image must have an image media type")
+				}
+				media = append(media, inline)
+			default:
+				if text, ok := part["text"].(string); ok {
+					texts = append(texts, text)
+				}
+			}
+		}
+		return strings.Join(texts, "\n"), media, nil
+	case map[string]any:
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return "", nil, domain.RequestError(400, "malformed tool result")
+		}
+		return string(encoded), nil, nil
+	}
+	return "", nil, nil
+}
+
+func joinTexts(parts []string, sep string) string {
+	return strings.Join(parts, sep)
+}
+
+func responsesIncompleteReason(finishReason string) string {
+	switch finishReason {
+	case "MAX_TOKENS", "OTHER", "FINISH_REASON_UNSPECIFIED":
+		return "max_output_tokens"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
+		"LANGUAGE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
+		return "content_filter"
+	default:
+		return ""
+	}
+}
+
+func responsesErrorCode(status int) string {
+	switch status {
+	case 400:
+		return "invalid_request_error"
+	case 401, 403:
+		return "authentication_error"
+	case 429:
+		return "rate_limit_exceeded"
+	default:
+		return "server_error"
+	}
+}
+
+func responsesUsageFromGemini(um map[string]any) map[string]any {
+	prompt, _ := asInt(um["promptTokenCount"])
+	candidatesTokens, _ := asInt(um["candidatesTokenCount"])
+	reasoning, _ := asInt(um["thoughtsTokenCount"])
+	cached, _ := asInt(um["cachedContentTokenCount"])
+	outputTokens := candidatesTokens + reasoning
+	total, _ := asInt(um["totalTokenCount"])
+	if total == 0 {
+		total = prompt + outputTokens
+	}
+	return map[string]any{
+		"input_tokens": prompt, "output_tokens": outputTokens, "total_tokens": total,
+		"input_tokens_details":  map[string]any{"cached_tokens": cached, "cache_write_tokens": 0},
+		"output_tokens_details": map[string]any{"reasoning_tokens": reasoning},
+	}
+}
+
+// ResponsesResponse builds an OpenAI Responses API object.
+func ResponsesResponse(gemini map[string]any, requestedModel string) map[string]any {
+	candidates, _ := gemini["candidates"].([]any)
+	output := []any{}
+	status := "completed"
+	incompleteReason := ""
+	usage := map[string]any{
+		"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+		"input_tokens_details":  map[string]any{"cached_tokens": 0},
+		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
+	}
+	if len(candidates) > 0 {
+		cm := asMap(candidates[0])
+		var reasoningTexts []string
+		reasoningSig := ""
+		var messageTexts []string
+		var fnCalls []any
+		contentMap := pickMap(cm, "content")
+		for _, p := range pickList(contentMap, "parts") {
+			pm := asMap(p)
+			if pm == nil {
+				continue
+			}
+			if thought, _ := pm["thought"].(bool); thought {
+				if s, ok := pm["text"].(string); ok && s != "" {
+					reasoningTexts = append(reasoningTexts, s)
+				}
+				if sig := pickString(pm, "thoughtSignature"); sig != "" {
+					reasoningSig = sig
+				}
+				continue
+			}
+			if call := pickMap(pm, "functionCall"); call != nil {
+				argsJSON := marshalToolArgs(call["args"])
+				callID := pickString(call, "id")
+				if callID == "" {
+					callID = "call_" + randomHex(12)
+				}
+				fcItem := map[string]any{
+					"type": "function_call", "status": "completed", "id": "fc_" + randomHex(12),
+					"call_id": callID, "name": pickString(call, "name"), "arguments": argsJSON,
+				}
+				if sig := pickString(pm, "thoughtSignature"); sig != "" {
+					fcItem["thought_signature"] = sig
+				}
+				fnCalls = append(fnCalls, fcItem)
+				continue
+			}
+			if md := inlineDataMarkdown(pm); md != "" {
+				messageTexts = append(messageTexts, md)
+				continue
+			}
+			if s, ok := pm["text"].(string); ok && s != "" {
+				messageTexts = append(messageTexts, s)
+			}
+		}
+		if len(reasoningTexts) > 0 || reasoningSig != "" {
+			summary := []any{}
+			if len(reasoningTexts) > 0 {
+				summary = append(summary, map[string]any{"type": "summary_text", "text": joinTexts(reasoningTexts, "")})
+			}
+			rsItem := map[string]any{
+				"type": "reasoning", "id": "rs_" + randomHex(12), "status": "completed",
+				"summary": summary,
+			}
+			if reasoningSig != "" {
+				rsItem["encrypted_content"] = encodeSignatureEnvelope(reasoningSig)
+			}
+			output = append(output, rsItem)
+		}
+		if len(messageTexts) > 0 || (len(output) == 0 && len(fnCalls) == 0) {
+			output = append(output, map[string]any{
+				"type": "message", "id": "msg_" + randomHex(12), "status": "completed", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": joinTexts(messageTexts, ""), "annotations": []any{}}},
+			})
+		}
+		output = append(output, fnCalls...)
+		if reason := responsesIncompleteReason(pickString(cm, "finishReason")); reason != "" {
+			status = "incomplete"
+			incompleteReason = reason
+		}
+	}
+	if um := pickMap(gemini, "usageMetadata"); um != nil {
+		usage = responsesUsageFromGemini(um)
+	}
+	resp := map[string]any{
+		"id": "resp_" + randomHex(24), "object": "response", "created_at": time.Now().Unix(),
+		"status": status, "model": requestedModel, "output": output,
+		"parallel_tool_calls": true, "usage": usage,
+	}
+	if status == "incomplete" && incompleteReason != "" {
+		resp["incomplete_details"] = map[string]any{"reason": incompleteReason}
+	}
+	return resp
+}
+
+// ResponsesStream converts Gemini frames to Responses API events.
+func ResponsesStream(frames <-chan map[string]any, requestedModel string) <-chan StreamEvent {
+	return ResponsesStreamWithContext(context.Background(), frames, requestedModel)
+}
+
+// ResponsesStreamWithContext converts Gemini frames to Responses API events,
+// keeping item IDs consistent across incremental and terminal events and
+// stopping cleanly when ctx is cancelled.
+func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]any, requestedModel string) <-chan StreamEvent {
+	out := make(chan StreamEvent, 1)
+	go func() {
+		defer close(out)
+		id := "resp_" + randomHex(24)
+		createdAt := time.Now().Unix()
+		seq := 0
+		emit := func(event string, data map[string]any) bool {
+			data["type"] = event
+			data["sequence_number"] = seq
+			seq++
+			return emitStreamEvent(ctx, out, StreamEvent{Event: event, Data: data})
+		}
+		base := map[string]any{
+			"id": id, "object": "response", "created_at": createdAt,
+			"status": "in_progress", "model": requestedModel, "output": []any{},
+			"parallel_tool_calls": true,
+		}
+		emittedItems := []any{}
+		var usage map[string]any
+		fail := func(code, message string) {
+			failed := maps.Clone(base)
+			failed["status"] = "failed"
+			failed["output"] = emittedItems
+			failed["error"] = map[string]any{"code": code, "message": message}
+			if usage != nil {
+				failed["usage"] = usage
+			}
+			emit("response.failed", map[string]any{"response": failed})
+		}
+		mem := requestmemory.FromContext(ctx)
+		reserveOutput := func(size int) bool {
+			if err := mem.AddBufferedOutput(size); err != nil {
+				message := domain.MemoryLimitError().Message
+				if tracker := requestctx.GetTracker(ctx); tracker != nil {
+					tracker.SetError(message)
+				}
+				fail("server_error", message)
+				return false
+			}
+			return true
+		}
+		if !emit("response.created", map[string]any{"response": base}) {
+			return
+		}
+		if !emit("response.in_progress", map[string]any{"response": base}) {
+			return
+		}
+		outputIndex := 0
+
+		rsOpen := false
+		rsPartAdded := false
+		rsID := ""
+		rsOutputIndex := 0
+		rsSig := ""
+		var rsText strings.Builder
+		closeReasoning := func() bool {
+			if !rsOpen {
+				return true
+			}
+			full := rsText.String()
+			summary := []any{}
+			if rsPartAdded {
+				part := map[string]any{"type": "summary_text", "text": full}
+				if !emit("response.reasoning_summary_text.done", map[string]any{
+					"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0, "text": full,
+				}) {
+					return false
+				}
+				if !emit("response.reasoning_summary_part.done", map[string]any{
+					"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0, "part": part,
+				}) {
+					return false
+				}
+				summary = append(summary, part)
+			}
+			item := map[string]any{
+				"type": "reasoning", "id": rsID, "status": "completed", "summary": summary,
+			}
+			if rsSig != "" {
+				item["encrypted_content"] = encodeSignatureEnvelope(rsSig)
+			}
+			if !emit("response.output_item.done", map[string]any{
+				"output_index": rsOutputIndex, "item": item,
+			}) {
+				return false
+			}
+			emittedItems = append(emittedItems, item)
+			rsOpen = false
+			rsPartAdded = false
+			rsID = ""
+			rsSig = ""
+			rsText.Reset()
+			return true
+		}
+
+		msgOpen := false
+		msgID := ""
+		msgOutputIndex := 0
+		var msgText strings.Builder
+		closeMessage := func() bool {
+			if !msgOpen {
+				return true
+			}
+			fullText := msgText.String()
+			part := map[string]any{"type": "output_text", "text": fullText, "annotations": []any{}}
+			if !emit("response.output_text.done", map[string]any{
+				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0, "text": fullText,
+			}) {
+				return false
+			}
+			if !emit("response.content_part.done", map[string]any{
+				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0, "part": part,
+			}) {
+				return false
+			}
+			item := map[string]any{
+				"type": "message", "id": msgID, "status": "completed", "role": "assistant",
+				"content": []any{part},
+			}
+			if !emit("response.output_item.done", map[string]any{
+				"output_index": msgOutputIndex, "item": item,
+			}) {
+				return false
+			}
+			emittedItems = append(emittedItems, item)
+			msgOpen = false
+			msgID = ""
+			msgText.Reset()
+			return true
+		}
+
+		finish := "STOP"
+		for frame := range streamFrames(ctx, frames) {
+			if errMap := pickMap(frame, "error"); errMap != nil {
+				code, _ := asInt(errMap["code"])
+				fail(responsesErrorCode(code), pickString(errMap, "message"))
+				return
+			}
+			if um := pickMap(frame, "usageMetadata"); um != nil {
+				usage = responsesUsageFromGemini(um)
+			}
+			candidates, _ := frame["candidates"].([]any)
+			for _, c := range candidates {
+				cm := asMap(c)
+				if fr := pickString(cm, "finishReason"); fr != "" {
+					finish = fr
+				}
+				contentMap := pickMap(cm, "content")
+				for _, p := range pickList(contentMap, "parts") {
+					pm := asMap(p)
+					if pm == nil {
+						continue
+					}
+					if thought, _ := pm["thought"].(bool); thought {
+						if !closeMessage() {
+							return
+						}
+						if !rsOpen {
+							rsOpen = true
+							rsID = "rs_" + randomHex(12)
+							rsOutputIndex = outputIndex
+							outputIndex++
+							if !emit("response.output_item.added", map[string]any{
+								"output_index": rsOutputIndex,
+								"item":         map[string]any{"type": "reasoning", "id": rsID, "status": "in_progress", "summary": []any{}},
+							}) {
+								return
+							}
+						}
+						if sig := pickString(pm, "thoughtSignature"); sig != "" {
+							if !reserveOutput(len(sig)) {
+								return
+							}
+							rsSig = sig
+						}
+						if s, ok := pm["text"].(string); ok && s != "" {
+							if !reserveOutput(len(s)) {
+								return
+							}
+							if !rsPartAdded {
+								rsPartAdded = true
+								if !emit("response.reasoning_summary_part.added", map[string]any{
+									"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0,
+									"part": map[string]any{"type": "summary_text", "text": ""},
+								}) {
+									return
+								}
+							}
+							rsText.WriteString(s)
+							if !emit("response.reasoning_summary_text.delta", map[string]any{
+								"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0, "delta": s,
+							}) {
+								return
+							}
+						}
+						continue
+					}
+					if call := pickMap(pm, "functionCall"); call != nil {
+						if !closeReasoning() || !closeMessage() {
+							return
+						}
+						argsJSON := marshalToolArgs(call["args"])
+						sig := pickString(pm, "thoughtSignature")
+						if !reserveOutput(len(argsJSON) + len(sig)) {
+							return
+						}
+						callID := pickString(call, "id")
+						if callID == "" {
+							callID = "call_" + randomHex(12)
+						}
+						fcID := "fc_" + randomHex(12)
+						fcName := pickString(call, "name")
+						idx := outputIndex
+						outputIndex++
+						addedItem := map[string]any{
+							"type": "function_call", "status": "in_progress", "id": fcID,
+							"call_id": callID, "name": fcName, "arguments": "",
+						}
+						if sig != "" {
+							addedItem["thought_signature"] = sig
+						}
+						if !emit("response.output_item.added", map[string]any{"output_index": idx, "item": addedItem}) {
+							return
+						}
+						if argsJSON != "" {
+							if !emit("response.function_call_arguments.delta", map[string]any{
+								"item_id": fcID, "output_index": idx, "delta": argsJSON,
+							}) {
+								return
+							}
+						}
+						if !emit("response.function_call_arguments.done", map[string]any{
+							"item_id": fcID, "output_index": idx, "arguments": argsJSON,
+						}) {
+							return
+						}
+						doneItem := map[string]any{
+							"type": "function_call", "status": "completed", "id": fcID,
+							"call_id": callID, "name": fcName, "arguments": argsJSON,
+						}
+						if sig != "" {
+							doneItem["thought_signature"] = sig
+						}
+						if !emit("response.output_item.done", map[string]any{"output_index": idx, "item": doneItem}) {
+							return
+						}
+						emittedItems = append(emittedItems, doneItem)
+						continue
+					}
+					textOut := ""
+					if md := inlineDataMarkdown(pm); md != "" {
+						textOut = md
+					} else if s, ok := pm["text"].(string); ok && s != "" {
+						textOut = s
+					}
+					if textOut != "" {
+						if !reserveOutput(len(textOut)) {
+							return
+						}
+						if !closeReasoning() {
+							return
+						}
+						if !msgOpen {
+							msgOpen = true
+							msgID = "msg_" + randomHex(12)
+							msgOutputIndex = outputIndex
+							outputIndex++
+							if !emit("response.output_item.added", map[string]any{
+								"output_index": msgOutputIndex,
+								"item":         map[string]any{"type": "message", "id": msgID, "status": "in_progress", "role": "assistant", "content": []any{}},
+							}) {
+								return
+							}
+							if !emit("response.content_part.added", map[string]any{
+								"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
+								"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+							}) {
+								return
+							}
+						}
+						msgText.WriteString(textOut)
+						if !emit("response.output_text.delta", map[string]any{
+							"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
+							"delta": textOut, "logprobs": []any{},
+						}) {
+							return
+						}
+					}
+				}
+			}
+		}
+		if ctx.Err() != nil || !closeReasoning() || !closeMessage() {
+			return
+		}
+		if usage == nil {
+			usage = map[string]any{
+				"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+				"input_tokens_details":  map[string]any{"cached_tokens": 0},
+				"output_tokens_details": map[string]any{"reasoning_tokens": 0},
+			}
+		}
+		status := "completed"
+		incompleteReason := responsesIncompleteReason(finish)
+		if incompleteReason != "" {
+			status = "incomplete"
+		}
+		final := maps.Clone(base)
+		final["status"] = status
+		final["output"] = emittedItems
+		final["usage"] = usage
+		event := "response.completed"
+		if status == "incomplete" {
+			event = "response.incomplete"
+			final["incomplete_details"] = map[string]any{"reason": incompleteReason}
+		}
+		emit(event, map[string]any{"response": final})
+	}()
+	return out
+}

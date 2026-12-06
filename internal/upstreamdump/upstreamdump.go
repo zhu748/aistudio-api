@@ -1,0 +1,572 @@
+// Package upstreamdump persists sanitized snapshots of the actual upstream
+// HTTP exchanges (URL, ordered wire headers, wire body, response sample and
+// response headers), a port of the Python infrastructure/utils/upstream_dump
+// module.
+//
+// GenerateContent snapshots are kept for both successes (ring-pruned by
+// logging.upstream_snapshot_keep) and failures; auxiliary RPCs only on
+// failure and never over an existing snapshot. Credential values in headers
+// and the wire proof and session token are redacted before persistence.
+package upstreamdump
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"aistudioapi/internal/logging"
+	"aistudioapi/internal/wire"
+)
+
+const (
+	maxBodyParse  = 256 * 1024
+	SampleBytes   = 64 << 10
+	previewBytes  = 4 << 20
+	modelRPCName  = "GenerateContent"
+	maxTotalBytes = 256 << 20
+	maxFiles      = 2000
+	maxAgeDays    = 7
+)
+
+var (
+	sensitiveHeaders = map[string]bool{
+		"authorization": true, "cookie": true, "x-goog-api-key": true,
+		"proxy-authorization": true, "set-cookie": true, "x-api-key": true,
+	}
+	validRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+)
+
+// IsValidRequestID validates that requestID is a safe single path token without traversal.
+func IsValidRequestID(requestID string) bool {
+	return validRequestIDRe.MatchString(requestID)
+}
+
+// Dir is the process-wide snapshot directory (empty disables persistence).
+var (
+	dirMu         sync.Mutex
+	dumpDir       string
+	inventoryMu   sync.Mutex
+	successEpoch  atomic.Uint64
+	errorEpoch    atomic.Uint64
+	cfgMaxBytes   = 1 << 20
+	cfgMaxFiles   = maxFiles
+	cfgMaxAgeDays = maxAgeDays
+	cfgMaxTotalB  = int64(maxTotalBytes)
+)
+
+// Configure sets the runtime retention limits sourced from config.Settings.
+func Configure(dumpMaxBytes, dumpMaxFiles, dumpMaxAgeDays, dumpMaxTotalBytes int) {
+	dirMu.Lock()
+	defer dirMu.Unlock()
+	if dumpMaxBytes > 0 {
+		cfgMaxBytes = dumpMaxBytes
+	}
+	if dumpMaxFiles > 0 {
+		cfgMaxFiles = dumpMaxFiles
+	}
+	if dumpMaxAgeDays > 0 {
+		cfgMaxAgeDays = dumpMaxAgeDays
+	}
+	if dumpMaxTotalBytes > 0 {
+		cfgMaxTotalB = int64(dumpMaxTotalBytes)
+	}
+}
+
+func currentLimits() (int, int, int, int64) {
+	dirMu.Lock()
+	defer dirMu.Unlock()
+	return cfgMaxBytes, cfgMaxFiles, cfgMaxAgeDays, cfgMaxTotalB
+}
+
+// SetDir binds the snapshot directory (created on demand).
+func SetDir(dir string) {
+	inventoryMu.Lock()
+	defer inventoryMu.Unlock()
+	dirMu.Lock()
+	dumpDir = dir
+	dirMu.Unlock()
+	successEpoch.Add(1)
+	errorEpoch.Add(1)
+	if dir != "" {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+}
+
+// Dir returns the bound snapshot directory.
+func Dir() string {
+	dirMu.Lock()
+	defer dirMu.Unlock()
+	return dumpDir
+}
+
+// Exchange describes one upstream exchange for persistence.
+type Exchange struct {
+	URL             string
+	Method          string
+	WireHeaders     [][2]string
+	Body            string
+	BodyBytes       int
+	Status          int
+	Failed          bool
+	ResponseSample  []byte
+	ResponseBytes   int64
+	CapturedBody    []byte
+	BodyComplete    bool
+	CaptureReason   string
+	Epoch           uint64
+	ResponseHeaders [][2]string
+	HTTPVersion     string
+	ElapsedMs       float64
+	ProxyURL        string
+	// ModelExchange marks the model RPC ordinal ("<request>:<n>").
+	ModelExchange string
+	RequestID     string
+	Model         string
+	AccountID     string
+}
+
+// CaptureEpoch fences queued snapshots across a clear of their result group.
+func CaptureEpoch(success bool) uint64 {
+	if success {
+		return successEpoch.Load() + 1
+	}
+	return errorEpoch.Load() + 1
+}
+
+func sanitizeHeaders(headers [][2]string) []any {
+	out := make([]any, 0, len(headers))
+	for _, header := range headers {
+		name, value := header[0], header[1]
+		if sensitiveHeaders[strings.ToLower(name)] {
+			out = append(out, []any{name, fmt.Sprintf("<redacted len=%d>", len(value))})
+			continue
+		}
+		out = append(out, []any{name, logging.RedactText(value)})
+	}
+	return out
+}
+
+func headersListToMap(raw any) map[string]string {
+	out := map[string]string{}
+	switch h := raw.(type) {
+	case map[string]any:
+		for k, v := range h {
+			out[k] = fmt.Sprint(v)
+		}
+	case []any:
+		for _, item := range h {
+			pair, ok := item.([]any)
+			if !ok || len(pair) < 2 {
+				continue
+			}
+			k := fmt.Sprint(pair[0])
+			v := fmt.Sprint(pair[1])
+			if prev, exists := out[k]; exists {
+				out[k] = prev + ", " + v
+			} else {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
+// WireBodyLimit is the upper bound for parsing a request into a diagnostic.
+const WireBodyLimit = maxBodyParse
+
+func sanitizeWireBody(body string, size int) any {
+	if size > WireBodyLimit || size != len(body) {
+		return fmt.Sprintf("<wire body omitted len=%d exceeds snapshot limit>", size)
+	}
+	var arr []any
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&arr); err != nil || !json.Valid([]byte(body)) {
+		return fmt.Sprintf("<wire body omitted len=%d invalid JSON>", size)
+	}
+	for _, slot := range []int{wire.IdxSnapshot, wire.IdxSessionToken} {
+		if slot < len(arr) && arr[slot] != nil {
+			arr[slot] = "<redacted>"
+		}
+	}
+	encoded, err := json.Marshal(arr)
+	if err != nil {
+		return nil
+	}
+	if sanitized := logging.RedactText(string(encoded)); json.Valid([]byte(sanitized)) {
+		return json.RawMessage(sanitized)
+	}
+	return fmt.Sprintf("<wire body omitted len=%d for redaction>", size)
+}
+
+// IsModelRPC reports whether the URL is the model generation RPC.
+func IsModelRPC(u string) bool {
+	path := strings.Split(u, "?")[0]
+	path = strings.TrimRight(path, "/")
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		path = path[idx+1:]
+	}
+	return path == modelRPCName
+}
+
+func rpcName(u string) string {
+	path := strings.Split(u, "?")[0]
+	path = strings.TrimRight(path, "/")
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		path = path[idx+1:]
+	}
+	return path
+}
+
+// ModelExchangeID derives the exchange id from the request context.
+func ModelExchangeID(requestID string, ordinal int) string {
+	return fmt.Sprintf("%s:%d", requestID, ordinal)
+}
+
+// ShouldSave reports whether an exchange of this status needs persisting.
+func ShouldSave(url string, status int, failed bool, keep int) bool {
+	if failed || status < 200 || status >= 300 {
+		return true
+	}
+	if !IsModelRPC(url) {
+		return false
+	}
+	return keep > 0
+}
+
+// Save persists one exchange and enforces retention across both result kinds.
+func Save(ex Exchange, keep int) string {
+	if !ShouldSave(ex.URL, ex.Status, ex.Failed, keep) {
+		return ""
+	}
+	requestID := ex.RequestID
+	if requestID == "" {
+		requestID = fmt.Sprintf("req_bg_%d", time.Now().UnixNano())
+	}
+	if !IsValidRequestID(requestID) {
+		return ""
+	}
+
+	success := !ex.Failed && ex.Status >= 200 && ex.Status < 300
+	sampleLimit, maxFiles, ageDays, totalLimit := currentLimits()
+	sampleSize := min(len(ex.ResponseSample), SampleBytes, sampleLimit)
+	if ex.BodyBytes == 0 {
+		ex.BodyBytes = len(ex.Body)
+	}
+	if ex.ResponseBytes == 0 {
+		ex.ResponseBytes = int64(len(ex.ResponseSample))
+	}
+	response := map[string]any{
+		"status": ex.Status, "http_version": ex.HTTPVersion,
+		"headers":    sanitizeHeaders(ex.ResponseHeaders),
+		"body":       logging.RedactText(strings.ToValidUTF8(string(ex.ResponseSample[:sampleSize]), "�")),
+		"body_bytes": ex.ResponseBytes, "body_complete": false,
+	}
+	if ex.CaptureReason != "" {
+		response["body_capture_reason"] = ex.CaptureReason
+	}
+	snapshot := map[string]any{
+		"captured_at": time.Now().Format(time.RFC3339), "request_id": requestID,
+		"kind": "upstream_exchange", "rpc": rpcName(ex.URL), "success": success,
+		"model": ex.Model, "account_id": ex.AccountID, "proxy": proxyHost(ex.ProxyURL),
+		"elapsed_ms": round1(ex.ElapsedMs), "response": response,
+		"upstream": map[string]any{
+			"url": logging.RedactText(ex.URL), "method": ex.Method,
+			"headers": sanitizeHeaders(ex.WireHeaders), "body_bytes": ex.BodyBytes,
+			"wire_body": sanitizeWireBody(ex.Body, ex.BodyBytes),
+		},
+	}
+	if ex.ModelExchange != "" {
+		snapshot["model_exchange"] = ex.ModelExchange
+	}
+
+	// Sanitize and redact large captured bodies before taking inventoryMu so
+	// concurrent Clear/Save calls are never blocked behind multi-MB regex scans.
+	var body string
+	if len(ex.CapturedBody) > 0 {
+		body = logging.RedactText(strings.ToValidUTF8(string(ex.CapturedBody), "\uFFFD"))
+		if int64(base64.StdEncoding.EncodedLen(len(body))) < totalLimit {
+			response["body_complete"] = ex.BodyComplete
+			response["body_encoding"] = "base64"
+		} else {
+			body = ""
+			response["body_capture_reason"] = "storage_limit"
+		}
+	}
+	header, err := json.Marshal(snapshot)
+	if err != nil || len(header) >= previewBytes || int64(len(header)+1) > totalLimit {
+		return ""
+	}
+	const bodyField = ",\n\"response_body_base64\":\""
+	if body != "" && int64(len(header)+len(bodyField)+base64.StdEncoding.EncodedLen(len(body))+3) > totalLimit {
+		body = ""
+		response["body_complete"] = false
+		delete(response, "body_encoding")
+		response["body_capture_reason"] = "storage_limit"
+		header, err = json.Marshal(snapshot)
+		if err != nil || int64(len(header)+1) > totalLimit {
+			return ""
+		}
+	}
+
+	// All queued writes take this lock once. Retention and clear observe only
+	// complete snapshots, and concurrent attempts cannot both pass the cap.
+	inventoryMu.Lock()
+	defer inventoryMu.Unlock()
+	if ex.Epoch != 0 && ex.Epoch != CaptureEpoch(success) {
+		return ""
+	}
+	dir := Dir()
+	if dir == "" {
+		return ""
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	target := filepath.Join(dir, requestID+".upstream.json")
+	if success {
+		target = filepath.Join(dir, requestID+".upstream.ok.json")
+	} else if !IsModelRPC(ex.URL) {
+		if _, err := os.Stat(target); err == nil {
+			return ""
+		}
+	}
+
+	file, err := os.CreateTemp(dir, ".upstream-*.tmp")
+	if err != nil {
+		return ""
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if body == "" {
+		_, err = file.Write(append(header, '\n'))
+	} else {
+		_, err = file.Write(header[:len(header)-1])
+		if err == nil {
+			_, err = io.WriteString(file, bodyField)
+		}
+		if err == nil {
+			enc := base64.NewEncoder(base64.StdEncoding, file)
+			_, err = io.Copy(enc, strings.NewReader(body))
+			closeErr := enc.Close()
+			if err == nil {
+				err = closeErr
+			}
+		}
+		if err == nil {
+			_, err = io.WriteString(file, "\"}\n")
+		}
+	}
+	if err != nil || file.Close() != nil || os.Rename(file.Name(), target) != nil {
+		return ""
+	}
+	pruneSnapshots(dir, keep, maxFiles, ageDays, totalLimit)
+	return target
+}
+
+func proxyHost(proxyURL string) any {
+	if proxyURL == "" {
+		return nil
+	}
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return nil
+	}
+	if host := u.Hostname(); host != "" {
+		return u.Host
+	}
+	return nil
+}
+
+func round1(v float64) any {
+	if v == 0 {
+		return nil
+	}
+	return float64(int(v*10)) / 10
+}
+
+func okFiles(dir string) []string { return globJSON(dir, ".upstream.ok.json") }
+
+func errFiles(dir string) []string { return globJSON(dir, ".upstream.json") }
+
+func globJSON(dir, suffix string) []string {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		id := strings.TrimSuffix(name, suffix)
+		if IsValidRequestID(id) {
+			out = append(out, filepath.Join(dir, name))
+		}
+	}
+	return out
+}
+
+func pruneSnapshots(dir string, keep, maxErrors, ageDays int, totalLimit int64) {
+	type fileInfo struct {
+		path string
+		os.FileInfo
+	}
+	cutoff := time.Now().AddDate(0, 0, -ageDays)
+	// Evaluate success snapshots first (bounded by keep, which is small) so an
+	// error-storm hitting totalLimit cannot immediately delete newly written success scenes.
+	for _, tier := range []struct {
+		paths    []string
+		maxCount int
+		expire   bool
+	}{
+		{okFiles(dir), keep, false},
+		{errFiles(dir), maxErrors, true},
+	} {
+		files := make([]fileInfo, 0, len(tier.paths))
+		for _, path := range tier.paths {
+			if info, err := os.Stat(path); err == nil {
+				files = append(files, fileInfo{path, info})
+			}
+		}
+		sort.Slice(files, func(i, j int) bool {
+			if !files[i].ModTime().Equal(files[j].ModTime()) {
+				return files[i].ModTime().After(files[j].ModTime())
+			}
+			return files[i].path > files[j].path
+		})
+		count := 0
+		for _, file := range files {
+			if count < tier.maxCount && file.Size() <= totalLimit && (!tier.expire || !file.ModTime().Before(cutoff)) {
+				count++
+				totalLimit -= file.Size()
+			} else {
+				_ = os.Remove(file.path)
+			}
+		}
+	}
+}
+
+// Stats reports the current inventory.
+func Stats() map[string]any {
+	dir := Dir()
+	okList, errList := okFiles(dir), errFiles(dir)
+	total := 0
+	for _, path := range append(append([]string{}, okList...), errList...) {
+		if info, err := os.Stat(path); err == nil {
+			total += int(info.Size())
+		}
+	}
+	return map[string]any{"success": len(okList), "error": len(errList), "bytes": total}
+}
+
+// Clear removes snapshots; scope=success keeps the error scenes.
+func Clear(scope string) map[string]int {
+	inventoryMu.Lock()
+	defer inventoryMu.Unlock()
+	successEpoch.Add(1)
+	if scope != "success" {
+		errorEpoch.Add(1)
+	}
+	removed := map[string]int{"success": 0, "error": 0}
+	dir := Dir()
+	for _, path := range okFiles(dir) {
+		if err := os.Remove(path); err == nil {
+			removed["success"]++
+		}
+	}
+	if scope != "success" {
+		for _, path := range errFiles(dir) {
+			if err := os.Remove(path); err == nil {
+				removed["error"]++
+			}
+		}
+	}
+	return removed
+}
+
+// ReadPreview loads the bounded metadata of a snapshot for the detail drawer.
+func ReadPreview(requestID string) (map[string]any, bool) {
+	file, err := OpenFile(requestID)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	r := bufio.NewReader(io.LimitReader(file, previewBytes+1))
+	header, _ := r.ReadBytes('\n')
+	if len(header) > previewBytes {
+		return nil, false
+	}
+	header = bytes.TrimRight(header, "\r\n")
+	if bytes.HasPrefix(header, []byte("{")) && bytes.HasSuffix(header, []byte(",")) {
+		header[len(header)-1] = '}'
+	}
+	var snapshot map[string]any
+	if json.Unmarshal(header, &snapshot) != nil {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return nil, false
+		}
+		data, err := io.ReadAll(io.LimitReader(file, previewBytes+1))
+		if err != nil || len(data) > previewBytes || json.Unmarshal(data, &snapshot) != nil {
+			return nil, false
+		}
+	}
+	if snapshot == nil {
+		return nil, false
+	}
+	delete(snapshot, "response_body_base64")
+	snapshot["available"] = true
+	if up, ok := snapshot["upstream"].(map[string]any); ok {
+		up["headers"] = headersListToMap(up["headers"])
+	}
+	if resp, ok := snapshot["response"].(map[string]any); ok {
+		resp["headers"] = headersListToMap(resp["headers"])
+	}
+	return snapshot, true
+}
+
+// OpenFile opens a snapshot for a bounded-memory download.
+func OpenFile(requestID string) (*os.File, error) {
+	if !IsValidRequestID(requestID) {
+		return nil, os.ErrNotExist
+	}
+	dir := Dir()
+	if dir == "" {
+		return nil, os.ErrNotExist
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	for _, name := range []string{requestID + ".upstream.ok.json", requestID + ".upstream.json"} {
+		file, err := root.Open(name)
+		if err != nil {
+			continue
+		}
+		if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+			return file, nil
+		}
+		_ = file.Close()
+	}
+	return nil, os.ErrNotExist
+}

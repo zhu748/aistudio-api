@@ -1,0 +1,152 @@
+package accounts
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCookieRotationRetainsEditsAndRejectsStaleReply(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"account", "sibling", "other"} {
+		anchor := "shared"
+		if id == "other" {
+			anchor = "unrelated"
+		}
+		if err := store.Create(Meta{ID: id, Enabled: true}, map[string]string{"SAPISID": anchor, "__Secure-1PSIDTS": "old"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := store.LoadCookies("account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Edit("account", func(meta *Meta) { meta.Notes = "new notes" }); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := store.CommitCookieRotation("account", before, map[string]string{"__Secure-1PSIDTS": "fresh"})
+	if err != nil || len(changed) != 1 {
+		t.Fatalf("cookie rotation = %v, %v", changed, err)
+	}
+	if _, err := store.CommitCookieRotation("account", before, map[string]string{"__Secure-1PSIDTS": "stale"}); !errors.Is(err, ErrCookiesChanged) {
+		t.Fatalf("stale cookie rotation: %v", err)
+	}
+	for id, want := range map[string]string{"account": "fresh", "sibling": "fresh", "other": "old"} {
+		cookies, err := store.LoadCookies(id)
+		if err != nil || cookies["__Secure-1PSIDTS"] != want {
+			t.Fatalf("%s cookie rotation: %v, %v", id, cookies, err)
+		}
+	}
+	meta, _ := store.Get("account")
+	if meta.Notes != "new notes" || meta.LastRotatedAt == nil {
+		t.Fatalf("rotation lost an unrelated edit: %+v", meta)
+	}
+}
+
+func TestDeleteRestoresAccountIfRegistryCannotCommit(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(Meta{ID: "account", Enabled: true}, map[string]string{"SAPISID": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetActive("account"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(store.registryPath(), filepath.Join(store.Dir(), "saved-registry.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(store.registryPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete("account"); err == nil {
+		t.Fatal("expected registry persistence to fail")
+	}
+	cookies, err := store.LoadCookies("account")
+	if err != nil || cookies["SAPISID"] != "fixture" || store.ActiveID() != "account" {
+		t.Fatalf("failed delete lost account state: %v, %v", cookies, err)
+	}
+}
+
+func TestCookieGroupDeleteRejectsStalePreviewAndRollsBackFailedSave(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := "group"
+	for _, id := range []string{"a", "b"} {
+		meta := Meta{ID: id, Name: id, CookieID: &group, Enabled: true}
+		if err := store.Create(meta, map[string]string{"SAPISID": id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SetActive("a"); err != nil {
+		t.Fatal(err)
+	}
+	_, stale := store.CookieGroup(group)
+	if _, err := store.Edit("a", func(m *Meta) { m.Name = "new name" }); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.DeleteCookieGroup(group, stale); n != 0 || !errors.Is(err, ErrCookieGroupChanged) {
+		t.Fatalf("stale preview deleted %d accounts, err=%v", n, err)
+	}
+
+	_, revision := store.CookieGroup(group)
+	registry := store.registryPath()
+	if err := os.Rename(registry, registry+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(registry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.DeleteCookieGroup(group, revision); n != 0 || err == nil {
+		t.Fatalf("failed registry save reported %d deletions, err=%v", n, err)
+	}
+	if members, _ := store.CookieGroup(group); len(members) != 2 || store.ActiveID() != "a" {
+		t.Fatalf("failed registry save changed membership: %+v", members)
+	}
+	if err := os.Remove(registry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(registry+".backup", registry); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.DeleteCookieGroup(group, revision); n != 2 || err != nil || store.ActiveID() != "" {
+		t.Fatalf("retry deleted %d accounts, active=%q, err=%v", n, store.ActiveID(), err)
+	}
+}
+
+func TestCookieRotationRollsBackCredentialFilesOnRegistryFailure(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := map[string]string{"SAPISID": "shared", "__Secure-1PSIDTS": "old"}
+	for _, id := range []string{"source", "sibling"} {
+		if err := store.Create(Meta{ID: id, Enabled: true}, before); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registry := store.registryPath()
+	if err := os.Remove(registry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(registry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitCookieRotation("source", before, map[string]string{"__Secure-1PSIDTS": "new"}); err == nil {
+		t.Fatal("expected the registry write to fail")
+	}
+	for _, id := range []string{"source", "sibling"} {
+		cookies, err := store.LoadCookies(id)
+		meta, _ := store.Get(id)
+		if err != nil || cookies["__Secure-1PSIDTS"] != "old" || meta.LastRotatedAt != nil {
+			t.Fatalf("%s changed on failed rotation, err=%v", id, err)
+		}
+	}
+}

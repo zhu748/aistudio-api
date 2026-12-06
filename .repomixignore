@@ -1,0 +1,14 @@
+# Large test fixtures (e.g. base64 images)
+tests/fixtures/**
+
+# Compiled static assets (original Vue/TS source is in web/)
+static/assets/**
+bin/**
+
+# Package lock files & build cache artifacts
+*.lock
+bun.lock
+*.tsbuildinfo
+
+# Repomix output
+repomix-output.*

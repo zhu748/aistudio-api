@@ -1,0 +1,1069 @@
+// Package rotator implements sticky account scheduling and quota cooldowns.
+package rotator
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	_ "time/tzdata"
+
+	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/config"
+)
+
+// ModelDailyStats holds per-model per-day statistics.
+type ModelDailyStats struct {
+	Requests         int     `json:"requests"`
+	Success          int     `json:"success"`
+	RateLimited      int     `json:"rate_limited"`
+	RateLimitedTotal int     `json:"rate_limited_total"`
+	Errors           int     `json:"errors"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	ReasoningTokens  int     `json:"reasoning_tokens"`
+	CachedTokens     int     `json:"cached_tokens"`
+	TotalTokens      int     `json:"total_tokens"`
+	LastUsed         *string `json:"last_used"`
+	CooldownUntil    float64 `json:"cooldown_until"`
+	DripMode         bool    `json:"drip_mode"`
+}
+
+// Stats is the persisted per-account scheduling state.
+type Stats struct {
+	AccountID          string                      `json:"account_id"`
+	TotalRequests      int                         `json:"total_requests"`
+	TotalSuccess       int                         `json:"total_success"`
+	TotalRateLimited   int                         `json:"total_rate_limited"`
+	TotalErrors        int                         `json:"total_errors"`
+	AuthErrors         int                         `json:"auth_errors"`
+	LastUsed           *string                     `json:"last_used"`
+	LastRateLimited    *string                     `json:"last_rate_limited"`
+	LastAuthError      *string                     `json:"last_auth_error"`
+	SessionExpired     bool                        `json:"session_expired"`
+	LastSessionExpired *string                     `json:"last_session_expired"`
+	DailyDateLA        string                      `json:"daily_date_la"`
+	DailyModels        map[string]*ModelDailyStats `json:"daily_models"`
+}
+
+// Config is the rotator configuration.
+type Config struct {
+	MaxRetries          int                `json:"max_retries"`
+	Strategy            string             `json:"strategy"`
+	StickinessBonus     float64            `json:"stickiness_bonus"`
+	StickinessThreshold float64            `json:"stickiness_threshold"`
+	DripPenalty         float64            `json:"drip_penalty"`
+	TierWeights         map[string]float64 `json:"tier_weights"`
+	Cooldowns           struct {
+		RateLimitedShort        int `json:"rate_limited_short"`
+		RateLimitedDrip         int `json:"rate_limited_drip"`
+		RateLimitedDripExtended int `json:"rate_limited_drip_extended"`
+	} `json:"cooldowns"`
+}
+
+// Rotator schedules accounts.
+type Rotator struct {
+	mu        sync.Mutex
+	saveMu    sync.Mutex
+	store     *accounts.Store
+	statePath string
+	persist   bool
+	cfg       Config
+	cfgRev    string
+	stats     map[string]*Stats
+	stateGen  uint64
+	savedGen  uint64
+}
+
+var (
+	pacificLocOnce sync.Once
+	pacificLoc     *time.Location
+)
+
+// New creates a rotator bound to an account store.
+func New(store *accounts.Store, statePath string, persist bool) *Rotator {
+	r := &Rotator{store: store, statePath: statePath, persist: persist, stats: map[string]*Stats{}}
+	r.cfg = loadConfig()
+	r.cfgRev = config.Revision()
+	if persist {
+		r.load()
+	}
+	return r
+}
+
+// refreshConfig loads updated rotator config outside r.mu to avoid lock contention.
+func (r *Rotator) refreshConfig() {
+	rev := config.Revision()
+	r.mu.Lock()
+	unchanged := rev != "" && rev == r.cfgRev
+	r.mu.Unlock()
+	if unchanged {
+		return
+	}
+	cfg := loadConfig()
+	r.mu.Lock()
+	r.cfg = cfg
+	r.cfgRev = rev
+	r.mu.Unlock()
+}
+
+func loadConfig() Config {
+	c := Config{
+		MaxRetries: 5, Strategy: "sticky", StickinessBonus: 400, StickinessThreshold: 0.8,
+		DripPenalty: 500, TierWeights: map[string]float64{"free": 0, "plus": 0.5, "pro": 1, "ultra": 2, "ultra_20x": 3},
+	}
+	c.Cooldowns.RateLimitedShort = 60
+	c.Cooldowns.RateLimitedDrip = 300
+	c.Cooldowns.RateLimitedDripExtended = 600
+	doc := config.Get()
+	raw, ok := doc["rotator"].(map[string]any)
+	if !ok {
+		return c
+	}
+	if n, ok := asInt(raw["max_retries"]); ok {
+		c.MaxRetries = clamp(n, 1, 20)
+	}
+	if s, ok := raw["strategy"].(string); ok && s != "" {
+		c.Strategy = s
+	}
+	if n, ok := asFloat(raw["stickiness_bonus"]); ok {
+		c.StickinessBonus = n
+	}
+	if n, ok := asFloat(raw["stickiness_threshold"]); ok {
+		c.StickinessThreshold = n
+	}
+	if n, ok := asFloat(raw["drip_penalty"]); ok {
+		c.DripPenalty = n
+	}
+	if m, ok := raw["tier_weights"].(map[string]any); ok {
+		for k, v := range m {
+			if n, ok := asFloat(v); ok {
+				c.TierWeights[strings.ToLower(strings.TrimSpace(k))] = n
+			}
+		}
+	}
+	if m, ok := raw["cooldowns"].(map[string]any); ok {
+		if n, ok := asInt(m["rate_limited_short"]); ok {
+			c.Cooldowns.RateLimitedShort = n
+		}
+		if n, ok := asInt(m["rate_limited_drip"]); ok {
+			c.Cooldowns.RateLimitedDrip = n
+		}
+		if n, ok := asInt(m["rate_limited_drip_extended"]); ok {
+			c.Cooldowns.RateLimitedDripExtended = n
+		}
+	}
+	return c
+}
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+	}
+	return 0, false
+}
+
+func asFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float64:
+		return n, true
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// MaxRetries returns the configured retry budget.
+func (r *Rotator) MaxRetries() int {
+	r.refreshConfig()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg.MaxRetries
+}
+
+// Strategy returns the active rotation strategy name.
+func (r *Rotator) Strategy() string {
+	r.refreshConfig()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if strings.TrimSpace(r.cfg.Strategy) == "" {
+		return "sticky"
+	}
+	return r.cfg.Strategy
+}
+
+func (r *Rotator) load() {
+	b, err := os.ReadFile(r.statePath)
+	if err != nil {
+		return
+	}
+	var doc map[string]*Stats
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return
+	}
+	if doc == nil {
+		return
+	}
+	sanitized := make(map[string]*Stats, len(doc))
+	for id, s := range doc {
+		if s == nil {
+			continue
+		}
+		if s.AccountID == "" {
+			s.AccountID = id
+		}
+		if s.DailyModels == nil {
+			s.DailyModels = map[string]*ModelDailyStats{}
+		} else {
+			for mk, dm := range s.DailyModels {
+				if dm == nil {
+					delete(s.DailyModels, mk)
+				}
+			}
+		}
+		sanitized[id] = s
+	}
+	r.stats = sanitized
+}
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func (r *Rotator) snapshotLocked() map[string]*Stats {
+	snap := make(map[string]*Stats, len(r.stats))
+	for id, s := range r.stats {
+		if s == nil {
+			continue
+		}
+		cp := *s
+		cp.LastUsed = cloneStringPtr(s.LastUsed)
+		cp.LastRateLimited = cloneStringPtr(s.LastRateLimited)
+		cp.LastAuthError = cloneStringPtr(s.LastAuthError)
+		cp.LastSessionExpired = cloneStringPtr(s.LastSessionExpired)
+		cp.DailyModels = make(map[string]*ModelDailyStats, len(s.DailyModels))
+		for mk, dm := range s.DailyModels {
+			if dm == nil {
+				continue
+			}
+			dmcp := *dm
+			dmcp.LastUsed = cloneStringPtr(dm.LastUsed)
+			cp.DailyModels[mk] = &dmcp
+		}
+		snap[id] = &cp
+	}
+	return snap
+}
+
+// SaveState persists dirty state snapshots in capture order.
+func (r *Rotator) SaveState() error {
+	if !r.persist {
+		return nil
+	}
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	r.mu.Lock()
+	gen := r.stateGen
+	if gen == r.savedGen {
+		r.mu.Unlock()
+		return nil
+	}
+	snap := r.snapshotLocked()
+	r.mu.Unlock()
+	if err := accounts.AtomicWriteJSON(r.statePath, snap, true); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if gen > r.savedGen {
+		r.savedGen = gen
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *Rotator) ensure(accountID string) *Stats {
+	if s, ok := r.stats[accountID]; ok && s != nil {
+		if s.DailyModels == nil {
+			s.DailyModels = map[string]*ModelDailyStats{}
+		}
+		return s
+	}
+	s := &Stats{AccountID: accountID, DailyModels: map[string]*ModelDailyStats{}}
+	r.stats[accountID] = s
+	return s
+}
+
+func pacificLocation() *time.Location {
+	pacificLocOnce.Do(func() {
+		if loc, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+			pacificLoc = loc
+		} else {
+			pacificLoc = time.FixedZone("PST", -8*3600)
+		}
+	})
+	return pacificLoc
+}
+
+func pacificDateKey(t time.Time) string {
+	return t.In(pacificLocation()).Format("2006-01-02")
+}
+
+func secondsUntilPacificMidnight(now time.Time) int {
+	loc := pacificLocation()
+	local := now.In(loc)
+	next := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
+	secs := int(next.Sub(local).Seconds()) + 1
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func nowTimestampUTC() string {
+	return time.Now().UTC().Format("2006-01-02 15:04:05")
+}
+
+func normalizeModelKey(model string) string {
+	m := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(model)), "models/")
+	if m == "" {
+		return "general"
+	}
+	return m
+}
+
+func (r *Rotator) resetIfStaleDayLocked(s *Stats) {
+	today := pacificDateKey(time.Now())
+	if s.DailyDateLA != today {
+		s.DailyDateLA = today
+		s.DailyModels = map[string]*ModelDailyStats{}
+	}
+}
+
+func (r *Rotator) daily(accountID, model string) *ModelDailyStats {
+	s := r.ensure(accountID)
+	r.resetIfStaleDayLocked(s)
+	key := normalizeModelKey(model)
+	if d, ok := s.DailyModels[key]; ok && d != nil {
+		return d
+	}
+	d := &ModelDailyStats{}
+	s.DailyModels[key] = d
+	return d
+}
+
+func lookupMapCaseInsensitive(m map[string]any, key string) (any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if v, ok := m[key]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// ResolveTierQuota returns the daily quota for a tier/model.
+func ResolveTierQuota(tier, model string) int {
+	doc := config.Get()
+	raw, ok := doc["tier_quotas"].(map[string]any)
+	if !ok {
+		return 20
+	}
+	normModel := normalizeModelKey(model)
+	if overrides, ok := raw["overrides"].(map[string]any); ok {
+		if mv, ok := lookupMapCaseInsensitive(overrides, normModel); ok {
+			if m, ok := mv.(map[string]any); ok {
+				if v, ok := lookupMapCaseInsensitive(m, tier); ok {
+					if n, ok := asInt(v); ok {
+						return n
+					}
+				}
+				if n, ok := asInt(m["default_limit"]); ok {
+					return n
+				}
+			}
+		}
+	}
+	tv, ok := lookupMapCaseInsensitive(raw, tier)
+	if !ok {
+		return 20
+	}
+	t, ok := tv.(map[string]any)
+	if !ok {
+		return 20
+	}
+	type candidateRule struct {
+		key      string
+		priority int
+		limit    int
+	}
+	var matched []candidateRule
+	for key, val := range t {
+		if key == "default_limit" {
+			continue
+		}
+		rm, ok := val.(map[string]any)
+		if !ok {
+			continue
+		}
+		prio, ok := quotaRuleMatchPriority(key, rm["match"], normModel)
+		if !ok {
+			continue
+		}
+		if n, ok := asInt(rm["daily_limit"]); ok {
+			matched = append(matched, candidateRule{key: key, priority: prio, limit: n})
+		}
+	}
+	if len(matched) > 0 {
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].priority != matched[j].priority {
+				return matched[i].priority < matched[j].priority
+			}
+			return matched[i].key < matched[j].key
+		})
+		return matched[0].limit
+	}
+	if n, ok := asInt(t["default_limit"]); ok {
+		return n
+	}
+	return 20
+}
+
+func (r *Rotator) isAvailable(accountID, model string) bool {
+	s := r.ensure(accountID)
+	if s.SessionExpired {
+		return false
+	}
+	r.resetIfStaleDayLocked(s)
+	if d, ok := s.DailyModels[normalizeModelKey(model)]; ok && d != nil && d.CooldownUntil > float64(time.Now().Unix()) {
+		return false
+	}
+	return true
+}
+
+// IsAccountAvailable reports whether an account is enabled, not requiring
+// verification, non-expired, and not in cooldown for the given model.
+func (r *Rotator) IsAccountAvailable(accountID, model string) bool {
+	if r.store != nil {
+		if m, ok := r.store.Get(accountID); ok && (!m.Enabled || m.VerificationRequired) {
+			return false
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.isAvailable(accountID, model)
+}
+
+// IsSessionExpired reports the account-wide session state independently of cooldowns.
+func (r *Rotator) IsSessionExpired(accountID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	state := r.stats[accountID]
+	return state != nil && state.SessionExpired
+}
+
+// GetNextAccount selects the best account for a model.
+func (r *Rotator) GetNextAccount(model, currentID, failedID string, requiredTiers []string, activeGroups []string, sessionExpired bool) *accounts.Meta {
+	r.refreshConfig()
+	all := r.store.List()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var eligible []accounts.Meta
+	for _, m := range all {
+		if !m.Enabled || m.VerificationRequired {
+			continue
+		}
+		if len(activeGroups) > 0 && !containsFold(activeGroups, m.Group) {
+			continue
+		}
+		if len(requiredTiers) > 0 && !containsFold(requiredTiers, m.Tier) {
+			continue
+		}
+		eligible = append(eligible, m)
+	}
+	var candidates []accounts.Meta
+	for _, m := range eligible {
+		if m.ID == failedID && len(eligible) > 1 {
+			continue
+		}
+		if !r.isAvailable(m.ID, model) {
+			continue
+		}
+		candidates = append(candidates, m)
+	}
+	if len(candidates) == 0 {
+		if sessionExpired {
+			return nil
+		}
+		// Fallback among non-expired eligible accounts (e.g. all cooling down),
+		// preferring non-failed accounts whose cooldown ends soonest and never violating tier/group/session rules.
+		var best *accounts.Meta
+		bestCooldown := math.MaxFloat64
+		for i := range eligible {
+			m := eligible[i]
+			s := r.ensure(m.ID)
+			if s.SessionExpired {
+				continue
+			}
+			if m.ID == failedID && len(eligible) > 1 {
+				continue
+			}
+			d := r.daily(m.ID, model)
+			if best == nil || d.CooldownUntil < bestCooldown {
+				cp := m
+				best = &cp
+				bestCooldown = d.CooldownUntil
+			}
+		}
+		if best != nil {
+			return best
+		}
+		// Final single-account fallback: prefer non-failed if available, otherwise non-expired failed account.
+		var failedFallback *accounts.Meta
+		for i := range eligible {
+			m := eligible[i]
+			if !r.ensure(m.ID).SessionExpired {
+				cp := m
+				if m.ID != failedID {
+					return &cp
+				}
+				if failedFallback == nil {
+					failedFallback = &cp
+				}
+			}
+		}
+		return failedFallback
+	}
+	best := candidates[0]
+	bestScore := r.score(best, model, currentID)
+	for _, m := range candidates[1:] {
+		if s := r.score(m, model, currentID); s < bestScore {
+			best, bestScore = m, s
+		}
+	}
+	return &best
+}
+
+func containsFold(list []string, v string) bool {
+	for _, x := range list {
+		if strings.EqualFold(x, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
+	s := r.ensure(m.ID)
+	d := r.daily(m.ID, model)
+	quota := ResolveTierQuota(m.Tier, model)
+	if quota <= 0 {
+		quota = 1
+	}
+	exhaustion := float64(d.Requests) / float64(quota)
+	tierWeight, ok := r.cfg.TierWeights[strings.ToLower(strings.TrimSpace(m.Tier))]
+	if !ok {
+		tierWeight = r.cfg.TierWeights["free"]
+	}
+	idleMinutes := 0.0
+	if s.LastUsed != nil {
+		if t, err := time.Parse("2006-01-02 15:04:05", *s.LastUsed); err == nil {
+			idleMinutes = time.Now().UTC().Sub(t).Minutes()
+			if idleMinutes < 0 {
+				idleMinutes = 0
+			}
+		}
+	}
+	score := exhaustion*1000 + tierWeight*150 + float64(d.Requests)*5 + float64(s.AuthErrors)*200 + float64(d.Errors)*20
+	if d.DripMode {
+		score += r.cfg.DripPenalty
+	}
+	score -= math.Min(100, idleMinutes*0.5)
+	if r.cfg.Strategy == "sticky" && m.ID == currentID && exhaustion < r.cfg.StickinessThreshold {
+		score -= r.cfg.StickinessBonus
+	}
+	return score
+}
+
+// RecordRateLimited records a 429 and applies a cooldown clamped to Pacific midnight.
+func (r *Rotator) RecordRateLimited(accountID, model string) {
+	r.refreshConfig()
+	r.mu.Lock()
+	d := r.daily(accountID, model)
+	d.RateLimited++
+	d.RateLimitedTotal++
+	s := r.ensure(accountID)
+	s.TotalRateLimited++
+	now := nowTimestampUTC()
+	s.LastRateLimited = &now
+	var duration int
+	if d.DripMode {
+		if d.RateLimited <= 4 {
+			duration = r.cfg.Cooldowns.RateLimitedDrip
+		} else {
+			duration = r.cfg.Cooldowns.RateLimitedDripExtended
+		}
+	} else if d.RateLimited <= 2 {
+		duration = r.cfg.Cooldowns.RateLimitedShort
+	} else {
+		d.DripMode = true
+		duration = r.cfg.Cooldowns.RateLimitedDrip
+	}
+	effective := duration
+	if maxCooldown := secondsUntilPacificMidnight(time.Now()); effective > maxCooldown {
+		effective = maxCooldown
+	}
+	if effective < 1 {
+		effective = 1
+	}
+	d.CooldownUntil = float64(time.Now().Add(time.Duration(effective) * time.Second).Unix())
+	r.stateGen++
+	r.mu.Unlock()
+}
+
+// RecordSuccess clears cooldown state.
+func (r *Rotator) RecordSuccess(accountID, model string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d := r.daily(accountID, model)
+	d.CooldownUntil = 0
+	if !d.DripMode {
+		d.RateLimited = 0
+	}
+	s := r.ensure(accountID)
+	s.AuthErrors = 0
+	r.stateGen++
+}
+
+// RecordAuthError increments the auth error penalty.
+func (r *Rotator) RecordAuthError(accountID, model string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.ensure(accountID)
+	s.AuthErrors++
+	now := nowTimestampUTC()
+	s.LastAuthError = &now
+	r.stateGen++
+}
+
+// RecordError increments the error counter.
+func (r *Rotator) RecordError(accountID, model string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensure(accountID).TotalErrors++
+	r.daily(accountID, model).Errors++
+	r.stateGen++
+}
+
+// RecordSessionExpired marks an account session expired and flushes state.
+func (r *Rotator) RecordSessionExpired(accountID string, expired bool) {
+	r.mu.Lock()
+	s := r.ensure(accountID)
+	s.SessionExpired = expired
+	if expired {
+		now := nowTimestampUTC()
+		s.LastSessionExpired = &now
+	} else {
+		s.LastSessionExpired = nil
+	}
+	r.stateGen++
+	r.mu.Unlock()
+	_ = r.SaveState()
+}
+
+// RecordOutcome records request counters, success cooldown clearing, and token
+// usage in a single lock acquisition.
+func (r *Rotator) RecordOutcome(accountID, model string, success bool, usage map[string]any) {
+	r.mu.Lock()
+	d := r.daily(accountID, model)
+	d.Requests++
+	s := r.ensure(accountID)
+	if success {
+		d.Success++
+		s.TotalSuccess++
+		d.CooldownUntil = 0
+		if !d.DripMode {
+			d.RateLimited = 0
+		}
+		s.AuthErrors = 0
+		if len(usage) > 0 {
+			prompt, _ := asInt(usage["prompt_tokens"])
+			completion, _ := asInt(usage["completion_tokens"])
+			total, _ := asInt(usage["total_tokens"])
+			cached, _ := asInt(usage["cached_tokens"])
+			reasoning, _ := asInt(usage["reasoning_tokens"])
+			if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
+				if n, ok := asInt(details["reasoning_tokens"]); ok {
+					reasoning = n
+				}
+			}
+			d.PromptTokens += prompt
+			d.CompletionTokens += completion
+			d.ReasoningTokens += reasoning
+			d.CachedTokens += cached
+			d.TotalTokens += total
+		}
+	} else {
+		d.Errors++
+		s.TotalErrors++
+	}
+	s.TotalRequests++
+	now := nowTimestampUTC()
+	s.LastUsed = &now
+	d.LastUsed = &now
+	r.stateGen++
+	r.mu.Unlock()
+}
+
+// RecordRequest increments request counters.
+func (r *Rotator) RecordRequest(accountID, model string, success bool) {
+	r.mu.Lock()
+	d := r.daily(accountID, model)
+	d.Requests++
+	s := r.ensure(accountID)
+	if success {
+		d.Success++
+		s.TotalSuccess++
+	} else {
+		d.Errors++
+		s.TotalErrors++
+	}
+	s.TotalRequests++
+	now := nowTimestampUTC()
+	s.LastUsed = &now
+	d.LastUsed = &now
+	r.stateGen++
+	r.mu.Unlock()
+}
+
+// RecordUsage adds token counters.
+func (r *Rotator) RecordUsage(accountID, model string, prompt, completion, reasoning, cached, total int) {
+	r.mu.Lock()
+	d := r.daily(accountID, model)
+	d.PromptTokens += prompt
+	d.CompletionTokens += completion
+	d.ReasoningTokens += reasoning
+	d.CachedTokens += cached
+	d.TotalTokens += total
+	r.stateGen++
+	r.mu.Unlock()
+}
+
+// ClearCooldown resets cooldown, auth-error, and (when model == "") session-expired state.
+func (r *Rotator) ClearCooldown(accountID, model string) []string {
+	r.mu.Lock()
+	seen := map[string]bool{}
+	var touched []string
+	markTouched := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			touched = append(touched, id)
+		}
+	}
+	for id, s := range r.stats {
+		if s == nil {
+			continue
+		}
+		if accountID != "" && id != accountID {
+			continue
+		}
+		if model == "" {
+			if s.SessionExpired || s.LastSessionExpired != nil || s.AuthErrors > 0 || s.LastAuthError != nil {
+				s.SessionExpired = false
+				s.LastSessionExpired = nil
+				s.AuthErrors = 0
+				s.LastAuthError = nil
+				markTouched(id)
+			}
+		} else if s.AuthErrors > 0 {
+			s.AuthErrors = 0
+			markTouched(id)
+		}
+		for key, d := range s.DailyModels {
+			if d == nil {
+				continue
+			}
+			if model != "" && key != normalizeModelKey(model) {
+				continue
+			}
+			d.CooldownUntil = 0
+			d.RateLimited = 0
+			d.DripMode = false
+			markTouched(id)
+		}
+	}
+	sort.Strings(touched)
+	if len(touched) > 0 {
+		r.stateGen++
+	}
+	r.mu.Unlock()
+	_ = r.SaveState()
+	return touched
+}
+
+// CleanupGhosts removes state for accounts that no longer exist.
+func (r *Rotator) CleanupGhosts() (int, []string) {
+	existing := map[string]bool{}
+	for _, m := range r.store.List() {
+		existing[m.ID] = true
+	}
+	r.mu.Lock()
+	var removed []string
+	for id := range r.stats {
+		if !existing[id] {
+			delete(r.stats, id)
+			removed = append(removed, id)
+		}
+	}
+	sort.Strings(removed)
+	if len(removed) > 0 {
+		r.stateGen++
+	}
+	r.mu.Unlock()
+	_ = r.SaveState()
+	return len(removed), removed
+}
+
+func accountAvailability(m accounts.Meta, s *Stats, hasCooldown bool) (string, bool) {
+	if !m.Enabled || m.VerificationRequired {
+		return "disabled", false
+	}
+	if s.SessionExpired {
+		return "expired", false
+	}
+	if hasCooldown {
+		return "partial", true
+	}
+	return "ready", true
+}
+
+// HealthSummary returns a compact health view.
+func (r *Rotator) HealthSummary() map[string]map[string]any {
+	all := r.store.List()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	nowUnix := float64(time.Now().Unix())
+	out := map[string]map[string]any{}
+	for _, m := range all {
+		s := r.ensure(m.ID)
+		r.resetIfStaleDayLocked(s)
+		hasCooldown := false
+		for _, d := range s.DailyModels {
+			if d != nil && d.CooldownUntil > nowUnix {
+				hasCooldown = true
+				break
+			}
+		}
+		availability, isAvail := accountAvailability(m, s, hasCooldown)
+		out[m.ID] = map[string]any{
+			"id": m.ID, "enabled": m.Enabled, "verification_required": m.VerificationRequired,
+			"availability": availability, "is_available": isAvail, "session_expired": s.SessionExpired,
+		}
+	}
+	return out
+}
+
+// AllStats returns the full scheduling report.
+func (r *Rotator) AllStats() map[string]map[string]any {
+	all := r.store.List()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	nowUnix := float64(time.Now().Unix())
+	out := map[string]map[string]any{}
+	for _, m := range all {
+		s := r.ensure(m.ID)
+		r.resetIfStaleDayLocked(s)
+		today := map[string]any{}
+		modelCooldowns := map[string]int{}
+		modelRequests := map[string]int{}
+		modelRateLimited := map[string]int{}
+		modelDripMode := map[string]bool{}
+		var todayRequests, todayTokens, todayReasoningTokens, todaySuccess, todayRateLimited int
+		maxCooldown := 0
+		accountReady := m.Enabled && !m.VerificationRequired && !s.SessionExpired
+		for key, d := range s.DailyModels {
+			if d == nil {
+				continue
+			}
+			quota := ResolveTierQuota(m.Tier, key)
+			quotaPct := 0.0
+			if quota > 0 {
+				quotaPct = math.Round((float64(d.Requests)/float64(quota)*100)*10) / 10
+			}
+			rem := 0
+			if d.CooldownUntil > nowUnix {
+				rem = int(math.Ceil(d.CooldownUntil - nowUnix))
+				modelCooldowns[key] = rem
+				if rem > maxCooldown {
+					maxCooldown = rem
+				}
+			}
+			rlCount := d.RateLimitedTotal
+			if rlCount == 0 && d.RateLimited > 0 {
+				rlCount = d.RateLimited
+			}
+			today[key] = map[string]any{
+				"requests":           d.Requests,
+				"success":            d.Success,
+				"rate_limited":       rlCount,
+				"errors":             d.Errors,
+				"prompt_tokens":      d.PromptTokens,
+				"completion_tokens":  d.CompletionTokens,
+				"reasoning_tokens":   d.ReasoningTokens,
+				"cached_tokens":      d.CachedTokens,
+				"total_tokens":       d.TotalTokens,
+				"configured_quota":   quota,
+				"quota_used_percent": quotaPct,
+				"cooldown_remaining": rem,
+				"cooldown_until":     d.CooldownUntil,
+				"drip_mode":          d.DripMode,
+				"is_available":       accountReady && rem == 0,
+			}
+			modelRequests[key] = d.Requests
+			if rlCount > 0 {
+				modelRateLimited[key] = rlCount
+			}
+			if d.DripMode {
+				modelDripMode[key] = true
+			}
+			todayRequests += d.Requests
+			todaySuccess += d.Success
+			todayRateLimited += rlCount
+			todayTokens += d.TotalTokens
+			todayReasoningTokens += d.ReasoningTokens
+		}
+		availability, isAvail := accountAvailability(m, s, len(modelCooldowns) > 0)
+		out[m.ID] = map[string]any{
+			"name": m.Name, "email": m.Email, "auth_user": m.AuthUser, "tier": m.Tier,
+			"enabled": m.Enabled, "verification_required": m.VerificationRequired,
+			"group": m.Group, "notes": m.Notes, "requests": s.TotalRequests,
+			"success": s.TotalSuccess, "rate_limited": s.TotalRateLimited, "errors": s.TotalErrors,
+			"today_total_requests": todayRequests, "today_total_success": todaySuccess,
+			"today_total_rate_limited": todayRateLimited, "today_total_tokens": todayTokens,
+			"today_total_reasoning_tokens": todayReasoningTokens,
+			"last_used":                    s.LastUsed, "last_rate_limited": s.LastRateLimited,
+			"is_available": isAvail, "availability": availability,
+			"session_expired": s.SessionExpired, "auth_errors": s.AuthErrors,
+			"cooldown_remaining": maxCooldown, "model_cooldowns": modelCooldowns,
+			"model_requests": modelRequests, "model_rate_limited": modelRateLimited,
+			"model_drip_mode": modelDripMode, "today_models": today,
+		}
+	}
+	return out
+}
+
+func stringSliceQuota(v any) []string {
+	switch list := v.(type) {
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, x := range list {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func isSpecializedRuleKey(ruleKey string) bool {
+	k := strings.ToLower(ruleKey)
+	for _, token := range []string{"tts", "image", "imagen", "video", "veo", "music", "lyria", "argon", "audio"} {
+		if strings.Contains(k, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaRuleMatchPriority(ruleKey string, match any, normModel string) (int, bool) {
+	switch mm := match.(type) {
+	case string:
+		pattern := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(mm)), "models/")
+		if pattern == "" {
+			return 0, false
+		}
+		if !strings.ContainsAny(pattern, "*?[") {
+			if normModel == pattern {
+				return 0, true
+			}
+			return 0, false
+		}
+		if ok, err := path.Match(pattern, normModel); err == nil && ok {
+			return 2, true
+		}
+		return 0, false
+	case map[string]any:
+		for _, s := range stringSliceQuota(mm["exact"]) {
+			pat := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "models/")
+			if pat != "" && normModel == pat {
+				return 0, true
+			}
+		}
+		for _, s := range stringSliceQuota(mm["prefixes"]) {
+			pat := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "models/")
+			if pat != "" && strings.HasPrefix(normModel, pat) {
+				if isSpecializedRuleKey(ruleKey) {
+					return 1, true
+				}
+				return 2, true
+			}
+		}
+		for _, s := range stringSliceQuota(mm["contains"]) {
+			pat := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "models/")
+			if pat != "" && strings.Contains(normModel, pat) {
+				if isSpecializedRuleKey(ruleKey) {
+					return 1, true
+				}
+				return 3, true
+			}
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func quotaRuleMatches(match any, model string) bool {
+	_, ok := quotaRuleMatchPriority("", match, normalizeModelKey(model))
+	return ok
+}

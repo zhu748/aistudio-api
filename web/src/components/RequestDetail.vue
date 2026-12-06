@@ -1,0 +1,755 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
+import { operationsApi } from '@/api/operations.ts'
+import Modal from '@/components/ui/Modal.vue'
+import Button from '@/components/ui/Button.vue'
+import ThoughtSignaturePanel from '@/components/ThoughtSignaturePanel.vue'
+import LogRow from '@/components/logs/LogRow.vue'
+import { useClipboard } from '@/composables/useClipboard.ts'
+import { usePolling } from '@/composables/usePolling.ts'
+import {
+  duration,
+  resultClass,
+  resultLabels,
+  protocolLabels,
+  stageLabels,
+  downloadBlob,
+  downloadJson,
+} from '@/utils/requests.ts'
+import { errorMessage } from '@/utils/errors.ts'
+import { useLatest } from '@/composables/useLatest.ts'
+import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
+import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
+
+const props = defineProps<{ requestId: string; initialTab?: string; keyNames?: Record<string, string> }>()
+const emit = defineEmits<{ close: [] }>()
+const { copy } = useClipboard()
+const { record, loading, error, load } = useRequestDetailRecord(
+  () => props.requestId,
+  operationsApi.detail,
+)
+const tab = ref('overview')
+const {
+  displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
+} = useRequestDetailLogs(() => props.requestId, () => tab.value === 'logs', operationsApi.logs)
+const payloadError = ref('')
+const payload = ref<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
+const clientRequest = computed(() => payload.value?.payload?.client_request)
+const upstream = ref<Awaited<ReturnType<typeof operationsApi.upstream>> | null>(null)
+const upstreamError = ref('')
+const upstreamDownloading = ref(false)
+const clientDownloading = ref(false)
+const detailUrl = computed(
+  () => `${window.location.origin}/requests?request_id=${encodeURIComponent(props.requestId)}`,
+)
+const thinkingRequested = computed(() => {
+  const parameters = record.value?.request_parameters
+  if (!parameters) return '未记录（旧请求）'
+  const effort = parameters.reasoning_effort || parameters.reasoningEffort
+  if (effort) return String(effort)
+  const config = parameters.thinkingConfig || parameters.thinking
+  return config ? JSON.stringify(config) : '未指定，使用服务配置'
+})
+const effectiveThinking = computed(() => {
+  const parameters = record.value?.effective_parameters
+  if (!parameters || !Object.keys(parameters).length) return '尚未解析或旧请求未记录'
+  const parts = []
+  if (parameters.thinking_level != null) parts.push(`强度 ${parameters.thinking_level}`)
+  if (parameters.thinking_budget != null)
+    parts.push(`预算 ${parameters.thinking_budget === -1 ? '自动' : parameters.thinking_budget}`)
+  return (
+    parts.join(' · ') ||
+    (parameters.thinking_mode != null ? `思考模式 ${parameters.thinking_mode}` : '未注入思考配置')
+  )
+})
+const tabs = [
+  { id: 'overview', label: '调用概览' },
+  { id: 'signature', label: '思维签名' },
+  { id: 'timeline', label: '执行过程' },
+  { id: 'payload', label: '请求与响应' },
+  { id: 'logs', label: '关联日志' },
+]
+const validTabIds = new Set(tabs.map((item) => item.id))
+const sigTrace = computed(() => record.value?.thought_signature ?? null)
+const signatureRejected = computed(() =>
+  /corrupted thought signature/i.test(record.value?.error ?? ''),
+)
+const bareLeadTurns = computed(() => {
+  const t = sigTrace.value
+  if (!t) return 0
+  return t.upstream_out.fc_unsigned_lead_turns ?? 0
+})
+const signatureHasRisk = computed(() => {
+  const t = sigTrace.value
+  if (!t) return false
+  // 风险口径是「首 FC 裸发的轮次」：每轮只有第一个 functionCall 需要签名，
+  // 兄弟 FC 不带签名是上游正常形态，用 fc_unsigned 会误报。
+  return signatureRejected.value || bareLeadTurns.value > 0 || t.replay.conflicts > 0 || t.client_in.dropped > 0
+})
+const latestPayload = useLatest()
+
+async function loadCurrentTab() {
+  const id = props.requestId
+  if (!id) return
+  if (tab.value === 'logs') {
+    await loadLogs()
+    return
+  }
+  if (tab.value !== 'payload') return
+  const isLatest = latestPayload.begin()
+  const [captured, wire] = await Promise.allSettled([
+    operationsApi.payload(id),
+    operationsApi.upstream(id),
+  ])
+  if (!isLatest() || props.requestId !== id) return
+  if (captured.status === 'fulfilled') payload.value = captured.value
+  if (wire.status === 'fulfilled') upstream.value = wire.value
+  payloadError.value = captured.status === 'rejected' ? errorMessage(captured.reason, '正文加载失败') : ''
+  upstreamError.value = wire.status === 'rejected' ? errorMessage(wire.reason, '上游快照加载失败') : ''
+}
+
+async function refresh() {
+  await Promise.all([load(), loadCurrentTab()])
+}
+
+watch(
+  () => [props.requestId, props.initialTab] as const,
+  ([reqId, initTab], prev) => {
+    const prevId = prev?.[0]
+    if (reqId !== prevId) {
+      latestPayload.invalidate()
+      payload.value = null
+      upstream.value = null
+      payloadError.value = ''
+      upstreamError.value = ''
+      tab.value = initTab && validTabIds.has(initTab) ? initTab : 'overview'
+    } else if (initTab && validTabIds.has(initTab)) {
+      tab.value = initTab
+    }
+  },
+  { immediate: true },
+)
+// 同一轮更新中离开日志又切回，也需要接替已经作废的读取。
+watch(() => [props.requestId, tab.value], loadCurrentTab, { immediate: true })
+usePolling(
+  async () => {
+    if (props.requestId && record.value?.result === 'running' && !loading.value) await refresh()
+  },
+  5000,
+  { immediate: false },
+)
+const usage = computed(() => {
+  const raw = record.value?.usage || {}
+  const details = raw.completion_tokens_details as Record<string, unknown> | undefined
+  return {
+    输入: raw.prompt_tokens,
+    输出: raw.completion_tokens,
+    思考: details?.reasoning_tokens,
+    缓存: raw.cached_tokens,
+    总计: raw.total_tokens,
+  }
+})
+function value(number: unknown) {
+  return typeof number === 'number' ? number.toLocaleString() : '—'
+}
+async function downloadUpstream() {
+  const id = props.requestId
+  upstreamDownloading.value = true
+  try {
+    downloadBlob(await operationsApi.upstreamBlob(id), `${id}.upstream.json`)
+  } catch (err) {
+    if (id === props.requestId) upstreamError.value = errorMessage(err, '下载失败')
+  } finally {
+    upstreamDownloading.value = false
+  }
+}
+async function downloadClientCapture() {
+  const id = props.requestId
+  clientDownloading.value = true
+  try {
+    downloadBlob(await operationsApi.clientCaptureBlob(id), `${id}.client.json`)
+  } catch (err) {
+    if (id === props.requestId) payloadError.value = errorMessage(err, '下载失败')
+  } finally {
+    clientDownloading.value = false
+  }
+}
+</script>
+
+<template>
+  <Modal
+    :model-value="!!requestId"
+    title="请求详情"
+    :subtitle="requestId"
+    max-width="4xl"
+    @update:model-value="emit('close')"
+  >
+    <p
+      v-if="error"
+      role="alert"
+      class="rounded-lg bg-rose-50 text-rose-700 p-3 text-sm"
+    >
+      {{ error }}
+    </p>
+    <Button
+      v-if="error && !record"
+      size="xs"
+      :loading="loading"
+      @click="refresh"
+    >
+      <RefreshCw class="w-3.5 h-3.5" />重试
+    </Button>
+    <p
+      v-if="!record && loading"
+      class="py-12 text-center text-slate-500 text-sm"
+    >
+      正在加载调用详情…
+    </p>
+    <div
+      v-if="record"
+      class="space-y-5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <span
+          class="status-pill"
+          :class="resultClass(record.result)"
+        >{{ resultLabels[record.result] || record.result
+        }}<span
+          v-if="record.result === 'running'"
+          class="ml-2"
+        >{{ stageLabels[record.stage || ''] || record.stage }}</span></span>
+        <div class="flex flex-wrap gap-2">
+          <Button
+            size="xs"
+            @click="copy(requestId, 'id')"
+          >
+            <Copy class="w-3.5 h-3.5" />请求 ID
+          </Button><Button
+            size="xs"
+            @click="copy(detailUrl, 'link')"
+          >
+            <ExternalLink class="w-3.5 h-3.5" />详情链接
+          </Button><Button
+            size="xs"
+            @click="downloadJson(record, `${requestId}.json`)"
+          >
+            <Download class="w-3.5 h-3.5" />导出记录
+          </Button><Button
+            size="xs"
+            :loading="loading"
+            @click="refresh"
+          >
+            <RefreshCw class="w-3.5 h-3.5" />刷新
+          </Button>
+        </div>
+      </div>
+      <div
+        v-if="record.error"
+        class="rounded-lg bg-rose-50 border border-rose-100 p-3 text-sm text-rose-700 break-words"
+      >
+        {{ record.error }}
+      </div>
+      <div class="flex gap-1 border-b border-slate-200 overflow-x-auto">
+        <button
+          v-for="item in tabs"
+          :key="item.id"
+          class="px-3 py-2.5 text-sm whitespace-nowrap border-b-2 cursor-pointer"
+          :class="
+            tab === item.id
+              ? 'border-brand-600 text-brand-700 font-semibold'
+              : 'border-transparent text-slate-500'
+          "
+          @click="tab = item.id"
+        >
+          <span>{{ item.label }}</span>
+          <span
+            v-if="item.id === 'signature' && signatureHasRisk"
+            class="inline-block w-1.5 h-1.5 rounded-full bg-rose-500 ml-1 align-middle"
+          />
+        </button>
+      </div>
+      <div
+        v-if="tab === 'overview'"
+        class="space-y-5"
+      >
+        <div
+          class="rounded-xl border border-brand-100 bg-brand-50/40 p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm"
+        >
+          <div>
+            <p class="text-xs text-slate-500 mb-1">
+              客户端指定的思考配置
+            </p>
+            <p class="break-all font-medium">
+              {{ thinkingRequested }}
+            </p>
+          </div>
+          <div>
+            <p class="text-xs text-slate-500 mb-1">
+              实际发送的思考配置
+            </p>
+            <p class="font-medium">
+              {{ effectiveThinking }}
+            </p>
+          </div>
+          <div class="sm:col-span-2 flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-600">
+            <span
+              v-for="(key, label) in {
+                Temperature: 'temperature',
+                'Top P': 'top_p',
+                'Top K': 'top_k',
+                '输出 Token 上限': 'max_tokens',
+              }"
+              :key="key"
+            >{{ label }}：{{ record.effective_parameters?.[key] ?? '上游默认 / 未记录' }}</span>
+          </div>
+        </div>
+        <!-- Compact ThoughtSignature Summary Strip -->
+        <div
+          v-if="sigTrace"
+          class="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+          :class="
+            signatureHasRisk
+              ? 'border-rose-200 bg-rose-50/60 text-rose-900'
+              : sigTrace.replay.skip_fills > 0 || sigTrace.client_out.dropped > 0
+                ? 'border-amber-200 bg-amber-50/60 text-amber-900'
+                : 'border-slate-200 bg-slate-50/70 text-slate-700'
+          "
+        >
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span class="font-semibold">思维签名</span>
+            <span class="font-mono">
+              工具调用带签名 {{ sigTrace.client_in.fc_signed }}/{{ sigTrace.client_in.fc_total }}
+              · 摘要带签名 {{ sigTrace.client_in.thought_signed }}/{{ sigTrace.client_in.thought_total }}
+            </span>
+            <span class="font-mono">
+              回放 温{{ sigTrace.replay.warm_hits }}/冷{{ sigTrace.replay.cold_hits }}/SKIP{{ sigTrace.replay.skip_fills }}
+            </span>
+            <span class="font-mono">
+              收发 上行{{ sigTrace.upstream_out.real_sigs }} → 返回{{ sigTrace.upstream_in.total_sigs }} → 下发{{ sigTrace.client_out.total_sigs }}
+            </span>
+            <span
+              v-if="bareLeadTurns > 0"
+              class="font-semibold text-rose-700"
+              title="首 FC 裸发的轮次数（兄弟 FC 不计）"
+            >
+              首FC裸发 ×{{ bareLeadTurns }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="text-brand-700 hover:underline font-medium cursor-pointer shrink-0"
+            @click="tab = 'signature'"
+          >
+            查看签名详情 →
+          </button>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div
+            v-for="(amount, label) in {
+              首包时间: record.first_byte_ms,
+              首次思考输出: record.first_thought_ms,
+              首段回复时间: record.first_content_ms,
+              总回复耗时: record.elapsed_ms,
+            }"
+            :key="label"
+            class="rounded-lg bg-slate-50 p-3"
+          >
+            <p class="text-xs text-slate-500">
+              {{ label }}
+            </p>
+            <p class="font-semibold tabular-nums mt-1">
+              {{ duration(amount) }}
+            </p>
+          </div>
+        </div>
+        <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm">
+          <div>
+            <dt class="text-xs text-slate-500 mb-1">
+              客户端模型 → 实际模型
+            </dt>
+            <dd class="font-mono text-xs break-all">
+              {{ record.requested_model || record.model || '未解析' }} → {{ record.model || '未解析' }}
+            </dd>
+          </div>
+          <div>
+            <dt class="text-xs text-slate-500 mb-1">
+              账号
+            </dt>
+            <dd class="break-all">
+              <router-link
+                v-if="record.account_id"
+                :to="{ path: '/accounts', query: { account_id: record.account_id } }"
+                class="text-brand-700 hover:underline"
+              >
+                {{ record.account_name || record.account_id }}
+              </router-link><span v-else>尚未调度</span>
+            </dd>
+          </div>
+          <div
+            v-for="(item, label) in {
+              开始时间: new Date(record.started_at * 1000).toLocaleString(),
+              '协议 / 传输': `${protocolLabels[record.protocol || ''] || record.protocol || '未知'} / ${record.is_stream ? '流式' : '非流式'}`,
+              'HTTP 状态':
+                record.status_code || (record.result === 'running' ? '等待响应' : '未取得响应状态'),
+              '首包 / 总耗时': `${duration(record.first_byte_ms)} / ${duration(record.elapsed_ms)}`,
+              上游尝试: `${record.attempts.length} 次`,
+              密钥: keyNames?.[record.key_id] || record.key_id || '匿名',
+              结束原因: record.finish_reason || '—',
+              代理出口: record.proxy || '直连',
+              签名节点: record.signer || '—',
+              接口: record.path,
+            }"
+            :key="label"
+          >
+            <dt class="text-xs text-slate-500 mb-1">
+              {{ label }}
+            </dt>
+            <dd class="break-all">
+              {{ item }}
+            </dd>
+          </div>
+        </dl>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <div
+            v-for="(amount, label) in usage"
+            :key="label"
+            class="rounded-lg bg-slate-50 p-3"
+          >
+            <p class="text-xs text-slate-500">
+              {{ label }} Token
+            </p>
+            <p class="font-semibold tabular-nums mt-1 text-sm">
+              {{ value(amount) }}
+            </p>
+          </div>
+        </div>
+        <p class="text-xs text-slate-500">
+          流式响应的 HTTP 200 表示连接已建立，最终结果以本条记录的状态为准。
+        </p>
+        <p class="text-xs text-slate-500">
+          首包为发送给客户端的首个响应数据；首段回复为应用首次收到正文、图片或工具调用的时间。思考输出单独计时，非流式请求需等待完整响应。未提供的
+          Token 显示为「—」。
+        </p>
+      </div>
+      <ThoughtSignaturePanel
+        v-else-if="tab === 'signature'"
+        :trace="sigTrace"
+        :request-id="requestId"
+        :rejected="signatureRejected"
+      />
+      <div
+        v-else-if="tab === 'timeline'"
+        class="space-y-5"
+      >
+        <ol
+          v-if="record.events?.length"
+          class="border-l-2 border-slate-200 ml-2 space-y-4"
+        >
+          <li
+            v-for="(event, index) in record.events"
+            :key="index"
+            class="relative pl-5 text-sm"
+          >
+            <span class="absolute w-2.5 h-2.5 rounded-full bg-brand-500 -left-1.5 top-1" />
+            <div class="flex justify-between gap-3">
+              <strong class="font-medium">{{ stageLabels[event.stage] || event.stage }}</strong><span
+                class="text-xs text-slate-500 tabular-nums"
+              >+{{ duration(event.elapsed_ms) }}</span>
+            </div>
+            <p class="text-slate-500 text-xs mt-1 break-words">
+              {{ event.message }}<span v-if="event.account_id"> · {{ event.account_id }}</span>
+            </p>
+          </li>
+        </ol>
+        <p
+          v-else
+          class="text-sm text-slate-500"
+        >
+          此记录生成于执行时间线启用前。
+        </p>
+        <h3 class="text-sm font-semibold">
+          上游尝试 · {{ record.attempts.length }}
+        </h3>
+        <div
+          v-for="(attempt, index) in record.attempts"
+          :key="index"
+          class="p-3 border border-slate-200 rounded-lg text-sm space-y-1"
+        >
+          <p>
+            #{{ index + 1 }} · {{ attempt.account_id || '未知账号' }} · HTTP
+            {{ attempt.status_code || '未取得响应' }} · {{ duration(attempt.elapsed_ms)
+            }}<span
+              v-if="attempt.error_code"
+              class="ml-2 text-rose-600"
+            >业务错误码 {{ attempt.error_code }}</span>
+          </p>
+          <p class="text-xs text-slate-500 break-all">
+            {{ attempt.proxy || '直连' }}
+          </p>
+          <p
+            v-if="attempt.error"
+            class="text-rose-600 text-xs break-words"
+          >
+            {{ attempt.error }}
+          </p>
+        </div>
+        <p
+          v-if="!record.attempts.length"
+          class="text-sm text-slate-500"
+        >
+          尚未向上游发送请求；可结合执行阶段判断是否停在校验、选号或签名阶段。
+        </p>
+      </div>
+      <div
+        v-else-if="tab === 'payload'"
+        class="space-y-4 text-sm"
+      >
+        <section class="rounded-xl border border-brand-200 bg-brand-50/40 p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-semibold">
+              客户端原始请求（酒馆 → 本程序）
+            </h3>
+            <div
+              v-if="clientRequest"
+              class="flex gap-2"
+            >
+              <Button
+                v-if="clientRequest.body != null"
+                size="xs"
+                @click="copy(clientRequest.body, 'client-body')"
+              >
+                <Copy class="w-3.5 h-3.5" />{{ clientRequest.preview_truncated ? '复制预览' : '复制正文' }}
+              </Button>
+              <Button
+                size="xs"
+                :loading="clientDownloading"
+                @click="downloadClientCapture"
+              >
+                <Download class="w-3.5 h-3.5" />下载客户端请求
+              </Button>
+            </div>
+          </div>
+          <p
+            v-if="payloadError"
+            class="text-rose-600"
+          >
+            {{ payloadError }}
+          </p>
+          <p class="text-slate-500 text-xs">
+            {{ payload?.note || '正在查询客户端原始请求…' }}
+          </p>
+          <template v-if="clientRequest">
+            <p class="font-mono text-xs break-all">
+              {{ clientRequest.method }} {{ clientRequest.target }} · {{ clientRequest.body_bytes.toLocaleString() }} 字节
+            </p>
+            <details>
+              <summary class="cursor-pointer text-slate-500 text-xs">
+                客户端请求头（鉴权凭据已打码）
+              </summary>
+              <pre class="mt-2 rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all">{{ JSON.stringify(clientRequest.headers, null, 2) }}</pre>
+            </details>
+            <p
+              v-if="!clientRequest.complete"
+              class="text-amber-700 text-xs"
+            >
+              {{ clientRequest.truncated ? '此记录未保存完整原文，页面和下载仅包含已采集的内容。' : '请求正文未接收完整，以下仅为已收到的内容。' }}
+            </p>
+            <p
+              v-if="clientRequest.body_encoding === 'base64'"
+              class="text-amber-700 text-xs"
+            >
+              正文不是有效 UTF-8，已用 Base64 无损保存。
+            </p>
+            <p
+              v-if="clientRequest.preview_truncated"
+              class="text-amber-700"
+            >
+              页面仅显示正文开头，下载可获取完整的已采集内容。
+            </p>
+            <pre class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all">{{ clientRequest.body ?? '（正文已省略）' }}</pre>
+          </template>
+          <template v-else-if="payload?.available">
+            <p class="text-amber-700 text-xs">
+              此记录只有旧版脱敏正文，没有保留原始格式。
+            </p>
+            <pre class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all">{{ JSON.stringify(payload.payload?.body, null, 2) }}</pre>
+          </template>
+          <router-link
+            v-else
+            to="/settings"
+            class="text-brand-700 hover:underline"
+          >
+            开启「保存客户端原始请求」以采集后续请求
+          </router-link>
+        </section>
+        <details class="rounded-xl border border-amber-200 bg-amber-50/50 p-4 space-y-3">
+          <summary class="cursor-pointer font-semibold text-amber-900">
+            转换后的上游请求快照（本程序 → Google）
+          </summary>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-semibold text-amber-900">
+              上游请求快照
+              <span
+                v-if="upstream?.captured_at"
+                class="ml-2 text-xs font-normal text-amber-700"
+              >{{ upstream.captured_at }}</span>
+            </h3>
+            <Button
+              v-if="upstream?.upstream"
+              size="xs"
+              :loading="upstreamDownloading"
+              @click="downloadUpstream"
+            >
+              <Download class="w-3.5 h-3.5" />下载快照
+            </Button>
+          </div>
+          <p
+            v-if="upstreamError"
+            class="text-rose-600"
+          >
+            {{ upstreamError }}
+          </p>
+          <p class="text-slate-500 text-xs">
+            {{ upstream?.note || (upstream?.upstream ? '快照包含脱敏的请求头、wire 请求体预览和上游响应样本。' : '正在查询上游交换快照…') }}
+          </p>
+          <template v-if="upstream?.upstream">
+            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-xs">
+              <div>
+                <dt class="text-slate-500 mb-0.5">
+                  上游端点
+                </dt>
+                <dd class="font-mono break-all">
+                  {{ upstream.upstream.url }}
+                </dd>
+              </div>
+              <div>
+                <dt class="text-slate-500 mb-0.5">
+                  响应状态 / 代理出口
+                </dt>
+                <dd class="font-mono break-all">
+                  HTTP {{ upstream.response?.status }} / {{ upstream.proxy || '直连' }}
+                </dd>
+              </div>
+            </dl>
+            <div>
+              <p class="text-slate-500 mb-1 text-xs">
+                请求头（{{ Object.keys(upstream.upstream.headers).length }} 个，凭据仅保留长度）
+              </p>
+              <pre class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all">{{ JSON.stringify(upstream.upstream.headers, null, 2) }}</pre>
+            </div>
+            <div>
+              <p class="text-slate-500 mb-1 text-xs">
+                wire 请求体（{{ upstream.upstream.body_bytes.toLocaleString() }} 字节，证明字段已脱敏）
+              </p>
+              <pre class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all">{{ JSON.stringify(upstream.upstream.wire_body, null, 1) }}</pre>
+            </div>
+            <div>
+              <p class="text-slate-500 mb-1 text-xs">
+                上游响应样本（最多 64 KiB）
+              </p>
+              <pre
+                class="rounded-lg bg-slate-950 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all"
+                :class="
+                  (upstream.success ?? ((upstream.response?.status ?? 0) >= 200 && (upstream.response?.status ?? 0) < 300))
+                    ? 'text-emerald-300'
+                    : 'text-rose-300'
+                "
+              >{{ upstream.response?.body || '（空）' }}</pre>
+              <p v-if="upstream.response?.body_complete">
+                下载的快照包含完整脱敏响应（Base64）。
+              </p>
+              <p v-else-if="upstream.response?.body_capture_reason">
+                {{ upstream.response.body_encoding === 'base64'
+                  ? '下载的快照包含已采集的脱敏响应前缀（Base64）。'
+                  : '下载的快照包含响应样本。' }}
+              </p>
+            </div>
+          </template>
+        </details>
+        <template v-if="payload?.available">
+          <div
+            v-for="(body, label) in {
+              '返回客户端的响应正文（已脱敏）': payload.payload?.response_body,
+            }"
+            :key="label"
+          >
+            <h3 class="font-medium mb-2">
+              {{ label }}
+            </h3>
+            <pre
+              class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all"
+            >{{ body == null ? '未采集或已省略' : JSON.stringify(body, null, 2) }}</pre>
+          </div>
+          <p
+            v-if="payload.payload?.response_body_truncated"
+            class="text-amber-700"
+          >
+            响应正文超过采集上限，已省略。
+          </p>
+        </template>
+        <details>
+          <summary class="cursor-pointer text-slate-500">
+            原始用量元数据
+          </summary>
+          <pre class="mt-2 p-3 bg-slate-50 rounded-lg text-xs whitespace-pre-wrap">{{
+            JSON.stringify(record.usage, null, 2)
+          }}</pre>
+        </details>
+      </div>
+      <div
+        v-else
+        class="space-y-3"
+      >
+        <div class="flex flex-wrap justify-between gap-2 text-xs text-slate-500">
+          <span>按时间正序 · {{ logPage.total }} 条</span><router-link
+            :to="{ path: '/logs', query: { request_id: requestId } }"
+            class="text-brand-700"
+          >
+            在运行日志中打开
+          </router-link>
+        </div>
+        <p
+          v-if="logsError"
+          class="text-sm text-rose-600"
+        >
+          {{ logsError }}
+        </p>
+        <div
+          class="bg-slate-950 text-slate-200 p-4 rounded-lg max-h-96 overflow-auto font-mono text-xs whitespace-pre-wrap break-words"
+        >
+          <LogRow
+            v-for="(log, logIndex) in logPage.items"
+            :key="logIndex"
+            :entry="log"
+            compact
+          />
+          <p
+            v-if="!logPage.items.length"
+            class="text-slate-400 py-8 text-center"
+          >
+            {{ logsLoading ? '加载中…' : '暂无关联日志，或归档已轮转。' }}
+          </p>
+        </div>
+        <div class="flex justify-between items-center text-xs text-slate-500">
+          <span>第 {{ logPage.page }} / {{ logPages }} 页</span>
+          <div class="flex gap-2">
+            <Button
+              size="xs"
+              :disabled="logPage.page <= 1 || logsLoading"
+              @click="turnLogs(-1)"
+            >
+              上一页
+            </Button><Button
+              size="xs"
+              :disabled="logPage.page >= logPages || logsLoading"
+              @click="turnLogs(1)"
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </Modal>
+</template>

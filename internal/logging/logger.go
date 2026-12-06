@@ -1,0 +1,743 @@
+// Package logging implements the in-memory and file log service.
+package logging
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	archiveFileName     = "logs.jsonl"
+	archiveMaxFileBytes = 5 << 20 // 5 MB per file
+	archiveMaxBackups   = 5       // active + 5 rotated = 6 files (30 MB)
+	archiveMaxScans     = 2
+
+	fileLogName       = "aistudio.log"
+	fileLogMaxBytes   = 10 << 20 // 10 MB per log file
+	fileLogMaxBackups = 3
+)
+
+var archiveScans = make(chan struct{}, archiveMaxScans)
+
+// Entry is one log record matching the frontend LogEntry contract.
+type Entry struct {
+	Time      string         `json:"time,omitempty"`
+	TS        string         `json:"ts"`
+	TSMs      int64          `json:"ts_ms"`
+	Level     string         `json:"level"`
+	Name      string         `json:"name"`
+	Category  string         `json:"category"` // "model" | "system"
+	Message   string         `json:"message"`
+	RequestID string         `json:"request_id,omitempty"`
+	Model     string         `json:"model,omitempty"`
+	AccountID string         `json:"account_id,omitempty"`
+	Stage     string         `json:"stage,omitempty"`
+	SigMeta   map[string]any `json:"sig_meta,omitempty"`
+	RingSeq   int64          `json:"ring_seq,omitempty"`
+}
+
+// Logger is a level-filtered O(1) circular ring logger with optional persistent JSONL archive.
+type Logger struct {
+	mu             sync.Mutex
+	fileMu         sync.Mutex
+	archiveMu      sync.RWMutex
+	ring           []Entry
+	head           int
+	count          int
+	capacity       int
+	level          string
+	minRank        atomic.Int32
+	file           *os.File
+	fileDir        string
+	fileSize       int64
+	archiveDir     string
+	archiveFile    *os.File
+	archiveSize    int64
+	ringID         string
+	seq            int64
+	clearedThrough int64
+}
+
+func newRingID() string {
+	var buf [6]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("ring_%d", time.Now().UnixNano())
+}
+
+var std = func() *Logger {
+	const defaultCap = 5000
+	l := &Logger{
+		ring:     make([]Entry, defaultCap),
+		capacity: defaultCap,
+		level:    "INFO",
+		ringID:   newRingID(),
+	}
+	l.minRank.Store(20)
+	return l
+}()
+
+var levelRank = map[string]int{"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40}
+
+func normalizeLevel(level string) string {
+	upper := strings.ToUpper(strings.TrimSpace(level))
+	if upper == "WARN" {
+		return "WARNING"
+	}
+	if _, ok := levelRank[upper]; !ok {
+		return "INFO"
+	}
+	return upper
+}
+
+func queryMinRank(level string) int {
+	upper := strings.ToUpper(strings.TrimSpace(level))
+	if upper == "ALL" {
+		return 0
+	}
+	if rank, ok := levelRank[upper]; ok {
+		return rank
+	}
+	return levelRank["INFO"]
+}
+
+// SetLevel updates the minimum level.
+func SetLevel(level string) {
+	norm := normalizeLevel(level)
+	std.mu.Lock()
+	std.level = norm
+	std.minRank.Store(int32(levelRank[norm]))
+	std.mu.Unlock()
+}
+
+// Level returns the current level.
+func Level() string {
+	std.mu.Lock()
+	defer std.mu.Unlock()
+	return std.level
+}
+
+func enabled(level string) bool {
+	rank := levelRank[normalizeLevel(level)]
+	return rank >= int(std.minRank.Load())
+}
+
+func classifyCategory(name, requestID, model string, sigMeta map[string]any) string {
+	if requestID != "" || model != "" || sigMeta != nil {
+		return "model"
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "model", "requests", "gateway", "service", "thought_signature", "anti_truncation", "model-turns", "upstream-dump":
+		return "model"
+	default:
+		return "system"
+	}
+}
+
+func (l *Logger) pushLocked(e Entry) {
+	if len(l.ring) != l.capacity {
+		l.ring = make([]Entry, l.capacity)
+		l.head = 0
+		l.count = 0
+	}
+	if l.count < l.capacity {
+		idx := (l.head + l.count) % l.capacity
+		l.ring[idx] = e
+		l.count++
+		return
+	}
+	l.ring[l.head] = e
+	l.head = (l.head + 1) % l.capacity
+}
+
+func (l *Logger) snapshotLocked() []Entry {
+	return l.snapshotFromLocked(0)
+}
+
+func (l *Logger) snapshotFromLocked(offset int) []Entry {
+	count := l.count - offset
+	if count <= 0 {
+		return nil
+	}
+	start := (l.head + offset) % l.capacity
+	out := make([]Entry, count)
+	first := min(count, l.capacity-start)
+	copy(out, l.ring[start:start+first])
+	if first < count {
+		copy(out[first:], l.ring[:count-first])
+	}
+	return out
+}
+
+func (l *Logger) snapshotSinceLocked(afterSeq int64) []Entry {
+	if l.count == 0 || l.seq <= afterSeq {
+		return nil
+	}
+	// Sequences are contiguous within the ring, including after wrap or clear.
+	oldest := l.seq - int64(l.count) + 1
+	return l.snapshotFromLocked(int(max(afterSeq, oldest-1) - (oldest - 1)))
+}
+
+func emit(level, name, requestID, model, accountID, stage string, sigMeta map[string]any, message string, args ...any) {
+	normLevel := normalizeLevel(level)
+	if !enabled(normLevel) {
+		return
+	}
+	if len(args) > 0 {
+		message = fmt.Sprintf(message, args...)
+	}
+	message = RedactText(message)
+	now := time.Now()
+	ts := now.Format("2006-01-02 15:04:05")
+	cat := classifyCategory(name, requestID, model, sigMeta)
+	if name == "" {
+		name = cat
+	}
+	e := Entry{
+		Time:      ts,
+		TS:        ts,
+		TSMs:      now.UnixMilli(),
+		Level:     normLevel,
+		Name:      name,
+		Category:  cat,
+		Message:   message,
+		RequestID: requestID,
+		Model:     model,
+		AccountID: accountID,
+		Stage:     stage,
+		SigMeta:   sigMeta,
+	}
+	std.mu.Lock()
+	std.seq++
+	e.RingSeq = std.seq
+	std.pushLocked(e)
+	std.mu.Unlock()
+
+	std.writeFileLog(e)
+	std.appendArchive(e)
+
+	if normLevel == "ERROR" {
+		fmt.Fprintf(os.Stderr, "%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
+	}
+}
+
+func (l *Logger) writeFileLog(e Entry) {
+	l.fileMu.Lock()
+	defer l.fileMu.Unlock()
+	if l.file == nil {
+		return
+	}
+	line := fmt.Sprintf("%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
+	if l.fileSize+int64(len(line)) > fileLogMaxBytes {
+		l.rotateFileLogLocked()
+		if l.file == nil {
+			return
+		}
+	}
+	if n, err := io.WriteString(l.file, line); err == nil {
+		l.fileSize += int64(n)
+	}
+}
+
+func (l *Logger) rotateFileLogLocked() {
+	if l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+	if l.fileDir == "" {
+		return
+	}
+	base := filepath.Join(l.fileDir, fileLogName)
+	for i := fileLogMaxBackups; i >= 1; i-- {
+		dst := fmt.Sprintf("%s.%d", base, i)
+		if i == fileLogMaxBackups {
+			_ = os.Remove(dst)
+		}
+		src := base
+		if i > 1 {
+			src = fmt.Sprintf("%s.%d", base, i-1)
+		}
+		if _, err := os.Stat(src); err == nil {
+			_ = os.Rename(src, dst)
+		}
+	}
+	f, err := os.OpenFile(base, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		l.fileSize = 0
+		return
+	}
+	l.file = f
+	l.fileSize = 0
+}
+
+func (l *Logger) appendArchive(e Entry) {
+	l.archiveMu.Lock()
+	defer l.archiveMu.Unlock()
+	if l.archiveFile == nil {
+		return
+	}
+	line, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	if l.archiveSize+int64(len(line)) > archiveMaxFileBytes {
+		l.rotateArchiveLocked()
+		if l.archiveFile == nil {
+			return
+		}
+	}
+	if n, err := l.archiveFile.Write(line); err == nil {
+		l.archiveSize += int64(n)
+	}
+}
+
+func (l *Logger) rotateArchiveLocked() {
+	if l.archiveFile != nil {
+		_ = l.archiveFile.Close()
+		l.archiveFile = nil
+	}
+	base := filepath.Join(l.archiveDir, archiveFileName)
+	for i := archiveMaxBackups; i >= 1; i-- {
+		dst := fmt.Sprintf("%s.%d", base, i)
+		if i == archiveMaxBackups {
+			_ = os.Remove(dst)
+		}
+		src := base
+		if i > 1 {
+			src = fmt.Sprintf("%s.%d", base, i-1)
+		}
+		if _, err := os.Stat(src); err == nil {
+			_ = os.Rename(src, dst)
+		}
+	}
+	f, err := os.OpenFile(base, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		l.archiveSize = 0
+		return
+	}
+	l.archiveFile = f
+	l.archiveSize = 0
+}
+
+// StartArchive enables persistent rotating JSONL log archiving under dir.
+func StartArchive(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, archiveFileName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	var size int64
+	if st, err := f.Stat(); err == nil {
+		size = st.Size()
+	}
+	std.archiveMu.Lock()
+	old := std.archiveFile
+	std.archiveDir = dir
+	std.archiveFile = f
+	std.archiveSize = size
+	std.archiveMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
+// StopArchive closes the persistent JSONL archive writer.
+func StopArchive() {
+	std.archiveMu.Lock()
+	f := std.archiveFile
+	std.archiveFile = nil
+	std.archiveDir = ""
+	std.archiveSize = 0
+	std.archiveMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+// QueryArchive reads the persistent rotating JSONL log archive (or falls back
+// to the in-memory ring when archiving is not enabled) with filtering & paging.
+func QueryArchive(level, search, order, category, requestID, model, accountID string, page, pageSize int) ([]Entry, int, int) {
+	entries, total, capacity, _ := QueryArchiveContext(context.Background(), level, search, order, category, requestID, model, accountID, page, pageSize)
+	return entries, total, capacity
+}
+
+// QueryArchiveContext stops waiting or scanning when the caller disconnects.
+func QueryArchiveContext(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) ([]Entry, int, int, error) {
+	select {
+	case archiveScans <- struct{}{}:
+		defer func() { <-archiveScans }()
+	case <-ctx.Done():
+		return nil, 0, 0, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, err
+	}
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 100
+	}
+	// Open archive file descriptors under RLock so a concurrent rotation cannot
+	// cause duplicate or skipped files mid-scan, then release the lock before reading.
+	std.archiveMu.RLock()
+	dir := std.archiveDir
+	var files []*os.File
+	if dir != "" {
+		base := filepath.Join(dir, archiveFileName)
+		paths := make([]string, 0, archiveMaxBackups+1)
+		for i := archiveMaxBackups; i >= 1; i-- {
+			paths = append(paths, fmt.Sprintf("%s.%d", base, i))
+		}
+		paths = append(paths, base)
+		for _, p := range paths {
+			if f, err := os.Open(p); err == nil {
+				files = append(files, f)
+			}
+		}
+	}
+	std.archiveMu.RUnlock()
+
+	if dir == "" {
+		entries, total, capacity := Query(level, 0, search, order, category, requestID, model, accountID)
+		return paginateEntries(entries, page, pageSize), total, capacity, nil
+	}
+	defer func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}()
+
+	minRank := queryMinRank(level)
+	searchLower := strings.ToLower(strings.TrimSpace(search))
+	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
+
+	// Keep only the target page window in memory for ascending queries (or a
+	// bounded ring window for descending) rather than loading all 30MB of entries.
+	startIdx := (page - 1) * pageSize
+	endIdx := startIdx + pageSize
+
+	total := 0
+	if asc {
+		pageEntries := make([]Entry, 0, pageSize)
+		for _, f := range files {
+			err := scanJSONLFile(ctx, f, func(e Entry) {
+				if !matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
+					return
+				}
+				if total >= startIdx && total < endIdx {
+					pageEntries = append(pageEntries, e)
+				}
+				total++
+			})
+			if err != nil {
+				return nil, 0, 0, err
+			}
+		}
+		_, _, _, capacity := RingState()
+		return pageEntries, total, capacity, nil
+	}
+
+	// Descending order: read files newest-to-oldest, reversing each file's matched
+	// lines so we never hold more than one file's matches + target page in memory.
+	pageEntries := make([]Entry, 0, pageSize)
+	for fi := len(files) - 1; fi >= 0; fi-- {
+		var fileMatches []Entry
+		err := scanJSONLFile(ctx, files[fi], func(e Entry) {
+			if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
+				fileMatches = append(fileMatches, e)
+			}
+		})
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		for j := len(fileMatches) - 1; j >= 0; j-- {
+			if total >= startIdx && total < endIdx {
+				pageEntries = append(pageEntries, fileMatches[j])
+			}
+			total++
+		}
+	}
+	_, _, _, capacity := RingState()
+	return pageEntries, total, capacity, nil
+}
+
+func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line, err := br.ReadBytes('\n')
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			var e Entry
+			if json.Unmarshal(trimmed, &e) == nil {
+				fn(e)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func paginateEntries(entries []Entry, page, pageSize int) []Entry {
+	start := (page - 1) * pageSize
+	if start >= len(entries) {
+		return []Entry{}
+	}
+	end := start + pageSize
+	if end > len(entries) {
+		end = len(entries)
+	}
+	return entries[start:end]
+}
+
+// Log writes a record.
+func Log(level, name, message string, args ...any) {
+	emit(level, name, "", "", "", "", nil, message, args...)
+}
+
+// Debug logs at debug level.
+func Debug(name, message string, args ...any) { Log("DEBUG", name, message, args...) }
+
+// Info logs at info level.
+func Info(name, message string, args ...any) { Log("INFO", name, message, args...) }
+
+// Warning logs at warning level.
+func Warning(name, message string, args ...any) { Log("WARNING", name, message, args...) }
+
+// Error logs at error level.
+func Error(name, message string, args ...any) { Log("ERROR", name, message, args...) }
+
+// WithContext logs with request metadata.
+func WithContext(level, name, requestID, model, accountID, message string, args ...any) {
+	emit(level, name, requestID, model, accountID, "", nil, message, args...)
+}
+
+// WithMeta logs with request metadata, stage, and optional thought_signature metadata.
+func WithMeta(level, name, requestID, model, accountID, stage string, sigMeta map[string]any, message string, args ...any) {
+	emit(level, name, requestID, model, accountID, stage, sigMeta, message, args...)
+}
+
+func matchesEntry(e Entry, minRank int, searchLower, category, requestID, model, accountID string) bool {
+	if levelRank[e.Level] < minRank {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "", "all":
+	case "model":
+		if e.Category != "model" {
+			return false
+		}
+	case "system":
+		if e.Category != "system" {
+			return false
+		}
+	case "thought_signature":
+		if e.Name != "thought_signature" && e.SigMeta == nil {
+			return false
+		}
+	default:
+		if e.Category != category && e.Name != category {
+			return false
+		}
+	}
+	if requestID != "" && e.RequestID != requestID {
+		return false
+	}
+	if model != "" && e.Model != model {
+		return false
+	}
+	if accountID != "" && e.AccountID != accountID {
+		return false
+	}
+	if searchLower != "" {
+		if !strings.Contains(strings.ToLower(e.Message), searchLower) &&
+			!strings.Contains(strings.ToLower(e.Name), searchLower) &&
+			!strings.Contains(strings.ToLower(e.Category), searchLower) &&
+			!strings.Contains(strings.ToLower(e.RequestID), searchLower) &&
+			!strings.Contains(strings.ToLower(e.Model), searchLower) &&
+			!strings.Contains(strings.ToLower(e.AccountID), searchLower) {
+			return false
+		}
+	}
+	return true
+}
+
+// RingState returns the current ring ID, monotonic sequence, size, and capacity.
+func RingState() (ringID string, seq int64, size int, capacity int) {
+	std.mu.Lock()
+	defer std.mu.Unlock()
+	return std.ringID, std.seq, std.count, std.capacity
+}
+
+// Query filters the log ring. Entries are stored chronologically (oldest -> newest).
+// When order is "asc", returns the most recent `limit` matching entries in ascending
+// chronological order; when order is "desc" (default), returns the most recent
+// `limit` matching entries newest-first.
+func Query(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, int) {
+	entries, total, capacity, _, _ := QueryWithCursor(level, limit, search, order, category, requestID, model, accountID)
+	return entries, total, capacity
+}
+
+// RingCursor describes the ring state at the instant a snapshot was taken.
+type RingCursor struct {
+	ID             string
+	Seq            int64
+	Size           int
+	Capacity       int
+	ClearedThrough int64
+}
+
+func (l *Logger) cursorLocked() RingCursor {
+	return RingCursor{ID: l.ringID, Seq: l.seq, Size: l.count, Capacity: l.capacity, ClearedThrough: l.clearedThrough}
+}
+
+// QueryWithCursor filters the log ring and also returns ring_id and current ring_seq.
+func QueryWithCursor(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, int, string, int64) {
+	entries, total, cursor := QuerySnapshot(level, limit, search, order, category, requestID, model, accountID)
+	return entries, total, cursor.Capacity, cursor.ID, cursor.Seq
+}
+
+// QuerySnapshot captures rows and their clear watermark under the same lock.
+func QuerySnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, RingCursor) {
+	std.mu.Lock()
+	entries := std.snapshotLocked()
+	cursor := std.cursorLocked()
+	std.mu.Unlock()
+
+	minRank := queryMinRank(level)
+	searchLower := strings.ToLower(strings.TrimSpace(search))
+	out := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
+			out = append(out, e)
+		}
+	}
+	total := len(out)
+	// out is already in ascending chronological (ring_seq) order.
+	// Always keep the newest `limit` entries before ordering!
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	if strings.ToLower(strings.TrimSpace(order)) != "asc" {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	return out, total, cursor
+}
+
+// QuerySinceSeq returns matching entries in ascending order and the cursor of
+// the same snapshot, including any clear that affected those entries.
+func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, accountID string) ([]Entry, RingCursor) {
+	std.mu.Lock()
+	cursor := std.cursorLocked()
+	entries := std.snapshotSinceLocked(afterSeq)
+	std.mu.Unlock()
+
+	minRank := queryMinRank(level)
+	searchLower := strings.ToLower(strings.TrimSpace(search))
+	var out []Entry
+	for _, e := range entries {
+		if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
+			out = append(out, e)
+		}
+	}
+	return out, cursor
+}
+
+// Clear removes all entries.
+func Clear() {
+	ClearWithCursor()
+}
+
+// ClearWithCursor removes all entries and captures the resulting ring state.
+func ClearWithCursor() (int, RingCursor) {
+	std.mu.Lock()
+	removed := std.count
+	for i := 0; i < std.count; i++ {
+		std.ring[(std.head+i)%std.capacity] = Entry{}
+	}
+	std.head = 0
+	std.count = 0
+	std.clearedThrough = std.seq
+	cursor := std.cursorLocked()
+	std.mu.Unlock()
+	return removed, cursor
+}
+
+// StartFileLogging opens a rotating log file with 0600 permissions, closing any previously open handle.
+func StartFileLogging(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, fileLogName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	var size int64
+	if st, err := f.Stat(); err == nil {
+		size = st.Size()
+	}
+	std.fileMu.Lock()
+	old := std.file
+	std.file = f
+	std.fileDir = dir
+	std.fileSize = size
+	std.fileMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
+// StopFileLogging closes the log file.
+func StopFileLogging() {
+	std.fileMu.Lock()
+	f := std.file
+	std.file = nil
+	std.fileDir = ""
+	std.fileSize = 0
+	std.fileMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+// Snapshot returns all entries in chronological order.
+func Snapshot() []Entry {
+	std.mu.Lock()
+	defer std.mu.Unlock()
+	return std.snapshotLocked()
+}

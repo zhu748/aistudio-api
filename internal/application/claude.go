@@ -1,0 +1,864 @@
+package application
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+
+	"aistudioapi/internal/domain"
+)
+
+// ClaudeGeminiRequest converts an Anthropic Messages request to Gemini.
+func (s *Service) ClaudeGeminiRequest(ctx context.Context, body []byte) (*GeminiRequest, string, error) {
+	raw, err := decodeObject(body)
+	if err != nil {
+		return nil, "", err
+	}
+	return s.ClaudeRequestFromObject(ctx, raw)
+}
+
+func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]any) (*GeminiRequest, string, error) {
+	requestedModel := pickString(raw, "model")
+	if requestedModel == "" {
+		return nil, "", domain.RequestError(400, "model is required")
+	}
+	rawMessages := pickList(raw, "messages")
+	if len(rawMessages) == 0 {
+		return nil, "", domain.RequestError(400, "messages is required")
+	}
+	resolvedModel := s.ResolveCompatModel("claude", requestedModel)
+	req := &GeminiRequest{Model: resolvedModel, Raw: raw}
+	proxy := s.activeProxy()
+	var systemParts []map[string]any
+	toolNames := map[string]string{}
+	hasExplicitSig := false
+	for _, item := range rawMessages {
+		m := asMap(item)
+		if m == nil {
+			continue
+		}
+		for _, block := range pickList(m, "content") {
+			bm := asMap(block)
+			if bm == nil {
+				continue
+			}
+			if pickString(bm, "type") == "tool_use" {
+				if id := pickString(bm, "id"); id != "" {
+					toolNames[id] = pickString(bm, "name")
+				}
+			}
+		}
+	}
+	appendSystem := func(text string) {
+		if text != "" {
+			systemParts = append(systemParts, map[string]any{"text": text})
+		}
+	}
+	switch v := raw["system"].(type) {
+	case string:
+		appendSystem(v)
+	case []any:
+		for _, item := range v {
+			m := asMap(item)
+			if m == nil {
+				continue
+			}
+			if pickString(m, "type") == "text" {
+				appendSystem(pickString(m, "text"))
+			}
+		}
+	}
+	for _, item := range rawMessages {
+		m := asMap(item)
+		if m == nil {
+			continue
+		}
+		role := strings.ToLower(pickString(m, "role"))
+		if role == "system" {
+			for _, text := range claudeTexts(m["content"]) {
+				appendSystem(text)
+			}
+			continue
+		}
+		content := GeminiContent{Role: "user"}
+		if role == "assistant" {
+			content.Role = "model"
+		}
+		blocks, _ := m["content"].([]any)
+		if s, ok := m["content"].(string); ok {
+			blocks = []any{map[string]any{"type": "text", "text": s}}
+		}
+		for _, block := range blocks {
+			bm := asMap(block)
+			if bm == nil {
+				continue
+			}
+			switch pickString(bm, "type") {
+			case "text":
+				if s, ok := bm["text"].(string); ok {
+					content.Parts = append(content.Parts, map[string]any{"text": s})
+				}
+			case "thinking":
+				part := map[string]any{"text": pickString(bm, "thinking"), "thought": true}
+				if sig := decodeSignatureEnvelope(pickString(bm, "signature")); sig != "" {
+					part["thoughtSignature"] = sig
+					hasExplicitSig = true
+				}
+				content.Parts = append(content.Parts, part)
+			case "image":
+				inline, err := claudeSourceToInline(ctx, pickMap(bm, "source"), proxy, "image/png")
+				if err != nil {
+					return nil, "", mediaRequestError(err)
+				}
+				content.Parts = append(content.Parts, inline)
+			case "document":
+				src := pickMap(bm, "source")
+				if src == nil {
+					return nil, "", domain.RequestError(400, "document requires a source")
+				}
+				switch pickString(src, "type") {
+				case "text":
+					content.Parts = append(content.Parts, map[string]any{"text": pickString(src, "data")})
+				case "content":
+					if s, ok := src["content"].(string); ok {
+						content.Parts = append(content.Parts, map[string]any{"text": s})
+					} else {
+						for _, sub := range pickList(src, "content") {
+							sm := asMap(sub)
+							if sm == nil {
+								continue
+							}
+							switch pickString(sm, "type") {
+							case "text":
+								if s, ok := sm["text"].(string); ok {
+									content.Parts = append(content.Parts, map[string]any{"text": s})
+								}
+							case "image":
+								inline, err := claudeSourceToInline(ctx, pickMap(sm, "source"), proxy, "image/png")
+								if err != nil {
+									return nil, "", mediaRequestError(err)
+								}
+								content.Parts = append(content.Parts, inline)
+							}
+						}
+					}
+				case "file":
+					return nil, "", domain.RequestError(400, "file references (source.type=file) are not supported; provide inline base64, text, or content")
+				default:
+					inline, err := claudeSourceToInline(ctx, src, proxy, "application/pdf")
+					if err != nil {
+						return nil, "", mediaRequestError(err)
+					}
+					content.Parts = append(content.Parts, inline)
+				}
+			case "tool_use":
+				args := map[string]any{}
+				argsRewritten := false
+				switch v := bm["input"].(type) {
+				case nil:
+				case map[string]any:
+					args = v
+				case string:
+					if strings.TrimSpace(v) != "" {
+						if parsed, err := decodeObject([]byte(v)); err == nil {
+							args = parsed
+						} else {
+							argsRewritten = true
+						}
+					}
+				default:
+					argsRewritten = true
+				}
+				call := map[string]any{"name": pickString(bm, "name"), "args": args}
+				if id := pickString(bm, "id"); id != "" {
+					call["id"] = id
+				}
+				part := map[string]any{"functionCall": call}
+				if argsRewritten {
+					part["_compat_args_rewritten"] = true
+				}
+				if sig := claudeBlockSignature(bm); sig != "" {
+					part["thoughtSignature"] = sig
+					hasExplicitSig = true
+				}
+				content.Parts = append(content.Parts, part)
+			case "tool_result":
+				name := ""
+				if sig := pickString(bm, "tool_name"); sig != "" {
+					name = sig
+				}
+				if name == "" {
+					name = toolNames[pickString(bm, "tool_use_id")]
+				}
+				nameRewritten := false
+				if name == "" {
+					name = "unknown"
+					nameRewritten = true
+				}
+				var texts []string
+				var media []map[string]any
+				if contentList, ok := bm["content"].([]any); ok {
+					for _, item := range contentList {
+						im := asMap(item)
+						if im == nil {
+							continue
+						}
+						switch pickString(im, "type") {
+						case "text":
+							texts = append(texts, pickString(im, "text"))
+						case "image":
+							inline, err := claudeSourceToInline(ctx, pickMap(im, "source"), proxy, "image/png")
+							if err != nil {
+								return nil, "", mediaRequestError(err)
+							}
+							media = append(media, inline)
+						}
+					}
+				} else if s, ok := bm["content"].(string); ok {
+					texts = append(texts, s)
+				}
+				response := map[string]any{"result": strings.Join(texts, "\n")}
+				if isError, _ := bm["is_error"].(bool); isError {
+					response["is_error"] = true
+				}
+				resp := map[string]any{"name": name, "response": response}
+				if id := pickString(bm, "tool_use_id"); id != "" {
+					resp["id"] = id
+				}
+				part := map[string]any{"functionResponse": resp}
+				if nameRewritten {
+					part["_compat_name_rewritten"] = true
+				}
+				content.Parts = append(content.Parts, part)
+				content.Parts = append(content.Parts, media...)
+			}
+		}
+		if len(content.Parts) > 0 {
+			req.Contents = append(req.Contents, content)
+		}
+	}
+	if len(systemParts) > 0 {
+		req.SystemInstruction = &GeminiContent{Role: "user", Parts: systemParts}
+	}
+	if hasExplicitSig {
+		req.MigrateHistory = true
+	}
+	req.Tools = claudeTools(pickList(raw, "tools"))
+	req.ToolConfig = claudeToolChoice(raw["tool_choice"])
+	req.GenerationConfig = claudeGenerationConfig(raw)
+	if effort := pickString(pickMap(raw, "output_config"), "effort"); effort != "" {
+		req.ReasoningEffort = effort
+	} else if effort := pickString(pickMap(raw, "thinking"), "effort"); effort != "" {
+		req.ReasoningEffort = effort
+	}
+	return req, requestedModel, nil
+}
+
+func claudeTexts(content any) []string {
+	switch v := content.(type) {
+	case string:
+		return []string{v}
+	case []any:
+		var out []string
+		for _, item := range v {
+			m := asMap(item)
+			if m == nil {
+				continue
+			}
+			if pickString(m, "type") == "text" {
+				out = append(out, pickString(m, "text"))
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func claudeSourceToInline(ctx context.Context, src map[string]any, proxy, defaultMime string) (map[string]any, error) {
+	switch pickString(src, "type") {
+	case "base64":
+		raw, _ := src["data"].(string)
+		data, err := normalizeMediaBase64(raw)
+		if err != nil {
+			return nil, err
+		}
+		mimeType := pickString(src, "media_type")
+		if mimeType == "" {
+			mimeType = defaultMime
+		}
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+		return map[string]any{"inlineData": map[string]any{"mimeType": mimeType, "data": data}}, nil
+	case "url":
+		mimeType, data, err := mediaToInline(ctx, pickString(src, "url"), proxy)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"inlineData": map[string]any{"mimeType": mimeType, "data": data}}, nil
+	case "file":
+		return nil, domain.RequestError(400, "file references (source.type=file) are not supported; provide inline base64 or url")
+	default:
+		return nil, domain.RequestError(400, "media source.type must be base64 or url")
+	}
+}
+
+func claudeBlockSignature(block map[string]any) string {
+	for _, carrier := range []string{"extra_content", "provider_specific_fields"} {
+		if m := pickMap(block, carrier); m != nil {
+			if sig := pickString(m, "thought_signature", "thoughtSignature"); sig != "" {
+				return sig
+			}
+			if google := pickMap(m, "google"); google != nil {
+				if sig := pickString(google, "thought_signature"); sig != "" {
+					return sig
+				}
+			}
+		}
+	}
+	return pickString(block, "thought_signature", "thoughtSignature")
+}
+
+func claudeTools(tools []any) []map[string]any {
+	var decls []any
+	for _, item := range tools {
+		m := asMap(item)
+		if m == nil {
+			continue
+		}
+		if t := pickString(m, "type"); t != "" && t != "custom" {
+			continue
+		}
+		decl := map[string]any{"name": pickString(m, "name")}
+		if desc := pickString(m, "description"); desc != "" {
+			decl["description"] = desc
+		}
+		if schema := pickMap(m, "input_schema", "inputSchema"); schema != nil {
+			decl["parameters"] = schema
+		}
+		decls = append(decls, decl)
+	}
+	if len(decls) == 0 {
+		return nil
+	}
+	return []map[string]any{{"functionDeclarations": decls}}
+}
+
+func claudeToolChoice(choice any) map[string]any {
+	if choice == nil {
+		return nil
+	}
+	m := asMap(choice)
+	if m == nil {
+		return nil
+	}
+	switch pickString(m, "type") {
+	case "auto", "any":
+		mode := "AUTO"
+		if pickString(m, "type") == "any" {
+			mode = "ANY"
+		}
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": mode}}
+	case "none":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "NONE"}}
+	case "tool":
+		return map[string]any{"functionCallingConfig": map[string]any{
+			"mode": "ANY", "allowedFunctionNames": []string{pickString(m, "name")},
+		}}
+	}
+	return nil
+}
+
+func claudeGenerationConfig(raw map[string]any) map[string]any {
+	gc := map[string]any{}
+	if n, ok := asInt(raw["max_tokens"]); ok {
+		gc["maxOutputTokens"] = n
+	}
+	if v, ok := asFloat(raw["temperature"]); ok {
+		gc["temperature"] = v
+	}
+	if v, ok := asFloat(raw["top_p"]); ok {
+		gc["topP"] = v
+	}
+	if n, ok := asInt(raw["top_k"]); ok {
+		gc["topK"] = n
+	}
+	if stop, ok := raw["stop_sequences"].([]any); ok {
+		var list []string
+		for _, x := range stop {
+			if s, ok := x.(string); ok && s != "" {
+				list = append(list, s)
+			}
+		}
+		if len(list) > 0 {
+			gc["stopSequences"] = list
+		}
+	}
+	if oc := pickMap(raw, "output_config"); oc != nil {
+		if format := pickMap(oc, "format"); format != nil {
+			switch pickString(format, "type") {
+			case "json_schema":
+				gc["responseMimeType"] = "application/json"
+				if schema := pickMap(format, "schema"); schema != nil {
+					gc["responseSchema"] = schema
+				}
+			case "json_object":
+				gc["responseMimeType"] = "application/json"
+			}
+		}
+	}
+	if thinking := pickMap(raw, "thinking"); thinking != nil {
+		switch pickString(thinking, "type") {
+		case "enabled":
+			budget, _ := asInt(thinking["budget_tokens"])
+			level := 3
+			switch {
+			case budget <= 0:
+				level = 3
+			case budget <= 2048:
+				level = 1
+			case budget <= 8192:
+				level = 2
+			case budget <= 32768:
+				level = 3
+			default:
+				level = 5
+			}
+			gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
+		case "adaptive":
+			effort := pickString(pickMap(raw, "output_config"), "effort")
+			if effort == "" {
+				effort = pickString(thinking, "effort")
+			}
+			if level, ok := parseThinkingLevel(effort); ok && level > 0 {
+				gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
+			} else {
+				gc["thinkingConfig"] = map[string]any{"thinkingLevel": 2}
+			}
+		case "disabled":
+			gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
+		}
+	}
+	if effort := pickString(pickMap(raw, "output_config"), "effort"); effort != "" {
+		gc["reasoningEffort"] = effort
+	} else if effort := pickString(pickMap(raw, "thinking"), "effort"); effort != "" {
+		gc["reasoningEffort"] = effort
+	}
+	return gc
+}
+
+func claudeUsageFromGemini(um map[string]any) map[string]any {
+	prompt, _ := asInt(um["promptTokenCount"])
+	candidatesTokens, _ := asInt(um["candidatesTokenCount"])
+	thoughts, _ := asInt(um["thoughtsTokenCount"])
+	cached, _ := asInt(um["cachedContentTokenCount"])
+	inputTokens := prompt - cached
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	return map[string]any{
+		"input_tokens":            inputTokens,
+		"output_tokens":           candidatesTokens + thoughts,
+		"cache_read_input_tokens": cached,
+	}
+}
+
+func claudeErrorType(status int) string {
+	switch status {
+	case 400:
+		return "invalid_request_error"
+	case 401:
+		return "authentication_error"
+	case 403:
+		return "permission_error"
+	case 404:
+		return "not_found_error"
+	case 413:
+		return "request_too_large"
+	case 429:
+		return "rate_limit_error"
+	case 503, 529:
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
+}
+
+// ClaudeResponse builds an Anthropic message response.
+func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
+	candidates, _ := gemini["candidates"].([]any)
+	var blocks []any
+	stopReason := "end_turn"
+	var stopSequence any
+	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
+	hasToolUse := false
+	appendThinking := func(text, sig string) {
+		if n := len(blocks); n > 0 {
+			if prev, ok := blocks[n-1].(map[string]any); ok && prev["type"] == "thinking" {
+				prevText, _ := prev["thinking"].(string)
+				prev["thinking"] = prevText + text
+				if sig != "" {
+					prev["signature"] = sig
+				}
+				return
+			}
+		}
+		blocks = append(blocks, map[string]any{
+			"type": "thinking", "thinking": text, "signature": sig,
+		})
+	}
+	appendText := func(text string) {
+		if n := len(blocks); n > 0 {
+			if prev, ok := blocks[n-1].(map[string]any); ok && prev["type"] == "text" {
+				prevText, _ := prev["text"].(string)
+				prev["text"] = prevText + text
+				return
+			}
+		}
+		blocks = append(blocks, map[string]any{"type": "text", "text": text})
+	}
+	if len(candidates) > 0 {
+		cm := asMap(candidates[0])
+		contentMap := pickMap(cm, "content")
+		for _, p := range pickList(contentMap, "parts") {
+			pm := asMap(p)
+			if pm == nil {
+				continue
+			}
+			if thought, _ := pm["thought"].(bool); thought {
+				sig := ""
+				if s, ok := pm["thoughtSignature"].(string); ok {
+					sig = encodeSignatureEnvelope(s)
+				}
+				appendThinking(pickString(pm, "text"), sig)
+				continue
+			}
+			if call := pickMap(pm, "functionCall"); call != nil {
+				hasToolUse = true
+				args := call["args"]
+				if args == nil {
+					args = map[string]any{}
+				}
+				id := pickString(call, "id")
+				if id == "" {
+					id = "toolu_" + randomHex(12)
+				}
+				block := map[string]any{
+					"type": "tool_use", "id": id, "name": pickString(call, "name"), "input": args,
+				}
+				if sig := pickString(pm, "thoughtSignature"); sig != "" {
+					block["thoughtSignature"] = sig
+				}
+				blocks = append(blocks, block)
+				continue
+			}
+			if md := inlineDataMarkdown(pm); md != "" {
+				appendText(md)
+				continue
+			}
+			if s, ok := pm["text"].(string); ok {
+				appendText(s)
+			}
+		}
+		stopReason = claudeStopReason(pickString(cm, "finishReason"), hasToolUse)
+	}
+	if len(stopSequences) > 0 && len(blocks) > 0 {
+		stopBuf := NewStopSequenceBuffer(stopSequences)
+		filtered := make([]any, 0, len(blocks))
+		for _, b := range blocks {
+			bm, _ := b.(map[string]any)
+			if bm == nil {
+				continue
+			}
+			if bm["type"] == "text" {
+				text, _ := bm["text"].(string)
+				trimmed := stopBuf.Feed(text, true)
+				if stopBuf.Matched() {
+					if trimmed != "" || len(filtered) == 0 {
+						bm["text"] = trimmed
+						filtered = append(filtered, bm)
+					}
+					stopReason = "stop_sequence"
+					stopSequence = stopBuf.Hit()
+					break
+				}
+				bm["text"] = trimmed
+			}
+			filtered = append(filtered, bm)
+		}
+		blocks = filtered
+	}
+	if len(blocks) == 0 {
+		blocks = []any{map[string]any{"type": "text", "text": ""}}
+	}
+	if um := pickMap(gemini, "usageMetadata"); um != nil {
+		usage = claudeUsageFromGemini(um)
+	}
+	return map[string]any{
+		"id": "msg_" + randomHex(12), "type": "message", "role": "assistant",
+		"model": requestedModel, "content": blocks, "stop_reason": stopReason,
+		"stop_sequence": stopSequence, "usage": usage,
+	}
+}
+
+func claudeStopReason(raw string, hasToolUse bool) string {
+	switch raw {
+	case "", "STOP":
+		if hasToolUse {
+			return "tool_use"
+		}
+		return "end_turn"
+	case "MAX_TOKENS":
+		return "max_tokens"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
+		"LANGUAGE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
+		return "refusal"
+	default:
+		if hasToolUse {
+			return "tool_use"
+		}
+		return "max_tokens"
+	}
+}
+
+func encodeSignatureEnvelope(sig string) string {
+	if sig == "" {
+		return ""
+	}
+	payload, _ := json.Marshal(map[string]string{"aistudio_thought_signature": sig})
+	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func decodeSignatureEnvelope(value string) string {
+	if value == "" {
+		return ""
+	}
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Signature string `json:"aistudio_thought_signature"`
+	}
+	if json.Unmarshal(decoded, &payload) == nil && payload.Signature != "" {
+		return payload.Signature
+	}
+	return ""
+}
+
+// ClaudeStream converts Gemini stream frames to Anthropic SSE events.
+func ClaudeStream(frames <-chan map[string]any, requestedModel string, stopSequences ...string) <-chan StreamEvent {
+	return ClaudeStreamWithContext(context.Background(), frames, requestedModel, stopSequences...)
+}
+
+// ClaudeStreamWithContext converts Gemini stream frames to Anthropic SSE
+// events, stopping cleanly when ctx is cancelled.
+func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, requestedModel string, stopSequences ...string) <-chan StreamEvent {
+	out := make(chan StreamEvent, 1)
+	go func() {
+		defer close(out)
+		id := "msg_" + randomHex(12)
+		if !emitStreamEvent(ctx, out, StreamEvent{Event: "message_start", Data: map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"id": id, "type": "message", "role": "assistant", "model": requestedModel,
+				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
+				"usage": map[string]any{"input_tokens": 0, "output_tokens": 0},
+			},
+		}}) {
+			return
+		}
+		if !emitStreamEvent(ctx, out, StreamEvent{Event: "ping", Data: map[string]any{"type": "ping"}}) {
+			return
+		}
+		blockIndex := 0
+		openBlock := ""
+		usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
+		rawFinish := "STOP"
+		hasToolUse := false
+		stopBuf := NewStopSequenceBuffer(stopSequences)
+		closeBlock := func() bool {
+			if openBlock != "" {
+				if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_stop", Data: map[string]any{"type": "content_block_stop", "index": blockIndex}}) {
+					return false
+				}
+				blockIndex++
+				openBlock = ""
+			}
+			return true
+		}
+		emitText := func(textOut string) bool {
+			if textOut == "" {
+				return true
+			}
+			if openBlock != "text" {
+				if !closeBlock() {
+					return false
+				}
+				if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_start", Data: map[string]any{
+					"type": "content_block_start", "index": blockIndex,
+					"content_block": map[string]any{"type": "text", "text": ""},
+				}}) {
+					return false
+				}
+				openBlock = "text"
+			}
+			return emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_delta", Data: map[string]any{
+				"type": "content_block_delta", "index": blockIndex,
+				"delta": map[string]any{"type": "text_delta", "text": textOut},
+			}})
+		}
+		for frame := range streamFrames(ctx, frames) {
+			if errMap := pickMap(frame, "error"); errMap != nil {
+				code, _ := asInt(errMap["code"])
+				emitStreamEvent(ctx, out, StreamEvent{Event: "error", Data: map[string]any{
+					"type": "error", "error": map[string]any{
+						"type":    claudeErrorType(code),
+						"message": pickString(errMap, "message"),
+					},
+				}})
+				return
+			}
+			if um := pickMap(frame, "usageMetadata"); um != nil {
+				usage = claudeUsageFromGemini(um)
+			}
+			if stopBuf.Matched() {
+				continue
+			}
+			candidates, _ := frame["candidates"].([]any)
+			for _, c := range candidates {
+				cm := asMap(c)
+				if fr := pickString(cm, "finishReason"); fr != "" {
+					rawFinish = fr
+				}
+				contentMap := pickMap(cm, "content")
+				for _, p := range pickList(contentMap, "parts") {
+					if stopBuf.Matched() {
+						break
+					}
+					pm := asMap(p)
+					if pm == nil {
+						continue
+					}
+					if thought, _ := pm["thought"].(bool); thought {
+						if !emitText(stopBuf.Flush()) {
+							return
+						}
+						if openBlock != "thinking" {
+							if !closeBlock() {
+								return
+							}
+							if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_start", Data: map[string]any{
+								"type": "content_block_start", "index": blockIndex,
+								"content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""},
+							}}) {
+								return
+							}
+							openBlock = "thinking"
+						}
+						if s := pickString(pm, "text"); s != "" {
+							if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_delta", Data: map[string]any{
+								"type": "content_block_delta", "index": blockIndex,
+								"delta": map[string]any{"type": "thinking_delta", "thinking": s},
+							}}) {
+								return
+							}
+						}
+						if sig := pickString(pm, "thoughtSignature"); sig != "" {
+							if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_delta", Data: map[string]any{
+								"type": "content_block_delta", "index": blockIndex,
+								"delta": map[string]any{"type": "signature_delta", "signature": encodeSignatureEnvelope(sig)},
+							}}) {
+								return
+							}
+						}
+						continue
+					}
+					if call := pickMap(pm, "functionCall"); call != nil {
+						hasToolUse = true
+						if !emitText(stopBuf.Flush()) || !closeBlock() {
+							return
+						}
+						argsJSON := marshalToolArgs(call["args"])
+						callID := pickString(call, "id")
+						if callID == "" {
+							callID = "toolu_" + randomHex(12)
+						}
+						toolBlock := map[string]any{"type": "tool_use", "id": callID, "name": pickString(call, "name"), "input": map[string]any{}}
+						if sig := pickString(pm, "thoughtSignature"); sig != "" {
+							toolBlock["thoughtSignature"] = sig
+						}
+						if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_start", Data: map[string]any{
+							"type": "content_block_start", "index": blockIndex,
+							"content_block": toolBlock,
+						}}) {
+							return
+						}
+						if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_delta", Data: map[string]any{
+							"type": "content_block_delta", "index": blockIndex,
+							"delta": map[string]any{"type": "input_json_delta", "partial_json": argsJSON},
+						}}) {
+							return
+						}
+						if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_stop", Data: map[string]any{"type": "content_block_stop", "index": blockIndex}}) {
+							return
+						}
+						blockIndex++
+						continue
+					}
+					textOut := ""
+					if md := inlineDataMarkdown(pm); md != "" {
+						textOut = md
+					} else if s, ok := pm["text"].(string); ok && s != "" {
+						textOut = s
+					}
+					if textOut != "" {
+						if stopBuf.Active() {
+							textOut = stopBuf.Feed(textOut, false)
+						}
+						if !emitText(textOut) {
+							return
+						}
+					}
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if !emitText(stopBuf.Flush()) || !closeBlock() {
+			return
+		}
+		if blockIndex == 0 {
+			if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_start", Data: map[string]any{
+				"type": "content_block_start", "index": 0,
+				"content_block": map[string]any{"type": "text", "text": ""},
+			}}) {
+				return
+			}
+			if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_stop", Data: map[string]any{
+				"type": "content_block_stop", "index": 0,
+			}}) {
+				return
+			}
+		}
+		stopReason := claudeStopReason(rawFinish, hasToolUse)
+		var stopSeqVal any
+		if stopBuf.Matched() {
+			stopReason = "stop_sequence"
+			stopSeqVal = stopBuf.Hit()
+		}
+		if !emitStreamEvent(ctx, out, StreamEvent{Event: "message_delta", Data: map[string]any{
+			"type":  "message_delta",
+			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": stopSeqVal},
+			"usage": usage,
+		}}) {
+			return
+		}
+		emitStreamEvent(ctx, out, StreamEvent{Event: "message_stop", Data: map[string]any{"type": "message_stop"}})
+	}()
+	return out
+}

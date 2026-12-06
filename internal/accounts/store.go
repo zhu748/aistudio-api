@@ -1,0 +1,1116 @@
+// Package accounts implements the credential store, cookie parsing and probes.
+package accounts
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"aistudioapi/internal/logging"
+)
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneMeta(m *Meta) Meta {
+	if m == nil {
+		return Meta{}
+	}
+	cp := *m
+	cp.Email = cloneStringPtr(m.Email)
+	cp.LastUsed = cloneStringPtr(m.LastUsed)
+	cp.CookieID = cloneStringPtr(m.CookieID)
+	cp.TierCheckedAt = cloneFloatPtr(m.TierCheckedAt)
+	cp.LastRotatedAt = cloneFloatPtr(m.LastRotatedAt)
+	cp.ProxyURL = cloneStringPtr(m.ProxyURL)
+	return cp
+}
+
+func clonePreset(p *Preset) Preset {
+	if p == nil {
+		return Preset{}
+	}
+	cp := *p
+	cp.AccountIDs = slices.Clone(p.AccountIDs)
+	cp.TargetTiers = slices.Clone(p.TargetTiers)
+	cp.TargetGroups = slices.Clone(p.TargetGroups)
+	return cp
+}
+
+// Meta is the account metadata record.
+type Meta struct {
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	Email                *string  `json:"email"`
+	CreatedAt            string   `json:"created_at"`
+	LastUsed             *string  `json:"last_used"`
+	AuthUser             string   `json:"auth_user"`
+	CookieID             *string  `json:"cookie_id"`
+	Tier                 string   `json:"tier"`
+	TierCheckedAt        *float64 `json:"tier_checked_at"`
+	LastRotatedAt        *float64 `json:"last_rotated_at"`
+	Enabled              bool     `json:"enabled"`
+	Group                string   `json:"group"`
+	Notes                string   `json:"notes"`
+	ProxyURL             *string  `json:"proxy_url"`
+	VerificationRequired bool     `json:"verification_required"`
+}
+
+// Preset is an account scheduling preset.
+type Preset struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Action       string   `json:"action"`
+	AccountIDs   []string `json:"account_ids"`
+	TargetTiers  []string `json:"target_tiers"`
+	TargetGroups []string `json:"target_groups"`
+	IsSystem     bool     `json:"is_system"`
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
+}
+
+// Store is the on-disk account store.
+type Store struct {
+	mu          sync.RWMutex
+	dir         string
+	accounts    map[string]*Meta
+	order       []string
+	activeID    string
+	presets     map[string]*Preset
+	presetOrder []string
+}
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]+$`)
+
+var (
+	ErrAccountNotFound    = errors.New("账号不存在")
+	ErrAccountUnavailable = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
+	ErrCookiesChanged     = errors.New("账号 Cookie 已变化，请重试")
+	ErrCookieGroupChanged = errors.New("分组账号列表已变化，请刷新后重试")
+)
+
+// IsValidAccountID validates an account ID and blocks path traversal tokens.
+func IsValidAccountID(id string) bool {
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	return idPattern.MatchString(id)
+}
+
+// NewStore opens (or initializes) the account directory.
+func NewStore(dir string) (*Store, error) {
+	if dir == "" {
+		dir = "data/accounts"
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	s := &Store{dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{}}
+	if err := s.loadRegistry(); err != nil {
+		return nil, err
+	}
+	if err := s.loadPresets(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Dir returns the store directory.
+func (s *Store) Dir() string { return s.dir }
+
+func (s *Store) registryPath() string { return filepath.Join(s.dir, "registry.json") }
+func (s *Store) presetsPath() string  { return filepath.Join(s.dir, "presets.json") }
+
+func readJSON(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(b))) == 0 {
+		return fmt.Errorf("empty JSON document")
+	}
+	return json.Unmarshal(b, v)
+}
+
+// AtomicWriteJSON writes JSON atomically with 0600 permissions.
+func AtomicWriteJSON(path string, v any, compact bool) error {
+	var data []byte
+	var err error
+	if compact {
+		data, err = json.Marshal(v)
+	} else {
+		data, err = json.MarshalIndent(v, "", "  ")
+	}
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	if f, err := os.Open(dir); err == nil {
+		_ = f.Sync()
+		f.Close()
+	}
+	return nil
+}
+
+func (s *Store) loadRegistry() error {
+	path := s.registryPath()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var doc struct {
+		Accounts        map[string]map[string]any `json:"accounts"`
+		ActiveAccountID *string                   `json:"active_account_id"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		s.quarantine(path, "registry")
+		return fmt.Errorf("registry.json is corrupt: %w", err)
+	}
+	for id, raw := range doc.Accounts {
+		meta, err := metaFromMap(id, raw)
+		if err != nil {
+			continue
+		}
+		s.accounts[meta.ID] = meta
+		s.order = append(s.order, meta.ID)
+	}
+	sort.Strings(s.order)
+	if doc.ActiveAccountID != nil && IsValidAccountID(*doc.ActiveAccountID) {
+		s.activeID = *doc.ActiveAccountID
+	}
+	return nil
+}
+
+func (s *Store) loadPresets() error {
+	path := s.presetsPath()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var doc map[string]map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		s.quarantine(path, "presets")
+		logging.Warning("accounts", "presets.json 已损坏并已隔离，将以空预设列表继续启动: %v", err)
+		return nil
+	}
+	for id, raw := range doc {
+		if !IsValidAccountID(id) {
+			continue
+		}
+		p := presetFromMap(id, raw)
+		s.presets[id] = p
+		s.presetOrder = append(s.presetOrder, id)
+	}
+	sort.Strings(s.presetOrder)
+	return nil
+}
+
+func (s *Store) quarantine(path, kind string) {
+	stamp := fmt.Sprintf("%d", time.Now().UnixMicro())
+	_ = os.Rename(path, filepath.Join(filepath.Dir(path), "."+kind+".corrupt."+stamp+".json"))
+}
+
+func metaFromMap(id string, raw map[string]any) (*Meta, error) {
+	m := &Meta{ID: id, AuthUser: "0", Tier: "Free", Enabled: true, Group: "default"}
+	if v, ok := raw["id"].(string); ok && v != "" {
+		m.ID = v
+	}
+	m.Name, _ = raw["name"].(string)
+	m.CreatedAt, _ = raw["created_at"].(string)
+	if v, ok := raw["email"].(string); ok {
+		m.Email = &v
+	}
+	if v, ok := raw["last_used"].(string); ok {
+		m.LastUsed = &v
+	}
+	if v, ok := raw["auth_user"].(string); ok && v != "" {
+		m.AuthUser = v
+	}
+	if v, ok := raw["cookie_id"].(string); ok {
+		m.CookieID = &v
+	}
+	if v, ok := raw["tier"].(string); ok && v != "" {
+		m.Tier = v
+	}
+	if v, ok := raw["tier_checked_at"].(float64); ok {
+		m.TierCheckedAt = &v
+	}
+	if v, ok := raw["last_rotated_at"].(float64); ok {
+		m.LastRotatedAt = &v
+	}
+	if v, ok := raw["enabled"].(bool); ok {
+		m.Enabled = v
+	}
+	if v, ok := raw["group"].(string); ok && strings.TrimSpace(v) != "" {
+		m.Group = strings.TrimSpace(v)
+	}
+	m.Notes, _ = raw["notes"].(string)
+	if v, ok := raw["proxy_url"].(string); ok && v != "" {
+		m.ProxyURL = &v
+	}
+	if v, ok := raw["verification_required"].(bool); ok {
+		m.VerificationRequired = v
+	}
+	if !IsValidAccountID(m.ID) {
+		return nil, fmt.Errorf("invalid account id")
+	}
+	return m, nil
+}
+
+func presetFromMap(id string, raw map[string]any) *Preset {
+	p := &Preset{
+		ID:           id,
+		Name:         "未命名预设",
+		Action:       "snapshot",
+		AccountIDs:   []string{},
+		TargetTiers:  []string{},
+		TargetGroups: []string{},
+	}
+	if v, ok := raw["name"].(string); ok && v != "" {
+		p.Name = v
+	}
+	p.Description, _ = raw["description"].(string)
+	if v, ok := raw["action"].(string); ok && v != "" {
+		p.Action = v
+	}
+	if list := stringSlice(raw["account_ids"]); list != nil {
+		p.AccountIDs = list
+	}
+	if list := stringSlice(raw["target_tiers"]); list != nil {
+		p.TargetTiers = list
+	}
+	if list := stringSlice(raw["target_groups"]); list != nil {
+		p.TargetGroups = list
+	}
+	p.IsSystem, _ = raw["is_system"].(bool)
+	p.CreatedAt, _ = raw["created_at"].(string)
+	p.UpdatedAt, _ = raw["updated_at"].(string)
+	return p
+}
+
+func stringSlice(v any) []string {
+	list, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, x := range list {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (s *Store) saveRegistryLocked() error {
+	doc := map[string]any{"accounts": s.accounts}
+	if s.activeID != "" {
+		doc["active_account_id"] = s.activeID
+	} else {
+		doc["active_account_id"] = nil
+	}
+	return AtomicWriteJSON(s.registryPath(), doc, true)
+}
+
+func (s *Store) savePresetsLocked() error {
+	return AtomicWriteJSON(s.presetsPath(), s.presets, true)
+}
+
+// List returns all accounts ordered by id.
+func (s *Store) List() []Meta {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Meta, 0, len(s.order))
+	for _, id := range s.order {
+		if m, ok := s.accounts[id]; ok {
+			out = append(out, cloneMeta(m))
+		}
+	}
+	return out
+}
+
+// Get returns a copy of one account.
+func (s *Store) Get(id string) (Meta, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.accounts[id]
+	if !ok {
+		return Meta{}, false
+	}
+	return cloneMeta(m), true
+}
+
+// Active returns the active account, repairing it if disabled or awaiting verification.
+func (s *Store) Active() (Meta, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m, ok := s.accounts[s.activeID]; ok && m.Enabled && !m.VerificationRequired {
+		return cloneMeta(m), true
+	}
+	for _, id := range s.order {
+		if m := s.accounts[id]; m != nil && m.Enabled && !m.VerificationRequired {
+			s.activeID = id
+			_ = s.saveRegistryLocked()
+			return cloneMeta(m), true
+		}
+	}
+	return Meta{}, false
+}
+
+// SetActive changes the active account.
+func (s *Store) SetActive(id string) error {
+	_, err := s.Activate(id, nil)
+	return err
+}
+
+// Activate validates and prepares an eligible account before persisting the switch.
+// prepare runs under the store lock and must not call methods that lock the store.
+func (s *Store) Activate(id string, prepare func(Meta) error) (Meta, error) {
+	if !IsValidAccountID(id) {
+		return Meta{}, fmt.Errorf("invalid account id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.accounts[id]
+	if !ok {
+		return Meta{}, ErrAccountNotFound
+	}
+	if !m.Enabled || m.VerificationRequired {
+		return Meta{}, ErrAccountUnavailable
+	}
+	meta := cloneMeta(m)
+	if prepare != nil {
+		if err := prepare(meta); err != nil {
+			return Meta{}, err
+		}
+	}
+	if s.activeID == id {
+		return meta, nil
+	}
+	prev := s.activeID
+	s.activeID = id
+	if err := s.saveRegistryLocked(); err != nil {
+		s.activeID = prev
+		return Meta{}, err
+	}
+	return meta, nil
+}
+
+// ClearActive clears the active account.
+func (s *Store) ClearActive() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.activeID
+	s.activeID = ""
+	if err := s.saveRegistryLocked(); err != nil {
+		s.activeID = prev
+		return err
+	}
+	return nil
+}
+
+// ActiveID returns the active id.
+func (s *Store) ActiveID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeID
+}
+
+// Create inserts a new account with cookies.
+func (s *Store) Create(meta Meta, cookies map[string]string) error {
+	if !IsValidAccountID(meta.ID) {
+		return fmt.Errorf("invalid account id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.accounts[meta.ID]; exists {
+		return fmt.Errorf("账号已存在")
+	}
+	meta = cloneMeta(&meta)
+	if meta.CreatedAt == "" {
+		meta.CreatedAt = time.Now().UTC().Format("2006-01-02 15:04:05")
+	}
+	if meta.AuthUser == "" {
+		meta.AuthUser = "0"
+	}
+	if meta.Tier == "" {
+		meta.Tier = "Free"
+	}
+	if meta.Group == "" {
+		meta.Group = "default"
+	}
+	if err := s.saveAuth(meta.ID, cookies); err != nil {
+		return err
+	}
+	if err := s.writeMeta(&meta); err != nil {
+		_ = os.RemoveAll(filepath.Join(s.dir, meta.ID))
+		return err
+	}
+	prevOrder := append([]string(nil), s.order...)
+	s.accounts[meta.ID] = &meta
+	s.order = append(s.order, meta.ID)
+	sort.Strings(s.order)
+	if err := s.saveRegistryLocked(); err != nil {
+		delete(s.accounts, meta.ID)
+		s.order = prevOrder
+		_ = os.RemoveAll(filepath.Join(s.dir, meta.ID))
+		return err
+	}
+	return nil
+}
+
+// Update replaces metadata.
+func (s *Store) Update(meta Meta) error {
+	_, err := s.Edit(meta.ID, func(current *Meta) { *current = cloneMeta(&meta) })
+	return err
+}
+
+// Edit updates fields against the latest account metadata.
+func (s *Store) Edit(id string, edit func(*Meta)) (Meta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, ok := s.accounts[id]
+	if !ok {
+		return Meta{}, ErrAccountNotFound
+	}
+	meta := cloneMeta(old)
+	edit(&meta)
+	meta.ID = id
+	stored := cloneMeta(&meta)
+	if err := s.saveMetaLocked(stored, old); err != nil {
+		return Meta{}, err
+	}
+	return cloneMeta(&stored), nil
+}
+
+func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
+	if meta.CreatedAt == "" {
+		meta.CreatedAt = old.CreatedAt
+	}
+	if err := s.writeMeta(&meta); err != nil {
+		return err
+	}
+	s.accounts[meta.ID] = &meta
+	if err := s.saveRegistryLocked(); err != nil {
+		s.accounts[meta.ID] = old
+		_ = s.writeMeta(old)
+		return err
+	}
+	return nil
+}
+
+// Delete removes an account and its files.
+func (s *Store) Delete(id string) error {
+	if !IsValidAccountID(id) {
+		return fmt.Errorf("invalid account id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account, ok := s.accounts[id]
+	if !ok {
+		return ErrAccountNotFound
+	}
+	prevActive := s.activeID
+	prevOrder := slices.Clone(s.order)
+	delete(s.accounts, id)
+	for i, x := range s.order {
+		if x == id {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+	if s.activeID == id {
+		s.activeID = ""
+	}
+	if err := s.saveRegistryLocked(); err != nil {
+		s.accounts[id] = account
+		s.order = prevOrder
+		s.activeID = prevActive
+		return err
+	}
+	s.removeAccountFilesLocked(id)
+	return nil
+}
+
+func (s *Store) removeAccountFilesLocked(id string) {
+	if err := os.RemoveAll(filepath.Join(s.dir, id)); err != nil {
+		logging.Warning("accounts", "failed to clean up deleted account %s: %v", id, err)
+	}
+}
+
+// CookieGroupMember is the identity shown in a deletion preview.
+type CookieGroupMember struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (s *Store) cookieGroupLocked(cookieID string) ([]CookieGroupMember, string) {
+	members := []CookieGroupMember{}
+	hash := sha256.New()
+	for _, id := range s.order {
+		m := s.accounts[id]
+		if m == nil || m.CookieID == nil || *m.CookieID != cookieID {
+			continue
+		}
+		members = append(members, CookieGroupMember{ID: id, Name: m.Name})
+		// Length-prefix names because user-entered names may contain NUL or newlines.
+		fmt.Fprintf(hash, "%s\x00%d:%s", id, len(m.Name), m.Name)
+	}
+	return members, hex.EncodeToString(hash.Sum(nil))
+}
+
+// CookieGroup returns a deletion preview and its membership revision.
+func (s *Store) CookieGroup(cookieID string) ([]CookieGroupMember, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cookieGroupLocked(cookieID)
+}
+
+// DeleteCookieGroup checks the preview and removes all its members in one registry update.
+func (s *Store) DeleteCookieGroup(cookieID, expectedRevision string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	members, currentRevision := s.cookieGroupLocked(cookieID)
+	if currentRevision != expectedRevision {
+		return 0, ErrCookieGroupChanged
+	}
+	if len(members) == 0 {
+		return 0, nil
+	}
+	previousOrder, previousActive := s.order, s.activeID
+	removed := make(map[string]*Meta, len(members))
+	for _, member := range members {
+		removed[member.ID] = s.accounts[member.ID]
+		delete(s.accounts, member.ID)
+	}
+	if removed[s.activeID] != nil {
+		s.activeID = ""
+	}
+	s.order = slices.DeleteFunc(slices.Clone(s.order), func(id string) bool { return removed[id] != nil })
+	if err := s.saveRegistryLocked(); err != nil {
+		maps.Copy(s.accounts, removed)
+		s.order, s.activeID = previousOrder, previousActive
+		return 0, err
+	}
+	for _, member := range members {
+		s.removeAccountFilesLocked(member.ID)
+	}
+	return len(members), nil
+}
+
+// AuthPath returns the auth.json path (empty for invalid account IDs).
+func (s *Store) AuthPath(id string) string {
+	if !IsValidAccountID(id) {
+		return ""
+	}
+	return filepath.Join(s.dir, id, "auth.json")
+}
+
+func (s *Store) saveAuth(id string, merged map[string]string) error {
+	type cookieEntry struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
+	entries := make([]cookieEntry, 0, len(merged))
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		entries = append(entries, cookieEntry{k, merged[k]})
+	}
+	return AtomicWriteJSON(s.AuthPath(id), map[string]any{"cookies": entries}, true)
+}
+
+func (s *Store) writeMeta(meta *Meta) error {
+	if !IsValidAccountID(meta.ID) {
+		return fmt.Errorf("invalid account id")
+	}
+	return AtomicWriteJSON(filepath.Join(s.dir, meta.ID, "meta.json"), meta, true)
+}
+
+func (s *Store) loadCookiesLocked(id string) (map[string]string, error) {
+	if !IsValidAccountID(id) {
+		return nil, fmt.Errorf("invalid account id")
+	}
+	return LoadCookiesFromAuthFile(s.AuthPath(id))
+}
+
+// LoadCookies reads an account's cookies under a read lock.
+func (s *Store) LoadCookies(id string) (map[string]string, error) {
+	if !IsValidAccountID(id) {
+		return nil, fmt.Errorf("invalid account id")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadCookiesLocked(id)
+}
+
+// UpdateAccountCookies rotates cookies for an account and its siblings.
+func (s *Store) UpdateAccountCookies(id string, newCookies map[string]string, overwriteKeys map[string]bool, rotatedAt *float64) error {
+	if !IsValidAccountID(id) {
+		return fmt.Errorf("invalid account id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.updateAccountCookiesLocked(id, newCookies, overwriteKeys, rotatedAt, SessionAnchor(newCookies))
+	return err
+}
+
+// CommitCookieRotation checks the cookies used by the probe before saving its
+// reply, so an older probe cannot replace newly imported or rotated values.
+func (s *Store) CommitCookieRotation(id string, before, updated map[string]string) ([]string, error) {
+	changed, _, err := s.CommitCookieRotationDetailed(id, before, updated)
+	return changed, err
+}
+
+// CommitCookieRotationDetailed also returns the IDs of updated credential files.
+func (s *Store) CommitCookieRotationDetailed(id string, before, updated map[string]string) (changed []string, affectedIDs []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta := s.accounts[id]
+	if meta == nil {
+		return nil, nil, ErrAccountNotFound
+	}
+	current, err := s.loadCookiesLocked(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !maps.Equal(before, current) {
+		return nil, nil, ErrCookiesChanged
+	}
+	overwrite := map[string]bool{}
+	changed = []string{}
+	for k, v := range updated {
+		if current[k] != v {
+			overwrite[k] = true
+			changed = append(changed, k)
+		}
+	}
+	now := float64(time.Now().Unix())
+	if len(changed) == 0 {
+		edited := cloneMeta(meta)
+		ts := now
+		edited.LastRotatedAt = &ts
+		return changed, nil, s.saveMetaLocked(edited, meta)
+	}
+	sort.Strings(changed)
+	affected, err := s.updateAccountCookiesLocked(id, updated, overwrite, &now, SessionAnchor(current))
+	if err != nil {
+		return nil, nil, err
+	}
+	return changed, affected, nil
+}
+
+func (s *Store) updateAccountCookiesLocked(id string, newCookies map[string]string, overwriteKeys map[string]bool, rotatedAt *float64, anchor string) ([]string, error) {
+	meta, ok := s.accounts[id]
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	targets := []string{id}
+	for _, otherID := range s.order {
+		if otherID == id {
+			continue
+		}
+		other := s.accounts[otherID]
+		if other == nil {
+			continue
+		}
+		if (meta.CookieID != nil && *meta.CookieID != "" && other.CookieID != nil && *meta.CookieID == *other.CookieID) ||
+			(anchor != "" && otherAnchor(s, otherID) == anchor) {
+			targets = append(targets, otherID)
+		}
+	}
+	previousCookies := make(map[string]map[string]string, len(targets))
+	previousMeta := make(map[string]*Meta, len(targets))
+	updatedIDs := make([]string, 0, len(targets))
+	write := func(target string) error {
+		var original map[string]string
+		if rotatedAt != nil || overwriteKeys != nil {
+			var err error
+			original, err = s.loadCookiesLocked(target)
+			if err != nil {
+				return err
+			}
+		}
+		merged := map[string]string{}
+		if overwriteKeys != nil {
+			merged = maps.Clone(original)
+		}
+		for k, v := range newCookies {
+			if overwriteKeys == nil || overwriteKeys[k] {
+				merged[k] = v
+			}
+		}
+		if err := s.saveAuth(target, merged); err != nil {
+			return err
+		}
+		if rotatedAt == nil {
+			return nil
+		}
+		prior := s.accounts[target]
+		next := cloneMeta(prior)
+		next.LastRotatedAt = cloneFloatPtr(rotatedAt)
+		if err := s.writeMeta(&next); err != nil {
+			return errors.Join(err, s.saveAuth(target, original))
+		}
+		previousCookies[target], previousMeta[target] = original, prior
+		s.accounts[target] = &next
+		return nil
+	}
+	for _, target := range targets {
+		if err := write(target); err != nil {
+			if target == id {
+				return nil, err
+			}
+			logging.Warning("accounts", "同步兄弟账号 %s 的 Cookie 失败，已跳过: %v", target, err)
+			continue
+		}
+		updatedIDs = append(updatedIDs, target)
+	}
+	if rotatedAt == nil {
+		return updatedIDs, nil
+	}
+	if err := s.saveRegistryLocked(); err != nil {
+		for _, target := range updatedIDs {
+			prior := previousMeta[target]
+			s.accounts[target] = prior
+			err = errors.Join(err, s.saveAuth(target, previousCookies[target]), s.writeMeta(prior))
+		}
+		return nil, err
+	}
+	return updatedIDs, nil
+}
+
+func otherAnchor(s *Store, id string) string {
+	cookies, err := s.loadCookiesLocked(id)
+	if err != nil {
+		return ""
+	}
+	return SessionAnchor(cookies)
+}
+
+// SessionAnchor computes the stable credential anchor.
+func SessionAnchor(cookies map[string]string) string {
+	for _, key := range []string{"SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID", "__Secure-3PSID"} {
+		if v := strings.TrimSpace(cookies[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// Groups returns the distinct account groups.
+func (s *Store) Groups() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	set := map[string]bool{}
+	for _, m := range s.accounts {
+		if m.Group != "" {
+			set[m.Group] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for g := range set {
+		out = append(out, g)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ToggleGroup enables or disables all accounts in a group.
+func (s *Store) ToggleGroup(group string, enabled bool) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prevEnabled := map[string]bool{}
+	prevActive := s.activeID
+	count := 0
+	for _, id := range s.order {
+		m := s.accounts[id]
+		if m != nil && m.Group == group {
+			prevEnabled[id] = m.Enabled
+			m.Enabled = enabled
+			_ = s.writeMeta(m)
+			count++
+		}
+	}
+	if !enabled {
+		if active, ok := s.accounts[s.activeID]; ok && !active.Enabled {
+			s.activeID = ""
+		}
+	}
+	if count > 0 {
+		if err := s.saveRegistryLocked(); err != nil {
+			for id, oldVal := range prevEnabled {
+				if m := s.accounts[id]; m != nil {
+					m.Enabled = oldVal
+					_ = s.writeMeta(m)
+				}
+			}
+			s.activeID = prevActive
+			return 0, err
+		}
+	}
+	return count, nil
+}
+
+// Presets returns deep copies of all presets.
+func (s *Store) Presets() []Preset {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Preset, 0, len(s.presets))
+	for _, id := range s.presetOrder {
+		if p, ok := s.presets[id]; ok {
+			out = append(out, clonePreset(p))
+		}
+	}
+	return out
+}
+
+// GetPreset returns a deep copy of one preset.
+func (s *Store) GetPreset(id string) (Preset, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.presets[id]
+	if !ok {
+		return Preset{}, false
+	}
+	return clonePreset(p), true
+}
+
+// CreateOrUpdatePreset stores a preset and returns the saved copy with generated fields.
+func (s *Store) CreateOrUpdatePreset(p Preset) (Preset, error) {
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	if p.ID == "" {
+		p.ID = fmt.Sprintf("preset_%s", randomHex(8))
+	}
+	if !IsValidAccountID(p.ID) {
+		return Preset{}, fmt.Errorf("invalid preset id")
+	}
+	if p.Name == "" {
+		p.Name = "未命名预设"
+	}
+	if p.Action == "" {
+		p.Action = "snapshot"
+	}
+	if p.AccountIDs == nil {
+		p.AccountIDs = []string{}
+	}
+	if p.TargetTiers == nil {
+		p.TargetTiers = []string{}
+	}
+	if p.TargetGroups == nil {
+		p.TargetGroups = []string{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prevPreset, hadPrev := s.presets[p.ID]
+	prevOrder := slices.Clone(s.presetOrder)
+	if hadPrev && p.CreatedAt == "" {
+		p.CreatedAt = prevPreset.CreatedAt
+	}
+	if p.CreatedAt == "" {
+		p.CreatedAt = now
+	}
+	p.UpdatedAt = now
+	cp := clonePreset(&p)
+	s.presets[p.ID] = &cp
+	if !hadPrev {
+		s.presetOrder = append(s.presetOrder, p.ID)
+		sort.Strings(s.presetOrder)
+	}
+	if err := s.savePresetsLocked(); err != nil {
+		if hadPrev {
+			s.presets[p.ID] = prevPreset
+		} else {
+			delete(s.presets, p.ID)
+		}
+		s.presetOrder = prevOrder
+		return Preset{}, err
+	}
+	return clonePreset(&cp), nil
+}
+
+// SavePreset stores a preset.
+func (s *Store) SavePreset(p Preset) error {
+	_, err := s.CreateOrUpdatePreset(p)
+	return err
+}
+
+// DeletePreset removes a non-system preset.
+func (s *Store) DeletePreset(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, ok := s.presets[id]
+	if !ok {
+		return fmt.Errorf("预设方案不存在")
+	}
+	if existing.IsSystem {
+		return fmt.Errorf("系统预设不能删除")
+	}
+	prevOrder := slices.Clone(s.presetOrder)
+	delete(s.presets, id)
+	for i, x := range s.presetOrder {
+		if x == id {
+			s.presetOrder = append(s.presetOrder[:i], s.presetOrder[i+1:]...)
+			break
+		}
+	}
+	if err := s.savePresetsLocked(); err != nil {
+		s.presets[id] = existing
+		s.presetOrder = prevOrder
+		return err
+	}
+	return nil
+}
+
+// ApplyPreset applies a preset to accounts.
+func (s *Store) ApplyPreset(id string) (enabled, disabled []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.presets[id]
+	if !ok {
+		return nil, nil, fmt.Errorf("预设方案不存在")
+	}
+	enabled = []string{}
+	disabled = []string{}
+	accountSet := map[string]bool{}
+	for _, aid := range p.AccountIDs {
+		accountSet[aid] = true
+	}
+	prevEnabled := map[string]bool{}
+	prevActive := s.activeID
+	for _, aid := range s.order {
+		m := s.accounts[aid]
+		if m == nil {
+			continue
+		}
+		var shouldEnable bool
+		switch p.Action {
+		case "enable_all":
+			shouldEnable = true
+		case "disable_all":
+			shouldEnable = false
+		case "filter_tier":
+			shouldEnable = len(p.TargetTiers) > 0 && contains(p.TargetTiers, m.Tier)
+		case "filter_group":
+			shouldEnable = len(p.TargetGroups) > 0 && contains(p.TargetGroups, m.Group)
+		case "snapshot":
+			shouldEnable = accountSet[m.ID]
+		default:
+			matched := len(p.AccountIDs) == 0 || accountSet[m.ID]
+			if len(p.TargetTiers) > 0 {
+				matched = matched && contains(p.TargetTiers, m.Tier)
+			}
+			if len(p.TargetGroups) > 0 {
+				matched = matched && contains(p.TargetGroups, m.Group)
+			}
+			shouldEnable = matched
+		}
+		if m.Enabled != shouldEnable {
+			prevEnabled[aid] = m.Enabled
+			m.Enabled = shouldEnable
+			_ = s.writeMeta(m)
+		}
+		if shouldEnable {
+			enabled = append(enabled, m.ID)
+		} else {
+			disabled = append(disabled, m.ID)
+		}
+	}
+	if active, ok := s.accounts[s.activeID]; ok && !active.Enabled {
+		s.activeID = ""
+	}
+	if err := s.saveRegistryLocked(); err != nil {
+		for aid, oldVal := range prevEnabled {
+			if m := s.accounts[aid]; m != nil {
+				m.Enabled = oldVal
+				_ = s.writeMeta(m)
+			}
+		}
+		s.activeID = prevActive
+		return nil, nil, err
+	}
+	return enabled, disabled, nil
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if strings.EqualFold(x, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func randomHex(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	byteLen := (n + 1) / 2
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())[:min(n, 16)]
+	}
+	return hex.EncodeToString(b)[:n]
+}

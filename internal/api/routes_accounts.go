@@ -1,0 +1,1082 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/logging"
+)
+
+func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/accounts") &&
+		strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
+		s.serveSPA(w, r, "index.html")
+		return
+	}
+	path := r.URL.Path
+	path = strings.TrimPrefix(path, "/api/accounts")
+	path = strings.TrimPrefix(path, "/accounts")
+	path = strings.TrimSuffix(path, "/")
+	if path == "" {
+		if r.Method == http.MethodGet {
+			list := s.Store.List()
+			out := make([]map[string]any, 0, len(list))
+			revealProxy := s.isAdminPasswordSession(r)
+			for _, m := range list {
+				out = append(out, accountResponse(m, revealProxy))
+			}
+			s.writeJSON(w, 200, out)
+			return
+		}
+		s.writeJSON(w, 405, map[string]any{"message": "Method not allowed"})
+		return
+	}
+	switch {
+	case path == "/active":
+		if r.Method != http.MethodGet {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		active, ok := s.Store.Active()
+		if !ok {
+			s.writeJSON(w, 404, map[string]any{"detail": "没有活跃账号"})
+			return
+		}
+		s.writeJSON(w, 200, accountResponse(active, s.isAdminPasswordSession(r)))
+	case path == "/groups/list":
+		if r.Method != http.MethodGet {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		s.writeJSON(w, 200, s.Store.Groups())
+	case strings.HasPrefix(path, "/groups/") && strings.HasSuffix(path, "/toggle"):
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		group := strings.TrimSuffix(strings.TrimPrefix(path, "/groups/"), "/toggle")
+		var body struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decodeBody(r, &body); err != nil || body.Enabled == nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "enabled is required"})
+			return
+		}
+		count, err := s.Store.ToggleGroup(group, *body.Enabled)
+		if err != nil {
+			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.syncActiveSession()
+		s.writeJSON(w, 200, map[string]any{"ok": true, "count": count, "group": group, "enabled": *body.Enabled})
+	case path == "/presets/list":
+		if r.Method != http.MethodGet {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		presets := s.Store.Presets()
+		out := make([]map[string]any, 0, len(presets))
+		for _, p := range presets {
+			out = append(out, presetResponse(p))
+		}
+		s.writeJSON(w, 200, out)
+	case path == "/presets":
+		if r.Method != http.MethodPost && r.Method != http.MethodPut {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		var p accounts.Preset
+		if err := decodeBody(r, &p); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+			return
+		}
+		saved, err := s.Store.CreateOrUpdatePreset(p)
+		if err != nil {
+			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.writeJSON(w, 200, presetResponse(saved))
+	case path == "/presets/snapshot":
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		var body struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+			return
+		}
+		p := accounts.Preset{Name: body.Name, Description: body.Description, Action: "snapshot"}
+		for _, m := range s.Store.List() {
+			if m.Enabled {
+				p.AccountIDs = append(p.AccountIDs, m.ID)
+			}
+		}
+		saved, err := s.Store.CreateOrUpdatePreset(p)
+		if err != nil {
+			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.writeJSON(w, 200, presetResponse(saved))
+	case strings.HasPrefix(path, "/presets/") && strings.HasSuffix(path, "/apply"):
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/presets/"), "/apply")
+		preset, _ := s.Store.GetPreset(id)
+		enabled, disabled, err := s.Store.ApplyPreset(id)
+		if err != nil {
+			s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.syncActiveSession()
+		presetName := preset.Name
+		if presetName == "" {
+			presetName = id
+		}
+		s.writeJSON(w, 200, map[string]any{
+			"ok": true, "preset_id": id, "preset_name": presetName,
+			"enabled_count": len(enabled), "disabled_count": len(disabled),
+			"enabled_account_ids": enabled, "disabled_account_ids": disabled,
+		})
+	case strings.HasPrefix(path, "/presets/"):
+		id := strings.TrimPrefix(path, "/presets/")
+		if r.Method == http.MethodDelete {
+			if err := s.Store.DeletePreset(id); err != nil {
+				s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
+				return
+			}
+			s.writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	case path == "/import-cookies":
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		s.handleImportCookies(w, r)
+	case path == "/probe-import":
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		s.handleProbeImport(w, r)
+	case path == "/import-bundle":
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		s.handleImportBundle(w, r)
+	case strings.HasPrefix(path, "/group/"):
+		s.handleGroupMembers(w, r, strings.TrimPrefix(path, "/group/"))
+	default:
+		s.handleAccountItem(w, r, strings.TrimPrefix(path, "/"))
+	}
+}
+
+func (s *Server) syncActiveSession() {
+	if s.Client != nil && s.Client.Session != nil {
+		if err := s.Client.Session.SyncActiveAccount(s.Store, s.Settings.AuthFile); err != nil {
+			logging.Warning("accounts", "failed to load active session: %v", err)
+		}
+	}
+	if s.Discovery != nil {
+		s.Discovery.InvalidateCache()
+	}
+}
+
+func (s *Server) activateAccount(id string) (accounts.Meta, error) {
+	var meta accounts.Meta
+	var err error
+	if s.Client != nil && s.Client.Session != nil {
+		meta, err = s.Client.Session.ActivateAccount(s.Store, id)
+	} else {
+		meta, err = s.Store.Activate(id, nil)
+	}
+	if err == nil && s.Discovery != nil {
+		s.Discovery.InvalidateCache()
+	}
+	return meta, err
+}
+
+func (s *Server) effectiveAccountProxy(meta accounts.Meta) string {
+	if meta.ProxyURL != nil && strings.TrimSpace(*meta.ProxyURL) != "" {
+		return strings.TrimSpace(*meta.ProxyURL)
+	}
+	return s.globalProxyURL()
+}
+
+func accountResponse(m accounts.Meta, revealProxy bool) map[string]any {
+	email := any(nil)
+	if m.Email != nil {
+		email = *m.Email
+	}
+	cookieID := any(nil)
+	if m.CookieID != nil {
+		cookieID = *m.CookieID
+	}
+	proxy := any(nil)
+	if m.ProxyURL != nil {
+		proxy = *m.ProxyURL
+		if !revealProxy {
+			proxy = logging.RedactText(*m.ProxyURL)
+		}
+	}
+	lastUsed := any(nil)
+	if m.LastUsed != nil {
+		lastUsed = *m.LastUsed
+	}
+	return map[string]any{
+		"id": m.ID, "name": m.Name, "email": email, "created_at": m.CreatedAt,
+		"last_used": lastUsed, "auth_user": m.AuthUser, "cookie_id": cookieID,
+		"tier": m.Tier, "enabled": m.Enabled, "group": m.Group, "notes": m.Notes,
+		"proxy_url": proxy, "verification_required": m.VerificationRequired,
+	}
+}
+
+func presetResponse(p accounts.Preset) map[string]any {
+	accountIDs := p.AccountIDs
+	if accountIDs == nil {
+		accountIDs = []string{}
+	}
+	targetTiers := p.TargetTiers
+	if targetTiers == nil {
+		targetTiers = []string{}
+	}
+	targetGroups := p.TargetGroups
+	if targetGroups == nil {
+		targetGroups = []string{}
+	}
+	return map[string]any{
+		"id": p.ID, "name": p.Name, "description": p.Description, "action": p.Action,
+		"account_ids": accountIDs, "target_tiers": targetTiers, "target_groups": targetGroups,
+		"is_system": p.IsSystem, "created_at": p.CreatedAt, "updated_at": p.UpdatedAt,
+	}
+}
+
+func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest string) {
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if !accounts.IsValidAccountID(id) {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid account id"})
+		return
+	}
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+	meta, ok := s.Store.Get(id)
+	if !ok {
+		s.writeJSON(w, 404, map[string]any{"detail": "账号不存在"})
+		return
+	}
+	switch {
+	case action == "" && r.Method == http.MethodDelete:
+		if err := s.Store.Delete(id); err != nil {
+			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.syncActiveSession()
+		s.writeJSON(w, 200, map[string]any{"ok": true})
+	case action == "" && r.Method == http.MethodPut:
+		var body struct {
+			Name *string `json:"name"`
+		}
+		if err := decodeBody(r, &body); err != nil || body.Name == nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "name is required"})
+			return
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Name = *body.Name })
+		if !ok {
+			return
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "activate" && r.Method == http.MethodPost:
+		meta, err := s.activateAccount(id)
+		if err != nil {
+			switch {
+			case errors.Is(err, accounts.ErrAccountUnavailable):
+				s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+			case errors.Is(err, accounts.ErrAccountNotFound):
+				s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
+			default:
+				s.writeJSON(w, 500, map[string]any{"detail": "切换失败"})
+			}
+			return
+		}
+		if s.Rotator != nil {
+			s.Rotator.ClearCooldown(id, "")
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "detect-email" && r.Method == http.MethodPost:
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		cookies, err := s.Store.LoadCookies(id)
+		if err != nil || len(cookies) == 0 {
+			s.writeJSON(w, 400, map[string]any{"detail": "账号缺少有效 Cookie"})
+			return
+		}
+		proxy := s.effectiveAccountProxy(meta)
+		email, err := accounts.ProbeAccountEmail(ctx, cookies, meta.AuthUser, proxy)
+		if err != nil {
+			s.writeJSON(w, 502, map[string]any{"detail": "探测邮箱失败: " + logging.RedactText(err.Error())})
+			return
+		}
+		if email == "" {
+			s.writeJSON(w, 404, map[string]any{"detail": "未能探测到该账号邮箱"})
+			return
+		}
+		var saved bool
+		meta, saved = s.editAccount(w, id, func(m *accounts.Meta) { m.Email = &email })
+		if !saved {
+			return
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "detect-tier" && r.Method == http.MethodPost:
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		cookies, err := s.Store.LoadCookies(id)
+		if err != nil || len(cookies) == 0 {
+			s.writeJSON(w, 400, map[string]any{"detail": "账号缺少有效 Cookie"})
+			return
+		}
+		proxy := s.effectiveAccountProxy(meta)
+		tier, err := accounts.ProbeAccountTier(ctx, cookies, meta.AuthUser, proxy)
+		if err != nil {
+			s.writeJSON(w, 502, map[string]any{"detail": "探测订阅等级失败: " + logging.RedactText(err.Error())})
+			return
+		}
+		now := float64(time.Now().Unix())
+		var saved bool
+		meta, saved = s.editAccount(w, id, func(m *accounts.Meta) {
+			m.Tier = tier
+			m.TierCheckedAt = &now
+		})
+		if !saved {
+			return
+		}
+		if id == s.Store.ActiveID() {
+			s.syncActiveSession()
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "tier" && r.Method == http.MethodPut:
+		var body struct {
+			Tier string `json:"tier"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+			return
+		}
+		allowed := map[string]bool{"Free": true, "Plus": true, "Pro": true, "Ultra": true, "Ultra_20X": true}
+		if !allowed[body.Tier] {
+			s.writeJSON(w, 400, map[string]any{"detail": "无效的订阅等级，允许值: Free / Plus / Pro / Ultra / Ultra_20X"})
+			return
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Tier = body.Tier })
+		if !ok {
+			return
+		}
+		if id == s.Store.ActiveID() {
+			s.syncActiveSession()
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "toggle" && r.Method == http.MethodPost:
+		var body struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+			return
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) {
+			if body.Enabled != nil {
+				m.Enabled = *body.Enabled
+			} else {
+				m.Enabled = !m.Enabled
+			}
+			if m.Enabled {
+				m.VerificationRequired = false
+			}
+		})
+		if !ok {
+			return
+		}
+		if !meta.Enabled && id == s.Store.ActiveID() {
+			if s.Rotator != nil {
+				if next := s.Rotator.GetNextAccount("", id, id, nil, nil, false); next != nil {
+					_, _ = s.activateAccount(next.ID)
+				}
+			}
+		}
+		s.syncActiveSession()
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "group" && r.Method == http.MethodPut:
+		var body struct {
+			Group *string `json:"group"`
+		}
+		if err := decodeBody(r, &body); err != nil || body.Group == nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "group is required"})
+			return
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Group = *body.Group })
+		if !ok {
+			return
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "notes" && r.Method == http.MethodPut:
+		var body struct {
+			Notes *string `json:"notes"`
+		}
+		if err := decodeBody(r, &body); err != nil || body.Notes == nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "notes is required"})
+			return
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Notes = *body.Notes })
+		if !ok {
+			return
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "proxy" && r.Method == http.MethodPut:
+		var body struct {
+			ProxyURL *string `json:"proxy_url"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+			return
+		}
+		var nextProxy *string
+		if body.ProxyURL != nil {
+			proxy := strings.TrimSpace(*body.ProxyURL)
+			if proxy != "" {
+				if !validProxy(proxy) {
+					s.writeJSON(w, 400, map[string]any{"detail": "代理地址无效：需为 http(s):// / socks5:// / turn: / sstp:// 完整地址或 host:port 形式"})
+					return
+				}
+				nextProxy = &proxy
+			}
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.ProxyURL = nextProxy })
+		if !ok {
+			return
+		}
+		if id == s.Store.ActiveID() {
+			s.syncActiveSession()
+		}
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+	case action == "rotate-cookies" && r.Method == http.MethodPost:
+		cookies, err := s.Store.LoadCookies(id)
+		if err != nil {
+			s.writeJSON(w, 404, map[string]any{"detail": "账号不存在"})
+			return
+		}
+		proxy := s.effectiveAccountProxy(meta)
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		updated, err := accounts.RotateCookies(ctx, cookies, proxy)
+		if err != nil {
+			s.writeJSON(w, 200, map[string]any{"ok": false, "account_id": id, "status": logging.RedactText(err.Error()), "updated": []string{}})
+			return
+		}
+		var changed []string
+		if s.Client != nil && s.Client.Session != nil {
+			changed, err = s.Client.Session.CommitCookieRotation(s.Store, id, cookies, updated)
+		} else {
+			changed, err = s.Store.CommitCookieRotation(id, cookies, updated)
+		}
+		if err != nil {
+			s.writeJSON(w, 200, map[string]any{"ok": false, "account_id": id, "status": logging.RedactText(err.Error()), "updated": []string{}})
+			return
+		}
+		s.writeJSON(w, 200, map[string]any{"ok": true, "account_id": id, "status": "ok", "updated": changed})
+	default:
+		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+	}
+}
+
+func (s *Server) editAccount(w http.ResponseWriter, id string, edit func(*accounts.Meta)) (accounts.Meta, bool) {
+	meta, err := s.Store.Edit(id, edit)
+	switch {
+	case errors.Is(err, accounts.ErrAccountNotFound):
+		s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
+	case err != nil:
+		s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
+	}
+	return meta, err == nil
+}
+
+func validPortString(port string) bool {
+	if port == "" {
+		return true
+	}
+	p, err := strconv.Atoi(port)
+	return err == nil && p > 0 && p <= 65535
+}
+
+func validProxy(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{"http://", "https://", "socks5://", "socks5h://", "sstp://"} {
+		if strings.HasPrefix(lower, prefix) {
+			u, err := url.Parse(s)
+			return err == nil && u.Hostname() != "" && validPortString(u.Port())
+		}
+	}
+	for _, prefix := range []string{"turn:", "turns:", "sstp:"} {
+		if strings.HasPrefix(lower, prefix) {
+			rest := strings.TrimPrefix(s[len(prefix):], "//")
+			u, err := url.Parse("http://" + rest)
+			return err == nil && u.Hostname() != "" && validPortString(u.Port())
+		}
+	}
+	// Bare host:port
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || host == "" || port == "" {
+		return false
+	}
+	return validPortString(port)
+}
+
+func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, rest string) {
+	parts := strings.SplitN(rest, "/", 2)
+	cookieID := parts[0]
+	if len(parts) != 2 || parts[1] != "members" {
+		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+		return
+	}
+	if r.Method == http.MethodGet {
+		members, rev := s.Store.CookieGroup(cookieID)
+		s.writeJSON(w, 200, map[string]any{"revision": rev, "members": members})
+		return
+	}
+	if r.Method == http.MethodDelete {
+		expected := strings.TrimSpace(r.URL.Query().Get("expected_revision"))
+		if expected == "" {
+			s.writeJSON(w, 400, map[string]any{"detail": "expected_revision is required"})
+			return
+		}
+		deleted, err := s.Store.DeleteCookieGroup(cookieID, expected)
+		if errors.Is(err, accounts.ErrCookieGroupChanged) {
+			s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
+			return
+		}
+		if err != nil {
+			s.writeJSON(w, 500, map[string]any{"detail": "删除分组账号失败"})
+			return
+		}
+		if deleted > 0 {
+			s.syncActiveSession()
+		}
+		s.writeJSON(w, 200, map[string]any{"deleted": deleted})
+		return
+	}
+	s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+}
+
+func (s *Server) importBundleLimit() int {
+	if limit := s.Settings.ImportBundleMaxBytes; limit > 0 {
+		return limit
+	}
+	return 8 << 20
+}
+
+func (s *Server) handleImportCookies(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Cookies   string `json:"cookies"`
+		Name      string `json:"name"`
+		Email     string `json:"email"`
+		AccountID string `json:"account_id"`
+		AuthUser  string `json:"auth_user"`
+		Tier      string `json:"tier"`
+		ProxyURL  string `json:"proxy_url"`
+	}
+	if err := decodeBodyLimit(r, &body, s.importBundleLimit()); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			s.writeJSON(w, 413, map[string]any{"detail": "请求体超过大小限制"})
+			return
+		}
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	proxy := strings.TrimSpace(body.ProxyURL)
+	if proxy == "" {
+		proxy = accounts.ExtractProxyFromText(body.Cookies)
+	}
+	if proxy != "" && !validProxy(proxy) {
+		s.writeJSON(w, 400, map[string]any{"detail": "代理地址无效"})
+		return
+	}
+	cookies, err := accounts.ParseRawCookies(body.Cookies)
+	if err != nil || len(cookies) == 0 {
+		s.writeJSON(w, 400, map[string]any{"detail": "未解析到有效 cookie"})
+		return
+	}
+	id := body.AccountID
+	if id == "" {
+		id = "acct_" + randomHex(6)
+	}
+	if !accounts.IsValidAccountID(id) {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid account id"})
+		return
+	}
+	if body.AuthUser == "" {
+		body.AuthUser = "0"
+	}
+	meta := accounts.Meta{
+		ID: id, Name: body.Name, CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
+		AuthUser: body.AuthUser, Tier: body.Tier, Enabled: true, Group: "default",
+	}
+	if meta.Tier == "" {
+		meta.Tier = "Free"
+	}
+	if body.Email != "" {
+		meta.Email = &body.Email
+	}
+	if proxy != "" {
+		meta.ProxyURL = &proxy
+	}
+	if err := s.Store.Create(meta, cookies); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+		return
+	}
+	s.syncActiveSession()
+	var proxyOut any
+	if proxy != "" {
+		if s.isAdminPasswordSession(r) {
+			proxyOut = proxy
+		} else {
+			proxyOut = logging.RedactText(proxy)
+		}
+	}
+	s.writeJSON(w, 200, map[string]any{
+		"account_id": id, "name": meta.Name, "cookie_count": len(cookies),
+		"auth_user": meta.AuthUser, "tier": meta.Tier, "proxy_url": proxyOut,
+	})
+}
+
+func (s *Server) handleProbeImport(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Cookies    string `json:"cookies"`
+		NamePrefix string `json:"name_prefix"`
+		ProxyURL   string `json:"proxy_url"`
+	}
+	if err := decodeBodyLimit(r, &body, s.importBundleLimit()); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			s.writeJSON(w, 413, map[string]any{"detail": "请求体超过大小限制"})
+			return
+		}
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	proxy := strings.TrimSpace(body.ProxyURL)
+	if proxy == "" {
+		proxy = accounts.ExtractProxyFromText(body.Cookies)
+	}
+	if proxy != "" && !validProxy(proxy) {
+		s.writeJSON(w, 400, map[string]any{"detail": "代理地址无效"})
+		return
+	}
+	cookies, err := accounts.ParseRawCookies(body.Cookies)
+	if err != nil || len(cookies) == 0 {
+		s.writeJSON(w, 400, map[string]any{"detail": "未探测到有效已登录 Google 账号"})
+		return
+	}
+	probeProxy := proxy
+	if probeProxy == "" {
+		probeProxy = s.globalProxyURL()
+	}
+	probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	probed := accounts.ProbeGoogleAccountsInfinite(probeCtx, cookies, probeProxy)
+	if len(probed) == 0 {
+		s.writeJSON(w, 400, map[string]any{"detail": "未探测到有效已登录 Google 账号"})
+		return
+	}
+	cookieGroup := "ck_" + randomHex(8)
+	prefix := strings.TrimSpace(body.NamePrefix)
+	imported := make([]any, 0, len(probed))
+	nowStr := time.Now().UTC().Format("2006-01-02 15:04:05")
+	nowEpoch := float64(time.Now().Unix())
+	for _, sub := range probed {
+		id := "acct_" + randomHex(6)
+		name := sub.Name
+		if name == "" {
+			if sub.Email != "" {
+				name = sub.Email
+			} else {
+				name = "Account u/" + sub.AuthUser
+			}
+		}
+		if prefix != "" {
+			name = prefix + " " + name
+		}
+		tier := sub.Tier
+		if tier == "" {
+			tier = "Free"
+		}
+		cid := cookieGroup
+		meta := accounts.Meta{
+			ID:            id,
+			Name:          name,
+			CreatedAt:     nowStr,
+			AuthUser:      sub.AuthUser,
+			CookieID:      &cid,
+			Tier:          tier,
+			TierCheckedAt: &nowEpoch,
+			Enabled:       true,
+			Group:         "default",
+		}
+		if sub.Email != "" {
+			email := sub.Email
+			meta.Email = &email
+		}
+		if proxy != "" {
+			p := proxy
+			meta.ProxyURL = &p
+		}
+		if err := s.Store.Create(meta, cookies); err != nil {
+			logging.Warning("accounts", "probe-import create failed for u/%s: %v", sub.AuthUser, err)
+			continue
+		}
+		imported = append(imported, accountResponse(meta, s.isAdminPasswordSession(r)))
+	}
+	if len(imported) == 0 {
+		s.writeJSON(w, 500, map[string]any{"detail": "探测到账号但保存失败"})
+		return
+	}
+	s.syncActiveSession()
+	s.writeJSON(w, 200, map[string]any{"imported_count": len(imported), "accounts": imported})
+}
+
+func (s *Server) allowedImportRoots() []string {
+	var roots []string
+	if envRoots := strings.TrimSpace(os.Getenv("AISTUDIO_IMPORT_ROOTS")); envRoots != "" {
+		for _, part := range strings.FieldsFunc(envRoots, func(r rune) bool {
+			return r == os.PathListSeparator || r == ','
+		}) {
+			if p := strings.TrimSpace(part); p != "" {
+				if abs, err := filepath.Abs(p); err == nil {
+					roots = append(roots, abs)
+				}
+			}
+		}
+	}
+	if s.Settings != nil && strings.TrimSpace(s.Settings.DataDir) != "" {
+		if abs, err := filepath.Abs(s.Settings.DataDir); err == nil {
+			roots = append(roots, abs)
+		}
+	}
+	return roots
+}
+
+func (s *Server) resolveAllowedImportPath(rawPath string) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", fmt.Errorf("empty path")
+	}
+	abs, err := filepath.Abs(filepath.Clean(rawPath))
+	if err != nil {
+		return "", err
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(filepath.Ext(realPath), ".json") {
+		return "", fmt.Errorf("only .json bundle files are allowed")
+	}
+	for _, root := range s.allowedImportRoots() {
+		realRoot := root
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			realRoot = resolved
+		}
+		rel, err := filepath.Rel(realRoot, realPath)
+		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return realPath, nil
+		}
+	}
+	return "", fmt.Errorf("path outside allowed import roots")
+}
+
+func parseBundleCookies(raw json.RawMessage) (map[string]string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, fmt.Errorf("empty cookies")
+	}
+	var asStr string
+	if json.Unmarshal(raw, &asStr) == nil {
+		return accounts.ParseRawCookies(asStr)
+	}
+	return accounts.ParseRawCookies(trimmed)
+}
+
+type bundleAccountItem struct {
+	ID       string          `json:"id"`
+	Name     string          `json:"name"`
+	Email    string          `json:"email"`
+	Cookies  json.RawMessage `json:"cookies"`
+	AuthUser string          `json:"auth_user"`
+	Tier     string          `json:"tier"`
+	ProxyURL string          `json:"proxy_url"`
+	Group    string          `json:"group"`
+	Notes    string          `json:"notes"`
+	Enabled  *bool           `json:"enabled"`
+	CookieID *string         `json:"cookie_id"`
+}
+
+func extractBundleAccounts(data []byte) ([]bundleAccountItem, error) {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty bundle")
+	}
+	// Shape 1: top-level array of account objects.
+	if strings.HasPrefix(trimmed, "[") {
+		var list []bundleAccountItem
+		if err := json.Unmarshal(data, &list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, err
+	}
+	// Shape 2 & 3: {"accounts": [...]} or {"accounts": {"id": {...}, ...}}.
+	if rawAccs, ok := obj["accounts"]; ok {
+		accTrim := strings.TrimSpace(string(rawAccs))
+		if strings.HasPrefix(accTrim, "[") {
+			var list []bundleAccountItem
+			if err := json.Unmarshal(rawAccs, &list); err != nil {
+				return nil, err
+			}
+			return list, nil
+		}
+		if strings.HasPrefix(accTrim, "{") {
+			var m map[string]bundleAccountItem
+			if err := json.Unmarshal(rawAccs, &m); err != nil {
+				return nil, err
+			}
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			out := make([]bundleAccountItem, 0, len(keys))
+			for _, k := range keys {
+				item := m[k]
+				if strings.TrimSpace(item.ID) == "" && accounts.IsValidAccountID(k) {
+					item.ID = k
+				}
+				out = append(out, item)
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("invalid accounts field")
+	}
+	// Shape 4: single account object with top-level "cookies".
+	if _, hasCookies := obj["cookies"]; hasCookies {
+		var single bundleAccountItem
+		if err := json.Unmarshal(data, &single); err != nil {
+			return nil, err
+		}
+		return []bundleAccountItem{single}, nil
+	}
+	// Shape 5: top-level map of account objects keyed by ID/name.
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []bundleAccountItem
+	for _, k := range keys {
+		rawVal := strings.TrimSpace(string(obj[k]))
+		if !strings.HasPrefix(rawVal, "{") {
+			continue
+		}
+		var item bundleAccountItem
+		if err := json.Unmarshal(obj[k], &item); err != nil {
+			continue
+		}
+		if len(item.Cookies) == 0 {
+			continue
+		}
+		if strings.TrimSpace(item.ID) == "" && accounts.IsValidAccountID(k) {
+			item.ID = k
+		}
+		if strings.TrimSpace(item.Name) == "" {
+			item.Name = k
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		FilePath string          `json:"file_path"`
+		Content  string          `json:"content"`
+		Accounts json.RawMessage `json:"accounts"`
+	}
+	if err := decodeBodyLimit(r, &body, s.importBundleLimit()); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			s.writeJSON(w, 413, map[string]any{"detail": "导入文件过大，超过大小限制"})
+			return
+		}
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	var items []bundleAccountItem
+	if rawAccs := strings.TrimSpace(string(body.Accounts)); rawAccs != "" && rawAccs != "null" {
+		wrapped, _ := json.Marshal(map[string]json.RawMessage{"accounts": body.Accounts})
+		parsed, err := extractBundleAccounts(wrapped)
+		if err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "账号条目的 Cookie JSON 格式无效"})
+			return
+		}
+		items = parsed
+	}
+	if len(items) == 0 && strings.TrimSpace(body.Content) != "" {
+		parsed, err := extractBundleAccounts([]byte(body.Content))
+		if err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "账号条目的 Cookie JSON 格式无效"})
+			return
+		}
+		items = parsed
+	}
+	if len(items) == 0 && strings.TrimSpace(body.FilePath) != "" {
+		safePath, err := s.resolveAllowedImportPath(body.FilePath)
+		if err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "文件路径不在允许的导入目录内（仅允许 data 目录或 AISTUDIO_IMPORT_ROOTS 下的 .json 文件）"})
+			return
+		}
+		data, err := readFileLimited(safePath, s.importBundleLimit())
+		if err != nil {
+			if errors.Is(err, ErrBodyTooLarge) {
+				s.writeJSON(w, 413, map[string]any{"detail": "导入文件过大，超过大小限制"})
+				return
+			}
+			s.writeJSON(w, 400, map[string]any{"detail": "读取或解析导入文件失败"})
+			return
+		}
+		parsed, err := extractBundleAccounts(data)
+		if err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "文件不存在或不是有效 JSON 文件"})
+			return
+		}
+		items = parsed
+	}
+	if len(items) == 0 {
+		s.writeJSON(w, 400, map[string]any{"detail": "未解析到任何包含有效 cookies 的账号条目"})
+		return
+	}
+	revealProxy := s.isAdminPasswordSession(r)
+	imported := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		cookies, err := parseBundleCookies(item.Cookies)
+		if err != nil || len(cookies) == 0 {
+			continue
+		}
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			id = "acct_" + randomHex(6)
+		}
+		if !accounts.IsValidAccountID(id) {
+			continue
+		}
+		authUser := strings.TrimSpace(item.AuthUser)
+		if authUser == "" {
+			authUser = "0"
+		}
+		group := strings.TrimSpace(item.Group)
+		if group == "" {
+			group = "default"
+		}
+		enabled := true
+		if item.Enabled != nil {
+			enabled = *item.Enabled
+		}
+		meta := accounts.Meta{
+			ID:        id,
+			Name:      item.Name,
+			CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
+			AuthUser:  authUser,
+			Tier:      item.Tier,
+			Enabled:   enabled,
+			Group:     group,
+			Notes:     item.Notes,
+		}
+		if meta.Tier == "" {
+			meta.Tier = "Free"
+		}
+		if item.CookieID != nil && strings.TrimSpace(*item.CookieID) != "" {
+			cid := strings.TrimSpace(*item.CookieID)
+			meta.CookieID = &cid
+		}
+		if item.Email != "" {
+			email := item.Email
+			meta.Email = &email
+		}
+		if p := strings.TrimSpace(item.ProxyURL); p != "" && validProxy(p) {
+			meta.ProxyURL = &p
+		}
+		if err := s.Store.Create(meta, cookies); err != nil {
+			logging.Warning("accounts", "import bundle failed for %s: %v", id, err)
+			continue
+		}
+		imported = append(imported, accountResponse(meta, revealProxy))
+	}
+	if len(imported) == 0 {
+		s.writeJSON(w, 400, map[string]any{"detail": "未成功导入任何包含有效 cookies 的账号条目"})
+		return
+	}
+	s.syncActiveSession()
+	s.writeJSON(w, 200, map[string]any{"imported_count": len(imported), "accounts": imported})
+}
+
+func readFileLimited(path string, limit int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	if limit <= 0 {
+		limit = 8 << 20
+	}
+	if info.Size() > int64(limit) {
+		return nil, ErrBodyTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, ErrBodyTooLarge
+	}
+	return data, nil
+}

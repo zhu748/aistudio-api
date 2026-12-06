@@ -1,0 +1,829 @@
+// Package history implements the SQLite request metadata journal with bounded
+// retention and parameterized queries (a port of the Python
+// infrastructure/request_history module).
+package history
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	// Pure-Go SQLite driver (no cgo).
+	_ "modernc.org/sqlite"
+
+	"aistudioapi/internal/logging"
+)
+
+// Attempt records one upstream delivery attempt.
+type Attempt struct {
+	ErrorCode  int    `json:"error_code,omitempty"`
+	AccountID  string `json:"account_id,omitempty"`
+	Proxy      string `json:"proxy,omitempty"`
+	StatusCode int    `json:"status_code"`
+	ElapsedMs  int64  `json:"elapsed_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+// Event records one stage transition during a request lifecycle.
+type Event struct {
+	Stage     string `json:"stage"`
+	Message   string `json:"message"`
+	ElapsedMs int64  `json:"elapsed_ms"`
+	AccountID string `json:"account_id,omitempty"`
+}
+
+// Record is one request history entry matching the frontend RequestRecord schema.
+type Record struct {
+	RequestID           string          `json:"request_id"`
+	StartedAt           float64         `json:"started_at"`
+	FinishedAt          *float64        `json:"finished_at,omitempty"`
+	Method              string          `json:"method"`
+	Path                string          `json:"path"`
+	Model               string          `json:"model"`
+	RequestedModel      string          `json:"requested_model,omitempty"`
+	AccountID           string          `json:"account_id"`
+	AccountName         string          `json:"account_name,omitempty"`
+	KeyID               string          `json:"key_id"`
+	Proxy               string          `json:"proxy"`
+	Signer              string          `json:"signer"`
+	Result              string          `json:"result"`
+	Error               string          `json:"error"`
+	Stage               string          `json:"stage,omitempty"`
+	StatusCode          int             `json:"status_code"`
+	Protocol            string          `json:"protocol"`
+	ElapsedMs           int64           `json:"elapsed_ms"`
+	Payload             json.RawMessage `json:"payload,omitempty"`
+	ClientBody          string          `json:"client_body,omitempty"`
+	ClientHeaders       [][2]string     `json:"client_headers,omitempty"`
+	ClientBodyBytes     int             `json:"client_body_bytes,omitempty"`
+	ClientBodyTruncated bool            `json:"client_body_truncated,omitempty"`
+	IsStream            bool            `json:"is_stream"`
+	// FirstByteMs is the time to the first delivered response byte.
+	FirstByteMs *float64 `json:"first_byte_ms,omitempty"`
+	// DeliveryState tracks client delivery outcome (e.g., delivered, broken).
+	DeliveryState string `json:"delivery_state,omitempty"`
+	// Usage carries the final token accounting (may be nil).
+	Usage map[string]any `json:"usage,omitempty"`
+	// FinishReason mirrors the upstream terminal reason.
+	FinishReason string `json:"finish_reason"`
+	// Attempts records each upstream attempt in chronological order.
+	Attempts []Attempt `json:"attempts"`
+	// Events records stage transitions for the request timeline.
+	Events []Event `json:"events,omitempty"`
+	// RequestParameters / EffectiveParameters record requested vs resolved settings.
+	RequestParameters   map[string]any `json:"request_parameters,omitempty"`
+	EffectiveParameters map[string]any `json:"effective_parameters,omitempty"`
+	// ThoughtSignature carries the redaction-safe signature trace.
+	ThoughtSignature map[string]any `json:"thought_signature,omitempty"`
+}
+
+// Summary converts a Record into the compact RequestSummary map expected by the UI.
+func (r Record) Summary() map[string]any {
+	var totalTokens any
+	if r.Usage != nil {
+		if t, ok := r.Usage["total_tokens"]; ok && t != nil {
+			totalTokens = t
+		}
+	}
+	attemptCount := len(r.Attempts)
+	if attemptCount == 0 && r.Result != "running" {
+		attemptCount = 1
+	}
+	var reqModel any
+	if r.RequestedModel != "" {
+		reqModel = r.RequestedModel
+	}
+	var proto any
+	if r.Protocol != "" {
+		proto = r.Protocol
+	}
+	var accName any
+	if r.AccountName != "" {
+		accName = r.AccountName
+	}
+	var stage any
+	if r.Stage != "" {
+		stage = r.Stage
+	}
+	var elapsed any = r.ElapsedMs
+	if r.Result == "running" {
+		elapsed = nil
+	}
+	return map[string]any{
+		"request_id":      r.RequestID,
+		"started_at":      r.StartedAt,
+		"model":           r.Model,
+		"requested_model": reqModel,
+		"protocol":        proto,
+		"account_id":      r.AccountID,
+		"account_name":    accName,
+		"key_id":          r.KeyID,
+		"result":          r.Result,
+		"stage":           stage,
+		"status_code":     r.StatusCode,
+		"is_stream":       r.IsStream,
+		"elapsed_ms":      elapsed,
+		"first_byte_ms":   r.FirstByteMs,
+		"attempt_count":   attemptCount,
+		"total_tokens":    totalTokens,
+	}
+}
+
+const requestsSchema = `CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, started_at REAL NOT NULL,
+	model TEXT NOT NULL, account_id TEXT NOT NULL, key_id TEXT NOT NULL, result TEXT NOT NULL,
+	status_code INTEGER NOT NULL, payload TEXT NOT NULL)`
+
+// Store is the SQLite-backed request history.
+type Store struct {
+	mu      sync.RWMutex
+	path    string
+	db      *sql.DB
+	active  map[string]Record
+	maxRows int
+	days    int
+	enabled bool
+
+	lastCleanup  time.Time
+	metricsRev   int
+	metricsCache map[metricsCacheKey]metricsCacheEntry
+}
+
+type metricsCacheKey struct {
+	since, until  float64
+	lookbackHours int
+	model         string
+	accountID     string
+}
+
+type metricsCacheEntry struct {
+	revision int
+	expires  time.Time
+	value    map[string]any
+}
+
+func sqliteDSN(path string) string {
+	abs := path
+	if resolved, err := filepath.Abs(path); err == nil {
+		abs = resolved
+	}
+	slash := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(ON)",
+	}
+	return u.String()
+}
+
+// New opens (or creates) the history database.
+func New(path string, enabled bool, days, maxRows int) *Store {
+	s := &Store{
+		path: path, active: map[string]Record{}, maxRows: maxRows, days: days,
+		enabled: enabled, metricsCache: map[metricsCacheKey]metricsCacheEntry{},
+	}
+	if !enabled {
+		return s
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		logging.Warning("history", "创建历史记录目录失败，已降级禁用持久化: %v", err)
+		s.enabled = false
+		return s
+	}
+	if err := prepareHistoryFile(path); err != nil {
+		logging.Warning("history", "无法保护请求历史数据库，已禁用持久化: %v", err)
+		s.enabled = false
+		return s
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		logging.Warning("history", "打开历史记录数据库失败，已降级禁用持久化: %v", err)
+		s.enabled = false
+		return s
+	}
+	db.SetMaxOpenConns(4)
+	if err := s.initSchema(db); err != nil {
+		logging.Warning("history", "初始化历史记录表结构失败，已降级禁用持久化: %v", err)
+		_ = db.Close()
+		s.enabled = false
+		return s
+	}
+	s.db = db
+	if err := s.RecoverInterrupted(); err != nil {
+		logging.Warning("history", "恢复上次未完成的请求记录失败: %v", err)
+	}
+	if err := s.cleanupLocked(); err != nil {
+		logging.Warning("history", "启动时清理请求历史失败: %v", err)
+	}
+	return s
+}
+
+func prepareHistoryFile(path string) error {
+	// Prepare the file before SQLite creates WAL and SHM companions using its mode.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Chmod(0o600), f.Close())
+}
+
+func (s *Store) initSchema(db *sql.DB) error {
+	if _, err := db.Exec(requestsSchema); err != nil {
+		return err
+	}
+	for _, column := range []string{"started_at", "model", "account_id", "key_id", "result"} {
+		if _, err := db.Exec("CREATE INDEX IF NOT EXISTS requests_" + column + " ON requests(" + column + ")"); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec("CREATE INDEX IF NOT EXISTS requests_finished_order ON requests(started_at DESC, request_id DESC) WHERE result != 'running'")
+	return err
+}
+
+// Close releases the database handles.
+func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		_ = s.db.Close()
+		s.db = nil
+	}
+}
+
+func (s *Store) payload(r Record) string {
+	if r.Attempts == nil {
+		r.Attempts = []Attempt{}
+	}
+	if r.Usage == nil {
+		r.Usage = map[string]any{}
+	}
+	// Never allow invalid JSON in RawMessage to break serialization of the whole Record.
+	if len(r.Payload) > 0 && !json.Valid(r.Payload) {
+		r.Payload = nil
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
+}
+
+func (s *Store) insert(r Record) error {
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(
+		"INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		r.RequestID, r.StartedAt, r.Model, r.AccountID, r.KeyID, r.Result,
+		r.StatusCode, s.payload(r),
+	)
+	return err
+}
+
+func (s *Store) cleanupLocked() error {
+	if s.db == nil {
+		return nil
+	}
+	now := time.Now()
+	if now.Sub(s.lastCleanup) <= 60*time.Second {
+		return nil
+	}
+	s.lastCleanup = now
+	cutoff := float64(now.Unix()) - float64(s.days)*86400
+	if _, err := s.db.Exec("DELETE FROM requests WHERE result != 'running' AND started_at < ?", cutoff); err != nil {
+		return err
+	}
+	if s.maxRows <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(
+		"DELETE FROM requests WHERE request_id IN (SELECT request_id FROM requests WHERE result != 'running' ORDER BY started_at DESC, request_id DESC LIMIT -1 OFFSET ?)",
+		s.maxRows,
+	)
+	return err
+}
+
+// Begin records a running request.
+func (s *Store) Begin(r Record) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.Attempts == nil {
+		r.Attempts = []Attempt{}
+	}
+	if r.Usage == nil {
+		r.Usage = map[string]any{}
+	}
+	s.active[r.RequestID] = r
+	if s.enabled {
+		_ = s.insert(r)
+	}
+}
+
+// Finish records the final result.
+func (s *Store) Finish(r Record) {
+	s.mu.Lock()
+	delete(s.active, r.RequestID)
+	if !s.enabled {
+		s.mu.Unlock()
+		return
+	}
+	if r.Attempts == nil {
+		r.Attempts = []Attempt{}
+	}
+	if r.Usage == nil {
+		r.Usage = map[string]any{}
+	}
+	insertErr := s.insert(r)
+	cleanupErr := s.cleanupLocked()
+	s.metricsRev++
+	s.mu.Unlock()
+	if insertErr != nil {
+		logging.Warning("history", "保存已完成的请求历史失败: %v", insertErr)
+	}
+	if cleanupErr != nil {
+		logging.Warning("history", "清理请求历史失败: %v", cleanupErr)
+	}
+}
+
+// UpdateDelivery refreshes an existing logical run's delivery receipt.
+func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs *float64, state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return
+	}
+	_, _ = s.db.Exec(
+		"UPDATE requests SET result = ?, status_code = ?, payload = json_set(payload, '$.result', ?, '$.status_code', ?, '$.first_byte_ms', json(?), '$.delivery_state', ?) WHERE request_id = ? AND json_valid(payload)",
+		result, status, result, status, firstByteJSON(firstByteMs), state, requestID,
+	)
+	s.metricsRev++
+}
+
+// MarkDelivered records a completed replay while retaining the generation result.
+func (s *Store) MarkDelivered(requestID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		_, _ = s.db.Exec("UPDATE requests SET payload = json_set(payload, '$.delivery_state', 'delivered') WHERE request_id = ? AND json_valid(payload)", requestID)
+	}
+}
+
+func firstByteJSON(v *float64) string {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return "null"
+	}
+	return fmt.Sprintf("%g", *v)
+}
+
+// Active returns running requests.
+func (s *Store) Active() []Record {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Record, 0, len(s.active))
+	for _, r := range s.active {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
+	return out
+}
+
+// QueryFilters selects finished requests for listings and downloads.
+type QueryFilters struct {
+	Model, AccountID, KeyID, Result, Search, Protocol string
+	Retried                                           *bool
+	MinElapsed                                        int64
+	Since, Until                                      float64
+}
+
+// ExportResult describes the number of rows in the download and matching snapshot.
+type ExportResult struct {
+	Count     int
+	Total     int
+	Truncated bool
+}
+
+// Export writes a bounded JSON download from one SQLite read snapshot. Its
+// destination should be prepared before sending HTTP headers.
+func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, itemsOnly bool, maxBytes int) (ExportResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ExportResult{}, err
+	}
+	const maxExportRows = 5000
+	prefix := "["
+	if !itemsOnly {
+		prefix = `{"items":[`
+	}
+	result := ExportResult{}
+	if maxBytes <= 0 {
+		maxBytes = 64 << 20
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	used, err := io.WriteString(dst, prefix)
+	if err != nil {
+		return result, err
+	}
+	if db != nil {
+		where, params := opts.conditions()
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return result, err
+		}
+		defer tx.Rollback()
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE "+where, params...).Scan(&result.Total); err != nil {
+			return result, err
+		}
+		// SQLite returns a NULL placeholder when one row exceeds the whole
+		// download budget so it never copies that payload into the Go heap.
+		args := append([]any{maxBytes}, params...)
+		rows, err := tx.QueryContext(ctx, "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload END FROM requests WHERE "+
+			where+" ORDER BY started_at DESC, request_id DESC LIMIT ?", append(args, maxExportRows)...)
+		if err != nil {
+			return result, err
+		}
+		defer rows.Close()
+		tailSize := len(exportSuffix(itemsOnly, result)) // false occupies the most bytes
+		for rows.Next() {
+			var payload sql.NullString
+			if err := rows.Scan(&payload); err != nil {
+				return result, err
+			}
+			if !payload.Valid {
+				break
+			}
+			if !json.Valid([]byte(payload.String)) {
+				continue
+			}
+			separatorSize := 0
+			if result.Count > 0 {
+				separatorSize = 1
+			}
+			if used+len(payload.String)+tailSize+separatorSize > maxBytes {
+				break
+			}
+			if result.Count > 0 {
+				if _, err := io.WriteString(dst, ","); err != nil {
+					return result, err
+				}
+				used++
+			}
+			n, err := io.WriteString(dst, payload.String)
+			if err != nil {
+				return result, err
+			}
+			used += n
+			result.Count++
+		}
+		if err := rows.Err(); err != nil {
+			return result, err
+		}
+		result.Truncated = result.Count < result.Total
+	}
+	suffix := exportSuffix(itemsOnly, result)
+	if used+len(suffix) > maxBytes {
+		return result, fmt.Errorf("history export limit is too small for the JSON envelope")
+	}
+	_, err = io.WriteString(dst, suffix)
+	return result, err
+}
+
+func exportSuffix(itemsOnly bool, result ExportResult) string {
+	if itemsOnly {
+		return "]\n"
+	}
+	return fmt.Sprintf("],\"total\":%d,\"truncated\":%t}\n", result.Total, result.Truncated)
+}
+
+func (f QueryFilters) conditions() (string, []any) {
+	clauses := []string{"result != 'running'"}
+	var params []any
+	for _, column := range []struct {
+		name, value string
+	}{
+		{"model", f.Model}, {"account_id", f.AccountID}, {"key_id", f.KeyID},
+	} {
+		if column.value == "" {
+			continue
+		}
+		if column.value == "__unknown__" || column.value == "__unassigned__" || column.value == "__anonymous__" {
+			clauses = append(clauses, column.name+" = ''")
+			continue
+		}
+		if column.name == "model" {
+			clean := strings.TrimPrefix(column.value, "models/")
+			clauses = append(clauses, "("+column.name+" = ? OR "+column.name+" = ?)")
+			params = append(params, clean, "models/"+clean)
+		} else {
+			clauses = append(clauses, column.name+" = ?")
+			params = append(params, column.value)
+		}
+	}
+	if f.Result != "" {
+		if f.Result == "failed" {
+			clauses = append(clauses, "result != 'success'")
+		} else {
+			clauses = append(clauses, "result = ?")
+			params = append(params, f.Result)
+		}
+	}
+	if f.Since > 0 {
+		clauses = append(clauses, "started_at >= ?")
+		params = append(params, f.Since)
+	}
+	if f.Until > 0 {
+		clauses = append(clauses, "started_at <= ?")
+		params = append(params, f.Until)
+	}
+	if f.Search != "" {
+		term := "%"
+		like := "LIKE ?"
+		if strings.ContainsAny(f.Search, "%_") {
+			term = "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(f.Search) + "%"
+			like = "LIKE ? ESCAPE '!'"
+		} else {
+			term = "%" + f.Search + "%"
+		}
+		clauses = append(clauses, "(request_id "+like+" OR model "+like+" OR account_id "+like+" OR (json_valid(payload) AND json_extract(payload, '$.account_name') "+like+") OR key_id "+like+")")
+		for i := 0; i < 5; i++ {
+			params = append(params, term)
+		}
+	}
+	if f.Protocol != "" {
+		clauses = append(clauses, "(json_valid(payload) AND json_extract(payload, '$.protocol') = ?)")
+		params = append(params, f.Protocol)
+	}
+	if f.Retried != nil {
+		if *f.Retried {
+			clauses = append(clauses, "(json_valid(payload) AND COALESCE(json_array_length(payload, '$.attempts'), 0) > 1)")
+		} else {
+			clauses = append(clauses, "(NOT json_valid(payload) OR COALESCE(json_array_length(payload, '$.attempts'), 0) <= 1)")
+		}
+	}
+	if f.MinElapsed > 0 {
+		clauses = append(clauses, "(json_valid(payload) AND json_extract(payload, '$.elapsed_ms') >= ?)")
+		params = append(params, f.MinElapsed)
+	}
+	return strings.Join(clauses, " AND "), params
+}
+
+func decodeRecord(payload string) (Record, bool) {
+	var record Record
+	if json.Unmarshal([]byte(payload), &record) != nil {
+		return Record{}, false
+	}
+	if record.Attempts == nil {
+		record.Attempts = []Attempt{}
+	}
+	if record.Usage == nil {
+		record.Usage = map[string]any{}
+	}
+	return record, true
+}
+
+// Query filters history with pagination.
+func (s *Store) Query(page, pageSize int, model, accountID, keyID, result, search, protocol string, retried *bool, minElapsed int64) ([]Record, int) {
+	return s.QueryRange(page, pageSize, model, accountID, keyID, result, search, protocol, retried, minElapsed, 0, 0)
+}
+
+// QueryRange filters history with pagination and optional time window.
+func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, search, protocol string, retried *bool, minElapsed int64, since, until float64) ([]Record, int) {
+	filters := QueryFilters{
+		Model: model, AccountID: accountID, KeyID: keyID, Result: result,
+		Search: search, Protocol: protocol, Retried: retried, MinElapsed: minElapsed,
+		Since: since, Until: until,
+	}
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	rows, total, _ := s.QueryPage(context.Background(), page, pageSize, filters)
+	return rows, total
+}
+
+// QueryPage reads full records and the matching total from the same SQLite snapshot.
+func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]Record, int, error) {
+	return queryPage(ctx, s, page, pageSize, filters, "SELECT payload FROM requests WHERE ", decodeRecord)
+}
+
+// QuerySummaries reads a narrow projection from the page selected by SQLite.
+// The pagination count and items come from the same read transaction.
+func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
+	const projection = `SELECT json_object(
+		'request_id', request_id, 'started_at', started_at, 'model', model,
+		'requested_model', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.requested_model'), '') END,
+		'protocol', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.protocol'), '') END,
+		'account_id', account_id, 'account_name', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.account_name'), '') END,
+		'key_id', key_id, 'result', result, 'stage', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.stage'), '') END,
+		'status_code', status_code,
+		'is_stream', json(CASE WHEN json_valid(payload) AND json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
+		'elapsed_ms', COALESCE(CASE WHEN json_valid(payload) THEN json_extract(payload, '$.elapsed_ms') END, 0),
+		'first_byte_ms', CASE WHEN json_valid(payload) THEN json_extract(payload, '$.first_byte_ms') END,
+		'attempt_count', MAX(1, COALESCE(CASE WHEN json_valid(payload) THEN json_array_length(payload, '$.attempts') END, 0)),
+		'total_tokens', CASE WHEN json_valid(payload) THEN json_extract(payload, '$.usage.total_tokens') END)
+		FROM requests WHERE `
+	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection, func(payload string) (json.RawMessage, bool) {
+		return json.RawMessage(payload), true
+	})
+}
+
+func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, projection string, decode func(string) (T, bool)) ([]T, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	items := []T{}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return items, 0, nil
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	where, args := filters.conditions()
+	var total int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	pageSize = max(1, pageSize)
+	pageIndex := max(page, 1) - 1
+	if total == 0 || pageIndex > (total-1)/pageSize {
+		return items, total, nil
+	}
+	offset := pageIndex * pageSize
+	rows, err := tx.QueryContext(ctx, projection+where+" ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?", append(args, pageSize, offset)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return nil, 0, err
+		}
+		if item, ok := decode(payload); ok {
+			items = append(items, item)
+		}
+	}
+	return items, total, rows.Err()
+}
+
+// Get returns one stored record by request id.
+func (s *Store) Get(requestID string) (Record, bool) {
+	record, found, _ := s.GetContext(context.Background(), requestID)
+	return record, found
+}
+
+// GetContext reads a running or persisted record, distinguishing absence from
+// a database or decoding error.
+func (s *Store) GetContext(ctx context.Context, requestID string) (Record, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, false, err
+	}
+	s.mu.RLock()
+	active, found := s.active[requestID]
+	db := s.db
+	s.mu.RUnlock()
+	if found {
+		return active, true, nil
+	}
+	if db == nil {
+		return Record{}, false, nil
+	}
+	row := db.QueryRowContext(ctx, "SELECT payload FROM requests WHERE request_id = ?", requestID)
+	var payload string
+	if err := row.Scan(&payload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Record{}, false, nil
+		}
+		return Record{}, false, err
+	}
+	record, ok := decodeRecord(payload)
+	if !ok {
+		return Record{}, false, errors.New("invalid request history payload")
+	}
+	return record, true, nil
+}
+
+// Clear removes all finished history.
+func (s *Store) Clear() int {
+	removed, _ := s.ClearContext(context.Background())
+	return removed
+}
+
+// ClearContext removes finished history and reports the number of rows deleted.
+func (s *Store) ClearContext(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, nil
+	}
+	result, err := s.db.ExecContext(ctx, "DELETE FROM requests WHERE result != 'running'")
+	if err != nil {
+		return 0, err
+	}
+	s.metricsRev++
+	count, err := result.RowsAffected()
+	return int(count), err
+}
+
+// Options returns filter options.
+func (s *Store) Options() map[string]any {
+	options, _ := s.OptionsContext(context.Background())
+	return options
+}
+
+// OptionsContext reads all distinct filter values from the same SQL snapshot.
+func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
+	s.mu.RLock()
+	db := s.db
+	out := map[string]any{
+		"models": []string{}, "keys": []string{}, "accounts": []string{},
+		"history_days": s.days, "enabled": s.enabled,
+	}
+	s.mu.RUnlock()
+	if err := ctx.Err(); err != nil || db == nil {
+		return out, err
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT 'models', model FROM requests WHERE model != ''
+		UNION ALL SELECT DISTINCT 'keys', key_id FROM requests WHERE key_id != ''
+		UNION ALL SELECT DISTINCT 'accounts', account_id FROM requests WHERE account_id != ''
+	`)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	values := map[string][]string{"models": {}, "keys": {}, "accounts": {}}
+	for rows.Next() {
+		var field, value string
+		if err := rows.Scan(&field, &value); err != nil {
+			return out, err
+		}
+		if field == "models" {
+			value = strings.TrimPrefix(value, "models/")
+			if value == "" {
+				continue
+			}
+		}
+		values[field] = append(values[field], value)
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	for field, items := range values {
+		slices.Sort(items)
+		out[field] = slices.Compact(items)
+	}
+	return out, nil
+}
+
+// RecoverInterrupted marks stale running rows as interrupted and expires
+// un-delivered replay rows whose in-memory journal was lost on restart.
+func (s *Store) RecoverInterrupted() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		"UPDATE requests SET result = 'interrupted', status_code = 0, payload = CASE WHEN json_valid(payload) THEN json_set(payload, '$.result', 'interrupted', '$.stage', 'finished', '$.error', '服务重启前调用未完成', '$.status_code', 0, '$.elapsed_ms', NULL, '$.first_byte_ms', NULL) ELSE payload END WHERE result = 'running'",
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		"UPDATE requests SET result = CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END, payload = json_set(payload, '$.result', CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END, '$.delivery_state', 'expired') WHERE json_valid(payload) AND json_extract(payload, '$.delivery_state') = 'awaiting_delivery'",
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.active = map[string]Record{}
+	s.metricsRev++
+	return nil
+}

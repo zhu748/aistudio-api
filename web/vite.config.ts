@@ -1,0 +1,53 @@
+import { fileURLToPath, URL } from 'node:url'
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
+import tailwindcss from '@tailwindcss/vite'
+import path from 'node:path'
+
+export default defineConfig({
+  plugins: [vue(), tailwindcss()],
+  resolve: {
+    alias: {
+      '@': fileURLToPath(new URL('./src', import.meta.url)),
+    },
+  },
+  server: {
+    port: 3000,
+    proxy: {
+      '/api': 'http://localhost:8080',
+      '/auth': 'http://localhost:8080',
+      '/stats': 'http://localhost:8080',
+      '/accounts': {
+        target: 'http://localhost:8080',
+        bypass(req) {
+          // Let browser HTML navigation fall back to Vite SPA instead of proxying /accounts to backend
+          if (req.headers.accept?.includes('text/html')) {
+            return req.url
+          }
+        },
+      },
+      '/rotation': 'http://localhost:8080',
+      '/config': 'http://localhost:8080',
+      '/api-keys': 'http://localhost:8080',
+      '/health': 'http://localhost:8080',
+      '/v1': 'http://localhost:8080',
+      '/v1beta': 'http://localhost:8080',
+    },
+  },
+  build: {
+    outDir: path.resolve(__dirname, '../static'),
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash].[ext]',
+        manualChunks: {
+          'vendor-vue': ['vue', 'vue-router', 'pinia'],
+          'vendor-icons': ['lucide-vue-next'],
+          'vendor-yaml': ['yaml'],
+        },
+      },
+    },
+  },
+})

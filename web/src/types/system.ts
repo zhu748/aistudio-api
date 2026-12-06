@@ -1,0 +1,186 @@
+export interface ConfigYamlSource {
+  yaml_content: string
+  yaml_revision: string | null
+}
+export interface ReconnectConfig {
+  disconnect_grace_seconds: number
+  source: 'default' | 'yaml' | 'env' | 'invalid'
+  base_revision: string | null
+}
+export interface SystemConfig extends ConfigYamlSource {
+  port: number
+  proof_server_url?: string
+  proxy_configured: boolean
+  auth_enabled: boolean
+  log_level?: string
+  dump_requests?: boolean
+  debug_env_active?: boolean
+  dump_to_file?: boolean
+  dump_dir?: string
+  upstream_snapshot_keep?: number
+}
+export interface UpdateLoggingConfigRequest {
+  level?: string
+  dump_requests?: boolean
+  dump_to_file?: boolean
+  dump_dir?: string
+  upstream_snapshot_keep?: number
+}
+export interface UpdateLoggingConfigResponse {
+  ok: boolean
+  log_level: string
+  dump_requests: boolean
+  debug_env_active: boolean
+  dump_to_file: boolean
+  dump_dir: string
+  upstream_snapshot_keep: number
+}
+
+export interface HealthCheckResponse {
+  status: string
+}
+export interface ApiKeyItem {
+  /** 稳定短标识（SHA-256 前 12 位）：编辑/删除用它而非明文密钥。 */
+  id?: string
+  name: string
+  key: string
+  created_at?: string | null
+  /** config = 面板创建（可改可删）；env = 环境变量注入（只读）。 */
+  source?: 'config' | 'env'
+  /** true 表示 key 字段是脱敏串（未配置管理密码的回退会话）。 */
+  masked?: boolean
+}
+
+export interface CreateApiKeyRequest {
+  name?: string
+  key?: string
+}
+
+export interface UpdateApiKeyRequest {
+  name: string
+}
+
+export interface AvailableModelItem {
+  id: string
+  displayName: string
+}
+
+export interface ThoughtSignatureLogMeta {
+  direction: 'outbound' | 'inbound'
+  protocol: string
+  status: 'ok' | 'fallback' | 'warn' | 'partial' | 'dropped'
+  attempt?: number
+  // Outbound fields
+  client_model_turns?: number
+  client_fc_total?: number
+  client_fc_signed?: number
+  client_fc_missing?: number
+  client_fc_unsigned_lead?: number
+  client_thought_signed?: number
+  client_tail_signed?: number
+  client_dropped?: number
+  client_sources?: string[]
+  warm_hits?: number
+  cold_hits?: number
+  skip_fills?: number
+  conflicts?: number
+  misses?: number
+  continuation_reused?: boolean
+  continuation_sent?: boolean
+  upstream_real?: number
+  upstream_skip?: number
+  upstream_fc_unsigned?: number
+  /** Model turns whose first functionCall went upstream bare (the real 400 risk). */
+  upstream_fc_unsigned_lead?: number
+  // Inbound fields
+  upstream_total?: number
+  by_carrier?: Record<string, number>
+  cached_warm?: boolean
+  cached_cold?: boolean
+  cache_status?: string
+  cache_note?: string
+  client_total?: number
+  client_carriers?: string[]
+  drop_reasons?: string[]
+  fingerprints?: string[]
+}
+
+export interface LogEntry {
+  category?: 'model' | 'system'
+  model?: string
+  account_id?: string
+  stage?: string
+  request_id?: string
+  sig_meta?: ThoughtSignatureLogMeta
+  ts: string
+  ts_ms: number
+  level: string
+  name: string
+  message: string
+}
+
+export interface LogsResponse {
+  ok: boolean
+  count: number
+  total: number
+  capacity: number
+  logs: LogEntry[]
+}
+
+export interface AntiTruncationConfig {
+  yaml_revision: string | null
+  enabled: boolean
+  tool_name: string
+  variants: {
+    enabled: boolean
+    models: string[]
+  }
+  available_models: AvailableModelItem[]
+}
+
+export interface UpdateAntiTruncationConfigRequest {
+  base_revision: string
+  enabled?: boolean
+  tool_name?: string
+  variants_enabled?: boolean
+  models?: string[]
+}
+
+/** 思考强度面板：设置值的来源（模型级显式 / 模型档案 / 模型默认）。 */
+export type ThinkingLevelSource = 'model' | 'profile' | 'default'
+
+/** 思考强度面板中的单个模型条目（目录元数据 × 当前设置）。 */
+export interface ThinkingLevelModel {
+  id: string
+  displayName: string
+  /** 上游 ListModels 报告的可用档位（线上枚举值，升序）。 */
+  supportedLevels: number[]
+  /** 上游浏览器默认档位；null 表示无思考能力或未报告。 */
+  defaultLevel: number | null
+  /** 模型级显式档位；null 表示未设置（沿用档案 / 默认）。 */
+  level: string | null
+  /** 模型级显式锁定；null 表示未设置（沿用档案锁定）。 */
+  locked: boolean | null
+  /** 档案 + 模型级合并后的生效档位与锁定。 */
+  effectiveLevel: string | null
+  effectiveLocked: boolean
+  source: ThinkingLevelSource
+  isImageModel: boolean
+  isVideoModel: boolean
+  isAudioModel: boolean
+}
+
+export interface ThinkingLevelsConfig {
+  models: ThinkingLevelModel[]
+  /** 已在 config.yaml 中设置、但不在当前目录中的模型（供面板提示）。 */
+  unlisted: string[]
+}
+
+/** 批量保存请求：未出现的键表示不改动；`level: null` 表示清除档位覆盖。 */
+export interface UpdateThinkingLevelsConfigRequest {
+  models: {
+    model: string
+    level?: string | number | null
+    locked?: boolean
+  }[]
+}

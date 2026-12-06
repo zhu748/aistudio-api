@@ -1,0 +1,200 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"aistudioapi/internal/config"
+	"aistudioapi/internal/domain"
+	"aistudioapi/internal/transport"
+	"aistudioapi/internal/waa"
+	"aistudioapi/internal/wire"
+)
+
+func TestDiscoveryPaidModelRulesMapAndList(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`
+paid_model_rules:
+  ultra_required:
+    models:
+      - custom-ultra-exact
+    prefixes:
+      - custom-ultra-
+  pro_required:
+    models:
+      - custom-pro-exact
+    prefixes:
+      - custom-pro-
+`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	d := NewDiscovery(nil)
+	ultraTiers := d.GetRequiredTiers("custom-ultra-v2")
+	if len(ultraTiers) != 2 || ultraTiers[0] != "Ultra" || ultraTiers[1] != "Ultra_20X" {
+		t.Fatalf("expected Ultra tiers for prefix match, got %v", ultraTiers)
+	}
+	if !d.IsPaidModel("custom-ultra-exact") {
+		t.Fatalf("expected custom-ultra-exact to be marked paid")
+	}
+	proTiers := d.GetRequiredTiers("custom-pro-exp")
+	if len(proTiers) != 3 || proTiers[0] != "Pro" {
+		t.Fatalf("expected Pro/Ultra tiers for pro_required prefix, got %v", proTiers)
+	}
+	if d.IsModelAllowedForTier("custom-ultra-v2", "Pro") {
+		t.Fatalf("Pro tier should not be allowed for ultra_required model")
+	}
+	if !d.IsModelAllowedForTier("custom-pro-exp", "Pro") {
+		t.Fatalf("Pro tier should be allowed for pro_required model")
+	}
+
+	// Verify list form still works as well.
+	if err := os.WriteFile(cfgPath, []byte(`
+paid_model_rules:
+  - pattern: "list-pro-*"
+    required_tiers: ["Pro", "Ultra"]
+`), 0o600); err != nil {
+		t.Fatalf("write list config: %v", err)
+	}
+	config.Invalidate()
+	if tiers := d.GetRequiredTiers("list-pro-1"); len(tiers) != 2 || tiers[0] != "Pro" {
+		t.Fatalf("expected list-form paid_model_rules match, got %v", tiers)
+	}
+}
+
+func TestDiscoveryGetModelAliasAndDefensiveCopy(t *testing.T) {
+	d := NewDiscovery(nil)
+
+	// Extra models must be present in static fallback.
+	if info := d.GetCachedModelInfo("gemini-4-hydrogen"); info == nil {
+		t.Fatalf("expected extra model gemini-4-hydrogen in static catalog")
+	}
+
+	// Mutating returned maps must NOT pollute internal cache.
+	info := d.GetCachedModelInfo("gemini-4-hydrogen")
+	info["displayName"] = "MUTATED"
+	fresh := d.GetCachedModelInfo("gemini-4-hydrogen")
+	if fresh["displayName"] == "MUTATED" {
+		t.Fatalf("GetCachedModelInfo leaked mutable reference")
+	}
+
+	models := d.Models()
+	if len(models) == 0 {
+		t.Fatalf("expected non-empty models")
+	}
+	origID := models[0]["id"]
+	models[0]["id"] = "MUTATED"
+	if d.Models()[0]["id"] != origID {
+		t.Fatalf("Models() leaked mutable reference")
+	}
+
+	// Inject an alias on a cached model and verify GetModel preserves requested alias name.
+	d.mu.Lock()
+	d.models = append(d.models, map[string]any{
+		"id":          "gemini-canonical-9",
+		"displayName": "Gemini Canonical 9",
+		"aliases":     []string{"gemini-alias-9"},
+	})
+	d.reindexLocked()
+	d.mu.Unlock()
+
+	got, ok := d.GetModel("gemini-alias-9")
+	if !ok {
+		t.Fatalf("expected GetModel to resolve alias gemini-alias-9")
+	}
+	if got["name"] != "models/gemini-alias-9" {
+		t.Fatalf("expected GetModel to preserve requested alias name, got %v", got["name"])
+	}
+}
+
+func TestClassifyHTTP200SampleAndPrepareClone(t *testing.T) {
+	// Login redirect / HTML / standalone error classification on HTTP 200 bodies.
+	if err := classifyHTTP200Sample("<html><head><title>Sign in - Google Accounts</title></head><body>accounts.google.com/ServiceLogin</body></html>", "text/html"); err == nil {
+		t.Fatalf("expected login HTML to classify as error")
+	} else {
+		var appErr *domain.Error
+		if !errors.As(err, &appErr) || appErr.Status != 401 {
+			t.Fatalf("expected 401 auth error for login HTML, got %#v", err)
+		}
+	}
+
+	if err := classifyHTTP200Sample("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>", "text/html"); err == nil {
+		t.Fatalf("expected generic HTML on HTTP 200 to classify as error")
+	} else {
+		var appErr *domain.Error
+		if !errors.As(err, &appErr) || appErr.Status != 502 {
+			t.Fatalf("expected 502 upstream error for HTML page, got %#v", err)
+		}
+	}
+
+	if err := classifyHTTP200Sample(`[null,[8,"Resource exhausted"]]`, "application/json"); err == nil {
+		t.Fatalf("expected standalone wire error [null, [8, ...]] to classify as error")
+	}
+
+	// Prepare must clone *wire.Request and Contents so callers are not mutated across retries,
+	// and fail cleanly if Signer is nil.
+	mgr := transport.NewManager()
+	t.Cleanup(mgr.CloseIdleConnections)
+	sess := NewSession(mgr, nil)
+	sess.SetCookies(map[string]string{"SAPISID": "test_sapisid"})
+	text := "hi"
+	origToken := "stale-session-token"
+	origContents := []*wire.Content{{Role: "user", Parts: []*wire.Part{{Text: &text}}}}
+	origReq := &wire.Request{
+		Model:        "models/gemini-3.8-flash",
+		Contents:     origContents,
+		SessionToken: &origToken,
+	}
+	nilSignerClient := NewClient(sess, mgr, nil, nil)
+	if _, err := nilSignerClient.Prepare(context.Background(), origReq, nil); err == nil {
+		t.Fatalf("expected error when Signer is nil")
+	}
+
+	mockSigner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"proof":"mock-proof-value","headers":{"X-Mock":"1"}}`))
+	}))
+	defer mockSigner.Close()
+	signer := waa.NewSigner(mockSigner.URL, "")
+	client := NewClient(sess, mgr, signer, nil)
+
+	prepared, err := client.Prepare(context.Background(), origReq, nil)
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	if prepared == nil || len(prepared.Body) == 0 {
+		t.Fatalf("expected non-empty Prepared body")
+	}
+	// Prepare clears SessionToken and injects Snapshot on its internal clone without mutating caller's origReq.
+	if origReq.SessionToken == nil || *origReq.SessionToken != "stale-session-token" {
+		t.Fatalf("Prepare mutated caller's SessionToken: %v", origReq.SessionToken)
+	}
+	if origReq.Snapshot != nil {
+		t.Fatalf("Prepare mutated caller's Snapshot: %v", *origReq.Snapshot)
+	}
+	if len(origReq.Contents) != 1 || origReq.Contents[0].Role != "user" {
+		t.Fatalf("Prepare mutated caller's Contents: %+v", origReq.Contents)
+	}
+}
+
+func TestRPCLoginRedirectPreservesSessionExpiredClassification(t *testing.T) {
+	headers := http.Header{"Location": {"https://accounts.google.com/v3/signin"}}
+	result := domain.AsError(classifyStatus(http.StatusTemporaryRedirect, "", headers))
+	if result.Kind != domain.KindSessionExpired {
+		t.Fatalf("Google sign-in redirect classified as %v", result.Kind)
+	}
+	headers.Set("Location", "https://example.invalid/other")
+	result = domain.AsError(classifyStatus(http.StatusTemporaryRedirect, "", headers))
+	if result.Kind != domain.KindTransport {
+		t.Fatalf("unexpected redirect classified as %v", result.Kind)
+	}
+}

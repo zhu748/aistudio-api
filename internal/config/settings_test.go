@@ -1,0 +1,198 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func withTempConfig(t *testing.T, yamlContent string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", path)
+	Invalidate()
+	t.Cleanup(Invalidate)
+	return path
+}
+
+func TestConfigRequiresOneYAMLDocumentAndKeepsLastGoodSnapshot(t *testing.T) {
+	const old = "---\nsetting: original\n...\n# comment\n"
+	const multiple = "setting: first\n---\nsetting: second\n"
+	path := withTempConfig(t, old)
+	before := Read()
+	if before.Document["setting"] != "original" {
+		t.Fatalf("single document was rejected: %+v", before)
+	}
+	if err := WriteYAML(multiple); err == nil {
+		t.Fatal("WriteYAML saved multiple documents")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != old {
+		t.Fatalf("rejected write modified config: %q, err=%v", raw, err)
+	}
+	if err := os.WriteFile(path, []byte(multiple), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Update(func(map[string]any) error {
+		t.Fatal("structured update attempted to rewrite a multi-document file")
+		return nil
+	}); err == nil {
+		t.Fatal("structured update accepted multiple YAML documents")
+	}
+	if snapshot := Read(); snapshot.Document["setting"] != "original" || snapshot.Revision != before.Revision {
+		t.Fatalf("discarded the last valid configuration: %+v", snapshot)
+	}
+	if err := WriteYAML("setting: repaired\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := Read().Document["setting"]; got != "repaired" {
+		t.Fatalf("snapshot did not recover after repair: %v", got)
+	}
+}
+
+func TestLoadZeroValuesAndEnvFallbacks(t *testing.T) {
+	withTempConfig(t, `
+network:
+  disconnect_grace_seconds: 0
+logging:
+  level: DEBUG
+  upstream_snapshot_keep: 0
+api_keys:
+  - name: null
+    key: sk-test-123
+  - name: empty-key
+    key: null
+`)
+	t.Setenv("AISTUDIO_PORT", "")
+	t.Setenv("PORT", "9091")
+	t.Setenv("AISTUDIO_ALLOW_NO_AUTH", "  TRUE ")
+	t.Setenv("AISTUDIO_DISCONNECT_GRACE_SECONDS", "")
+	t.Setenv("AISTUDIO_UPSTREAM_SNAPSHOT_KEEP", "")
+
+	s := Load()
+	if s.Port != 9091 {
+		t.Fatalf("expected PORT fallback 9091, got %d", s.Port)
+	}
+	if !s.AllowNoAuth {
+		t.Fatalf("expected trimmed/upper envBool true")
+	}
+	if s.DisconnectGraceSeconds != 0 {
+		t.Fatalf("expected zero disconnect_grace_seconds preserved, got %d", s.DisconnectGraceSeconds)
+	}
+	ls := Logging()
+	if ls.UpstreamSnapshotKeep != 0 {
+		t.Fatalf("expected zero upstream_snapshot_keep preserved, got %d", ls.UpstreamSnapshotKeep)
+	}
+
+	t.Setenv("AISTUDIO_UPSTREAM_SNAPSHOT_KEEP", "42")
+	if got := Logging().UpstreamSnapshotKeep; got != 42 {
+		t.Fatalf("expected env AISTUDIO_UPSTREAM_SNAPSHOT_KEEP=42, got %d", got)
+	}
+
+	items := APIKeyItems()
+	if len(items) != 1 || items[0].Key != "sk-test-123" || items[0].Name != "API Key" {
+		t.Fatalf("unexpected APIKeyItems: %+v", items)
+	}
+}
+
+func TestActiveWAAServerByIDAndURL(t *testing.T) {
+	withTempConfig(t, `
+waa:
+  active_server: remote_spinsnow
+  servers:
+    - id: local_spidermonkey
+      url: http://127.0.0.1:8081
+    - id: remote_spinsnow
+      url: https://waa.spinsnow.fun
+`)
+	t.Setenv("AISTUDIO_PROOF_SERVER_URL", "")
+	t.Setenv("AISTUDIO_WAA_SERVER", "local_spidermonkey")
+	srv := ActiveWAAServer()
+	if srv.ID != "local_spidermonkey" || srv.URL != "http://127.0.0.1:8081" {
+		t.Fatalf("expected lookup by ID, got %+v", srv)
+	}
+
+	t.Setenv("AISTUDIO_WAA_SERVER", "https://custom.example.com")
+	srv = ActiveWAAServer()
+	if srv.URL != "https://custom.example.com" {
+		t.Fatalf("expected lookup by URL, got %+v", srv)
+	}
+
+	t.Setenv("AISTUDIO_WAA_SERVER", "")
+	t.Setenv("AISTUDIO_PROOF_SERVER_URL", "https://proof.example.com")
+	srv = ActiveWAAServer()
+	if srv.URL != "https://proof.example.com" {
+		t.Fatalf("expected AISTUDIO_PROOF_SERVER_URL override, got %+v", srv)
+	}
+}
+
+func TestConcurrentUpdateAndGet(t *testing.T) {
+	withTempConfig(t, "network:\n  disconnect_grace_seconds: 15\n")
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func(v int) {
+			defer wg.Done()
+			_ = Update(func(doc map[string]any) error {
+				net, _ := doc["network"].(map[string]any)
+				if net == nil {
+					net = map[string]any{}
+				}
+				net["disconnect_grace_seconds"] = v
+				doc["network"] = net
+				return nil
+			})
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				doc := Get()
+				_ = doc["network"]
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSnapshotAndEditUseTheCurrentFileGeneration(t *testing.T) {
+	path := withTempConfig(t, "setting: old\n")
+	original := Read()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := path + ".new"
+	if err := os.WriteFile(replacement, []byte("setting: new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	current := Read()
+	if current.Document["setting"] != "new" || current.Revision == original.Revision {
+		t.Fatalf("snapshot missed a same-size replacement: %+v", current)
+	}
+	_, err = Edit(&original.Revision, func(map[string]any) error {
+		t.Fatal("edit used an outdated revision")
+		return nil
+	})
+	if !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("edit conflict = %v", err)
+	}
+	saved, err := Edit(&current.Revision, func(doc map[string]any) error {
+		doc["setting"] = "saved"
+		return nil
+	})
+	if err != nil || saved.Document["setting"] != "saved" || saved.Revision != Revision() {
+		t.Fatalf("edit receipt = %+v, %v", saved, err)
+	}
+}

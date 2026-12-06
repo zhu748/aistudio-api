@@ -1,0 +1,77 @@
+package logging
+
+import (
+	"strings"
+	"testing"
+)
+
+// Cases mirror the Python redaction test-suite expectations
+// (tests/unit/test_security_hardening.py spans) so both implementations
+// mask identical spans.
+func TestRedactText(t *testing.T) {
+	cases := []struct{ in, want string }{
+		// URL userinfo (all schemes, incl. RFC 7065 no-slash bridge form)
+		{"turn://user:pass@turn.example.com:3478?realm=x", "turn://***@turn.example.com:3478?realm=x"},
+		{"socks5://u:p@127.0.0.1:1080", "socks5://***@127.0.0.1:1080"},
+		{"socks5h://u:p@h:1", "socks5h://***@h:1"},
+		{"https://a:b@example.com/", "https://***@example.com/"},
+		{"sstp:vpn:secret@vpn.example.com:443", "sstp://***@vpn.example.com:443"},
+		// api-key path / query secrets
+		{"GET /api-keys/akh_superuser_123 failed", "GET /api-keys/*** failed"},
+		{"?key=AIzaSyABCDEF", "?key=***"},
+		{"&api_key=xyz&x=1", "&api_key=***"},
+		{"?access_token=tok", "?access_token=***"},
+		// headers
+		{"Authorization: SAPISIDHASH 123/456", "Authorization: ***"},
+		{"header Bearer eyJhb.abc.def", "header Bearer ***"},
+		{"Cookie: HSID=Ab1; SSID=Cd2", "Cookie: ***"},
+		{"Set-Cookie: NID=123=abc", "Set-Cookie: ***"},
+		// bare userinfo (hand-edited config form)
+		{"user:secret@proxy.example.com:1080", "***@proxy.example.com:1080"},
+		{"proxy user:secret@10.0.0.1", "proxy ***@10.0.0.1"},
+		// emails stay intact (no host:port / terminator shape)
+		{"mail from zhu748@example.com ok", "mail from zhu748@example.com ok"},
+		// named secrets
+		{"password=hunter2", "password=***"},
+		{"SAPISID: ABC123xyz", "SAPISID: ***"},
+		{"HSID=Ab12Cd", "HSID=***"},
+		{"refresh_token=tok123", "refresh_token=***"},
+		{"no secrets here", "no secrets here"},
+	}
+	for _, c := range cases {
+		if got := RedactText(c.in); got != c.want {
+			t.Errorf("RedactText(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestRedactBareUserinfoBoundaries(t *testing.T) {
+	// preceded by '/' (inside a larger token): the lookbehind blocks it
+	if got := RedactText("x/y:z@h.io"); got != "x/y:z@h.io" {
+		t.Errorf("got %q, want unchanged", got)
+	}
+	// greedy leftmost match starts at 0, so no preceding char applies — same
+	// as the Python lookbehind (verified against the reference implementation)
+	for _, c := range []struct{ in, want string }{
+		{"abcuser:pass@host.com", "***@host.com"},
+		{"a.b:user@h.io", "***@h.io"},
+		{"a-b:c@h.io", "***@h.io"},
+		{"user:pass@host.com.", "***@host.com."}, // trailing dot is part of [\w.-]+
+	} {
+		if got := RedactText(c.in); got != c.want {
+			t.Errorf("RedactText(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+func TestRedactJSONCredentialAtSnapshotBoundary(t *testing.T) {
+	for _, input := range []string{
+		`{"password":"fixture-secret`,
+		`{"password":"fixture-secret\`,
+		`{"password":"fixture-secret","message":"next"}`,
+	} {
+		got := RedactText(input)
+		if strings.Contains(got, "fixture-secret") || !strings.Contains(got, `"password":"***"`) {
+			t.Fatalf("credential remains in redacted form: %q", got)
+		}
+	}
+}

@@ -1,0 +1,198 @@
+name: CI
+
+on:
+  # Publishable pushes reuse this workflow from Docker at the same commit.
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      verified-sha:
+        description: Commit for which every required quality job passed
+        value: ${{ jobs.verified.outputs.sha }}
+
+concurrency:
+  # Don't share the caller's concurrency group or cancel a release check for a later ref.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      backend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.backend == 'true' }}
+      frontend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.frontend == 'true' }}
+      bridge: ${{ github.event_name != 'pull_request' || steps.filter.outputs.bridge == 'true' }}
+      signer: ${{ github.event_name != 'pull_request' || steps.filter.outputs.signer == 'true' }}
+    steps:
+      - name: Select all checks for the exact release or manual run
+        if: github.event_name != 'pull_request'
+        run: echo "Full quality checks for $GITHUB_SHA"
+      - name: Path Filters
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        with:
+          filters: |
+            backend:
+              - 'cmd/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'README.md'
+              - 'defaults/**'
+              - 'config.yaml'
+              - 'render.yaml'
+              - 'Dockerfile'
+              - 'docker-entrypoint.sh'
+              - 'docker-compose*.yml'
+              - 'Makefile'
+              - 'scripts/**'
+              - '.env.example'
+              - '.gitattributes'
+              - '.github/scripts/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker.yml'
+            frontend:
+              - 'web/**'
+              - 'static/**'
+              - 'scripts/verify_static_assets.mjs'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker.yml'
+            bridge:
+              - 'proxybridge/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker.yml'
+            signer:
+              - 'waa-signer/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker.yml'
+
+  backend-check:
+    name: Backend Quality & Tests
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Check gofmt
+        run: test -z "$(gofmt -l cmd internal)"
+      - name: Run go vet
+        run: go vet ./...
+      - name: Test release-ref rules in a local repository
+        run: bash .github/scripts/test-docker-release-ref.sh
+      - name: Run Go Test Suite
+        run: go test -race ./...
+
+  frontend-check:
+    name: Frontend Quality & Build
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Install web dependencies
+        run: bun install --frozen-lockfile
+      - name: Run ESLint
+        run: bun run lint
+      - name: Run Web Unit Tests
+        run: bun test ./tests
+      - name: Preserve Committed Static Assets
+        working-directory: .
+        run: cp -a static "$RUNNER_TEMP/aistudio-api-committed-static"
+      - name: Type-check and Build Web Production Assets
+        run: bun run build
+      - name: Verify Committed Static Assets Match Build Content
+        working-directory: .
+        run: bun scripts/verify_static_assets.mjs static "$RUNNER_TEMP/aistudio-api-committed-static"
+
+  bridge-check:
+    name: Proxy Bridge Unit Tests
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: proxybridge/go.mod
+          cache-dependency-path: proxybridge/go.sum
+      - name: Run bridge vet and unit tests
+        working-directory: proxybridge
+        run: |
+          go vet ./...
+          go test -race -mod=readonly -skip '^TestSSTPInteroperability$' ./...
+
+  signer-check:
+    name: Signer Listener Unit Tests
+    needs: changes
+    if: needs.changes.outputs.signer == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: waa-signer/go.mod
+          cache-dependency-path: waa-signer/go.sum
+      # These listener tests have no native dependencies. The Docker build, not
+      # this unit job, compiles the complete signer with Zig and SpiderMonkey.
+      - name: Test signer listener policy
+        working-directory: waa-signer/cmd/waa-signer
+        run: go test -race -mod=readonly listen.go listen_test.go
+
+  verified:
+    name: Verify Release Commit
+    needs: [backend-check, frontend-check, bridge-check, signer-check]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      sha: ${{ steps.proof.outputs.sha }}
+    steps:
+      - id: proof
+        name: Require each job to pass at this commit
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        run: |
+          jq -e --arg sha "$GITHUB_SHA" 'length == 4 and all(.[]; .result == "success" and .outputs.sha == $sha)' <<< "$CHECKS"
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
