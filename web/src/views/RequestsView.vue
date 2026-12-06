@@ -202,7 +202,7 @@ const visibleActive = computed(() =>
     if (route.query.min_elapsed_ms && (row.elapsed_ms || 0) < Number(route.query.min_elapsed_ms)) return false
     return (
       !route.query.search ||
-      `${row.request_id} ${row.model} ${row.account_id} ${row.account_name || ''}`
+      `${row.request_id} ${row.model} ${row.account_id} ${row.account_name || ''} ${row.key_id}`
         .toLowerCase()
         .includes(String(route.query.search).toLowerCase())
     )
@@ -258,8 +258,8 @@ onUnmounted(latestOptions.invalidate)
 onUnmounted(latestLoad.invalidate)
 onUnmounted(abandonRefresh)
 usePolling(
-  async () => {
-    if (autoRefresh.value) await load()
+  () => {
+    if (autoRefresh.value && !loading.value && !currentRefresh) return load()
   },
   10000,
   { immediate: false },

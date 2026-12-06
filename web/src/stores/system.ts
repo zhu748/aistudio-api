@@ -4,6 +4,7 @@ import { systemApi } from '@/api/system.ts'
 import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
 import { operationsApi } from '@/api/operations.ts'
+import { getTokenGeneration } from '@/api/client.ts'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
@@ -21,7 +22,7 @@ export const useSystemStore = defineStore('system', () => {
   // 轮询只读已提交的范围；预设保留为预设，以便跨过本地午夜时重新计算。
   const appliedStatsRange = ref<AppliedStatsRange>('24h')
   const rotationError = ref<string | null>(null)
-  const statsLatest = useLatest()
+  let pendingStats: { key: string; controller: AbortController; result: Promise<boolean> } | undefined
   // 两类读取共享健康展示的代次；完整详情只与另一次完整读取竞争。
   const healthLatest = useLatest()
   const detailsLatest = useLatest()
@@ -70,24 +71,40 @@ export const useSystemStore = defineStore('system', () => {
     return new URLSearchParams({ lookback_hours: String(hours) })
   }
 
-  async function fetchStats() {
-    const isLatest = statsLatest.begin()
+  function fetchStats() {
+    const params = statsParams()
+    const session = getTokenGeneration()
+    const key = `${session}:${params}`
+    if (pendingStats?.key === key) return pendingStats.result
+
+    pendingStats?.controller.abort()
+    const controller = new AbortController()
+    const result = readStats(params, controller.signal, session)
+    pendingStats = { key, controller, result }
+    void result.then(() => {
+      if (pendingStats?.result === result) pendingStats = undefined
+    })
+    return result
+  }
+
+  async function readStats(params: URLSearchParams, signal: AbortSignal, session: number) {
+    const isCurrent = () => !signal.aborted && getTokenGeneration() === session
     loading.value = true
     try {
-      const response = await operationsApi.metrics(statsParams())
-      if (!isLatest()) return false
+      const response = await operationsApi.metrics(params, signal)
+      if (!isCurrent()) return false
       stats.value = response
       statsError.value = null
       return true
     } catch (err: unknown) {
       const msg = errorMessage(err, '获取统计数据失败')
-      if (isLatest()) {
+      if (isCurrent()) {
         if (statsError.value === null) useToastStore().error(msg)
         statsError.value = msg
       }
       return false
     } finally {
-      if (isLatest()) loading.value = false
+      if (!signal.aborted) loading.value = false
     }
   }
 

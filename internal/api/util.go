@@ -43,12 +43,7 @@ func readBody(r *http.Request) ([]byte, error) {
 	var data []byte
 	var err error
 	if mem := requestmemory.FromContext(r.Context()); mem != nil {
-		if r.ContentLength > 0 {
-			if err := mem.ReserveBody(int(r.ContentLength)); err != nil {
-				return nil, err
-			}
-		}
-		data, err = requestmemory.ReadAll(r.Body, mem.ReserveBody)
+		data, err = requestmemory.ReadAllSized(r.Body, int(r.ContentLength), mem.ReserveBody)
 	} else {
 		data, err = io.ReadAll(r.Body)
 	}

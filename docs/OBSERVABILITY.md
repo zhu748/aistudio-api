@@ -43,7 +43,7 @@ SQLite 历史记录在单个写入槽上串行处理，并发模型请求名额�
 
 请求历史每次最多导出 5000 条或 `AISTUDIO_HISTORY_EXPORT_MAX_BYTES`（默认 64 MiB）。同一实例一次处理一个导出。导出先逐条写入数据目录中的临时文件，关闭 SQLite 读取事务后再下载，下载结束或断开时清理临时文件。响应头 `X-AIStudio-Export-Count` 和 `X-AIStudio-Export-Total` 分别报告已导出和总匹配条数。条数、字节上限或无法解析的记录导致下载不完整时，响应头 `X-AIStudio-Export-Truncated` 为 `true`。
 
-请求详情按标签读取正文、上游快照和关联日志。请求历史列表使用 SQLite 摘要投影，详情与下载接口按需读取正文。账号 Bundle 本地文件读取上限由 `AISTUDIO_IMPORT_BUNDLE_MAX_BYTES` 控制，默认 8 MiB。
+请求详情按标签读取正文、上游快照和关联日志。历史统计、筛选和列表读取 SQLite 中的紧凑摘要表，详情与下载按需读取完整记录。升级后首次启动时，SQLite 在同一事务中根据旧记录填充摘要表并安装同步触发器。后续更新、保留清理和清空历史同时更新摘要。账号 Bundle 本地文件读取上限由 `AISTUDIO_IMPORT_BUNDLE_MAX_BYTES` 控制，默认 8 MiB。
 
 默认快照保存脱敏后的上游请求预览和响应样本。开启扩展采集（`AISTUDIO_DUMP_FILE=1` 或 `logging.dump_to_file: true`）后，下载文件的 `response_body_base64` 包含已采集的脱敏响应。`response.body` 为最多 64 KiB 的页面样本。`response.body_complete` 表示上游响应是否全部读完并保存。超过单次字节上限（`AISTUDIO_UPSTREAM_CAPTURE_MAX_BYTES`）、共享内存预算或磁盘上限时，下载内容保留已采集的前缀或页面样本，并记录 `response.body_capture_reason`。
 

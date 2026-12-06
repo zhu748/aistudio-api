@@ -2,12 +2,58 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestResumeSSEMixedLineEndingsAcrossWrites(t *testing.T) {
+	first := "event: update\r\ndata: first\r\n\n"
+	second := "data: second\n\r\n"
+	ping := ": ping\r\n\r\n"
+	tail := "data: unfinished"
+	input := ping + first + "\n" + second + tail
+	for split := 0; split <= len(input); split++ {
+		reg := newResumeRegistry()
+		run := resumeRun{isSSE: true}
+		if !run.recordSSELocked(reg, []byte(input[:split])) ||
+			!run.recordSSELocked(reg, []byte(input[split:])) {
+			t.Fatalf("split %d: unexpected replay budget failure", split)
+		}
+		if len(run.records) != 2 || string(run.records[0].data) != first || string(run.records[1].data) != second {
+			t.Fatalf("split %d: wrong records: %+v", split, run.records)
+		}
+		if string(run.partial) != tail || run.bytes != len(first)+len(second)+len(tail) || reg.bytes != run.bytes {
+			t.Fatalf("split %d: wrong tail or accounting: %q, run=%d registry=%d", split, run.partial, run.bytes, reg.bytes)
+		}
+	}
+}
+
+func TestResumeRejectsAttachmentAfterDeadlineEvenWithPriorLookup(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	reg := srv.resumes
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run, _ := reg.create(reg.ownerMAC("sk-test-key"), reg.runMAC("test-key"), "req-expired", cancel, time.Second, nil)
+	if run == nil {
+		t.Fatal("run registration failed")
+	}
+	// Simulate a GET that found the run before its expiry timer ran.
+	run.headersSet, run.finished = true, true
+	run.expiresAt = time.Now().Add(-time.Second)
+	req := httptest.NewRequest(http.MethodGet, "/v1/request-resume", nil)
+	rec := httptest.NewRecorder()
+	srv.serveResume(rec, req, run, 0, true)
+	if rec.Code != http.StatusGone || run.attachment != nil {
+		t.Fatalf("expired run accepted an attachment: status=%d", rec.Code)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("rejected attachment unexpectedly cancelled the producer")
+	}
+}
 
 type flushNotice struct {
 	*httptest.ResponseRecorder

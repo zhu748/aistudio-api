@@ -544,8 +544,7 @@ func openAIReasoningEffort(raw map[string]any) string {
 // OpenAIResponse builds a chat.completion response.
 func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
 	candidates, _ := gemini["candidates"].([]any)
-	content := ""
-	reasoning := ""
+	var contentParts, reasoningParts []string
 	var toolCalls []any
 	finish := "stop"
 	usage := map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -558,8 +557,8 @@ func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences 
 				continue
 			}
 			if thought, _ := pm["thought"].(bool); thought {
-				if s, ok := pm["text"].(string); ok {
-					reasoning += s
+				if s, ok := pm["text"].(string); ok && s != "" {
+					reasoningParts = append(reasoningParts, s)
 				}
 				continue
 			}
@@ -586,18 +585,19 @@ func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences 
 				continue
 			}
 			if md := inlineDataMarkdown(pm); md != "" {
-				if content != "" && !strings.HasSuffix(content, "\n") {
-					content += "\n"
+				if n := len(contentParts); n > 0 && !strings.HasSuffix(contentParts[n-1], "\n") {
+					contentParts = append(contentParts, "\n")
 				}
-				content += md
+				contentParts = append(contentParts, md)
 				continue
 			}
-			if s, ok := pm["text"].(string); ok {
-				content += s
+			if s, ok := pm["text"].(string); ok && s != "" {
+				contentParts = append(contentParts, s)
 			}
 		}
 		finish = openAIFinishReason(pickString(cm, "finishReason"), len(toolCalls) > 0)
 	}
+	content := strings.Join(contentParts, "")
 	if len(stopSequences) > 0 && content != "" {
 		trimmed, matched := ApplyStopSequences(content, stopSequences)
 		content = trimmed
@@ -609,8 +609,8 @@ func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences 
 		usage = openAIUsage(um)
 	}
 	message := map[string]any{"role": "assistant", "content": content}
-	if reasoning != "" {
-		message["reasoning_content"] = reasoning
+	if len(reasoningParts) > 0 {
+		message["reasoning_content"] = strings.Join(reasoningParts, "")
 	}
 	if len(toolCalls) > 0 {
 		message["tool_calls"] = toolCalls

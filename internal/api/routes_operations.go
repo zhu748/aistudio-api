@@ -159,6 +159,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		out := make([]map[string]any, 0, len(active))
 		nowMs := time.Now().UnixMilli()
 		for _, item := range active {
+			attemptCount := len(item.Attempts)
 			s.mu.Lock()
 			tracker := s.activeTrackers[item.RequestID]
 			s.mu.Unlock()
@@ -183,18 +184,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 					item.FirstByteMs = snap.FirstByteMs
 				}
 				if len(snap.Attempts) > 0 {
-					attempts := make([]history.Attempt, 0, len(snap.Attempts))
-					for _, a := range snap.Attempts {
-						attempts = append(attempts, history.Attempt{
-							ErrorCode:  a.ErrorCode,
-							AccountID:  a.AccountID,
-							Proxy:      logging.RedactText(a.Proxy),
-							StatusCode: a.StatusCode,
-							ElapsedMs:  a.ElapsedMs,
-							Error:      a.Error,
-						})
-					}
-					item.Attempts = attempts
+					attemptCount = len(snap.Attempts)
 				}
 			}
 			if item.ElapsedMs == 0 && item.StartedAt > 0 {
@@ -203,7 +193,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 					item.ElapsedMs = elapsed
 				}
 			}
-			out = append(out, item.Summary())
+			summary := item.Summary()
+			summary["attempt_count"] = attemptCount
+			out = append(out, summary)
 		}
 		s.writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
 	case path == "/stats":

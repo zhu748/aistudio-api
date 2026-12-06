@@ -118,7 +118,7 @@ func (r Record) Summary() map[string]any {
 		stage = r.Stage
 	}
 	var elapsed any = r.ElapsedMs
-	if r.Result == "running" {
+	if r.Result == "running" && r.ElapsedMs == 0 {
 		elapsed = nil
 	}
 	return map[string]any{
@@ -250,8 +250,10 @@ func (s *Store) initSchema(db *sql.DB) error {
 			return err
 		}
 	}
-	_, err := db.Exec("CREATE INDEX IF NOT EXISTS requests_finished_order ON requests(started_at DESC, request_id DESC) WHERE result != 'running'")
-	return err
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS requests_finished_order ON requests(started_at DESC, request_id DESC) WHERE result != 'running'"); err != nil {
+		return err
+	}
+	return initFinishedIndex(db)
 }
 
 // Close releases the database handles.
@@ -445,13 +447,13 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 			return result, err
 		}
 		defer tx.Rollback()
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE "+where, params...).Scan(&result.Total); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, params...).Scan(&result.Total); err != nil {
 			return result, err
 		}
 		// SQLite returns a NULL placeholder when one row exceeds the whole
 		// download budget so it never copies that payload into the Go heap.
 		args := append([]any{maxBytes}, params...)
-		rows, err := tx.QueryContext(ctx, "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload END FROM requests WHERE "+
+		rows, err := tx.QueryContext(ctx, "SELECT CASE WHEN length(CAST(detail AS BLOB)) <= ? THEN detail END"+finishedWithDetail+
 			where+" ORDER BY started_at DESC, request_id DESC LIMIT ?", append(args, maxExportRows)...)
 		if err != nil {
 			return result, err
@@ -513,14 +515,16 @@ func (f QueryFilters) conditions() (string, []any) {
 	clauses := []string{"result != 'running'"}
 	var params []any
 	for _, column := range []struct {
-		name, value string
+		name, value, emptyValue string
 	}{
-		{"model", f.Model}, {"account_id", f.AccountID}, {"key_id", f.KeyID},
+		{"model", f.Model, "__unknown__"},
+		{"account_id", f.AccountID, "__unassigned__"},
+		{"key_id", f.KeyID, "__anonymous__"},
 	} {
 		if column.value == "" {
 			continue
 		}
-		if column.value == "__unknown__" || column.value == "__unassigned__" || column.value == "__anonymous__" {
+		if column.value == column.emptyValue {
 			clauses = append(clauses, column.name+" = ''")
 			continue
 		}
@@ -558,24 +562,24 @@ func (f QueryFilters) conditions() (string, []any) {
 		} else {
 			term = "%" + f.Search + "%"
 		}
-		clauses = append(clauses, "(request_id "+like+" OR model "+like+" OR account_id "+like+" OR (json_valid(payload) AND json_extract(payload, '$.account_name') "+like+") OR key_id "+like+")")
+		clauses = append(clauses, "(request_id "+like+" OR model "+like+" OR account_id "+like+" OR json_extract(payload, '$.account_name') "+like+" OR key_id "+like+")")
 		for i := 0; i < 5; i++ {
 			params = append(params, term)
 		}
 	}
 	if f.Protocol != "" {
-		clauses = append(clauses, "(json_valid(payload) AND json_extract(payload, '$.protocol') = ?)")
+		clauses = append(clauses, "json_extract(payload, '$.protocol') = ?")
 		params = append(params, f.Protocol)
 	}
 	if f.Retried != nil {
 		if *f.Retried {
-			clauses = append(clauses, "(json_valid(payload) AND COALESCE(json_array_length(payload, '$.attempts'), 0) > 1)")
+			clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) > 1")
 		} else {
-			clauses = append(clauses, "(NOT json_valid(payload) OR COALESCE(json_array_length(payload, '$.attempts'), 0) <= 1)")
+			clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) <= 1")
 		}
 	}
 	if f.MinElapsed > 0 {
-		clauses = append(clauses, "(json_valid(payload) AND json_extract(payload, '$.elapsed_ms') >= ?)")
+		clauses = append(clauses, "json_extract(payload, '$.elapsed_ms') >= ?")
 		params = append(params, f.MinElapsed)
 	}
 	return strings.Join(clauses, " AND "), params
@@ -616,7 +620,7 @@ func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, 
 
 // QueryPage reads full records and the matching total from the same SQLite snapshot.
 func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]Record, int, error) {
-	return queryPage(ctx, s, page, pageSize, filters, "SELECT payload FROM requests WHERE ", decodeRecord)
+	return queryPage(ctx, s, page, pageSize, filters, "SELECT detail"+finishedWithDetail, decodeRecord)
 }
 
 // QuerySummaries reads a narrow projection from the page selected by SQLite.
@@ -624,18 +628,17 @@ func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters Query
 func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
 	const projection = `SELECT json_object(
 		'request_id', request_id, 'started_at', started_at, 'model', model,
-		'requested_model', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.requested_model'), '') END,
-		'protocol', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.protocol'), '') END,
-		'account_id', account_id, 'account_name', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.account_name'), '') END,
-		'key_id', key_id, 'result', result, 'stage', CASE WHEN json_valid(payload) THEN NULLIF(json_extract(payload, '$.stage'), '') END,
+		'requested_model', NULLIF(json_extract(payload, '$.requested_model'), ''),
+		'protocol', NULLIF(json_extract(payload, '$.protocol'), ''),
+		'account_id', account_id, 'account_name', NULLIF(json_extract(payload, '$.account_name'), ''),
+		'key_id', key_id, 'result', result, 'stage', NULLIF(json_extract(payload, '$.stage'), ''),
 		'status_code', status_code,
-		'is_stream', json(CASE WHEN json_valid(payload) AND json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
-		'elapsed_ms', COALESCE(CASE WHEN json_valid(payload) THEN json_extract(payload, '$.elapsed_ms') END, 0),
-		'first_byte_ms', CASE WHEN json_valid(payload) THEN json_extract(payload, '$.first_byte_ms') END,
-		'attempt_count', MAX(1, COALESCE(CASE WHEN json_valid(payload) THEN json_array_length(payload, '$.attempts') END, 0)),
-		'total_tokens', CASE WHEN json_valid(payload) THEN json_extract(payload, '$.usage.total_tokens') END)
-		FROM requests WHERE `
-	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection, func(payload string) (json.RawMessage, bool) {
+		'is_stream', json(CASE WHEN json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
+		'elapsed_ms', COALESCE(json_extract(payload, '$.elapsed_ms'), 0),
+		'first_byte_ms', json_extract(payload, '$.first_byte_ms'),
+		'attempt_count', MAX(1, COALESCE(json_extract(payload, '$.attempt_count'), 0)),
+		'total_tokens', json_extract(payload, '$.total_tokens'))`
+	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection+finishedSource, func(payload string) (json.RawMessage, bool) {
 		return json.RawMessage(payload), true
 	})
 }
@@ -658,7 +661,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 	defer tx.Rollback()
 	where, args := filters.conditions()
 	var total int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests WHERE "+where, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	pageSize = max(1, pageSize)
@@ -816,7 +819,9 @@ func (s *Store) RecoverInterrupted() error {
 		return err
 	}
 	if _, err := tx.Exec(
-		"UPDATE requests SET result = CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END, payload = json_set(payload, '$.result', CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END, '$.delivery_state', 'expired') WHERE json_valid(payload) AND json_extract(payload, '$.delivery_state') = 'awaiting_delivery'",
+		`UPDATE requests SET result = CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END,
+			payload = json_set(payload, '$.result', CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END, '$.delivery_state', 'expired')
+			WHERE request_id IN (SELECT request_id FROM finished_requests WHERE json_extract(payload, '$.delivery_state') = 'awaiting_delivery')`,
 	); err != nil {
 		return err
 	}

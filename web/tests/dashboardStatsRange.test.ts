@@ -88,3 +88,23 @@ test('returning to the custom form keeps refreshing the preset, including a new 
   expect(queries()).toEqual([custom, { lookback_hours: '336' }, { lookback_hours: '336' },
     { since: seconds('2026-03-08T00:00') }, { since: seconds('2026-03-09T00:00') }])
 })
+
+test('shares concurrent reads for the same range and aborts a superseded range', async () => {
+  const { store, metrics, queries } = setup()
+  let finishOld!: (response: RequestMetricsResponse) => void
+  metrics.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+
+  const old = store.fetchStats()
+  const shared = store.fetchStats()
+  expect(metrics.mock.calls).toHaveLength(1)
+  const [, oldSignal] = metrics.mock.calls[0]
+  expect(oldSignal?.aborted).toBe(false)
+
+  expect(await store.applyStatsRange()).toBe(true)
+  expect(oldSignal?.aborted).toBe(true)
+  expect(queries()).toEqual([{ lookback_hours: '24' }, custom])
+  finishOld({ ...result, since: 0 })
+  expect(await Promise.all([old, shared])).toEqual([false, false])
+  expect(store.stats?.since).toBe(result.since)
+  expect(store.loading).toBe(false)
+})

@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -400,11 +402,15 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	if pageSize <= 0 {
 		pageSize = 100
 	}
-	// Open archive file descriptors under RLock so a concurrent rotation cannot
-	// cause duplicate or skipped files mid-scan, then release the lock before reading.
+	// Pin both the files and their lengths under the archive lock so concurrent
+	// appends and rotation cannot change the contents seen by this query.
+	type archiveSnapshot struct {
+		file *os.File
+		size int64
+	}
 	std.archiveMu.RLock()
 	dir := std.archiveDir
-	var files []*os.File
+	var files []archiveSnapshot
 	if dir != "" {
 		base := filepath.Join(dir, archiveFileName)
 		paths := make([]string, 0, archiveMaxBackups+1)
@@ -414,7 +420,11 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 		paths = append(paths, base)
 		for _, p := range paths {
 			if f, err := os.Open(p); err == nil {
-				files = append(files, f)
+				if info, err := f.Stat(); err == nil {
+					files = append(files, archiveSnapshot{f, info.Size()})
+				} else {
+					_ = f.Close()
+				}
 			}
 		}
 	}
@@ -426,7 +436,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	}
 	defer func() {
 		for _, f := range files {
-			_ = f.Close()
+			_ = f.file.Close()
 		}
 	}()
 
@@ -434,50 +444,30 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	searchLower := strings.ToLower(strings.TrimSpace(search))
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 
-	// Keep only the target page window in memory for ascending queries (or a
-	// bounded ring window for descending) rather than loading all 30MB of entries.
-	startIdx := (page - 1) * pageSize
-	endIdx := startIdx + pageSize
-
+	startIdx := archivePageOffset(page, pageSize)
 	total := 0
-	if asc {
-		pageEntries := make([]Entry, 0, pageSize)
-		for _, f := range files {
-			err := scanJSONLFile(ctx, f, func(e Entry) {
-				if !matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
-					return
-				}
-				if total >= startIdx && total < endIdx {
-					pageEntries = append(pageEntries, e)
-				}
-				total++
-			})
-			if err != nil {
-				return nil, 0, 0, err
-			}
+	pageEntries := make([]Entry, 0, min(pageSize, 500))
+	collect := func(e Entry) {
+		if !matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
+			return
 		}
-		_, _, _, capacity := RingState()
-		return pageEntries, total, capacity, nil
+		if total >= startIdx && len(pageEntries) < pageSize {
+			pageEntries = append(pageEntries, e)
+		}
+		total++
 	}
-
-	// Descending order: read files newest-to-oldest, reversing each file's matched
-	// lines so we never hold more than one file's matches + target page in memory.
-	pageEntries := make([]Entry, 0, pageSize)
-	for fi := len(files) - 1; fi >= 0; fi-- {
-		var fileMatches []Entry
-		err := scanJSONLFile(ctx, files[fi], func(e Entry) {
-			if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
-				fileMatches = append(fileMatches, e)
-			}
-		})
+	if !asc {
+		slices.Reverse(files)
+	}
+	for _, f := range files {
+		var err error
+		if asc {
+			err = scanJSONLFile(ctx, io.NewSectionReader(f.file, 0, f.size), collect)
+		} else {
+			err = scanJSONLReverse(ctx, f.file, f.size, collect)
+		}
 		if err != nil {
 			return nil, 0, 0, err
-		}
-		for j := len(fileMatches) - 1; j >= 0; j-- {
-			if total >= startIdx && total < endIdx {
-				pageEntries = append(pageEntries, fileMatches[j])
-			}
-			total++
 		}
 	}
 	_, _, _, capacity := RingState()
@@ -490,13 +480,13 @@ func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, err := br.ReadBytes('\n')
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			var e Entry
-			if json.Unmarshal(trimmed, &e) == nil {
-				fn(e)
-			}
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			prefix := bytes.Clone(line)
+			line, err = br.ReadBytes('\n')
+			line = append(prefix, line...)
 		}
+		visitArchiveLine(line, fn)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -506,15 +496,68 @@ func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
 	}
 }
 
+// scanJSONLReverse visits newest lines first using one block and space for a
+// line that spans blocks. The carry is kept in reverse order while it grows.
+func scanJSONLReverse(ctx context.Context, r io.ReaderAt, size int64, fn func(Entry)) error {
+	var block [64 << 10]byte
+	var carry []byte
+	for end := size; end > 0; {
+		length := min(int64(len(block)), end)
+		end -= length
+		chunk := block[:length]
+		if _, err := r.ReadAt(chunk, end); err != nil {
+			return err
+		}
+		for len(chunk) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			newline := bytes.LastIndexByte(chunk, '\n')
+			line := chunk[newline+1:]
+			if newline < 0 || len(carry) > 0 {
+				slices.Reverse(line)
+				carry = append(carry, line...)
+				if newline < 0 {
+					break
+				}
+				slices.Reverse(carry)
+				line = carry
+			}
+			visitArchiveLine(line, fn)
+			carry = carry[:0]
+			chunk = chunk[:newline]
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	slices.Reverse(carry)
+	visitArchiveLine(carry, fn)
+	return nil
+}
+
+func visitArchiveLine(line []byte, fn func(Entry)) {
+	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+		var e Entry
+		if json.Unmarshal(trimmed, &e) == nil {
+			fn(e)
+		}
+	}
+}
+
+func archivePageOffset(page, pageSize int) int {
+	if page-1 > math.MaxInt/pageSize {
+		return math.MaxInt
+	}
+	return (page - 1) * pageSize
+}
+
 func paginateEntries(entries []Entry, page, pageSize int) []Entry {
-	start := (page - 1) * pageSize
+	start := archivePageOffset(page, pageSize)
 	if start >= len(entries) {
 		return []Entry{}
 	}
-	end := start + pageSize
-	if end > len(entries) {
-		end = len(entries)
-	}
+	end := start + min(pageSize, len(entries)-start)
 	return entries[start:end]
 }
 
@@ -634,7 +677,10 @@ func QuerySnapshot(level string, limit int, search, order, category, requestID, 
 
 	minRank := queryMinRank(level)
 	searchLower := strings.ToLower(strings.TrimSpace(search))
-	out := make([]Entry, 0, len(entries))
+	out := entries[:0]
+	if out == nil {
+		out = []Entry{}
+	}
 	for _, e := range entries {
 		if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
 			out = append(out, e)
@@ -647,9 +693,7 @@ func QuerySnapshot(level string, limit int, search, order, category, requestID, 
 		out = out[len(out)-limit:]
 	}
 	if strings.ToLower(strings.TrimSpace(order)) != "asc" {
-		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-			out[i], out[j] = out[j], out[i]
-		}
+		slices.Reverse(out)
 	}
 	return out, total, cursor
 }
@@ -664,11 +708,14 @@ func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, ac
 
 	minRank := queryMinRank(level)
 	searchLower := strings.ToLower(strings.TrimSpace(search))
-	var out []Entry
+	out := entries[:0]
 	for _, e := range entries {
 		if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
 			out = append(out, e)
 		}
+	}
+	if len(out) == 0 {
+		return nil, cursor
 	}
 	return out, cursor
 }

@@ -95,7 +95,7 @@ func (i *instance) alive() bool {
 // Manager owns bridge subprocesses keyed by URI.
 type Manager struct {
 	mu         sync.Mutex
-	uriLocks   map[string]*sync.Mutex // keyed by SHA-256 hash of URI so credentials are not retained
+	uriLocks   map[[sha256.Size]byte]*uriLock
 	instances  map[string]*instance
 	closed     bool
 	closeCh    chan struct{}
@@ -104,9 +104,14 @@ type Manager struct {
 	launchWG   sync.WaitGroup
 }
 
+type uriLock struct {
+	mu   sync.Mutex
+	refs int // holders and waiters, guarded by Manager.mu
+}
+
 func newManager() *Manager {
 	return &Manager{
-		uriLocks:  map[string]*sync.Mutex{},
+		uriLocks:  map[[sha256.Size]byte]*uriLock{},
 		instances: map[string]*instance{},
 		closeCh:   make(chan struct{}),
 	}
@@ -137,24 +142,41 @@ func DataDir() string {
 	return filepath.Join(base, "proxy-bridge")
 }
 
-func uriLockKey(uri string) string {
-	sum := sha256.Sum256([]byte(uri))
-	return hex.EncodeToString(sum[:16])
-}
-
-func (m *Manager) uriLock(uri string) *sync.Mutex {
-	key := uriLockKey(uri)
+// lockURI serializes launches and reaping for a URI without retaining locks
+// or raw credentials after the last operation completes.
+func (m *Manager) lockURI(uri string, wait bool) func() {
+	key := sha256.Sum256([]byte(uri))
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.uriLocks == nil {
-		m.uriLocks = map[string]*sync.Mutex{}
+		m.uriLocks = map[[sha256.Size]byte]*uriLock{}
 	}
-	lock, ok := m.uriLocks[key]
-	if !ok {
-		lock = &sync.Mutex{}
+	lock := m.uriLocks[key]
+	if lock == nil {
+		lock = &uriLock{}
 		m.uriLocks[key] = lock
 	}
-	return lock
+	lock.refs++
+	m.mu.Unlock()
+
+	if wait {
+		lock.mu.Lock()
+	} else if !lock.mu.TryLock() {
+		m.releaseURILock(key, lock)
+		return nil
+	}
+	return func() {
+		lock.mu.Unlock()
+		m.releaseURILock(key, lock)
+	}
+}
+
+func (m *Manager) releaseURILock(key [sha256.Size]byte, lock *uriLock) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lock.refs--
+	if lock.refs == 0 {
+		delete(m.uriLocks, key)
+	}
 }
 
 func (m *Manager) shutdownSignal() (<-chan struct{}, bool) {
@@ -202,9 +224,8 @@ func (m *Manager) GetLocalSocks5(uri string) (string, error) {
 	} else if cached != "" {
 		return cached, nil
 	}
-	lock := m.uriLock(uri)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockURI(uri, true)
+	defer unlock()
 	if cached, err := m.CachedLocalSocks5(uri); err != nil {
 		return "", err
 	} else if cached != "" {
@@ -527,20 +548,20 @@ func (m *Manager) ReapIdle() int {
 	m.mu.Unlock()
 	removed := 0
 	for _, uri := range keys {
-		lock := m.uriLock(uri)
-		if !lock.TryLock() {
+		unlock := m.lockURI(uri, false)
+		if unlock == nil {
 			continue // concurrent relaunch holds this URI: leave its port alone
 		}
 		m.mu.Lock()
 		inst, ok := m.instances[uri]
 		if !ok {
 			m.mu.Unlock()
-			lock.Unlock()
+			unlock()
 			continue
 		}
 		if inst.alive() && (idle <= 0 || now.Sub(inst.lastUse) <= idle) {
 			m.mu.Unlock()
-			lock.Unlock()
+			unlock()
 			continue
 		}
 		delete(m.instances, uri)
@@ -548,7 +569,7 @@ func (m *Manager) ReapIdle() int {
 		terminate(inst)
 		removeInstanceFiles(inst)
 		removed++
-		lock.Unlock()
+		unlock()
 	}
 	m.sweepOrphanFiles(DataDir())
 	return removed
@@ -607,9 +628,6 @@ func (m *Manager) ShutdownAll() {
 		terminate(inst) // outside the lock: terminate+kill can take seconds
 		removeInstanceFiles(inst)
 	}
-	m.mu.Lock()
-	m.uriLocks = map[string]*sync.Mutex{}
-	m.mu.Unlock()
 }
 
 // Reopen re-enables the manager after shutdown (test isolation).

@@ -54,6 +54,7 @@ func TestResponseCaptureDistinguishesExactAndTruncatedBodies(t *testing.T) {
 		{"interrupted error body retains status", 429, "quota", "30", false, false},
 		{"successful body exactly at limit", 200, "12345678", "", true, false},
 		{"successful body beyond limit", 200, "123456789", "", false, true},
+		{"advertised success beyond limit", 200, "123456789", "9", false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

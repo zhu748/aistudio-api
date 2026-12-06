@@ -206,30 +206,36 @@ func isEscaped(text string, index int) bool {
 }
 
 func repairTruncatedJSON(fragment string) (any, error) {
-	candidates := []string{fragment}
-	if closed := closeJSONFragment(fragment); closed != fragment {
-		candidates = append(candidates, closed)
+	if v, ok := decodeRepairedCandidate(fragment); ok {
+		return v, nil
 	}
 	for _, targetDepth := range []int{5, 3, 1, 0} {
-		if cut := cutAtLastCommaAtDepth(fragment, targetDepth); cut != "" && cut != fragment {
-			candidates = append(candidates, cut)
-			if closed := closeJSONFragment(cut); closed != cut {
-				candidates = append(candidates, closed)
-			}
-		}
-	}
-	for _, cand := range candidates {
-		if !json.Valid([]byte(cand)) {
+		cut := cutAtLastCommaAtDepth(fragment, targetDepth)
+		if cut == "" || cut == fragment {
 			continue
 		}
-		var v any
-		dec := json.NewDecoder(strings.NewReader(cand))
-		dec.UseNumber()
-		if err := dec.Decode(&v); err == nil {
+		if v, ok := decodeRepairedCandidate(cut); ok {
 			return v, nil
 		}
 	}
 	return nil, fmt.Errorf("truncated JSON chunk could not be repaired")
+}
+
+// Decode candidates in recovery order, building a repaired copy only when
+// the original fails. Large fragments commonly need only their closing delimiters.
+func decodeRepairedCandidate(fragment string) (any, bool) {
+	if !json.Valid([]byte(fragment)) {
+		closed := closeJSONFragment(fragment)
+		if closed == fragment || !json.Valid([]byte(closed)) {
+			return nil, false
+		}
+		fragment = closed
+	}
+	var value any
+	dec := json.NewDecoder(strings.NewReader(fragment))
+	dec.UseNumber()
+	err := dec.Decode(&value)
+	return value, err == nil
 }
 
 func closeJSONFragment(fragment string) string {

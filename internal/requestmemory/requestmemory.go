@@ -178,6 +178,35 @@ func ReadAll(reader io.Reader, reserve func(int) error) ([]byte, error) {
 	return io.ReadAll(&accountedReader{Reader: reader, reserve: reserve})
 }
 
+// ReadAllSized uses a known body size to avoid retaining intermediate buffers
+// and copying the complete body. Any bytes past the size are still accounted
+// for and returned, so the caller's reader remains responsible for limits.
+func ReadAllSized(reader io.Reader, size int, reserve func(int) error) ([]byte, error) {
+	if size <= 0 {
+		return ReadAll(reader, reserve)
+	}
+	if err := reserve(size); err != nil {
+		return nil, err
+	}
+	// Small bodies already fit in io.ReadAll's initial buffer.
+	if size <= 512 {
+		return ReadAll(reader, reserve)
+	}
+	data := make([]byte, 0, size)
+	for len(data) < size {
+		n, err := reader.Read(data[len(data):size])
+		data = data[:len(data)+n]
+		if err == io.EOF {
+			return data, nil
+		}
+		if err != nil {
+			return data, err
+		}
+	}
+	tail, err := io.ReadAll(&accountedReader{Reader: reader, read: size, reserve: reserve})
+	return append(data, tail...), err
+}
+
 type accountedReader struct {
 	io.Reader
 	read    int

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
+	"testing/iotest"
 )
 
 func TestBudgetReserveReleaseAndReject(t *testing.T) {
@@ -34,6 +36,36 @@ func TestBudgetReserveReleaseAndReject(t *testing.T) {
 	req.Close() // idempotent
 	if b.Used() != 0 {
 		t.Fatalf("expected Used() == 0 after Close, got %d", b.Used())
+	}
+}
+
+func TestReadAllSizedPreservesReadErrorsAndAccountsForExtraBytes(t *testing.T) {
+	prefix := bytes.Repeat([]byte("x"), 1024)
+	reject := errors.New("budget exhausted")
+	for _, tt := range []struct {
+		name   string
+		reader io.Reader
+		limit  int
+		size   int
+		err    error
+	}{
+		{"EOF with final data", iotest.DataErrReader(bytes.NewReader(prefix)), 1024, 1024, nil},
+		{"short valid reader", bytes.NewReader(prefix[:900]), 1024, 900, nil},
+		{"short interrupted reader", io.MultiReader(bytes.NewReader(prefix[:900]), iotest.ErrReader(io.ErrUnexpectedEOF)), 1024, 900, io.ErrUnexpectedEOF},
+		{"extra byte", io.MultiReader(bytes.NewReader(prefix), bytes.NewBufferString("y")), 1025, 1025, nil},
+		{"reject extra byte", io.MultiReader(bytes.NewReader(prefix), bytes.NewBufferString("y")), 1024, 1024, reject},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := ReadAllSized(tt.reader, 1024, func(size int) error {
+				if size > tt.limit {
+					return reject
+				}
+				return nil
+			})
+			if len(data) != tt.size || !errors.Is(err, tt.err) {
+				t.Fatalf("got %d bytes, err=%v; want %d bytes, err=%v", len(data), err, tt.size, tt.err)
+			}
+		})
 	}
 }
 

@@ -28,6 +28,28 @@ func modelRequest(h http.Handler, path string, body io.Reader) *httptest.Respons
 	return w
 }
 
+func TestActiveRequestSummaryReportsElapsedTime(t *testing.T) {
+	srv, _ := newTestServer(t, "admin-fixture")
+	srv.History.Begin(history.Record{
+		RequestID: "req_running", Result: "running",
+		StartedAt: float64(time.Now().Add(-time.Minute).UnixMilli()) / 1000,
+	})
+	r := httptest.NewRequest(http.MethodGet, "/api/requests/active?summary=true", nil)
+	r.Header.Set("Authorization", "Bearer admin-fixture")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, r)
+	var result struct {
+		Items []struct {
+			ElapsedMs    int64 `json:"elapsed_ms"`
+			AttemptCount int   `json:"attempt_count"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK ||
+		len(result.Items) != 1 || result.Items[0].ElapsedMs < 60_000 || result.Items[0].AttemptCount != 0 {
+		t.Fatalf("active request summary: status=%d body=%s err=%v", w.Code, w.Body, err)
+	}
+}
+
 func TestHistoryRoutesReportDeadlineExpiry(t *testing.T) {
 	srv, _ := newTestServer(t, "admin-fixture")
 	h := srv.Handler()

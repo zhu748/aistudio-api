@@ -52,6 +52,15 @@ type metricsRow struct {
 	cached     any
 }
 
+type metricsSample struct {
+	result, finish                string
+	attempts                      int
+	prompt, completion, total     int
+	reasoning, cached             int
+	elapsed, firstByte, startedAt float64
+	hasElapsed, hasFirstByte      bool
+}
+
 func number(v any) float64 {
 	switch x := v.(type) {
 	case float64:
@@ -108,67 +117,60 @@ func (g *metricsGroup) export() map[string]any {
 	}
 }
 
-func addToGroup(row metricsRow, g *metricsGroup) {
-	result := row.result
-	if result == "" {
-		result = "error"
-	}
-	success := result == "success"
-	rateLimited := result == "rate_limited"
-	error_ := !success && !rateLimited
-	attempts := int(number(row.attempts))
-	if attempts == 0 {
-		attempts = 1
-	}
-	finish := ""
-	if s, ok := row.finish.(string); ok {
-		finish = s
-	}
+func (row metricsRow) sample() metricsSample {
+	finish, _ := row.finish.(string)
 	prompt := number(row.prompt)
 	completion := number(row.completion)
-	total := int(number(row.total))
-	if total == 0 {
-		total = int(prompt + completion)
+	sample := metricsSample{
+		result: row.result, finish: finish, startedAt: row.startedAt,
+		attempts: int(number(row.attempts)), prompt: int(prompt), completion: int(completion),
+		total: int(number(row.total)), reasoning: int(number(row.reasoning)), cached: int(number(row.cached)),
+		elapsed: number(row.elapsed), firstByte: number(row.firstByte),
+		hasElapsed: row.elapsed != nil, hasFirstByte: row.firstByte != nil,
 	}
-	latency := any(nil)
-	if row.elapsed != nil {
-		latency = row.elapsed
+	if sample.result == "" {
+		sample.result = "error"
 	}
-	firstByte := any(nil)
-	if row.firstByte != nil {
-		firstByte = row.firstByte
+	if sample.attempts == 0 {
+		sample.attempts = 1
 	}
+	if sample.total == 0 {
+		sample.total = int(prompt + completion)
+	}
+	return sample
+}
+
+func (g *metricsGroup) add(sample metricsSample) {
 	g.requests++
-	if success {
+	switch sample.result {
+	case "success":
 		g.success++
-	}
-	if rateLimited {
+	case "rate_limited":
 		g.rateLimited++
-	}
-	if error_ {
+	default:
 		g.errors++
 	}
-	g.attempts += attempts
-	if attempts > 1 {
+	g.attempts += sample.attempts
+	if sample.attempts > 1 {
 		g.retried++
 	}
-	g.results[result]++
-	if finish != "" {
-		g.finishReasons[finish]++
+	g.results[sample.result]++
+	if sample.finish != "" {
+		g.finishReasons[sample.finish]++
 	}
-	g.promptTokens += int(prompt)
-	g.completionTok += int(completion)
-	g.totalTokens += total
-	g.reasoningTok += int(number(row.reasoning))
-	g.cachedTokens += int(number(row.cached))
-	if latency != nil {
-		g.latency = append(g.latency, number(latency))
+	g.promptTokens += sample.prompt
+	g.completionTok += sample.completion
+	g.totalTokens += sample.total
+	g.reasoningTok += sample.reasoning
+	g.cachedTokens += sample.cached
+	if sample.hasElapsed {
+		g.latency = append(g.latency, sample.elapsed)
 	}
-	if firstByte != nil {
-		g.firstByte = append(g.firstByte, number(firstByte))
+	if sample.hasFirstByte {
+		g.firstByte = append(g.firstByte, sample.firstByte)
 	}
-	if row.startedAt > g.lastUsed {
-		g.lastUsed = row.startedAt
+	if sample.startedAt > g.lastUsed {
+		g.lastUsed = sample.startedAt
 	}
 }
 
@@ -204,20 +206,16 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		params = append(params, accountID)
 	}
 	query := `SELECT model, account_id, key_id, result, started_at,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.elapsed_ms') END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.first_byte_ms') END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.account_name') END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.usage.prompt_tokens') END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.usage.completion_tokens') END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.usage.total_tokens') END,
-		CASE WHEN json_valid(payload) THEN COALESCE(
-			json_extract(payload, '$.usage.completion_tokens_details.reasoning_tokens'),
-			json_extract(payload, '$.usage.reasoning_tokens')
-		) END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.usage.cached_tokens') END,
-		CASE WHEN json_valid(payload) THEN json_extract(payload, '$.finish_reason') END,
-		CASE WHEN json_valid(payload) THEN json_array_length(payload, '$.attempts') END
-		FROM requests WHERE ` + strings.Join(clauses, " AND ")
+		json_extract(payload, '$.elapsed_ms'),
+		json_extract(payload, '$.first_byte_ms'),
+		json_extract(payload, '$.account_name'),
+		json_extract(payload, '$.prompt_tokens'),
+		json_extract(payload, '$.completion_tokens'),
+		json_extract(payload, '$.total_tokens'),
+		json_extract(payload, '$.reasoning_tokens'),
+		json_extract(payload, '$.cached_tokens'),
+		json_extract(payload, '$.finish_reason'),
+		json_extract(payload, '$.attempt_count')` + finishedSource + strings.Join(clauses, " AND ")
 	rows, err := db.QueryContext(ctx, query, params...)
 	if err != nil {
 		return nil, err
@@ -229,7 +227,11 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	accounts := map[string]*metricsGroup{}
 	keys := map[string]*metricsGroup{}
 	modelAccounts := map[string]map[string]*metricsGroup{}
-	names := map[string]string{}
+	type accountLabel struct {
+		name string
+		at   float64
+	}
+	labels := map[string]accountLabel{}
 	interval := int64(3600)
 	if until-since > 2*86400 {
 		interval = 86400
@@ -258,19 +260,21 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 			keyKey = "匿名"
 		}
 		if name, ok := accountName.(string); ok && name != "" {
-			names[accountKey] = name
-		} else if _, seen := names[accountKey]; !seen {
-			names[accountKey] = accountKey
+			previous := labels[accountKey]
+			if previous.name == "" || row.startedAt > previous.at || (row.startedAt == previous.at && name < previous.name) {
+				labels[accountKey] = accountLabel{name, row.startedAt}
+			}
 		}
 		bucket := int64(math.Floor(row.startedAt/float64(interval))) * interval
-		groups := []*metricsGroup{totals, groupAt(models, modelKey), groupAt(accounts, accountKey), groupAt(keys, keyKey), groupAt(series, bucket)}
-		if _, ok := modelAccounts[modelKey]; !ok {
-			modelAccounts[modelKey] = map[string]*metricsGroup{}
+		perAccount := modelAccounts[modelKey]
+		if perAccount == nil {
+			perAccount = map[string]*metricsGroup{}
+			modelAccounts[modelKey] = perAccount
 		}
-		groups = append(groups, groupAt(modelAccounts[modelKey], accountKey))
-		row.model = modelKey
+		groups := [...]*metricsGroup{totals, groupAt(models, modelKey), groupAt(accounts, accountKey), groupAt(keys, keyKey), groupAt(series, bucket), groupAt(perAccount, accountKey)}
+		sample := row.sample()
 		for _, g := range groups {
-			addToGroup(row, g)
+			g.add(sample)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -289,17 +293,30 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		}
 	}
 
+	nameFor := func(account string) string {
+		if label, ok := labels[account]; ok {
+			return label.name
+		}
+		return account
+	}
 	modelsOut := map[string]any{}
 	for key, value := range models {
 		accountsOut := make([]any, 0, len(modelAccounts[key]))
 		for account, metrics := range modelAccounts[key] {
-			accountsOut = append(accountsOut, mergeAccountEntry(account, names[account], metrics))
+			entry := metrics.export()
+			entry["account_id"] = account
+			entry["name"] = nameFor(account)
+			accountsOut = append(accountsOut, entry)
 		}
-		modelsOut[key] = mergeWith(map[string]any{}, value.export(), map[string]any{"accounts": accountsOut})
+		entry := value.export()
+		entry["accounts"] = accountsOut
+		modelsOut[key] = entry
 	}
 	accountsOut2 := map[string]any{}
 	for key, value := range accounts {
-		accountsOut2[key] = mergeWith(value.export(), map[string]any{"name": names[key]}, nil)
+		entry := value.export()
+		entry["name"] = nameFor(key)
+		accountsOut2[key] = entry
 	}
 	keysOut := map[string]any{}
 	for key, value := range keys {
@@ -307,7 +324,9 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	}
 	seriesList := make([]any, 0, len(series))
 	for _, bucket := range sortedBuckets(series) {
-		seriesList = append(seriesList, mergeWith(map[string]any{"timestamp": bucket}, series[bucket].export(), nil))
+		entry := series[bucket].export()
+		entry["timestamp"] = bucket
+		seriesList = append(seriesList, entry)
 	}
 	return map[string]any{
 		"totals":           totals.export(),
@@ -323,20 +342,6 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		"active":           activeCount,
 		"basis":            "final_client_outcome",
 	}, nil
-}
-
-func mergeAccountEntry(account, name string, metrics *metricsGroup) map[string]any {
-	return mergeWith(map[string]any{"account_id": account, "name": name}, metrics.export(), nil)
-}
-
-func mergeWith(base, overlay map[string]any, extra map[string]any) map[string]any {
-	for k, v := range overlay {
-		base[k] = v
-	}
-	for k, v := range extra {
-		base[k] = v
-	}
-	return base
 }
 
 func groupAt[V comparable](m map[V]*metricsGroup, key V) *metricsGroup {
@@ -425,11 +430,14 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 		return nil, err
 	}
 	s.mu.Lock()
-	s.metricsCache[key] = metricsCacheEntry{revision: revision, expires: time.Now().Add(15 * time.Second), value: result}
-	if len(s.metricsCache) > 16 {
-		for k := range s.metricsCache {
-			delete(s.metricsCache, k)
-			break
+	result["active"] = len(s.active)
+	if s.metricsRev == revision {
+		s.metricsCache[key] = metricsCacheEntry{revision: revision, expires: time.Now().Add(15 * time.Second), value: result}
+		if len(s.metricsCache) > 16 {
+			for k := range s.metricsCache {
+				delete(s.metricsCache, k)
+				break
+			}
 		}
 	}
 	s.mu.Unlock()

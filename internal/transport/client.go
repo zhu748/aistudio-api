@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -244,9 +245,17 @@ func (m *Manager) Do(ctx context.Context, opts RequestOptions) (*Response, error
 	sampleOnly := resp.StatusCode >= 300
 	if sampleOnly {
 		limit = min(limit, maxErrorBodyBytes)
+	} else if resp.ContentLength > limit {
+		return nil, ErrResponseTooLarge
 	}
 	mem := requestmemory.FromContext(ctx)
-	body, complete, err := readAllLimit(resp.Body, limit, mem.ReserveResponse)
+	var size int
+	if mem != nil && !sampleOnly && resp.ContentLength > 0 {
+		if bounded := min(resp.ContentLength, limit); bounded <= math.MaxInt {
+			size = int(bounded)
+		}
+	}
+	body, complete, err := readAllLimit(resp.Body, limit, size, mem.ReserveResponse)
 	if err != nil && (!sampleOnly || ctx.Err() != nil || errors.Is(err, requestmemory.ErrLimitExceeded)) {
 		return nil, err
 	}
@@ -334,8 +343,8 @@ func (m *Manager) buildRequest(ctx context.Context, client *http.Client, opts Re
 	return req, nil
 }
 
-func readAllLimit(r io.Reader, limit int64, reserve func(int) error) ([]byte, bool, error) {
-	body, err := requestmemory.ReadAll(io.LimitReader(r, limit), reserve)
+func readAllLimit(r io.Reader, limit int64, size int, reserve func(int) error) ([]byte, bool, error) {
+	body, err := requestmemory.ReadAllSized(io.LimitReader(r, limit), size, reserve)
 	if err != nil {
 		return body, false, fmt.Errorf("HTTP response read failed: %w", err)
 	}

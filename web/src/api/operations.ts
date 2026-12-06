@@ -210,8 +210,8 @@ export interface ProxyCheck {
 }
 
 export const operationsApi = {
-  metrics(params: URLSearchParams) {
-    return request<RequestMetricsResponse>(`/api/requests/stats?${params}`)
+  metrics(params: URLSearchParams, signal?: AbortSignal) {
+    return request<RequestMetricsResponse>(`/api/requests/stats?${params}`, { signal })
   },
   active() {
     return request<{ items: RequestSummary[]; total: number }>('/api/requests/active?summary=true')

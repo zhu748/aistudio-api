@@ -51,7 +51,6 @@ type resumeRun struct {
 	key        resumeIdentity
 	records    []resumeRecord
 	partial    []byte
-	scanOffset int
 	bytes      int
 	unary      []byte
 	isSSE      bool
@@ -169,14 +168,8 @@ func (reg *resumeRegistry) lookup(owner, key resumeIdentity) (*resumeRun, bool, 
 		}
 	}
 	run, ok := reg.runs[id]
-	if ok {
-		run.mu.Lock()
-		expired := run.attachment == nil && !run.expiresAt.IsZero() && now.After(run.expiresAt)
-		run.mu.Unlock()
-		if expired {
-			reg.retireLocked(run, "expired")
-			return nil, false, true
-		}
+	if ok && reg.retireExpiredLocked(run, now) {
+		return nil, false, true
 	}
 	return run, ok, false
 }
@@ -190,6 +183,28 @@ func combinedID(owner, key resumeIdentity) resumeIdentity {
 }
 
 func (reg *resumeRegistry) retireLocked(run *resumeRun, reason string) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	reg.retireRunLocked(run, reason)
+}
+
+func (reg *resumeRegistry) retireExpiredLocked(run *resumeRun, now time.Time) bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if !run.expiredLocked(now) {
+		return false
+	}
+	reg.retireRunLocked(run, "expired")
+	return true
+}
+
+func (r *resumeRun) expiredLocked(now time.Time) bool {
+	return r.attachment == nil && !r.expiresAt.IsZero() && !now.Before(r.expiresAt)
+}
+
+// retireRunLocked requires both the registry and run locks. In particular,
+// a new attachment cannot slip between checking that a run is idle and retiring it.
+func (reg *resumeRegistry) retireRunLocked(run *resumeRun, reason string) {
 	id := combinedID(run.owner, run.key)
 	if reg.runs[id] != run {
 		return
@@ -200,7 +215,6 @@ func (reg *resumeRegistry) retireLocked(run *resumeRun, reason string) {
 		delete(reg.ownerRuns, run.owner)
 	}
 	reg.discardJournalLocked(run)
-	run.mu.Lock()
 	run.retired = true
 	run.stopTimerLocked()
 	if run.attachment != nil {
@@ -208,8 +222,6 @@ func (reg *resumeRegistry) retireLocked(run *resumeRun, reason string) {
 		run.attachment = nil
 	}
 	run.epoch++
-	run.cond.Broadcast()
-	run.mu.Unlock()
 	if reason == "cancelled" && run.cancel != nil {
 		run.cancel()
 	}
@@ -221,20 +233,15 @@ func (reg *resumeRegistry) retireLocked(run *resumeRun, reason string) {
 	}
 }
 
-// discardJournalLocked releases replay storage while leaving the producer
-// and its run key available for explicit cancellation.
+// discardJournalLocked releases replay storage under both locks.
 func (reg *resumeRegistry) discardJournalLocked(run *resumeRun) {
-	run.mu.Lock()
-	size := run.bytes
+	reg.reserve(run.owner, -run.bytes)
 	run.bytes = 0
 	run.partial = nil
-	run.scanOffset = 0
 	run.records = nil
 	run.unary = nil
 	run.broken = true
 	run.cond.Broadcast()
-	run.mu.Unlock()
-	reg.reserve(run.owner, -size)
 }
 
 func (r *resumeRun) stopTimerLocked() {
@@ -257,10 +264,9 @@ func (r *resumeRun) whenIdleLocked(reg *resumeRegistry, delay time.Duration, rea
 		reg.mu.Lock()
 		defer reg.mu.Unlock()
 		r.mu.Lock()
-		idle := !r.retired && r.epoch == epoch && r.attachment == nil
-		r.mu.Unlock()
-		if idle {
-			reg.retireLocked(r, reason)
+		defer r.mu.Unlock()
+		if !r.retired && r.epoch == epoch && r.attachment == nil {
+			reg.retireRunLocked(r, reason)
 		}
 	})
 }
@@ -301,26 +307,14 @@ func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, c
 		return nil, true
 	}
 	if existing, exists := reg.runs[id]; exists {
-		existing.mu.Lock()
-		expired := existing.attachment == nil && !existing.expiresAt.IsZero() && time.Now().After(existing.expiresAt)
-		existing.mu.Unlock()
-		if expired {
-			reg.retireLocked(existing, "expired")
-			return nil, true
-		} else {
-			return nil, true
-		}
+		reg.retireExpiredLocked(existing, time.Now())
+		return nil, true
 	}
 	if len(reg.runs) >= resumeMaxRuns || reg.ownerRuns[owner] >= resumeOwnerRuns {
 		// Sweep any expired runs before rejecting.
 		now := time.Now()
 		for _, r := range reg.runs {
-			r.mu.Lock()
-			expired := r.attachment == nil && !r.expiresAt.IsZero() && now.After(r.expiresAt)
-			r.mu.Unlock()
-			if expired {
-				reg.retireLocked(r, "expired")
-			}
+			reg.retireExpiredLocked(r, now)
 		}
 	}
 	if len(reg.runs) >= resumeMaxRuns || reg.ownerRuns[owner] >= resumeOwnerRuns {
@@ -348,8 +342,8 @@ func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.broken || r.retired {
-		r.mu.Unlock()
 		return false
 	}
 	stored := false
@@ -362,9 +356,7 @@ func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
 	}
 	if stored {
 		r.cond.Broadcast()
-	}
-	r.mu.Unlock()
-	if !stored {
+	} else {
 		reg.discardJournalLocked(r)
 	}
 	return stored
@@ -372,43 +364,30 @@ func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
 
 // recordSSELocked charges only complete data records and the unfinished suffix.
 func (r *resumeRun) recordSSELocked(reg *resumeRegistry, data []byte) bool {
-	searchStart := r.scanOffset
-	if searchStart >= 3 {
-		searchStart -= 3
-	} else {
-		searchStart = 0
-	}
-	hadPartial := len(r.partial) > 0
-	consumed := false
+	scan := len(r.partial)
+	hadPartial := scan > 0
 	pending := data
 	if hadPartial {
-		reg.reserve(r.owner, -len(r.partial))
-		r.bytes -= len(r.partial)
+		reg.reserve(r.owner, -scan)
+		r.bytes -= scan
 		pending = append(r.partial, data...)
 	}
 	r.partial = nil
-	for {
-		sub := pending[searchStart:]
-		lfIdx := bytes.Index(sub, []byte("\n\n"))
-		crlfIdx := bytes.Index(sub, []byte("\r\n\r\n"))
-		relEnd := -1
-		switch {
-		case lfIdx >= 0 && crlfIdx >= 0:
-			if lfIdx < crlfIdx {
-				relEnd = lfIdx + 2
-			} else {
-				relEnd = crlfIdx + 4
-			}
-		case lfIdx >= 0:
-			relEnd = lfIdx + 2
-		case crlfIdx >= 0:
-			relEnd = crlfIdx + 4
-		}
-		if relEnd < 0 {
+	start := 0
+	for scan < len(pending) {
+		rel := bytes.IndexByte(pending[scan:], '\n')
+		if rel < 0 {
 			break
 		}
-		end := searchStart + relEnd
-		record := pending[:end]
+		lineEnd := scan + rel
+		scan = lineEnd + 1
+		if lineEnd > start && pending[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		if lineEnd > start && pending[lineEnd-1] != '\n' {
+			continue
+		}
+		record := pending[start:scan]
 		if isDataRecord(record) {
 			if len(r.records) >= maxResumeRecords || !reg.reserve(r.owner, len(record)) {
 				return false
@@ -416,24 +395,22 @@ func (r *resumeRun) recordSSELocked(reg *resumeRegistry, data []byte) bool {
 			r.records = append(r.records, resumeRecord{data: bytes.Clone(record)})
 			r.bytes += len(record)
 		}
-		pending = pending[end:]
-		consumed = true
-		searchStart = 0
+		start = scan
 	}
 	// Retain only the unfinished suffix, never the caller's write buffer or
 	// an allocation that also held already counted or discarded records.
+	pending = pending[start:]
 	if len(pending) > 0 {
 		if !reg.reserve(r.owner, len(pending)) {
 			return false
 		}
 		r.bytes += len(pending)
-		if hadPartial && !consumed {
+		if hadPartial && start == 0 {
 			r.partial = pending
 		} else {
 			r.partial = bytes.Clone(pending)
 		}
 	}
-	r.scanOffset = len(r.partial)
 	return true
 }
 
@@ -455,7 +432,6 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 	reg.reserve(r.owner, -len(r.partial))
 	r.bytes -= len(r.partial)
 	r.partial = nil
-	r.scanOffset = 0
 	if !r.headersSet {
 		r.broken = true
 		if r.status == 0 || r.status == http.StatusOK {
@@ -676,7 +652,7 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 
 	run.mu.Lock()
 	switch {
-	case run.broken || run.retired:
+	case run.broken || run.retired || run.expiredLocked(time.Now()):
 		run.mu.Unlock()
 		s.writeCompatError(w, r, 410, "run cancelled or expired", "")
 		return

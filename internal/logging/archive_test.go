@@ -2,12 +2,49 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestLogArchiveReverseScanAcrossBlocks(t *testing.T) {
+	// Exercise both a block split inside a long JSON line and a final line
+	// from a legacy file with no newline terminator.
+	long := strings.Repeat("Xc", 1<<17)
+	middle, err := json.Marshal(Entry{Message: long})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pad := range []string{"", "\n", strings.Repeat("\n", 1<<16)} {
+		input := "{\"message\":\"old\"}\ninvalid\n" + string(middle) + "\r\n" +
+			"{\"message\":\"new\"}" + pad
+		var messages []string
+		err := scanJSONLReverse(t.Context(), strings.NewReader(input), int64(len(input)), func(row Entry) {
+			messages = append(messages, row.Message)
+		})
+		if err != nil || !slices.Equal(messages, []string{"new", long, "old"}) {
+			t.Fatalf("reverse scan with %d padding bytes read %d rows: %v", len(pad), len(messages), err)
+		}
+	}
+}
+
+func TestLogArchiveReverseScanStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	input := "{\"message\":\"old\"}\n{\"message\":\"new\"}\n"
+	var messages []string
+	err := scanJSONLReverse(ctx, strings.NewReader(input), int64(len(input)), func(row Entry) {
+		messages = append(messages, row.Message)
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || !slices.Equal(messages, []string{"new"}) {
+		t.Fatalf("cancelled reverse scan: messages=%v err=%v", messages, err)
+	}
+}
 
 func TestLogArchiveScanStopsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -65,6 +102,10 @@ func TestLogArchivePersistRotateAndQuery(t *testing.T) {
 	}
 	if entries[0].RequestID != "req_3" || entries[2].RequestID != "req_1" {
 		t.Fatalf("expected desc order [req_3 .. req_1], got %q .. %q", entries[0].RequestID, entries[2].RequestID)
+	}
+	page, paginatedTotal, _ := QueryArchive("INFO", "archive entry", "desc", "", "", "", "", 2, 1)
+	if paginatedTotal != total || len(page) != 1 || page[0].RequestID != "req_2" {
+		t.Fatalf("second archive page: %+v total=%d", page, paginatedTotal)
 	}
 
 	// Filtering by level=ERROR and account_id=acc_a.

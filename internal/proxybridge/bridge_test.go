@@ -1,6 +1,7 @@
 package proxybridge
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"net"
 	"net/url"
@@ -135,18 +136,25 @@ func TestFindBinaryRejectsDirectoryAndNonExecutable(t *testing.T) {
 	}
 }
 
-func TestManagerURILockDoesNotStoreRawCredentials(t *testing.T) {
+func TestManagerURILockSerializesAndReleasesEntries(t *testing.T) {
 	m := newManager()
 	uri := "turn://alice:super-secret-pass@turn.example.com:3478"
-	_ = m.uriLock(uri)
-	for k := range m.uriLocks {
-		if k == uri {
-			t.Fatal("uriLocks must not store raw URI containing credentials")
-		}
+	unlock := m.lockURI(uri, true)
+	if m.uriLocks[sha256.Sum256([]byte(uri))] == nil {
+		t.Fatal("URI lock must be keyed by its digest")
 	}
-	m.ShutdownAll()
+	if duplicate := m.lockURI(uri, false); duplicate != nil {
+		duplicate()
+		t.Fatal("second operation acquired the same URI lock")
+	}
+	other := m.lockURI("turn://other.example.com:3478", false)
+	if other == nil {
+		t.Fatal("independent URI was blocked")
+	}
+	other()
+	unlock()
 	if len(m.uriLocks) != 0 {
-		t.Fatalf("expected uriLocks cleared on ShutdownAll, got %d", len(m.uriLocks))
+		t.Fatalf("expected released URI locks to be removed, got %d", len(m.uriLocks))
 	}
 }
 

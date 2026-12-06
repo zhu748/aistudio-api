@@ -493,30 +493,31 @@ func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences 
 	var stopSequence any
 	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
 	hasToolUse := false
-	appendThinking := func(text, sig string) {
-		if n := len(blocks); n > 0 {
-			if prev, ok := blocks[n-1].(map[string]any); ok && prev["type"] == "thinking" {
-				prevText, _ := prev["thinking"].(string)
-				prev["thinking"] = prevText + text
-				if sig != "" {
-					prev["signature"] = sig
-				}
-				return
-			}
+	var blockType, signature string
+	var fragments []string
+	flushText := func() {
+		if blockType == "" {
+			return
 		}
-		blocks = append(blocks, map[string]any{
-			"type": "thinking", "thinking": text, "signature": sig,
-		})
+		block := map[string]any{"type": blockType, blockType: strings.Join(fragments, "")}
+		if blockType == "thinking" {
+			block["signature"] = signature
+		}
+		blocks = append(blocks, block)
+		blockType, signature = "", ""
+		fragments = fragments[:0]
 	}
-	appendText := func(text string) {
-		if n := len(blocks); n > 0 {
-			if prev, ok := blocks[n-1].(map[string]any); ok && prev["type"] == "text" {
-				prevText, _ := prev["text"].(string)
-				prev["text"] = prevText + text
-				return
-			}
+	appendText := func(kind, text, sig string) {
+		if blockType != kind {
+			flushText()
+			blockType = kind
 		}
-		blocks = append(blocks, map[string]any{"type": "text", "text": text})
+		if text != "" {
+			fragments = append(fragments, text)
+		}
+		if sig != "" {
+			signature = sig
+		}
 	}
 	if len(candidates) > 0 {
 		cm := asMap(candidates[0])
@@ -531,10 +532,11 @@ func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences 
 				if s, ok := pm["thoughtSignature"].(string); ok {
 					sig = encodeSignatureEnvelope(s)
 				}
-				appendThinking(pickString(pm, "text"), sig)
+				appendText("thinking", pickString(pm, "text"), sig)
 				continue
 			}
 			if call := pickMap(pm, "functionCall"); call != nil {
+				flushText()
 				hasToolUse = true
 				args := call["args"]
 				if args == nil {
@@ -554,15 +556,16 @@ func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences 
 				continue
 			}
 			if md := inlineDataMarkdown(pm); md != "" {
-				appendText(md)
+				appendText("text", md, "")
 				continue
 			}
 			if s, ok := pm["text"].(string); ok {
-				appendText(s)
+				appendText("text", s, "")
 			}
 		}
 		stopReason = claudeStopReason(pickString(cm, "finishReason"), hasToolUse)
 	}
+	flushText()
 	if len(stopSequences) > 0 && len(blocks) > 0 {
 		stopBuf := NewStopSequenceBuffer(stopSequences)
 		filtered := make([]any, 0, len(blocks))

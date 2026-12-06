@@ -96,6 +96,27 @@ func TestSQLiteHistoryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
+	defer store.Close()
+	now := float64(time.Now().Unix())
+	for i, name := range []string{"New name", "Old name", ""} {
+		store.Finish(Record{
+			RequestID: name, StartedAt: now + []float64{-2, -3, -1}[i],
+			AccountID: "fixture", AccountName: name, Result: "success",
+			Model: "fixture-model", ElapsedMs: 10,
+		})
+	}
+	metrics, err := store.Metrics(now-10, now, "", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := metrics["accounts"].(map[string]any)["fixture"].(map[string]any)
+	if account["name"] != "New name" || account["requests"] != 3 || account["latency_p95_ms"] != 10.0 {
+		t.Fatalf("account metrics: %+v", account)
+	}
+}
+
 func TestClearContextCountsDeletedRowsAndPreservesRunning(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
 	defer s.Close()
