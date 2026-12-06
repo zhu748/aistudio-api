@@ -5,6 +5,7 @@ import { operationsApi, type ProxyStatus, type ProxyCheck, type ProxyAccount } f
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
+import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -252,31 +253,10 @@ usePageRefresh(load)
         测试不携带账号 Cookie。网络连通性通过后，仍需有效账号和可用签名服务才能完成模型调用。
       </p>
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div
-          v-for="check in checks"
-          :key="check.name"
-          class="rounded-lg border p-3 text-xs space-y-2"
-          :class="check.ok ? 'border-emerald-200 bg-emerald-50' : 'border-rose-200 bg-rose-50'"
-        >
-          <p class="font-semibold">
-            {{ check.name }} · {{ check.ok ? '通过' : '失败' }}
-          </p>
-          <p>
-            {{ check.elapsed_ms }}ms <span v-if="check.status_code">· HTTP {{ check.status_code }}</span>
-          </p>
-          <p
-            v-if="check.ip"
-            class="font-mono"
-          >
-            {{ check.ip }}
-          </p>
-          <p
-            v-if="check.error"
-            class="break-all text-rose-700"
-          >
-            {{ check.error }}
-          </p>
-        </div>
+        <ProxyCheckRows
+          :checks="checks"
+          roomy
+        />
       </div>
     </div>
     <div class="bg-white border border-slate-200 rounded-xl overflow-hidden">
