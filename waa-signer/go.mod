@@ -10,8 +10,8 @@ require (
 	github.com/bogdanfinn/utls v1.7.7-barnius
 	github.com/brainplusplus/go-browserforge v0.1.0
 	github.com/nlnwa/whatwg-url v0.6.2
-	golang.org/x/net v0.59.0
-	golang.org/x/text v0.42.0
+	golang.org/x/net v0.63.0
+	golang.org/x/text v0.44.0
 )
 
 require (
@@ -20,6 +20,6 @@ require (
 	github.com/bogdanfinn/fhttp v0.6.8 // indirect
 	github.com/klauspost/compress v1.20.1 // indirect
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
-	golang.org/x/crypto v0.57.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
+	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )
