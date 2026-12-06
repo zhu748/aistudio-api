@@ -11,7 +11,7 @@ require (
 	github.com/brainplusplus/go-browserforge v0.1.0
 	github.com/nlnwa/whatwg-url v0.6.2
 	golang.org/x/net v0.59.0
-	golang.org/x/text v0.42.0
+	golang.org/x/text v0.44.0
 )
 
 require (
