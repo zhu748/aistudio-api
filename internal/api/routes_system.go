@@ -262,7 +262,7 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": mode, "accounts": s.Rotator.AllStats()})
+		s.writeJSON(w, 200, s.Rotator.AllStats())
 	case "next":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -275,7 +275,7 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 		currentID := s.Store.ActiveID()
 		// Exclude currentID so sticky bonus does not re-pick the same account.
 		next := s.Rotator.GetNextAccount("", currentID, currentID, nil, nil, false)
-		if next == nil {
+		if next == nil || !s.Rotator.IsAccountAvailable(next.ID, "") {
 			s.writeJSON(w, 404, map[string]any{"detail": "没有可用的账号"})
 			return
 		}
@@ -284,7 +284,6 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 500, map[string]any{"detail": "切换失败"})
 			return
 		}
-		s.Rotator.ClearCooldown(next.ID, "")
 		s.writeJSON(w, 200, map[string]any{"ok": true, "account": map[string]any{"id": meta.ID, "name": meta.Name, "email": meta.Email}})
 	default:
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})

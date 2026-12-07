@@ -18,10 +18,28 @@ func (s *Service) ClaudeGeminiRequest(ctx context.Context, body []byte) (*Gemini
 	return s.ClaudeRequestFromObject(ctx, raw)
 }
 
+// HasUnsupportedClaudeThread reports whether raw carries a stateful thread directive.
+func HasUnsupportedClaudeThread(raw map[string]any) bool {
+	thread := pickMap(raw, "thread")
+	if thread == nil {
+		return false
+	}
+	switch pickString(thread, "type") {
+	case "create":
+		return true
+	case "continue":
+		return strings.TrimSpace(pickString(thread, "previous_message_id")) != ""
+	}
+	return false
+}
+
 func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]any) (*GeminiRequest, string, error) {
 	requestedModel := pickString(raw, "model")
 	if requestedModel == "" {
 		return nil, "", domain.RequestError(400, "model is required")
+	}
+	if HasUnsupportedClaudeThread(raw) {
+		return nil, "", domain.RequestError(400, "Message threads are not supported. Send the full conversation without 'thread'.")
 	}
 	rawMessages := pickList(raw, "messages")
 	if len(rawMessages) == 0 {
@@ -247,9 +265,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 	req.Tools = claudeTools(pickList(raw, "tools"))
 	req.ToolConfig = claudeToolChoice(raw["tool_choice"])
 	req.GenerationConfig = claudeGenerationConfig(raw)
-	if effort := pickString(pickMap(raw, "output_config"), "effort"); effort != "" {
-		req.ReasoningEffort = effort
-	} else if effort := pickString(pickMap(raw, "thinking"), "effort"); effort != "" {
+	if effort := claudeEffortWord(pickMap(raw, "thinking"), pickMap(raw, "output_config")); effort != "" {
 		req.ReasoningEffort = effort
 	}
 	return req, requestedModel, nil
@@ -408,31 +424,40 @@ func claudeGenerationConfig(raw map[string]any) map[string]any {
 			}
 		}
 	}
+	effortWord := claudeEffortWord(pickMap(raw, "thinking"), pickMap(raw, "output_config"))
 	if thinking := pickMap(raw, "thinking"); thinking != nil {
-		switch pickString(thinking, "type") {
+		switch strings.ToLower(strings.TrimSpace(pickString(thinking, "type"))) {
 		case "enabled":
-			budget, _ := asInt(thinking["budget_tokens"])
-			level := 3
-			switch {
-			case budget <= 0:
-				level = 3
-			case budget <= 2048:
-				level = 1
-			case budget <= 8192:
-				level = 2
-			case budget <= 32768:
-				level = 3
-			default:
-				level = 5
-			}
-			gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
-		case "adaptive":
-			effort := pickString(pickMap(raw, "output_config"), "effort")
-			if effort == "" {
-				effort = pickString(thinking, "effort")
-			}
-			if level, ok := parseThinkingLevel(effort); ok && level > 0 {
+			if level, ok := parseThinkingLevel(effortWord); ok {
+				if level == 0 {
+					gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
+				} else {
+					gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
+				}
+			} else {
+				budget, _ := asInt(thinking["budget_tokens"])
+				level := 3
+				switch {
+				case budget <= 0:
+					level = 3
+				case budget <= 2048:
+					level = 1
+				case budget <= 8192:
+					level = 2
+				case budget <= 32768:
+					level = 3
+				default:
+					level = 5
+				}
 				gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
+			}
+		case "adaptive":
+			if level, ok := parseThinkingLevel(effortWord); ok {
+				if level == 0 {
+					gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
+				} else {
+					gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
+				}
 			} else {
 				gc["thinkingConfig"] = map[string]any{"thinkingLevel": 2}
 			}
@@ -440,12 +465,20 @@ func claudeGenerationConfig(raw map[string]any) map[string]any {
 			gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
 		}
 	}
-	if effort := pickString(pickMap(raw, "output_config"), "effort"); effort != "" {
-		gc["reasoningEffort"] = effort
-	} else if effort := pickString(pickMap(raw, "thinking"), "effort"); effort != "" {
-		gc["reasoningEffort"] = effort
+	if effortWord != "" {
+		gc["reasoningEffort"] = effortWord
 	}
 	return gc
+}
+
+func claudeEffortWord(thinking, outputConfig map[string]any) string {
+	if word := normalizeReasoningEffortWord(pick(outputConfig, "effort")); word != "" {
+		return word
+	}
+	if word := normalizeReasoningEffortWord(pick(thinking, "effort")); word != "" {
+		return word
+	}
+	return ""
 }
 
 func claudeUsageFromGemini(um map[string]any) map[string]any {
@@ -558,7 +591,27 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 				}
 				continue
 			}
-			if call := pickMap(pm, "functionCall"); call != nil {
+			call := pickMap(pm, "functionCall")
+			if call == nil {
+				recordCompatSignatureDrop(trace, pm, "unsupported_claude_signature_carrier")
+			}
+			if s := pickString(pm, "text"); s != "" {
+				if text := stops.Feed(s, false); text != "" {
+					appendText("text", text, "")
+				}
+			}
+			if !stops.Matched() {
+				if md := inlineDataMarkdown(pm); md != "" {
+					flushPending()
+					appendText("text", md, "")
+				}
+			}
+			if code := codeText(pm); code != "" && !stops.Matched() {
+				if text := stops.Feed(code, false); text != "" {
+					appendText("text", text, "")
+				}
+			}
+			if call != nil && !stops.Matched() {
 				flushPending()
 				flushText()
 				if !upstreamStoppedNormally(rawFinish) {
@@ -578,24 +631,12 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 					"type": "tool_use", "id": id, "name": pickString(call, "name"), "input": args,
 				}
 				if sig := pickString(pm, "thoughtSignature"); sig != "" {
-					block["thoughtSignature"] = sig
+					block["extra_content"] = chatSignatureExtra(sig)
 					if trace != nil {
-						trace.RecordClientOutSig("function_call", "tool_use.thoughtSignature", sig, id, pickString(call, "name"))
+						trace.RecordClientOutSig("function_call", "extra_content", sig, id, pickString(call, "name"))
 					}
 				}
 				blocks = append(blocks, block)
-				continue
-			}
-			recordCompatSignatureDrop(trace, pm, "unsupported_claude_signature_carrier")
-			if md := inlineDataMarkdown(pm); md != "" {
-				flushPending()
-				appendText("text", md, "")
-				continue
-			}
-			if s := pickString(pm, "text"); s != "" {
-				if text := stops.Feed(s, false); text != "" {
-					appendText("text", text, "")
-				}
 			}
 		}
 	}
@@ -811,7 +852,24 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						}
 						continue
 					}
-					if call := pickMap(pm, "functionCall"); call != nil {
+					call := pickMap(pm, "functionCall")
+					if call == nil {
+						recordCompatSignatureDrop(trace, pm, "unsupported_claude_signature_carrier")
+					}
+					if text := pickString(pm, "text"); text != "" && !emitText(stopBuf.Feed(text, false)) {
+						return
+					}
+					if !stopBuf.Matched() {
+						if md := inlineDataMarkdown(pm); md != "" {
+							if !emitText(stopBuf.Flush()) || !emitText(md) {
+								return
+							}
+						}
+					}
+					if code := codeText(pm); code != "" && !stopBuf.Matched() && !emitText(stopBuf.Feed(code, false)) {
+						return
+					}
+					if call != nil && !stopBuf.Matched() {
 						hasToolUse = true
 						if !emitText(stopBuf.Flush()) || !closeBlock() {
 							return
@@ -822,8 +880,9 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 							callID = "toolu_" + randomHex(12)
 						}
 						toolBlock := map[string]any{"type": "tool_use", "id": callID, "name": pickString(call, "name"), "input": map[string]any{}}
-						if sig := pickString(pm, "thoughtSignature"); sig != "" {
-							toolBlock["thoughtSignature"] = sig
+						sig := pickString(pm, "thoughtSignature")
+						if sig != "" {
+							toolBlock["extra_content"] = chatSignatureExtra(sig)
 						}
 						if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_start", Data: map[string]any{
 							"type": "content_block_start", "index": blockIndex,
@@ -841,18 +900,9 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 							return
 						}
 						if trace != nil {
-							trace.RecordClientOutSig("function_call", "tool_use.thoughtSignature", pickString(toolBlock, "thoughtSignature"), callID, pickString(call, "name"))
+							trace.RecordClientOutSig("function_call", "extra_content", sig, callID, pickString(call, "name"))
 						}
 						blockIndex++
-						continue
-					}
-					recordCompatSignatureDrop(trace, pm, "unsupported_claude_signature_carrier")
-					if md := inlineDataMarkdown(pm); md != "" {
-						if !emitText(stopBuf.Flush()) || !emitText(md) {
-							return
-						}
-					} else if text := pickString(pm, "text"); text != "" && !emitText(stopBuf.Feed(text, false)) {
-						return
 					}
 				}
 			}

@@ -189,8 +189,8 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
         </div>
         <ConfigSwitch
           :model-value="form.dump_to_file"
-          label="采集扩展上游响应"
-          description="在快照中保存脱敏后的上游响应，可从请求详情下载。采集量受内存和文件大小限制"
+          label="保存客户端原始请求"
+          description="关闭时请求历史仅记录元数据；开启后保存脱敏后的客户端请求正文（上限 256 KiB）与上游扩展响应，可从请求详情查看和下载"
           @update:model-value="draft.edit('dump_to_file', $event)"
         />
       </div>

@@ -94,6 +94,9 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 		signerID:       config.ActiveWAAServer().ID,
 	}
 	s.resumes.history = hist
+	if client != nil && client.Session != nil && store != nil {
+		client.Session.BindStore(store)
+	}
 	s.loadSessions()
 	return s
 }
@@ -103,6 +106,9 @@ func (s *Server) StartShutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.closing)
 		s.resumes.close()
+		if s.Client != nil {
+			s.Client.Close()
+		}
 	})
 }
 
@@ -270,104 +276,36 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				s.mu.Unlock()
 			}()
 		}
-		// Body limits.
-		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
-			limit := int64(s.Settings.MaxRequestBytes)
-			if !isModelRequest {
-				if isImportPath(r.URL.Path) {
-					limit = int64(s.importBundleLimit())
-				} else {
-					limit = 1 << 20
-				}
-			} else if r.ContentLength > limit {
-				s.writeModelError(w, r, 413, "Request body exceeds configured limit", "INVALID_ARGUMENT")
-				return
-			}
-			r.Body = http.MaxBytesReader(w, r.Body, limit)
-		}
 		if s.Settings.RequestTimeout > 0 && !isLongLivedPath(r.URL.Path) {
 			ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Settings.RequestTimeout*float64(time.Second)))
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		var payload []byte
 		if isModelRequest {
 			mem := requestmemory.NewRequest(s.Memory)
 			defer mem.Close()
 			r = r.WithContext(mem.Context(r.Context()))
-			controller := http.NewResponseController(w)
-			deadline, hasDeadline := r.Context().Deadline()
-			if hasDeadline {
-				_ = controller.SetReadDeadline(deadline)
-			}
-			var err error
-			payload, err = readBody(r)
-			if hasDeadline {
-				_ = controller.SetReadDeadline(time.Time{})
-			}
-			switch {
-			case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
-				s.writeModelError(w, r, 504, "Request exceeded total timeout", "DEADLINE_EXCEEDED")
-				return
-			case errors.Is(err, ErrBodyTooLarge):
-				s.writeModelError(w, r, 413, "Request body exceeds configured limit", "INVALID_ARGUMENT")
-				return
-			case errors.Is(err, requestmemory.ErrLimitExceeded):
-				s.writeModelError(w, r, 503, "Gateway in-flight memory budget exhausted", "RESOURCE_EXHAUSTED")
-				return
-			case err != nil:
-				s.writeModelError(w, r, 400, "Unable to read request body", "INVALID_ARGUMENT")
-				return
-			}
-			r = withRequestBody(r, payload)
 			r = r.WithContext(requestctx.WithKeyID(r.Context(), verifiedKeyID))
 		}
 		recorder := &statusRecorder{ResponseWriter: w, status: 200}
 		w = recorder
 		var resumeW *resumeWriter
-		if isModel {
-			rw, prodCtx, status := s.beginResumeRun(w, r, clientCtx, requestID, start)
-			if status != 0 {
-				code := "invalid_run_key"
-				switch status {
-				case http.StatusForbidden:
-					code = "resume_requires_authentication"
-				case http.StatusConflict:
-					code = "use_attach"
-				case http.StatusGone:
-					code = "run_expired"
-				case http.StatusTooManyRequests:
-					code = "resume_limit"
-				case http.StatusServiceUnavailable:
-					code = "service_stopping"
-				}
-				s.writeResumeError(w, status, code)
-				return
-			}
-			if rw != nil {
-				resumeW = rw
-				w = rw
-				r = r.WithContext(prodCtx)
-				defer s.endResumeRun(resumeW)
-			}
-		}
 		var tracker *requestctx.Tracker
+		var trace *signatures.Trace
+		var payload []byte
 		isStream := false
 		initialModel := ""
+		panicked := false
+		captureClientPayload := false
 		if isModel {
+			captureClientPayload = s.dumpToFileEnabled()
 			// Per-request identity for model-turn scoping and traces.
 			proto := protocolFromPath(r.URL.Path)
-			trace := signatures.NewTrace(proto)
+			trace = signatures.NewTrace(proto)
 			tracker = requestctx.NewTracker(start)
-			if resumeW == nil {
-				recorder.tracker = tracker
-			} else {
-				resumeW.run.mu.Lock()
-				resumeW.run.tracker = tracker
-				resumeW.run.mu.Unlock()
-			}
+			recorder.tracker = tracker
 			tracker.SetKeyID(verifiedKeyID)
-			initialModel, isStream = requestHistoryMetadata(r, payload)
+			initialModel, isStream = requestHistoryMetadata(r, nil)
 			tracker.SetModel(initialModel, initialModel)
 			trace.SetContext(requestID, initialModel, "")
 			ctx := requestctx.WithRequestID(r.Context(), requestID)
@@ -402,10 +340,11 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					StatusCode:     0,
 				})
 			}
-		}
-
-		panicked := false
-		if isModel {
+			defer func() {
+				if resumeW != nil {
+					s.endResumeRun(resumeW)
+				}
+			}()
 			defer func() {
 				if s.History != nil && tracker != nil {
 					snap := tracker.Snapshot()
@@ -455,14 +394,33 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					const maxStoredPayload = 256 << 10
 					var storedRaw json.RawMessage
 					var clientBody string
+					var clientHeaders [][2]string
+					var clientHTTPVersion string
+					var clientBodyBytes int
 					truncated := false
-					if len(payload) <= maxStoredPayload && json.Valid(payload) {
-						storedRaw = json.RawMessage(payload)
-					} else if len(payload) > maxStoredPayload {
-						clientBody = truncateUTF8(payload, maxStoredPayload)
-						truncated = true
-					} else {
-						clientBody = string(payload)
+					if captureClientPayload && len(payload) > 0 {
+						clientHeaders = captureClientHeaders(r)
+						clientHTTPVersion = r.Proto
+						clientBodyBytes = len(payload)
+						if len(payload) <= maxStoredPayload && json.Valid(payload) {
+							if masked, ok := logging.MaskJSONBytes(payload); ok && len(masked) <= maxStoredPayload {
+								storedRaw = json.RawMessage(masked)
+							} else if ok {
+								clientBody = truncateUTF8(masked, maxStoredPayload)
+								truncated = true
+							} else {
+								storedRaw = json.RawMessage(logging.RedactText(string(payload)))
+								if !json.Valid(storedRaw) {
+									clientBody = string(storedRaw)
+									storedRaw = nil
+								}
+							}
+						} else if len(payload) > maxStoredPayload {
+							clientBody = logging.RedactText(truncateUTF8(payload, maxStoredPayload))
+							truncated = true
+						} else {
+							clientBody = logging.RedactText(string(payload))
+						}
 					}
 					rec := history.Record{
 						RequestID:           requestID,
@@ -480,9 +438,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 						ElapsedMs:           time.Since(start).Milliseconds(),
 						Payload:             storedRaw,
 						ClientBody:          clientBody,
-						ClientHeaders:       captureClientHeaders(r),
-						ClientHTTPVersion:   r.Proto,
-						ClientBodyBytes:     len(payload),
+						ClientHeaders:       clientHeaders,
+						ClientHTTPVersion:   clientHTTPVersion,
+						ClientBodyBytes:     clientBodyBytes,
 						ClientBodyTruncated: truncated,
 					}
 					applyRequestProgress(&rec, snap)
@@ -547,8 +505,132 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 		}()
 
+		// Body limits.
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+			limit := int64(s.Settings.MaxRequestBytes)
+			if !isModelRequest {
+				if isImportPath(r.URL.Path) {
+					limit = int64(s.importBundleLimit())
+				} else {
+					limit = 1 << 20
+				}
+			} else if r.ContentLength > limit {
+				msg := "Request body exceeds configured limit"
+				if tracker != nil {
+					tracker.SetError(msg)
+				}
+				s.writeModelError(w, r, 413, msg, "INVALID_ARGUMENT")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		if isModelRequest {
+			controller := http.NewResponseController(w)
+			deadline, hasDeadline := r.Context().Deadline()
+			if hasDeadline {
+				_ = controller.SetReadDeadline(deadline)
+			}
+			var err error
+			payload, err = readBody(r)
+			if hasDeadline {
+				_ = controller.SetReadDeadline(time.Time{})
+			}
+			switch {
+			case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
+				msg := "Request exceeded total timeout"
+				if tracker != nil {
+					tracker.SetError(msg)
+				}
+				s.writeModelError(w, r, 504, msg, "DEADLINE_EXCEEDED")
+				return
+			case errors.Is(err, ErrBodyTooLarge):
+				msg := "Request body exceeds configured limit"
+				if tracker != nil {
+					tracker.SetError(msg)
+				}
+				s.writeModelError(w, r, 413, msg, "INVALID_ARGUMENT")
+				return
+			case errors.Is(err, requestmemory.ErrLimitExceeded):
+				msg := "Gateway in-flight memory budget exhausted"
+				if tracker != nil {
+					tracker.SetError(msg)
+				}
+				s.writeModelError(w, r, 503, msg, "RESOURCE_EXHAUSTED")
+				return
+			case err != nil:
+				msg := "Unable to read request body"
+				if tracker != nil {
+					tracker.SetError(msg)
+				}
+				s.writeModelError(w, r, 400, msg, "INVALID_ARGUMENT")
+				return
+			}
+			r = withRequestBody(r, payload)
+			if tracker != nil {
+				parsedModel, parsedStream := requestHistoryMetadata(r, payload)
+				if parsedModel != "" || parsedStream != isStream {
+					initialModel, isStream = parsedModel, parsedStream
+					tracker.SetModel(initialModel, initialModel)
+					if trace != nil {
+						trace.SetContext(requestID, initialModel, "")
+					}
+					if s.History != nil {
+						s.History.Begin(history.Record{
+							RequestID:      requestID,
+							StartedAt:      float64(start.UnixMilli()) / 1000.0,
+							Method:         r.Method,
+							Path:           r.URL.Path,
+							Model:          initialModel,
+							RequestedModel: initialModel,
+							KeyID:          verifiedKeyID,
+							Protocol:       protocolFromPath(r.URL.Path),
+							IsStream:       isStream,
+							Result:         "running",
+							Stage:          "received",
+							StatusCode:     0,
+						})
+					}
+				}
+			}
+		}
+		if isModel {
+			rw, prodCtx, status := s.beginResumeRun(w, r, clientCtx, requestID, start)
+			if status != 0 {
+				code := "invalid_run_key"
+				switch status {
+				case http.StatusForbidden:
+					code = "resume_requires_authentication"
+				case http.StatusConflict:
+					code = "use_attach"
+				case http.StatusGone:
+					code = "run_expired"
+				case http.StatusTooManyRequests:
+					code = "resume_limit"
+				case http.StatusServiceUnavailable:
+					code = "service_stopping"
+				}
+				if tracker != nil {
+					tracker.SetError(code)
+				}
+				s.writeResumeError(w, status, code)
+				return
+			}
+			if rw != nil {
+				resumeW = rw
+				w = rw
+				r = r.WithContext(prodCtx)
+				resumeW.run.mu.Lock()
+				resumeW.run.tracker = tracker
+				resumeW.run.mu.Unlock()
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) dumpToFileEnabled() bool {
+	return config.Logging().DumpToFile || (s.Settings != nil && s.Settings.DumpToFile)
 }
 
 func captureClientHeaders(r *http.Request) [][2]string {

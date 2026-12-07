@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aistudioapi/internal/accounts"
@@ -495,6 +496,17 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	if bodyText == "" && len(rec.Payload) > 0 {
 		bodyText = string(rec.Payload)
 	}
+	if bodyText != "" {
+		if json.Valid([]byte(bodyText)) {
+			if masked, ok := logging.MaskJSONBytes([]byte(bodyText)); ok {
+				bodyText = string(masked)
+			} else {
+				bodyText = logging.RedactText(bodyText)
+			}
+		} else {
+			bodyText = logging.RedactText(bodyText)
+		}
+	}
 	download := queryBoolPtr(r, "download")
 	isDownload := download != nil && *download
 	if bodyText == "" {
@@ -504,13 +516,20 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 		}
 		s.writeJSON(w, 200, map[string]any{
 			"available": false,
-			"note":      "此请求未保存客户端请求载荷",
+			"note":      "此请求未采集客户端原始请求。可在「设置 → 日志与调试」中开启「保存客户端原始请求」以采集后续请求。",
 		})
 		return
 	}
-	headers := rec.ClientHeaders
-	if headers == nil {
-		headers = [][2]string{}
+	headers := make([][2]string, 0, len(rec.ClientHeaders))
+	for _, h := range rec.ClientHeaders {
+		val := h[1]
+		switch strings.ToLower(strings.TrimSpace(h[0])) {
+		case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "x-aistudio-run-key":
+			val = "[REDACTED]"
+		default:
+			val = logging.RedactText(val)
+		}
+		headers = append(headers, [2]string{h[0], val})
 	}
 	bodyBytes := rec.ClientBodyBytes
 	if bodyBytes == 0 {
@@ -546,7 +565,7 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	}
 	s.writeJSON(w, 200, map[string]any{
 		"available": true,
-		"note":      "client request payload",
+		"note":      "已保存客户端请求正文（鉴权凭据与敏感字段已脱敏）。",
 		"payload": map[string]any{
 			"client_request":         clientReq,
 			"body":                   parsedBody,
@@ -634,26 +653,69 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		}
 		defer cleanup()
 
-		checks := []map[string]any{}
+		checks := make([]map[string]any, 3)
+		targets := []struct {
+			name string
+			url  string
+		}{
+			{name: "Google 网络", url: "https://www.google.com/generate_204"},
+			{name: "AI Studio", url: "https://aistudio.google.com/"},
+			{name: "出口 IP", url: "https://api.ipify.org?format=json"},
+		}
+		var wg sync.WaitGroup
+		for i, target := range targets {
+			wg.Add(1)
+			go func(idx int, name, rawURL string) {
+				defer wg.Done()
+				start := time.Now()
+				entry := map[string]any{"name": name}
+				req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL, nil)
+				if reqErr != nil {
+					entry["ok"] = false
+					entry["error"] = logging.RedactText(reqErr.Error())
+					entry["elapsed_ms"] = float64(time.Since(start).Microseconds()) / 1000.0
+					checks[idx] = entry
+					return
+				}
+				resp, doErr := client.Do(req)
+				if doErr != nil {
+					entry["ok"] = false
+					errMsg := logging.RedactText(doErr.Error())
+					if len(errMsg) > 300 {
+						errMsg = errMsg[:300]
+					}
+					entry["error"] = errMsg
+					entry["elapsed_ms"] = float64(time.Since(start).Microseconds()) / 1000.0
+					checks[idx] = entry
+					return
+				}
+				bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				ok := resp.StatusCode < 400
+				entry["ok"] = ok
+				entry["status_code"] = resp.StatusCode
+				if name == "出口 IP" && ok {
+					var ipDoc struct {
+						IP string `json:"ip"`
+					}
+					if json.Unmarshal(bodyBytes, &ipDoc) == nil && strings.TrimSpace(ipDoc.IP) != "" {
+						ip := strings.TrimSpace(ipDoc.IP)
+						if len(ip) > 64 {
+							ip = ip[:64]
+						}
+						entry["ip"] = ip
+					}
+				}
+				entry["elapsed_ms"] = float64(time.Since(start).Microseconds()) / 1000.0
+				checks[idx] = entry
+			}(i, target.name, target.url)
+		}
+		wg.Wait()
 		allOK := true
-		for _, target := range []string{"https://www.google.com/generate_204", "https://aistudio.google.com/"} {
-			start := time.Now()
-			ok, statusCode, probeErr := probeHTTPWithClient(r.Context(), client, target)
-			if !ok {
+		for _, c := range checks {
+			if ok, _ := c["ok"].(bool); !ok {
 				allOK = false
 			}
-			entry := map[string]any{
-				"name":       target,
-				"ok":         ok,
-				"elapsed_ms": time.Since(start).Milliseconds(),
-			}
-			if statusCode > 0 {
-				entry["status_code"] = statusCode
-			}
-			if probeErr != "" {
-				entry["error"] = probeErr
-			}
-			checks = append(checks, entry)
 		}
 		s.writeJSON(w, 200, map[string]any{
 			"proxy":           logging.RedactText(proxy),

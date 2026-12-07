@@ -3,8 +3,12 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -69,6 +73,16 @@ func splitGeminiAction(path string) (string, string) {
 	return path, ""
 }
 
+func isMediaModelInfo(info map[string]any) bool {
+	if info == nil {
+		return false
+	}
+	img, _ := info["is_image_model"].(bool)
+	vid, _ := info["is_video_model"].(bool)
+	aud, _ := info["is_audio_model"].(bool)
+	return img || vid || aud
+}
+
 func (s *Server) listModelsWithVariants() []map[string]any {
 	base := s.Discovery.ListModelsResponse()
 	atCfg := application.AntiTruncationSettings()
@@ -80,18 +94,21 @@ func (s *Server) listModelsWithVariants() []map[string]any {
 		variantSet[strings.ToLower(m)] = true
 	}
 	out := make([]map[string]any, 0, len(base)+len(atCfg.Models)*2)
+	out = append(out, base...)
 	for _, m := range base {
-		out = append(out, m)
 		rawName := strings.TrimPrefix(stringValue(m["name"]), "models/")
 		if !variantSet[strings.ToLower(rawName)] {
+			continue
+		}
+		if isMediaModelInfo(s.Discovery.GetCachedModelInfo(rawName)) {
 			continue
 		}
 		for _, suffix := range []struct {
 			id    string
 			label string
 		}{
-			{application.BufferVariantSuffix, " [防截断]"},
 			{application.StreamVariantSuffix, " [防截断流式]"},
+			{application.BufferVariantSuffix, " [防截断]"},
 		} {
 			cloned := make(map[string]any, len(m))
 			for k, v := range m {
@@ -115,6 +132,9 @@ func (s *Server) getModelWithVariants(id string) (map[string]any, bool) {
 	if !ok || !variant.AntiTruncation {
 		return nil, false
 	}
+	if isMediaModelInfo(s.Discovery.GetCachedModelInfo(variant.ModelPath)) {
+		return nil, false
+	}
 	base, ok := s.Discovery.GetModel(variant.ModelPath)
 	if !ok {
 		return nil, false
@@ -133,6 +153,27 @@ func (s *Server) getModelWithVariants(id string) (map[string]any, bool) {
 		}
 	}
 	return cloned, true
+}
+
+var structuredPageTokenPattern = regexp.MustCompile(`^v1\.([1-9][0-9]{0,3})\.([1-9][0-9]{0,18})\.([0-9a-f]{32})$`)
+
+func catalogFingerprint(models []map[string]any) string {
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, m := range models {
+		name := strings.TrimPrefix(stringValue(m["name"]), "models/")
+		kind := byte('B')
+		if strings.HasSuffix(name, application.BufferVariantSuffix) {
+			kind = 'N'
+		} else if strings.HasSuffix(name, application.StreamVariantSuffix) {
+			kind = 'S'
+		}
+		_, _ = h.Write([]byte{kind})
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(name)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(name))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
@@ -158,20 +199,57 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 		pageSize := 0
 		if rawSize := strings.TrimSpace(q.Get("pageSize")); rawSize != "" {
 			n, err := strconv.Atoi(rawSize)
-			if err != nil || n <= 0 {
+			if err != nil {
+				if errors.Is(err, strconv.ErrRange) && rawSize[0] != '-' {
+					n = 1000
+				} else {
+					s.writeError(w, 400, "pageSize must be a positive integer", "INVALID_ARGUMENT")
+					return
+				}
+			}
+			if n <= 0 {
 				s.writeError(w, 400, "pageSize must be a positive integer", "INVALID_ARGUMENT")
 				return
+			}
+			if n > 1000 {
+				n = 1000
 			}
 			pageSize = n
 		}
 		offset := 0
+		expectedFP := ""
+		structured := false
 		if rawTok := strings.TrimSpace(q.Get("pageToken")); rawTok != "" {
-			n, err := strconv.Atoi(rawTok)
-			if err != nil || n < 0 {
-				s.writeError(w, 400, "invalid pageToken", "INVALID_ARGUMENT")
+			if m := structuredPageTokenPattern.FindStringSubmatch(rawTok); m != nil {
+				tokSize, _ := strconv.Atoi(m[1])
+				tokOffset, err := strconv.Atoi(m[2])
+				if err != nil || tokSize != pageSize || pageSize == 0 || tokOffset%pageSize != 0 {
+					s.writeError(w, 400, "Invalid pageToken or mismatched pageSize", "INVALID_ARGUMENT")
+					return
+				}
+				offset = tokOffset
+				expectedFP = m[3]
+				structured = true
+			} else {
+				n, err := strconv.Atoi(rawTok)
+				if err != nil || n < 0 {
+					s.writeError(w, 400, "invalid pageToken", "INVALID_ARGUMENT")
+					return
+				}
+				offset = n
+			}
+			if len(models) > 0 && offset >= len(models) {
+				s.writeError(w, 400, "Catalog or pageToken changed; restart pagination", "INVALID_ARGUMENT")
 				return
 			}
-			offset = n
+		}
+		fp := ""
+		if expectedFP != "" || structured {
+			fp = catalogFingerprint(models)
+			if expectedFP != fp {
+				s.writeError(w, 400, "Catalog or pageToken changed; restart pagination", "INVALID_ARGUMENT")
+				return
+			}
 		}
 		resp := map[string]any{}
 		if pageSize > 0 {
@@ -181,13 +259,15 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 			end := offset + min(pageSize, len(models)-offset)
 			resp["models"] = models[offset:end]
 			if end < len(models) {
-				resp["nextPageToken"] = strconv.Itoa(end)
+				if structured {
+					resp["nextPageToken"] = fmt.Sprintf("v1.%d.%d.%s", pageSize, end, fp)
+				} else {
+					resp["nextPageToken"] = strconv.Itoa(end)
+				}
 			}
 		} else {
 			if offset > 0 && offset < len(models) {
 				resp["models"] = models[offset:]
-			} else if offset >= len(models) && offset > 0 {
-				resp["models"] = []map[string]any{}
 			} else {
 				resp["models"] = models
 			}
@@ -269,8 +349,10 @@ func (s *Server) validateGeminiRequest(w http.ResponseWriter, req *application.G
 func (s *Server) handleGenerateContent(w http.ResponseWriter, r *http.Request, modelPath string, stream bool) {
 	req := s.parseGeminiBody(w, r, modelPath)
 	if req == nil {
+		rejectResume(r.Context())
 		return
 	}
+	activateResume(r.Context())
 	anti := parseAntiTruncationHeader(r)
 	if stream {
 		s.serveModelStream(w, r, req, anti, req.Model, false)

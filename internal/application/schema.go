@@ -348,13 +348,20 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 				enumHasNull = true
 				continue
 			}
-			vals = append(vals, stringOrValue(v))
+			sv := stringOrValue(v)
+			if s, ok := sv.(string); ok && s == "" {
+				continue
+			}
+			vals = append(vals, sv)
 		}
 		if len(vals) > 0 {
 			wire.SetAt(&out, wire.SchemaEnum, vals)
 		}
 	} else if cv, ok := schema["const"]; ok && cv != nil {
-		wire.SetAt(&out, wire.SchemaEnum, []any{stringOrValue(cv)})
+		sv := stringOrValue(cv)
+		if s, ok := sv.(string); !ok || s != "" {
+			wire.SetAt(&out, wire.SchemaEnum, []any{sv})
+		}
 	}
 	if nullable, ok := schema["nullable"].(bool); (ok && nullable) || inferredNullable || enumHasNull {
 		wire.SetAt(&out, wire.SchemaNullable, true)
@@ -507,6 +514,451 @@ func sortedKeys(m map[string]any) []string {
 	return keys
 }
 
+const (
+	toolArgumentsSchemaNote = "Arguments must follow this JSON Schema: "
+	responseSchemaNote      = "The response must follow this JSON Schema: "
+	maxSchemaExpansionDepth = 64
+	maxSchemaExpansionNodes = 10000
+)
+
+var declarationLossyKeys = map[string]bool{
+	"additionalProperties":  true,
+	"additional_properties": true,
+	"prefixItems":           true,
+	"prefix_items":          true,
+	"propertyNames":         true,
+	"property_names":        true,
+	"exclusiveMinimum":      true,
+	"exclusive_minimum":     true,
+	"exclusiveMaximum":      true,
+	"exclusive_maximum":     true,
+	"uniqueItems":           true,
+	"unique_items":          true,
+	"multipleOf":            true,
+	"multiple_of":           true,
+	"patternProperties":     true,
+	"pattern_properties":    true,
+	"dependentSchemas":      true,
+	"dependent_schemas":     true,
+	"dependentRequired":     true,
+	"dependent_required":    true,
+	"contains":              true,
+	"minContains":           true,
+	"min_contains":          true,
+	"maxContains":           true,
+	"max_contains":          true,
+	"$ref":                  true,
+}
+
+var responseLossyKeys = map[string]bool{
+	"prefixItems":        true,
+	"prefix_items":       true,
+	"propertyNames":      true,
+	"property_names":     true,
+	"exclusiveMinimum":   true,
+	"exclusive_minimum":  true,
+	"exclusiveMaximum":   true,
+	"exclusive_maximum":  true,
+	"uniqueItems":        true,
+	"unique_items":       true,
+	"multipleOf":         true,
+	"multiple_of":        true,
+	"patternProperties":  true,
+	"pattern_properties": true,
+	"dependentSchemas":   true,
+	"dependent_schemas":  true,
+	"dependentRequired":  true,
+	"dependent_required": true,
+	"contains":           true,
+	"minContains":        true,
+	"min_contains":       true,
+	"maxContains":        true,
+	"max_contains":       true,
+}
+
+var shapeKeyAliases = map[string]string{
+	"minLength":        "min_length",
+	"maxLength":        "max_length",
+	"minItems":         "min_items",
+	"maxItems":         "max_items",
+	"minProperties":    "min_properties",
+	"maxProperties":    "max_properties",
+	"propertyOrdering": "property_ordering",
+}
+
+func deepCopyJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(x))
+		for k, val := range x {
+			cp[k] = deepCopyJSONValue(val)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = deepCopyJSONValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func deepCopySchemaMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp, _ := deepCopyJSONValue(m).(map[string]any)
+	return cp
+}
+
+func completeRequiredAtNode(schema map[string]any) {
+	reqList := asList(schema["required"])
+	if len(reqList) == 0 {
+		return
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, item := range reqList {
+		name, ok := item.(string)
+		if !ok || name == "" {
+			continue
+		}
+		if props != nil {
+			if _, exists := props[name]; exists {
+				continue
+			}
+		}
+		if props == nil {
+			props = map[string]any{}
+			schema["properties"] = props
+		}
+		props[name] = map[string]any{}
+	}
+}
+
+func defineRequiredProperties(schema map[string]any) {
+	if schema == nil {
+		return
+	}
+	completeRequiredAtNode(schema)
+	for key, child := range schema {
+		switch key {
+		case "properties", "$defs", "definitions":
+			if m, ok := child.(map[string]any); ok {
+				for _, nested := range m {
+					if nm, ok := nested.(map[string]any); ok {
+						defineRequiredProperties(nm)
+					}
+				}
+			}
+		case "items", "additionalProperties", "additional_properties", "not", "not_":
+			if nm, ok := child.(map[string]any); ok {
+				defineRequiredProperties(nm)
+			}
+		case "anyOf", "any_of", "oneOf", "one_of", "allOf", "all_of", "prefixItems", "prefix_items":
+			if list, ok := child.([]any); ok {
+				for _, item := range list {
+					if nm, ok := item.(map[string]any); ok {
+						defineRequiredProperties(nm)
+					}
+				}
+			}
+		}
+	}
+}
+
+func schemaHasLossyKeys(node any, response bool) bool {
+	switch x := node.(type) {
+	case map[string]any:
+		for key, val := range x {
+			if response {
+				if responseLossyKeys[key] {
+					return true
+				}
+				if key == "additionalProperties" || key == "additional_properties" {
+					if b, ok := val.(bool); !ok || b {
+						return true
+					}
+				}
+			} else if declarationLossyKeys[key] {
+				if key == "additionalProperties" || key == "additional_properties" {
+					if b, ok := val.(bool); !ok || b {
+						return true
+					}
+				} else {
+					return true
+				}
+			}
+			if schemaHasLossyKeys(val, response) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range x {
+			if schemaHasLossyKeys(item, response) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func schemaHasEmptyEnum(node any) bool {
+	switch x := node.(type) {
+	case map[string]any:
+		switch enum := x["enum"].(type) {
+		case []any:
+			for _, v := range enum {
+				if s, ok := v.(string); ok && s == "" {
+					return true
+				}
+			}
+		case []string:
+			for _, s := range enum {
+				if s == "" {
+					return true
+				}
+			}
+		}
+		for _, val := range x {
+			if schemaHasEmptyEnum(val) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range x {
+			if schemaHasEmptyEnum(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+type schemaExpandStatus struct {
+	cyclicOrUnresolved bool
+	exceededBudget     bool
+}
+
+func checkSchemaExpandable(schema map[string]any) schemaExpandStatus {
+	remaining := maxSchemaExpansionNodes
+	var status schemaExpandStatus
+	var walk func(node any, active map[string]bool, depth int)
+	walk = func(node any, active map[string]bool, depth int) {
+		if status.exceededBudget {
+			return
+		}
+		remaining--
+		if depth > maxSchemaExpansionDepth || remaining < 0 {
+			status.exceededBudget = true
+			return
+		}
+		switch x := node.(type) {
+		case []any:
+			for _, item := range x {
+				walk(item, active, depth+1)
+				if status.exceededBudget {
+					return
+				}
+			}
+		case map[string]any:
+			if ref, ok := x["$ref"].(string); ok && ref != "" {
+				if !strings.HasPrefix(ref, "#/") {
+					status.cyclicOrUnresolved = true
+					return
+				}
+				if active[ref] {
+					status.cyclicOrUnresolved = true
+					return
+				}
+				target, found := lookupJSONPointer(schema, ref)
+				if !found {
+					status.cyclicOrUnresolved = true
+					return
+				}
+				active[ref] = true
+				walk(target, active, depth+1)
+				delete(active, ref)
+				for k, v := range x {
+					if k == "$ref" {
+						continue
+					}
+					walk(v, active, depth+1)
+					if status.exceededBudget {
+						return
+					}
+				}
+				return
+			}
+			for key, val := range x {
+				if key == "$defs" || key == "definitions" {
+					continue
+				}
+				switch key {
+				case "properties", "patternProperties", "dependentSchemas":
+					if m, ok := val.(map[string]any); ok {
+						for _, child := range m {
+							walk(child, active, depth+1)
+						}
+					}
+				case "items", "prefixItems", "prefix_items", "anyOf", "any_of", "oneOf", "one_of",
+					"allOf", "all_of", "not", "not_", "additionalProperties", "propertyNames",
+					"contains", "if", "then", "else":
+					walk(val, active, depth+1)
+				}
+				if status.exceededBudget {
+					return
+				}
+			}
+		}
+	}
+	walk(schema, map[string]bool{}, 0)
+	return status
+}
+
+func toolSchemaShape(v any) map[string]any {
+	res := map[string]any{}
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return res
+	}
+	for _, key := range []string{
+		"type", "format", "nullable", "description", "required",
+		"minimum", "maximum", "minLength", "maxLength", "pattern",
+		"minItems", "maxItems", "minProperties", "maxProperties", "propertyOrdering",
+	} {
+		if val, exists := m[key]; exists {
+			res[key] = val
+		} else if alias, ok := shapeKeyAliases[key]; ok {
+			if val, exists := m[alias]; exists {
+				res[key] = val
+			}
+		}
+	}
+	if constant, hasConst := m["const"]; hasConst && constant != nil {
+		prevDesc, _ := res["description"].(string)
+		res["description"] = prevDesc + "\nThe value must be: " + compactValue(constant)
+		switch cv := constant.(type) {
+		case bool:
+			res["type"] = "boolean"
+		case int, int64:
+			res["type"] = "integer"
+			res["minimum"] = cv
+			res["maximum"] = cv
+		case float64:
+			if cv == float64(int64(cv)) {
+				res["type"] = "integer"
+			} else {
+				res["type"] = "number"
+			}
+			res["minimum"] = cv
+			res["maximum"] = cv
+		case json.Number:
+			if n, err := cv.Float64(); err == nil {
+				if n == float64(int64(n)) && !strings.ContainsAny(cv.String(), ".eE") {
+					res["type"] = "integer"
+				} else {
+					res["type"] = "number"
+				}
+				res["minimum"] = cv
+				res["maximum"] = cv
+			}
+		case string:
+			res["type"] = "string"
+			res["enum"] = []any{cv}
+		case []any:
+			res["type"] = "array"
+		case map[string]any:
+			res["type"] = "object"
+		}
+	}
+	if enumList := asList(m["enum"]); len(enumList) > 0 {
+		allStr := true
+		for _, item := range enumList {
+			if _, ok := item.(string); !ok {
+				allStr = false
+				break
+			}
+		}
+		if allStr {
+			res["enum"] = enumList
+		}
+	}
+	isNullOnly := false
+	switch t := res["type"].(type) {
+	case string:
+		isNullOnly = strings.EqualFold(strings.TrimSpace(t), "null")
+	case []any:
+		if len(t) > 0 {
+			isNullOnly = true
+			for _, item := range t {
+				if s, ok := item.(string); !ok || !strings.EqualFold(strings.TrimSpace(s), "null") {
+					isNullOnly = false
+					break
+				}
+			}
+		}
+	}
+	if constant, hasConst := m["const"]; isNullOnly || (hasConst && constant == nil) {
+		res["type"] = "string"
+		res["nullable"] = true
+		res["description"] = "The value must be JSON null"
+	}
+	if props, ok := m["properties"].(map[string]any); ok {
+		cp := make(map[string]any, len(props))
+		for name, child := range props {
+			cp[name] = toolSchemaShape(child)
+		}
+		res["properties"] = cp
+	}
+	if items, exists := m["items"]; exists {
+		res["items"] = toolSchemaShape(items)
+	}
+	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
+		if branches := asList(m[key]); branches != nil {
+			cp := make([]any, len(branches))
+			for i, b := range branches {
+				cp[i] = toolSchemaShape(b)
+			}
+			res[key] = cp
+		}
+	}
+	return res
+}
+
+func compactSchemaJSON(schema map[string]any) string {
+	if _, hasDialect := schema["$schema"]; hasDialect {
+		cp := make(map[string]any, len(schema))
+		for k, v := range schema {
+			if k != "$schema" {
+				cp[k] = v
+			}
+		}
+		schema = cp
+	}
+	return wire.CompactJSON(schema)
+}
+
+func encodeSchemaWithFallback(schema map[string]any) ([]any, bool) {
+	status := checkSchemaExpandable(schema)
+	failed := status.cyclicOrUnresolved || status.exceededBudget
+	if status.exceededBudget {
+		shape := toolSchemaShape(schema)
+		if shapeStatus := checkSchemaExpandable(shape); !shapeStatus.exceededBudget && !shapeStatus.cyclicOrUnresolved {
+			return EncodeSchemaToWire(shape), true
+		}
+		return []any{6}, true
+	}
+	return EncodeSchemaToWire(schema), failed
+}
+
 // EncodeFunctionDeclaration encodes one function declaration.
 func EncodeFunctionDeclaration(decl map[string]any) ([]any, error) {
 	if nested, ok := decl["function"].(map[string]any); ok {
@@ -516,21 +968,40 @@ func EncodeFunctionDeclaration(decl map[string]any) ([]any, error) {
 	if name == "" {
 		return nil, domain.RequestError(400, "functionDeclarations[].name is required")
 	}
-	out := []any{wire.WireFunctionName(name)}
-	if desc, ok := firstString(decl["description"]); ok {
-		out = append(out, desc)
-	} else {
-		out = append(out, nil)
-	}
-	var params map[string]any
+	description, _ := firstString(decl["description"])
+	strict, _ := decl["strict"].(bool)
+
+	var rawParams any
 	for _, key := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema", "input_schema", "parameters_schema"} {
-		if m, ok := decl[key].(map[string]any); ok {
-			params = m
+		if v, exists := decl[key]; exists && v != nil {
+			if m, ok := v.(map[string]any); ok && len(m) == 0 {
+				continue
+			}
+			rawParams = v
 			break
 		}
 	}
-	if params != nil {
-		out = append(out, EncodeSchemaToWire(params))
+
+	out := []any{wire.WireFunctionName(name), nil}
+	if paramsMap, ok := rawParams.(map[string]any); ok && len(paramsMap) > 0 {
+		normalized := deepCopySchemaMap(paramsMap)
+		defineRequiredProperties(normalized)
+		paramsWire, encFailed := encodeSchemaWithFallback(normalized)
+		needsNote := encFailed || strict || schemaHasLossyKeys(normalized, false) || schemaHasEmptyEnum(normalized)
+		if needsNote && !strings.Contains(description, toolArgumentsSchemaNote) {
+			note := toolArgumentsSchemaNote + compactSchemaJSON(normalized)
+			if description != "" {
+				description += "\n" + note
+			} else {
+				description = note
+			}
+		}
+		out = append(out, paramsWire)
+	} else if paramsList, ok := rawParams.([]any); ok {
+		out = append(out, paramsList)
+	}
+	if description != "" {
+		out[1] = description
 	}
 	return wire.Compact(out, -1), nil
 }
@@ -538,15 +1009,43 @@ func EncodeFunctionDeclaration(decl map[string]any) ([]any, error) {
 // EncodeResponseSchema encodes a response schema with an optional description note
 // without mutating the caller's map.
 func EncodeResponseSchema(schema map[string]any, note string) []any {
-	if note != "" && schema != nil {
-		if desc, _ := firstString(schema["description"]); desc == "" {
-			cp := make(map[string]any, len(schema)+1)
-			for k, v := range schema {
-				cp[k] = v
-			}
-			cp["description"] = note
-			schema = cp
+	if schema == nil {
+		return EncodeSchemaToWire(nil)
+	}
+	encoded, encFailed := encodeSchemaWithFallback(schema)
+	effectiveNote := note
+	if effectiveNote != "" {
+		if desc, _ := firstString(schema["description"]); strings.TrimSpace(desc) != "" {
+			effectiveNote = ""
 		}
 	}
-	return EncodeSchemaToWire(schema)
+	needsNote := encFailed || schemaHasLossyKeys(schema, true) || schemaHasEmptyEnum(schema)
+	if needsNote || effectiveNote != "" {
+		var existing string
+		if len(encoded) > wire.SchemaDescription {
+			existing, _ = encoded[wire.SchemaDescription].(string)
+		}
+		desc := existing
+		if needsNote && !strings.Contains(desc, responseSchemaNote) {
+			suffix := responseSchemaNote + compactSchemaJSON(schema)
+			if desc != "" {
+				desc = strings.TrimSpace(desc + "\n" + suffix)
+			} else {
+				desc = suffix
+			}
+		}
+		if effectiveNote != "" {
+			if strings.TrimSpace(desc) != "" {
+				desc = effectiveNote + "\n" + desc
+			} else {
+				desc = effectiveNote
+			}
+		}
+		if desc != existing {
+			cp := append([]any{}, encoded...)
+			wire.SetAt(&cp, wire.SchemaDescription, desc)
+			encoded = wire.Compact(cp, wire.SchemaPropertyOrdering)
+		}
+	}
+	return encoded
 }

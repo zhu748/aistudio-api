@@ -928,6 +928,11 @@ func ModelSupportsNativePrefill(model string) bool {
 	return canonical != name && (strings.HasPrefix(canonical, "gemma-") || nativePrefillModels[canonical])
 }
 
+// IsTTSModel reports whether the model identifier denotes a text-to-speech model.
+func IsTTSModel(model string) bool {
+	return strings.Contains(NormalizeModelName(model), "tts")
+}
+
 // EnsureStaticCatalogFile is a debug helper for operators.
 func EnsureStaticCatalogFile(path string) error {
 	return os.WriteFile(path, staticModelsJSON, 0o644)

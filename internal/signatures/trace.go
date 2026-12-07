@@ -7,6 +7,7 @@ package signatures
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -190,6 +191,7 @@ type Trace struct {
 
 	inboundLogged  bool
 	outboundLogged bool
+	inboundSources map[any]string
 }
 
 // NewTrace creates a trace bound to a protocol label.
@@ -197,7 +199,11 @@ func NewTrace(protocol string) *Trace {
 	if protocol == "" {
 		protocol = "gemini"
 	}
-	return &Trace{Protocol: protocol, UpstreamInByCarrier: map[string]int{}}
+	return &Trace{
+		Protocol:            protocol,
+		UpstreamInByCarrier: map[string]int{},
+		inboundSources:      map[any]string{},
+	}
 }
 
 // ResetAttempt moves to the next attempt, clearing per-attempt fields while
@@ -266,6 +272,91 @@ func partCarrier(hasFC, hasFR, hasInline, hasCode, isThought bool, text string) 
 		return "tail_empty"
 	default:
 		return "text"
+	}
+}
+
+func (t *Trace) defaultInboundSourceLocked() string {
+	if t.Protocol == "" || t.Protocol == "gemini" {
+		return "client_native"
+	}
+	return "client_" + t.Protocol
+}
+
+// TagInboundSource remembers the latest nonempty origin label for a specific inbound part.
+func (t *Trace) TagInboundSource(part any, source string) {
+	if part == nil || source == "" {
+		return
+	}
+	typ := reflect.TypeOf(part)
+	if typ == nil || !typ.Comparable() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.inboundSources == nil {
+		t.inboundSources = map[any]string{}
+	}
+	t.inboundSources[part] = source
+}
+
+// LookupInboundSource returns the tagged origin label for part, or the default protocol source.
+func (t *Trace) LookupInboundSource(part any) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lookupInboundSourceLocked(part)
+}
+
+func (t *Trace) lookupInboundSourceLocked(part any) string {
+	if part != nil && len(t.inboundSources) > 0 {
+		if typ := reflect.TypeOf(part); typ != nil && typ.Comparable() {
+			if source, ok := t.inboundSources[part]; ok && source != "" {
+				return source
+			}
+		}
+	}
+	return t.defaultInboundSourceLocked()
+}
+
+// ClearInboundSources releases tagged inbound part references while keeping summary counters.
+func (t *Trace) ClearInboundSources() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.inboundSources != nil {
+		clear(t.inboundSources)
+	}
+}
+
+// RecordClientDrop records one dropped invalid or foreign inbound signature.
+func (t *Trace) RecordClientDrop(carrier, rawSignature, source, callID, note string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ClientDropped++
+	kind := "invalid"
+	if rawSignature != "" {
+		kind = ClassifySignature(rawSignature)
+	}
+	if len(t.ClientInItems) < maxTraceItems {
+		t.ClientInItems = t.appendItem(t.ClientInItems, TraceItem{
+			Carrier: carrier, Kind: kind, Len: len(rawSignature),
+			Fp: SignatureFingerprint(rawSignature), Head: SignatureHead(rawSignature),
+			Source: source, CallID: callID, Note: note,
+		})
+	}
+}
+
+// RecordClientOrphanResult records a client tool_result without a matching tool_use.
+func (t *Trace) RecordClientOrphanResult(callID, callName string, payloadChars int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ClientOrphanResults++
+	if len(t.ClientInItems) < maxTraceItems {
+		t.ClientInItems = t.appendItem(t.ClientInItems, TraceItem{
+			Carrier:  "tool_result",
+			Kind:     "orphan",
+			CallID:   callID,
+			CallName: callName,
+			Note:     "无对应 tool_use，已转为文本 " + strconv.Itoa(payloadChars) + " 字",
+		})
 	}
 }
 
@@ -341,10 +432,6 @@ func (t *Trace) RecordClientPart(carrier, rawSignature, source, callID, callName
 func (t *Trace) RecordClientContents(contents []*wire.Content) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	source := "client_native"
-	if t.Protocol != "gemini" {
-		source = "client_" + t.Protocol
-	}
 	turnIndex := 0
 	inModelTurn := false
 	seenFCInTurn := false
@@ -367,6 +454,7 @@ func (t *Trace) RecordClientContents(contents []*wire.Content) {
 			if part == nil {
 				continue
 			}
+			source := t.lookupInboundSourceLocked(part)
 			carrier := "text"
 			if part.FunctionCall != nil {
 				carrier = "function_call"
@@ -469,9 +557,10 @@ func (t *Trace) RecordReplayTurn(turnIndex int, action, reason string, fcCount, 
 		t.ColdHits++
 	case "skip_fill":
 		if fcCount > 0 {
-			t.SkipFills += restoredSigs
-			if t.SkipFills == 0 {
-				t.SkipFills = 1
+			if restoredSigs > 1 {
+				t.SkipFills += restoredSigs
+			} else {
+				t.SkipFills++
 			}
 		} else {
 			t.Misses++
@@ -688,7 +777,8 @@ func (t *Trace) HasData() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.outboundLogged || len(t.ClientInItems) > 0 || len(t.ReplayItems) > 0 || t.UpstreamInTotal > 0 ||
-		len(t.ClientOutItems) > 0 || t.UpstreamOutReal > 0 || t.UpstreamOutSkip > 0
+		len(t.ClientOutItems) > 0 || t.UpstreamOutReal > 0 || t.UpstreamOutSkip > 0 ||
+		t.ClientOrphanResults > 0 || t.ClientDropped > 0
 }
 
 // ToDict serializes into a redaction-safe map for history persistence.

@@ -466,6 +466,18 @@ func pruneSnapshots(dir string, keep, maxErrors, ageDays int, totalLimit int64) 
 	}
 }
 
+// Prune enforces the current retention cap on already-saved snapshots.
+func Prune(keep int) {
+	inventoryMu.Lock()
+	defer inventoryMu.Unlock()
+	dir := Dir()
+	if dir == "" {
+		return
+	}
+	_, maxFiles, ageDays, totalLimit := currentLimits()
+	pruneSnapshots(dir, keep, maxFiles, ageDays, totalLimit)
+}
+
 // Stats reports the current inventory.
 func Stats() map[string]any {
 	dir := Dir()

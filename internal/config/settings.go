@@ -92,6 +92,14 @@ func envBool(defaultValue bool, names ...string) bool {
 	return defaultValue
 }
 
+func envDumpBool(defaultValue bool, names ...string) bool {
+	v := strings.ToLower(strings.TrimSpace(env(names...)))
+	if v == "dump" {
+		return true
+	}
+	return envBool(defaultValue, names...)
+}
+
 func envInt(def int, names ...string) int {
 	v := env(names...)
 	if v == "" {
@@ -769,9 +777,9 @@ func (s Snapshot) Logging() LoggingSettings {
 		def.Level = "DEBUG"
 		def.DumpRequests = true
 	} else if raw := strings.TrimSpace(os.Getenv("AISTUDIO_DUMP_REQUESTS")); raw != "" {
-		def.DumpRequests = envBool(def.DumpRequests, "AISTUDIO_DUMP_REQUESTS")
+		def.DumpRequests = envDumpBool(def.DumpRequests, "AISTUDIO_DUMP_REQUESTS")
 	}
-	def.DumpToFile = envBool(def.DumpToFile, "AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE")
+	def.DumpToFile = envDumpBool(def.DumpToFile, "AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE")
 	if raw := strings.TrimSpace(os.Getenv("AISTUDIO_DUMP_DIR")); raw != "" {
 		def.DumpDir = raw
 	}

@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -93,6 +95,7 @@ func run(portOverride int) error {
 		_ = logging.StartFileLogging(dumpDir)
 	}
 	defer logging.StopFileLogging()
+	ensureAuthConfigured(settings)
 	logging.Info("server", "AI Studio API (Go) starting on port %d", settings.Port)
 
 	manager := transport.NewManager()
@@ -117,6 +120,7 @@ func run(portOverride int) error {
 	if err != nil {
 		return fmt.Errorf("account store: %w", err)
 	}
+	session.BindStore(store)
 
 	// Derive the signal context before launching any background goroutine so
 	// every background task observes shutdown and drains before resources close.
@@ -144,6 +148,7 @@ func run(portOverride int) error {
 	loadConfigPresets(store)
 	rot := rotator.New(store, settings.RotatorStateFile, settings.PersistRotator)
 	discovery := gateway.NewDiscovery(client)
+	rot.SetQuotaSiblingsProvider(discovery.QuotaFamilySiblings)
 	modeldefs.SetInfoProvider(discovery)
 	service := application.NewService(store, rot, client, discovery, settings)
 	stats := application.NewStats(settings.StatsFile, settings.PersistStats, settings.Timezone)
@@ -152,7 +157,7 @@ func run(portOverride int) error {
 
 	signatures.Global.ResolvePath(settings.DataDir)
 	upstreamdump.Configure(settings.DumpMaxBytes, settings.DumpMaxFiles, settings.DumpMaxAgeDays, settings.DumpMaxTotalBytes)
-	gateway.ConfigureDumpDir(settings.DataDir)
+	gateway.ConfigureDumpDir(settings.DataDir, dumpDir)
 
 	// Activate the persisted account before serving; only fall back to
 	// settings.AuthFile when no store account is active so account metadata
@@ -291,81 +296,54 @@ func (k *keepaliveRunner) Reconfigure(rawURL string, intervalSec int, allowPriva
 	}()
 }
 
-var keepaliveDisallowedPrefixes = func() []netip.Prefix {
-	cidrs := []string{
-		"0.0.0.0/8",       // "this network"
-		"10.0.0.0/8",      // RFC1918
-		"100.64.0.0/10",   // CGNAT
-		"127.0.0.0/8",     // loopback
-		"169.254.0.0/16",  // link-local / cloud metadata
-		"172.16.0.0/12",   // RFC1918
-		"192.0.0.0/24",    // IETF protocol assignments
-		"192.0.2.0/24",    // TEST-NET-1
-		"192.168.0.0/16",  // RFC1918
-		"198.18.0.0/15",   // benchmarking
-		"198.51.100.0/24", // TEST-NET-2
-		"203.0.113.0/24",  // TEST-NET-3
-		"224.0.0.0/4",     // multicast
-		"240.0.0.0/4",     // reserved / broadcast 255.255.255.255
-		"::/128",          // unspecified
-		"::1/128",         // loopback
-		"64:ff9b::/96",    // NAT64 well-known
-		"64:ff9b:1::/48",  // NAT64 local-use
-		"100::/64",        // discard-only
-		"2001::/32",       // Teredo
-		"2001:db8::/32",   // documentation
-		"2002::/16",       // 6to4
-		"fc00::/7",        // ULA
-		"fe80::/10",       // link-local
-		"fec0::/10",       // deprecated site-local
-		"ff00::/8",        // multicast
+func ensureAuthConfigured(settings *config.Settings) {
+	if settings == nil {
+		return
 	}
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
+	webPWSet := strings.TrimSpace(settings.WebPassword) != ""
+	cfgKeys := config.Read().APIKeyItems()
+	hasKeys := len(settings.APIKeys) > 0 || len(cfgKeys) > 0
+	if !webPWSet && !hasKeys {
+		if settings.AllowNoAuth {
+			logging.Warning("auth", "未配置任何鉴权（AISTUDIO_API_KEYS / AISTUDIO_WEB_PASSWORD / config.yaml api_keys）且已显式设置 AISTUDIO_ALLOW_NO_AUTH=1：服务将以完全开放模式运行，请仅在可信内网使用")
+			return
+		}
+		buf := make([]byte, 12)
+		if _, err := rand.Read(buf); err != nil {
+			logging.Warning("auth", "无法生成临时管理密码: %v", err)
+			return
+		}
+		generated := base64.RawURLEncoding.EncodeToString(buf)
+		settings.WebPassword = generated
+		logging.Warning("auth", "================================================================")
+		logging.Warning("auth", "未检测到任何凭据，已自动生成随机管理密码保护管理面板（每次重启都会重新生成）：")
+		logging.Warning("auth", "  管理密码: %s", generated)
+		logging.Warning("auth", "  如需固定密码请设置环境变量 AISTUDIO_WEB_PASSWORD；如需在可信内网完全开放请设置 AISTUDIO_ALLOW_NO_AUTH=1")
+		logging.Warning("auth", "================================================================")
+		return
 	}
-	return out
-}()
+	if hasKeys && !webPWSet {
+		logging.Warning("auth", "已配置 API Key 但未设置管理密码（AISTUDIO_WEB_PASSWORD）：管理控制台将允许任意有效 API Key 登录，敏感写操作仍受保护。建议设置独立管理密码以隔离面板与 API 权限。")
+	}
+}
 
 func isDisallowedKeepaliveHost(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
-		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
-		return true
-	}
-	if addr, err := netip.ParseAddr(h); err == nil {
-		return isDisallowedKeepaliveAddr(addr)
-	}
-	return false
+	return config.IsDisallowedKeepaliveHost(host)
 }
 
 func isDisallowedKeepaliveAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	for _, p := range keepaliveDisallowedPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return config.IsDisallowedKeepaliveAddr(addr)
 }
 
 func keepaliveDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	if allowPrivate {
-		return dialer.DialContext
-	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
-		if isDisallowedKeepaliveHost(host) {
-			return nil, fmt.Errorf("keepalive target resolved to disallowed private address")
+		if config.IsDisallowedKeepaliveHostWithPolicy(host, allowPrivate) {
+			return nil, fmt.Errorf("keepalive target resolved to disallowed address")
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil || len(ips) == 0 {
@@ -377,8 +355,8 @@ func keepaliveDialContext(allowPrivate bool) func(ctx context.Context, network, 
 		addrs := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
 			parsed, ok := netip.AddrFromSlice(ip.IP)
-			if !ok || isDisallowedKeepaliveAddr(parsed) {
-				return nil, fmt.Errorf("keepalive target resolved to disallowed private address")
+			if !ok || config.IsDisallowedKeepaliveAddrWithPolicy(parsed, allowPrivate) {
+				return nil, fmt.Errorf("keepalive target resolved to disallowed address")
 			}
 			addrs = append(addrs, parsed.Unmap())
 		}
@@ -398,12 +376,15 @@ func keepaliveDialContext(allowPrivate bool) func(ctx context.Context, network, 
 }
 
 func validateKeepaliveURL(u *url.URL) bool {
-	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
+	if u == nil {
+		return false
+	}
+	_, ok := config.ValidateKeepaliveURL(u.String(), false)
+	return ok
 }
 
 func keepaliveLoop(ctx context.Context, rawURL string, interval time.Duration, allowPrivate bool) {
-	u, err := url.Parse(rawURL)
-	if err != nil || !validateKeepaliveURL(u) {
+	if _, ok := config.ValidateKeepaliveURL(rawURL, allowPrivate); !ok {
 		logging.Warning("keepalive", "invalid keepalive URL ignored")
 		return
 	}
@@ -421,12 +402,33 @@ func keepaliveLoop(ctx context.Context, rawURL string, interval time.Duration, a
 			if len(via) >= 5 {
 				return fmt.Errorf("too many redirects")
 			}
-			if !validateKeepaliveURL(req.URL) {
+			if req == nil || req.URL == nil {
+				return fmt.Errorf("disallowed redirect URL")
+			}
+			if _, ok := config.ValidateKeepaliveURL(req.URL.String(), allowPrivate); !ok {
 				return fmt.Errorf("disallowed redirect URL")
 			}
 			return nil
 		},
 	}
+	ping := func() {
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() == nil {
+				logging.Debug("keepalive", "ping failed: %v", err)
+			}
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}
+	ping()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -434,17 +436,7 @@ func keepaliveLoop(ctx context.Context, rawURL string, interval time.Duration, a
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-			if err != nil {
-				continue
-			}
-			resp, err := client.Do(req)
-			if err != nil {
-				logging.Debug("keepalive", "ping failed: %v", err)
-				continue
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
+			ping()
 		}
 	}
 }

@@ -25,13 +25,14 @@ compat:
     default_model: gemini-3.7-flash
     model_mapping: {}
 
-# WAA 签名固定使用内置本地原生引擎（waa-signer Go 服务，127.0.0.1:8081），
-# 无需任何配置项；远程签名服务与多节点切换支持已移除。
+# WAA 签名默认使用内置本地原生引擎（waa-signer Go 服务，127.0.0.1:8081），
+# 也支持通过 waa.active_server / AISTUDIO_WAA_SERVER / AISTUDIO_PROOF_SERVER_URL 配置远程签名节点。
 
 # 服务端日志与请求转储调试配置
 logging:
   level: INFO
   dump_requests: false
+  # 默认关闭：仅开启后保存脱敏客户端原始请求（上限 256 KiB）、扩展上游响应与附加日志文件
   dump_to_file: false
   dump_dir: dumps
   # 成功快照保留数；0 = 关闭。失败快照按转储保留限制清理。

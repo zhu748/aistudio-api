@@ -72,17 +72,25 @@ type Config struct {
 
 // Rotator schedules accounts.
 type Rotator struct {
-	mu        sync.Mutex
-	refreshMu sync.Mutex
-	saveMu    sync.Mutex
-	store     *accounts.Store
-	statePath string
-	persist   bool
-	cfg       Config
-	cfgRev    string
-	stats     map[string]*Stats
-	stateGen  uint64
-	savedGen  uint64
+	mu              sync.Mutex
+	refreshMu       sync.Mutex
+	saveMu          sync.Mutex
+	store           *accounts.Store
+	statePath       string
+	persist         bool
+	cfg             Config
+	cfgRev          string
+	stats           map[string]*Stats
+	stateGen        uint64
+	savedGen        uint64
+	quotaSiblingsFn func(string) []string
+}
+
+// SetQuotaSiblingsProvider registers a lookup returning model IDs sharing an upstream quota bucket.
+func (r *Rotator) SetQuotaSiblingsProvider(fn func(string) []string) {
+	r.mu.Lock()
+	r.quotaSiblingsFn = fn
+	r.mu.Unlock()
 }
 
 var (
@@ -424,6 +432,9 @@ func resolveTierQuota(raw map[string]any, tier, model string) int {
 	normModel := normalizeModelKey(model)
 	if overrides, ok := raw["overrides"].(map[string]any); ok {
 		if mv, ok := lookupMapCaseInsensitive(overrides, normModel); ok {
+			if n, ok := asInt(mv); ok {
+				return n
+			}
 			if m, ok := mv.(map[string]any); ok {
 				if v, ok := lookupMapCaseInsensitive(m, tier); ok {
 					if n, ok := asInt(v); ok {
@@ -481,14 +492,44 @@ func resolveTierQuota(raw map[string]any, tier, model string) int {
 	return 20
 }
 
+func (r *Rotator) quotaSiblingsLocked(model string) []string {
+	norm := normalizeModelKey(model)
+	if model == "" || norm == "general" {
+		return []string{norm}
+	}
+	fn := r.quotaSiblingsFn
+	if fn == nil {
+		return []string{norm}
+	}
+	siblings := fn(norm)
+	if len(siblings) == 0 {
+		return []string{norm}
+	}
+	seen := make(map[string]bool, len(siblings)+1)
+	out := make([]string, 0, len(siblings)+1)
+	seen[norm] = true
+	out = append(out, norm)
+	for _, s := range siblings {
+		k := normalizeModelKey(s)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 func (r *Rotator) isAvailable(accountID, model string) bool {
 	s := r.ensure(accountID)
 	if s.SessionExpired {
 		return false
 	}
 	r.resetIfStaleDayLocked(s)
-	if d, ok := s.DailyModels[normalizeModelKey(model)]; ok && d != nil && d.CooldownUntil > float64(time.Now().Unix()) {
-		return false
+	now := float64(time.Now().Unix())
+	for _, key := range r.quotaSiblingsLocked(model) {
+		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
+			return false
+		}
 	}
 	return true
 }
@@ -689,15 +730,37 @@ func (r *Rotator) RecordSuccess(accountID, model string) {
 	r.stateGen++
 }
 
-// RecordAuthError increments the auth error penalty.
+// RecordAuthError increments the auth error penalty and failed attempt counters.
 func (r *Rotator) RecordAuthError(accountID, model string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.ensure(accountID)
-	s.lastAuthErrorObserved = time.Now()
+	d := r.daily(accountID, model)
+	observed := time.Now()
+	s.lastAuthErrorObserved = observed
 	s.AuthErrors++
-	now := nowTimestampUTC()
+	s.TotalRequests++
+	s.TotalErrors++
+	d.Requests++
+	d.Errors++
+	now := observed.UTC().Format("2006-01-02 15:04:05")
 	s.LastAuthError = &now
+	s.LastUsed = &now
+	d.LastUsed = &now
+	r.stateGen++
+}
+
+// RecordRateLimitedRequest records a 429 attempt request without incrementing error counts.
+func (r *Rotator) RecordRateLimitedRequest(accountID, model string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.ensure(accountID)
+	d := r.daily(accountID, model)
+	s.TotalRequests++
+	d.Requests++
+	now := nowTimestampUTC()
+	s.LastUsed = &now
+	d.LastUsed = &now
 	r.stateGen++
 }
 
@@ -866,6 +929,24 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 	return touched
 }
 
+// RemoveAccount removes persisted and in-memory scheduler stats for accountID.
+func (r *Rotator) RemoveAccount(accountID string) bool {
+	if accountID == "" {
+		return false
+	}
+	r.mu.Lock()
+	_, existed := r.stats[accountID]
+	if existed {
+		delete(r.stats, accountID)
+		r.stateGen++
+	}
+	r.mu.Unlock()
+	if existed {
+		_ = r.SaveState()
+	}
+	return existed
+}
+
 // CleanupGhosts removes state for accounts that no longer exist.
 func (r *Rotator) CleanupGhosts() (int, []string) {
 	existing := map[string]bool{}
@@ -873,7 +954,7 @@ func (r *Rotator) CleanupGhosts() (int, []string) {
 		existing[m.ID] = true
 	}
 	r.mu.Lock()
-	var removed []string
+	removed := []string{}
 	for id := range r.stats {
 		if !existing[id] {
 			delete(r.stats, id)
@@ -964,6 +1045,14 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 					maxCooldown = rem
 				}
 			}
+			siblingRem := rem
+			for _, sib := range r.quotaSiblingsLocked(key) {
+				if sd, ok := s.DailyModels[sib]; ok && sd != nil && sd.CooldownUntil > nowUnix {
+					if sRem := int(math.Ceil(sd.CooldownUntil - nowUnix)); sRem > siblingRem {
+						siblingRem = sRem
+					}
+				}
+			}
 			rlCount := d.RateLimitedTotal
 			if rlCount == 0 && d.RateLimited > 0 {
 				rlCount = d.RateLimited
@@ -983,7 +1072,7 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 				"cooldown_remaining": rem,
 				"cooldown_until":     d.CooldownUntil,
 				"drip_mode":          d.DripMode,
-				"is_available":       accountReady && rem == 0,
+				"is_available":       accountReady && siblingRem == 0,
 			}
 			modelRequests[key] = d.Requests
 			if rlCount > 0 {

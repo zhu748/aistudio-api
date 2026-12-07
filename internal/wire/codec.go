@@ -247,6 +247,14 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 			gc.SetAttr(attr, value)
 		}
 	}
+	if modeldefs.IsTTSModel(model) {
+		if gc.Get(GCResponseModalities) == nil {
+			gc.Set(GCResponseModalities, []any{3})
+		}
+		if gc.Get(GCSpeechConfig) == nil {
+			gc.Set(GCSpeechConfig, []any{[]any{[]any{"Zephyr"}}})
+		}
+	}
 
 	locked := modeldefs.LockedGenerationConfigOverrides(defaults)
 	if equalAny(gc.Get(GCResponseModalities), []any{3}) || gc.Get(GCSpeechConfig) != nil {

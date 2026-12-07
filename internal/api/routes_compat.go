@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"errors"
-	"math"
 	"net/http"
 	"strings"
 
@@ -55,16 +54,19 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := application.ParseRawMap(body)
 	if err != nil {
+		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
 	req, model, err := s.Service.OpenAIRequestFromObject(r.Context(), raw)
 	if err != nil {
+		rejectResume(r.Context())
 		status, message, _ := domain.ClassifyPayload(err)
 		s.writeCompatError(w, r, status, message, "")
 		return
 	}
+	activateResume(r.Context())
 	includeUsage := false
 	if opts, ok := raw["stream_options"].(map[string]any); ok {
 		includeUsage, _ = opts["include_usage"].(bool)
@@ -74,6 +76,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		s.serveModelStream(w, r, req, anti, model, includeUsage)
 		return
 	}
+	r = r.WithContext(application.WithUnaryChatPrefix(r.Context(), &application.UnaryChatPrefix{}))
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
 		return s.Service.GenerateContent(ctx, req.Model, req, anti)
 	}, func(resp map[string]any) any {
@@ -88,6 +91,7 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := readBody(r)
 	if err != nil {
+		rejectResume(r.Context())
 		if errors.Is(err, ErrBodyTooLarge) {
 			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
 			return
@@ -97,16 +101,34 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := application.ParseRawMap(body)
 	if err != nil {
+		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
+	if application.HasUnsupportedClaudeThread(raw) {
+		rejectResume(r.Context())
+		s.writeJSON(w, 400, map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "invalid_request_error",
+				"message": "Message threads are not supported. Send the full conversation without 'thread'.",
+				"details": map[string]any{
+					"error_code":  "thread_unsupported_request",
+					"unsupported": []string{"thread"},
+				},
+			},
+		})
+		return
+	}
 	req, model, err := s.Service.ClaudeRequestFromObject(r.Context(), raw)
 	if err != nil {
+		rejectResume(r.Context())
 		status, message, _ := domain.ClassifyPayload(err)
 		s.writeCompatError(w, r, status, message, "")
 		return
 	}
+	activateResume(r.Context())
 	anti := parseAntiTruncationHeader(r)
 	if streamRequested(raw) {
 		s.serveModelStream(w, r, req, anti, model, false)
@@ -126,6 +148,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := readBody(r)
 	if err != nil {
+		rejectResume(r.Context())
 		if errors.Is(err, ErrBodyTooLarge) {
 			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
 			return
@@ -135,16 +158,20 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := application.ParseRawMap(body)
 	if err != nil {
+		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
 	req, model, err := s.Service.ResponsesRequestFromObject(r.Context(), raw)
 	if err != nil {
+		rejectResume(r.Context())
 		status, message, _ := domain.ClassifyPayload(err)
 		s.writeCompatError(w, r, status, message, "")
 		return
 	}
+	activateResume(r.Context())
+	r = r.WithContext(application.WithResponsesOptions(r.Context(), application.BuildResponsesOptions(raw, req)))
 	anti := parseAntiTruncationHeader(r)
 	if streamRequested(raw) {
 		s.serveModelStream(w, r, req, anti, model, false)
@@ -202,31 +229,39 @@ func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request)
 	count = func(v any) {
 		switch x := v.(type) {
 		case string:
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(x)), "data:") {
-				total += 1024
+			trimmed := strings.TrimSpace(x)
+			if len(trimmed) > 256 && strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+				total += estimateStringTokens("<base64 media>")
 				return
 			}
 			total += estimateStringTokens(x)
 		case []any:
+			total += float64(len(x)+1) / 3.5
 			for _, item := range x {
 				count(item)
 			}
 		case map[string]any:
 			if stringValue(x["type"]) == "base64" {
-				if _, hasData := x["data"].(string); hasData {
-					total += 1024
+				if data, hasData := x["data"].(string); hasData && len(data) > 256 {
+					total += estimateStringTokens("<base64 media>")
 					return
 				}
 			}
-			for _, val := range x {
+			total += float64(len(x)*4+2) / 3.5
+			for key, val := range x {
+				total += estimateStringTokens(key)
 				count(val)
 			}
+		case bool:
+			total += 5.0 / 3.5
+		case float64, int, int64:
+			total += 4.0 / 3.5
 		}
 	}
 	count(raw["system"])
 	count(raw["tools"])
 	count(msgs)
-	tokens := int(math.Ceil(total))
+	tokens := int(total + 0.5)
 	if tokens < 1 {
 		tokens = 1
 	}

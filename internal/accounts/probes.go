@@ -17,8 +17,8 @@ import (
 
 var (
 	emailOPEP     = regexp.MustCompile(`"oPEP7c"\s*:\s*"([^"@]+@[^"]+)"`)
-	emailDataAU   = regexp.MustCompile(`data-au\s*=\s*"[^"]*"\s+data-email\s*=\s*"([^"]+)"`)
-	emailAUData   = regexp.MustCompile(`data-email\s*=\s*"([^"]+)"\s+data-au\s*=\s*"[^"]*"`)
+	emailDataAU   = regexp.MustCompile(`data-au\s*=\s*"(\d+)"\s+data-email\s*=\s*"([^"@\s]+@[^"\s]+)"`)
+	emailAUData   = regexp.MustCompile(`data-email\s*=\s*"([^"@\s]+@[^"\s]+)"\s+data-au\s*=\s*"(\d+)"`)
 	authUserNumRe = regexp.MustCompile(`^\d+$`)
 )
 
@@ -100,10 +100,15 @@ func ProbeAccountEmail(ctx context.Context, cookies map[string]string, authUser,
 		return "", err
 	}
 	defer cleanup()
+	cookieHdr := transport.CookieHeader(transport.FilterMinimalCookies(cookies, false))
+	if cookieHdr == "" {
+		cookieHdr = cookieHeaderFromMap(cookies)
+	}
 	urls := []string{
 		"https://ogs.google.com/u/" + authUser + "/widget/account",
 		"https://aistudio.google.com/u/" + authUser + "/prompts/new_chat",
 	}
+	var lastErr error
 	for _, u := range urls {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -111,20 +116,43 @@ func ProbeAccountEmail(ctx context.Context, cookies map[string]string, authUser,
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-		req.Header.Set("Cookie", cookieHeaderFromMap(cookies))
+		req.Header.Set("Cookie", cookieHdr)
 		resp, err := client.Do(req)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		resp.Body.Close()
-		for _, re := range []*regexp.Regexp{emailOPEP, emailDataAU, emailAUData} {
-			if m := re.FindSubmatch(body); len(m) > 1 {
-				return string(m[1]), nil
+		var fallbackEmail string
+		for _, m := range emailDataAU.FindAllSubmatch(body, -1) {
+			if len(m) > 2 {
+				if string(m[1]) == authUser {
+					return string(m[2]), nil
+				}
+				if fallbackEmail == "" {
+					fallbackEmail = string(m[2])
+				}
 			}
 		}
+		for _, m := range emailAUData.FindAllSubmatch(body, -1) {
+			if len(m) > 2 {
+				if string(m[2]) == authUser {
+					return string(m[1]), nil
+				}
+				if fallbackEmail == "" {
+					fallbackEmail = string(m[1])
+				}
+			}
+		}
+		if m := emailOPEP.FindSubmatch(body); len(m) > 1 {
+			return string(m[1]), nil
+		}
+		if fallbackEmail != "" {
+			return fallbackEmail, nil
+		}
 	}
-	return "", nil
+	return "", lastErr
 }
 
 // ProbeAccountTier queries the AI Studio benefit tier.
@@ -225,8 +253,21 @@ func RotateCookies(ctx context.Context, cookies map[string]string, proxy string)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &HTTPStatusError{Op: "rotation rejected", Status: resp.StatusCode}
 	}
+	updated := ExtractSetCookies(resp.Header)
+	if updated == nil {
+		updated = map[string]string{}
+	}
+	return updated, nil
+}
+
+// ExtractSetCookies parses Set-Cookie headers into whitelisted, non-expired rotating cookies.
+func ExtractSetCookies(headers http.Header) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	resp := http.Response{Header: headers}
 	now := time.Now()
-	updated := map[string]string{}
+	var updated map[string]string
 	for _, c := range resp.Cookies() {
 		if c.Value == "deleted" || c.Value == "" {
 			continue
@@ -234,14 +275,20 @@ func RotateCookies(ctx context.Context, cookies map[string]string, proxy string)
 		if strings.HasSuffix(strings.ToLower(c.Domain), "gstatic.com") {
 			continue
 		}
-		if c.MaxAge < 0 || (!c.Expires.IsZero() && c.Expires.Before(now)) {
+		if c.MaxAge < 0 || strings.Contains(strings.ToLower(c.Raw), "max-age=0") {
+			continue
+		}
+		if !c.Expires.IsZero() && c.Expires.Before(now) {
 			continue
 		}
 		if transport.RotateCookieWhitelist[c.Name] {
+			if updated == nil {
+				updated = map[string]string{}
+			}
 			updated[c.Name] = c.Value
 		}
 	}
-	return updated, nil
+	return updated
 }
 
 // ApplySetCookies merges rotated cookies into the current set.

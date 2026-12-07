@@ -1309,14 +1309,15 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 // AntiTruncationStream restores a streaming response. Feed observed parts and
 // finish reasons; outbound frames come back as protocol part maps.
 type AntiTruncationStream struct {
-	ctx           *AntiTruncationContext
-	tracker       *presentationTracker
-	channel       string // "", "plain", "synthetic"
-	realSeen      bool
-	held          []map[string]any
-	heldBytes     int
-	prefixLimited bool
-	pendingSig    string
+	ctx            *AntiTruncationContext
+	tracker        *presentationTracker
+	channel        string // "", "plain", "synthetic"
+	realSeen       bool
+	emittedAnyPart bool
+	held           []map[string]any
+	heldBytes      int
+	prefixLimited  bool
+	pendingSig     string
 }
 
 // NewAntiTruncationStream creates the streaming restorer.
@@ -1351,25 +1352,34 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 				s.held = nil
 				s.heldBytes = 0
 				s.prefixLimited = false
-				if state != nil && part.ThoughtSignature != "" && !state.signatureEmitted {
-					state.signatureEmitted = true
-					if s.pendingSig == "" {
-						s.pendingSig = part.ThoughtSignature
+				if s.channel == "plain" {
+					s.pendingSig = ""
+					if delta != "" {
+						logging.Info("anti_truncation", "抗截断：纯文本频道已胜出，抑制工具通道重复正文")
 					}
+					continue
+				}
+				if state != nil && part.ThoughtSignature != "" && !state.signatureEmitted && s.pendingSig == "" {
+					s.pendingSig = part.ThoughtSignature
 				}
 				if delta != "" {
-					if s.channel == "plain" {
-						logging.Info("anti_truncation", "抗截断：纯文本频道已胜出，抑制工具通道重复正文")
-					} else {
-						s.channel = "synthetic"
-						outMap := map[string]any{"text": delta}
+					s.channel = "synthetic"
+					if s.pendingSig != "" && state != nil && !state.signatureEmitted {
+						state.signatureEmitted = true
 						sig := s.pendingSig
-						if sig != "" {
-							outMap["thoughtSignature"] = sig
-							s.pendingSig = ""
+						s.pendingSig = ""
+						if !s.emittedAnyPart {
+							s.emittedAnyPart = true
+							out = append(out, OutPart{
+								Part:             map[string]any{"thoughtSignature": sig},
+								ThoughtSignature: sig,
+							})
 						}
-						out = append(out, OutPart{Part: outMap, ThoughtSignature: sig})
+					} else {
+						s.pendingSig = ""
 					}
+					s.emittedAnyPart = true
+					out = append(out, OutPart{Part: map[string]any{"text": delta}})
 				}
 				continue
 			}
@@ -1412,6 +1422,7 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 			s.held = nil
 			s.heldBytes = 0
 			s.prefixLimited = false
+			s.emittedAnyPart = true
 			out = append(out, OutPart{Part: EncodeResponsePart(part), ThoughtSignature: part.ThoughtSignature})
 			continue
 		}
@@ -1421,9 +1432,14 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 			} else {
 				s.channel = "plain"
 				s.ctx.PlainSeen = true
+				s.pendingSig = ""
 			}
 		}
-		out = append(out, OutPart{Part: EncodeResponsePart(part), ThoughtSignature: part.ThoughtSignature})
+		encoded := EncodeResponsePart(part)
+		if len(encoded) > 0 {
+			s.emittedAnyPart = true
+		}
+		out = append(out, OutPart{Part: encoded, ThoughtSignature: part.ThoughtSignature})
 	}
 	return out
 }
@@ -1456,8 +1472,14 @@ func (s *AntiTruncationStream) Done() []OutPart {
 		var out []OutPart
 		for _, call := range s.held {
 			sig, _ := call["thought_signature"].(string)
+			cleanCall := map[string]any{}
+			for k, v := range call {
+				if k != "thought_signature" {
+					cleanCall[k] = v
+				}
+			}
 			part := domain.ResponsePart{
-				FunctionCall:     call,
+				FunctionCall:     cleanCall,
 				ThoughtSignature: sig,
 			}
 			out = append(out, OutPart{Part: EncodeResponsePart(part), ThoughtSignature: sig})

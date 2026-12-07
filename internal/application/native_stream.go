@@ -26,6 +26,7 @@ func NativeStreamFrames(ctx context.Context, frames <-chan map[string]any, sdkTe
 	confirmed := confirmedStreamFrames(ctx, frames)
 	return func(yield func(map[string]any) bool) {
 		var pending map[string]any
+		var pendingDiagnostic bool
 		var usage any
 		hasOutput := false
 		for frame := range confirmed {
@@ -54,12 +55,13 @@ func NativeStreamFrames(ctx context.Context, frames <-chan map[string]any, sdkTe
 			finish := nativeFinishReason(frame)
 			if finish != "" {
 				if pending != nil {
-					if finish == "STOP" && hasOutput && len(parts) == 0 {
+					if finish == "STOP" && hasOutput && !pendingDiagnostic && len(parts) == 0 {
 						frame = withNativeParts(frame, nativeParts(pending))
 					} else if !yield(pending) {
 						return
 					}
 					pending = nil
+					pendingDiagnostic = false
 				}
 				// Buffered variants can include partial output on their terminal.
 				// Give the SDK those Parts separately so they aren't replayed.
@@ -79,7 +81,9 @@ func NativeStreamFrames(ctx context.Context, frames <-chan map[string]any, sdkTe
 			if len(parts) == 0 {
 				continue
 			}
-			hasOutput = hasOutput || HasBufferedOutput(frame)
+			if !diagnostic {
+				hasOutput = hasOutput || HasBufferedOutput(frame)
+			}
 			if pending != nil && !yield(pending) {
 				return
 			}
@@ -89,6 +93,7 @@ func NativeStreamFrames(ctx context.Context, frames <-chan map[string]any, sdkTe
 			// Copy the slice slot so a held tail doesn't keep accepted images or
 			// tool payloads from the same upstream frame alive.
 			pending = nativeContentOnly(frame, []any{parts[len(parts)-1]})
+			pendingDiagnostic = diagnostic
 		}
 		if pending != nil && ctx.Err() == nil {
 			yield(pending)

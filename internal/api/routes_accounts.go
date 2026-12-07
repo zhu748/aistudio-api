@@ -229,10 +229,7 @@ func accountResponse(m accounts.Meta, revealProxy bool) map[string]any {
 	if m.Email != nil {
 		email = *m.Email
 	}
-	cookieID := any(nil)
-	if m.CookieID != nil {
-		cookieID = *m.CookieID
-	}
+	cookieID := accounts.EffectiveCookieGroupID(m)
 	proxy := any(nil)
 	if m.ProxyURL != nil {
 		proxy = *m.ProxyURL
@@ -293,6 +290,9 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
 			return
 		}
+		if s.Rotator != nil {
+			s.Rotator.RemoveAccount(id)
+		}
 		s.syncActiveSession()
 		s.writeJSON(w, 200, map[string]any{"ok": true})
 	case action == "" && r.Method == http.MethodPut:
@@ -303,7 +303,12 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 400, map[string]any{"detail": "name is required"})
 			return
 		}
-		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Name = *body.Name })
+		trimmedName := strings.TrimSpace(*body.Name)
+		if trimmedName == "" {
+			s.writeJSON(w, 400, map[string]any{"detail": "账号名称不能为空"})
+			return
+		}
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Name = trimmedName })
 		if !ok {
 			return
 		}
@@ -335,16 +340,29 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		proxy := s.effectiveAccountProxy(before)
 		email, err := accounts.ProbeAccountEmail(ctx, cookies, before.AuthUser, proxy)
 		if err != nil {
-			s.writeJSON(w, 502, map[string]any{"detail": "探测邮箱失败: " + logging.RedactText(err.Error())})
-			return
+			logging.Debug("accounts", "探测账号 %s 邮箱失败: %s", id, logging.RedactText(err.Error()))
 		}
-		if email == "" {
-			s.writeJSON(w, 404, map[string]any{"detail": "未能探测到该账号邮箱"})
-			return
+		checkedAt := float64(time.Now().UnixMilli()) / 1000
+		tier, tierErr := accounts.ProbeAccountTier(ctx, cookies, before.AuthUser, proxy)
+		if tierErr != nil {
+			logging.Debug("accounts", "探测账号 %s 订阅等级失败: %s", id, logging.RedactText(tierErr.Error()))
+			tier = ""
 		}
-		meta, saved := s.commitAccountProbe(w, before, cookies, email, "", nil)
-		if !saved {
-			return
+		if email != "" || tier != "" {
+			var tierCheckedPtr *float64
+			if tier != "" {
+				tierCheckedPtr = &checkedAt
+			}
+			savedMeta, saved := s.commitAccountProbe(w, before, cookies, email, tier, tierCheckedPtr)
+			if !saved {
+				return
+			}
+			meta = savedMeta
+			if tier != "" && id == s.Store.ActiveID() {
+				s.syncActiveSession()
+			}
+		} else if refreshed, exists := s.Store.Get(id); exists {
+			meta = refreshed
 		}
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
 	case action == "detect-tier" && r.Method == http.MethodPost:
@@ -377,12 +395,12 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 			return
 		}
-		allowed := map[string]bool{"Free": true, "Plus": true, "Pro": true, "Ultra": true, "Ultra_20X": true}
-		if !allowed[body.Tier] {
+		canonical, okTier := canonicalTier(body.Tier)
+		if !okTier {
 			s.writeJSON(w, 400, map[string]any{"detail": "无效的订阅等级，允许值: Free / Plus / Pro / Ultra / Ultra_20X"})
 			return
 		}
-		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Tier = body.Tier })
+		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Tier = canonical })
 		if !ok {
 			return
 		}
@@ -413,7 +431,7 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		}
 		if !meta.Enabled && id == s.Store.ActiveID() {
 			if s.Rotator != nil {
-				if next := s.Rotator.GetNextAccount("", id, id, nil, nil, false); next != nil {
+				if next := s.Rotator.GetNextAccount("", id, id, nil, nil, false); next != nil && s.Rotator.IsAccountAvailable(next.ID, "") {
 					_, _ = s.activateAccount(next.ID)
 				}
 			}
@@ -575,21 +593,47 @@ func validProxy(raw string) bool {
 	return validPortString(port)
 }
 
+func canonicalTier(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "free":
+		return "Free", true
+	case "plus":
+		return "Plus", true
+	case "pro":
+		return "Pro", true
+	case "ultra":
+		return "Ultra", true
+	case "ultra_20x", "ultra20x", "ultra-20x":
+		return "Ultra_20X", true
+	default:
+		return "", false
+	}
+}
+
 func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, rest string) {
 	parts := strings.SplitN(rest, "/", 2)
 	cookieID := parts[0]
-	if len(parts) != 2 || parts[1] != "members" {
+	isMembersPath := len(parts) == 2 && parts[1] == "members"
+	isLegacyGroupDelete := len(parts) == 1 && r.Method == http.MethodDelete && cookieID != ""
+	if !isMembersPath && !isLegacyGroupDelete {
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
 		return
 	}
 	if r.Method == http.MethodGet {
 		members, rev := s.Store.CookieGroup(cookieID)
+		if len(members) == 0 {
+			s.writeJSON(w, 404, map[string]any{"detail": "未找到该凭据组"})
+			return
+		}
 		s.writeJSON(w, 200, map[string]any{"revision": rev, "members": members})
 		return
 	}
 	if r.Method == http.MethodDelete {
 		expected := strings.TrimSpace(r.URL.Query().Get("expected_revision"))
-		if expected == "" {
+		if isLegacyGroupDelete && expected == "" {
+			_, rev := s.Store.CookieGroup(cookieID)
+			expected = rev
+		} else if expected == "" {
 			s.writeJSON(w, 400, map[string]any{"detail": "expected_revision is required"})
 			return
 		}
@@ -603,6 +647,9 @@ func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, rest
 			return
 		}
 		if deleted > 0 {
+			if s.Rotator != nil {
+				_, _ = s.Rotator.CleanupGhosts()
+			}
 			s.syncActiveSession()
 		}
 		s.writeJSON(w, 200, map[string]any{"deleted": deleted})
@@ -660,12 +707,16 @@ func (s *Server) handleImportCookies(w http.ResponseWriter, r *http.Request) {
 	if body.AuthUser == "" {
 		body.AuthUser = "0"
 	}
+	tier := "Free"
+	if canonical, ok := canonicalTier(body.Tier); ok {
+		tier = canonical
+	} else if strings.TrimSpace(body.Tier) != "" {
+		tier = strings.TrimSpace(body.Tier)
+	}
+	cid := "ck_" + randomHex(8)
 	meta := accounts.Meta{
 		ID: id, Name: body.Name, CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
-		AuthUser: body.AuthUser, Tier: body.Tier, Enabled: true, Group: "default",
-	}
-	if meta.Tier == "" {
-		meta.Tier = "Free"
+		AuthUser: body.AuthUser, CookieID: &cid, Tier: tier, Enabled: true, Group: "default",
 	}
 	if body.Email != "" {
 		meta.Email = &body.Email
@@ -848,50 +899,87 @@ func parseBundleCookies(raw json.RawMessage) (map[string]string, error) {
 }
 
 type bundleAccountItem struct {
-	ID       string          `json:"id"`
-	Name     string          `json:"name"`
-	Email    string          `json:"email"`
-	Cookies  json.RawMessage `json:"cookies"`
-	AuthUser string          `json:"auth_user"`
-	Tier     string          `json:"tier"`
-	ProxyURL string          `json:"proxy_url"`
-	Group    string          `json:"group"`
-	Notes    string          `json:"notes"`
-	Enabled  *bool           `json:"enabled"`
-	CookieID *string         `json:"cookie_id"`
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Email       string          `json:"email"`
+	Cookies     json.RawMessage `json:"cookies"`
+	AuthUser    string          `json:"auth_user"`
+	AuthUserAlt string          `json:"authUser"`
+	Tier        string          `json:"tier"`
+	G1TierAlt   string          `json:"g1Tier"`
+	ProxyURL    string          `json:"proxy_url"`
+	Group       string          `json:"group"`
+	Notes       string          `json:"notes"`
+	Enabled     *bool           `json:"enabled"`
+	CookieID    *string         `json:"cookie_id"`
 }
 
-func extractBundleAccounts(data []byte) ([]bundleAccountItem, error) {
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" {
-		return nil, fmt.Errorf("empty bundle")
+func isBrowserCookieExportArray(raw []byte) bool {
+	var rows []map[string]any
+	if err := json.Unmarshal(raw, &rows); err != nil || len(rows) == 0 {
+		return false
 	}
-	// Shape 1: top-level array of account objects.
-	if strings.HasPrefix(trimmed, "[") {
-		var list []bundleAccountItem
-		if err := json.Unmarshal(data, &list); err != nil {
-			return nil, err
+	for _, row := range rows {
+		if row == nil {
+			return false
 		}
-		return list, nil
+		if _, hasCookies := row["cookies"]; hasCookies {
+			return false
+		}
+		name, okName := row["name"].(string)
+		val, hasVal := row["value"]
+		if !okName || !hasVal || name == "" {
+			return false
+		}
+		switch val.(type) {
+		case map[string]any, []any:
+			return false
+		}
+	}
+	return true
+}
+
+func extractBundleAccounts(data []byte) ([]bundleAccountItem, bool, error) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
+	if trimmed == "" {
+		return nil, false, fmt.Errorf("empty bundle")
+	}
+	// Shape 1: top-level array of account objects OR single browser cookie export array.
+	if strings.HasPrefix(trimmed, "[") {
+		if isBrowserCookieExportArray([]byte(trimmed)) {
+			return []bundleAccountItem{{
+				Name:    "Browser Cookie Import",
+				Cookies: json.RawMessage(trimmed),
+			}}, true, nil
+		}
+		var list []bundleAccountItem
+		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+			return nil, false, err
+		}
+		return list, false, nil
 	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return nil, err
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return nil, false, err
 	}
-	// Shape 2 & 3: {"accounts": [...]} or {"accounts": {"id": {...}, ...}}.
-	if rawAccs, ok := obj["accounts"]; ok {
+	// Shape 2 & 3: {"accounts": ...} or {"profiles": ...}.
+	rawAccs, hasAccs := obj["accounts"]
+	if !hasAccs {
+		rawAccs, hasAccs = obj["profiles"]
+	}
+	if hasAccs {
 		accTrim := strings.TrimSpace(string(rawAccs))
 		if strings.HasPrefix(accTrim, "[") {
 			var list []bundleAccountItem
 			if err := json.Unmarshal(rawAccs, &list); err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return list, nil
+			return list, false, nil
 		}
 		if strings.HasPrefix(accTrim, "{") {
 			var m map[string]bundleAccountItem
 			if err := json.Unmarshal(rawAccs, &m); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			keys := make([]string, 0, len(m))
 			for k := range m {
@@ -906,17 +994,17 @@ func extractBundleAccounts(data []byte) ([]bundleAccountItem, error) {
 				}
 				out = append(out, item)
 			}
-			return out, nil
+			return out, false, nil
 		}
-		return nil, fmt.Errorf("invalid accounts field")
+		return nil, false, fmt.Errorf("invalid accounts field")
 	}
 	// Shape 4: single account object with top-level "cookies".
 	if _, hasCookies := obj["cookies"]; hasCookies {
 		var single bundleAccountItem
-		if err := json.Unmarshal(data, &single); err != nil {
-			return nil, err
+		if err := json.Unmarshal([]byte(trimmed), &single); err != nil {
+			return nil, false, err
 		}
-		return []bundleAccountItem{single}, nil
+		return []bundleAccountItem{single}, false, nil
 	}
 	// Shape 5: top-level map of account objects keyed by ID/name.
 	keys := make([]string, 0, len(obj))
@@ -945,7 +1033,7 @@ func extractBundleAccounts(data []byte) ([]bundleAccountItem, error) {
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return out, false, nil
 }
 
 func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
@@ -963,22 +1051,25 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var items []bundleAccountItem
+	var singleCookieExport bool
 	if rawAccs := strings.TrimSpace(string(body.Accounts)); rawAccs != "" && rawAccs != "null" {
 		wrapped, _ := json.Marshal(map[string]json.RawMessage{"accounts": body.Accounts})
-		parsed, err := extractBundleAccounts(wrapped)
+		parsed, cookieOnly, err := extractBundleAccounts(wrapped)
 		if err != nil {
 			s.writeJSON(w, 400, map[string]any{"detail": "账号条目的 Cookie JSON 格式无效"})
 			return
 		}
 		items = parsed
+		singleCookieExport = cookieOnly
 	}
 	if len(items) == 0 && strings.TrimSpace(body.Content) != "" {
-		parsed, err := extractBundleAccounts([]byte(body.Content))
+		parsed, cookieOnly, err := extractBundleAccounts([]byte(body.Content))
 		if err != nil {
 			s.writeJSON(w, 400, map[string]any{"detail": "账号条目的 Cookie JSON 格式无效"})
 			return
 		}
 		items = parsed
+		singleCookieExport = cookieOnly
 	}
 	if len(items) == 0 && strings.TrimSpace(body.FilePath) != "" {
 		safePath, err := s.resolveAllowedImportPath(body.FilePath)
@@ -995,12 +1086,13 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 400, map[string]any{"detail": "读取或解析导入文件失败"})
 			return
 		}
-		parsed, err := extractBundleAccounts(data)
+		parsed, cookieOnly, err := extractBundleAccounts(data)
 		if err != nil {
 			s.writeJSON(w, 400, map[string]any{"detail": "文件不存在或不是有效 JSON 文件"})
 			return
 		}
 		items = parsed
+		singleCookieExport = cookieOnly
 	}
 	if len(items) == 0 {
 		s.writeJSON(w, 400, map[string]any{"detail": "未解析到任何包含有效 cookies 的账号条目"})
@@ -1008,7 +1100,12 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	revealProxy := s.isAdminPasswordSession(r)
 	imported := make([]map[string]any, 0, len(items))
-	for _, item := range items {
+	var toAutoProbe []struct {
+		meta    accounts.Meta
+		cookies map[string]string
+		proxy   string
+	}
+	for idx, item := range items {
 		cookies, err := parseBundleCookies(item.Cookies)
 		if err != nil || len(cookies) == 0 {
 			continue
@@ -1020,7 +1117,14 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 		if !accounts.IsValidAccountID(id) {
 			continue
 		}
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			name = fmt.Sprintf("Account %d", idx+1)
+		}
 		authUser := strings.TrimSpace(item.AuthUser)
+		if authUser == "" {
+			authUser = strings.TrimSpace(item.AuthUserAlt)
+		}
 		if authUser == "" {
 			authUser = "0"
 		}
@@ -1032,39 +1136,85 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 		if item.Enabled != nil {
 			enabled = *item.Enabled
 		}
+		rawTier := strings.TrimSpace(item.Tier)
+		if rawTier == "" {
+			rawTier = strings.TrimSpace(item.G1TierAlt)
+		}
+		tier := "Free"
+		if canonical, ok := canonicalTier(rawTier); ok {
+			tier = canonical
+		} else if rawTier != "" {
+			tier = rawTier
+		}
+		cid := "ck_" + randomHex(8)
+		if item.CookieID != nil && strings.TrimSpace(*item.CookieID) != "" {
+			cid = strings.TrimSpace(*item.CookieID)
+		}
 		meta := accounts.Meta{
 			ID:        id,
-			Name:      item.Name,
+			Name:      name,
 			CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
 			AuthUser:  authUser,
-			Tier:      item.Tier,
+			CookieID:  &cid,
+			Tier:      tier,
 			Enabled:   enabled,
 			Group:     group,
 			Notes:     item.Notes,
 		}
-		if meta.Tier == "" {
-			meta.Tier = "Free"
-		}
-		if item.CookieID != nil && strings.TrimSpace(*item.CookieID) != "" {
-			cid := strings.TrimSpace(*item.CookieID)
-			meta.CookieID = &cid
-		}
 		if item.Email != "" {
-			email := item.Email
-			meta.Email = &email
+			email := strings.TrimSpace(item.Email)
+			if email != "" {
+				meta.Email = &email
+			}
 		}
-		if p := strings.TrimSpace(item.ProxyURL); p != "" && validProxy(p) {
-			meta.ProxyURL = &p
+		proxy := strings.TrimSpace(item.ProxyURL)
+		if proxy != "" && validProxy(proxy) {
+			meta.ProxyURL = &proxy
+		} else {
+			proxy = ""
 		}
 		if err := s.Store.Create(meta, cookies); err != nil {
 			logging.Warning("accounts", "import bundle failed for %s: %v", id, err)
 			continue
+		}
+		if !singleCookieExport && (meta.Email == nil || rawTier == "") && accounts.HasCoreCookies(cookies) {
+			effProxy := s.effectiveAccountProxy(meta)
+			toAutoProbe = append(toAutoProbe, struct {
+				meta    accounts.Meta
+				cookies map[string]string
+				proxy   string
+			}{meta: meta, cookies: cookies, proxy: effProxy})
 		}
 		imported = append(imported, accountResponse(meta, revealProxy))
 	}
 	if len(imported) == 0 {
 		s.writeJSON(w, 400, map[string]any{"detail": "未成功导入任何包含有效 cookies 的账号条目"})
 		return
+	}
+	if len(toAutoProbe) > 0 {
+		store := s.Store
+		go func() {
+			for _, task := range toAutoProbe {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				email := ""
+				if task.meta.Email == nil {
+					email, _ = accounts.ProbeAccountEmail(ctx, task.cookies, task.meta.AuthUser, task.proxy)
+				}
+				tier, _ := accounts.ProbeAccountTier(ctx, task.cookies, task.meta.AuthUser, task.proxy)
+				cancel()
+				if tier == "Free" {
+					tier = ""
+				}
+				if email != "" || tier != "" {
+					checkedAt := float64(time.Now().UnixMilli()) / 1000
+					var checkedPtr *float64
+					if tier != "" {
+						checkedPtr = &checkedAt
+					}
+					_, _ = store.CommitAccountProbe(task.meta, task.cookies, email, tier, checkedPtr)
+				}
+			}
+		}()
 	}
 	s.syncActiveSession()
 	s.writeJSON(w, 200, map[string]any{"imported_count": len(imported), "accounts": imported})

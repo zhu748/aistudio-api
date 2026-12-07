@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
@@ -114,5 +118,61 @@ func TestLoadConfigPresetsSkipsUnchangedSystemPresets(t *testing.T) {
 	second, ok := store.GetPreset("preset_sys")
 	if !ok || first.UpdatedAt != second.UpdatedAt || !info1.ModTime().Equal(info2.ModTime()) {
 		t.Fatalf("loadConfigPresets rewrote unchanged system preset on startup")
+	}
+}
+
+func TestKeepaliveMetadataBlockedEvenWithAllowPrivateAndImmediatePing(t *testing.T) {
+	for _, h := range []string{"metadata.goog", "metadata.google.internal", "169.254.169.254"} {
+		if !config.IsDisallowedKeepaliveHostWithPolicy(h, true) {
+			t.Fatalf("expected metadata host %q to stay blocked when allowPrivate=true", h)
+		}
+	}
+	if config.IsDisallowedKeepaliveHostWithPolicy("127.0.0.1", true) {
+		t.Fatalf("expected loopback to be allowed when allowPrivate=true")
+	}
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		keepaliveLoop(ctx, ts.URL, time.Hour, true)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if hits.Load() < 1 {
+		t.Fatalf("expected immediate first keepalive ping before ticker, got %d hits", hits.Load())
+	}
+}
+
+func TestEnsureAuthConfiguredGeneratesEphemeralPassword(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("api_keys: []\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	s := &config.Settings{AllowNoAuth: false}
+	ensureAuthConfigured(s)
+	if len(s.WebPassword) < 12 {
+		t.Fatalf("expected generated ephemeral WebPassword, got %q", s.WebPassword)
+	}
+	sOpen := &config.Settings{AllowNoAuth: true}
+	ensureAuthConfigured(sOpen)
+	if sOpen.WebPassword != "" {
+		t.Fatalf("expected open mode with AllowNoAuth=true not to generate WebPassword, got %q", sOpen.WebPassword)
 	}
 }

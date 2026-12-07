@@ -210,9 +210,10 @@ func TestResponsesOutputOrderingAndStreamLifecycle(t *testing.T) {
 				"content": map[string]any{
 					"role": "model",
 					"parts": []any{
-						map[string]any{"functionCall": map[string]any{"id": "fc_1", "name": "lookup", "args": map[string]any{"q": "go"}}},
-						map[string]any{"text": "Answer text"},
 						map[string]any{"thought": true, "text": "Reasoning trace"},
+						map[string]any{"text": "Before call"},
+						map[string]any{"functionCall": map[string]any{"id": "fc_1", "name": "lookup", "args": map[string]any{"q": "go"}}},
+						map[string]any{"text": "After call"},
 					},
 				},
 				"finishReason": "STOP",
@@ -221,11 +222,17 @@ func TestResponsesOutputOrderingAndStreamLifecycle(t *testing.T) {
 	}
 	resp := ResponsesResponse(geminiResp, "gpt-5")
 	output := toMapSlice(t, resp["output"])
-	if len(output) != 3 {
-		t.Fatalf("expected 3 output items [reasoning, message, function_call], got %#v", output)
+	if len(output) != 4 {
+		t.Fatalf("expected 4 interleaved output items [reasoning, message, function_call, message], got %#v", output)
 	}
-	if output[0]["type"] != "reasoning" || output[1]["type"] != "message" || output[2]["type"] != "function_call" {
-		t.Fatalf("unexpected output order: %v, %v, %v", output[0]["type"], output[1]["type"], output[2]["type"])
+	if output[0]["type"] != "reasoning" || output[1]["type"] != "message" || output[2]["type"] != "function_call" || output[3]["type"] != "message" {
+		t.Fatalf("unexpected interleaved output order: %v, %v, %v, %v", output[0]["type"], output[1]["type"], output[2]["type"], output[3]["type"])
+	}
+	if c1 := pickList(output[1], "content"); pickString(asMap(c1[0]), "text") != "Before call" {
+		t.Fatalf("first message content = %#v, want Before call", c1)
+	}
+	if c3 := pickList(output[3], "content"); pickString(asMap(c3[0]), "text") != "After call" {
+		t.Fatalf("second message content = %#v, want After call", c3)
 	}
 
 	// Verify ResponsesStream emits reasoning_summary_part.added lazily (only when reasoning arrives)

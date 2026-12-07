@@ -2,6 +2,7 @@
 package gateway
 
 import (
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +35,32 @@ type Session struct {
 	globalProxy string
 	transport   *transport.Manager
 	signer      *waa.Signer
+	store       *accounts.Store
+	persistWG   sync.WaitGroup
+	persistSem  chan struct{}
 }
 
 // NewSession creates a gateway session.
 func NewSession(manager *transport.Manager, signer *waa.Signer) *Session {
-	return &Session{transport: manager, signer: signer}
+	return &Session{transport: manager, signer: signer, persistSem: make(chan struct{}, 8)}
+}
+
+// BindStore attaches an account store so upstream Set-Cookie headers persist asynchronously.
+func (s *Session) BindStore(store *accounts.Store) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.store = store
+	s.mu.Unlock()
+}
+
+// Close waits for pending background cookie persistence tasks to finish.
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	s.persistWG.Wait()
 }
 
 // SetGlobalProxy sets the fallback proxy URL used when an account has no dedicated proxy.
@@ -255,14 +277,80 @@ func (s *Session) InvalidateProofCache() {
 	}
 }
 
-// VisitID returns a stable visit id for the active account scope.
-func (s *Session) VisitID() string {
-	c := s.Context()
+// VisitIDFor returns a stable visit id for the given account context.
+func VisitIDFor(c SessionContext) string {
 	scope := "account:" + c.AuthFile
 	if scope == "account:" {
 		scope = "account:default"
 	}
 	return transport.VisitID(scope)
+}
+
+// VisitID returns a stable visit id for the active account scope.
+func (s *Session) VisitID() string {
+	if s == nil {
+		return transport.VisitID("account:default")
+	}
+	return VisitIDFor(s.Context())
+}
+
+// ObserveSetCookies extracts upstream Set-Cookie updates, updates matching
+// live session cookies safely, and persists updated keys asynchronously.
+func (s *Session) ObserveSetCookies(authFile string, before map[string]string, hdr http.Header) {
+	if s == nil || len(hdr) == 0 {
+		return
+	}
+	updated := accounts.ExtractSetCookies(hdr)
+	if len(updated) == 0 {
+		return
+	}
+	var merged map[string]string
+	s.mu.Lock()
+	if authFile != "" && s.ctx.AuthFile == authFile {
+		next := make(map[string]string, len(s.ctx.Cookies)+len(updated))
+		for k, v := range s.ctx.Cookies {
+			next[k] = v
+		}
+		changedLive := false
+		for k, v := range updated {
+			if next[k] != v {
+				next[k] = v
+				changedLive = true
+			}
+		}
+		if changedLive {
+			s.ctx.Cookies = next
+		}
+		merged = next
+	}
+	store := s.store
+	sem := s.persistSem
+	s.mu.Unlock()
+	if store == nil {
+		return
+	}
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		default:
+			return
+		}
+	}
+	var beforeCopy map[string]string
+	if len(before) > 0 {
+		beforeCopy = make(map[string]string, len(before))
+		for k, v := range before {
+			beforeCopy[k] = v
+		}
+	} else if len(merged) > 0 {
+		beforeCopy = merged
+	}
+	s.persistWG.Go(func() {
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+		_, _ = store.PersistSetCookies(authFile, beforeCopy, updated)
+	})
 }
 
 // ProxyResolved returns the resolved proxy URL for diagnostics.

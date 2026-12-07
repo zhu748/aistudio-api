@@ -15,18 +15,20 @@ import (
 
 // Discovery caches the upstream ListModels catalog.
 type Discovery struct {
-	mu         sync.RWMutex
-	client     *Client
-	models     []map[string]any
-	byID       map[string]map[string]any
-	byAlias    map[string]map[string]any
-	fetchedAt  time.Time
-	ttl        time.Duration
-	generation int
-	stop       context.CancelFunc
-	stopped    chan struct{}
-	refreshing chan struct{}
-	lastError  error
+	mu            sync.RWMutex
+	client        *Client
+	models        []map[string]any
+	byID          map[string]map[string]any
+	byAlias       map[string]map[string]any
+	quotaFamilies map[string]string
+	quotaMembers  map[string][]string
+	fetchedAt     time.Time
+	ttl           time.Duration
+	generation    int
+	stop          context.CancelFunc
+	stopped       chan struct{}
+	refreshing    chan struct{}
+	lastError     error
 }
 
 var extraModels = []map[string]any{
@@ -38,7 +40,15 @@ var extraModels = []map[string]any{
 
 // NewDiscovery creates a model discovery service.
 func NewDiscovery(client *Client) *Discovery {
-	d := &Discovery{client: client, ttl: 600 * time.Second, byID: map[string]map[string]any{}, byAlias: map[string]map[string]any{}, refreshing: make(chan struct{}, 1)}
+	d := &Discovery{
+		client:        client,
+		ttl:           600 * time.Second,
+		byID:          map[string]map[string]any{},
+		byAlias:       map[string]map[string]any{},
+		quotaFamilies: map[string]string{},
+		quotaMembers:  map[string][]string{},
+		refreshing:    make(chan struct{}, 1),
+	}
 	d.loadStatic()
 	return d
 }
@@ -211,12 +221,21 @@ func (d *Discovery) Refresh(ctx context.Context) {
 	if err == nil {
 		models = parseListModelResponse(body)
 	}
+	var quotaFamilies map[string]string
+	var quotaMembers map[string][]string
+	if qBody, qErr := d.client.ListQuotaModels(ctx); qErr == nil {
+		quotaFamilies, quotaMembers = parseQuotaModelsResponse(qBody)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if generation != d.generation || ctx.Err() != nil {
 		return
 	}
 	d.lastError = err
+	if len(quotaFamilies) > 0 {
+		d.quotaFamilies = quotaFamilies
+		d.quotaMembers = quotaMembers
+	}
 	if len(models) == 0 {
 		d.fetchedAt = time.Now().Add(-d.ttl + time.Minute)
 		return
@@ -224,6 +243,83 @@ func (d *Discovery) Refresh(ctx context.Context) {
 	d.models = models
 	d.fetchedAt = time.Now()
 	d.reindexLocked()
+}
+
+// QuotaFamilySiblings returns normalized model IDs sharing an upstream quota bucket with modelID.
+func (d *Discovery) QuotaFamilySiblings(modelID string) []string {
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(modelID)), "models/")
+	if clean == "" {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	family := d.quotaFamilies[clean]
+	if family == "" {
+		return []string{clean}
+	}
+	members := d.quotaMembers[family]
+	if len(members) == 0 {
+		return []string{clean}
+	}
+	return append([]string(nil), members...)
+}
+
+func parseQuotaModelsResponse(body []byte) (map[string]string, map[string][]string) {
+	text := strings.TrimSpace(string(body))
+	text = strings.TrimPrefix(text, ")]}'")
+	text = strings.TrimLeft(text, " \t\r\n")
+	var root []any
+	if err := transport.DecodeJSON([]byte(text), &root); err != nil || len(root) == 0 {
+		return nil, nil
+	}
+	families, _ := root[0].([]any)
+	if len(families) == 0 {
+		return nil, nil
+	}
+	familyMap := map[string]string{}
+	var order []string
+	for _, item := range families {
+		entry, ok := item.([]any)
+		if !ok || len(entry) == 0 {
+			continue
+		}
+		familyID, ok := entry[0].(string)
+		if !ok {
+			continue
+		}
+		familyID = strings.ToLower(strings.TrimSpace(familyID))
+		if familyID == "" {
+			continue
+		}
+		rawInstances, _ := rowAt(entry, 4).([]any)
+		for _, instRaw := range rawInstances {
+			inst, ok := instRaw.([]any)
+			if !ok || len(inst) == 0 {
+				continue
+			}
+			rawID, ok := inst[0].(string)
+			if !ok {
+				continue
+			}
+			cleanID := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rawID)), "models/")
+			if cleanID == "" {
+				continue
+			}
+			if _, seen := familyMap[cleanID]; !seen {
+				order = append(order, cleanID)
+			}
+			familyMap[cleanID] = familyID
+		}
+	}
+	if len(familyMap) == 0 {
+		return nil, nil
+	}
+	membersMap := map[string][]string{}
+	for _, mid := range order {
+		fid := familyMap[mid]
+		membersMap[fid] = append(membersMap[fid], mid)
+	}
+	return familyMap, membersMap
 }
 
 func parseListModelResponse(body []byte) []map[string]any {
@@ -335,6 +431,7 @@ func parseModelRow(row []any) map[string]any {
 	}
 	caps := intListAt(row, 64)
 	info["capabilities"] = capabilityNames(caps)
+	info["capabilityCodes"] = anyInts(caps)
 	if thinkingRaw, ok := rowAt(row, 71).([]any); ok {
 		if len(thinkingRaw) > 5 {
 			if n, ok := asIntAny(thinkingRaw[5]); ok {
@@ -363,13 +460,15 @@ func parseModelRow(row []any) map[string]any {
 			}
 		}
 	}
+	paid := false
 	if rawPaid := rowAt(row, 77); rawPaid != nil {
 		if v, ok := rawPaid.(bool); ok {
-			info["paid"] = v
+			paid = v
 		} else if n, ok := asIntAny(rawPaid); ok {
-			info["paid"] = n == 2
+			paid = n == 2
 		}
 	}
+	info["paid"] = paid
 	access := intListAt(row, 82)
 	if len(access) == 0 {
 		access = intListAt(row, 87)
@@ -623,10 +722,16 @@ func (d *Discovery) IsPaidModel(model string) bool {
 				return true
 			}
 		}
+		if containsInt(intSliceAny(info["capabilityCodes"]), 20) {
+			return true
+		}
 		for _, c := range stringSliceAny(info["capabilities"]) {
 			if c == "video_route" {
 				return true
 			}
+		}
+		if paid, ok := info["paid"].(bool); ok && !paid {
+			return false
 		}
 	}
 	doc := config.Get()
@@ -705,6 +810,8 @@ func (d *Discovery) GetRequiredTiers(model string) []string {
 			if has3 {
 				return []string{"Pro", "Ultra", "Ultra_20X"}
 			}
+		} else if paid, ok := info["paid"].(bool); ok && !paid {
+			return nil
 		}
 	}
 	doc := config.Get()

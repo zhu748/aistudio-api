@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"aistudioapi/internal/logging"
 )
@@ -131,6 +132,137 @@ func normalizeBridgeURI(raw string) string {
 	return raw
 }
 
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSpaceOrReservedHostChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || strings.ContainsRune("%/@?#\\", r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInvalidPercentEscape(s string) bool {
+	isHex := func(b byte) bool {
+		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			if i+2 >= len(s) || !isHex(s[i+1]) || !isHex(s[i+2]) {
+				return true
+			}
+			i += 2
+		}
+	}
+	return false
+}
+
+// parseAndValidateBridgeURI strictly validates TURN/TURNS/SSTP proxy URIs before
+// lock acquisition or subprocess launch without leaking credentials in errors.
+func parseAndValidateBridgeURI(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasControlChar(trimmed) || hasInvalidPercentEscape(trimmed) {
+		return nil, &bridgeError{msg: "TURN / SSTP 地址无效，请检查主机、端口、凭据编码和重复参数。"}
+	}
+	uri := normalizeBridgeURI(trimmed)
+	u, err := url.Parse(uri)
+	if err != nil {
+		return nil, &bridgeError{msg: "TURN / SSTP 地址无效，请检查主机、端口、凭据编码和重复参数。"}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "turn" && scheme != "turns" && scheme != "sstp" {
+		return nil, &bridgeError{msg: "不支持的代理协议（仅 TURN / TURNS / SSTP）"}
+	}
+	host := u.Hostname()
+	if host == "" || (u.Path != "" && u.Path != "/") || hasSpaceOrReservedHostChar(host) || hasControlChar(host) {
+		return nil, &bridgeError{msg: "TURN / SSTP 地址无效，请检查主机、端口、凭据编码和重复参数。"}
+	}
+	if p := u.Port(); p != "" {
+		port, err := strconv.Atoi(p)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, &bridgeError{msg: "TURN / SSTP 代理端口必须在 1–65535 之间。"}
+		}
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, &bridgeError{msg: "TURN / SSTP 地址无效，请检查主机、端口、凭据编码和重复参数。"}
+	}
+	for k, vals := range q {
+		if len(vals) != 1 || hasControlChar(k) || hasControlChar(vals[0]) {
+			return nil, &bridgeError{msg: "TURN / SSTP 地址无效，请检查主机、端口、凭据编码和重复参数。"}
+		}
+	}
+	var username, password string
+	hasUserInfo := false
+	if u.User != nil {
+		username = u.User.Username()
+		var hasPass bool
+		password, hasPass = u.User.Password()
+		hasUserInfo = username != "" || hasPass
+	}
+	if hasControlChar(username) || hasControlChar(password) || hasControlChar(u.Fragment) {
+		return nil, &bridgeError{msg: "TURN / SSTP 地址无效，请检查主机、端口、凭据编码和重复参数。"}
+	}
+	_, hasQueryUser := q["username"]
+	_, hasQueryPass := q["password"]
+	if hasUserInfo && (hasQueryUser || hasQueryPass) {
+		return nil, &bridgeError{msg: "TURN / SSTP 地址不能同时在 userinfo 与 query 中重复提供凭据。"}
+	}
+	if username == "" {
+		username = q.Get("username")
+	}
+	if password == "" {
+		password = q.Get("password")
+	}
+	if scheme == "sstp" && (username == "" || password == "") {
+		return nil, &bridgeError{msg: "SSTP 需要同时填写用户名和密码；链接内的特殊字符须进行 URL 编码。"}
+	}
+	allowed := map[string]bool{"username": true, "password": true}
+	switch scheme {
+	case "turn":
+		allowed["transport"], allowed["realm"] = true, true
+	case "turns":
+		allowed["transport"], allowed["realm"], allowed["sni"], allowed["ca"], allowed["insecure"] = true, true, true, true, true
+	case "sstp":
+		allowed["sni"], allowed["ca"], allowed["insecure"], allowed["mtu"] = true, true, true, true
+	}
+	for k := range q {
+		if !allowed[k] {
+			return nil, &bridgeError{msg: fmt.Sprintf("%s 代理包含不支持的高级参数：%s", strings.ToUpper(scheme), k)}
+		}
+	}
+	if v, ok := q["transport"]; ok && strings.ToLower(v[0]) != "tcp" {
+		return nil, &bridgeError{msg: "TURN 代理仅支持 RFC 6062 TCP 中继，transport 必须为 tcp。"}
+	}
+	if v, ok := q["insecure"]; ok {
+		switch strings.ToLower(v[0]) {
+		case "0", "1", "false", "true":
+		default:
+			return nil, &bridgeError{msg: "insecure 必须是 true / false 或 1 / 0。"}
+		}
+	}
+	if v, ok := q["sni"]; ok {
+		if v[0] == "" || hasSpaceOrReservedHostChar(v[0]) {
+			return nil, &bridgeError{msg: "证书名称（SNI）必须是有效的主机名或 IP。"}
+		}
+	}
+	if v, ok := q["mtu"]; ok {
+		mtu, err := strconv.Atoi(v[0])
+		if err != nil || mtu < 576 || mtu > 1400 {
+			return nil, &bridgeError{msg: "SSTP MTU 必须是 576–1400 的整数。"}
+		}
+	}
+	return u, nil
+}
+
 // DataDir returns the bridge state directory (AISTUDIO_DATA_DIR or "data",
 // plus "proxy-bridge"; never /tmp — Termux has none). 0700: configs hold
 // node credentials.
@@ -219,6 +351,9 @@ func Resolve(raw string) (string, error) {
 // original port can be reused (stable client-pool signature); a listen_failed
 // retry switches to a fresh port once.
 func (m *Manager) GetLocalSocks5(uri string) (string, error) {
+	if _, err := parseAndValidateBridgeURI(uri); err != nil {
+		return "", err
+	}
 	if cached, err := m.CachedLocalSocks5(uri); err != nil {
 		return "", err
 	} else if cached != "" {
@@ -308,15 +443,13 @@ func (m *Manager) CachedLocalSocks5(uri string) (string, error) {
 // launch starts one bridge subprocess and waits for readiness; failures
 // follow the controlled error-code contract with Chinese guidance.
 func (m *Manager) launch(uri string, port int, stopCh <-chan struct{}) (*instance, error) {
-	uri = normalizeBridgeURI(strings.TrimSpace(uri))
-	u, err := url.Parse(uri)
+	trimmed := strings.TrimSpace(uri)
+	u, err := parseAndValidateBridgeURI(trimmed)
 	if err != nil {
-		return nil, &bridgeError{msg: fmt.Sprintf("代理地址无效：%s", err)}
+		return nil, err
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "turn" && scheme != "turns" && scheme != "sstp" {
-		return nil, &bridgeError{msg: "不支持的代理协议（仅 TURN / TURNS / SSTP）"}
-	}
+	uri = normalizeBridgeURI(trimmed)
 	bin := findBinary()
 	if bin == "" {
 		return nil, &bridgeError{msg: "未找到 TURN/SSTP 转换器 aistudio-proxy-bridge。解决方法任选其一：" +
@@ -429,12 +562,18 @@ func bridgeConfig(u *url.URL, port int, readyFile string) map[string]any {
 		username = u.User.Username()
 		password, _ = u.User.Password()
 	}
+	q := u.Query()
+	if username == "" {
+		username = q.Get("username")
+	}
+	if password == "" {
+		password = q.Get("password")
+	}
 	cfg := map[string]any{
 		"scheme": scheme, "server": host, "server_port": serverPort,
 		"username": username, "password": password,
 	}
-	q := u.Query()
-	if v := q.Get("transport"); v != "" {
+	if v := strings.ToLower(q.Get("transport")); v != "" {
 		cfg["transport"] = v
 	}
 	if v := q.Get("realm"); v != "" {
@@ -446,7 +585,7 @@ func bridgeConfig(u *url.URL, port int, readyFile string) map[string]any {
 	if v := q.Get("ca"); v != "" {
 		cfg["ca_file"] = v
 	}
-	if v := q.Get("insecure"); v == "true" || v == "1" {
+	if v := strings.ToLower(q.Get("insecure")); v == "true" || v == "1" {
 		cfg["insecure"] = true
 	}
 	if v := q.Get("mtu"); v != "" {

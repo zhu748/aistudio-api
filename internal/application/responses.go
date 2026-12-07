@@ -344,11 +344,177 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 	}
 	req.GenerationConfig = gc
 	if reasoning := pickMap(raw, "reasoning"); reasoning != nil {
-		if effort := pickString(reasoning, "effort"); effort != "" {
+		if effort := normalizeReasoningEffortWord(pick(reasoning, "effort")); effort != "" {
 			req.ReasoningEffort = effort
 		}
 	}
 	return req, requestedModel, nil
+}
+
+// ResponsesOptions carries per-request receipts, tool catalog, and include
+// gating flags from an HTTP /v1/responses call without altering the Gemini wire model.
+type ResponsesOptions struct {
+	IncludeEncryptedReasoning bool
+	Tools                     []any
+	ToolChoice                any
+	Metadata                  map[string]any
+	HasMetadata               bool
+	Instructions              string
+	HasInstructions           bool
+	MaxOutputTokens           int
+	HasMaxOutputTokens        bool
+}
+
+type responsesOptionsContextKey struct{}
+
+// WithResponsesOptions attaches route-local Responses response metadata to ctx.
+func WithResponsesOptions(ctx context.Context, opts *ResponsesOptions) context.Context {
+	if opts == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, responsesOptionsContextKey{}, opts)
+}
+
+func responsesOptionsFromContext(ctx context.Context) *ResponsesOptions {
+	if ctx == nil {
+		return nil
+	}
+	opts, _ := ctx.Value(responsesOptionsContextKey{}).(*ResponsesOptions)
+	return opts
+}
+
+// BuildResponsesOptions constructs response receipts, public tool catalog metadata,
+// and include flags for Responses outputs.
+func BuildResponsesOptions(raw map[string]any, req *GeminiRequest) *ResponsesOptions {
+	opts := &ResponsesOptions{
+		Tools:      []any{},
+		ToolChoice: "auto",
+	}
+	for _, entry := range pickList(raw, "include") {
+		if s, ok := entry.(string); ok && s == "reasoning.encrypted_content" {
+			opts.IncludeEncryptedReasoning = true
+			break
+		}
+	}
+	if instr, ok := raw["instructions"].(string); ok {
+		opts.Instructions = instr
+		opts.HasInstructions = true
+	}
+	if n, ok := asInt(raw["max_output_tokens"]); ok && n > 0 {
+		opts.MaxOutputTokens = n
+		opts.HasMaxOutputTokens = true
+	}
+	if meta := copyResponsesMetadata(raw["metadata"]); meta != nil {
+		opts.Metadata = meta
+		opts.HasMetadata = true
+	}
+	if req != nil {
+		opts.Tools, opts.ToolChoice = responsesPublicTools(req.Tools, req.ToolConfig)
+	}
+	return opts
+}
+
+func copyResponsesMetadata(raw any) map[string]any {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) > 16 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		s, ok := v.(string)
+		if !ok || len(k) > 64 || len(s) > 512 {
+			return nil
+		}
+		out[k] = s
+	}
+	return out
+}
+
+func responsesPublicTools(tools []map[string]any, toolConfig map[string]any) ([]any, any) {
+	declared := make(map[string]bool)
+	publicTools := make([]any, 0)
+	for _, tool := range tools {
+		for _, item := range pickList(tool, "functionDeclarations", "function_declarations") {
+			decl := asMap(item)
+			if decl == nil {
+				continue
+			}
+			name := pickString(decl, "name")
+			if name == "" {
+				continue
+			}
+			declared[name] = true
+			var strictVal any
+			if _, hasStrict := decl["strict"]; hasStrict {
+				strictVal = false
+			}
+			publicTools = append(publicTools, map[string]any{
+				"type":        "function",
+				"name":        name,
+				"description": decl["description"],
+				"parameters":  decl["parameters"],
+				"strict":      strictVal,
+			})
+		}
+	}
+	choice := any("auto")
+	if fc := pickMap(toolConfig, "functionCallingConfig"); fc != nil {
+		mode := strings.ToUpper(pickString(fc, "mode"))
+		if mode == "NONE" {
+			choice = "none"
+		} else {
+			allowed := pickList(fc, "allowedFunctionNames")
+			if len(allowed) > 0 {
+				seen := map[string]bool{}
+				selected := []any{}
+				for _, entry := range allowed {
+					name, _ := entry.(string)
+					if name == "" || seen[name] || !declared[name] {
+						continue
+					}
+					seen[name] = true
+					selected = append(selected, map[string]any{"type": "function", "name": name})
+				}
+				if len(selected) > 0 {
+					choice = map[string]any{
+						"type":  "allowed_tools",
+						"mode":  "auto",
+						"tools": selected,
+					}
+				} else if tools != nil {
+					choice = "none"
+				}
+			}
+		}
+	}
+	return publicTools, choice
+}
+
+func applyResponsesBaseFields(resp map[string]any, opts *ResponsesOptions) {
+	if opts == nil {
+		resp["tools"] = []any{}
+		resp["tool_choice"] = "auto"
+		return
+	}
+	tools := opts.Tools
+	if tools == nil {
+		tools = []any{}
+	}
+	choice := opts.ToolChoice
+	if choice == nil {
+		choice = "auto"
+	}
+	resp["tools"] = tools
+	resp["tool_choice"] = choice
+	if opts.HasMetadata {
+		resp["metadata"] = opts.Metadata
+	}
+	if opts.HasInstructions {
+		resp["instructions"] = opts.Instructions
+	}
+	if opts.HasMaxOutputTokens {
+		resp["max_output_tokens"] = opts.MaxOutputTokens
+	}
 }
 
 func unfinishedResponseToolItem(item map[string]any) bool {
@@ -464,13 +630,15 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	if trace != nil {
 		defer trace.EmitInboundLog()
 	}
+	opts := responsesOptionsFromContext(ctx)
+	includeEncrypted := opts == nil || opts.IncludeEncryptedReasoning
 	candidates, _ := gemini["candidates"].([]any)
 	output := []any{}
 	status := "completed"
 	incompleteReason := ""
 	usage := map[string]any{
 		"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-		"input_tokens_details":  map[string]any{"cached_tokens": 0},
+		"input_tokens_details":  map[string]any{"cached_tokens": 0, "cache_write_tokens": 0},
 		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
 	}
 	if len(candidates) > 0 {
@@ -481,11 +649,19 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 		}
 		var reasoningTexts []string
 		var messageTexts []string
-		var fnCalls []any
-		flushReasoning := func() {
+		flushReasoning := func(itemStatus string) {
 			if len(reasoningTexts) > 0 {
-				output = append(output, responsesReasoningItem(joinTexts(reasoningTexts, ""), ""))
+				output = append(output, responsesReasoningItem(joinTexts(reasoningTexts, ""), "", includeEncrypted, itemStatus))
 				reasoningTexts = reasoningTexts[:0]
+			}
+		}
+		flushMessage := func(itemStatus string) {
+			if len(messageTexts) > 0 {
+				output = append(output, map[string]any{
+					"type": "message", "id": "msg_" + randomHex(12), "status": itemStatus, "role": "assistant",
+					"content": []any{map[string]any{"type": "output_text", "text": joinTexts(messageTexts, ""), "annotations": []any{}}},
+				})
+				messageTexts = messageTexts[:0]
 			}
 		}
 		contentMap := pickMap(cm, "content")
@@ -495,12 +671,17 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 				continue
 			}
 			if thought, _ := pm["thought"].(bool); thought {
+				flushMessage("completed")
 				text, sig := pickString(pm, "text"), ownedThoughtSignature(pm)
 				if sig != "" {
-					flushReasoning()
-					output = append(output, responsesReasoningItem(text, sig))
+					flushReasoning("completed")
+					output = append(output, responsesReasoningItem(text, sig, includeEncrypted, "completed"))
 					if trace != nil {
-						trace.RecordClientOutSig("thought", "reasoning.encrypted_content", sig, "", "")
+						wireField := "extra_content"
+						if includeEncrypted {
+							wireField = "extra_content+encrypted_content"
+						}
+						trace.RecordClientOutSig("thought", wireField, sig, "", "")
 					}
 				} else {
 					recordCompatSignatureDrop(trace, pm, "unrepresentable_thought_signature")
@@ -510,7 +691,25 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 				}
 				continue
 			}
-			if call := pickMap(pm, "functionCall"); call != nil {
+			call := pickMap(pm, "functionCall")
+			if call == nil {
+				recordCompatSignatureDrop(trace, pm, "unsupported_responses_signature_carrier")
+			}
+			if s, ok := pm["text"].(string); ok && s != "" {
+				flushReasoning("completed")
+				messageTexts = append(messageTexts, s)
+			}
+			if md := inlineDataMarkdown(pm); md != "" {
+				flushReasoning("completed")
+				messageTexts = append(messageTexts, md)
+			}
+			if code := codeText(pm); code != "" {
+				flushReasoning("completed")
+				messageTexts = append(messageTexts, code)
+			}
+			if call != nil {
+				flushReasoning("completed")
+				flushMessage("completed")
 				if !upstreamStoppedNormally(rawFinish) {
 					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
 					continue
@@ -525,31 +724,16 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 					"call_id": callID, "name": pickString(call, "name"), "arguments": argsJSON,
 				}
 				if sig := pickString(pm, "thoughtSignature"); sig != "" {
-					fcItem["thought_signature"] = sig
+					fcItem["extra_content"] = chatSignatureExtra(sig)
 					if trace != nil {
-						trace.RecordClientOutSig("function_call", "function_call.thought_signature", sig, callID, pickString(call, "name"))
+						trace.RecordClientOutSig("function_call", "extra_content", sig, callID, pickString(call, "name"))
 					}
 				}
-				fnCalls = append(fnCalls, fcItem)
-				continue
-			}
-			recordCompatSignatureDrop(trace, pm, "unsupported_responses_signature_carrier")
-			if md := inlineDataMarkdown(pm); md != "" {
-				messageTexts = append(messageTexts, md)
-				continue
-			}
-			if s, ok := pm["text"].(string); ok && s != "" {
-				messageTexts = append(messageTexts, s)
+				output = append(output, fcItem)
 			}
 		}
-		flushReasoning()
-		if len(messageTexts) > 0 || (len(output) == 0 && len(fnCalls) == 0) {
-			output = append(output, map[string]any{
-				"type": "message", "id": "msg_" + randomHex(12), "status": status, "role": "assistant",
-				"content": []any{map[string]any{"type": "output_text", "text": joinTexts(messageTexts, ""), "annotations": []any{}}},
-			})
-		}
-		output = append(output, fnCalls...)
+		flushReasoning(status)
+		flushMessage(status)
 	}
 	if um := pickMap(gemini, "usageMetadata"); um != nil {
 		usage = responsesUsageFromGemini(um)
@@ -559,20 +743,27 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 		"status": status, "model": requestedModel, "output": output,
 		"parallel_tool_calls": true, "usage": usage,
 	}
+	applyResponsesBaseFields(resp, opts)
 	if status == "incomplete" && incompleteReason != "" {
 		resp["incomplete_details"] = map[string]any{"reason": incompleteReason}
 	}
 	return resp
 }
 
-func responsesReasoningItem(text, sig string) map[string]any {
+func responsesReasoningItem(text, sig string, includeEncrypted bool, status string) map[string]any {
+	if status == "" {
+		status = "completed"
+	}
 	summary := []any{}
 	if text != "" {
 		summary = append(summary, map[string]any{"type": "summary_text", "text": text})
 	}
-	item := map[string]any{"type": "reasoning", "id": "rs_" + randomHex(12), "status": "completed", "summary": summary}
+	item := map[string]any{"type": "reasoning", "id": "rs_" + randomHex(12), "status": status, "summary": summary}
 	if sig != "" {
-		item["encrypted_content"] = encodeSignatureEnvelope(sig)
+		item["extra_content"] = chatSignatureExtra(sig)
+		if includeEncrypted {
+			item["encrypted_content"] = encodeSignatureEnvelope(sig)
+		}
 	}
 	return item
 }
@@ -586,6 +777,8 @@ func ResponsesStream(frames <-chan map[string]any, requestedModel string) <-chan
 // keeping item IDs consistent across incremental and terminal events and
 // stopping cleanly when ctx is cancelled.
 func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]any, requestedModel string) <-chan StreamEvent {
+	opts := responsesOptionsFromContext(ctx)
+	includeEncrypted := opts == nil || opts.IncludeEncryptedReasoning
 	out := make(chan StreamEvent, 1)
 	go func() {
 		defer close(out)
@@ -607,6 +800,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			"status": "in_progress", "model": requestedModel, "output": []any{},
 			"parallel_tool_calls": true,
 		}
+		applyResponsesBaseFields(base, opts)
 		emittedItems := []any{}
 		var usage map[string]any
 		fail := func(code, message string) {
@@ -669,7 +863,10 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				"type": "reasoning", "id": rsID, "status": status, "summary": summary,
 			}
 			if rsSig != "" {
-				item["encrypted_content"] = encodeSignatureEnvelope(rsSig)
+				item["extra_content"] = chatSignatureExtra(rsSig)
+				if includeEncrypted {
+					item["encrypted_content"] = encodeSignatureEnvelope(rsSig)
+				}
 			}
 			if !emit("response.output_item.done", map[string]any{
 				"output_index": rsOutputIndex, "item": item,
@@ -677,7 +874,11 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				return false
 			}
 			if trace != nil {
-				trace.RecordClientOutSig("thought", "reasoning.encrypted_content", rsSig, "", "")
+				wireField := "extra_content"
+				if includeEncrypted {
+					wireField = "extra_content+encrypted_content"
+				}
+				trace.RecordClientOutSig("thought", wireField, rsSig, "", "")
 			}
 			emittedItems = append(emittedItems, item)
 			rsOpen = false
@@ -722,6 +923,37 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			msgID = ""
 			msgText.Reset()
 			return true
+		}
+		appendMessageText := func(textOut string) bool {
+			if textOut == "" {
+				return true
+			}
+			if !reserveOutput(len(textOut)) || !closeReasoning("completed") {
+				return false
+			}
+			if !msgOpen {
+				msgOpen = true
+				msgID = "msg_" + randomHex(12)
+				msgOutputIndex = outputIndex
+				outputIndex++
+				if !emit("response.output_item.added", map[string]any{
+					"output_index": msgOutputIndex,
+					"item":         map[string]any{"type": "message", "id": msgID, "status": "in_progress", "role": "assistant", "content": []any{}},
+				}) {
+					return false
+				}
+				if !emit("response.content_part.added", map[string]any{
+					"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
+					"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+				}) {
+					return false
+				}
+			}
+			msgText.WriteString(textOut)
+			return emit("response.output_text.delta", map[string]any{
+				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
+				"delta": textOut, "logprobs": []any{},
+			})
 		}
 
 		finish := "STOP"
@@ -803,7 +1035,20 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 						}
 						continue
 					}
-					if call := pickMap(pm, "functionCall"); call != nil {
+					call := pickMap(pm, "functionCall")
+					if call == nil {
+						recordCompatSignatureDrop(trace, pm, "unsupported_responses_signature_carrier")
+					}
+					if s, ok := pm["text"].(string); ok && s != "" && !appendMessageText(s) {
+						return
+					}
+					if md := inlineDataMarkdown(pm); md != "" && !appendMessageText(md) {
+						return
+					}
+					if code := codeText(pm); code != "" && !appendMessageText(code) {
+						return
+					}
+					if call != nil {
 						if !closeReasoning("completed") || !closeMessage("completed") {
 							return
 						}
@@ -823,9 +1068,6 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 						addedItem := map[string]any{
 							"type": "function_call", "status": "in_progress", "id": fcID,
 							"call_id": callID, "name": fcName, "arguments": "",
-						}
-						if sig != "" {
-							addedItem["thought_signature"] = sig
 						}
 						if !emit("response.output_item.added", map[string]any{"output_index": idx, "item": addedItem}) {
 							return
@@ -847,56 +1089,15 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 							"call_id": callID, "name": fcName, "arguments": argsJSON,
 						}
 						if sig != "" {
-							doneItem["thought_signature"] = sig
+							doneItem["extra_content"] = chatSignatureExtra(sig)
 						}
 						if !emit("response.output_item.done", map[string]any{"output_index": idx, "item": doneItem}) {
 							return
 						}
 						if trace != nil {
-							trace.RecordClientOutSig("function_call", "function_call.thought_signature", sig, callID, fcName)
+							trace.RecordClientOutSig("function_call", "extra_content", sig, callID, fcName)
 						}
 						emittedItems = append(emittedItems, doneItem)
-						continue
-					}
-					recordCompatSignatureDrop(trace, pm, "unsupported_responses_signature_carrier")
-					textOut := ""
-					if md := inlineDataMarkdown(pm); md != "" {
-						textOut = md
-					} else if s, ok := pm["text"].(string); ok && s != "" {
-						textOut = s
-					}
-					if textOut != "" {
-						if !reserveOutput(len(textOut)) {
-							return
-						}
-						if !closeReasoning("completed") {
-							return
-						}
-						if !msgOpen {
-							msgOpen = true
-							msgID = "msg_" + randomHex(12)
-							msgOutputIndex = outputIndex
-							outputIndex++
-							if !emit("response.output_item.added", map[string]any{
-								"output_index": msgOutputIndex,
-								"item":         map[string]any{"type": "message", "id": msgID, "status": "in_progress", "role": "assistant", "content": []any{}},
-							}) {
-								return
-							}
-							if !emit("response.content_part.added", map[string]any{
-								"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
-								"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
-							}) {
-								return
-							}
-						}
-						msgText.WriteString(textOut)
-						if !emit("response.output_text.delta", map[string]any{
-							"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
-							"delta": textOut, "logprobs": []any{},
-						}) {
-							return
-						}
 					}
 				}
 			}
@@ -912,7 +1113,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 		if usage == nil {
 			usage = map[string]any{
 				"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-				"input_tokens_details":  map[string]any{"cached_tokens": 0},
+				"input_tokens_details":  map[string]any{"cached_tokens": 0, "cache_write_tokens": 0},
 				"output_tokens_details": map[string]any{"reasoning_tokens": 0},
 			}
 		}

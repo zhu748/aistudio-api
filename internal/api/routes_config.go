@@ -3,7 +3,6 @@ package api
 import (
 	"errors"
 	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -12,8 +11,10 @@ import (
 
 	"aistudioapi/internal/application"
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/gateway"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/modeldefs"
+	"aistudioapi/internal/upstreamdump"
 	"aistudioapi/internal/waa"
 	"aistudioapi/internal/wire"
 	"gopkg.in/yaml.v3"
@@ -194,6 +195,10 @@ func (s *Server) applyLogging(ls config.LoggingSettings) {
 	if dir == "" {
 		dir = ls.DumpDir
 	}
+	if s.Settings != nil {
+		gateway.ConfigureDumpDir(s.Settings.DataDir, dir)
+	}
+	upstreamdump.Prune(ls.UpstreamSnapshotKeep)
 	if (ls.DumpToFile || s.Settings.DumpToFile) && dir != "" {
 		if err := logging.StartFileLogging(dir); err != nil {
 			logging.Warning("config", "failed to open log file: %v", err)
@@ -556,8 +561,6 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 				source = "model"
 			} else if effLevel != "" {
 				source = "profile"
-			} else if defaultLevel != nil {
-				effLevel = thinkingLevelName(defaultLevel)
 			}
 			var levelVal any
 			if explicitLevel != "" {
@@ -622,6 +625,77 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
+	supportedByModel := map[string]map[string]bool{}
+	if s.Discovery != nil {
+		for _, m := range s.Discovery.Models() {
+			id, _ := m["id"].(string)
+			normID := modeldefs.NormalizeModelName(id)
+			if normID == "" {
+				continue
+			}
+			ints := extractThinkingIntLevels(m["thinkingLevels"])
+			if len(ints) == 0 {
+				continue
+			}
+			set := map[string]bool{}
+			for _, lv := range ints {
+				if name := thinkingLevelName(lv); name != "" {
+					set[name] = true
+				}
+			}
+			if len(set) > 0 {
+				supportedByModel[normID] = set
+			}
+		}
+	}
+	type validatedItem struct {
+		key      string
+		hasLevel bool
+		clearLvl bool
+		level    string
+		hasLock  bool
+		locked   bool
+	}
+	validated := make([]validatedItem, 0, len(body.Models))
+	for _, item := range body.Models {
+		model, _ := item["model"].(string)
+		model = strings.TrimSpace(model)
+		if model == "" {
+			s.writeJSON(w, 400, map[string]any{"detail": "缺少模型 ID"})
+			return
+		}
+		key := modeldefs.NormalizeModelName(model)
+		v := validatedItem{key: key}
+		if rawLevel, hasLevel := item["level"]; hasLevel {
+			v.hasLevel = true
+			if rawLevel == nil || strings.TrimSpace(thinkingLevelName(rawLevel)) == "" {
+				v.clearLvl = true
+			} else {
+				name := thinkingLevelName(rawLevel)
+				switch name {
+				case "MINIMAL", "LOW", "MEDIUM", "HIGH", "VERY_HIGH", "EXTRA_HIGH":
+				default:
+					s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 的思考档位不合法: " + name})
+					return
+				}
+				if sup := supportedByModel[key]; len(sup) > 0 && !sup[name] {
+					s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 不支持思考档位 " + name})
+					return
+				}
+				v.level = name
+			}
+		}
+		if locked, hasLocked := item["locked"]; hasLocked && locked != nil {
+			b, ok := locked.(bool)
+			if !ok {
+				s.writeJSON(w, 400, map[string]any{"detail": "locked 必须为布尔值或 null"})
+				return
+			}
+			v.hasLock = true
+			v.locked = b
+		}
+		validated = append(validated, v)
+	}
 	saved, err := config.Edit(nil, func(doc map[string]any) error {
 		md, _ := doc["model_defaults"].(map[string]any)
 		if md == nil {
@@ -631,19 +705,15 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		if models == nil {
 			models = map[string]any{}
 		}
-		for _, item := range body.Models {
-			model, _ := item["model"].(string)
-			if model == "" {
-				continue
-			}
-			key := modeldefs.NormalizeModelName(model)
+		for _, item := range validated {
+			key := item.key
 			entry, _ := models[key].(map[string]any)
 			if entry == nil {
 				entry = map[string]any{}
 			}
-			if rawLevel, hasLevel := item["level"]; hasLevel {
+			if item.hasLevel {
 				gc, _ := entry["generation_config_defaults"].(map[string]any)
-				if rawLevel == nil || strings.TrimSpace(thinkingLevelName(rawLevel)) == "" {
+				if item.clearLvl {
 					if gc != nil {
 						if tc, ok := gc["thinking_config"].(map[string]any); ok {
 							delete(tc, "level")
@@ -667,46 +737,42 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 					if tc == nil {
 						tc = map[string]any{}
 					}
-					tc["level"] = thinkingLevelName(rawLevel)
+					tc["level"] = item.level
 					gc["thinking_config"] = tc
 					entry["generation_config_defaults"] = gc
 				}
 			}
-			if locked, hasLocked := item["locked"]; hasLocked {
-				if locked == nil {
-					delete(entry, "lock_generation_config_indexes")
+			if item.hasLock {
+				var locks []any
+				if existing, ok := entry["lock_generation_config_indexes"].([]any); ok {
+					locks = append(locks, existing...)
 				} else {
-					var locks []any
-					if existing, ok := entry["lock_generation_config_indexes"].([]any); ok {
-						locks = append(locks, existing...)
-					} else {
-						// Seed from resolved profile locks so adding/removing thinking lock
-						// does not wipe unrelated profile-locked generation_config indexes.
-						for _, idx := range modeldefs.ResolveDefaults(key).LockGenerationConfigIndexes {
-							locks = append(locks, idx)
+					// Seed from resolved profile locks so adding/removing thinking lock
+					// does not wipe unrelated profile-locked generation_config indexes.
+					for _, idx := range modeldefs.ResolveDefaults(key).LockGenerationConfigIndexes {
+						locks = append(locks, idx)
+					}
+				}
+				if item.locked {
+					found := false
+					for _, x := range locks {
+						if intFromAny(x) == wire.GCThinkingConfig {
+							found = true
 						}
 					}
-					if locked == true {
-						found := false
-						for _, x := range locks {
-							if intFromAny(x) == wire.GCThinkingConfig {
-								found = true
-							}
-						}
-						if !found {
-							locks = append(locks, wire.GCThinkingConfig)
-						}
-						entry["lock_generation_config_indexes"] = locks
-					} else {
-						kept := make([]any, 0, len(locks))
-						for _, x := range locks {
-							if intFromAny(x) != wire.GCThinkingConfig {
-								kept = append(kept, x)
-							}
-						}
-						// Store explicit [] even when empty so profile-level thinking locks are unlocked.
-						entry["lock_generation_config_indexes"] = kept
+					if !found {
+						locks = append(locks, wire.GCThinkingConfig)
 					}
+					entry["lock_generation_config_indexes"] = locks
+				} else {
+					kept := make([]any, 0, len(locks))
+					for _, x := range locks {
+						if intFromAny(x) != wire.GCThinkingConfig {
+							kept = append(kept, x)
+						}
+					}
+					// Store explicit [] even when empty so profile-level thinking locks are unlocked.
+					entry["lock_generation_config_indexes"] = kept
 				}
 			}
 			if len(entry) == 0 {
@@ -787,9 +853,8 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	}
 	body.URL = strings.TrimSpace(body.URL)
 	if body.URL != "" {
-		u, err := url.Parse(body.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-			s.writeJSON(w, 400, map[string]any{"detail": "保活 URL 必须为有效的 http(s):// 地址"})
+		if _, ok := config.ValidateKeepaliveURL(body.URL, body.AllowPrivate); !ok {
+			s.writeJSON(w, 400, map[string]any{"detail": "保活 URL 无效或指向禁止访问的内网/元数据地址"})
 			return
 		}
 	}

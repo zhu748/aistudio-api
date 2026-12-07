@@ -24,7 +24,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 				"total":    cursor.Size,
 				"capacity": cursor.Capacity,
 			}
-			if r.URL.Query().Get("with_cursor") != "" {
+			if queryBoolTrue(r, "with_cursor") {
 				resp["ring_id"] = cursor.ID
 				resp["cleared_through"] = cursor.ClearedThrough
 				resp["ring_seq"] = cursor.Seq
@@ -40,12 +40,16 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if level == "" {
 			level = "INFO"
 		}
+		category := r.URL.Query().Get("category")
+		if strings.TrimSpace(category) == "" {
+			category = "model"
+		}
 		limit := queryInt(r, "limit", 300, 1, 1000)
 		entries, total, capacity, ringID, seq := logging.QueryWithCursor(
 			level, limit,
 			r.URL.Query().Get("search"),
 			r.URL.Query().Get("order"),
-			r.URL.Query().Get("category"),
+			category,
 			r.URL.Query().Get("request_id"),
 			r.URL.Query().Get("model"),
 			r.URL.Query().Get("account_id"),
@@ -57,7 +61,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"capacity": capacity,
 			"logs":     entries,
 		}
-		if r.URL.Query().Get("with_cursor") != "" {
+		if queryBoolTrue(r, "with_cursor") {
 			resp["ring_id"] = ringID
 			resp["ring_seq"] = seq
 		}
@@ -150,6 +154,15 @@ func queryFloat(r *http.Request, key string, def float64) float64 {
 	return def
 }
 
+func queryBoolTrue(r *http.Request, name string) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	level := r.URL.Query().Get("level")
 	if level == "" {
@@ -158,6 +171,9 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	limit := queryInt(r, "limit", 300, 1, 500)
 	search := r.URL.Query().Get("search")
 	category := r.URL.Query().Get("category")
+	if strings.TrimSpace(category) == "" {
+		category = "model"
+	}
 	reqID := r.URL.Query().Get("request_id")
 	model := r.URL.Query().Get("model")
 	accountID := r.URL.Query().Get("account_id")

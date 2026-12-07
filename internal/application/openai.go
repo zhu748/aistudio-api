@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"iter"
 	"strings"
 	"time"
@@ -42,6 +43,7 @@ type OpenAIMessage struct {
 	ReasoningSig     string
 	ReasoningDetails []any
 	Refusal          any
+	Audio            map[string]any
 }
 
 func parseOpenAIMessages(raw []any) []OpenAIMessage {
@@ -72,28 +74,97 @@ func parseOpenAIMessages(raw []any) []OpenAIMessage {
 			ReasoningSig:     sig,
 			ReasoningDetails: pickList(m, "reasoning_details"),
 			Refusal:          m["refusal"],
+			Audio:            pickMap(m, "audio"),
 		})
 	}
 	return out
 }
 
-func openAIReasoningHistory(msg OpenAIMessage) []map[string]any {
+func encryptedDetailSignature(data string, googleFormat bool) string {
+	if data == "" || data == wire.SkipThoughtSignature {
+		return ""
+	}
+	if decoded := realThoughtSignature(decodeSignatureEnvelope(data)); decoded != "" {
+		return decoded
+	}
+	if googleFormat {
+		return realThoughtSignature(data)
+	}
+	return ""
+}
+
+func openAIReasoningHistory(msg OpenAIMessage, toolCallCounts map[string]int, trace *signatures.Trace) ([]map[string]any, map[string]string) {
 	hasScalar := msg.ReasoningContent != nil && (*msg.ReasoningContent != "" || msg.ReasoningSig != "")
 	var details []map[string]any
 	var detailText strings.Builder
 	signedDetail := false
+	toolSigs := map[string]string{}
+	toolSigConflicts := map[string]bool{}
+
 	for _, detail := range msg.ReasoningDetails {
 		dm := asMap(detail)
-		text, hasText := dm["text"].(string)
-		if !hasText {
+		if dm == nil {
+			continue
+		}
+		entryType := strings.ToLower(strings.TrimSpace(pickString(dm, "type")))
+		format := strings.ToLower(strings.TrimSpace(pickString(dm, "format")))
+		googleFormat := format == "" || strings.Contains(format, "google") || strings.Contains(format, "gemini")
+
+		if entryType == "reasoning.encrypted" {
+			data := pickString(dm, "data")
+			if data == "" {
+				continue
+			}
+			sig := encryptedDetailSignature(data, googleFormat)
+			if sig == "" {
+				if trace != nil {
+					trace.RecordClientDrop("thought", data, "client_reasoning_details", pickString(dm, "id"), "foreign_reasoning_details_ignored")
+				}
+				continue
+			}
+			entryID, hasID := dm["id"].(string)
+			if !hasID || entryID == "" {
+				if !hasScalar {
+					part := map[string]any{"text": "", "thought": true, "thoughtSignature": sig}
+					details = append(details, part)
+					signedDetail = true
+				}
+				continue
+			}
+			if toolCallCounts[entryID] != 1 {
+				continue
+			}
+			if existing, exists := toolSigs[entryID]; exists && existing != sig {
+				toolSigConflicts[entryID] = true
+				delete(toolSigs, entryID)
+			} else if !toolSigConflicts[entryID] {
+				toolSigs[entryID] = sig
+			}
+			continue
+		}
+
+		var text string
+		var hasText bool
+		switch entryType {
+		case "reasoning.summary":
 			text, hasText = dm["summary"].(string)
+		case "reasoning.text":
+			text, hasText = dm["text"].(string)
+		case "":
+			text, hasText = dm["text"].(string)
+			if !hasText {
+				text, hasText = dm["summary"].(string)
+			}
+		default:
+			continue
 		}
 		rawSig := pickString(dm, "signature")
 		sig := realThoughtSignature(decodeSignatureEnvelope(rawSig))
-		format := strings.ToLower(strings.TrimSpace(pickString(dm, "format")))
-		googleFormat := format == "" || strings.Contains(format, "google") || strings.Contains(format, "gemini")
 		if sig == "" && (format == "google-gemini-v1" || (!hasScalar && googleFormat)) {
 			sig = realThoughtSignature(rawSig)
+		}
+		if rawSig != "" && sig == "" && trace != nil {
+			trace.RecordClientDrop("thought", rawSig, "client_reasoning_details", "", "foreign_reasoning_details_ignored")
 		}
 		if !hasText || (text == "" && sig == "") {
 			continue
@@ -107,18 +178,18 @@ func openAIReasoningHistory(msg OpenAIMessage) []map[string]any {
 		detailText.WriteString(text)
 	}
 	if !hasScalar {
-		return details
+		return details, toolSigs
 	}
 	// Some clients echo signed, individually owned details with a flattened
 	// display string. Prefer those owners only when they are an exact mirror.
 	if msg.ReasoningSig == "" && signedDetail && detailText.String() == *msg.ReasoningContent {
-		return details
+		return details, toolSigs
 	}
 	part := map[string]any{"text": *msg.ReasoningContent, "thought": true}
 	if msg.ReasoningSig != "" {
 		part["thoughtSignature"] = msg.ReasoningSig
 	}
-	return []map[string]any{part}
+	return []map[string]any{part}, toolSigs
 }
 
 // OpenAIGeminiRequest converts an OpenAI chat request to Gemini.
@@ -150,18 +221,30 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 	var systemParts []map[string]any
 	toolNames := map[string]string{}
 	hasExplicitSig := false
-	for _, msg := range messages {
-		for _, tc := range msg.ToolCalls {
-			tcm := asMap(tc)
-			if tcm == nil {
-				continue
+	fmtTrace := traceFromContext(ctx)
+	for msgIndex, msg := range messages {
+		role := strings.ToLower(msg.Role)
+		if role == "assistant" && msg.Audio != nil {
+			if audioID := strings.TrimSpace(pickString(msg.Audio, "id")); audioID != "" {
+				return nil, "", domain.RequestError(400, fmt.Sprintf("messages[%d].audio.id is not supported for Chat Completions; send the transcript as assistant text or provide base64-encoded audio bytes in a user input_audio content block", msgIndex))
 			}
-			fn := pickMap(tcm, "function")
-			if fn == nil {
-				continue
-			}
-			if id := pickString(tcm, "id"); id != "" {
-				toolNames[id] = pickString(fn, "name")
+		}
+		if role == "assistant" {
+			for tcIdx, tc := range msg.ToolCalls {
+				tcm := asMap(tc)
+				if tcm == nil {
+					continue
+				}
+				if pickString(tcm, "type") == "custom" {
+					return nil, "", domain.RequestError(400, fmt.Sprintf("messages[%d].tool_calls[%d].type (custom) is not supported; use function tool calls with JSON arguments or send the call and result as plain text", msgIndex, tcIdx))
+				}
+				fn := pickMap(tcm, "function")
+				if fn == nil {
+					continue
+				}
+				if id := pickString(tcm, "id"); id != "" {
+					toolNames[id] = pickString(fn, "name")
+				}
 			}
 		}
 	}
@@ -173,7 +256,16 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 			}
 		case "assistant":
 			content := GeminiContent{Role: "model"}
-			for _, part := range openAIReasoningHistory(msg) {
+			toolCallCounts := map[string]int{}
+			for _, tc := range msg.ToolCalls {
+				if tcm := asMap(tc); tcm != nil {
+					if id := pickString(tcm, "id"); id != "" {
+						toolCallCounts[id]++
+					}
+				}
+			}
+			reasoningParts, detailToolSigs := openAIReasoningHistory(msg, toolCallCounts, fmtTrace)
+			for _, part := range reasoningParts {
 				content.Parts = append(content.Parts, part)
 				hasExplicitSig = hasExplicitSig || part["thoughtSignature"] != nil
 			}
@@ -211,15 +303,20 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 				} else if fn["arguments"] != nil {
 					argsRewritten = true
 				}
+				id := pickString(tcm, "id")
 				call := map[string]any{"name": pickString(fn, "name"), "args": args}
-				if id := pickString(tcm, "id"); id != "" {
+				if id != "" {
 					call["id"] = id
 				}
 				part := map[string]any{"functionCall": call}
 				if argsRewritten {
 					part["_compat_args_rewritten"] = true
 				}
-				if sig := claudeBlockSignature(tcm); sig != "" {
+				sig := claudeBlockSignature(tcm)
+				if sig == "" && id != "" {
+					sig = detailToolSigs[id]
+				}
+				if sig != "" {
 					part["thoughtSignature"] = sig
 					hasExplicitSig = true
 				}
@@ -402,6 +499,23 @@ func inlineDataMarkdown(pm map[string]any) string {
 	return ""
 }
 
+// codeText presents native code tool payloads (executableCode.code and
+// codeExecutionResult.output) as plain text for non-Gemini protocols.
+func codeText(pm map[string]any) string {
+	var chunks []string
+	if code := pickMap(pm, "executableCode", "executable_code"); code != nil {
+		if s, ok := code["code"].(string); ok && s != "" {
+			chunks = append(chunks, s)
+		}
+	}
+	if result := pickMap(pm, "codeExecutionResult", "code_execution_result"); result != nil {
+		if s, ok := result["output"].(string); ok && s != "" {
+			chunks = append(chunks, s)
+		}
+	}
+	return strings.Join(chunks, "\n")
+}
+
 func openAITools(tools []any) []map[string]any {
 	var decls []any
 	for _, item := range tools {
@@ -556,32 +670,70 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 	return gc
 }
 
+func normalizeReasoningEffortWord(raw any) string {
+	s, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	normalized := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_")
+	switch normalized {
+	case "low", "medium", "high", "minimal":
+		return normalized
+	case "very_high", "veryhigh":
+		return "very_high"
+	case "xhigh", "extra_high", "extrahigh", "max":
+		return "xhigh"
+	case "none", "off", "disabled":
+		return "none"
+	default:
+		return ""
+	}
+}
+
+func budgetToEffort(n int) string {
+	switch {
+	case n <= 0:
+		return "none"
+	case n <= 2048:
+		return "low"
+	case n <= 8192:
+		return "medium"
+	case n <= 32768:
+		return "high"
+	default:
+		return "xhigh"
+	}
+}
+
 func openAIReasoningEffort(raw map[string]any) string {
-	if v := pickString(raw, "reasoning_effort"); v != "" {
-		return v
+	if word := normalizeReasoningEffortWord(raw["reasoning_effort"]); word != "" {
+		return word
 	}
 	if reasoning := pickMap(raw, "reasoning"); reasoning != nil {
-		if v := pickString(reasoning, "effort"); v != "" {
-			return v
+		if word := normalizeReasoningEffortWord(reasoning["effort"]); word != "" {
+			return word
+		}
+		if enabled, ok := reasoning["enabled"].(bool); ok {
+			if enabled {
+				return "medium"
+			}
+			return "none"
 		}
 	}
 	if thinking := pickMap(raw, "thinking"); thinking != nil {
-		if strings.EqualFold(pickString(thinking, "type"), "disabled") {
+		thinkingType := strings.ToLower(strings.TrimSpace(pickString(thinking, "type")))
+		budget, hasBudget := asInt(pick(thinking, "budget_tokens", "max_budget_tokens"))
+		switch thinkingType {
+		case "disabled", "off", "none":
 			return "none"
-		}
-		if n, ok := asInt(pick(thinking, "budget_tokens", "max_budget_tokens")); ok {
-			switch {
-			case n <= 0:
-				return "none"
-			case n <= 2048:
-				return "low"
-			case n <= 8192:
-				return "medium"
-			case n <= 32768:
-				return "high"
-			default:
-				return "xhigh"
+		case "enabled", "on", "custom", "auto":
+			if hasBudget && budget > 0 {
+				return budgetToEffort(budget)
 			}
+			return "medium"
+		}
+		if hasBudget {
+			return budgetToEffort(budget)
 		}
 	}
 	if v, ok := raw["enable_thinking"].(bool); ok {
@@ -589,6 +741,19 @@ func openAIReasoningEffort(raw map[string]any) string {
 			return "medium"
 		}
 		return "none"
+	}
+	if kwargs := pickMap(raw, "chat_template_kwargs"); kwargs != nil {
+		switch tv := kwargs["thinking"].(type) {
+		case bool:
+			if tv {
+				return "medium"
+			}
+			return "none"
+		case string:
+			if word := normalizeReasoningEffortWord(tv); word != "" {
+				return word
+			}
+		}
 	}
 	return ""
 }
@@ -600,6 +765,35 @@ type chatReasoning struct {
 	sawBody    bool
 	firstEmpty bool
 	signature  string
+	deferDrops bool
+	dropped    []struct {
+		sig    string
+		reason string
+	}
+}
+
+func (r *chatReasoning) recordDrop(sig, reason string) {
+	if r.trace == nil || sig == "" {
+		return
+	}
+	if r.deferDrops {
+		r.dropped = append(r.dropped, struct {
+			sig    string
+			reason string
+		}{sig: sig, reason: reason})
+		return
+	}
+	r.trace.RecordClientOutDrop("thought", sig, reason, "", "")
+}
+
+func (r *chatReasoning) flushDropped() {
+	if r.trace == nil {
+		return
+	}
+	for _, d := range r.dropped {
+		r.trace.RecordClientOutDrop("thought", d.sig, d.reason, "", "")
+	}
+	r.dropped = nil
 }
 
 func (r *chatReasoning) thought(part map[string]any) string {
@@ -614,27 +808,33 @@ func (r *chatReasoning) thought(part map[string]any) string {
 			}
 		}
 	}
-	if r.trace != nil {
-		reason := "thought_part_unrepresentable"
-		if sig != "" {
-			reason = "multi_thought_scalar_limit"
-			if r.sawBody {
-				reason = "thought_after_body"
-			}
+	reason := "thought_part_unrepresentable"
+	if sig != "" {
+		reason = "multi_thought_scalar_limit"
+		if r.sawBody {
+			reason = "thought_after_body"
 		}
-		r.trace.RecordClientOutDrop("thought", pickString(part, "thoughtSignature"), reason, "", "")
+	}
+	if rawSig := pickString(part, "thoughtSignature"); rawSig != "" {
+		if r.deferDrops {
+			r.recordDrop(rawSig, reason)
+		} else if r.trace != nil {
+			r.trace.RecordClientOutDrop("thought", rawSig, reason, "", "")
+		}
 	}
 	return text
 }
 
 func (r *chatReasoning) writeSignature(message map[string]any) {
 	if r.signature == "" {
+		r.flushDropped()
 		return
 	}
 	if r.count != 1 {
 		if r.trace != nil {
 			r.trace.RecordClientOutDrop("thought", r.signature, "multi_thought_scalar_limit", "", "")
 		}
+		r.flushDropped()
 		return
 	}
 	message["extra_content"] = chatSignatureExtra(r.signature)
@@ -644,6 +844,7 @@ func (r *chatReasoning) writeSignature(message map[string]any) {
 	if r.trace != nil {
 		r.trace.RecordClientOutSig("thought", "extra_content.google.thought_signature", r.signature, "", "")
 	}
+	r.flushDropped()
 }
 
 func (r *chatReasoning) observeBody(part map[string]any) {
@@ -670,7 +871,11 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	if trace != nil {
 		defer trace.EmitInboundLog()
 	}
-	reasoning := chatReasoning{trace: trace}
+	var verifiedPrefix []UnaryChatOwner
+	if p := unaryChatPrefixFromContext(ctx); p != nil {
+		verifiedPrefix = p.Owners
+	}
+	reasoning := chatReasoning{trace: trace, deferDrops: true}
 	candidates, _ := gemini["candidates"].([]any)
 	var contentParts, reasoningParts []string
 	var toolCalls []any
@@ -686,23 +891,57 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 		cm := asMap(candidates[0])
 		rawFinish = pickString(cm, "finishReason")
 		contentMap := pickMap(cm, "content")
-		for _, p := range pickList(contentMap, "parts") {
+		for idx, p := range pickList(contentMap, "parts") {
+			pm := asMap(p)
+			if pm == nil {
+				verifiedPrefix = nil
+				continue
+			}
+			if len(verifiedPrefix) > 0 {
+				if thought, _ := pm["thought"].(bool); thought {
+					textVal, _ := pm["text"].(string)
+					if idx >= len(verifiedPrefix) || verifiedPrefix[idx].Text != textVal || verifiedPrefix[idx].Signature != ownedThoughtSignature(pm) {
+						verifiedPrefix = nil
+					}
+				} else if idx < len(verifiedPrefix) {
+					verifiedPrefix = nil
+				}
+			}
 			if stops.Matched() {
 				break
 			}
-			pm := asMap(p)
-			if pm == nil {
-				continue
-			}
 			if thought, _ := pm["thought"].(bool); thought {
-				if s := reasoning.thought(pm); s != "" {
-					flushContent()
+				s := reasoning.thought(pm)
+				flushContent()
+				if _, ok := pm["text"].(string); ok && (s != "" || ownedThoughtSignature(pm) != "") {
 					reasoningParts = append(reasoningParts, s)
 				}
 				continue
 			}
 			reasoning.observeBody(pm)
+			if s := pickString(pm, "text"); s != "" {
+				if text := stops.Feed(s, false); text != "" {
+					contentParts = append(contentParts, text)
+				}
+			}
+			if !stops.Matched() {
+				if md := inlineDataMarkdown(pm); md != "" {
+					flushContent()
+					if n := len(contentParts); n > 0 && !strings.HasSuffix(contentParts[n-1], "\n") {
+						contentParts = append(contentParts, "\n")
+					}
+					contentParts = append(contentParts, md)
+				}
+			}
+			if code := codeText(pm); code != "" && !stops.Matched() {
+				if text := stops.Feed(code, false); text != "" {
+					contentParts = append(contentParts, text)
+				}
+			}
 			if call := pickMap(pm, "functionCall"); call != nil {
+				if stops.Matched() {
+					continue
+				}
 				flushContent()
 				if !upstreamStoppedNormally(rawFinish) {
 					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
@@ -728,20 +967,6 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 					}
 				}
 				toolCalls = append(toolCalls, tc)
-				continue
-			}
-			if md := inlineDataMarkdown(pm); md != "" {
-				flushContent()
-				if n := len(contentParts); n > 0 && !strings.HasSuffix(contentParts[n-1], "\n") {
-					contentParts = append(contentParts, "\n")
-				}
-				contentParts = append(contentParts, md)
-				continue
-			}
-			if s := pickString(pm, "text"); s != "" {
-				if text := stops.Feed(s, false); text != "" {
-					contentParts = append(contentParts, text)
-				}
 			}
 		}
 	}
@@ -758,7 +983,25 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	if len(reasoningParts) > 0 {
 		message["reasoning_content"] = strings.Join(reasoningParts, "")
 	}
-	reasoning.writeSignature(message)
+	if len(reasoningParts) > 1 && len(verifiedPrefix) == len(reasoningParts) && upstreamStoppedNormally(rawFinish) && !stops.Matched() {
+		details := make([]any, len(verifiedPrefix))
+		for i, owner := range verifiedPrefix {
+			details[i] = map[string]any{
+				"type":      "reasoning.text",
+				"format":    "google-gemini-v1",
+				"index":     i,
+				"text":      owner.Text,
+				"signature": owner.Signature,
+			}
+			if trace != nil {
+				trace.RecordClientOutSig("thought", "reasoning_details", owner.Signature, "", "")
+			}
+		}
+		message["reasoning_details"] = details
+		reasoning.dropped = nil
+	} else {
+		reasoning.writeSignature(message)
+	}
 	if len(toolCalls) > 0 {
 		message["tool_calls"] = toolCalls
 	}
@@ -945,7 +1188,27 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						continue
 					}
 					reasoning.observeBody(pm)
+					if text := pickString(pm, "text"); text != "" {
+						if !emitContent(stopBuf.Feed(text, false)) {
+							return
+						}
+					}
+					if !stopBuf.Matched() {
+						if md := inlineDataMarkdown(pm); md != "" {
+							if !emitContent(stopBuf.Flush()) || !emitContent(md) {
+								return
+							}
+						}
+					}
+					if code := codeText(pm); code != "" && !stopBuf.Matched() {
+						if !emitContent(stopBuf.Feed(code, false)) {
+							return
+						}
+					}
 					if call := pickMap(pm, "functionCall"); call != nil {
+						if stopBuf.Matched() {
+							continue
+						}
 						if !emitContent(stopBuf.Flush()) {
 							return
 						}
@@ -969,14 +1232,6 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 							trace.RecordClientOutSig("function_call", "tool_calls.extra_content.google.thought_signature", sig, callID, pickString(call, "name"))
 						}
 						toolIndex++
-						continue
-					}
-					if md := inlineDataMarkdown(pm); md != "" {
-						if !emitContent(stopBuf.Flush()) || !emitContent(md) {
-							return
-						}
-					} else if text := pickString(pm, "text"); text != "" && !emitContent(stopBuf.Feed(text, false)) {
-						return
 					}
 				}
 			}

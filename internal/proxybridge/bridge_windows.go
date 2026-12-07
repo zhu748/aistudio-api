@@ -31,5 +31,5 @@ func processAlive(pid int) bool {
 
 func isExecutableFile(path string) bool {
 	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }

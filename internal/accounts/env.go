@@ -37,7 +37,7 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 	report := &EnvInjectionReport{Entries: len(entries)}
 	seen := map[string]bool{}
 	seenBases := map[string]bool{}
-	for _, entry := range entries {
+	for idx, entry := range entries {
 		cookies, err := ParseRawCookies(entry.Cookies)
 		if err != nil || !HasCoreCookies(cookies) {
 			continue
@@ -50,19 +50,28 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 		seenBases[baseDigest] = true
 		id := envAccountIDWithDigest(baseDigest, authUser)
 		seen[id] = true
+		cid := EnvAccountIDPrefix + baseDigest
+		defaultName := fmt.Sprintf("Env Account %d", idx+1)
+		if authUser != "" && authUser != "0" {
+			defaultName = fmt.Sprintf("%s u%s", defaultName, authUser)
+		}
 		meta := Meta{
-			ID: id, Name: "Env Account", CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
-			AuthUser: authUser, Tier: "Free", Enabled: true, Group: "default",
+			ID: id, Name: defaultName, CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
+			AuthUser: authUser, CookieID: &cid, Tier: "Free", Enabled: true, Group: "default",
 		}
 		if entry.Proxy != "" {
 			p := entry.Proxy
 			meta.ProxyURL = &p
 		}
 		if existing, ok := store.Get(id); ok {
-			meta.Name = existing.Name
+			if existing.Name != "" && !strings.HasPrefix(existing.Name, "Env Account") {
+				meta.Name = existing.Name
+			}
 			meta.CreatedAt = existing.CreatedAt
 			meta.LastUsed = existing.LastUsed
-			meta.CookieID = existing.CookieID
+			if existing.CookieID != nil && strings.TrimSpace(*existing.CookieID) != "" {
+				meta.CookieID = existing.CookieID
+			}
 			meta.Tier = existing.Tier
 			meta.TierCheckedAt = existing.TierCheckedAt
 			meta.LastRotatedAt = existing.LastRotatedAt
@@ -73,9 +82,7 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 			if existing.Email != nil {
 				meta.Email = existing.Email
 			}
-			if meta.ProxyURL == nil && existing.ProxyURL != nil {
-				meta.ProxyURL = existing.ProxyURL
-			}
+			// Env entries own env-configured per-account proxy (clearing removes stale proxy).
 			mergedCookies := cookies
 			if oldCookies, loadErr := store.LoadCookies(id); loadErr == nil && SessionAnchor(oldCookies) == SessionAnchor(cookies) {
 				if existing.LastRotatedAt != nil {

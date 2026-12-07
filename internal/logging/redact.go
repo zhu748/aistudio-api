@@ -6,8 +6,11 @@
 package logging
 
 import (
+	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -79,4 +82,166 @@ func redactBareUserinfo(text string) string {
 
 func isWordByte(b byte) bool {
 	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+var strongSensitiveSegments = map[string]bool{
+	"authorization": true,
+	"cookie":        true,
+	"password":      true,
+	"passwd":        true,
+	"secret":        true,
+	"credential":    true,
+	"credentials":   true,
+	"proof":         true,
+	"ticket":        true,
+	"sapisid":       true,
+	"apisid":        true,
+	"sapisidhash":   true,
+	"psid":          true,
+	"psidts":        true,
+	"osid":          true,
+	"hsid":          true,
+	"ssid":          true,
+	"papisid":       true,
+	"sid":           true,
+	"sidcc":         true,
+	"cookies":       true,
+}
+
+var weakSensitiveSegments = map[string]bool{
+	"key":     true,
+	"keys":    true,
+	"token":   true,
+	"auth":    true,
+	"session": true,
+}
+
+func keySegments(key string) []string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return nil
+	}
+	var segments []string
+	var cur strings.Builder
+	runes := []rune(trimmed)
+	flush := func() {
+		if cur.Len() > 0 {
+			segments = append(segments, cur.String())
+			cur.Reset()
+		}
+	}
+	for i, r := range runes {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlnum {
+			flush()
+			continue
+		}
+		if i > 0 && cur.Len() > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur.WriteRune(unicode.ToLower(r))
+	}
+	flush()
+	return segments
+}
+
+// IsSensitiveKey reports whether a JSON/query/header field name carries credentials.
+func IsSensitiveKey(key string) bool {
+	if strings.EqualFold(strings.TrimSpace(key), "yaml_content") {
+		return true
+	}
+	segs := keySegments(key)
+	if len(segs) == 0 {
+		return false
+	}
+	hasPage := false
+	for _, seg := range segs {
+		if strongSensitiveSegments[seg] {
+			return true
+		}
+		if seg == "page" {
+			hasPage = true
+		}
+	}
+	if hasPage {
+		return false
+	}
+	return weakSensitiveSegments[segs[len(segs)-1]]
+}
+
+// MaskJSONValue recursively masks credential fields inside parsed JSON structures.
+func MaskJSONValue(value any) any {
+	return maskJSONTree(value, make(map[string]bool))
+}
+
+func maskJSONTree(value any, cache map[string]bool) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, entry := range v {
+			hidden, ok := cache[k]
+			if !ok {
+				hidden = IsSensitiveKey(k)
+				if len(cache) < 128 {
+					cache[k] = hidden
+				}
+			}
+			if hidden {
+				out[k] = "***"
+			} else {
+				out[k] = maskJSONTree(entry, cache)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, entry := range v {
+			out[i] = maskJSONTree(entry, cache)
+		}
+		return out
+	case string:
+		return RedactText(v)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil
+		}
+		return v
+	default:
+		return value
+	}
+}
+
+// MaskJSONBytes parses raw JSON, masks sensitive keys and string spans, and re-marshals it.
+func MaskJSONBytes(raw []byte) ([]byte, bool) {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, false
+	}
+	masked := MaskJSONValue(parsed)
+	out, err := json.Marshal(masked)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// MaskEmail masks an email address as u***3@gmail.com matching Python's mask_email.
+func MaskEmail(email string) string {
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" || !strings.Contains(trimmed, "@") {
+		return trimmed
+	}
+	local, domain, _ := strings.Cut(trimmed, "@")
+	runes := []rune(local)
+	if len(runes) == 0 {
+		return "***@" + domain
+	}
+	if len(runes) <= 2 {
+		return string(runes[:1]) + "***@" + domain
+	}
+	return string(runes[:1]) + "***" + string(runes[len(runes)-1:]) + "@" + domain
 }

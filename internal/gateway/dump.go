@@ -164,9 +164,18 @@ func (c *Client) saveExchange(prepared *Prepared, status int, header http.Header
 	}
 }
 
-// ConfigureDumpDir binds the snapshot directory next to the data dir.
-func ConfigureDumpDir(dataDir string) {
-	upstreamdump.SetDir(filepath.Join(dataDir, "dump"))
+// ConfigureDumpDir binds the upstream snapshot directory, honoring explicit dump_dir when provided.
+func ConfigureDumpDir(dataDir string, dumpDir ...string) {
+	target := ""
+	if len(dumpDir) > 0 {
+		target = dumpDir[0]
+	}
+	if target == "" && dataDir != "" {
+		target = filepath.Join(dataDir, "dump")
+	}
+	if target != "" {
+		upstreamdump.SetDir(target)
+	}
 }
 
 func accountIDFromAuthFile(authFile string) string {

@@ -14,7 +14,19 @@ import (
 	"aistudioapi/internal/wire"
 )
 
-var ErrChunkTooLarge = errors.New("upstream JSON chunk exceeds configured size limit")
+const maxNestingDepth = 128
+
+var (
+	ErrChunkTooLarge  = errors.New("upstream JSON chunk exceeds configured size limit")
+	ErrNestingTooDeep = errors.New("upstream JSON nesting exceeds 128 levels")
+)
+
+// RecoveryResult holds structured salvage state from FinishRecovery at EOF.
+type RecoveryResult struct {
+	Chunk []any
+	Parts []domain.ResponsePart
+	Err   error
+}
 
 // Parser incrementally splits a streamed JSON array-of-arrays into chunk rows.
 type Parser struct {
@@ -24,7 +36,7 @@ type Parser struct {
 	emitFrom   int
 	inString   bool
 	escaped    bool
-	depth      int
+	stack      []byte
 	started    bool
 	maxChunk   int
 }
@@ -74,17 +86,24 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 			p.inString = true
 			p.pos++
 		case '[', '{':
-			p.depth++
-			if c == '[' && p.depth == 3 {
+			closer := byte(']')
+			if c == '{' {
+				closer = '}'
+			}
+			p.stack = append(p.stack, closer)
+			if len(p.stack) > maxNestingDepth {
+				return out, ErrNestingTooDeep
+			}
+			if c == '[' && len(p.stack) == 3 {
 				p.chunkStart = p.pos
 			}
 			p.pos++
 		case ']', '}':
-			p.depth--
-			if p.depth < 0 {
+			if len(p.stack) == 0 || p.stack[len(p.stack)-1] != c {
 				return out, fmt.Errorf("upstream JSON stream is unbalanced")
 			}
-			if c == ']' && p.depth == 2 && p.chunkStart >= 0 {
+			p.stack = p.stack[:len(p.stack)-1]
+			if c == ']' && len(p.stack) == 2 && p.chunkStart >= 0 {
 				raw := p.buf[p.chunkStart : p.pos+1]
 				if len(raw) > p.maxChunk {
 					return out, ErrChunkTooLarge
@@ -139,31 +158,48 @@ func (p *Parser) compact() {
 	p.emitFrom = 0
 }
 
-// Finish salvages visible text at physical EOF. Recovered data carries no
-// finish reason, tool calls, signatures, media, usage, or response ID.
-func (p *Parser) Finish() ([]domain.ResponsePart, error) {
-	if p.chunkStart < 0 || p.chunkStart >= len(p.buf) {
-		return nil, nil
+// FinishRecovery salvages the final truncated chunk at physical EOF with
+// structured diagnostics while resetting internal parser buffers.
+func (p *Parser) FinishRecovery() RecoveryResult {
+	var fragment string
+	if p.chunkStart >= 0 && p.chunkStart < len(p.buf) {
+		fragment = string(p.buf[p.chunkStart:])
 	}
-	fragment := string(p.buf[p.chunkStart:])
 	p.buf = nil
+	p.pos = 0
 	p.chunkStart = -1
+	p.emitFrom = 0
+	p.inString = false
+	p.escaped = false
+	p.stack = nil
 	if strings.TrimSpace(fragment) == "" {
-		return nil, nil
+		return RecoveryResult{}
 	}
 	fragment = trimIncompleteTextSuffix(fragment)
 	if !utf8.ValidString(fragment) {
-		return nil, fmt.Errorf("invalid UTF-8 in upstream JSON fragment")
+		return RecoveryResult{Err: fmt.Errorf("invalid UTF-8 in upstream JSON fragment")}
 	}
 	if err := wire.ValidateJSONSurrogates(fragment, false); err != nil {
-		return nil, err
+		return RecoveryResult{Err: err}
 	}
 	chunk, err := repairTruncatedJSON(fragment)
 	if err != nil {
-		return nil, nil
+		return RecoveryResult{}
 	}
 	row, _ := chunk.([]any)
-	return wire.RecoveredResponseText(row), nil
+	parts := wire.RecoveredResponseText(row)
+	hasUsable := len(parts) > 0 || len(wire.ParseChunkUsage(row, nil)) > 0 || wire.ResponseChunkID(row) != ""
+	if !hasUsable {
+		row = nil
+	}
+	return RecoveryResult{Chunk: row, Parts: parts}
+}
+
+// Finish salvages visible text at physical EOF. Recovered data carries no
+// finish reason, tool calls, signatures, media, usage, or response ID.
+func (p *Parser) Finish() ([]domain.ResponsePart, error) {
+	res := p.FinishRecovery()
+	return res.Parts, res.Err
 }
 
 func trimIncompleteTextSuffix(fragment string) string {
@@ -289,7 +325,7 @@ func closeJSONFragment(fragment string) string {
 			stack = append(stack, '}')
 			b.WriteByte(c)
 		case ']', '}':
-			if len(stack) > 0 {
+			if len(stack) > 0 && stack[len(stack)-1] == c {
 				stack = stack[:len(stack)-1]
 			}
 			b.WriteByte(c)

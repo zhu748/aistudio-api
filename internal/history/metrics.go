@@ -131,9 +131,6 @@ func (row metricsRow) sample() metricsSample {
 	if sample.result == "" {
 		sample.result = "error"
 	}
-	if sample.attempts == 0 {
-		sample.attempts = 1
-	}
 	if sample.total == 0 {
 		sample.total = int(prompt + completion)
 	}

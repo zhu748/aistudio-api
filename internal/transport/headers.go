@@ -185,8 +185,8 @@ func DefaultHeaders(authUser string, tier string) map[string]string {
 		"Sec-Fetch-Dest":           "empty",
 		"Te":                       "trailers",
 	}
-	if tier != "" {
-		h["X-AIStudio-G1-Tier"] = tierHeaderValue(tier)
+	if hv := tierHeaderValue(tier); hv != "" {
+		h["X-AIStudio-G1-Tier"] = hv
 	}
 	return h
 }
@@ -209,7 +209,7 @@ func tierHeaderValue(tier string) string {
 	case "plus":
 		return "TIER0"
 	default:
-		return "TIER0"
+		return ""
 	}
 }
 

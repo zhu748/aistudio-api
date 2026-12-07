@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"aistudioapi/internal/requestmemory"
@@ -126,6 +127,7 @@ func (m *Manager) clientFor(proxy string) (*http.Client, error) {
 	if h2t, err := http2.ConfigureTransports(base); err == nil {
 		h2t.ReadIdleTimeout = time.Duration(H2PingIntervalSeconds() * float64(time.Second))
 		h2t.PingTimeout = 15 * time.Second
+		h2t.CountError = recordH2Error
 	}
 	var rt http.RoundTripper = base
 	if len(m.clients) >= maxPooledClients && len(m.clientOrder) > 0 {
@@ -169,13 +171,45 @@ type errRoundTripper struct{ err error }
 
 func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
 
-// H2PingStatus reports the upstream keepalive configuration.
+var (
+	h2PingFailures    atomic.Int64
+	h2TransportErrors atomic.Int64
+	h2LastErrorMu     sync.RWMutex
+	h2LastError       string
+)
+
+func recordH2Error(errType string) {
+	if errType == "" {
+		return
+	}
+	h2TransportErrors.Add(1)
+	if strings.Contains(errType, "ping") {
+		h2PingFailures.Add(1)
+	}
+	h2LastErrorMu.Lock()
+	h2LastError = errType
+	h2LastErrorMu.Unlock()
+}
+
+// H2PingStatus reports the upstream keepalive configuration and observed HTTP/2 error telemetry.
 func H2PingStatus() map[string]any {
+	h2LastErrorMu.RLock()
+	lastErr := h2LastError
+	h2LastErrorMu.RUnlock()
+	var lastErrVal any
+	if lastErr != "" {
+		lastErrVal = lastErr
+	}
 	return map[string]any{
-		"enabled": true, "installed": true,
-		"interval_seconds": H2PingIntervalSeconds(),
-		"pings_sent":       0, "acks_received": 0,
-		"last_error": nil,
+		"enabled":              true,
+		"installed":            true,
+		"interval_seconds":     H2PingIntervalSeconds(),
+		"ping_timeout_seconds": 15.0,
+		"pings_sent":           0,
+		"acks_received":        0,
+		"ping_failures":        h2PingFailures.Load(),
+		"transport_errors":     h2TransportErrors.Load(),
+		"last_error":           lastErrVal,
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -75,6 +76,7 @@ type resumeRun struct {
 	unary          []byte
 	isSSE          bool
 	headersSet     bool
+	activated      bool
 	finished       bool
 	broken         bool
 	retired        bool
@@ -95,6 +97,24 @@ type resumeRun struct {
 	tracker        *requestctx.Tracker
 	storedReceipt  resumeReceipt
 	receiptMu      sync.Mutex
+}
+
+type resumeCtxKey struct{}
+
+func activateResume(ctx context.Context) {
+	if run, ok := ctx.Value(resumeCtxKey{}).(*resumeRun); ok && run != nil {
+		run.mu.Lock()
+		run.activated = true
+		run.mu.Unlock()
+	}
+}
+
+func rejectResume(ctx context.Context) {
+	if run, ok := ctx.Value(resumeCtxKey{}).(*resumeRun); ok && run != nil {
+		run.mu.Lock()
+		run.activated = false
+		run.mu.Unlock()
+	}
 }
 
 type resumeAttachment struct {
@@ -138,17 +158,19 @@ func (a *resumeAttachment) write(deadline time.Time, send func() error) error {
 
 // resumeRegistry keeps bounded journals of streamed responses for reconnects.
 type resumeRegistry struct {
-	mu         sync.Mutex
-	closed     bool
-	secret     []byte
-	runs       map[resumeIdentity]*resumeRun
-	tombstones map[resumeIdentity]time.Time
-	tombOrder  []resumeIdentity
-	ownerRuns  map[resumeIdentity]int
-	ownerBytes map[resumeIdentity]int
-	bytes      int
-	history    *history.Store
-	receipts   sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	secret      []byte
+	runs        map[resumeIdentity]*resumeRun
+	tombstones  map[resumeIdentity]time.Time
+	tombOrder   []resumeIdentity
+	ownerRuns   map[resumeIdentity]int
+	ownerBytes  map[resumeIdentity]int
+	checksTotal int
+	ownerChecks map[resumeIdentity]int
+	bytes       int
+	history     *history.Store
+	receipts    sync.WaitGroup
 }
 
 func (reg *resumeRegistry) close() {
@@ -165,11 +187,12 @@ func newResumeRegistry() *resumeRegistry {
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret)
 	r := &resumeRegistry{
-		secret:     secret,
-		runs:       map[resumeIdentity]*resumeRun{},
-		tombstones: map[resumeIdentity]time.Time{},
-		ownerRuns:  map[resumeIdentity]int{},
-		ownerBytes: map[resumeIdentity]int{},
+		secret:      secret,
+		runs:        map[resumeIdentity]*resumeRun{},
+		tombstones:  map[resumeIdentity]time.Time{},
+		ownerRuns:   map[resumeIdentity]int{},
+		ownerBytes:  map[resumeIdentity]int{},
+		ownerChecks: map[resumeIdentity]int{},
 	}
 	return r
 }
@@ -203,6 +226,29 @@ func (reg *resumeRegistry) reserve(owner resumeIdentity, delta int) bool {
 		delete(reg.ownerBytes, owner)
 	}
 	return true
+}
+
+func (reg *resumeRegistry) beginAttachCheck(owner resumeIdentity) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.checksTotal >= resumeMaxRuns || reg.ownerChecks[owner] >= resumeOwnerRuns {
+		return false
+	}
+	reg.checksTotal++
+	reg.ownerChecks[owner]++
+	return true
+}
+
+func (reg *resumeRegistry) endAttachCheck(owner resumeIdentity) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.checksTotal > 0 {
+		reg.checksTotal--
+	}
+	reg.ownerChecks[owner]--
+	if reg.ownerChecks[owner] <= 0 {
+		delete(reg.ownerChecks, owner)
+	}
 }
 
 func (reg *resumeRegistry) lookup(owner, key resumeIdentity) (*resumeRun, bool, bool) {
@@ -371,6 +417,10 @@ func (r *resumeRun) detach(reg *resumeRegistry, attachment *resumeAttachment) {
 // create registers a live run; returns (nil, true) when an active run with the
 // same (owner, key) already exists, or (nil, false) when budgets are exhausted.
 func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, cancel context.CancelFunc, grace time.Duration, original *resumeAttachment) (*resumeRun, bool) {
+	return reg.createRun(owner, key, requestID, cancel, grace, original, true)
+}
+
+func (reg *resumeRegistry) createRun(owner, key resumeIdentity, requestID string, cancel context.CancelFunc, grace time.Duration, original *resumeAttachment, activated bool) (*resumeRun, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	if reg.closed {
@@ -399,7 +449,7 @@ func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, c
 	run := &resumeRun{
 		owner: owner, key: key,
 		requestID: requestID, status: 200, cancel: cancel,
-		grace: grace, attachment: original,
+		grace: grace, attachment: original, activated: activated,
 	}
 	run.cond = sync.NewCond(&run.mu)
 	reg.runs[id] = run
@@ -518,6 +568,24 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 	reg.reserve(r.owner, -len(r.partial))
 	r.bytes -= len(r.partial)
 	r.partial = nil
+	if !r.activated {
+		id := combinedID(r.owner, r.key)
+		if reg.runs[id] == r {
+			delete(reg.runs, id)
+			reg.ownerRuns[r.owner]--
+			if reg.ownerRuns[r.owner] <= 0 {
+				delete(reg.ownerRuns, r.owner)
+			}
+		}
+		reg.discardJournalLocked(r)
+		r.retired = true
+		r.retireReason = "validation_rejected"
+		r.finished = true
+		r.tracker = nil
+		r.stopTimerLocked()
+		r.cond.Broadcast()
+		return
+	}
 	if !r.headersSet {
 		reg.discardJournalLocked(r)
 	}
@@ -659,6 +727,9 @@ func (w *resumeWriter) WriteHeader(status int) {
 	run.mu.Lock()
 	run.status = status
 	run.headersSet = true
+	if status < http.StatusBadRequest {
+		run.activated = true
+	}
 	for name, values := range w.Header() {
 		switch strings.ToLower(name) {
 		case "content-type", "x-request-id", "retry-after", "cache-control":
@@ -774,16 +845,79 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		s.writeResumeError(w, 400, "invalid_run_key")
 		return
 	}
+	if r.Method != http.MethodDelete && r.Method != http.MethodGet {
+		s.writeResumeError(w, 405, "method_not_allowed")
+		return
+	}
 	owner := s.resumes.ownerMAC(credential)
 	runKey := s.resumes.runMAC(key)
 	run, found, tombstoned := s.resumes.lookup(owner, runKey)
-	switch r.Method {
-	case http.MethodDelete:
+	if r.Method == http.MethodDelete {
 		if tombstoned {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if run == nil {
+		if run == nil || !found {
+			s.writeResumeError(w, 404, "run_not_found")
+			return
+		}
+	} else {
+		if tombstoned {
+			s.writeResumeError(w, 410, "run_expired")
+			return
+		}
+		if run == nil || !found {
+			s.writeResumeError(w, 404, "run_not_found")
+			return
+		}
+	}
+	query := r.URL.Query()
+	after := 0
+	var replacement []string
+	if r.Method == http.MethodGet {
+		if values := query["after"]; len(values) > 0 {
+			if len(values) != 1 || !resumeCursorRe.MatchString(values[0]) {
+				s.writeResumeError(w, 400, "invalid_cursor")
+				return
+			}
+			after, _ = strconv.Atoi(values[0])
+		}
+		replacement = query["replace"]
+		if len(replacement) > 1 || (len(replacement) == 1 && replacement[0] != "1") {
+			s.writeResumeError(w, 400, "invalid_replace")
+			return
+		}
+	}
+	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+		s.writeResumeError(w, 400, "attach_has_body")
+		return
+	}
+	if !s.resumes.beginAttachCheck(owner) {
+		s.writeResumeError(w, 429, "attach_limit")
+		return
+	}
+	var buf [1]byte
+	var bodyErr error
+	var bodyBytes int
+	if r.Body != nil && r.Body != http.NoBody {
+		bodyBytes, bodyErr = io.ReadFull(io.LimitReader(r.Body, 1), buf[:])
+	}
+	s.resumes.endAttachCheck(owner)
+	if bodyBytes > 0 {
+		s.writeResumeError(w, 400, "attach_has_body")
+		return
+	}
+	if bodyErr != nil && !errors.Is(bodyErr, io.EOF) && !errors.Is(bodyErr, io.ErrUnexpectedEOF) {
+		s.writeResumeError(w, 408, "attach_timed_out")
+		return
+	}
+	run, found, tombstoned = s.resumes.lookup(owner, runKey)
+	if r.Method == http.MethodDelete {
+		if tombstoned {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if run == nil || !found {
 			s.writeResumeError(w, 404, "run_not_found")
 			return
 		}
@@ -792,10 +926,6 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		s.resumes.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return
-	case http.MethodGet:
-	default:
-		s.writeResumeError(w, 405, "method_not_allowed")
-		return
 	}
 	if tombstoned {
 		s.writeResumeError(w, 410, "run_expired")
@@ -803,20 +933,6 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	}
 	if run == nil || !found {
 		s.writeResumeError(w, 404, "run_not_found")
-		return
-	}
-	query := r.URL.Query()
-	after := 0
-	if values := query["after"]; len(values) > 0 {
-		if len(values) != 1 || !resumeCursorRe.MatchString(values[0]) {
-			s.writeResumeError(w, 400, "invalid_cursor")
-			return
-		}
-		after, _ = strconv.Atoi(values[0])
-	}
-	replacement := query["replace"]
-	if len(replacement) > 1 || (len(replacement) == 1 && replacement[0] != "1") {
-		s.writeResumeError(w, 400, "invalid_replace")
 		return
 	}
 	s.serveResume(w, r, run, after, len(replacement) == 1)
@@ -848,6 +964,14 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 	case run.broken || run.retired || run.expiredLocked(time.Now()):
 		run.mu.Unlock()
 		s.writeResumeError(w, 410, "replay_unavailable")
+		return
+	case !run.activated && !run.headersSet && !run.finished:
+		run.mu.Unlock()
+		s.writeResumeError(w, 409, "run_pending")
+		return
+	case !run.activated:
+		run.mu.Unlock()
+		s.writeResumeError(w, 404, "run_not_found")
 		return
 	case after > len(run.records):
 		run.mu.Unlock()
@@ -1069,12 +1193,19 @@ func (s *Server) checkResumePost(w http.ResponseWriter, r *http.Request, verifie
 	if key == "" {
 		return true
 	}
+	grace := s.resumeGrace()
 	credential := s.extractToken(r, true)
 	if credential == "" || verifiedKeyID == "" {
+		if grace == 0 {
+			return true
+		}
 		s.writeResumeError(w, 403, "resume_requires_authentication")
 		return false
 	}
 	if !validRunKey(key) {
+		if grace == 0 {
+			return true
+		}
 		s.writeResumeError(w, 400, "invalid_run_key")
 		return false
 	}
@@ -1096,14 +1227,20 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 	if key == "" {
 		return nil, nil, 0
 	}
+	grace := s.resumeGrace()
 	if !validRunKey(key) {
+		if grace == 0 {
+			return nil, nil, 0
+		}
 		return nil, nil, http.StatusBadRequest
 	}
 	credential := s.extractToken(r, true)
 	if credential == "" {
+		if grace == 0 {
+			return nil, nil, 0
+		}
 		return nil, nil, http.StatusForbidden
 	}
-	grace := s.resumeGrace()
 	baseCtx := context.WithoutCancel(r.Context())
 	var prodCtx context.Context
 	var prodCancel context.CancelFunc
@@ -1117,7 +1254,7 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 	reg := s.resumes
 	owner := reg.ownerMAC(credential)
 	runKey := reg.runMAC(key)
-	run, duplicate := reg.create(owner, runKey, requestID, prodCancel, grace, attachment)
+	run, duplicate := reg.createRun(owner, runKey, requestID, prodCancel, grace, attachment, false)
 	if run == nil {
 		detach()
 		prodCancel()
@@ -1138,6 +1275,7 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 	run.protocol = protocolFromPath(r.URL.Path)
 	run.startedAt = startedAt
 	run.mu.Unlock()
+	prodCtx = context.WithValue(prodCtx, resumeCtxKey{}, run)
 	stop := context.AfterFunc(attachedCtx, func() { run.detach(reg, attachment) })
 	return &resumeWriter{
 		ResponseWriter: w, run: run, reg: reg, attachment: attachment, stop: stop, cancel: prodCancel,

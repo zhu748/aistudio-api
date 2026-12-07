@@ -198,7 +198,10 @@ func (s *Server) sensitiveWrite(r *http.Request) bool {
 	}
 	for _, prefix := range sensitiveWritePrefixes {
 		if strings.HasPrefix(r.URL.Path, prefix) {
-			if r.URL.Path == "/api/logs/stream-ticket" {
+			trimmed := strings.TrimRight(r.URL.Path, "/")
+			if trimmed == "/api/logs/stream-ticket" ||
+				strings.HasSuffix(trimmed, "/detect-email") ||
+				strings.HasSuffix(trimmed, "/detect-tier") {
 				return false
 			}
 			return true
@@ -416,8 +419,10 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"message": "invalid request body"})
 		return
 	}
-	if s.Settings.WebPassword != "" {
-		if !constantEqual(body.Password, s.Settings.WebPassword) {
+	body.Password = strings.TrimSpace(body.Password)
+	webPassword := strings.TrimSpace(s.Settings.WebPassword)
+	if webPassword != "" {
+		if !constantEqual(body.Password, webPassword) {
 			s.recordAuthFailure(r)
 			s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
 			return
@@ -429,7 +434,7 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if validAPIKey(body.Password, s.configuredKeys(config.Read())) {
 		s.clearAuthFailures(r)
-		s.writeJSON(w, 200, map[string]any{"ok": true, "token": body.Password, "mode": "api_key"})
+		s.writeJSON(w, 200, map[string]any{"ok": true, "token": body.Password, "expires_at": nil, "mode": "api_key"})
 		return
 	}
 	s.recordAuthFailure(r)

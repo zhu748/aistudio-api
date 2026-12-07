@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/memorybudget"
@@ -435,17 +436,19 @@ func signedOwners(wires [][]any, parts []wire.ParsedPart) []string {
 				offset = textOffset
 			}
 			normalized := strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(part.ThoughtSignature, "-", "+"), "_", "/"), "=")
-			owners = append(owners, signatures.Hash([]any{
-				normalized, callOrdinal, offset, carrierPayload(wires[i], part),
-			}))
+			payload := carrierPayload(wires[i], part)
+			tuple := make([]any, 0, 3+len(payload))
+			tuple = append(tuple, normalized, callOrdinal, offset)
+			tuple = append(tuple, payload...)
+			owners = append(owners, signatures.Hash(tuple))
 		}
 		if part.FunctionCall != nil {
 			callOrdinal++
 		}
 		if part.Thought {
-			thoughtOffset += len(part.Text)
+			thoughtOffset += utf8.RuneCountInString(part.Text)
 		} else {
-			textOffset += len(part.Text)
+			textOffset += utf8.RuneCountInString(part.Text)
 		}
 	}
 	return owners

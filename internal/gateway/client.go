@@ -105,6 +105,9 @@ func (c *Client) Close() {
 	if c != nil && c.bgCancel != nil {
 		c.bgCancel()
 	}
+	if c != nil && c.Session != nil {
+		c.Session.Close()
+	}
 }
 
 func (c *Client) maxStreamChunkBytes() int {
@@ -202,6 +205,17 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 	proof := mint.Proof
 	reqCopy.Snapshot = &proof
 	headers := map[string]string{}
+	activeWAA := config.ActiveWAAServer()
+	if ua := strings.TrimSpace(activeWAA.UserAgent); ua != "" {
+		headers["User-Agent"] = ua
+	}
+	for k, v := range activeWAA.Headers {
+		lk := strings.ToLower(k)
+		if lk == "content-length" || lk == "host" || lk == "cookie" || strings.TrimSpace(v) == "" {
+			continue
+		}
+		headers[k] = v
+	}
 	for k, v := range mint.Headers {
 		lk := strings.ToLower(k)
 		if lk == "content-length" || lk == "host" || lk == "cookie" {
@@ -209,6 +223,10 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 		}
 		headers[k] = v
 	}
+	if authUser := strings.TrimSpace(sess.AuthUser); authUser != "" {
+		headers["X-Goog-AuthUser"] = authUser
+	}
+	headers["X-AIStudio-Visit-Id"] = VisitIDFor(sess)
 	body := wire.Encode(&reqCopy)
 	return &Prepared{
 		URL: transport.GenerateContentURL, Body: []byte(body), Headers: headers,
@@ -234,6 +252,7 @@ func (c *Client) ExecutePrepared(ctx context.Context, prepared *Prepared) (*doma
 	if err != nil {
 		return nil, upstreamResponseError(ctx, err, timeout)
 	}
+	c.observeSetCookies(prepared.AuthFile, prepared.Cookies, resp.Header)
 	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 	output, parseErr := c.parseBufferedResponse(resp)
 	if parseErr == nil && len(output.Candidates) > 0 {
@@ -247,6 +266,7 @@ func (c *Client) ExecutePrepared(ctx context.Context, prepared *Prepared) (*doma
 	}
 	c.saveExchange(prepared, resp.Status, resp.Header, exchange, resp.SentHeaders, resp.HTTPVersion, elapsedMs, parseErr != nil || len(output.Candidates) == 0)
 	if parseErr == nil {
+		c.finalizeUnaryOutput(prepared, output)
 		c.scheduleBrowserCountTokensFollowup(prepared)
 	}
 	return output, parseErr
@@ -349,8 +369,10 @@ func (c *Client) scheduleBrowserCountTokensFollowup(prepared *Prepared) {
 		cookies[k] = v
 	}
 	authUser := prepared.AuthUser
+	authFile := prepared.AuthFile
 	tier := prepared.Tier
 	proxy := prepared.Proxy
+	visitID := VisitIDFor(SessionContext{AuthFile: authFile})
 	go func() {
 		if sem != nil {
 			defer func() { <-sem }()
@@ -365,17 +387,28 @@ func (c *Client) scheduleBrowserCountTokensFollowup(prepared *Prepared) {
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
 		body, _ := json.Marshal([]any{"models/" + model, []any{[]any{[]any{nil, prompt}, "user"}}})
-		_, err := c.Transport.Do(ctx, transport.RequestOptions{
+		resp, err := c.Transport.Do(ctx, transport.RequestOptions{
 			URL: transport.CountTokensURL, Body: body, Cookies: cookies,
 			AuthUser: authUser, Tier: tier, Proxy: proxy,
-			Headers:  map[string]string{"Content-Type": "application/json+protobuf"},
+			Headers: map[string]string{
+				"Content-Type":        "application/json+protobuf",
+				"X-AIStudio-Visit-Id": visitID,
+			},
 			MaxBytes: 64 << 10,
 			Timeout:  25 * time.Second,
 		})
-		if err != nil {
+		if err == nil && resp != nil {
+			c.observeSetCookies(authFile, cookies, resp.Header)
+		} else if err != nil {
 			logging.Debug("browser-followup", "页面行为 CountTokens 补发失败（不影响主请求）: %v", err)
 		}
 	}()
+}
+
+func (c *Client) observeSetCookies(authFile string, before map[string]string, hdr http.Header) {
+	if c != nil && c.Session != nil {
+		c.Session.ObserveSetCookies(authFile, before, hdr)
+	}
 }
 
 func browserCountTokensFollowupEnabled() bool {
@@ -392,22 +425,22 @@ func (c *Client) GenerateContent(ctx context.Context, req *wire.Request, opts *G
 	if err != nil {
 		return nil, err
 	}
-	output, err := c.ExecutePrepared(ctx, prepared)
-	if err != nil {
-		return nil, err
+	return c.ExecutePrepared(ctx, prepared)
+}
+
+func (c *Client) finalizeUnaryOutput(prepared *Prepared, output *domain.ModelOutput) {
+	if prepared == nil || output == nil || len(output.Candidates) == 0 {
+		return
 	}
-	if len(output.Candidates) > 0 {
-		candidate := &output.Candidates[0]
-		if prepared.trace != nil && len(candidate.OrderedParts) > 0 {
-			prepared.trace.RecordUpstreamInParts(candidate.OrderedParts)
-		}
-		if prepared.ModelTurn != nil && !candidate.ToolInterrupted {
-			capture := prepared.ModelTurn.Capture()
-			capture.Add(candidate.RawParts, output.ResponseID)
-			capture.Finish(candidate.FinishReason)
-		}
+	candidate := &output.Candidates[0]
+	if prepared.trace != nil && len(candidate.OrderedParts) > 0 {
+		prepared.trace.RecordUpstreamInParts(candidate.OrderedParts)
 	}
-	return output, nil
+	if prepared.ModelTurn != nil && !candidate.ToolInterrupted {
+		capture := prepared.ModelTurn.Capture()
+		capture.Add(candidate.RawParts, output.ResponseID)
+		capture.Finish(candidate.FinishReason)
+	}
 }
 
 func classifyHTTP200Sample(body, contentType string) error {
@@ -498,6 +531,7 @@ func (c *Client) ExecutePreparedStream(ctx context.Context, prepared *Prepared) 
 		return nil, upstreamResponseError(ctx, err, 0)
 	}
 	recordUpstreamStatus(ctx, resp.StatusCode)
+	c.observeSetCookies(prepared.AuthFile, prepared.Cookies, resp.Header)
 	ch := make(chan Event, 1)
 	go func() {
 		defer cancel()
@@ -764,12 +798,16 @@ func (c *Client) CountTokens(ctx context.Context, model string, contents []*wire
 	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
 		URL: transport.CountTokensURL, Body: body, Cookies: sess.Cookies,
 		AuthUser: sess.AuthUser, Tier: sess.Tier, Proxy: proxy,
-		Headers: map[string]string{"Content-Type": "application/json+protobuf"},
+		Headers: map[string]string{
+			"Content-Type":        "application/json+protobuf",
+			"X-AIStudio-Visit-Id": VisitIDFor(sess),
+		},
 		Timeout: timeout,
 	})
 	if err != nil {
 		return 0, upstreamResponseError(ctx, err, timeout)
 	}
+	c.observeSetCookies(sess.AuthFile, sess.Cookies, resp.Header)
 	if resp.Status != 200 {
 		return 0, classifyStatus(resp.Status, string(resp.Body), resp.Header)
 	}
@@ -807,12 +845,48 @@ func (c *Client) ListModels(ctx context.Context) ([]byte, error) {
 	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
 		URL: transport.ListModelsURL, Body: []byte("[]"), Cookies: sess.Cookies,
 		AuthUser: sess.AuthUser, Tier: sess.Tier, Proxy: proxy,
-		Headers: map[string]string{"Content-Type": "application/json+protobuf"},
+		Headers: map[string]string{
+			"Content-Type":        "application/json+protobuf",
+			"X-AIStudio-Visit-Id": VisitIDFor(sess),
+		},
 		Timeout: 5 * time.Second,
 	})
 	if err != nil {
 		return nil, domain.AsError(err)
 	}
+	c.observeSetCookies(sess.AuthFile, sess.Cookies, resp.Header)
+	if resp.Status != 200 {
+		return nil, classifyStatus(resp.Status, string(resp.Body), resp.Header)
+	}
+	if err := classifyHTTP200Sample(string(resp.Body), resp.Header.Get("Content-Type")); err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// ListQuotaModels signs and sends a ListQuotaModels RPC to learn shared quota buckets.
+func (c *Client) ListQuotaModels(ctx context.Context) ([]byte, error) {
+	sess := c.Session.Context()
+	if len(sess.Cookies) == 0 {
+		return nil, domain.SessionExpiredf("no active account for quota model discovery")
+	}
+	proxy, err := c.Session.ResolveProxyFor(sess)
+	if err != nil {
+		return nil, domain.TransportErrorf("%s", err.Error())
+	}
+	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
+		URL: transport.ListQuotaModelsURL, Body: []byte("[]"), Cookies: sess.Cookies,
+		AuthUser: sess.AuthUser, Tier: sess.Tier, Proxy: proxy,
+		Headers: map[string]string{
+			"Content-Type":        "application/json+protobuf",
+			"X-AIStudio-Visit-Id": VisitIDFor(sess),
+		},
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		return nil, domain.AsError(err)
+	}
+	c.observeSetCookies(sess.AuthFile, sess.Cookies, resp.Header)
 	if resp.Status != 200 {
 		return nil, classifyStatus(resp.Status, string(resp.Body), resp.Header)
 	}
@@ -832,12 +906,16 @@ func (c *Client) GetBenefitTier(ctx context.Context) (string, error) {
 	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
 		URL: transport.BenefitTierURL, Body: []byte("[]"), Cookies: sess.Cookies,
 		AuthUser: sess.AuthUser, Tier: sess.Tier, Proxy: proxy,
-		Headers: map[string]string{"Content-Type": "application/json+protobuf"},
+		Headers: map[string]string{
+			"Content-Type":        "application/json+protobuf",
+			"X-AIStudio-Visit-Id": VisitIDFor(sess),
+		},
 		Timeout: 8 * time.Second,
 	})
 	if err != nil {
 		return "", domain.AsError(err)
 	}
+	c.observeSetCookies(sess.AuthFile, sess.Cookies, resp.Header)
 	if resp.Status != 200 {
 		return "", classifyStatus(resp.Status, string(resp.Body), resp.Header)
 	}

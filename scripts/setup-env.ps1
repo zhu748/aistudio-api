@@ -78,7 +78,7 @@ if (Test-Path $signerExe) {
     Write-Host "  若需使用本地原生 SpiderMonkey 152 毫秒级签名并脱离外部依赖:" -ForegroundColor White
     Write-Host "    .\waa-signer\build.bat" -ForegroundColor Cyan
     Write-Host "  (推荐前置环境: winget install GoLang.Go zig.zig)" -ForegroundColor Gray
-    Write-Host "  [提示] 若跳过编译，系统启动时将自动降级至远程签名节点 (spinsnow)。" -ForegroundColor Gray
+    Write-Host "  [提示] 若跳过编译，可在 config.yaml 或环境变量 AISTUDIO_WAA_SERVER / AISTUDIO_PROOF_SERVER_URL 中配置远程签名节点。" -ForegroundColor Gray
     Write-Host "==================================================================" -ForegroundColor Yellow
 }
 Write-Host ""

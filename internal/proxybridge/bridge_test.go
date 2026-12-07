@@ -166,3 +166,45 @@ func TestProcessAliveForSelf(t *testing.T) {
 		t.Fatal("expected non-positive pid to be dead")
 	}
 }
+
+func TestWave3DProxyBridgeURIValidation(t *testing.T) {
+	invalid := []string{
+		"",
+		"turn://:3478",
+		"turn://host:0",
+		"turn://host:65536",
+		"turn://host:abc",
+		"turn://host:3478/extra/path",
+		"turn://host:3478?transport=udp",
+		"turn://host:3478?sni=evil.example",
+		"turn://host:3478?unknown=1",
+		"turns://host:5349?mtu=1280",
+		"turns://host:5349?insecure=maybe",
+		"turns://host:5349?sni=bad/sni",
+		"turns://host:5349?realm=a&realm=b",
+		"sstp://vpn.example:443?mtu=400",
+		"sstp://u:p@vpn.example:443?mtu=1500",
+		"sstp://vpn.example:443",
+		"sstp://u:p@vpn.example:443?username=u2",
+		"turn://user:pa%ZZss@host:3478",
+		"turn://ho\nst:3478",
+		"turn://user:sec\rret@host:3478",
+	}
+	for _, raw := range invalid {
+		if _, err := parseAndValidateBridgeURI(raw); err == nil {
+			t.Errorf("parseAndValidateBridgeURI(%q) = nil error, want rejection", raw)
+		}
+		if _, err := Resolve(raw); raw != "" && err == nil {
+			t.Errorf("Resolve(%q) = nil error, want rejection", raw)
+		}
+	}
+
+	u, err := parseAndValidateBridgeURI("sstp://vpn.example:443?username=alice&password=secret&mtu=1280&insecure=true")
+	if err != nil {
+		t.Fatalf("unexpected error on valid sstp query-creds URI: %v", err)
+	}
+	cfg := bridgeConfig(u, 19090, "")
+	if cfg["username"] != "alice" || cfg["password"] != "secret" || cfg["mtu"] != 1280 || cfg["insecure"] != true {
+		t.Fatalf("unexpected bridgeConfig with query credentials: %#v", cfg)
+	}
+}

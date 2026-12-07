@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"aistudioapi/internal/logging"
+	"aistudioapi/internal/transport"
 )
 
 func cloneStringPtr(p *string) *string {
@@ -146,6 +147,7 @@ func NewStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{}}
+	cleanupStaleTempFiles(dir)
 	if err := s.loadRegistry(); err != nil {
 		return nil, err
 	}
@@ -153,6 +155,32 @@ func NewStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func cleanupStaleTempFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		full := filepath.Join(dir, name)
+		if entry.IsDir() {
+			subEntries, err := os.ReadDir(full)
+			if err != nil {
+				continue
+			}
+			for _, sub := range subEntries {
+				if !sub.IsDir() && strings.HasPrefix(sub.Name(), ".") && strings.Contains(sub.Name(), ".tmp-") {
+					_ = os.Remove(filepath.Join(full, sub.Name()))
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-") {
+			_ = os.Remove(full)
+		}
+	}
 }
 
 // Dir returns the store directory.
@@ -261,7 +289,7 @@ func (s *Store) loadPresets() error {
 		return err
 	}
 	var doc map[string]map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil {
+	if err := json.Unmarshal(b, &doc); err != nil || (doc == nil && len(strings.TrimSpace(string(b))) > 0) {
 		s.quarantine(path, "presets")
 		logging.Warning("accounts", "presets.json 已损坏并已隔离，将以空预设列表继续启动: %v", err)
 		return nil
@@ -615,6 +643,17 @@ func (s *Store) removeAccountFilesLocked(id string) {
 	}
 }
 
+// EffectiveCookieGroupID returns the canonical cookie group identifier for m.
+func EffectiveCookieGroupID(m Meta) string {
+	if m.CookieID != nil && strings.TrimSpace(*m.CookieID) != "" {
+		return strings.TrimSpace(*m.CookieID)
+	}
+	if len(m.CreatedAt) >= 16 {
+		return "cookie_" + m.CreatedAt[:16]
+	}
+	return "cookie_" + m.ID
+}
+
 // CookieGroupMember is the identity shown in a deletion preview.
 type CookieGroupMember struct {
 	ID   string `json:"id"`
@@ -626,7 +665,7 @@ func (s *Store) cookieGroupLocked(cookieID string) ([]CookieGroupMember, string)
 	hash := sha256.New()
 	for _, id := range s.order {
 		m := s.accounts[id]
-		if m == nil || m.CookieID == nil || *m.CookieID != cookieID {
+		if m == nil || EffectiveCookieGroupID(*m) != cookieID {
 			continue
 		}
 		members = append(members, CookieGroupMember{ID: id, Name: m.Name})
@@ -857,6 +896,59 @@ func (s *Store) CommitCookieRotationDetailed(id string, before, updated map[stri
 		return nil, nil, err
 	}
 	return changed, affected, nil
+}
+
+// PersistSetCookies merges upstream Set-Cookie updates into the matching account
+// (and shared cookie siblings) by overwriting only changed rotating keys.
+func (s *Store) PersistSetCookies(authFile string, before, updated map[string]string) ([]string, error) {
+	if s == nil || len(updated) == 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targetID := ""
+	if clean := strings.TrimSpace(authFile); clean != "" {
+		clean = filepath.Clean(clean)
+		for _, id := range s.order {
+			if filepath.Clean(s.AuthPath(id)) == clean {
+				targetID = id
+				break
+			}
+		}
+	}
+	if targetID == "" {
+		if anchor := SessionAnchor(before); anchor != "" {
+			for _, id := range s.order {
+				if otherAnchor(s, id) == anchor {
+					targetID = id
+					break
+				}
+			}
+		}
+	}
+	if targetID == "" {
+		return nil, ErrAccountNotFound
+	}
+	current, err := s.loadCookiesLocked(targetID)
+	if err != nil {
+		return nil, err
+	}
+	overwrite := map[string]bool{}
+	changed := []string{}
+	for k, v := range updated {
+		if transport.RotateCookieWhitelist[k] && v != "" && current[k] != v {
+			overwrite[k] = true
+			changed = append(changed, k)
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	sort.Strings(changed)
+	if _, err := s.updateAccountCookiesLocked(targetID, updated, overwrite, nil, SessionAnchor(current)); err != nil {
+		return nil, err
+	}
+	return changed, nil
 }
 
 func (s *Store) updateAccountCookiesLocked(id string, newCookies map[string]string, overwriteKeys map[string]bool, rotatedAt *float64, anchor string) ([]string, error) {

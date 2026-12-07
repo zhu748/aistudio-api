@@ -75,3 +75,26 @@ func TestRedactJSONCredentialAtSnapshotBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestMaskJSONBytesAndMaskEmail(t *testing.T) {
+	raw := []byte(`{"apiKey":"secret-k","nextPageToken":"page-123","max_tokens":1024,"pagePassword":"p1","nested":{"refresh_token":"rt","note":"Bearer tok-xyz"}}`)
+	masked, ok := MaskJSONBytes(raw)
+	if !ok {
+		t.Fatalf("MaskJSONBytes failed")
+	}
+	s := string(masked)
+	for _, secret := range []string{"secret-k", "p1", "rt", "tok-xyz"} {
+		if strings.Contains(s, secret) {
+			t.Fatalf("masked JSON still contains secret %q: %s", secret, s)
+		}
+	}
+	if !strings.Contains(s, `"nextPageToken":"page-123"`) || !strings.Contains(s, `"max_tokens":1024`) {
+		t.Fatalf("safe telemetry fields were unexpectedly altered: %s", s)
+	}
+	if got := MaskEmail("user123@gmail.com"); got != "u***3@gmail.com" {
+		t.Fatalf("MaskEmail = %q, want u***3@gmail.com", got)
+	}
+	if got := MaskEmail("ab@example.com"); got != "a***@example.com" {
+		t.Fatalf("MaskEmail(short) = %q, want a***@example.com", got)
+	}
+}

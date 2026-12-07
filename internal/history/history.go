@@ -99,9 +99,6 @@ func (r Record) Summary() map[string]any {
 		}
 	}
 	attemptCount := len(r.Attempts)
-	if attemptCount == 0 && r.Result != "running" {
-		attemptCount = 1
-	}
 	var reqModel any
 	if r.RequestedModel != "" {
 		reqModel = r.RequestedModel
@@ -659,7 +656,7 @@ func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters 
 		'is_stream', json(CASE WHEN json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
 		'elapsed_ms', COALESCE(json_extract(payload, '$.elapsed_ms'), 0),
 		'first_byte_ms', json_extract(payload, '$.first_byte_ms'),
-		'attempt_count', MAX(1, COALESCE(json_extract(payload, '$.attempt_count'), 0)),
+		'attempt_count', COALESCE(json_extract(payload, '$.attempt_count'), 0),
 		'total_tokens', json_extract(payload, '$.total_tokens'))`
 	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection+finishedSource, func(payload string) (json.RawMessage, bool) {
 		return json.RawMessage(payload), true

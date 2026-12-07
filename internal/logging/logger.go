@@ -93,12 +93,15 @@ var std = func() *Logger {
 	return l
 }()
 
-var levelRank = map[string]int{"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40}
+var levelRank = map[string]int{"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40, "CRITICAL": 50, "FATAL": 50}
 
 func normalizeLevel(level string) string {
 	upper := strings.ToUpper(strings.TrimSpace(level))
-	if upper == "WARN" {
+	switch upper {
+	case "WARN":
 		return "WARNING"
+	case "FATAL":
+		return "CRITICAL"
 	}
 	if _, ok := levelRank[upper]; !ok {
 		return "INFO"
@@ -232,9 +235,16 @@ func emit(level, name, requestID, model, accountID, stage string, sigMeta map[st
 	std.writeFileLog(e)
 	std.appendArchive(e)
 
-	if normLevel == "ERROR" {
+	if normLevel == "ERROR" || normLevel == "CRITICAL" || normLevel == "WARNING" {
 		fmt.Fprintf(os.Stderr, "%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
+	} else {
+		fmt.Fprintf(os.Stdout, "%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
 	}
+}
+
+// Critical logs at CRITICAL level.
+func Critical(name, format string, args ...any) {
+	emit("CRITICAL", name, "", "", "", "", nil, format, args...)
 }
 
 func (l *Logger) writeFileLog(e Entry) {

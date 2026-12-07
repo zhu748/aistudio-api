@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"aistudioapi/internal/domain"
+	"aistudioapi/internal/modeldefs"
 	"aistudioapi/internal/wire"
 )
 
@@ -262,6 +263,9 @@ func validateGeminiInlineMedia(part map[string]any) error {
 // It also returns the normalized wire tools and tool config for model-turn
 // scope hashing.
 func BuildWireRequest(req *GeminiRequest) (*wire.Request, []any, []any, error) {
+	if len(req.Contents) == 0 {
+		return nil, nil, nil, domain.RequestError(400, "contents is required")
+	}
 	var contents []*wire.Content
 	for _, c := range req.Contents {
 		role := c.Role
@@ -274,6 +278,7 @@ func BuildWireRequest(req *GeminiRequest) (*wire.Request, []any, []any, error) {
 		}
 		contents = append(contents, content)
 	}
+	contents = dropHollowAndMergeSameRole(contents)
 	var system *wire.Content
 	if req.SystemInstruction != nil {
 		role := req.SystemInstruction.Role
@@ -284,6 +289,11 @@ func BuildWireRequest(req *GeminiRequest) (*wire.Request, []any, []any, error) {
 		for _, part := range req.SystemInstruction.Parts {
 			system.Parts = append(system.Parts, convertPart(part))
 		}
+	}
+	contents, system, err := rewriteModelTailForContinuation(contents, system,
+		!modeldefs.ModelSupportsNativePrefill(req.Model), continuationPrompt)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	tools, toolConfig, err := normalizeTools(req.Tools, req.ToolConfig)
 	if err != nil {
@@ -451,12 +461,102 @@ func normalizeTools(tools []map[string]any, toolConfig map[string]any) ([]any, [
 			}
 			inner := []any{mode}
 			if allowed := pickList(fcc, "allowedFunctionNames", "allowed_function_names"); len(allowed) > 0 {
-				inner = append(inner, allowed)
+				shortAllowed := make([]any, 0, len(allowed))
+				for _, item := range allowed {
+					if name, ok := item.(string); ok && strings.TrimSpace(name) != "" {
+						shortAllowed = append(shortAllowed, wire.WireFunctionName(name))
+					} else {
+						shortAllowed = append(shortAllowed, item)
+					}
+				}
+				inner = append(inner, shortAllowed)
 			}
 			config = []any{nil, inner}
 		}
 	}
 	return wireTools, config, nil
+}
+
+// ExtractFunctionNameRestore builds a reverse map from wire-shortened tool names
+// back to client-declared >63-char names.
+func ExtractFunctionNameRestore(tools []map[string]any) map[string]string {
+	var restore map[string]string
+	for _, tool := range tools {
+		decls := pickList(tool, "functionDeclarations", "function_declarations")
+		if single, ok := pick(tool, "functionDeclaration", "function_declaration").(map[string]any); ok {
+			decls = append(decls, single)
+		}
+		for _, raw := range decls {
+			dm := asMap(raw)
+			if dm == nil {
+				continue
+			}
+			if nested, ok := dm["function"].(map[string]any); ok {
+				dm = nested
+			}
+			orig := pickString(dm, "name")
+			if orig == "" {
+				continue
+			}
+			short := wire.WireFunctionName(orig)
+			if short != "" && short != orig {
+				if restore == nil {
+					restore = map[string]string{}
+				}
+				restore[short] = orig
+			}
+		}
+	}
+	return restore
+}
+
+// RestoreOutputFunctionNames rewrites wire-truncated tool names in unary output
+// back to the client's original function declaration names.
+func RestoreOutputFunctionNames(output *domain.ModelOutput, restore map[string]string) {
+	if output == nil || len(restore) == 0 {
+		return
+	}
+	for ci := range output.Candidates {
+		cand := &output.Candidates[ci]
+		for pi := range cand.OrderedParts {
+			p := &cand.OrderedParts[pi]
+			if p.FunctionCall != nil {
+				if name, ok := p.FunctionCall["name"].(string); ok {
+					if orig, found := restore[name]; found {
+						p.FunctionCall["name"] = orig
+					}
+				}
+			}
+			if p.FunctionResponse != nil {
+				if name, ok := p.FunctionResponse["name"].(string); ok {
+					if orig, found := restore[name]; found {
+						p.FunctionResponse["name"] = orig
+					}
+				}
+			}
+		}
+	}
+}
+
+// RestoreOutPartFunctionNames rewrites wire-truncated tool names in one encoded protocol part.
+func RestoreOutPartFunctionNames(part map[string]any, restore map[string]string) {
+	if part == nil || len(restore) == 0 {
+		return
+	}
+	if fc, ok := part["functionCall"].(map[string]any); ok {
+		if name, ok := fc["name"].(string); ok {
+			if orig, found := restore[name]; found {
+				fc["name"] = orig
+			}
+		}
+	}
+	if fr, ok := part["functionResponse"].(map[string]any); ok {
+		if name, ok := fr["name"].(string); ok {
+			if orig, found := restore[name]; found {
+				fr["name"] = orig
+			}
+		}
+	}
 }
 
 func generationOverrides(req *GeminiRequest) map[string]any {
@@ -500,8 +600,8 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 	if s := pickString(gc, "responseMimeType", "response_mime_type"); s != "" {
 		out["response_mime_type"] = s
 	}
-	if schema := pickMap(gc, "responseSchema", "response_schema"); schema != nil {
-		out["response_schema"] = EncodeSchemaToWire(schema)
+	if schema := pickMap(gc, "responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"); schema != nil {
+		out["response_schema"] = EncodeResponseSchema(schema, pickString(gc, "_response_schema_note"))
 	}
 	if f, ok := asFloat(pick(gc, "presencePenalty", "presence_penalty")); ok {
 		out["presence_penalty"] = f
@@ -560,9 +660,9 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 			pickString(video, "resolution"),
 		}
 	}
-	effort := req.ReasoningEffort
+	effort := pickString(gc, "reasoningEffort", "reasoning_effort")
 	if effort == "" {
-		effort = pickString(gc, "reasoningEffort", "reasoning_effort")
+		effort = req.ReasoningEffort
 	}
 	if _, hasThinking := out["thinking_config"]; !hasThinking && effort != "" {
 		if level, ok := parseThinkingLevel(effort); ok {
@@ -571,6 +671,20 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 			} else {
 				out["thinking_config"] = []any{1, nil, nil, level}
 			}
+		}
+	}
+	if modeldefs.IsTTSModel(req.Model) {
+		if _, ok := out["response_modalities"]; !ok {
+			out["response_modalities"] = []any{3}
+		}
+		if _, ok := out["speech_config"]; !ok {
+			out["speech_config"] = []any{[]any{[]any{"Zephyr"}}}
+		}
+	}
+	if mods, ok := out["response_modalities"].([]any); ok && len(mods) == 1 {
+		if n, ok := asInt(mods[0]); ok && n == 3 {
+			out["thinking_config"] = nil
+			out["max_tokens"] = nil
 		}
 	}
 	return out
@@ -669,53 +783,60 @@ func encodeModalities(modalities []any) []any {
 	return out
 }
 
-func encodeSpeechConfig(speech map[string]any) []any {
-	voice := ""
-	lang := ""
-	var multi []any
-	if vc := pickMap(speech, "voiceConfig", "voice_config"); vc != nil {
-		if pv := pickMap(vc, "prebuiltVoiceConfig", "prebuilt_voice_config"); pv != nil {
-			voice = pickString(pv, "voiceName", "voice_name")
-		} else if v := pickString(vc, "voice"); v != "" {
-			voice = v
+func extractSpeechVoice(vc map[string]any) string {
+	if vc == nil {
+		return ""
+	}
+	if pv := pickMap(vc, "prebuiltVoiceConfig", "prebuilt_voice_config"); pv != nil {
+		if v := strings.TrimSpace(pickString(pv, "voiceName", "voice_name")); v != "" {
+			return v
 		}
 	}
-	lang = pickString(speech, "languageCode", "language_code")
+	return strings.TrimSpace(pickString(vc, "voice"))
+}
+
+func encodeSpeechConfig(speech map[string]any) []any {
+	voice := extractSpeechVoice(pickMap(speech, "voiceConfig", "voice_config"))
+	lang := strings.TrimSpace(pickString(speech, "languageCode", "language_code"))
+	var speakers []any
+	modeVal := 0
 	if msc := pickMap(speech, "multiSpeakerVoiceConfig", "multi_speaker_voice_config"); msc != nil {
-		var speakers []any
+		if mode := pickString(msc, "mode"); mode != "" {
+			if strings.EqualFold(mode, "CONVERSATIONAL") {
+				modeVal = 2
+			} else if strings.EqualFold(mode, "VERBATIM") {
+				modeVal = 1
+			}
+		}
 		for _, item := range pickList(msc, "speakerVoiceConfigs", "speaker_voice_configs") {
 			sm := asMap(item)
 			if sm == nil {
 				continue
 			}
-			speaker := pickString(sm, "speaker")
-			vc := pickMap(sm, "voiceConfig", "voice_config")
-			voiceName := ""
-			if vc != nil {
-				if pv := pickMap(vc, "prebuiltVoiceConfig", "prebuilt_voice_config"); pv != nil {
-					voiceName = pickString(pv, "voiceName", "voice_name")
-				}
-			}
-			speakers = append(speakers, []any{speaker, []any{[]any{voiceName}}})
-		}
-		multi = []any{nil, speakers}
-		if mode := pickString(msc, "mode"); mode != "" {
-			if strings.EqualFold(mode, "CONVERSATIONAL") {
-				multi = append(multi, 2)
-			} else {
-				multi = append(multi, 1)
+			speaker := strings.TrimSpace(pickString(sm, "speaker"))
+			voiceName := extractSpeechVoice(pickMap(sm, "voiceConfig", "voice_config"))
+			if speaker != "" && voiceName != "" {
+				speakers = append(speakers, []any{speaker, []any{[]any{voiceName}}})
 			}
 		}
 	}
-	if voice == "" && multi == nil {
-		voice = "Zephyr"
-	}
-	var voiceWire any
-	if multi == nil {
+	var voiceWire, langWire, multiWire any
+	if len(speakers) > 0 {
+		multi := []any{nil, speakers}
+		if modeVal != 0 {
+			multi = append(multi, modeVal)
+		}
+		multiWire = multi
+	} else {
+		if voice == "" {
+			voice = "Zephyr"
+		}
 		voiceWire = []any{[]any{voice}}
 	}
-	out := []any{voiceWire, lang, multi}
-	return wire.Compact(out, -1)
+	if lang != "" {
+		langWire = lang
+	}
+	return wire.Compact([]any{voiceWire, langWire, multiWire}, -1)
 }
 
 func parseThinkingLevel(raw string) (int, bool) {

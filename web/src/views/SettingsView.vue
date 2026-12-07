@@ -108,7 +108,7 @@ usePageRefresh(loadConfig)
               config?.log_level || 'INFO'
             }}</span>
             <span class="text-[11px] text-slate-400">{{
-              config?.dump_to_file ? '· 扩展采集开' : '· 扩展采集关'
+              config?.dump_to_file ? '· 正文转储开' : '· 正文转储关'
             }}</span>
           </div>
         </div>

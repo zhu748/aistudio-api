@@ -94,6 +94,14 @@ api_keys:
 	if got := Logging().UpstreamSnapshotKeep; got != 42 {
 		t.Fatalf("expected env AISTUDIO_UPSTREAM_SNAPSHOT_KEEP=42, got %d", got)
 	}
+	t.Setenv("AISTUDIO_DUMP_FILE", "dump")
+	if !Logging().DumpToFile {
+		t.Fatalf("expected AISTUDIO_DUMP_FILE=dump to enable DumpToFile")
+	}
+	t.Setenv("AISTUDIO_DUMP_FILE", "0")
+	if Logging().DumpToFile {
+		t.Fatalf("expected AISTUDIO_DUMP_FILE=0 to disable DumpToFile")
+	}
 
 	items := APIKeyItems()
 	if len(items) != 1 || items[0].Key != "sk-test-123" || items[0].Name != "API Key" {
