@@ -41,10 +41,8 @@ func (s *Server) handleCompat(w http.ResponseWriter, r *http.Request) {
 }
 
 func streamRequested(raw map[string]any) bool {
-	if n, ok := raw["stream"].(json.Number); ok && n.String() == "1" {
-		return true
-	}
-	return compatTruthy(raw["stream"])
+	b, _ := application.CompatStreamFlag(raw["stream"])
+	return b
 }
 
 func compatTruthy(v any) bool {
@@ -79,6 +77,11 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
+		return
+	}
+	if err := application.NormalizeGenerationShape(raw, application.ChatCompletionShape); err != nil {
+		rejectResume(r.Context())
+		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
 		return
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
@@ -126,6 +129,11 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
+		return
+	}
+	if err := application.NormalizeGenerationShape(raw, application.ClaudeMessageShape); err != nil {
+		rejectResume(r.Context())
+		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
 		return
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
@@ -183,6 +191,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
+		return
+	}
+	if err := application.NormalizeGenerationShape(raw, application.ResponseShape); err != nil {
+		rejectResume(r.Context())
+		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
 		return
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
@@ -404,11 +417,11 @@ func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request)
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
-	msgs, ok := raw["messages"].([]any)
-	if !ok || len(msgs) == 0 {
-		s.writeCompatError(w, r, 400, "messages is required", "invalid_request_error")
+	if err := application.NormalizeClaudeCountShape(raw); err != nil {
+		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "invalid_request_error")
 		return
 	}
+	msgs, _ := raw["messages"].([]any)
 	s.writeJSON(w, 200, map[string]any{"input_tokens": estimateClaudeRequest(raw, msgs)})
 }
 

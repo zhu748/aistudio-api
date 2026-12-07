@@ -188,7 +188,7 @@
                 "schema": {
                   "type": "object",
                   "required": ["input_tokens"],
-                  "properties": {"input_tokens": {"type": "integer", "minimum": 0}}
+                  "properties": {"input_tokens": {"type": "integer", "minimum": 1}}
                 }
               }
             }

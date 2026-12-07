@@ -1,0 +1,123 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPythonPortClaudeCountHttpContract(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	h := s.Handler()
+	var cases []struct {
+		Name        string
+		Body        json.RawMessage
+		Status      int
+		InputTokens int `json:"input_tokens"`
+	}
+	b, err := os.ReadFile("testdata/claude_count_http.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(tc.Body))
+			r.Header.Set("Authorization", "Bearer sk-test-key")
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			var result struct {
+				InputTokens int    `json:"input_tokens"`
+				Type        string `json:"type"`
+				Error       struct {
+					Type string `json:"type"`
+				}
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != tc.Status || result.InputTokens != tc.InputTokens {
+				t.Fatalf("want HTTP %d/%d tokens, got HTTP %d: %s (%v)", tc.Status, tc.InputTokens, w.Code, w.Body, err)
+			}
+			if w.Code == 400 && (result.Type != "error" || result.Error.Type != "invalid_request_error") {
+				t.Fatalf("non-Claude validation error: %s", w.Body)
+			}
+		})
+	}
+}
+
+func TestPythonPortRootIndexAndMissingAssetsFallback(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	h := s.Handler()
+	for _, accept := range []string{"*/*", "application/json", "text/html", "text/html, application/json", ""} {
+		for _, path := range []string{"/", "/healthz", "/api/unknown"} {
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			r.Header.Set("Accept", accept)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if path == "/" && (w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "text/html") ||
+				!strings.Contains(w.Body.String(), "SPA") || !strings.Contains(w.Header().Get("Cache-Control"), "no-store")) {
+				t.Errorf("root index with %q: %d %v %s", accept, w.Code, w.Header(), w.Body)
+			}
+			if path == "/healthz" && (w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"ok"`)) {
+				t.Errorf("healthz changed with %q: %d %s", accept, w.Code, w.Body)
+			}
+			if path == "/api/unknown" && (w.Code != 404 || strings.Contains(w.Body.String(), "SPA")) {
+				t.Errorf("API error routed as index with %q: %d %s", accept, w.Code, w.Body)
+			}
+		}
+	}
+	if err := os.Remove(filepath.Join(s.staticDir(), "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	for _, accept := range []string{"*/*", "application/json", "text/html", ""} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Accept", accept)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
+			!strings.Contains(w.Body.String(), "AI Studio API Web UI") {
+			t.Errorf("missing index with %q: %d %s", accept, w.Code, w.Body)
+		}
+	}
+}
+
+func TestPythonPortReadinessUsesConsoleGate(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	h := s.Handler()
+	for _, token := range []string{"", "sk-test-key"} {
+		w := historyV2Request(h, "/api/ready", token)
+		if w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "available_accounts") {
+			t.Fatalf("readiness bypassed the management gate: %d %s", w.Code, w.Body)
+		}
+	}
+	for _, path := range []string{"/health", "/healthz"} {
+		w := historyV2Request(h, path, "")
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"ok"`) {
+			t.Fatalf("public liveness changed: %d %s", w.Code, w.Body)
+		}
+	}
+}
+
+func TestPythonPortHistoryStreamCoercionFollowsGeneration(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+		r := httptest.NewRequest(http.MethodPost, path, nil)
+		for _, tc := range []struct {
+			raw    string
+			stream bool
+		}{
+			{`true`, true}, {`"on"`, true}, {`1.0`, true}, {`"Y"`, true},
+			{`"off"`, false}, {`0.0`, false}, {`"invalid"`, false}, {`null`, false},
+		} {
+			model, stream := requestHistoryMetadata(r, []byte(`{"model":"models/fixture","stream":`+tc.raw+`}`))
+			if model != "fixture" || stream != tc.stream {
+				t.Errorf("%s stream %s: got %s/%t, want fixture/%t", path, tc.raw, model, stream, tc.stream)
+			}
+		}
+	}
+}

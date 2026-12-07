@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,28 +54,29 @@ type Server struct {
 	StaticDir         string
 	OnKeepaliveChange func(url string, interval int, allowPrivate bool)
 
-	mu                sync.Mutex
-	configApplyMu     sync.Mutex
-	sessionSaveMu     sync.Mutex
-	sessionLoadFailed bool // protected by sessionSaveMu; never overwrite an unreadable store
-	sessions          map[string]time.Time
-	sessionFP         string
-	tickets           map[string]time.Time
-	authFailures      map[string]*list.Element
-	authOrder         list.List
-	cachedCfgKeys     [][sha256.Size]byte
-	cachedKeysRev     string
-	activeTrackers    map[string]requestObservation
-	active            int
-	keepaliveOverride bool
-	startedAt         time.Time
-	sessionPath       string
-	exporting         atomic.Bool
-	resumes           *resumeRegistry
-	closing           chan struct{}
-	shutdownOnce      sync.Once
-	signerID          string
-	signerStarting    atomic.Bool
+	mu                   sync.Mutex
+	configApplyMu        sync.Mutex
+	sessionSaveMu        sync.Mutex
+	sessionLoadFailed    bool // protected by sessionSaveMu; never overwrite an unreadable store
+	sessions             map[string]time.Time
+	sessionFP            string
+	tickets              map[string]time.Time
+	authFailures         map[string]*list.Element
+	authOrder            list.List
+	cachedCfgKeys        [][sha256.Size]byte
+	cachedKeysRev        string
+	activeTrackers       map[string]requestObservation
+	active               int
+	keepaliveOverride    bool
+	startedAt            time.Time
+	sessionPath          string
+	readingLegacyCapture atomic.Bool
+	exporting            atomic.Bool
+	resumes              *resumeRegistry
+	closing              chan struct{}
+	shutdownOnce         sync.Once
+	signerID             string
+	signerStarting       atomic.Bool
 }
 
 // SetSignerStarting publishes the initial local signer startup state.
@@ -178,8 +181,7 @@ func (s *Server) handleAccountsOrSPA(w http.ResponseWriter, r *http.Request) {
 	// Python serves this namespace as SPA navigation only for browser HTML;
 	// JSON and mixed Accept requests always use the authenticated API.
 	w.Header().Set("Cache-Control", "no-store")
-	if browserNavigation(r) {
-		s.serveSPA(w, r, "index.html")
+	if browserNavigation(r) && s.serveSPA(w, r, "index.html") {
 		return
 	}
 	s.requireWebAuth(s.handleAccounts)(w, r)
@@ -410,36 +412,17 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					requestctx.Finish(r.Context(), message)
 					snap = tracker.Snapshot()
 					now := float64(time.Now().UnixMilli()) / 1000.0
-					const maxStoredPayload = 256 << 10
 					var storedRaw json.RawMessage
 					var clientBody string
 					var clientHeaders [][2]string
 					var clientHTTPVersion string
 					var clientBodyBytes int
-					truncated := false
+					var truncated bool
 					if captureClientPayload && len(payload) > 0 {
 						clientHeaders = captureClientHeaders(r)
 						clientHTTPVersion = r.Proto
 						clientBodyBytes = len(payload)
-						if len(payload) <= maxStoredPayload && json.Valid(payload) {
-							if masked, ok := logging.MaskJSONBytes(payload); ok && len(masked) <= maxStoredPayload {
-								storedRaw = json.RawMessage(masked)
-							} else if ok {
-								clientBody = truncateUTF8(masked, maxStoredPayload)
-								truncated = true
-							} else {
-								storedRaw = json.RawMessage(logging.RedactText(string(payload)))
-								if !json.Valid(storedRaw) {
-									clientBody = string(storedRaw)
-									storedRaw = nil
-								}
-							}
-						} else if len(payload) > maxStoredPayload {
-							clientBody = logging.RedactText(truncateUTF8(payload, maxStoredPayload))
-							truncated = true
-						} else {
-							clientBody = logging.RedactText(string(payload))
-						}
+						storedRaw, clientBody, truncated = safeHistoryBody(payload)
 					}
 					rec := history.Record{
 						RequestID:           requestID,
@@ -763,8 +746,9 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		if !readOnly(w, r) {
 			return
 		}
-		if browserNavigation(r) {
-			s.serveSPA(w, r, "index.html")
+		// Python serves its index at the exact root regardless of Accept,
+		// and falls back to the API message if static files are not installed.
+		if s.serveSPA(w, r, "index.html") {
 			return
 		}
 		s.writeJSON(w, 200, map[string]any{"message": "AI Studio API Web UI"})
@@ -785,24 +769,29 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.serveSPA(w, r, "index.html")
+	if !s.serveSPA(w, r, "index.html") {
+		http.NotFound(w, r)
+	}
 }
 
-func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, name string) {
+// serveSPA returns false without modifying the response if no index exists.
+func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, name string) bool {
 	root, err := os.OpenRoot(s.staticDir())
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return false
 	}
 	defer root.Close()
 	data, err := root.ReadFile(name)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return false
 	}
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(data)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+	return true
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -1284,12 +1273,21 @@ func requestHistoryMetadata(r *http.Request, payload []byte) (model string, stre
 		return strings.TrimPrefix(model, "models/"), action == "streamGenerateContent"
 	}
 	var body struct {
-		Model  string `json:"model"`
-		Stream bool   `json:"stream"`
+		Model  string          `json:"model"`
+		Stream json.RawMessage `json:"stream"`
 	}
-	// A field type error still leaves other compatible fields available for history.
+	// Decode only the metadata fields; prompts and attachments remain opaque.
+	// Use the same stream coercion as the generation compatibility adapters.
 	_ = json.Unmarshal(payload, &body)
-	return strings.TrimPrefix(body.Model, "models/"), body.Stream
+	if len(body.Stream) != 0 {
+		var raw any
+		decoder := json.NewDecoder(bytes.NewReader(body.Stream))
+		decoder.UseNumber()
+		if decoder.Decode(&raw) == nil {
+			stream, _ = application.CompatStreamFlag(raw)
+		}
+	}
+	return strings.TrimPrefix(body.Model, "models/"), stream
 }
 
 func protocolFromPath(path string) string {

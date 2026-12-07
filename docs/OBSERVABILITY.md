@@ -23,7 +23,7 @@ Go 版开启请求历史后默认仅记录调用元数据与计量信息。只�
 
 ## 启动和资源限制
 
-`/healthz` 表示 HTTP 网关存活。`/api/ready` 检查可用账号和本地签名器。签名器在后台启动时，`signer_starting` 为 `true`，需要签名的 API 返回 503，管理页面可以正常使用。
+`/healthz` 表示 HTTP 网关存活。`/api/ready` 需控制台鉴权，检查可用账号和本地签名器。签名器在后台启动时，`signer_starting` 为 `true`，需要签名的 API 返回 503，管理页面可以正常使用。
 
 控制台恢复会话时通过 `/auth/verify` 校验登录状态。侧栏轮询优先读取 `/api/ready`，接口异常时再请求 `/health` 判断网关是否仍在线。
 

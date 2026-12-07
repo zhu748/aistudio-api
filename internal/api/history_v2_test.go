@@ -1,0 +1,216 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"aistudioapi/internal/history"
+	"aistudioapi/internal/logging"
+)
+
+func historyV2Request(h http.Handler, path, token string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestPythonPortInvalidHistoryFiltersNeverBroadenRead(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	for _, row := range []history.Record{
+		{RequestID: "req_single", StartedAt: float64(time.Now().Unix()), Result: "success"},
+		{RequestID: "req_twice", StartedAt: float64(time.Now().Unix()), Result: "success", Attempts: []history.Attempt{{StatusCode: 502}, {StatusCode: 200}}},
+	} {
+		s.History.Finish(row)
+	}
+	h := s.Handler()
+	for _, path := range []string{
+		"/api/requests?page=0", "/api/requests?page_size=201",
+		"/api/requests?page_size=", "/api/requests?summary=not-a-bool",
+		"/api/requests?retried=unknown", "/api/requests?min_elapsed_ms=-1",
+		"/api/requests?search=" + url.QueryEscape(strings.Repeat("界", 257)),
+		"/api/requests/export?since=invalid-filter-fixture", "/api/requests/export?since=%FF",
+		"/api/requests/export?since=0x1p0", "/api/requests/export?until=NaN",
+		"/api/requests/export?items_only=never",
+		"/api/requests/export?search=%ZZ",
+		"/api/requests/active?summary=never", "/api/requests/stats?lookback_hours=337",
+		"/api/requests/stats?since=1&since=bad",
+		"/api/requests/req_single/payload?download=never",
+		"/api/logs/history?page_size=501",
+	} {
+		t.Run(path, func(t *testing.T) {
+			w := historyV2Request(h, path, "admin-fixture")
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_ARGUMENT") ||
+				strings.Contains(w.Body.String(), "invalid-filter-fixture") || strings.Contains(w.Body.String(), "req_twice") ||
+				w.Header().Get("X-AIStudio-Export-Count") != "" {
+				t.Fatalf("invalid query was not safely rejected: %d %q", w.Code, w.Body.String())
+			}
+		})
+	}
+	w := historyV2Request(h, "/api/requests?retried=no&retried=t&page_size=1.0&summary=on", "admin-fixture")
+	var filtered struct {
+		Total    int `json:"total"`
+		PageSize int `json:"page_size"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &filtered); err != nil || w.Code != 200 || filtered.Total != 1 || filtered.PageSize != 1 {
+		t.Fatalf("varied valid filters must obey last-value and boolean semantics: %d %s", w.Code, w.Body)
+	}
+	w = historyV2Request(h, "/api/requests?search="+url.QueryEscape(strings.Repeat("界", 256)), "admin-fixture")
+	if w.Code != 200 {
+		t.Fatalf("256 Unicode code points should remain valid: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestPythonPortLegacyCaptureIsOptInReadOnlyAndScrubbed(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	h := s.Handler()
+	dir := filepath.Join(s.Settings.DataDir, "dumps")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	makeRow := func(id string) {
+		t.Helper()
+		s.History.Finish(history.Record{RequestID: id, StartedAt: float64(time.Now().Unix()),
+			Method: "POST", Path: "/v1/chat/completions", Result: "success"})
+	}
+	fixture := []byte(`{"req_id":"req_python","raw_body":"private-legacy-raw","body":{"messages":[{"role":"user","content":"legacy-visible"}],"serviceCredential":{"value":"private-legacy-secret"},"reference_id":9007199254740993},"client_request":{"source":"client","method":"POST","target":"/v1/chat/completions?key=private-legacy-query","http_version":"HTTP/2","headers":[["content-type","application/json"],["x-service-credential","private-legacy-header"],["x-other","private-legacy-opaque"]],"body_bytes":400,"body_encoding":"utf-8","body":"{\"prompt\":\"private-legacy-raw\"}","complete":true}}`)
+	path := "/api/requests/req_python/payload"
+	for _, id := range []string{"req_python", "req_link", "req_bad", "req_big", "req_binary", "req_mismatch", "req_fresh"} {
+		makeRow(id)
+	}
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("req_python", fixture)
+	write("req_bad", []byte(`{"req_id":"req_bad","body":{}}`+"garbage"))
+	write("req_big", []byte(strings.Repeat(" ", 2<<20)))
+	write("req_binary", []byte(`{"req_id":"req_binary","body":"(non-JSON payload omitted)","client_request":{"source":"client","body_encoding":"base64","body":"cHJpdmF0ZQ=="}}`))
+	write("req_mismatch", fixture)
+	write("req_missingrow", []byte(`{"req_id":"req_missingrow","body":{"prompt":"other"}}`))
+	outside := filepath.Join(s.Settings.DataDir, "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"req_id":"req_link","body":{"prompt":"outside-directory"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkErr := os.Symlink(outside, filepath.Join(dir, "req_link.json"))
+	s.History.Finish(history.Record{RequestID: "req_fresh", StartedAt: float64(time.Now().Unix()), Result: "success",
+		Payload: json.RawMessage(`{"messages":"fresh-payload"}`)})
+	write("req_fresh", []byte(`{"req_id":"req_fresh","body":{"messages":"legacy-shadow"}}`))
+	w := historyV2Request(h, path, "admin-fixture")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"available":false`) {
+		t.Fatalf("default legacy read: %d %s", w.Code, w.Body)
+	}
+	s.Settings.ReadLegacyClientDumps = true
+	w = historyV2Request(h, path, "")
+	if w.Code != 401 {
+		t.Fatalf("legacy read without credential: %d %s", w.Code, w.Body)
+	}
+	w = historyV2Request(h, path+"?download=1", "admin-fixture")
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" ||
+		w.Header().Get("Content-Disposition") != `attachment; filename="req_python.client.json"` {
+		t.Fatalf("legacy download: %d %s %v", w.Code, w.Body, w.Header())
+	}
+	if strings.Contains(w.Body.String(), "private-legacy-") || !strings.Contains(w.Body.String(), "legacy-visible") ||
+		!strings.Contains(w.Body.String(), "9007199254740993") || !strings.Contains(w.Body.String(), "application/json") {
+		t.Fatalf("wrong legacy projection: %s", w.Body)
+	}
+	w = historyV2Request(h, path+"?preview=1", "admin-fixture")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "已脱敏") || !strings.Contains(w.Body.String(), `"available":true`) {
+		t.Fatalf("legacy preview not labeled: %d %s", w.Code, w.Body)
+	}
+	for _, id := range []string{"req_bad", "req_big", "req_binary", "req_mismatch", "req_link"} {
+		if id == "req_link" && linkErr != nil {
+			continue
+		}
+		w := historyV2Request(h, "/api/requests/"+id+"/payload", "admin-fixture")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"available":false`) {
+			t.Fatalf("invalid legacy capture %s: %d %s", id, w.Code, w.Body)
+		}
+	}
+	w = historyV2Request(h, "/api/requests/req_missingrow/payload", "admin-fixture")
+	if w.Code != 404 {
+		t.Fatalf("orphaned sidecar visible: %d %s", w.Code, w.Body)
+	}
+	w = historyV2Request(h, "/api/requests/req_fresh/payload", "admin-fixture")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "fresh-payload") || strings.Contains(w.Body.String(), "legacy-shadow") {
+		t.Fatalf("legacy record shadowed new data: %d %s", w.Code, w.Body)
+	}
+	stored, found := s.History.Get("req_python")
+	before, err := os.ReadFile(filepath.Join(dir, "req_python.json"))
+	if err != nil || !found || len(stored.Payload) != 0 || stored.ClientBody != "" || string(before) != string(fixture) {
+		t.Fatal("reading legacy capture unexpectedly rewrote history or sidecar")
+	}
+	s.Settings.WebPassword = ""
+	w = historyV2Request(s.Handler(), path, "sk-test-key")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"available":false`) {
+		t.Fatalf("API-key-only session can view legacy capture: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestPythonPortUnverifiedRequestBodyDoesNotEnterHistory(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	s.Settings.DumpToFile = true
+	h := s.Handler()
+	for _, item := range []struct {
+		body      string
+		truncated bool
+	}{
+		{`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"},"padding":"` + strings.Repeat("界", 92<<10) + `"}`, true},
+		{`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"}`, false},
+		{`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"},"prompt":"` + string([]byte{0xff}) + `"}`, false},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(item.body))
+		r.Header.Set("Authorization", "Bearer sk-test-key")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		id := w.Header().Get("X-Request-ID")
+		rec, found := s.History.Get(id)
+		if w.Code != 400 || !found || strings.Contains(rec.ClientBody+string(rec.Payload), "opaque-audit-secret") ||
+			!utf8.ValidString(rec.ClientBody) || rec.ClientBodyBytes != len(item.body) || rec.ClientBodyTruncated != item.truncated {
+			t.Fatalf("wrong storage capture from invalid request: status=%d found=%t storedPayload=%d storedBody=%d bytes=%d expectedBytes=%d truncated=%t",
+				w.Code, found, len(rec.Payload), len(rec.ClientBody), rec.ClientBodyBytes, len(item.body), rec.ClientBodyTruncated)
+		}
+		w = historyV2Request(h, "/api/requests/"+id+"/payload", "admin-fixture")
+		if w.Code != 200 || strings.Contains(w.Body.String(), "opaque-audit-secret") || !strings.Contains(w.Body.String(), `"available":false`) {
+			t.Fatalf("unverified client capture available: %d %d bytes", w.Code, w.Body.Len())
+		}
+	}
+}
+
+func TestPythonPortInvalidLogClearDoesNotMutate(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	logging.Info("model", "v2-log-clear-synthetic-row")
+	path := "/api/logs?search=v2-log-clear-synthetic-row"
+	h := s.Handler()
+	if before := historyV2Request(h, path, "admin-fixture"); !strings.Contains(before.Body.String(), "v2-log-clear-synthetic-row") {
+		t.Fatal("synthetic log fixture missing")
+	}
+	r := httptest.NewRequest(http.MethodDelete, "/api/logs?with_cursor=invalid", nil)
+	r.Header.Set("Authorization", "Bearer admin-fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("invalid clear did not fail before mutating: %d %s", w.Code, w.Body)
+	}
+	if after := historyV2Request(h, path, "admin-fixture"); !strings.Contains(after.Body.String(), "v2-log-clear-synthetic-row") {
+		t.Fatal("invalid clear erased a log row")
+	}
+	for _, path := range []string{"/api/logs?limit=invalid", "/api/logs/stream?limit=invalid"} {
+		if w := historyV2Request(h, path, "admin-fixture"); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s silently used default limit: %d %s", path, w.Code, w.Body)
+		}
+	}
+}

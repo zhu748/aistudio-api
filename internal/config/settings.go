@@ -43,6 +43,7 @@ type Settings struct {
 	DumpRequests            bool
 	DumpToFile              bool
 	DumpDir                 string
+	ReadLegacyClientDumps   bool
 	AllowNoAuth             bool
 	SignerSecret            string
 	RequestHistory          bool
@@ -235,6 +236,7 @@ func Load() *Settings {
 		DumpRequests:            isTruthyEnv("DEBUG", "AISTUDIO_DEBUG", "AISTUDIO_DUMP_REQUESTS"),
 		DumpToFile:              isTruthyEnv("AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE"),
 		DumpDir:                 env("AISTUDIO_DUMP_DIR"),
+		ReadLegacyClientDumps:   envBool(false, "AISTUDIO_READ_LEGACY_CLIENT_DUMPS"),
 		AllowNoAuth:             envBool(false, "AISTUDIO_ALLOW_NO_AUTH"),
 		SignerSecret:            env("AISTUDIO_SIGNER_SECRET"),
 		RequestHistory:          envBool(true, "AISTUDIO_REQUEST_HISTORY"),

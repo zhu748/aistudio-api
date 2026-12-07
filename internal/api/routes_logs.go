@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +16,11 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "" || path == "/":
 		if r.Method == http.MethodDelete {
+			query := parseOperationalQuery(r)
+			withCursor := query.boolean("with_cursor")
+			if !s.validOperationalQuery(w, query) {
+				return
+			}
 			removed, cursor := logging.ClearWithCursor()
 			resp := map[string]any{
 				"ok":       true,
@@ -24,7 +28,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 				"total":    cursor.Size,
 				"capacity": cursor.Capacity,
 			}
-			if queryBoolTrue(r, "with_cursor") {
+			if withCursor {
 				resp["ring_id"] = cursor.ID
 				resp["cleared_through"] = cursor.ClearedThrough
 				resp["ring_seq"] = cursor.Seq
@@ -36,23 +40,28 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		level := r.URL.Query().Get("level")
+		query := parseOperationalQuery(r)
+		withCursor := query.boolean("with_cursor")
+		limit := min(1000, max(1, query.intRange("limit", 300, math.MinInt, math.MaxInt)))
+		if !s.validOperationalQuery(w, query) {
+			return
+		}
+		level := query.text("level", 0)
 		if level == "" {
 			level = "INFO"
 		}
-		category := r.URL.Query().Get("category")
+		category := query.text("category", 0)
 		if strings.TrimSpace(category) == "" {
 			category = "model"
 		}
-		limit := queryInt(r, "limit", 300, 1, 1000)
 		entries, _, cursor := logging.QuerySnapshot(
 			level, limit,
-			r.URL.Query().Get("search"),
-			r.URL.Query().Get("order"),
+			query.text("search", 0),
+			query.text("order", 0),
 			category,
-			r.URL.Query().Get("request_id"),
-			r.URL.Query().Get("model"),
-			r.URL.Query().Get("account_id"),
+			query.text("request_id", 0),
+			query.text("model", 0),
+			query.text("account_id", 0),
 		)
 		resp := map[string]any{
 			"ok":       true,
@@ -61,7 +70,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"capacity": cursor.Capacity,
 			"logs":     entries,
 		}
-		if queryBoolTrue(r, "with_cursor") {
+		if withCursor {
 			resp["ring_id"] = cursor.ID
 			resp["ring_seq"] = cursor.Seq
 		}
@@ -77,25 +86,30 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		level := r.URL.Query().Get("level")
+		query := parseOperationalQuery(r)
+		level := query.text("level", 0)
 		if level == "" {
 			level = "INFO"
 		}
-		page := queryInt(r, "page", 1, 1, 100000)
-		pageSize := queryInt(r, "page_size", 100, 1, 500)
-		category := r.URL.Query().Get("category")
+		page := query.intRange("page", 1, 1, math.MaxInt)
+		pageSize := query.intRange("page_size", 100, 1, 500)
+		search := query.text("search", 256)
+		if !s.validOperationalQuery(w, query) {
+			return
+		}
+		category := query.text("category", 0)
 		if strings.TrimSpace(category) == "" {
 			category = "model"
 		}
 		slice, total, capacity, err := logging.QueryArchiveContext(
 			r.Context(),
 			level,
-			r.URL.Query().Get("search"),
-			r.URL.Query().Get("order"),
+			search,
+			query.text("order", 0),
 			category,
-			r.URL.Query().Get("request_id"),
-			r.URL.Query().Get("model"),
-			r.URL.Query().Get("account_id"),
+			query.text("request_id", 0),
+			query.text("model", 0),
+			query.text("account_id", 0),
 			page, pageSize,
 		)
 		if err != nil {
@@ -133,56 +147,24 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func queryInt(r *http.Request, key string, def, lo, hi int) int {
-	v := r.URL.Query().Get(key)
-	if v == "" {
-		return def
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return def
-	}
-	if n < lo {
-		return lo
-	}
-	if n > hi {
-		return hi
-	}
-	return n
-}
-
-func queryFloat(r *http.Request, key string, def float64) float64 {
-	if v := r.URL.Query().Get(key); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return f
-		}
-	}
-	return def
-}
-
-func queryBoolTrue(r *http.Request, name string) bool {
-	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get(name))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
-	level := r.URL.Query().Get("level")
+	query := parseOperationalQuery(r)
+	limit := min(500, max(1, query.intRange("limit", 300, math.MinInt, math.MaxInt)))
+	if !s.validOperationalQuery(w, query) {
+		return
+	}
+	level := query.text("level", 0)
 	if level == "" {
 		level = "INFO"
 	}
-	limit := queryInt(r, "limit", 300, 1, 500)
-	search := r.URL.Query().Get("search")
-	category := r.URL.Query().Get("category")
+	search := query.text("search", 0)
+	category := query.text("category", 0)
 	if strings.TrimSpace(category) == "" {
 		category = "model"
 	}
-	reqID := r.URL.Query().Get("request_id")
-	model := r.URL.Query().Get("model")
-	accountID := r.URL.Query().Get("account_id")
+	reqID := query.text("request_id", 0)
+	model := query.text("model", 0)
+	accountID := query.text("account_id", 0)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")

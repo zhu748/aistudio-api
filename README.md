@@ -143,6 +143,10 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
   }'
 ```
 
+### 查看 Python 旧版请求转储
+
+默认不读取旧转储。确认只需要脱敏副本时，可给服务设置 `AISTUDIO_READ_LEGACY_CLIENT_DUMPS=1`，并用已配置的管理密码或其会话登录。Go 只读取有历史记录且 ID 对应的单个 `dumps/req_*.json`（如旧版用自定义 `AISTUDIO_DUMP_DIR`，请保持同一目录配置），仅展示原转储已解析的 JSON 正文，经再脱敏后生成预览；不会导入磁盘原文、二进制、查询参数或自定义请求头，也不会修改旧文件。只读单文件上限为 1 MiB，正文处理上限为 256 KiB；建议先用数据副本验证。新的 Go 采集也不会保存不能安全解析或超出处理上限的原始正文。
+
 ---
 
 ## API 端点一览
@@ -159,7 +163,7 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
 - `GET /v1/request-resume`、`DELETE /v1/request-resume`（配合请求头 `X-AIStudio-Run-Key` 断线续传或取消）
 
 ### 健康检查与管理端
-- 探活：`GET /healthz`、`GET /health`（无鉴权轻量探活）、`GET /api/ready`（检查签名器与可用账号就绪状态）
+- 探活：`GET /healthz`、`GET /health`（无鉴权轻量探活）、`GET /api/ready`（需控制台鉴权，检查签名器与可用账号就绪状态）
 - 认证：`GET /auth/check`、`GET /auth/verify`、`POST /auth/session`、`DELETE /auth/session`
 - 账号与池管理：`/api/accounts/*`、`/accounts/*`（列表、激活、启停、探活、Cookie 轮换、多格式导入、分组与预设方案）
 - 动态配置：`/config`、`/config/yaml`、`/config/reconnect`、`/config/logging`、`/config/anti-truncation`、`/config/thinking-levels`、`/config/keepalive`、`/api-keys`

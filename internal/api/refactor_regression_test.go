@@ -129,7 +129,9 @@ func TestLocalSignerWarmupIsVisibleAndDoesNotAdmitGeneration(t *testing.T) {
 	srv.SetSignerStarting(true)
 	h := srv.Handler()
 	ready := httptest.NewRecorder()
-	h.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/api/ready", nil))
+	probe := httptest.NewRequest(http.MethodGet, "/api/ready", nil)
+	probe.Header.Set("Authorization", "Bearer sk-test-key")
+	h.ServeHTTP(ready, probe)
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), `"signer_starting":true`) {
 		t.Fatalf("readiness hid signer warmup: %d %s", ready.Code, ready.Body)
 	}

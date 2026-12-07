@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -132,7 +133,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		s.requireWebAuth(s.handleProxies)(w, r)
 	case path == "/api/ready":
 		if readOnly(w, r) {
-			s.handleReady(w, r)
+			s.requireWebAuth(s.handleReady)(w, r)
 		}
 	default:
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
@@ -194,20 +195,6 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func queryBoolPtr(r *http.Request, key string) *bool {
-	raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key)))
-	switch raw {
-	case "1", "true", "yes":
-		v := true
-		return &v
-	case "0", "false", "no":
-		v := false
-		return &v
-	default:
-		return nil
-	}
-}
-
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	if s.History == nil {
 		s.writeJSON(w, 503, map[string]any{"detail": "请求历史存储未初始化"})
@@ -229,10 +216,15 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		page := queryInt(r, "page", 1, 1, 100000)
-		pageSize := queryInt(r, "page_size", 50, 1, 200)
-		filters := s.requestHistoryFilters(r)
-		if summaryOnly := queryBoolPtr(r, "summary"); summaryOnly != nil && *summaryOnly {
+		query := parseOperationalQuery(r)
+		page := query.intRange("page", 1, 1, math.MaxInt)
+		pageSize := query.intRange("page_size", 50, 1, 200)
+		filters := s.requestHistoryFilters(query)
+		summaryOnly := query.boolean("summary")
+		if !s.validOperationalQuery(w, query) {
+			return
+		}
+		if summaryOnly {
 			items, total, err := s.History.QuerySummaries(r.Context(), page, pageSize, filters)
 			if err != nil {
 				s.writeHistoryError(w, r.Context(), err, "无法读取请求历史摘要")
@@ -258,10 +250,13 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
+		query := parseOperationalQuery(r)
+		summaryOnly := query.boolean("summary")
+		if !s.validOperationalQuery(w, query) {
+			return
+		}
 		active := s.History.Active()
 		nowMs := time.Now().UnixMilli()
-		summary := queryBoolPtr(r, "summary")
-		summaryOnly := summary != nil && *summary
 		for i := range active {
 			s.applyLiveProgress(&active[i], nowMs, !summaryOnly)
 			active[i].AccountName = s.requestAccountLabel(active[i].AccountID, active[i].AccountName)
@@ -282,12 +277,13 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Dashboard metrics: latency percentiles, token totals and series.
-		since := queryFloat(r, "since", 0)
-		until := queryFloat(r, "until", 0)
-		model := r.URL.Query().Get("model")
-		accountID := r.URL.Query().Get("account_id")
-		lookback := queryInt(r, "lookback_hours", 24, 1, 336)
-		result, err := s.History.DashboardMetricsContext(r.Context(), since, until, lookback, model, accountID)
+		query := parseOperationalQuery(r)
+		since, until := query.nonnegative("since"), query.nonnegative("until")
+		lookback := query.intRange("lookback_hours", 24, 1, 336)
+		if !s.validOperationalQuery(w, query) {
+			return
+		}
+		result, err := s.History.DashboardMetricsContext(r.Context(), since, until, lookback, query.text("model", 0), query.text("account_id", 0))
 		if err != nil {
 			if errors.Is(err, history.ErrBadRange) {
 				s.writeJSON(w, 400, map[string]any{"message": err.Error(), "type": "bad_request"})
@@ -372,8 +368,12 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 				case "payload":
 					s.handleRequestPayload(w, r, rec)
 				case "upstream":
-					dl := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("download")))
-					if dl == "1" || dl == "true" {
+					query := parseOperationalQuery(r)
+					download := query.boolean("download")
+					if !s.validOperationalQuery(w, query) {
+						return
+					}
+					if download {
 						file, err := upstreamdump.OpenFile(id)
 						if err != nil {
 							s.writeJSON(w, 404, map[string]any{"detail": "此请求无上游交换快照"})
@@ -429,15 +429,15 @@ func (s *Server) writeHistoryError(w http.ResponseWriter, ctx context.Context, e
 	}
 }
 
-func (s *Server) requestHistoryFilters(r *http.Request) history.QueryFilters {
-	query := r.URL.Query()
+func (s *Server) requestHistoryFilters(query *operationalQuery) history.QueryFilters {
+	retried := query.boolean("retried")
 	filters := history.QueryFilters{
-		Model: query.Get("model"), AccountID: query.Get("account_id"), KeyID: query.Get("key_id"),
-		Result: query.Get("result"), Search: query.Get("search"), Protocol: query.Get("protocol"),
-		Retried: queryBoolPtr(r, "retried"), MinElapsed: queryFloat(r, "min_elapsed_ms", 0),
-		Since: queryFloat(r, "since", 0), Until: queryFloat(r, "until", 0),
+		Model: query.text("model", 0), AccountID: query.text("account_id", 0), KeyID: query.text("key_id", 0),
+		Result: query.text("result", 0), Search: query.text("search", 256), Protocol: query.text("protocol", 0),
+		Retried: &retried, MinElapsed: query.nonnegative("min_elapsed_ms"),
+		Since: query.nonnegative("since"), Until: query.nonnegative("until"),
 	}
-	if s.Store != nil && filters.Search != "" {
+	if query.err == nil && s.Store != nil && filters.Search != "" {
 		term := strings.ToLower(filters.Search)
 		for _, account := range s.Store.List() {
 			if strings.Contains(strings.ToLower(account.DisplayName()), term) {
@@ -451,6 +451,12 @@ func (s *Server) requestHistoryFilters(r *http.Request) history.QueryFilters {
 func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		return
+	}
+	query := parseOperationalQuery(r)
+	filters := s.requestHistoryFilters(query)
+	itemsOnly := query.boolean("items_only")
+	if !s.validOperationalQuery(w, query) {
 		return
 	}
 	if !s.exporting.CompareAndSwap(false, true) {
@@ -469,9 +475,7 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(file.Name())
 	defer file.Close()
 
-	itemsOnly := queryBoolPtr(r, "items_only")
-	result, err := s.History.Export(r.Context(), file, s.requestHistoryFilters(r),
-		itemsOnly != nil && *itemsOnly, s.Settings.HistoryExportMaxBytes)
+	result, err := s.History.Export(r.Context(), file, filters, itemsOnly, s.Settings.HistoryExportMaxBytes)
 	if err != nil {
 		s.writeHistoryError(w, r.Context(), err, "无法导出请求历史")
 		return
@@ -508,6 +512,23 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, rec history.Record) {
 	w.Header().Set("Cache-Control", "no-store")
+	query := parseOperationalQuery(r)
+	isDownload, preview := query.boolean("download"), query.boolean("preview")
+	if !s.validOperationalQuery(w, query) {
+		return
+	}
+	legacy := false
+	if rec.ClientBody == "" && len(rec.Payload) == 0 && rec.ClientBodyBytes == 0 && s.legacyCaptureEnabled(r) {
+		if !s.readingLegacyCapture.CompareAndSwap(false, true) {
+			w.Header().Set("Retry-After", "1")
+			s.writeJSON(w, http.StatusTooManyRequests, map[string]any{"detail": "已有历史转储正在读取"})
+			return
+		}
+		func() {
+			defer s.readingLegacyCapture.Store(false)
+			rec, legacy = readLegacyCapture(s.legacyCaptureDir(), rec)
+		}()
+	}
 	bodyText := rec.ClientBody
 	if bodyText == "" && len(rec.Payload) > 0 {
 		bodyText = string(rec.Payload)
@@ -523,17 +544,16 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 			bodyText = logging.RedactText(bodyText)
 		}
 	}
-	download := queryBoolPtr(r, "download")
-	isDownload := download != nil && *download
 	if bodyText == "" {
 		if isDownload {
 			s.writeJSON(w, 404, map[string]any{"detail": "此请求无保存的客户端请求体"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{
-			"available": false,
-			"note":      "此请求未采集客户端原始请求。可在「设置 → 日志与调试」中开启「保存客户端原始请求」以采集后续请求。",
-		})
+		note := "此请求未采集客户端原始请求。可在「设置 → 日志与调试」中开启「保存客户端原始请求」以采集后续请求。"
+		if rec.ClientBodyBytes > 0 {
+			note = "此请求正文超过保留上限，或无法安全解析，未保存正文。"
+		}
+		s.writeJSON(w, 200, map[string]any{"available": false, "note": note})
 		return
 	}
 	headers := make([][2]string, 0, len(rec.ClientHeaders))
@@ -545,9 +565,8 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	if bodyBytes == 0 {
 		bodyBytes = len(bodyText)
 	}
-	preview := queryBoolPtr(r, "preview")
 	const previewLimit = 32 << 10
-	previewTruncated := !isDownload && preview != nil && *preview && len(bodyText) > previewLimit
+	previewTruncated := !isDownload && preview && len(bodyText) > previewLimit
 	if previewTruncated {
 		bodyText = truncateUTF8([]byte(bodyText), previewLimit)
 	}
@@ -573,9 +592,13 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	if json.Valid([]byte(bodyText)) {
 		parsedBody = json.RawMessage(bodyText)
 	}
+	note := "已保存客户端请求正文（鉴权凭据与敏感字段已脱敏）。"
+	if legacy {
+		note = "只读旧版请求副本（已脱敏并重新序列化，不是客户端原文）。"
+	}
 	s.writeJSON(w, 200, map[string]any{
 		"available": true,
-		"note":      "已保存客户端请求正文（鉴权凭据与敏感字段已脱敏）。",
+		"note":      note,
 		"payload": map[string]any{
 			"client_request":         clientReq,
 			"body":                   parsedBody,
