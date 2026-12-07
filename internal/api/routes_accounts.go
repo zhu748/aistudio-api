@@ -273,15 +273,14 @@ func presetResponse(p accounts.Preset) map[string]any {
 }
 
 func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest string) {
-	parts := strings.Split(rest, "/")
-	id := parts[0]
+	id, action, _ := strings.Cut(rest, "/")
+	if strings.Contains(action, "/") {
+		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+		return
+	}
 	if !accounts.IsValidAccountID(id) {
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid account id"})
 		return
-	}
-	action := ""
-	if len(parts) > 1 {
-		action = parts[1]
 	}
 	meta, ok := s.Store.Get(id)
 	if !ok {
@@ -329,13 +328,12 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 	case action == "detect-email" && r.Method == http.MethodPost:
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		cookies, err := s.Store.LoadCookies(id)
-		if err != nil || len(cookies) == 0 {
-			s.writeJSON(w, 400, map[string]any{"detail": "账号缺少有效 Cookie"})
+		before, cookies, ok := s.readProbeCredentials(w, id)
+		if !ok {
 			return
 		}
-		proxy := s.effectiveAccountProxy(meta)
-		email, err := accounts.ProbeAccountEmail(ctx, cookies, meta.AuthUser, proxy)
+		proxy := s.effectiveAccountProxy(before)
+		email, err := accounts.ProbeAccountEmail(ctx, cookies, before.AuthUser, proxy)
 		if err != nil {
 			s.writeJSON(w, 502, map[string]any{"detail": "探测邮箱失败: " + logging.RedactText(err.Error())})
 			return
@@ -344,8 +342,7 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 404, map[string]any{"detail": "未能探测到该账号邮箱"})
 			return
 		}
-		var saved bool
-		meta, saved = s.editAccount(w, id, func(m *accounts.Meta) { m.Email = &email })
+		meta, saved := s.commitAccountProbe(w, before, cookies, email, "", nil)
 		if !saved {
 			return
 		}
@@ -353,23 +350,18 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 	case action == "detect-tier" && r.Method == http.MethodPost:
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		cookies, err := s.Store.LoadCookies(id)
-		if err != nil || len(cookies) == 0 {
-			s.writeJSON(w, 400, map[string]any{"detail": "账号缺少有效 Cookie"})
+		before, cookies, ok := s.readProbeCredentials(w, id)
+		if !ok {
 			return
 		}
-		proxy := s.effectiveAccountProxy(meta)
-		tier, err := accounts.ProbeAccountTier(ctx, cookies, meta.AuthUser, proxy)
+		proxy := s.effectiveAccountProxy(before)
+		checkedAt := float64(time.Now().UnixMilli()) / 1000
+		tier, err := accounts.ProbeAccountTier(ctx, cookies, before.AuthUser, proxy)
 		if err != nil {
 			s.writeJSON(w, 502, map[string]any{"detail": "探测订阅等级失败: " + logging.RedactText(err.Error())})
 			return
 		}
-		now := float64(time.Now().Unix())
-		var saved bool
-		meta, saved = s.editAccount(w, id, func(m *accounts.Meta) {
-			m.Tier = tier
-			m.TierCheckedAt = &now
-		})
+		meta, saved := s.commitAccountProbe(w, before, cookies, "", tier, &checkedAt)
 		if !saved {
 			return
 		}
@@ -509,6 +501,32 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 	default:
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
 	}
+}
+
+func (s *Server) readProbeCredentials(w http.ResponseWriter, id string) (accounts.Meta, map[string]string, bool) {
+	meta, cookies, err := s.Store.LoadCredentials(id)
+	switch {
+	case errors.Is(err, accounts.ErrAccountNotFound):
+		s.writeJSON(w, 404, map[string]any{"detail": "账号不存在"})
+	case err != nil || len(cookies) == 0:
+		s.writeJSON(w, 400, map[string]any{"detail": "账号缺少有效 Cookie"})
+	default:
+		return meta, cookies, true
+	}
+	return accounts.Meta{}, nil, false
+}
+
+func (s *Server) commitAccountProbe(w http.ResponseWriter, before accounts.Meta, cookies map[string]string, email, tier string, checkedAt *float64) (accounts.Meta, bool) {
+	meta, err := s.Store.CommitAccountProbe(before, cookies, email, tier, checkedAt)
+	switch {
+	case errors.Is(err, accounts.ErrAccountNotFound):
+		s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
+	case errors.Is(err, accounts.ErrCookiesChanged), errors.Is(err, accounts.ErrAccountProbeStale):
+		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
+	case err != nil:
+		s.writeJSON(w, 500, map[string]any{"detail": "保存账号探测结果失败"})
+	}
+	return meta, err == nil
 }
 
 func (s *Server) editAccount(w http.ResponseWriter, id string, edit func(*accounts.Meta)) (accounts.Meta, bool) {

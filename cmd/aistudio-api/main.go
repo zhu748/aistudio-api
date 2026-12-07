@@ -199,9 +199,11 @@ func run(portOverride int) error {
 		}
 	}()
 	if signer.IsLocal() {
+		server.SetSignerStarting(true)
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
+			defer server.SetSignerStarting(false)
 			if err := waa.EnsureSignerReadyContext(ctx, signer.ServerURL(), session.ProxyResolved()); err != nil && ctx.Err() == nil {
 				logging.Warning("signer", "local signer unavailable: %v", err)
 			}

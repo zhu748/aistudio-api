@@ -109,6 +109,46 @@ func TestCountTokensUsesModelBodyLimitAndBudget(t *testing.T) {
 	}
 }
 
+func TestAccountMutationRequiresExactActionPath(t *testing.T) {
+	srv, _ := newTestServer(t, "admin-fixture")
+	if err := srv.Store.Create(accounts.Meta{ID: "fixture", Tier: "Free"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPut, "/api/accounts/fixture/tier/extra", strings.NewReader(`{"tier":"Ultra"}`))
+	r.Header.Set("Authorization", "Bearer admin-fixture")
+	srv.Handler().ServeHTTP(w, r)
+	meta, ok := srv.Store.Get("fixture")
+	if w.Code != http.StatusNotFound || !ok || meta.Tier != "Free" {
+		t.Fatalf("extra path segments reached an account mutation: %d %+v", w.Code, meta)
+	}
+}
+
+func TestLocalSignerWarmupIsVisibleAndDoesNotAdmitGeneration(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	srv.SetSignerStarting(true)
+	h := srv.Handler()
+	ready := httptest.NewRecorder()
+	h.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/api/ready", nil))
+	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), `"signer_starting":true`) {
+		t.Fatalf("readiness hid signer warmup: %d %s", ready.Code, ready.Body)
+	}
+	const body = `{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"test"}]}`
+	res := modelRequest(h, "/v1/chat/completions", strings.NewReader(body))
+	if res.Code != http.StatusServiceUnavailable || res.Header().Get("Retry-After") != "1" || !strings.Contains(res.Body.String(), "Local signer is starting") {
+		t.Fatalf("model did not receive retryable warmup status: %d %s", res.Code, res.Body)
+	}
+	items, total, err := srv.History.QueryPage(t.Context(), 1, 10, history.QueryFilters{})
+	if total != 0 || len(items) != 0 || err != nil {
+		t.Fatalf("warmup generated a request history row: %d %+v %v", total, items, err)
+	}
+	srv.SetSignerStarting(false)
+	res = modelRequest(h, "/v1/chat/completions", strings.NewReader(`{}`))
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("warmup flag did not clear: %d %s", res.Code, res.Body)
+	}
+}
+
 func TestStreamingTimeoutContract(t *testing.T) {
 	srv, _ := newTestServer(t, "")
 	// Both listeners are local fixtures. The upstream blocks until the
@@ -157,6 +197,9 @@ func TestStreamingTimeoutContract(t *testing.T) {
 		if w.Code != 200 || !strings.Contains(w.Body.String(), tt.want) || strings.Contains(w.Body.String(), tt.forbidden) {
 			t.Fatalf("%s late timeout: got %d %s", tt.path, w.Code, w.Body)
 		}
+		if strings.HasPrefix(tt.path, "/v1beta/") && (!strings.HasPrefix(w.Body.String(), "\n\n") || strings.Contains(w.Body.String(), ": keepalive")) {
+			t.Fatalf("Gemini SDK requires blank keepalive lines, got %q", w.Body.String())
+		}
 		if srv.Memory.Used() != 0 {
 			t.Fatalf("%s leaked %d reserved bytes", tt.path, srv.Memory.Used())
 		}
@@ -204,8 +247,8 @@ func TestResumeOverflowAndDeliveryReceipt(t *testing.T) {
 		t.Fatalf("expected replay of complete records only, got %d %q", w.Code, w.Body)
 	}
 	row, _ := srv.History.Get("req_fixture")
-	if row.Result != "error" || row.Error != "upstream closed" || row.DeliveryState != "delivered" {
-		t.Fatalf("delivery incorrectly modified the generation outcome: %+v", row)
+	if row.Result != "error" || row.Error != "upstream closed" || row.DeliveryState != "awaiting_delivery" {
+		t.Fatalf("a truncated replay incorrectly marked delivery: %+v", row)
 	}
 }
 

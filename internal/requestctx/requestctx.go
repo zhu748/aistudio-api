@@ -4,8 +4,13 @@ package requestctx
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
+
+	"aistudioapi/internal/logging"
 )
 
 type contextKey int
@@ -28,40 +33,62 @@ type AttemptInfo struct {
 	Error      string
 }
 
+// Event is one stage transition on the request timeline.
+type Event struct {
+	Stage     string `json:"stage"`
+	Message   string `json:"message"`
+	ElapsedMs int64  `json:"elapsed_ms"`
+	AccountID string `json:"account_id,omitempty"`
+}
+
 // TrackerSnapshot is an immutable snapshot of request execution telemetry.
 type TrackerSnapshot struct {
-	KeyID          string
-	Model          string
-	RequestedModel string
-	AccountID      string
-	AccountName    string
-	Proxy          string
-	Signer         string
-	FinishReason   string
-	Error          string
-	Stage          string
-	Usage          map[string]any
-	FirstByteMs    *float64
-	Attempts       []AttemptInfo
+	KeyID               string
+	Model               string
+	RequestedModel      string
+	AccountID           string
+	AccountName         string
+	Proxy               string
+	Signer              string
+	FinishReason        string
+	Error               string
+	ErrorCode           int
+	Stage               string
+	Usage               map[string]any
+	FirstByteMs         *float64
+	FirstThoughtMs      *float64
+	FirstContentMs      *float64
+	Attempts            []AttemptInfo
+	Events              []Event
+	RequestParameters   map[string]any
+	EffectiveParameters map[string]any
 }
 
 // Tracker collects live request execution metadata across layers.
 type Tracker struct {
-	mu             sync.Mutex
-	startedAt      time.Time
-	keyID          string
-	model          string
-	requestedModel string
-	accountID      string
-	accountName    string
-	proxy          string
-	signer         string
-	finishReason   string
-	errMsg         string
-	stage          string
-	usage          map[string]any
-	firstByteMs    *float64
-	attempts       []AttemptInfo
+	mu                  sync.Mutex
+	startedAt           time.Time
+	keyID               string
+	model               string
+	requestedModel      string
+	accountID           string
+	accountName         string
+	proxy               string
+	signer              string
+	finishReason        string
+	errMsg              string
+	errorCode           int
+	stage               string
+	usage               map[string]any
+	firstByteMs         *float64
+	firstThoughtMs      *float64
+	firstContentMs      *float64
+	attempts            []AttemptInfo
+	upstreamStart       time.Time
+	events              []Event
+	sealed              bool
+	requestParameters   map[string]any
+	effectiveParameters map[string]any
 }
 
 // NewTracker constructs a request telemetry tracker anchored to startedAt.
@@ -124,13 +151,87 @@ func (t *Tracker) SetSigner(signer string) {
 	t.mu.Unlock()
 }
 
-func (t *Tracker) SetStage(stage string) {
+// RecordEvent publishes a stage to the live tracker and the runtime log.
+func RecordEvent(ctx context.Context, stage, message string) {
+	recordEvent(ctx, stage, message, false)
+}
+
+// Finish seals the timeline against further events from a cancelled producer.
+func Finish(ctx context.Context, message string) {
+	recordEvent(ctx, "finished", message, true)
+}
+
+func recordEvent(ctx context.Context, stage, message string, seal bool) {
+	t := GetTracker(ctx)
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.stage = stage
+	if t.sealed {
+		t.mu.Unlock()
+		return
+	}
+	t.sealed = seal
+	if seal && !t.upstreamStart.IsZero() {
+		t.attempts[len(t.attempts)-1].ElapsedMs = time.Since(t.upstreamStart).Milliseconds()
+		t.upstreamStart = time.Time{}
+	}
+	event := t.appendEvent(stage, logging.RedactText(message))
+	model := t.model
 	t.mu.Unlock()
+	logEvent(ctx, model, event)
+}
+
+func (t *Tracker) appendEvent(stage, message string) Event {
+	t.stage = stage
+	event := Event{
+		Stage: stage, Message: message,
+		ElapsedMs: time.Since(t.startedAt).Milliseconds(), AccountID: t.accountID,
+	}
+	if len(t.events) < 100 {
+		t.events = append(t.events, event)
+	} else if t.sealed {
+		t.events[len(t.events)-1] = event
+	}
+	return event
+}
+
+func logEvent(ctx context.Context, model string, event Event) {
+	level := "INFO"
+	if event.Stage == "attempt_error" {
+		level = "WARNING"
+	}
+	logging.WithMeta(level, "requests", RequestID(ctx), model, event.AccountID, event.Stage, nil, "%s", event.Message)
+}
+
+// RecordOutput timestamps the first actual thinking and visible content separately.
+func RecordOutput(ctx context.Context, thinking, answering bool) {
+	t := GetTracker(ctx)
+	if t == nil || (!thinking && !answering) {
+		return
+	}
+	var events [2]Event
+	n := 0
+	t.mu.Lock()
+	if !t.sealed {
+		if thinking && t.firstThoughtMs == nil {
+			ms := float64(time.Since(t.startedAt).Microseconds()) / 1000
+			t.firstThoughtMs = &ms
+			events[n] = t.appendEvent("thinking", "首次收到思考输出")
+			n++
+		}
+		if answering && t.firstContentMs == nil {
+			ms := float64(time.Since(t.startedAt).Microseconds()) / 1000
+			t.firstContentMs = &ms
+			events[n] = t.appendEvent("answering", "首次收到回复内容")
+			n++
+		}
+	}
+	model := t.model
+	t.mu.Unlock()
+	for _, event := range events[:n] {
+		logEvent(ctx, model, event)
+	}
 }
 
 func (t *Tracker) SetUsage(usage map[string]any) {
@@ -164,6 +265,18 @@ func (t *Tracker) SetError(msg string) {
 	t.mu.Unlock()
 }
 
+// SetFailure captures the protocol status even after HTTP headers were sent.
+func (t *Tracker) SetFailure(status int, msg string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if !t.sealed {
+		t.errMsg, t.errorCode = msg, status
+	}
+	t.mu.Unlock()
+}
+
 func (t *Tracker) MarkFirstByte() {
 	if t == nil {
 		return
@@ -176,13 +289,71 @@ func (t *Tracker) MarkFirstByte() {
 	t.mu.Unlock()
 }
 
-func (t *Tracker) AddAttempt(a AttemptInfo) {
+// BeginUpstream publishes the active attempt before waiting on upstream.
+func BeginUpstream(ctx context.Context) {
+	t := GetTracker(ctx)
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.attempts = append(t.attempts, a)
+	if t.sealed {
+		t.mu.Unlock()
+		return
+	}
+	t.upstreamStart = time.Now()
+	t.attempts = append(t.attempts, AttemptInfo{AccountID: t.accountID, Proxy: t.proxy})
+	event := t.appendEvent("upstream", "向上游发送请求")
+	model := t.model
 	t.mu.Unlock()
+	logEvent(ctx, model, event)
+}
+
+// MarkUpstreamStatus records the actual upstream HTTP status as soon as headers arrive.
+func (t *Tracker) MarkUpstreamStatus(status int) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if !t.sealed && !t.upstreamStart.IsZero() {
+		t.attempts[len(t.attempts)-1].StatusCode = status
+	}
+	t.mu.Unlock()
+}
+
+// EndAttempt updates the in-flight entry, or records a preparation failure.
+func EndAttempt(ctx context.Context, elapsed time.Duration, errorCode int, message string) {
+	t := GetTracker(ctx)
+	if t == nil {
+		return
+	}
+	message = logging.RedactText(message)
+	t.mu.Lock()
+	if t.sealed {
+		t.mu.Unlock()
+		return
+	}
+	a := AttemptInfo{AccountID: t.accountID, Proxy: t.proxy, ElapsedMs: elapsed.Milliseconds(), ErrorCode: errorCode, Error: message}
+	if t.upstreamStart.IsZero() {
+		t.attempts = append(t.attempts, a)
+	} else {
+		i := len(t.attempts) - 1
+		a.StatusCode = t.attempts[i].StatusCode
+		t.attempts[i] = a
+		t.upstreamStart = time.Time{}
+	}
+	stage := "upstream_end"
+	text := fmt.Sprintf("上游尝试结束 · HTTP %d", a.StatusCode)
+	if a.StatusCode == 0 {
+		text = "尝试结束 · 未取得上游响应"
+	}
+	if errorCode != 0 {
+		stage = "attempt_error"
+		text += fmt.Sprintf(" · %d %s", errorCode, message)
+	}
+	event := t.appendEvent(stage, text)
+	model := t.model
+	t.mu.Unlock()
+	logEvent(ctx, model, event)
 }
 
 func (t *Tracker) KeyIDValue() string {
@@ -208,26 +379,39 @@ func (t *Tracker) Snapshot() TrackerSnapshot {
 			usageCopy[k] = v
 		}
 	}
-	var fbCopy *float64
-	if t.firstByteMs != nil {
-		v := *t.firstByteMs
-		fbCopy = &v
+	attempts := slices.Clone(t.attempts)
+	if !t.upstreamStart.IsZero() {
+		attempts[len(attempts)-1].ElapsedMs = time.Since(t.upstreamStart).Milliseconds()
 	}
 	return TrackerSnapshot{
-		KeyID:          t.keyID,
-		Model:          t.model,
-		RequestedModel: t.requestedModel,
-		AccountID:      t.accountID,
-		AccountName:    t.accountName,
-		Proxy:          t.proxy,
-		Signer:         t.signer,
-		FinishReason:   t.finishReason,
-		Error:          t.errMsg,
-		Stage:          t.stage,
-		Usage:          usageCopy,
-		FirstByteMs:    fbCopy,
-		Attempts:       append([]AttemptInfo(nil), t.attempts...),
+		KeyID:               t.keyID,
+		Model:               t.model,
+		RequestedModel:      t.requestedModel,
+		AccountID:           t.accountID,
+		AccountName:         t.accountName,
+		Proxy:               t.proxy,
+		Signer:              t.signer,
+		FinishReason:        t.finishReason,
+		Error:               t.errMsg,
+		ErrorCode:           t.errorCode,
+		Stage:               t.stage,
+		Usage:               usageCopy,
+		FirstByteMs:         copyTiming(t.firstByteMs),
+		FirstThoughtMs:      copyTiming(t.firstThoughtMs),
+		FirstContentMs:      copyTiming(t.firstContentMs),
+		Attempts:            attempts,
+		Events:              slices.Clone(t.events),
+		RequestParameters:   maps.Clone(t.requestParameters),
+		EffectiveParameters: maps.Clone(t.effectiveParameters),
 	}
+}
+
+func copyTiming(ms *float64) *float64 {
+	if ms == nil {
+		return nil
+	}
+	value := *ms
+	return &value
 }
 
 // WithTracker attaches a request telemetry tracker to ctx.

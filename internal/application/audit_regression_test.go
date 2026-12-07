@@ -145,7 +145,7 @@ func toMapSlice(t *testing.T, v any) []map[string]any {
 	}
 }
 
-func TestClaudeResponseCoalescesAdjacentThinkingAndTextBlocks(t *testing.T) {
+func TestClaudeKeepsSignedThinkingSeparateAndCoalescesUnsignedBlocks(t *testing.T) {
 	sig := base64.StdEncoding.EncodeToString([]byte("thought-sig-1"))
 	geminiResp := map[string]any{
 		"candidates": []any{
@@ -153,8 +153,11 @@ func TestClaudeResponseCoalescesAdjacentThinkingAndTextBlocks(t *testing.T) {
 				"content": map[string]any{
 					"role": "model",
 					"parts": []any{
-						map[string]any{"thought": true, "text": "step 1. "},
+						map[string]any{"thought": true, "text": "step 1"},
+						map[string]any{"thought": true, "text": ". "},
 						map[string]any{"thought": true, "text": "step 2.", "thoughtSignature": sig},
+						map[string]any{"thoughtSignature": sig},
+						map[string]any{"thought": true, "text": "step 3."},
 						map[string]any{"text": "Hello "},
 						map[string]any{"text": "world!"},
 					},
@@ -165,17 +168,38 @@ func TestClaudeResponseCoalescesAdjacentThinkingAndTextBlocks(t *testing.T) {
 	}
 	cl := ClaudeResponse(geminiResp, "claude-3-7-sonnet")
 	blocks := toMapSlice(t, cl["content"])
-	if len(blocks) != 2 {
-		t.Fatalf("expected 2 coalesced blocks [thinking, text], got %d: %#v", len(blocks), blocks)
+	if len(blocks) != 4 {
+		t.Fatalf("expected three thinking blocks and one text block, got %#v", blocks)
 	}
-	if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "step 1. step 2." {
+	if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "step 1. " || blocks[0]["signature"] != "" {
 		t.Fatalf("unexpected thinking block: %#v", blocks[0])
 	}
-	if blocks[0]["signature"] == nil || blocks[0]["signature"] == "" {
-		t.Fatalf("expected coalesced thinking block to preserve signature, got %#v", blocks[0])
+	if blocks[1]["thinking"] != "step 2." || decodeSignatureEnvelope(pickString(blocks[1], "signature")) != sig ||
+		blocks[2]["thinking"] != "step 3." || blocks[2]["signature"] != "" {
+		t.Fatalf("thinking signature crossed a part boundary: %#v", blocks)
 	}
-	if blocks[1]["type"] != "text" || blocks[1]["text"] != "Hello world!" {
-		t.Fatalf("unexpected text block: %#v", blocks[1])
+	if blocks[3]["type"] != "text" || blocks[3]["text"] != "Hello world!" {
+		t.Fatalf("unexpected text block: %#v", blocks[3])
+	}
+	frames := make(chan map[string]any, 1)
+	frames <- geminiResp
+	close(frames)
+	var streamed []string
+	for event := range ClaudeStream(frames, "claude-3-7-sonnet") {
+		switch event.Event {
+		case "content_block_start":
+			streamed = append(streamed, "")
+		case "content_block_delta":
+			idx, _ := asInt(event.Data["index"])
+			delta := pickMap(event.Data, "delta")
+			streamed[idx] += pickString(delta, "thinking", "text")
+			if signature := pickString(delta, "signature"); signature != "" {
+				streamed[idx] += "|" + decodeSignatureEnvelope(signature)
+			}
+		}
+	}
+	if len(streamed) != 4 || streamed[0] != "step 1. " || streamed[1] != "step 2.|"+sig || streamed[2] != "step 3." || streamed[3] != "Hello world!" {
+		t.Fatalf("unexpected streamed blocks: %q", streamed)
 	}
 }
 

@@ -216,6 +216,8 @@ type RequestOptions struct {
 	Proxy    string
 	MaxBytes int64
 	Timeout  time.Duration
+	// OnResponseStatus observes buffered response headers before reading the body.
+	OnResponseStatus func(int)
 }
 
 // Do performs a buffered upstream request.
@@ -238,6 +240,9 @@ func (m *Manager) Do(ctx context.Context, opts RequestOptions) (*Response, error
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if opts.OnResponseStatus != nil {
+		opts.OnResponseStatus(resp.StatusCode)
+	}
 	limit := opts.MaxBytes
 	if limit <= 0 {
 		limit = maxNonstreamBodyBytes
@@ -380,13 +385,14 @@ type preflightCacheEntry struct {
 const maxPreflightCacheEntries = 256
 
 var (
-	preflightMu    sync.Mutex
-	preflightCache = map[string]preflightCacheEntry{}
+	preflightMu      sync.Mutex
+	preflightCache   = map[string]preflightCacheEntry{}
+	preflightPending = map[string]chan struct{}{}
 )
 
 func (m *Manager) preflight(ctx context.Context, client *http.Client, targetURL, proxy string, headers map[string]string) error {
 	parsed, err := url.Parse(targetURL)
-	if err != nil || !strings.HasSuffix(parsed.Host, ".clients6.google.com") {
+	if err != nil || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".clients6.google.com") {
 		return nil
 	}
 	origin := headers["Origin"]
@@ -404,12 +410,34 @@ func (m *Manager) preflight(ctx context.Context, client *http.Client, targetURL,
 	sort.Strings(names)
 	acr := strings.Join(names, ",")
 	key := strings.TrimSpace(proxy) + "\x00" + targetURL + "\x00" + origin + "\x00" + acr
-	preflightMu.Lock()
-	if entry, ok := preflightCache[key]; ok && time.Now().Before(entry.expires) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		preflightMu.Lock()
+		if entry, ok := preflightCache[key]; ok && time.Now().Before(entry.expires) {
+			preflightMu.Unlock()
+			return nil
+		}
+		if pending := preflightPending[key]; pending != nil {
+			preflightMu.Unlock()
+			select {
+			case <-pending:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		preflightPending[key] = make(chan struct{})
 		preflightMu.Unlock()
-		return nil
+		break
 	}
-	preflightMu.Unlock()
+	defer func() {
+		preflightMu.Lock()
+		close(preflightPending[key])
+		delete(preflightPending, key)
+		preflightMu.Unlock()
+	}()
 
 	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -433,15 +461,18 @@ func (m *Manager) preflight(ctx context.Context, client *http.Client, targetURL,
 	ttl := 5 * time.Second
 	if err == nil {
 		if resp.StatusCode/100 == 2 {
-			if maxAge, err := time.ParseDuration(resp.Header.Get("Access-Control-Max-Age") + "s"); err == nil && maxAge > 0 {
-				ttl = maxAge
-				if ttl > 24*time.Hour {
-					ttl = 24 * time.Hour
-				}
+			if maxAge, err := time.ParseDuration(resp.Header.Get("Access-Control-Max-Age") + "s"); err == nil {
+				ttl = max(0, min(maxAge, 24*time.Hour))
 			}
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ttl == 0 {
+		return nil
 	}
 	now := time.Now()
 	preflightMu.Lock()

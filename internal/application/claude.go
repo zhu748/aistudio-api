@@ -311,7 +311,7 @@ func claudeBlockSignature(block map[string]any) string {
 				return sig
 			}
 			if google := pickMap(m, "google"); google != nil {
-				if sig := pickString(google, "thought_signature"); sig != "" {
+				if sig := pickString(google, "thought_signature", "thoughtSignature"); sig != "" {
 					return sig
 				}
 			}
@@ -487,14 +487,23 @@ func claudeErrorType(status int) string {
 
 // ClaudeResponse builds an Anthropic message response.
 func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
+	return ClaudeResponseWithContext(context.Background(), gemini, requestedModel, stopSequences...)
+}
+
+func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
+	trace := traceFromContext(ctx)
+	if trace != nil {
+		defer trace.EmitInboundLog()
+	}
 	candidates, _ := gemini["candidates"].([]any)
 	var blocks []any
-	stopReason := "end_turn"
+	rawFinish := "STOP"
 	var stopSequence any
 	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
 	hasToolUse := false
 	var blockType, signature string
 	var fragments []string
+	stops := NewStopSequenceBuffer(stopSequences)
 	flushText := func() {
 		if blockType == "" {
 			return
@@ -508,7 +517,7 @@ func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences 
 		fragments = fragments[:0]
 	}
 	appendText := func(kind, text, sig string) {
-		if blockType != kind {
+		if blockType != kind || (kind == "thinking" && (signature != "" || sig != "")) {
 			flushText()
 			blockType = kind
 		}
@@ -519,24 +528,43 @@ func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences 
 			signature = sig
 		}
 	}
+	flushPending := func() {
+		if text := stops.Flush(); text != "" {
+			appendText("text", text, "")
+		}
+	}
 	if len(candidates) > 0 {
 		cm := asMap(candidates[0])
+		rawFinish = pickString(cm, "finishReason")
 		contentMap := pickMap(cm, "content")
 		for _, p := range pickList(contentMap, "parts") {
+			if stops.Matched() {
+				break
+			}
 			pm := asMap(p)
 			if pm == nil {
 				continue
 			}
 			if thought, _ := pm["thought"].(bool); thought {
-				sig := ""
-				if s, ok := pm["thoughtSignature"].(string); ok {
-					sig = encodeSignatureEnvelope(s)
+				text, sig := pickString(pm, "text"), ownedThoughtSignature(pm)
+				if sig == "" {
+					recordCompatSignatureDrop(trace, pm, "unrepresentable_thought_signature")
+				} else if trace != nil {
+					trace.RecordClientOutSig("thought", "thinking.signature", sig, "", "")
 				}
-				appendText("thinking", pickString(pm, "text"), sig)
+				if text != "" || sig != "" {
+					flushPending()
+					appendText("thinking", text, encodeSignatureEnvelope(sig))
+				}
 				continue
 			}
 			if call := pickMap(pm, "functionCall"); call != nil {
+				flushPending()
 				flushText()
+				if !upstreamStoppedNormally(rawFinish) {
+					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
+					continue
+				}
 				hasToolUse = true
 				args := call["args"]
 				if args == nil {
@@ -551,49 +579,38 @@ func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences 
 				}
 				if sig := pickString(pm, "thoughtSignature"); sig != "" {
 					block["thoughtSignature"] = sig
+					if trace != nil {
+						trace.RecordClientOutSig("function_call", "tool_use.thoughtSignature", sig, id, pickString(call, "name"))
+					}
 				}
 				blocks = append(blocks, block)
 				continue
 			}
+			recordCompatSignatureDrop(trace, pm, "unsupported_claude_signature_carrier")
 			if md := inlineDataMarkdown(pm); md != "" {
+				flushPending()
 				appendText("text", md, "")
 				continue
 			}
-			if s, ok := pm["text"].(string); ok {
-				appendText("text", s, "")
-			}
-		}
-		stopReason = claudeStopReason(pickString(cm, "finishReason"), hasToolUse)
-	}
-	flushText()
-	if len(stopSequences) > 0 && len(blocks) > 0 {
-		stopBuf := NewStopSequenceBuffer(stopSequences)
-		filtered := make([]any, 0, len(blocks))
-		for _, b := range blocks {
-			bm, _ := b.(map[string]any)
-			if bm == nil {
-				continue
-			}
-			if bm["type"] == "text" {
-				text, _ := bm["text"].(string)
-				trimmed := stopBuf.Feed(text, true)
-				if stopBuf.Matched() {
-					if trimmed != "" || len(filtered) == 0 {
-						bm["text"] = trimmed
-						filtered = append(filtered, bm)
-					}
-					stopReason = "stop_sequence"
-					stopSequence = stopBuf.Hit()
-					break
+			if s := pickString(pm, "text"); s != "" {
+				if text := stops.Feed(s, false); text != "" {
+					appendText("text", text, "")
 				}
-				bm["text"] = trimmed
 			}
-			filtered = append(filtered, bm)
 		}
-		blocks = filtered
+	}
+	flushPending()
+	flushText()
+	stopReason := claudeStopReason(rawFinish, hasToolUse)
+	if stops.Matched() && upstreamStoppedNormally(rawFinish) {
+		stopReason = "stop_sequence"
+		stopSequence = stops.Hit()
 	}
 	if len(blocks) == 0 {
-		blocks = []any{map[string]any{"type": "text", "text": ""}}
+		blocks = []any{}
+		if upstreamStoppedNormally(rawFinish) {
+			blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+		}
 	}
 	if um := pickMap(gemini, "usageMetadata"); um != nil {
 		usage = claudeUsageFromGemini(um)
@@ -620,9 +637,6 @@ func claudeStopReason(raw string, hasToolUse bool) string {
 		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
 		return "refusal"
 	default:
-		if hasToolUse {
-			return "tool_use"
-		}
 		return "max_tokens"
 	}
 }
@@ -663,6 +677,10 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 	out := make(chan StreamEvent, 1)
 	go func() {
 		defer close(out)
+		trace := traceFromContext(ctx)
+		if trace != nil {
+			defer trace.EmitInboundLog()
+		}
 		id := "msg_" + randomHex(12)
 		if !emitStreamEvent(ctx, out, StreamEvent{Event: "message_start", Data: map[string]any{
 			"type": "message_start",
@@ -679,6 +697,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		}
 		blockIndex := 0
 		openBlock := ""
+		thinkingSigned := false
 		usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
 		rawFinish := "STOP"
 		hasToolUse := false
@@ -690,6 +709,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 				}
 				blockIndex++
 				openBlock = ""
+				thinkingSigned = false
 			}
 			return true
 		}
@@ -714,8 +734,11 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 				"delta": map[string]any{"type": "text_delta", "text": textOut},
 			}})
 		}
-		for frame := range streamFrames(ctx, frames) {
+		for frame := range confirmedStreamFrames(ctx, frames) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
+				if frame[streamInterrupted] != true && (!emitText(stopBuf.Flush()) || !closeBlock()) {
+					return
+				}
 				code, _ := asInt(errMap["code"])
 				emitStreamEvent(ctx, out, StreamEvent{Event: "error", Data: map[string]any{
 					"type": "error", "error": map[string]any{
@@ -727,9 +750,6 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 			}
 			if um := pickMap(frame, "usageMetadata"); um != nil {
 				usage = claudeUsageFromGemini(um)
-			}
-			if stopBuf.Matched() {
-				continue
 			}
 			candidates, _ := frame["candidates"].([]any)
 			for _, c := range candidates {
@@ -747,10 +767,17 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						continue
 					}
 					if thought, _ := pm["thought"].(bool); thought {
+						text, sig := pickString(pm, "text"), ownedThoughtSignature(pm)
+						if sig == "" {
+							recordCompatSignatureDrop(trace, pm, "unrepresentable_thought_signature")
+						}
+						if text == "" && sig == "" {
+							continue
+						}
 						if !emitText(stopBuf.Flush()) {
 							return
 						}
-						if openBlock != "thinking" {
+						if openBlock != "thinking" || thinkingSigned || sig != "" {
 							if !closeBlock() {
 								return
 							}
@@ -762,20 +789,24 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 							}
 							openBlock = "thinking"
 						}
-						if s := pickString(pm, "text"); s != "" {
+						if text != "" {
 							if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_delta", Data: map[string]any{
 								"type": "content_block_delta", "index": blockIndex,
-								"delta": map[string]any{"type": "thinking_delta", "thinking": s},
+								"delta": map[string]any{"type": "thinking_delta", "thinking": text},
 							}}) {
 								return
 							}
 						}
-						if sig := pickString(pm, "thoughtSignature"); sig != "" {
+						if sig != "" {
+							thinkingSigned = true
 							if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_delta", Data: map[string]any{
 								"type": "content_block_delta", "index": blockIndex,
 								"delta": map[string]any{"type": "signature_delta", "signature": encodeSignatureEnvelope(sig)},
 							}}) {
 								return
+							}
+							if trace != nil {
+								trace.RecordClientOutSig("thought", "signature_delta.signature", sig, "", "")
 							}
 						}
 						continue
@@ -809,22 +840,19 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_stop", Data: map[string]any{"type": "content_block_stop", "index": blockIndex}}) {
 							return
 						}
+						if trace != nil {
+							trace.RecordClientOutSig("function_call", "tool_use.thoughtSignature", pickString(toolBlock, "thoughtSignature"), callID, pickString(call, "name"))
+						}
 						blockIndex++
 						continue
 					}
-					textOut := ""
+					recordCompatSignatureDrop(trace, pm, "unsupported_claude_signature_carrier")
 					if md := inlineDataMarkdown(pm); md != "" {
-						textOut = md
-					} else if s, ok := pm["text"].(string); ok && s != "" {
-						textOut = s
-					}
-					if textOut != "" {
-						if stopBuf.Active() {
-							textOut = stopBuf.Feed(textOut, false)
-						}
-						if !emitText(textOut) {
+						if !emitText(stopBuf.Flush()) || !emitText(md) {
 							return
 						}
+					} else if text := pickString(pm, "text"); text != "" && !emitText(stopBuf.Feed(text, false)) {
+						return
 					}
 				}
 			}
@@ -835,7 +863,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		if !emitText(stopBuf.Flush()) || !closeBlock() {
 			return
 		}
-		if blockIndex == 0 {
+		if blockIndex == 0 && upstreamStoppedNormally(rawFinish) {
 			if !emitStreamEvent(ctx, out, StreamEvent{Event: "content_block_start", Data: map[string]any{
 				"type": "content_block_start", "index": 0,
 				"content_block": map[string]any{"type": "text", "text": ""},
@@ -850,7 +878,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		}
 		stopReason := claudeStopReason(rawFinish, hasToolUse)
 		var stopSeqVal any
-		if stopBuf.Matched() {
+		if stopBuf.Matched() && upstreamStoppedNormally(rawFinish) {
 			stopReason = "stop_sequence"
 			stopSeqVal = stopBuf.Hit()
 		}

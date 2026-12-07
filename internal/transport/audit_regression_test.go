@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -83,5 +84,68 @@ func TestPreflightCacheEvictsOldestAtCapacity(t *testing.T) {
 	}
 	if _, ok := preflightCache["k-0"]; ok {
 		t.Fatalf("expected earliest-expiring entry k-0 to be evicted")
+	}
+}
+
+func TestPreflightCancelledLeaderDoesNotPoisonOtherRequests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	entered, permitResponse := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		select {
+		case <-permitResponse:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: 204,
+			Header:     http.Header{"Access-Control-Max-Age": []string{"600"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})}
+	mgr := NewManager()
+	target := "https://fixture.clients6.google.com/" + fmt.Sprint(time.Now().UnixNano())
+	leaderCtx, stopLeader := context.WithCancel(ctx)
+	defer stopLeader()
+	leader := make(chan error, 1)
+	go func() { leader <- mgr.preflight(leaderCtx, client, target, "", nil) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("preflight leader did not start")
+	}
+	const subscribers = 12
+	results := make(chan error, subscribers)
+	for range subscribers {
+		go func() { results <- mgr.preflight(ctx, client, target, "", nil) }()
+	}
+	stopLeader()
+	select {
+	case err := <-leader:
+		if err != context.Canceled {
+			t.Fatalf("cancelled preflight leader: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("cancelled leader did not stop")
+	}
+	close(permitResponse)
+	for range subscribers {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("preflight subscribers did not complete")
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected one cancelled call and one successful call, got %d calls", calls.Load())
 	}
 }

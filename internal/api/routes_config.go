@@ -50,8 +50,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	snapshot := config.Read()
-	yamlText := snapshot.Raw
-	if !s.isAdminPasswordSession(r) {
+	yamlText, revision := snapshot.Raw, snapshot.Revision
+	if s.isAdminPasswordSession(r) {
+		yamlText, revision = snapshot.EditorYAML()
+	} else {
 		out, _ := yaml.Marshal(maskConfig(snapshot.Document))
 		yamlText = string(out)
 	}
@@ -70,7 +72,7 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		"auth_enabled":           s.authConfigured(s.configuredKeys(snapshot)),
 		"web_password_set":       strings.TrimSpace(s.Settings.WebPassword) != "",
 		"yaml_content":           yamlText,
-		"yaml_revision":          snapshot.Revision,
+		"yaml_revision":          revision,
 		"log_level":              loggingSettings.Level,
 		"dump_requests":          loggingSettings.DumpRequests,
 		"debug_env_active":       config.DebugEnabled(),
@@ -283,17 +285,13 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "disconnect_grace_seconds must be 0-120"})
 		return
 	}
-	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
-		network, _ := doc["network"].(map[string]any)
-		if network == nil {
-			network = map[string]any{}
-		}
-		network["disconnect_grace_seconds"] = *body.DisconnectGraceSeconds
-		doc["network"] = network
-		return nil
-	})
+	saved, err := config.EditNetwork(body.BaseRevision, map[string]any{"disconnect_grace_seconds": *body.DisconnectGraceSeconds})
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "服务器配置已变化，未写入；请先复制草稿并载入最新配置"})
+		return
+	}
+	if errors.Is(err, config.ErrNetworkEditUnsupported) {
+		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
 		return
 	}
 	if err != nil {
@@ -412,30 +410,21 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, resp)
 }
 
-var thinkingLevelCodeToName = map[int]string{
-	1: "LOW",
-	2: "MEDIUM",
-	3: "HIGH",
-	4: "MINIMAL",
-	5: "VERY_HIGH",
-	6: "EXTRA_HIGH",
-}
-
 func thinkingLevelName(v any) string {
 	switch x := v.(type) {
 	case int:
-		return thinkingLevelCodeToName[x]
+		return wire.ThinkingLevel(x).Name()
 	case int64:
-		return thinkingLevelCodeToName[int(x)]
+		return wire.ThinkingLevel(x).Name()
 	case float64:
-		return thinkingLevelCodeToName[int(x)]
+		return wire.ThinkingLevel(x).Name()
 	case string:
 		upper := strings.ToUpper(strings.TrimSpace(x))
 		if upper == "" || upper == "NONE" || upper == "OFF" || upper == "DISABLED" {
 			return ""
 		}
 		if n, err := strconv.Atoi(upper); err == nil {
-			return thinkingLevelCodeToName[n]
+			return wire.ThinkingLevel(n).Name()
 		}
 		switch upper {
 		case "LOW", "MEDIUM", "HIGH", "MINIMAL", "VERY_HIGH", "EXTRA_HIGH":
@@ -806,19 +795,15 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	}
 	s.configApplyMu.Lock()
 	defer s.configApplyMu.Unlock()
-	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
-		network, _ := doc["network"].(map[string]any)
-		if network == nil {
-			network = map[string]any{}
-		}
-		network["keepalive_url"] = body.URL
-		network["keepalive_interval"] = body.Interval
-		network["keepalive_allow_private"] = body.AllowPrivate
-		doc["network"] = network
-		return nil
+	saved, err := config.EditNetwork(body.BaseRevision, map[string]any{
+		"keepalive_url": body.URL, "keepalive_interval": body.Interval, "keepalive_allow_private": body.AllowPrivate,
 	})
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "保活配置已变化，未写入；请先读取最新保活配置"})
+		return
+	}
+	if errors.Is(err, config.ErrNetworkEditUnsupported) {
+		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
 		return
 	}
 	if err != nil {
@@ -1029,15 +1014,11 @@ func (s *Server) handleProxiesGlobal(w http.ResponseWriter, r *http.Request) {
 	}
 	s.configApplyMu.Lock()
 	defer s.configApplyMu.Unlock()
-	err := config.Update(func(doc map[string]any) error {
-		network, _ := doc["network"].(map[string]any)
-		if network == nil {
-			network = map[string]any{}
-		}
-		network["proxy_url"] = proxy
-		doc["network"] = network
-		return nil
-	})
+	_, err := config.EditNetwork(nil, map[string]any{"proxy_url": proxy})
+	if errors.Is(err, config.ErrNetworkEditUnsupported) {
+		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
+		return
+	}
 	if err != nil {
 		s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败"})
 		return

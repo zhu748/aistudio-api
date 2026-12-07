@@ -245,6 +245,26 @@ const (
 	ThinkingExtraHigh ThinkingLevel = 6
 )
 
+// Name returns the API spelling of a known thinking level.
+func (level ThinkingLevel) Name() string {
+	switch level {
+	case ThinkingLow:
+		return "LOW"
+	case ThinkingMedium:
+		return "MEDIUM"
+	case ThinkingHigh:
+		return "HIGH"
+	case ThinkingMinimal:
+		return "MINIMAL"
+	case ThinkingVeryHigh:
+		return "VERY_HIGH"
+	case ThinkingExtraHigh:
+		return "EXTRA_HIGH"
+	default:
+		return ""
+	}
+}
+
 // ThinkingConfig is the typed thinking config.
 type ThinkingConfig struct {
 	Level  *ThinkingLevel

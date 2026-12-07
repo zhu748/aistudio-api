@@ -81,6 +81,19 @@ type Meta struct {
 	VerificationRequired bool     `json:"verification_required"`
 }
 
+// DisplayName identifies an account by email when available.
+func (m Meta) DisplayName() string {
+	if m.Email != nil {
+		if email := strings.TrimSpace(*m.Email); email != "" {
+			return email
+		}
+	}
+	if name := strings.TrimSpace(m.Name); name != "" {
+		return name
+	}
+	return m.ID
+}
+
 // Preset is an account scheduling preset.
 type Preset struct {
 	ID           string   `json:"id"`
@@ -112,6 +125,7 @@ var (
 	ErrAccountNotFound    = errors.New("账号不存在")
 	ErrAccountUnavailable = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
 	ErrCookiesChanged     = errors.New("账号 Cookie 已变化，请重试")
+	ErrAccountProbeStale  = errors.New("探测期间账号已更新，请重新探测")
 	ErrCookieGroupChanged = errors.New("分组账号列表已变化，请刷新后重试")
 )
 
@@ -482,6 +496,10 @@ func (s *Store) Create(meta Meta, cookies map[string]string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.createLocked(meta, cookies)
+}
+
+func (s *Store) createLocked(meta Meta, cookies map[string]string) error {
 	if _, exists := s.accounts[meta.ID]; exists {
 		return fmt.Errorf("账号已存在")
 	}
@@ -704,6 +722,85 @@ func (s *Store) LoadCookies(id string) (map[string]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.loadCookiesLocked(id)
+}
+
+// LoadCredentials returns matching metadata and cookies for a network operation.
+func (s *Store) LoadCredentials(id string) (Meta, map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	meta := s.accounts[id]
+	if meta == nil {
+		return Meta{}, nil, ErrAccountNotFound
+	}
+	cookies, err := s.loadCookiesLocked(id)
+	return cloneMeta(meta), cookies, err
+}
+
+func (s *Store) matchProbeAccountLocked(before Meta, cookies map[string]string) (*Meta, error) {
+	current := s.accounts[before.ID]
+	if current == nil {
+		return nil, ErrAccountNotFound
+	}
+	if current.AuthUser != before.AuthUser || current.CreatedAt != before.CreatedAt {
+		return nil, ErrAccountProbeStale
+	}
+	loaded, err := s.loadCookiesLocked(before.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !maps.Equal(cookies, loaded) {
+		return nil, ErrCookiesChanged
+	}
+	return current, nil
+}
+
+// CommitAccountProbe merges an email or tier probe into the current account
+// after checking that its identity and credentials still match the probe.
+func (s *Store) CommitAccountProbe(before Meta, cookies map[string]string, email, tier string, checkedAt *float64) (Meta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := s.matchProbeAccountLocked(before, cookies)
+	if err != nil {
+		return Meta{}, err
+	}
+	if tier != "" && ((current.Tier != before.Tier && current.Tier != tier) ||
+		(checkedAt != nil && current.TierCheckedAt != nil && *current.TierCheckedAt > *checkedAt)) {
+		return Meta{}, ErrAccountProbeStale
+	}
+	if email != "" && current.Email != nil && *current.Email != email && (before.Email == nil || *current.Email != *before.Email) {
+		return Meta{}, ErrAccountProbeStale
+	}
+	next := cloneMeta(current)
+	if email != "" {
+		next.Email = &email
+	}
+	if tier != "" {
+		next.Tier = tier
+		if checkedAt != nil {
+			next.TierCheckedAt = cloneFloatPtr(checkedAt)
+		}
+	}
+	if err := s.saveMetaLocked(next, current); err != nil {
+		return Meta{}, err
+	}
+	return cloneMeta(&next), nil
+}
+
+// createProbedSubAccount refuses discoveries from credentials since replaced
+// or removed and copies the parent's current scheduling options.
+func (s *Store) createProbedSubAccount(before Meta, cookies map[string]string, sub Meta) error {
+	if !IsValidAccountID(sub.ID) {
+		return fmt.Errorf("invalid account id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := s.matchProbeAccountLocked(before, cookies)
+	if err != nil {
+		return err
+	}
+	sub.Group = current.Group
+	sub.ProxyURL = cloneStringPtr(current.ProxyURL)
+	return s.createLocked(sub, cookies)
 }
 
 // UpdateAccountCookies rotates cookies for an account and its siblings.

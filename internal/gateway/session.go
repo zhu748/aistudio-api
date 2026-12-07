@@ -91,6 +91,10 @@ func loadAccountContext(authFile string, meta *accounts.Meta) (SessionContext, e
 			return SessionContext{}, err
 		}
 	}
+	return buildAccountContext(authFile, meta, cookies), nil
+}
+
+func buildAccountContext(authFile string, meta *accounts.Meta, cookies map[string]string) SessionContext {
 	authUser := "0"
 	tier := "Free"
 	proxy := ""
@@ -106,7 +110,7 @@ func loadAccountContext(authFile string, meta *accounts.Meta) (SessionContext, e
 	return SessionContext{
 		AuthUser: authUser, AuthFile: authFile, Tier: transport.NormalizeBenefitTier(tier),
 		Cookies: cookies, ProxyURL: proxy, CreatedAt: time.Now(),
-	}, nil
+	}
 }
 
 // AccountContext captures credentials and the effective proxy for one account.
@@ -116,6 +120,15 @@ func (s *Session) AccountContext(authFile string, meta *accounts.Meta) (SessionC
 		c.ProxyURL = s.GlobalProxy()
 	}
 	return c, err
+}
+
+// AccountSnapshot uses matching metadata and cookies read by the account store.
+func (s *Session) AccountSnapshot(authFile string, meta accounts.Meta, cookies map[string]string) SessionContext {
+	c := buildAccountContext(authFile, &meta, cookies)
+	if c.ProxyURL == "" {
+		c.ProxyURL = s.GlobalProxy()
+	}
+	return c
 }
 
 // TransitionToAccount loads credentials from an auth file.

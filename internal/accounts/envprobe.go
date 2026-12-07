@@ -188,11 +188,7 @@ func ProbeEnvSubAccounts(ctx context.Context, store *Store, accountIDs []string,
 		if ctx.Err() != nil {
 			break
 		}
-		meta, ok := store.Get(accountID)
-		if !ok {
-			continue
-		}
-		cookies, err := store.LoadCookies(accountID)
+		meta, cookies, err := store.LoadCredentials(accountID)
 		if err != nil || len(cookies) == 0 {
 			continue
 		}
@@ -216,17 +212,12 @@ func ProbeEnvSubAccounts(ctx context.Context, store *Store, accountIDs []string,
 		for _, sub := range probed {
 			if sub.AuthUser == ownAuthUser {
 				// Current account is already injected: backfill email and tier only.
-				if sub.Email != "" || (sub.Tier != "" && sub.Tier != "Free") {
-					if fresh, ok := store.Get(accountID); ok {
-						if sub.Email != "" {
-							email := sub.Email
-							fresh.Email = &email
-						}
-						if sub.Tier != "" && sub.Tier != "Free" {
-							fresh.Tier = sub.Tier
-						}
-						_ = store.Update(fresh)
-					}
+				tier := sub.Tier
+				if tier == "Free" {
+					tier = ""
+				}
+				if sub.Email != "" || tier != "" {
+					_, _ = store.CommitAccountProbe(meta, cookies, sub.Email, tier, nil)
 				}
 				continue
 			}
@@ -253,16 +244,12 @@ func ProbeEnvSubAccounts(ctx context.Context, store *Store, accountIDs []string,
 			email := sub.Email
 			subMeta := Meta{
 				ID: subID, Name: name, Tier: sub.Tier, AuthUser: sub.AuthUser,
-				Enabled: true, Group: meta.Group,
+				Enabled: true,
 			}
 			if email != "" {
 				subMeta.Email = &email
 			}
-			if accountProxy != "" {
-				proxyCopy := accountProxy
-				subMeta.ProxyURL = &proxyCopy
-			}
-			if err := store.Create(subMeta, cookies); err == nil {
+			if err := store.createProbedSubAccount(meta, cookies, subMeta); err == nil {
 				imported++
 			}
 		}

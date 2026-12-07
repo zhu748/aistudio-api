@@ -7,6 +7,51 @@ import (
 	"testing"
 )
 
+func TestAccountProbeKeepsCurrentEditsAndRejectsStaleCredentials(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(Meta{ID: "parent", Name: "account", Enabled: true}, map[string]string{"SAPISID": "first"}); err != nil {
+		t.Fatal(err)
+	}
+	before, cookies, err := store.LoadCredentials("parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Edit("parent", func(m *Meta) {
+		m.Notes = "current note"
+		m.Group = "current group"
+		m.Tier = "Ultra"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitAccountProbe(before, cookies, "", "Pro", nil); !errors.Is(err, ErrAccountProbeStale) {
+		t.Fatalf("stale tier overwrote a newer setting: %v", err)
+	}
+	email := "account@example.test"
+	updated, err := store.CommitAccountProbe(before, cookies, email, "", nil)
+	if err != nil || updated.DisplayName() != email || updated.Tier != "Ultra" || updated.Notes != "current note" {
+		t.Fatalf("probe lost a concurrent edit: %+v %v", updated, err)
+	}
+	if err := store.createProbedSubAccount(before, cookies, Meta{ID: "sub", AuthUser: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if child, ok := store.Get("sub"); !ok || child.Group != "current group" {
+		t.Fatalf("sub-account reused an old account group: %+v", child)
+	}
+	if err := store.UpdateAccountCookies("parent", map[string]string{"SAPISID": "replacement"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitAccountProbe(updated, cookies, "old@example.test", "", nil); !errors.Is(err, ErrCookiesChanged) {
+		t.Fatalf("old credential probe was accepted: %v", err)
+	}
+	if err := store.createProbedSubAccount(before, cookies, Meta{ID: "stale_sub", AuthUser: "2"}); !errors.Is(err, ErrCookiesChanged) {
+		t.Fatalf("old credential probe added a sub-account: %v", err)
+	}
+}
+
 func TestCookieRotationRetainsEditsAndRejectsStaleReply(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {

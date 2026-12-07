@@ -9,6 +9,7 @@ import (
 
 	"aistudioapi/internal/application"
 	"aistudioapi/internal/domain"
+	"aistudioapi/internal/requestctx"
 )
 
 func (s *Server) handleCompat(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +58,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
+	requestctx.RecordRequestedParameters(r.Context(), raw)
 	req, model, err := s.Service.OpenAIRequestFromObject(r.Context(), raw)
 	if err != nil {
 		status, message, _ := domain.ClassifyPayload(err)
@@ -75,7 +77,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
 		return s.Service.GenerateContent(ctx, req.Model, req, anti)
 	}, func(resp map[string]any) any {
-		return application.OpenAIResponse(resp, model, application.ExtractStopSequences(req)...)
+		return application.OpenAIResponseWithContext(r.Context(), resp, model, application.ExtractStopSequences(req)...)
 	})
 }
 
@@ -98,6 +100,7 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
+	requestctx.RecordRequestedParameters(r.Context(), raw)
 	req, model, err := s.Service.ClaudeRequestFromObject(r.Context(), raw)
 	if err != nil {
 		status, message, _ := domain.ClassifyPayload(err)
@@ -112,7 +115,7 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
 		return s.Service.GenerateContent(ctx, req.Model, req, anti)
 	}, func(resp map[string]any) any {
-		return application.ClaudeResponse(resp, model, application.ExtractStopSequences(req)...)
+		return application.ClaudeResponseWithContext(r.Context(), resp, model, application.ExtractStopSequences(req)...)
 	})
 }
 
@@ -135,6 +138,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return
 	}
+	requestctx.RecordRequestedParameters(r.Context(), raw)
 	req, model, err := s.Service.ResponsesRequestFromObject(r.Context(), raw)
 	if err != nil {
 		status, message, _ := domain.ClassifyPayload(err)
@@ -149,7 +153,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
 		return s.Service.GenerateContent(ctx, req.Model, req, anti)
 	}, func(resp map[string]any) any {
-		return application.ResponsesResponse(resp, model)
+		return application.ResponsesResponseWithContext(r.Context(), resp, model)
 	})
 }
 

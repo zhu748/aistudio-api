@@ -18,9 +18,101 @@ import (
 	"aistudioapi/internal/history"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/proxybridge"
+	"aistudioapi/internal/requestctx"
+	"aistudioapi/internal/signatures"
 	"aistudioapi/internal/transport"
 	"aistudioapi/internal/upstreamdump"
 )
+
+type requestObservation struct {
+	tracker *requestctx.Tracker
+	trace   *signatures.Trace
+}
+
+func applyRequestProgress(rec *history.Record, snap requestctx.TrackerSnapshot) {
+	if snap.Model != "" {
+		rec.Model = snap.Model
+	}
+	if snap.RequestedModel != "" {
+		rec.RequestedModel = snap.RequestedModel
+	}
+	if snap.Stage != "" {
+		rec.Stage = snap.Stage
+	}
+	rec.AccountID, rec.AccountName = snap.AccountID, snap.AccountName
+	rec.Proxy, rec.Signer = logging.RedactText(snap.Proxy), logging.RedactText(snap.Signer)
+	rec.FinishReason, rec.Error = snap.FinishReason, logging.RedactText(snap.Error)
+	rec.FirstByteMs, rec.FirstThoughtMs, rec.FirstContentMs = snap.FirstByteMs, snap.FirstThoughtMs, snap.FirstContentMs
+	rec.Usage, rec.Events = snap.Usage, snap.Events
+	rec.RequestParameters, rec.EffectiveParameters = snap.RequestParameters, snap.EffectiveParameters
+	rec.Attempts = make([]history.Attempt, 0, len(snap.Attempts))
+	for _, a := range snap.Attempts {
+		rec.Attempts = append(rec.Attempts, history.Attempt{
+			AccountID: a.AccountID, Proxy: logging.RedactText(a.Proxy), StatusCode: a.StatusCode,
+			ErrorCode: a.ErrorCode, Error: a.Error, ElapsedMs: a.ElapsedMs,
+		})
+	}
+}
+
+func (s *Server) applyLiveProgress(rec *history.Record, nowMs int64, withTrace bool) {
+	s.mu.Lock()
+	observation := s.activeTrackers[rec.RequestID]
+	s.mu.Unlock()
+	if observation.tracker != nil {
+		applyRequestProgress(rec, observation.tracker.Snapshot())
+	}
+	if withTrace && observation.trace != nil {
+		rec.ThoughtSignature = observation.trace.ToDict()
+	}
+	if rec.ElapsedMs == 0 && rec.StartedAt > 0 {
+		rec.ElapsedMs = max(0, nowMs-int64(rec.StartedAt*1000))
+	}
+}
+
+// requestAccountLabel resolves legacy labels by the actual serving account ID.
+// Preserve a historical identity if it no longer matches the account metadata.
+func (s *Server) requestAccountLabel(id, recorded string) string {
+	if s.Store == nil || id == "" || (recorded != id && strings.Contains(recorded, "@")) {
+		return recorded
+	}
+	account, ok := s.Store.Get(id)
+	if !ok {
+		return recorded
+	}
+	placeholder := strings.HasPrefix(recorded, "Google Account (u/") && strings.HasSuffix(recorded, ")")
+	if recorded == "" || recorded == id || recorded == account.Name || placeholder {
+		return account.DisplayName()
+	}
+	return recorded
+}
+
+func (s *Server) labelRequestSummary(summary json.RawMessage) json.RawMessage {
+	if s.Store == nil {
+		return summary
+	}
+	var account struct {
+		ID   string `json:"account_id"`
+		Name string `json:"account_name"`
+	}
+	if json.Unmarshal(summary, &account) != nil {
+		return summary
+	}
+	name := s.requestAccountLabel(account.ID, account.Name)
+	if name == account.Name {
+		return summary
+	}
+	// Rewrite only the compact summary, preserving all other fields and numbers.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(summary, &fields) != nil {
+		return summary
+	}
+	fields["account_name"], _ = json.Marshal(name)
+	updated, err := json.Marshal(fields)
+	if err != nil {
+		return summary
+	}
+	return updated
+}
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
@@ -79,11 +171,9 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 			available = 1
 		}
 	}
-	ready := available > 0
-	signerOK := s.Signer != nil && s.Signer.Healthy(r.Context())
-	if !signerOK {
-		ready = false
-	}
+	starting := s.signerStarting.Load()
+	signerOK := !starting && s.Signer != nil && s.Signer.Healthy(r.Context())
+	ready := available > 0 && signerOK
 	status := 200
 	if !ready {
 		status = 503
@@ -91,7 +181,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, status, map[string]any{
 		"ready": ready, "available_accounts": available, "signer_ok": signerOK,
-		"signer_starting": false, "history_enabled": s.Settings.RequestHistory,
+		"signer_starting": starting, "history_enabled": s.Settings.RequestHistory,
 		"history_days": s.Settings.HistoryDays, "max_concurrent_requests": s.Settings.MaxConcurrentRequests,
 		"inflight_memory_bytes": s.Settings.InflightMemoryBytes, "request_timeout": s.Settings.RequestTimeout,
 	})
@@ -134,12 +224,15 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		page := queryInt(r, "page", 1, 1, 100000)
 		pageSize := queryInt(r, "page_size", 50, 1, 200)
-		filters := requestHistoryFilters(r)
+		filters := s.requestHistoryFilters(r)
 		if summaryOnly := queryBoolPtr(r, "summary"); summaryOnly != nil && *summaryOnly {
 			items, total, err := s.History.QuerySummaries(r.Context(), page, pageSize, filters)
 			if err != nil {
 				s.writeHistoryError(w, r.Context(), err, "无法读取请求历史摘要")
 				return
+			}
+			for i := range items {
+				items[i] = s.labelRequestSummary(items[i])
 			}
 			s.writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 			return
@@ -148,6 +241,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.writeHistoryError(w, r.Context(), err, "无法读取请求历史")
 			return
+		}
+		for i := range items {
+			items[i].AccountName = s.requestAccountLabel(items[i].AccountID, items[i].AccountName)
 		}
 		s.writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 	case path == "/active":
@@ -159,44 +255,11 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		out := make([]map[string]any, 0, len(active))
 		nowMs := time.Now().UnixMilli()
 		for _, item := range active {
-			attemptCount := len(item.Attempts)
-			s.mu.Lock()
-			tracker := s.activeTrackers[item.RequestID]
-			s.mu.Unlock()
-			if tracker != nil {
-				snap := tracker.Snapshot()
-				if snap.Model != "" {
-					item.Model = snap.Model
-				}
-				if snap.RequestedModel != "" {
-					item.RequestedModel = snap.RequestedModel
-				}
-				if snap.AccountID != "" {
-					item.AccountID = snap.AccountID
-				}
-				if snap.AccountName != "" {
-					item.AccountName = snap.AccountName
-				}
-				if snap.Stage != "" {
-					item.Stage = snap.Stage
-				}
-				if snap.FirstByteMs != nil {
-					item.FirstByteMs = snap.FirstByteMs
-				}
-				if len(snap.Attempts) > 0 {
-					attemptCount = len(snap.Attempts)
-				}
-			}
-			if item.ElapsedMs == 0 && item.StartedAt > 0 {
-				elapsed := nowMs - int64(item.StartedAt*1000)
-				if elapsed > 0 {
-					item.ElapsedMs = elapsed
-				}
-			}
-			summary := item.Summary()
-			summary["attempt_count"] = attemptCount
-			out = append(out, summary)
+			s.applyLiveProgress(&item, nowMs, false)
+			item.AccountName = s.requestAccountLabel(item.AccountID, item.AccountName)
+			out = append(out, item.Summary())
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		s.writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
 	case path == "/stats":
 		if r.Method != http.MethodGet {
@@ -235,7 +298,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		accountList := make([]map[string]any, 0, len(accs))
 		for _, m := range accs {
-			accountList = append(accountList, map[string]any{"id": m.ID, "name": m.Name})
+			accountList = append(accountList, map[string]any{"id": m.ID, "name": m.DisplayName()})
 		}
 		options["accounts"] = accountList
 		keyNames := map[string]string{"admin": "管理员"}
@@ -327,6 +390,11 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			if rec.Result == "running" {
+				s.applyLiveProgress(&rec, time.Now().UnixMilli(), true)
+			}
+			rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
+			w.Header().Set("Cache-Control", "no-store")
 			s.writeJSON(w, 200, rec)
 			return
 		}
@@ -346,14 +414,23 @@ func (s *Server) writeHistoryError(w http.ResponseWriter, ctx context.Context, e
 	}
 }
 
-func requestHistoryFilters(r *http.Request) history.QueryFilters {
+func (s *Server) requestHistoryFilters(r *http.Request) history.QueryFilters {
 	query := r.URL.Query()
-	return history.QueryFilters{
+	filters := history.QueryFilters{
 		Model: query.Get("model"), AccountID: query.Get("account_id"), KeyID: query.Get("key_id"),
 		Result: query.Get("result"), Search: query.Get("search"), Protocol: query.Get("protocol"),
 		Retried: queryBoolPtr(r, "retried"), MinElapsed: int64(queryInt(r, "min_elapsed_ms", 0, 0, 1<<30)),
 		Since: queryFloat(r, "since", 0), Until: queryFloat(r, "until", 0),
 	}
+	if s.Store != nil && filters.Search != "" {
+		term := strings.ToLower(filters.Search)
+		for _, account := range s.Store.List() {
+			if strings.Contains(strings.ToLower(account.DisplayName()), term) {
+				filters.SearchAccountIDs = append(filters.SearchAccountIDs, account.ID)
+			}
+		}
+	}
+	return filters
 }
 
 func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
@@ -376,7 +453,7 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	itemsOnly := queryBoolPtr(r, "items_only")
-	result, err := s.History.Export(r.Context(), file, requestHistoryFilters(r),
+	result, err := s.History.Export(r.Context(), file, s.requestHistoryFilters(r),
 		itemsOnly != nil && *itemsOnly, s.Settings.HistoryExportMaxBytes)
 	if err != nil {
 		s.writeHistoryError(w, r.Context(), err, "无法导出请求历史")
@@ -413,23 +490,18 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, rec history.Record) {
+	w.Header().Set("Cache-Control", "no-store")
 	bodyText := rec.ClientBody
 	if bodyText == "" && len(rec.Payload) > 0 {
 		bodyText = string(rec.Payload)
 	}
-	dl := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("download")))
-	if dl == "1" || dl == "true" {
-		if bodyText == "" {
+	download := queryBoolPtr(r, "download")
+	isDownload := download != nil && *download
+	if bodyText == "" {
+		if isDownload {
 			s.writeJSON(w, 404, map[string]any{"detail": "此请求无保存的客户端请求体"})
 			return
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(rec.RequestID)+".json\"")
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte(bodyText))
-		return
-	}
-	if bodyText == "" {
 		s.writeJSON(w, 200, map[string]any{
 			"available": false,
 			"note":      "此请求未保存客户端请求载荷",
@@ -444,22 +516,33 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	if bodyBytes == 0 {
 		bodyBytes = len(bodyText)
 	}
-	var parsedBody any
-	if json.Valid([]byte(bodyText)) {
-		_ = json.Unmarshal([]byte(bodyText), &parsedBody)
+	preview := queryBoolPtr(r, "preview")
+	const previewLimit = 32 << 10
+	previewTruncated := !isDownload && preview != nil && *preview && len(bodyText) > previewLimit
+	if previewTruncated {
+		bodyText = truncateUTF8([]byte(bodyText), previewLimit)
 	}
 	clientReq := map[string]any{
 		"source":            "client",
 		"method":            rec.Method,
 		"target":            rec.Path,
-		"http_version":      "HTTP/1.1",
+		"http_version":      rec.ClientHTTPVersion,
 		"headers":           headers,
 		"body":              bodyText,
 		"body_encoding":     "utf-8",
 		"body_bytes":        bodyBytes,
 		"complete":          !rec.ClientBodyTruncated,
 		"truncated":         rec.ClientBodyTruncated,
-		"preview_truncated": rec.ClientBodyTruncated,
+		"preview_truncated": previewTruncated,
+	}
+	if isDownload {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(rec.RequestID)+`.client.json"`)
+		s.writeJSON(w, 200, clientReq)
+		return
+	}
+	var parsedBody json.RawMessage
+	if json.Valid([]byte(bodyText)) {
+		parsedBody = json.RawMessage(bodyText)
 	}
 	s.writeJSON(w, 200, map[string]any{
 		"available": true,

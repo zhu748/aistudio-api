@@ -38,6 +38,7 @@ func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) 
 	frames := make(chan map[string]any, 2)
 	frames <- map[string]any{
 		"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+			map[string]any{"text": "prior reasoning", "thought": true},
 			map[string]any{"functionCall": map[string]any{"id": "call_1", "name": "lookup"}},
 			map[string]any{"text": "unfinished message"},
 		}}}},
@@ -46,13 +47,14 @@ func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) 
 	frames <- map[string]any{"error": map[string]any{"code": 429, "message": "rate limited"}}
 	close(frames)
 
-	var created, failed, done map[string]any
+	var created, failed map[string]any
+	var done []map[string]any
 	for event := range ResponsesStream(frames, "fixture-model") {
 		switch event.Event {
 		case "response.created":
 			created = pickMap(event.Data, "response")
 		case "response.output_item.done":
-			done = pickMap(event.Data, "item")
+			done = append(done, pickMap(event.Data, "item"))
 		case "response.failed":
 			failed = pickMap(event.Data, "response")
 		case "response.completed", "response.incomplete":
@@ -65,8 +67,10 @@ func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) 
 		t.Fatalf("inconsistent response metadata: created=%+v failed=%+v", created, failed)
 	}
 	items := pickList(failed, "output")
-	if len(items) != 1 || done["type"] != "function_call" || asMap(items[0])["id"] != done["id"] {
-		t.Fatalf("failed output = %+v, want the completed tool call %+v", items, done)
+	if len(items) != 2 || len(done) != 2 || done[0]["type"] != "reasoning" || done[0]["status"] != "completed" ||
+		done[1]["type"] != "message" || done[1]["status"] != "incomplete" ||
+		asMap(items[0])["id"] != done[0]["id"] || asMap(items[1])["id"] != done[1]["id"] {
+		t.Fatalf("failed output = %+v, emitted finalized items = %+v", items, done)
 	}
 	if pickMap(failed, "error")["code"] != "rate_limit_exceeded" || pickMap(failed, "usage")["input_tokens"] != 17 {
 		t.Fatalf("missing error or usage: %+v", failed)

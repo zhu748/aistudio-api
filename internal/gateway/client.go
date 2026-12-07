@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/domain"
 	"aistudioapi/internal/logging"
+	"aistudioapi/internal/requestctx"
 	"aistudioapi/internal/requestmemory"
 	"aistudioapi/internal/signatures"
 	"aistudioapi/internal/streaming"
@@ -185,6 +187,7 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 	if c.Signer == nil {
 		return nil, domain.TransportErrorf("WAA signer is not configured")
 	}
+	requestctx.RecordEvent(ctx, "signing", "正在生成请求签名")
 	mint, err := c.Signer.MintProof(ctx, sess.Cookies, sess.AuthUser, sess.Tier, reqCopy.Model, digest, wireContents, proxy)
 	if err != nil {
 		if errors.Is(err, waa.ErrEmptyCookies) {
@@ -195,6 +198,7 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 		}
 		return nil, domain.TransportErrorf("%s", err.Error())
 	}
+	requestctx.RecordEvent(ctx, "signed", "请求签名完成")
 	proof := mint.Proof
 	reqCopy.Snapshot = &proof
 	headers := map[string]string{}
@@ -218,17 +222,23 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 // ExecutePrepared replays a prepared request and parses the buffered response.
 func (c *Client) ExecutePrepared(ctx context.Context, prepared *Prepared) (*domain.ModelOutput, error) {
 	start := time.Now()
+	requestctx.BeginUpstream(ctx)
+	timeout := c.upstreamReadTimeout()
 	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
 		URL: prepared.URL, Body: prepared.Body, Headers: prepared.Headers,
 		Cookies: prepared.Cookies, AuthUser: prepared.AuthUser, Tier: prepared.Tier,
 		Proxy: prepared.Proxy, MaxBytes: int64(c.maxStreamChunkBytes()),
-		Timeout: c.upstreamReadTimeout(),
+		Timeout:          timeout,
+		OnResponseStatus: func(status int) { recordUpstreamStatus(ctx, status) },
 	})
 	if err != nil {
-		return nil, bufferedResponseError(err)
+		return nil, upstreamResponseError(ctx, err, timeout)
 	}
 	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 	output, parseErr := c.parseBufferedResponse(resp)
+	if parseErr == nil && len(output.Candidates) > 0 {
+		recordCandidateProgress(ctx, &output.Candidates[0])
+	}
 	exchange := c.newResponseCapture()
 	exchange.add(resp.Body)
 	exchange.complete = resp.BodyComplete
@@ -242,14 +252,33 @@ func (c *Client) ExecutePrepared(ctx context.Context, prepared *Prepared) (*doma
 	return output, parseErr
 }
 
-func bufferedResponseError(err error) *domain.Error {
+func recordUpstreamStatus(ctx context.Context, status int) {
+	if tracker := requestctx.GetTracker(ctx); tracker != nil {
+		tracker.MarkUpstreamStatus(status)
+		requestctx.RecordEvent(ctx, "upstream", fmt.Sprintf("收到上游响应头 · HTTP %d", status))
+	}
+}
+
+func recordCandidateProgress(ctx context.Context, candidate *domain.Candidate) {
+	requestctx.RecordOutput(ctx, candidate.Thinking != "" || len(candidate.ReasoningImages) > 0, candidate.HasContent())
+}
+
+func upstreamResponseError(ctx context.Context, err error, timeout time.Duration) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	switch {
 	case errors.Is(err, transport.ErrResponseTooLarge):
 		return domain.SizeLimitError()
 	case errors.Is(err, requestmemory.ErrLimitExceeded):
 		return domain.MemoryLimitError()
+	case errors.Is(err, context.DeadlineExceeded):
+		if timeout > 0 {
+			return domain.TransportErrorf("upstream response timed out after %v", timeout)
+		}
+		return domain.TransportErrorf("upstream request timed out")
 	default:
-		return domain.AsError(err)
+		return domain.TransportErrorf("%s", err)
 	}
 }
 
@@ -451,6 +480,7 @@ func (c *Client) ExecutePreparedStream(ctx context.Context, prepared *Prepared) 
 	if readTimeout > 0 {
 		headerTimer = time.AfterFunc(readTimeout, cancel)
 	}
+	requestctx.BeginUpstream(ctx)
 	resp, err := c.Transport.DoStream(requestCtx, transport.RequestOptions{
 		URL: prepared.URL, Body: prepared.Body, Headers: prepared.Headers,
 		Cookies: prepared.Cookies, AuthUser: prepared.AuthUser, Tier: prepared.Tier,
@@ -465,8 +495,9 @@ func (c *Client) ExecutePreparedStream(ctx context.Context, prepared *Prepared) 
 	}
 	if err != nil {
 		cancel()
-		return nil, bufferedResponseError(err)
+		return nil, upstreamResponseError(ctx, err, 0)
 	}
+	recordUpstreamStatus(ctx, resp.StatusCode)
 	ch := make(chan Event, 1)
 	go func() {
 		defer cancel()
@@ -592,6 +623,7 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 			}
 		}
 		candidate := wire.ParseResponseChunk(row)
+		recordCandidateProgress(ctx, candidate)
 		if trace != nil && len(candidate.OrderedParts) > 0 {
 			trace.RecordUpstreamInParts(candidate.OrderedParts)
 		}
@@ -660,13 +692,13 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 				return
 			}
 		}
-		if err == io.EOF {
-			exchange.complete = true
-			break
-		}
 		if expired {
 			send(Event{Type: "error", Err: domain.TransportErrorf("upstream stream read timed out after %v", readTimeout)})
 			return
+		}
+		if err == io.EOF {
+			exchange.complete = true
+			break
 		}
 		if err != nil {
 			send(Event{Type: "error", Err: domain.TransportErrorf("HTTP request failed: %s", err.Error())})
@@ -688,6 +720,12 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 		sawContent = true
 		sawFinish = false
 		latestFinishReason = 0
+		var thinking, answering bool
+		for _, part := range recovered {
+			thinking = thinking || (part.Thought && part.Text != "")
+			answering = answering || (!part.Thought && part.Text != "")
+		}
+		requestctx.RecordOutput(ctx, thinking, answering)
 		if !send(Event{Type: "finish_reason"}) || !send(Event{Type: "ordered_parts", Parts: recovered}) {
 			return
 		}
@@ -722,14 +760,15 @@ func (c *Client) CountTokens(ctx context.Context, model string, contents []*wire
 	if err != nil {
 		return 0, domain.TransportErrorf("%s", err.Error())
 	}
+	const timeout = 60 * time.Second
 	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
 		URL: transport.CountTokensURL, Body: body, Cookies: sess.Cookies,
 		AuthUser: sess.AuthUser, Tier: sess.Tier, Proxy: proxy,
 		Headers: map[string]string{"Content-Type": "application/json+protobuf"},
-		Timeout: 60 * time.Second,
+		Timeout: timeout,
 	})
 	if err != nil {
-		return 0, bufferedResponseError(err)
+		return 0, upstreamResponseError(ctx, err, timeout)
 	}
 	if resp.Status != 200 {
 		return 0, classifyStatus(resp.Status, string(resp.Body), resp.Header)

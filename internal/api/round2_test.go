@@ -33,7 +33,7 @@ func TestStreamingPreFirstByteErrorStatus(t *testing.T) {
 	rec := httptest.NewRecorder()
 	var gotStatus int
 	var gotMsg string
-	_, _, _, ok := srv.beginSSEStream(rec, context.Background(), frames, false, nil, func(status int, message, statusStr string) {
+	_, _, _, ok := srv.beginSSEStream(rec, context.Background(), frames, sseCommentHeartbeat, nil, func(status int, message, statusStr string) {
 		gotStatus = status
 		gotMsg = message
 		srv.writeError(rec, status, message, statusStr)
@@ -258,6 +258,49 @@ func TestResumeDuplicateConflictTombstoneAndDelimiter(t *testing.T) {
 	reg.mu.Unlock()
 	if stillThere {
 		t.Fatalf("expected expired tombstone to be pruned during lookup")
+	}
+}
+
+func TestYAMLEditorCanRepairRejectedDiskRevision(t *testing.T) {
+	srv, _ := newTestServer(t, "admin-fixture")
+	h := srv.Handler()
+	valid := config.Read()
+	raw := "network: [unclosed\n"
+	if err := os.WriteFile(config.ConfigFileResolution(), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	get := httptest.NewRequest(http.MethodGet, "/config", nil)
+	get.Header.Set("Authorization", "Bearer admin-fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, get)
+	var editor struct {
+		YAML     string `json:"yaml_content"`
+		Revision string `json:"yaml_revision"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &editor); err != nil || w.Code != 200 || editor.YAML != raw || editor.Revision == valid.Revision {
+		t.Fatalf("editor did not expose the rejected revision: %d %q %v", w.Code, w.Body, err)
+	}
+	if !validAPIKey("sk-test-key", srv.configuredKeys(config.Read())) || config.Read().Revision != valid.Revision {
+		t.Fatal("runtime configuration did not retain the last valid document")
+	}
+	for _, tt := range []struct {
+		revision string
+		status   int
+	}{{valid.Revision, 409}, {editor.Revision, 200}} {
+		body, err := json.Marshal(map[string]string{"yaml_content": "api_keys: [updated-fixture]\nnetwork: {disconnect_grace_seconds: 45}\n", "base_revision": tt.revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put := httptest.NewRequest(http.MethodPut, "/config/yaml", bytes.NewReader(body))
+		put.Header = get.Header.Clone()
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, put)
+		if res.Code != tt.status {
+			t.Fatalf("editing revision %q: %d %q", tt.revision, res.Code, res.Body)
+		}
+	}
+	if !validAPIKey("updated-fixture", srv.configuredKeys(config.Read())) || config.Read().Revision == valid.Revision {
+		t.Fatal("repair did not publish the new configuration")
 	}
 }
 

@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/domain"
@@ -15,6 +17,23 @@ import (
 	"aistudioapi/internal/waa"
 	"aistudioapi/internal/wire"
 )
+
+func TestUpstreamFailureKeepsPhysicalTimeoutSeparateFromRequestDeadline(t *testing.T) {
+	err := upstreamResponseError(t.Context(), context.DeadlineExceeded, 40*time.Millisecond)
+	if code, message, _ := domain.ClassifyPayload(err); code != 502 || !strings.Contains(message, "upstream response timed out") || !domain.IsRetryableUpstreamError(err) {
+		t.Fatalf("upstream timeout was classified as a request deadline: %v", err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	err = upstreamResponseError(ctx, context.DeadlineExceeded, 40*time.Millisecond)
+	if code, _, _ := domain.ClassifyPayload(err); code != 504 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("request deadline was classified as an upstream failure: %v", err)
+	}
+	err = upstreamResponseError(t.Context(), errors.New("lookup fixture.invalid: no such host"), 0)
+	if code, _, _ := domain.ClassifyPayload(err); code != 502 || !domain.IsRetryableUpstreamError(err) {
+		t.Fatalf("DNS outage did not qualify for upstream retry: %v", err)
+	}
+}
 
 func TestDiscoveryPaidModelRulesMapAndList(t *testing.T) {
 	dir := t.TempDir()

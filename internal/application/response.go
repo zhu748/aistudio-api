@@ -2,10 +2,89 @@ package application
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 
 	"aistudioapi/internal/domain"
+	"aistudioapi/internal/signatures"
 )
+
+func responseHasFunctionCall(frame map[string]any) bool {
+	for _, candidate := range pickList(frame, "candidates") {
+		for _, part := range pickList(pickMap(asMap(candidate), "content"), "parts") {
+			if pickMap(asMap(part), "functionCall") != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recordCompatSignatureDrop(trace *signatures.Trace, part map[string]any, reason string) {
+	if sig := pickString(part, "thoughtSignature"); trace != nil && sig != "" {
+		carrier, name, callID := partSignatureCarrier(part)
+		trace.RecordClientOutDrop(carrier, sig, reason, callID, name)
+	}
+}
+
+func withoutUnconfirmedCalls(frame map[string]any, trace *signatures.Trace) map[string]any {
+	if !responseHasFunctionCall(frame) {
+		return frame
+	}
+	filtered := maps.Clone(frame)
+	candidates := pickList(frame, "candidates")
+	out := make([]any, 0, len(candidates))
+	for _, entry := range candidates {
+		candidate := maps.Clone(asMap(entry))
+		content := maps.Clone(pickMap(candidate, "content"))
+		if content != nil {
+			var parts []any
+			for _, entry := range pickList(content, "parts") {
+				part := asMap(entry)
+				if pickMap(part, "functionCall") == nil {
+					parts = append(parts, entry)
+					continue
+				}
+				recordCompatSignatureDrop(trace, part, "unconfirmed_tool_call")
+				rest := maps.Clone(part)
+				delete(rest, "functionCall")
+				delete(rest, "thoughtSignature")
+				if len(rest) > 0 {
+					parts = append(parts, rest)
+				}
+			}
+			content["parts"] = parts
+			candidate["content"] = content
+		}
+		out = append(out, candidate)
+	}
+	filtered["candidates"] = out
+	return filtered
+}
+
+// ownedThoughtSignature accepts only a signature attached to its own thought
+// text. Detached carriers and compound parts cannot identify that owner.
+func ownedThoughtSignature(part map[string]any) string {
+	if thought, _ := part["thought"].(bool); !thought {
+		return ""
+	}
+	if _, ok := part["text"].(string); !ok {
+		return ""
+	}
+	for _, key := range [...]string{"functionCall", "functionResponse", "inlineData", "fileData", "executableCode", "codeExecutionResult"} {
+		if part[key] != nil {
+			return ""
+		}
+	}
+	return realThoughtSignature(pickString(part, "thoughtSignature"))
+}
+
+func realThoughtSignature(signature string) string {
+	if signatures.ClassifySignature(signature) == "real" {
+		return signature
+	}
+	return ""
+}
 
 // marshalToolArgs serializes tool call arguments without double-encoding
 // pre-serialized JSON object strings.

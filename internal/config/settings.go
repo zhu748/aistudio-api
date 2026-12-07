@@ -397,11 +397,13 @@ func NetworkSettings() map[string]any {
 var ErrConfigConflict = fmt.Errorf("config revision conflict")
 
 type document struct {
-	path     string
-	doc      map[string]any
-	revision string
-	fileInfo os.FileInfo
-	raw      string
+	path            string
+	doc             map[string]any
+	revision        string
+	fileInfo        os.FileInfo
+	raw             string
+	invalidRaw      string
+	invalidRevision string
 }
 
 var (
@@ -469,6 +471,8 @@ func Current() *document {
 		// generation so readers don't repeatedly parse it until it changes.
 		rejected := *c
 		rejected.fileInfo = st
+		rejected.invalidRaw = string(raw)
+		rejected.invalidRevision = yamlRevision(raw)
 		nd = &rejected
 	} else {
 		if doc == nil {
@@ -512,16 +516,27 @@ func yamlRevision(raw []byte) string {
 // Snapshot binds the original YAML text and its parsed document to a revision.
 // The Document map is read-only.
 type Snapshot struct {
-	Document map[string]any
-	Raw      string
-	Revision string
+	Document        map[string]any
+	Raw             string
+	Revision        string
+	invalidRaw      string
+	invalidRevision string
 }
 
 func Read() Snapshot {
 	if c := Current(); c != nil {
-		return Snapshot{Document: c.doc, Raw: c.raw, Revision: c.revision}
+		return Snapshot{Document: c.doc, Raw: c.raw, Revision: c.revision, invalidRaw: c.invalidRaw, invalidRevision: c.invalidRevision}
 	}
 	return Snapshot{Document: map[string]any{}}
+}
+
+// EditorYAML exposes the exact rejected file and its revision for repair,
+// while normal configuration readers continue using the last valid document.
+func (s Snapshot) EditorYAML() (raw, revision string) {
+	if s.invalidRevision != "" {
+		return s.invalidRaw, s.invalidRevision
+	}
+	return s.Raw, s.Revision
 }
 
 // Revision returns the current config revision.

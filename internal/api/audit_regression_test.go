@@ -449,9 +449,10 @@ func TestImportBodyHonorsConfiguredLimitAboveEightMiB(t *testing.T) {
 }
 
 func TestUsageFrameAfterFinishDoesNotProduceAnError(t *testing.T) {
-	source := make(chan map[string]any, 2)
+	source := make(chan map[string]any, 3)
 	source <- map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}}
 	source <- map[string]any{"usageMetadata": map[string]any{"totalTokenCount": 2}}
+	source <- map[string]any{"error": map[string]any{"code": 502, "message": "late cleanup failure"}}
 	close(source)
 	count := 0
 	for frame := range forwardModelFrames(context.Background(), context.Background(), source) {

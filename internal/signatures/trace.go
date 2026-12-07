@@ -188,7 +188,8 @@ type Trace struct {
 	ClientOutFps         []string
 	ClientOutItems       []TraceItem
 
-	inboundLogged bool
+	inboundLogged  bool
+	outboundLogged bool
 }
 
 // NewTrace creates a trace bound to a protocol label.
@@ -569,7 +570,7 @@ func (t *Trace) RecordUpstreamOut(contents []*wire.Content, continuationSent boo
 // RecordUpstreamInParts summarizes the upstream response (stage 4).
 func (t *Trace) RecordUpstreamInParts(parts []domain.ResponsePart) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	empty := t.UpstreamInTotal == 0
 	for _, part := range parts {
 		sig := part.ThoughtSignature
 		if sig == "" {
@@ -594,6 +595,17 @@ func (t *Trace) RecordUpstreamInParts(parts []domain.ResponsePart) {
 			CallID: callID, CallName: callName,
 		})
 	}
+	if !empty || t.UpstreamInTotal == 0 {
+		t.mu.Unlock()
+		return
+	}
+	reqID, model, accountID := t.RequestID, t.Model, t.AccountID
+	meta := map[string]any{
+		"direction": "inbound", "protocol": t.Protocol, "attempt": t.Attempt,
+		"upstream_total": t.UpstreamInTotal, "fingerprints": append([]string(nil), t.UpstreamInFps...),
+	}
+	t.mu.Unlock()
+	logging.WithMeta("INFO", "thought_signature", reqID, model, accountID, "inbound", meta, "[thoughtSignature][入站] 首次收到上游思维签名")
 }
 
 // RecordClientOutParts records signature-bearing parts staged for delivery to
@@ -675,7 +687,7 @@ func (t *Trace) RecordClientOutDrop(carrier, signature, reason, callID, callName
 func (t *Trace) HasData() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.ClientInItems) > 0 || len(t.ReplayItems) > 0 || t.UpstreamInTotal > 0 ||
+	return t.outboundLogged || len(t.ClientInItems) > 0 || len(t.ReplayItems) > 0 || t.UpstreamInTotal > 0 ||
 		len(t.ClientOutItems) > 0 || t.UpstreamOutReal > 0 || t.UpstreamOutSkip > 0
 }
 
@@ -745,9 +757,18 @@ func (t *Trace) SetContext(requestID, model, accountID string) {
 	t.mu.Unlock()
 }
 
+// EmitReceivedLog signals that tracing is active before signing or upstream I/O.
+func (t *Trace) EmitReceivedLog() {
+	t.mu.Lock()
+	reqID, model, protocol := t.RequestID, t.Model, t.Protocol
+	t.mu.Unlock()
+	logging.WithMeta("INFO", "thought_signature", reqID, model, "", "received", nil, "[thoughtSignature][接收] 协议=%s · 已开始追踪", protocol)
+}
+
 // EmitOutboundLog writes the outbound summary log line.
 func (t *Trace) EmitOutboundLog() {
 	t.mu.Lock()
+	t.outboundLogged = true
 	hasWarn := t.UpstreamOutTurnsUnsignedLd > 0 || t.Conflicts > 0 || t.ClientDropped > 0
 	status := "ok"
 	if hasWarn {

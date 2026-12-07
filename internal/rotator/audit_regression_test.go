@@ -4,10 +4,35 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
 )
+
+func TestLateSuccessKeepsNewerAccountCooldownAndAuthState(t *testing.T) {
+	store, err := accounts.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(accounts.Meta{ID: "fixture", Enabled: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	r := New(store, "", false)
+	const model = "gemini-3.8-flash"
+	started := time.Now().Add(-time.Second)
+	r.RecordRateLimited("fixture", model)
+	r.RecordAuthError("fixture", model)
+	r.RecordAttemptOutcome("fixture", model, started, true, map[string]any{"total_tokens": 9})
+	report := r.AllStats()["fixture"]
+	if r.IsAccountAvailable("fixture", model) || report["auth_errors"] != 1 || report["today_total_tokens"] != 9 || report["today_total_success"] != 1 {
+		t.Fatalf("delayed output erased new account health or lost quota usage: %+v", report)
+	}
+	r.RecordAttemptOutcome("fixture", model, time.Now(), true, nil)
+	if !r.IsAccountAvailable("fixture", model) || r.AllStats()["fixture"]["auth_errors"] != 0 {
+		t.Fatal("a genuinely newer successful attempt did not clear the cooldown")
+	}
+}
 
 func TestClearCooldownClearsSessionExpiredWhenDailyModelsEmpty(t *testing.T) {
 	dir := t.TempDir()

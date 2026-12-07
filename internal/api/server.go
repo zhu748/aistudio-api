@@ -60,7 +60,7 @@ type Server struct {
 	authFailures      map[string][]time.Time
 	cachedCfgKeys     [][sha256.Size]byte
 	cachedKeysRev     string
-	activeTrackers    map[string]*requestctx.Tracker
+	activeTrackers    map[string]requestObservation
 	active            int
 	keepaliveOverride bool
 	startedAt         time.Time
@@ -70,7 +70,11 @@ type Server struct {
 	closing           chan struct{}
 	shutdownOnce      sync.Once
 	signerID          string
+	signerStarting    atomic.Bool
 }
+
+// SetSignerStarting publishes the initial local signer startup state.
+func (s *Server) SetSignerStarting(starting bool) { s.signerStarting.Store(starting) }
 
 // NewServer wires the HTTP application.
 func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Rotator, client *gateway.Client, discovery *gateway.Discovery, svc *application.Service, signer *waa.Signer, manager *transport.Manager, stats *application.Stats, hist *history.Store) *Server {
@@ -82,13 +86,14 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 		sessions:       map[string]time.Time{},
 		tickets:        map[string]time.Time{},
 		authFailures:   map[string][]time.Time{},
-		activeTrackers: map[string]*requestctx.Tracker{},
+		activeTrackers: map[string]requestObservation{},
 		startedAt:      time.Now(),
 		sessionPath:    filepath.Join(settings.DataDir, "web_sessions.json"),
 		resumes:        newResumeRegistry(),
 		closing:        make(chan struct{}),
 		signerID:       config.ActiveWAAServer().ID,
 	}
+	s.resumes.history = hist
 	s.loadSessions()
 	return s
 }
@@ -180,20 +185,23 @@ func truncateUTF8(b []byte, limit int) string {
 	return string(b[:cut])
 }
 
-func classifyHistoryResult(statusCode int, snapErr, finishReason string, ctxErr error, panicked bool) string {
+func classifyHistoryResult(statusCode int, snap requestctx.TrackerSnapshot, ctxErr error, panicked bool) string {
 	if panicked {
 		return "error"
+	}
+	if statusCode < 400 && snap.ErrorCode >= 400 {
+		statusCode = snap.ErrorCode
 	}
 	if statusCode == 429 {
 		return "rate_limited"
 	}
-	if statusCode == 504 || (finishReason == "" && errors.Is(ctxErr, context.DeadlineExceeded)) {
+	if statusCode == 504 || (snap.FinishReason == "" && errors.Is(ctxErr, context.DeadlineExceeded)) {
 		return "timeout"
 	}
-	if statusCode == 499 || (finishReason == "" && errors.Is(ctxErr, context.Canceled)) {
+	if statusCode == 499 || (snap.FinishReason == "" && errors.Is(ctxErr, context.Canceled)) {
 		return "cancelled"
 	}
-	if statusCode >= 400 || snapErr != "" {
+	if statusCode >= 400 || snap.Error != "" {
 		return "error"
 	}
 	return "success"
@@ -237,6 +245,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 			verifiedKeyID = keyID
 			r = r.WithContext(context.WithValue(r.Context(), apiAuthenticated{}, struct{}{}))
+		}
+		if isModel && !s.checkResumePost(w, r, verifiedKeyID) {
+			return
+		}
+		if isModel && s.signerStarting.Load() {
+			w.Header().Set("Retry-After", "1")
+			s.writeModelError(w, r, http.StatusServiceUnavailable, "Local signer is starting", "UNAVAILABLE")
+			return
 		}
 		// Concurrency limiter for model calls.
 		if isModelRequest {
@@ -310,20 +326,22 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		w = recorder
 		var resumeW *resumeWriter
 		if isModel {
-			rw, prodCtx, status := s.beginResumeRun(w, r, clientCtx, requestID)
+			rw, prodCtx, status := s.beginResumeRun(w, r, clientCtx, requestID, start)
 			if status != 0 {
-				message := "Invalid run key"
+				code := "invalid_run_key"
 				switch status {
 				case http.StatusForbidden:
-					message = "Resumable generation requires an API credential"
+					code = "resume_requires_authentication"
 				case http.StatusConflict:
-					message = "Run key is already active"
+					code = "use_attach"
+				case http.StatusGone:
+					code = "run_expired"
 				case http.StatusTooManyRequests:
-					message = "Resumable run limit reached"
+					code = "resume_limit"
 				case http.StatusServiceUnavailable:
-					message = "Server is shutting down"
+					code = "service_stopping"
 				}
-				s.writeModelError(w, r, status, message, domain.GeminiStatus(status))
+				s.writeResumeError(w, status, code)
 				return
 			}
 			if rw != nil {
@@ -341,14 +359,24 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			proto := protocolFromPath(r.URL.Path)
 			trace := signatures.NewTrace(proto)
 			tracker = requestctx.NewTracker(start)
+			if resumeW == nil {
+				recorder.tracker = tracker
+			} else {
+				resumeW.run.mu.Lock()
+				resumeW.run.tracker = tracker
+				resumeW.run.mu.Unlock()
+			}
 			tracker.SetKeyID(verifiedKeyID)
+			initialModel, isStream = requestHistoryMetadata(r, payload)
+			tracker.SetModel(initialModel, initialModel)
+			trace.SetContext(requestID, initialModel, "")
 			ctx := requestctx.WithRequestID(r.Context(), requestID)
 			ctx = requestctx.WithProtocol(ctx, proto)
 			ctx = requestctx.WithTrace(ctx, trace)
 			ctx = requestctx.WithTracker(ctx, tracker)
 			r = r.WithContext(ctx)
 			s.mu.Lock()
-			s.activeTrackers[requestID] = tracker
+			s.activeTrackers[requestID] = requestObservation{tracker, trace}
 			s.mu.Unlock()
 			defer func() {
 				s.mu.Lock()
@@ -356,9 +384,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				s.mu.Unlock()
 			}()
 
+			requestctx.RecordEvent(ctx, "received", "收到模型调用")
+			trace.EmitReceivedLog()
 			if s.History != nil {
-				initialModel, isStream = requestHistoryMetadata(r, payload)
-				snap := tracker.Snapshot()
 				s.History.Begin(history.Record{
 					RequestID:      requestID,
 					StartedAt:      float64(start.UnixMilli()) / 1000.0,
@@ -366,11 +394,11 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					Path:           r.URL.Path,
 					Model:          initialModel,
 					RequestedModel: initialModel,
-					KeyID:          snap.KeyID,
+					KeyID:          verifiedKeyID,
 					Protocol:       proto,
 					IsStream:       isStream,
 					Result:         "running",
-					Stage:          "processing",
+					Stage:          "received",
 					StatusCode:     0,
 				})
 			}
@@ -404,15 +432,25 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 							statusCode = 500
 						}
 					}
-					result := classifyHistoryResult(statusCode, snap.Error, snap.FinishReason, ctxErr, panicked)
-					model := snap.Model
-					if model == "" {
-						model = initialModel
+					result := classifyHistoryResult(statusCode, snap, ctxErr, panicked)
+					var receipt resumeReceipt
+					var reason string
+					message := fmt.Sprintf("调用结束 · %s %s %s · HTTP %d · %s", r.Method, r.URL.Path, time.Since(start), statusCode, result)
+					if resumeW != nil {
+						run := resumeW.run
+						run.mu.Lock()
+						receipt, reason = run.receiptLocked(), run.retireReason
+						run.storedReceipt = receipt
+						run.mu.Unlock()
+						physical := "HTTP 未发送"
+						if receipt.status > 0 {
+							physical = fmt.Sprintf("HTTP %d", receipt.status)
+						}
+						message = fmt.Sprintf("生成结束 · %s %s %s · 生成结果=%s · 交付状态=%s · %s",
+							r.Method, r.URL.Path, time.Since(start), result, receipt.state, physical)
 					}
-					reqModel := snap.RequestedModel
-					if reqModel == "" {
-						reqModel = initialModel
-					}
+					requestctx.Finish(r.Context(), message)
+					snap = tracker.Snapshot()
 					now := float64(time.Now().UnixMilli()) / 1000.0
 					const maxStoredPayload = 256 << 10
 					var storedRaw json.RawMessage
@@ -426,58 +464,58 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					} else {
 						clientBody = string(payload)
 					}
-					attempts := make([]history.Attempt, 0, len(snap.Attempts))
-					for _, a := range snap.Attempts {
-						attempts = append(attempts, history.Attempt{
-							ErrorCode:  a.ErrorCode,
-							AccountID:  a.AccountID,
-							Proxy:      logging.RedactText(a.Proxy),
-							StatusCode: a.StatusCode,
-							ElapsedMs:  a.ElapsedMs,
-							Error:      a.Error,
-						})
-					}
 					rec := history.Record{
 						RequestID:           requestID,
 						StartedAt:           float64(start.UnixMilli()) / 1000.0,
 						FinishedAt:          &now,
 						Method:              r.Method,
 						Path:                r.URL.Path,
-						Model:               model,
-						RequestedModel:      reqModel,
-						AccountID:           snap.AccountID,
-						AccountName:         snap.AccountName,
-						KeyID:               snap.KeyID,
-						Proxy:               logging.RedactText(snap.Proxy),
-						Signer:              logging.RedactText(snap.Signer),
+						Model:               initialModel,
+						RequestedModel:      initialModel,
+						KeyID:               verifiedKeyID,
 						Protocol:            protocolFromPath(r.URL.Path),
 						IsStream:            isStream,
 						Result:              result,
-						Error:               snap.Error,
-						Stage:               snap.Stage,
-						FinishReason:        snap.FinishReason,
 						StatusCode:          statusCode,
 						ElapsedMs:           time.Since(start).Milliseconds(),
-						FirstByteMs:         snap.FirstByteMs,
-						Usage:               snap.Usage,
-						Attempts:            attempts,
 						Payload:             storedRaw,
 						ClientBody:          clientBody,
 						ClientHeaders:       captureClientHeaders(r),
+						ClientHTTPVersion:   r.Proto,
 						ClientBodyBytes:     len(payload),
 						ClientBodyTruncated: truncated,
 					}
+					applyRequestProgress(&rec, snap)
+					rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
+					if rec.FirstContentMs != nil {
+						ms := max(0, float64(rec.ElapsedMs)-*rec.FirstContentMs)
+						rec.GenerationMs = &ms
+					}
 					if resumeW != nil {
-						rec.DeliveryState = resumeW.deliveryState()
+						rec.ProducerResult = rec.Result
+						rec.DeliveryState = receipt.state
+						rec.StatusCode = receipt.status
+						rec.FirstByteMs = receipt.firstByte
+						if receipt.state == "expired" && rec.Result == "success" {
+							rec.Result = "cancelled"
+						}
+						if rec.Result == "cancelled" {
+							switch reason {
+							case "grace_elapsed":
+								rec.Error = "Reconnect grace period elapsed"
+							case "client_cancelled":
+								rec.Error = "Cancelled by client"
+							case "shutdown":
+								rec.Error = "Service shutting down"
+							}
+						}
 					}
 					if tr, ok := requestctx.Trace(r.Context()).(*signatures.Trace); ok && tr.HasData() {
 						rec.ThoughtSignature = tr.ToDict()
 					}
 					s.History.Finish(rec)
-				}
-				if tracker != nil {
-					snap := tracker.Snapshot()
-					logging.WithContext("INFO", "requests", requestID, snap.Model, snap.AccountID, "%s %s %s", r.Method, r.URL.Path, time.Since(start))
+				} else {
+					requestctx.Finish(r.Context(), fmt.Sprintf("调用结束 · %s %s %s", r.Method, r.URL.Path, time.Since(start)))
 				}
 			}()
 		} else {
@@ -1001,6 +1039,7 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	tracker     *requestctx.Tracker
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
@@ -1019,7 +1058,11 @@ func (r *statusRecorder) Write(data []byte) (int, error) {
 	if !r.wroteHeader {
 		r.WriteHeader(http.StatusOK)
 	}
-	return r.ResponseWriter.Write(data)
+	n, err := r.ResponseWriter.Write(data)
+	if n > 0 {
+		r.tracker.MarkFirstByte()
+	}
+	return n, err
 }
 
 func (r *statusRecorder) Flush() {

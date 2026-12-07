@@ -24,6 +24,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"aistudioapi/internal/logging"
+	"aistudioapi/internal/requestctx"
 )
 
 // Attempt records one upstream delivery attempt.
@@ -37,12 +38,7 @@ type Attempt struct {
 }
 
 // Event records one stage transition during a request lifecycle.
-type Event struct {
-	Stage     string `json:"stage"`
-	Message   string `json:"message"`
-	ElapsedMs int64  `json:"elapsed_ms"`
-	AccountID string `json:"account_id,omitempty"`
-}
+type Event = requestctx.Event
 
 // Record is one request history entry matching the frontend RequestRecord schema.
 type Record struct {
@@ -67,13 +63,18 @@ type Record struct {
 	Payload             json.RawMessage `json:"payload,omitempty"`
 	ClientBody          string          `json:"client_body,omitempty"`
 	ClientHeaders       [][2]string     `json:"client_headers,omitempty"`
+	ClientHTTPVersion   string          `json:"client_http_version,omitempty"`
 	ClientBodyBytes     int             `json:"client_body_bytes,omitempty"`
 	ClientBodyTruncated bool            `json:"client_body_truncated,omitempty"`
 	IsStream            bool            `json:"is_stream"`
 	// FirstByteMs is the time to the first delivered response byte.
-	FirstByteMs *float64 `json:"first_byte_ms,omitempty"`
+	FirstByteMs    *float64 `json:"first_byte_ms,omitempty"`
+	FirstThoughtMs *float64 `json:"first_thought_ms,omitempty"`
+	FirstContentMs *float64 `json:"first_content_ms,omitempty"`
+	GenerationMs   *float64 `json:"generation_ms,omitempty"`
 	// DeliveryState tracks client delivery outcome (e.g., delivered, broken).
-	DeliveryState string `json:"delivery_state,omitempty"`
+	DeliveryState  string `json:"delivery_state,omitempty"`
+	ProducerResult string `json:"producer_result,omitempty"`
 	// Usage carries the final token accounting (may be nil).
 	Usage map[string]any `json:"usage,omitempty"`
 	// FinishReason mirrors the upstream terminal reason.
@@ -375,13 +376,28 @@ func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs
 	s.metricsRev++
 }
 
-// MarkDelivered records a completed replay while retaining the generation result.
-func (s *Store) MarkDelivered(requestID string) {
+// SyncResumeReceipt records downstream status and delivery without re-inserting
+// a request deleted by retention or by the administrator.
+func (s *Store) SyncResumeReceipt(requestID string, status int, firstByteMs *float64, state string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db != nil {
-		_, _ = s.db.Exec("UPDATE requests SET payload = json_set(payload, '$.delivery_state', 'delivered') WHERE request_id = ? AND json_valid(payload)", requestID)
+	if s.db == nil {
+		return nil
 	}
+	_, err := s.db.Exec(`WITH receipt AS (
+		SELECT CASE
+			WHEN ?1 = 'expired' AND (result = 'awaiting_delivery' OR json_extract(payload, '$.producer_result') = 'success') THEN 'cancelled'
+			WHEN ?1 = 'delivered' AND result = 'awaiting_delivery' THEN COALESCE(json_extract(payload, '$.producer_result'), result)
+			ELSE result END AS final_result
+		FROM requests WHERE request_id = ?4 AND result != 'running' AND json_valid(payload)
+	) UPDATE requests SET result = receipt.final_result, status_code = ?2,
+		payload = json_set(payload, '$.result', receipt.final_result, '$.status_code', ?2,
+			'$.first_byte_ms', COALESCE(json_extract(payload, '$.first_byte_ms'), json(?3)), '$.delivery_state', ?1)
+		FROM receipt WHERE request_id = ?4`, state, status, firstByteJSON(firstByteMs), requestID)
+	if err == nil {
+		s.metricsRev++
+	}
+	return err
 }
 
 func firstByteJSON(v *float64) string {
@@ -406,6 +422,7 @@ func (s *Store) Active() []Record {
 // QueryFilters selects finished requests for listings and downloads.
 type QueryFilters struct {
 	Model, AccountID, KeyID, Result, Search, Protocol string
+	SearchAccountIDs                                  []string
 	Retried                                           *bool
 	MinElapsed                                        int64
 	Since, Until                                      float64
@@ -562,10 +579,16 @@ func (f QueryFilters) conditions() (string, []any) {
 		} else {
 			term = "%" + f.Search + "%"
 		}
-		clauses = append(clauses, "(request_id "+like+" OR model "+like+" OR account_id "+like+" OR json_extract(payload, '$.account_name') "+like+" OR key_id "+like+")")
+		search := "request_id " + like + " OR model " + like + " OR account_id " + like + " OR json_extract(payload, '$.account_name') " + like + " OR key_id " + like
 		for i := 0; i < 5; i++ {
 			params = append(params, term)
 		}
+		if len(f.SearchAccountIDs) > 0 {
+			ids, _ := json.Marshal(f.SearchAccountIDs)
+			search += " OR account_id IN (SELECT value FROM json_each(?))"
+			params = append(params, string(ids))
+		}
+		clauses = append(clauses, "("+search+")")
 	}
 	if f.Protocol != "" {
 		clauses = append(clauses, "json_extract(payload, '$.protocol') = ?")
@@ -819,8 +842,8 @@ func (s *Store) RecoverInterrupted() error {
 		return err
 	}
 	if _, err := tx.Exec(
-		`UPDATE requests SET result = CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END,
-			payload = json_set(payload, '$.result', CASE WHEN result = 'awaiting_delivery' THEN 'cancelled' ELSE result END, '$.delivery_state', 'expired')
+		`UPDATE requests SET result = CASE WHEN result = 'awaiting_delivery' OR json_extract(payload, '$.producer_result') = 'success' THEN 'cancelled' ELSE result END,
+			payload = json_set(payload, '$.result', CASE WHEN result = 'awaiting_delivery' OR json_extract(payload, '$.producer_result') = 'success' THEN 'cancelled' ELSE result END, '$.delivery_state', 'expired')
 			WHERE request_id IN (SELECT request_id FROM finished_requests WHERE json_extract(payload, '$.delivery_state') = 'awaiting_delivery')`,
 	); err != nil {
 		return err

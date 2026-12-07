@@ -9,6 +9,10 @@ import (
 	"time"
 
 	"aistudioapi/internal/domain"
+	"aistudioapi/internal/requestctx"
+	"aistudioapi/internal/requestmemory"
+	"aistudioapi/internal/signatures"
+	"aistudioapi/internal/wire"
 )
 
 // StreamEvent is one protocol-specific streaming event.
@@ -16,6 +20,10 @@ type StreamEvent struct {
 	Event string
 	Data  map[string]any
 }
+
+// streamInterrupted marks a local cancellation or deadline. An adapter must
+// not publish text that it was still holding as a possible stop prefix.
+const streamInterrupted = "_gateway_stream_interrupted"
 
 func randomHex(n int) string {
 	b := make([]byte, n)
@@ -30,7 +38,8 @@ type OpenAIMessage struct {
 	Name             string
 	ToolCallID       string
 	ToolCalls        []any
-	ReasoningContent string
+	ReasoningContent *string
+	ReasoningSig     string
 	ReasoningDetails []any
 	Refusal          any
 }
@@ -42,18 +51,74 @@ func parseOpenAIMessages(raw []any) []OpenAIMessage {
 		if m == nil {
 			continue
 		}
+		reasoning, hasReasoning := m["reasoning_content"].(string)
+		sig := realThoughtSignature(claudeBlockSignature(m))
+		if reasoning == "" && (!hasReasoning || sig == "") {
+			if legacy, ok := m["reasoning"].(string); ok {
+				reasoning, hasReasoning = legacy, true
+			}
+		}
+		var reasoningContent *string
+		if hasReasoning {
+			reasoningContent = &reasoning
+		}
 		out = append(out, OpenAIMessage{
 			Role:             pickString(m, "role"),
 			Content:          m["content"],
 			Name:             pickString(m, "name"),
 			ToolCallID:       pickString(m, "tool_call_id"),
 			ToolCalls:        pickList(m, "tool_calls"),
-			ReasoningContent: pickString(m, "reasoning_content"),
+			ReasoningContent: reasoningContent,
+			ReasoningSig:     sig,
 			ReasoningDetails: pickList(m, "reasoning_details"),
 			Refusal:          m["refusal"],
 		})
 	}
 	return out
+}
+
+func openAIReasoningHistory(msg OpenAIMessage) []map[string]any {
+	hasScalar := msg.ReasoningContent != nil && (*msg.ReasoningContent != "" || msg.ReasoningSig != "")
+	var details []map[string]any
+	var detailText strings.Builder
+	signedDetail := false
+	for _, detail := range msg.ReasoningDetails {
+		dm := asMap(detail)
+		text, hasText := dm["text"].(string)
+		if !hasText {
+			text, hasText = dm["summary"].(string)
+		}
+		rawSig := pickString(dm, "signature")
+		sig := realThoughtSignature(decodeSignatureEnvelope(rawSig))
+		format := strings.ToLower(strings.TrimSpace(pickString(dm, "format")))
+		googleFormat := format == "" || strings.Contains(format, "google") || strings.Contains(format, "gemini")
+		if sig == "" && (format == "google-gemini-v1" || (!hasScalar && googleFormat)) {
+			sig = realThoughtSignature(rawSig)
+		}
+		if !hasText || (text == "" && sig == "") {
+			continue
+		}
+		part := map[string]any{"text": text, "thought": true}
+		if sig != "" {
+			part["thoughtSignature"] = sig
+			signedDetail = true
+		}
+		details = append(details, part)
+		detailText.WriteString(text)
+	}
+	if !hasScalar {
+		return details
+	}
+	// Some clients echo signed, individually owned details with a flattened
+	// display string. Prefer those owners only when they are an exact mirror.
+	if msg.ReasoningSig == "" && signedDetail && detailText.String() == *msg.ReasoningContent {
+		return details
+	}
+	part := map[string]any{"text": *msg.ReasoningContent, "thought": true}
+	if msg.ReasoningSig != "" {
+		part["thoughtSignature"] = msg.ReasoningSig
+	}
+	return []map[string]any{part}
 }
 
 // OpenAIGeminiRequest converts an OpenAI chat request to Gemini.
@@ -108,22 +173,9 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 			}
 		case "assistant":
 			content := GeminiContent{Role: "model"}
-			if msg.ReasoningContent != "" {
-				content.Parts = append(content.Parts, map[string]any{"text": msg.ReasoningContent, "thought": true})
-			}
-			for _, detail := range msg.ReasoningDetails {
-				dm := asMap(detail)
-				if dm == nil {
-					continue
-				}
-				if text := pickString(dm, "text", "summary"); text != "" {
-					part := map[string]any{"text": text, "thought": true}
-					if sig := pickString(dm, "signature"); sig != "" {
-						part["thoughtSignature"] = sig
-						hasExplicitSig = true
-					}
-					content.Parts = append(content.Parts, part)
-				}
+			for _, part := range openAIReasoningHistory(msg) {
+				content.Parts = append(content.Parts, part)
+				hasExplicitSig = hasExplicitSig || part["thoughtSignature"] != nil
 			}
 			if msg.Refusal != nil {
 				if s, ok := msg.Refusal.(string); ok && s != "" {
@@ -542,27 +594,120 @@ func openAIReasoningEffort(raw map[string]any) string {
 }
 
 // OpenAIResponse builds a chat.completion response.
+type chatReasoning struct {
+	trace      *signatures.Trace
+	count      int
+	sawBody    bool
+	firstEmpty bool
+	signature  string
+}
+
+func (r *chatReasoning) thought(part map[string]any) string {
+	text, _ := part["text"].(string)
+	sig := ownedThoughtSignature(part)
+	if text != "" || sig != "" {
+		r.count++
+		if r.count == 1 && !r.sawBody {
+			r.signature, r.firstEmpty = sig, text == ""
+			if sig != "" {
+				return text
+			}
+		}
+	}
+	if r.trace != nil {
+		reason := "thought_part_unrepresentable"
+		if sig != "" {
+			reason = "multi_thought_scalar_limit"
+			if r.sawBody {
+				reason = "thought_after_body"
+			}
+		}
+		r.trace.RecordClientOutDrop("thought", pickString(part, "thoughtSignature"), reason, "", "")
+	}
+	return text
+}
+
+func (r *chatReasoning) writeSignature(message map[string]any) {
+	if r.signature == "" {
+		return
+	}
+	if r.count != 1 {
+		if r.trace != nil {
+			r.trace.RecordClientOutDrop("thought", r.signature, "multi_thought_scalar_limit", "", "")
+		}
+		return
+	}
+	message["extra_content"] = chatSignatureExtra(r.signature)
+	if r.firstEmpty {
+		message["reasoning_content"] = ""
+	}
+	if r.trace != nil {
+		r.trace.RecordClientOutSig("thought", "extra_content.google.thought_signature", r.signature, "", "")
+	}
+}
+
+func (r *chatReasoning) observeBody(part map[string]any) {
+	carrier, name, callID := partSignatureCarrier(part)
+	if carrier == "function_call" || carrier == "inline_data" || pickString(part, "text") != "" ||
+		part["functionResponse"] != nil || part["fileData"] != nil || part["executableCode"] != nil || part["codeExecutionResult"] != nil {
+		r.sawBody = true
+	}
+	if r.trace != nil && carrier != "function_call" {
+		r.trace.RecordClientOutDrop(carrier, pickString(part, "thoughtSignature"), "unsupported_chat_signature_carrier", callID, name)
+	}
+}
+
+func chatSignatureExtra(signature string) map[string]any {
+	return map[string]any{"google": map[string]any{"thought_signature": signature}}
+}
+
 func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
+	return OpenAIResponseWithContext(context.Background(), gemini, requestedModel, stopSequences...)
+}
+
+func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
+	trace := traceFromContext(ctx)
+	if trace != nil {
+		defer trace.EmitInboundLog()
+	}
+	reasoning := chatReasoning{trace: trace}
 	candidates, _ := gemini["candidates"].([]any)
 	var contentParts, reasoningParts []string
 	var toolCalls []any
-	finish := "stop"
+	rawFinish := "STOP"
 	usage := map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+	stops := NewStopSequenceBuffer(stopSequences)
+	flushContent := func() {
+		if pending := stops.Flush(); pending != "" {
+			contentParts = append(contentParts, pending)
+		}
+	}
 	if len(candidates) > 0 {
 		cm := asMap(candidates[0])
+		rawFinish = pickString(cm, "finishReason")
 		contentMap := pickMap(cm, "content")
 		for _, p := range pickList(contentMap, "parts") {
+			if stops.Matched() {
+				break
+			}
 			pm := asMap(p)
 			if pm == nil {
 				continue
 			}
 			if thought, _ := pm["thought"].(bool); thought {
-				if s, ok := pm["text"].(string); ok && s != "" {
+				if s := reasoning.thought(pm); s != "" {
+					flushContent()
 					reasoningParts = append(reasoningParts, s)
 				}
 				continue
 			}
+			reasoning.observeBody(pm)
 			if call := pickMap(pm, "functionCall"); call != nil {
+				flushContent()
+				if !upstreamStoppedNormally(rawFinish) {
+					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
+					continue
+				}
 				argsJSON := marshalToolArgs(call["args"])
 				id := pickString(call, "id")
 				if id == "" {
@@ -577,33 +722,34 @@ func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences 
 					},
 				}
 				if sig := pickString(pm, "thoughtSignature"); sig != "" {
-					tc["extra_content"] = map[string]any{
-						"google": map[string]any{"thought_signature": sig},
+					tc["extra_content"] = chatSignatureExtra(sig)
+					if trace != nil {
+						trace.RecordClientOutSig("function_call", "tool_calls.extra_content.google.thought_signature", sig, id, pickString(call, "name"))
 					}
 				}
 				toolCalls = append(toolCalls, tc)
 				continue
 			}
 			if md := inlineDataMarkdown(pm); md != "" {
+				flushContent()
 				if n := len(contentParts); n > 0 && !strings.HasSuffix(contentParts[n-1], "\n") {
 					contentParts = append(contentParts, "\n")
 				}
 				contentParts = append(contentParts, md)
 				continue
 			}
-			if s, ok := pm["text"].(string); ok && s != "" {
-				contentParts = append(contentParts, s)
+			if s := pickString(pm, "text"); s != "" {
+				if text := stops.Feed(s, false); text != "" {
+					contentParts = append(contentParts, text)
+				}
 			}
 		}
-		finish = openAIFinishReason(pickString(cm, "finishReason"), len(toolCalls) > 0)
 	}
+	flushContent()
 	content := strings.Join(contentParts, "")
-	if len(stopSequences) > 0 && content != "" {
-		trimmed, matched := ApplyStopSequences(content, stopSequences)
-		content = trimmed
-		if matched != "" {
-			finish = "stop"
-		}
+	finish := openAIFinishReason(rawFinish, len(toolCalls) > 0)
+	if stops.Matched() && upstreamStoppedNormally(rawFinish) {
+		finish = "stop"
 	}
 	if um := pickMap(gemini, "usageMetadata"); um != nil {
 		usage = openAIUsage(um)
@@ -612,6 +758,7 @@ func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences 
 	if len(reasoningParts) > 0 {
 		message["reasoning_content"] = strings.Join(reasoningParts, "")
 	}
+	reasoning.writeSignature(message)
 	if len(toolCalls) > 0 {
 		message["tool_calls"] = toolCalls
 	}
@@ -627,7 +774,7 @@ func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences 
 
 func openAIFinishReason(raw string, hasTools bool) string {
 	switch raw {
-	case "STOP":
+	case "", "STOP":
 		if hasTools {
 			return "tool_calls"
 		}
@@ -640,21 +787,72 @@ func openAIFinishReason(raw string, hasTools bool) string {
 		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
 		return "content_filter"
 	default:
-		if hasTools {
-			return "tool_calls"
-		}
-		return "stop"
+		return "length"
 	}
 }
 
-func streamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
+func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
 	return func(yield func(map[string]any) bool) {
+		// A complete JSON object can still be an unfinished tool call in a
+		// truncated generation. Preserve order while waiting for an explicit STOP.
+		mem := requestmemory.FromContext(ctx)
+		trace := traceFromContext(ctx)
+		var pending []map[string]any
+		publishPending := func(confirmed bool) bool {
+			for _, frame := range pending {
+				if !confirmed {
+					frame = withoutUnconfirmedCalls(frame, trace)
+				}
+				if !yield(frame) {
+					return false
+				}
+			}
+			pending = nil
+			return true
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case frame, ok := <-frames:
-				if !ok || !yield(frame) {
+				if !ok {
+					if len(pending) > 0 && ctx.Err() == nil && publishPending(false) {
+						yield(StreamFailureFrame(domain.TransportErrorf("upstream stream closed before confirming its tool calls")))
+					}
+					return
+				}
+				if frame["error"] != nil {
+					if frame[streamInterrupted] == true || publishPending(false) {
+						yield(frame)
+					}
+					return
+				}
+				finish := ""
+				for _, c := range pickList(frame, "candidates") {
+					if reason := pickString(asMap(c), "finishReason"); reason != "" {
+						finish = reason
+						break
+					}
+				}
+				if finish != "" {
+					confirmed := finish == "STOP"
+					if !publishPending(confirmed) {
+						return
+					}
+					if !confirmed {
+						frame = withoutUnconfirmedCalls(frame, trace)
+					}
+				} else if len(pending) > 0 || responseHasFunctionCall(frame) {
+					if err := mem.AddBufferedOutput(wire.WireSizeEstimate(frame)); err != nil {
+						budgetErr := domain.MemoryLimitError()
+						requestctx.GetTracker(ctx).SetFailure(budgetErr.Status, budgetErr.Message)
+						yield(StreamFailureFrame(budgetErr))
+						return
+					}
+					pending = append(pending, frame)
+					continue
+				}
+				if !yield(frame) {
 					return
 				}
 			}
@@ -682,6 +880,11 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 	out := make(chan StreamEvent, 1)
 	go func() {
 		defer close(out)
+		trace := traceFromContext(ctx)
+		if trace != nil {
+			defer trace.EmitInboundLog()
+		}
+		reasoning := chatReasoning{trace: trace}
 		id := "chatcmpl-" + randomHex(14)
 		created := time.Now().Unix()
 		chunk := func(delta map[string]any, finish any) map[string]any {
@@ -704,16 +907,19 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		rawFinish := "STOP"
 		toolIndex := 0
 		stopBuf := NewStopSequenceBuffer(stopSequences)
-		for frame := range streamFrames(ctx, frames) {
+		emitContent := func(text string) bool {
+			return text == "" || emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": text}, nil)})
+		}
+		for frame := range confirmedStreamFrames(ctx, frames) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
+				if frame[streamInterrupted] != true && !emitContent(stopBuf.Flush()) {
+					return
+				}
 				emitStreamEvent(ctx, out, StreamEvent{Data: map[string]any{"error": errMap}})
 				return
 			}
 			if um := pickMap(frame, "usageMetadata"); um != nil {
 				usage = openAIUsage(um)
-			}
-			if stopBuf.Matched() {
-				continue
 			}
 			candidates, _ := frame["candidates"].([]any)
 			for _, c := range candidates {
@@ -731,14 +937,18 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						continue
 					}
 					if thought, _ := pm["thought"].(bool); thought {
-						if s, ok := pm["text"].(string); ok && s != "" {
-							if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"reasoning_content": s}, nil)}) {
+						if s := reasoning.thought(pm); s != "" {
+							if !emitContent(stopBuf.Flush()) || !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"reasoning_content": s}, nil)}) {
 								return
 							}
 						}
 						continue
 					}
+					reasoning.observeBody(pm)
 					if call := pickMap(pm, "functionCall"); call != nil {
+						if !emitContent(stopBuf.Flush()) {
+							return
+						}
 						argsJSON := marshalToolArgs(call["args"])
 						callID := pickString(call, "id")
 						if callID == "" {
@@ -748,32 +958,25 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 							"index": toolIndex, "id": callID, "type": "function",
 							"function": map[string]any{"name": pickString(call, "name"), "arguments": argsJSON},
 						}
-						if sig := pickString(pm, "thoughtSignature"); sig != "" {
-							tc["extra_content"] = map[string]any{
-								"google": map[string]any{"thought_signature": sig},
-							}
+						sig := pickString(pm, "thoughtSignature")
+						if sig != "" {
+							tc["extra_content"] = chatSignatureExtra(sig)
 						}
 						if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"tool_calls": []any{tc}}, nil)}) {
 							return
 						}
+						if trace != nil {
+							trace.RecordClientOutSig("function_call", "tool_calls.extra_content.google.thought_signature", sig, callID, pickString(call, "name"))
+						}
 						toolIndex++
 						continue
 					}
-					textOut := ""
 					if md := inlineDataMarkdown(pm); md != "" {
-						textOut = md
-					} else if s, ok := pm["text"].(string); ok && s != "" {
-						textOut = s
-					}
-					if textOut != "" {
-						if stopBuf.Active() {
-							textOut = stopBuf.Feed(textOut, false)
+						if !emitContent(stopBuf.Flush()) || !emitContent(md) {
+							return
 						}
-						if textOut != "" {
-							if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": textOut}, nil)}) {
-								return
-							}
-						}
+					} else if text := pickString(pm, "text"); text != "" && !emitContent(stopBuf.Feed(text, false)) {
+						return
 					}
 				}
 			}
@@ -781,16 +984,16 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		if ctx.Err() != nil {
 			return
 		}
-		if rem := stopBuf.Flush(); rem != "" {
-			if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": rem}, nil)}) {
-				return
-			}
+		if !emitContent(stopBuf.Flush()) {
+			return
 		}
 		finish := openAIFinishReason(rawFinish, toolIndex > 0)
-		if stopBuf.Matched() {
+		if stopBuf.Matched() && upstreamStoppedNormally(rawFinish) {
 			finish = "stop"
 		}
-		if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{}, finish)}) {
+		finalDelta := map[string]any{}
+		reasoning.writeSignature(finalDelta)
+		if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(finalDelta, finish)}) {
 			return
 		}
 		if includeUsage {

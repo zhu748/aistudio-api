@@ -271,25 +271,62 @@ func (s *Service) selectAccount(model string) (accounts.Meta, error) {
 	return active, nil
 }
 
-func (s *Service) captureAccount(model string) (accounts.Meta, gateway.SessionContext, error) {
+type retryAccount struct {
+	id        string
+	alternate bool
+}
+
+func (s *Service) preferredRetryAccount(model string, retry retryAccount, required []string) (accounts.Meta, bool) {
+	if retry.id == "" {
+		return accounts.Meta{}, false
+	}
+	if retry.alternate && s.Rotator != nil {
+		next := s.Rotator.GetNextAccount(model, s.Store.ActiveID(), retry.id, required, nil, false)
+		if next != nil && next.ID != retry.id && s.Rotator.IsAccountAvailable(next.ID, model) {
+			return *next, true
+		}
+	}
+	previous, ok := s.Store.Get(retry.id)
+	if !ok || !previous.Enabled || previous.VerificationRequired ||
+		(len(required) != 0 && !tierAllowed(required, previous.Tier)) ||
+		(s.Rotator != nil && !s.Rotator.IsAccountAvailable(previous.ID, model)) {
+		return accounts.Meta{}, false
+	}
+	return previous, true
+}
+
+func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
 	required := s.requiredTiers(model)
 	const maxCredentialAttempts = 4
 	var lastErr error
 	for i := 0; i < maxCredentialAttempts; i++ {
-		active, err := s.selectAccount(model)
+		active, preferred := s.preferredRetryAccount(model, retry, required)
+		retry = retryAccount{}
+		var err error
+		if !preferred {
+			active, err = s.selectAccount(model)
+		}
 		if err != nil {
 			if lastErr != nil {
 				return accounts.Meta{}, gateway.SessionContext{}, lastErr
 			}
 			return accounts.Meta{}, gateway.SessionContext{}, err
 		}
-		authPath := s.Store.AuthPath(active.ID)
-		meta := &active
+		var sess gateway.SessionContext
 		if active.ID == "" {
-			authPath = s.Settings.AuthFile
-			meta = nil
+			sess, err = s.Client.Session.AccountContext(s.Settings.AuthFile, nil)
+		} else {
+			var fresh accounts.Meta
+			var cookies map[string]string
+			fresh, cookies, err = s.Store.LoadCredentials(active.ID)
+			if err == nil {
+				if !fresh.Enabled || fresh.VerificationRequired || (len(required) > 0 && !tierAllowed(required, fresh.Tier)) {
+					continue
+				}
+				active = fresh
+				sess = s.Client.Session.AccountSnapshot(s.Store.AuthPath(active.ID), active, cookies)
+			}
 		}
-		sess, err := s.Client.Session.AccountContext(authPath, meta)
 		if err != nil {
 			lastErr = domain.TransportErrorf("failed to load account credentials: %s", err.Error())
 			if active.ID != "" && s.TrySwitchAccount(model, active.ID, required, false, false) {
@@ -358,12 +395,12 @@ func (s *Service) rotateAccountCookies(ctx context.Context, accountID string) {
 	if s == nil || s.Store == nil || accountID == "" {
 		return
 	}
-	cookies, err := s.Store.LoadCookies(accountID)
+	meta, cookies, err := s.Store.LoadCredentials(accountID)
 	if err != nil || len(cookies) == 0 {
 		return
 	}
 	proxy := ""
-	if meta, ok := s.Store.Get(accountID); ok && meta.ProxyURL != nil && strings.TrimSpace(*meta.ProxyURL) != "" {
+	if meta.ProxyURL != nil && strings.TrimSpace(*meta.ProxyURL) != "" {
 		proxy = strings.TrimSpace(*meta.ProxyURL)
 	} else if s.Client != nil && s.Client.Session != nil {
 		proxy = s.Client.Session.GlobalProxy()
@@ -395,16 +432,16 @@ func (s *Service) recordAccountMeta(ctx context.Context, serving accounts.Meta, 
 	if tracker == nil {
 		return
 	}
-	tracker.SetAccount(serving.ID, serving.Name, sess.ProxyURL)
+	tracker.SetAccount(serving.ID, serving.DisplayName(), sess.ProxyURL)
 	if s.Client != nil && s.Client.Signer != nil {
 		tracker.SetSigner(s.Client.Signer.ServerURL())
 	}
 	tracker.SetModel(strings.TrimPrefix(model, "models/"), "")
 }
 
-func (s *Service) recordStatsAndRotator(servingID, model string, success bool, usage map[string]any, finish string) {
+func (s *Service) recordStatsAndRotator(servingID, model string, attemptedAt time.Time, success bool, usage map[string]any, finish string) {
 	if s.Rotator != nil && servingID != "" {
-		s.Rotator.RecordOutcome(servingID, model, success, usage)
+		s.Rotator.RecordAttemptOutcome(servingID, model, attemptedAt, success, usage)
 	}
 	if s.Stats != nil {
 		status := "error"
@@ -416,7 +453,7 @@ func (s *Service) recordStatsAndRotator(servingID, model string, success bool, u
 }
 
 func (s *Service) recordTerminalError(servingID, model string, err error) {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	e := domain.AsError(err)
@@ -424,7 +461,7 @@ func (s *Service) recordTerminalError(servingID, model string, err error) {
 	if e.Kind == domain.KindUsageLimit {
 		return
 	}
-	s.recordStatsAndRotator(servingID, model, false, nil, "")
+	s.recordStatsAndRotator(servingID, model, time.Time{}, false, nil, "")
 }
 
 // traceFromContext extracts the per-request signature trace (nil outside
@@ -483,6 +520,39 @@ func sendFrame(ctx context.Context, out chan<- map[string]any, frame map[string]
 	}
 }
 
+func recordAttempt(ctx context.Context, start time.Time, err error) {
+	code, message := 0, ""
+	if err != nil {
+		code, message, _ = domain.ClassifyPayload(err)
+	}
+	requestctx.EndAttempt(ctx, time.Since(start), code, message)
+}
+
+func recordGenerationConfig(ctx context.Context, gc *wire.GenerationConfig) {
+	if requestctx.GetTracker(ctx) == nil || gc == nil {
+		return
+	}
+	effective := map[string]any{}
+	for _, key := range []string{"temperature", "top_p", "top_k", "max_tokens"} {
+		if value, ok := asFloat(gc.GetAttr(key)); ok {
+			effective[key] = value
+		}
+	}
+	thinking := asList(gc.Get(wire.GCThinkingConfig))
+	for key, slot := range map[string]int{"thinking_mode": wire.ThinkingModeSlot, "thinking_budget": wire.ThinkingBudgetSlot} {
+		if value, ok := asInt(wire.GetAt(thinking, slot)); ok {
+			effective[key] = value
+		}
+	}
+	if level, ok := asInt(wire.GetAt(thinking, wire.ThinkingLevelSlot)); ok {
+		if name := wire.ThinkingLevel(level).Name(); name != "" {
+			effective["thinking_level"] = strings.ToLower(name)
+		}
+	}
+	requestctx.SetEffectiveParameters(ctx, effective)
+	requestctx.RecordEvent(ctx, "configured", "已解析生成参数")
+}
+
 // GenerateContent performs a unary generation with retries and failover.
 func (s *Service) GenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool) (map[string]any, error) {
 	requestedModel := strings.TrimPrefix(model, "models/")
@@ -497,6 +567,7 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 	if err != nil {
 		return nil, err
 	}
+	recordGenerationConfig(ctx, wireReq.GenerationConfig)
 	override := antiOverride
 	if variant.AntiTruncation && override == nil {
 		v := true
@@ -511,24 +582,22 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 	if trace != nil {
 		trace.RecordClientContents(wireReq.Contents)
 	}
-	attempts := s.maxRetries() + 5
-	auth403Count := 0
-	transientRetries := 0
+	retries := generationRetries{maxAttempts: s.maxRetries()}
+	attempts := retries.maxAttempts + 5
 	var lastErr error
 	var lastServingID string
 	var prevServingID string
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
-			return nil, domain.AsError(ctx.Err())
+			return nil, ctx.Err()
 		}
-		serving, sess, err := s.captureAccount(model)
+		serving, sess, err := s.captureAccount(model, retries.takeAccount())
 		if err != nil {
 			return nil, err
 		}
 		servingID := serving.ID
 		if prevServingID != "" && servingID != prevServingID {
-			auth403Count = 0
-			transientRetries = 0
+			retries.auth403 = 0
 			if req.MigrateHistory {
 				migration = gateway.NewHistorySignatureMigration()
 			}
@@ -549,22 +618,10 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 		if err == nil && len(output.Candidates) == 0 {
 			err = domain.TransportErrorf("upstream returned no usable content or finish reason on HTTP 200")
 		}
+		recordAttempt(ctx, attemptStart, err)
 		if err == nil {
 			waa.Default.RecordProofAccepted(servingID)
-			if tracker != nil {
-				tracker.MarkFirstByte()
-				tracker.AddAttempt(requestctx.AttemptInfo{
-					AccountID:  servingID,
-					Proxy:      sess.ProxyURL,
-					StatusCode: 200,
-					ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-				})
-			}
 			RestoreAntiTruncationOutput(output, atCtx)
-			if trace != nil && len(output.Candidates) > 0 {
-				trace.RecordClientOutParts(output.Candidates[0].OrderedParts)
-				trace.EmitInboundLog()
-			}
 			responseModel := output.Model
 			if responseModel == "" {
 				responseModel = strings.TrimPrefix(model, "models/")
@@ -577,31 +634,21 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 			}
 			if !HasBufferedOutput(resp) {
 				resp = appendDiagnostic(resp, fmt.Sprintf(EmptyOutputDiagnostic, finish))
-				s.recordStatsAndRotator(servingID, model, false, nil, finish)
+				s.recordStatsAndRotator(servingID, model, attemptStart, false, nil, finish)
 			} else {
-				s.recordStatsAndRotator(servingID, model, true, output.Usage, finish)
+				s.recordStatsAndRotator(servingID, model, attemptStart, true, output.Usage, finish)
 			}
 			return resp, nil
 		}
 		lastErr = err
-		if tracker != nil {
-			status, msg, _ := domain.ClassifyPayload(err)
-			tracker.AddAttempt(requestctx.AttemptInfo{
-				AccountID:  servingID,
-				Proxy:      sess.ProxyURL,
-				StatusCode: status,
-				ErrorCode:  status,
-				ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-				Error:      msg,
-			})
-		}
 		if domain.IsCorruptedThoughtSignature(err) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
 			// Upstream rejected an externally-imported history
 			// signature: retry once with SKIP-migrated turns.
 			migration.Retrying = true
+			retries.account = retryAccount{id: servingID}
 			continue
 		}
-		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &transientRetries, false, &auth403Count)
+		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &retries, false)
 		if !retry {
 			s.recordTerminalError(servingID, model, httpErr)
 			if tracker != nil {
@@ -641,17 +688,37 @@ func appendDiagnostic(resp map[string]any, text string) map[string]any {
 	return resp
 }
 
-func (s *Service) handleAttemptError(ctx context.Context, err error, model, servingID string, transientRetries *int, yielded bool, auth403Count *int) (bool, error) {
+type generationRetries struct {
+	maxAttempts int
+	transient   int
+	auth403     int
+	account     retryAccount
+}
+
+func (r *generationRetries) takeAccount() retryAccount {
+	next := r.account
+	r.account = retryAccount{}
+	return next
+}
+
+func (r *generationRetries) retryTransient(ctx context.Context, err error, servingID string, limit int, backoff bool) (bool, error) {
+	if r.transient >= min(limit, r.maxAttempts-1) {
+		return false, err
+	}
+	if backoff && !sleepBackoff(ctx, r.transient) {
+		return false, ctx.Err()
+	}
+	r.transient++
+	r.account = retryAccount{id: servingID, alternate: backoff}
+	return true, nil
+}
+
+func (s *Service) handleAttemptError(ctx context.Context, err error, model, servingID string, retries *generationRetries, yielded bool) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	e := domain.AsError(err)
 	required := s.requiredTiers(model)
-	nextTransient := func() int {
-		if transientRetries == nil {
-			return 0
-		}
-		cur := *transientRetries
-		*transientRetries++
-		return cur
-	}
 	switch {
 	case e.Kind == domain.KindSessionExpired:
 		if !yielded && s.TrySwitchAccount(model, servingID, required, true, false) {
@@ -691,11 +758,8 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			}
 			return false, e
 		}
-		count := 1
-		if auth403Count != nil {
-			*auth403Count++
-			count = *auth403Count
-		}
+		retries.auth403++
+		count := retries.auth403
 		waa.Default.RecordProofRejected(servingID)
 		if count == 1 && !waa.Default.IsDegraded() && s.Rotator != nil && servingID != "" {
 			s.Rotator.RecordAuthError(servingID, model)
@@ -708,9 +772,11 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			if s.Client != nil && s.Client.Session != nil {
 				s.Client.Session.InvalidateProofCache()
 			}
+			retries.account = retryAccount{id: servingID}
 			return true, nil
 		case 3, 4:
 			s.rotateAccountCookies(ctx, servingID)
+			retries.account = retryAccount{id: servingID}
 			return true, nil
 		case 5:
 			if s.TrySwitchAccount(model, servingID, required, false, false) {
@@ -732,49 +798,14 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			return true, nil
 		}
 		return false, e
-	case e.Kind == domain.KindMemory || e.Kind == domain.KindSize:
-		return false, e
-	case e.Kind == domain.KindTransport:
-		if !yielded {
-			if tr := nextTransient(); tr < 2 {
-				if !sleepBackoff(ctx, tr) {
-					return false, domain.AsError(ctx.Err())
-				}
-				return true, nil
-			}
-		}
-		return false, e
-	case e.Kind == domain.KindRequest:
-		if !yielded && e.Status == 204 {
-			if tr := nextTransient(); tr == 0 {
-				return true, nil
-			}
-		}
-		if !yielded && (e.Status == 502 || e.Status == 503 || e.Status == 504) {
-			if tr := nextTransient(); tr < 2 {
-				if !sleepBackoff(ctx, tr) {
-					return false, domain.AsError(ctx.Err())
-				}
-				return true, nil
-			}
-		}
-		if !yielded && domain.IsTransientRPCError(e) {
-			if tr := nextTransient(); tr < 2 {
-				return true, nil
-			}
-		}
-		return false, e
-	default:
-		if !yielded && domain.IsRetryableUpstreamError(e) {
-			if tr := nextTransient(); tr < 2 {
-				if !sleepBackoff(ctx, tr) {
-					return false, domain.AsError(ctx.Err())
-				}
-				return true, nil
-			}
-		}
-		return false, e
+	case !yielded && e.Kind == domain.KindRequest && e.Status == 204:
+		return retries.retryTransient(ctx, e, servingID, 1, false)
+	case !yielded && domain.IsTransientRPCError(e):
+		return retries.retryTransient(ctx, e, servingID, 2, false)
+	case !yielded && domain.IsRetryableUpstreamError(e):
+		return retries.retryTransient(ctx, e, servingID, 2, true)
 	}
+	return false, e
 }
 
 func sleepBackoff(ctx context.Context, attempt int) bool {
@@ -829,7 +860,7 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 		if ctx.Err() != nil {
 			return nil, domain.AsError(ctx.Err())
 		}
-		serving, sess, err := s.captureAccount(model)
+		serving, sess, err := s.captureAccount(model, retryAccount{})
 		if err != nil {
 			return nil, err
 		}
@@ -887,6 +918,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 	requestedModel := strings.TrimPrefix(model, "models/")
 	variant, _ := ResolveModelVariant(model)
 	model = variant.ModelPath
+	responseModel := strings.TrimPrefix(model, "models/")
 	req.Model = model
 	tracker := requestctx.GetTracker(ctx)
 	if tracker != nil {
@@ -896,6 +928,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 	if err != nil {
 		return nil, err
 	}
+	recordGenerationConfig(ctx, wireReq.GenerationConfig)
 	override := antiOverride
 	if variant.AntiTruncation && override == nil {
 		v := true
@@ -917,26 +950,23 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 	}
 	go func() {
 		defer close(out)
-		attempts := s.maxRetries() + 5
-		auth403Count := 0
-		transientRetries := 0
+		retries := generationRetries{maxAttempts: s.maxRetries()}
+		attempts := retries.maxAttempts + 5
 		var lastErr error
 		var lastServingID string
 		var prevServingID string
 		for attempt := 0; attempt < attempts; attempt++ {
 			if ctx.Err() != nil {
-				sendFrame(ctx, out, errorFrame(domain.AsError(ctx.Err())))
 				return
 			}
-			serving, sess, err := s.captureAccount(model)
+			serving, sess, err := s.captureAccount(model, retries.takeAccount())
 			if err != nil {
-				sendFrame(ctx, out, errorFrame(err))
+				sendFrame(ctx, out, StreamFailureFrame(err))
 				return
 			}
 			servingID := serving.ID
 			if prevServingID != "" && servingID != prevServingID {
-				auth403Count = 0
-				transientRetries = 0
+				retries.auth403 = 0
 				if req.MigrateHistory {
 					migration = gateway.NewHistorySignatureMigration()
 				}
@@ -958,18 +988,11 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			if err != nil {
 				cancelAttempt()
 				lastErr = err
-				if tracker != nil {
-					status, msg, _ := domain.ClassifyPayload(err)
-					tracker.AddAttempt(requestctx.AttemptInfo{
-						AccountID:  servingID,
-						Proxy:      sess.ProxyURL,
-						StatusCode: status,
-						ErrorCode:  status,
-						ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-						Error:      msg,
-					})
+				recordAttempt(ctx, attemptStart, err)
+				if ctx.Err() != nil {
+					return
 				}
-				retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &transientRetries, false, &auth403Count)
+				retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &retries, false)
 				if retry {
 					if httpErr != nil {
 						lastErr = httpErr
@@ -981,7 +1004,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 					_, msg, _ := domain.ClassifyPayload(httpErr)
 					tracker.SetError(msg)
 				}
-				sendFrame(ctx, out, errorFrame(httpErr))
+				sendFrame(ctx, out, StreamFailureFrame(httpErr))
 				return
 			}
 			atStream := NewAntiTruncationStream(atCtx)
@@ -1014,15 +1037,9 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 						}
 						if !yielded {
 							waa.Default.RecordProofAccepted(servingID)
-							if tracker != nil {
-								tracker.MarkFirstByte()
-							}
-						}
-						if trace != nil && outPart.ThoughtSignature != "" {
-							carrier, name, callID := partSignatureCarrier(outPart.Part)
-							trace.RecordClientOutSig(carrier, "thoughtSignature", outPart.ThoughtSignature, name, callID)
 						}
 						frame := map[string]any{
+							"modelVersion": responseModel,
 							"candidates": []any{map[string]any{
 								"content": map[string]any{"role": "model", "parts": []any{outPart.Part}},
 								"index":   0,
@@ -1033,6 +1050,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 						}
 						if !sendFrame(ctx, out, frame) {
 							cancelAttempt()
+							recordAttempt(ctx, attemptStart, ctx.Err())
 							return
 						}
 						yielded = true
@@ -1052,6 +1070,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			}
 			cancelAttempt()
 			if ctx.Err() != nil {
+				recordAttempt(ctx, attemptStart, ctx.Err())
 				return
 			}
 			if streamErr == nil && non200Status != 0 {
@@ -1060,6 +1079,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			if streamErr == nil && !completed {
 				streamErr = domain.TransportErrorf("upstream stream closed without a terminal event")
 			}
+			recordAttempt(ctx, attemptStart, streamErr)
 			if streamErr == nil {
 				if !yielded {
 					waa.Default.RecordProofAccepted(servingID)
@@ -1068,14 +1088,8 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 					if len(outPart.Part) == 0 {
 						continue
 					}
-					if !yielded && tracker != nil {
-						tracker.MarkFirstByte()
-					}
-					if trace != nil && outPart.ThoughtSignature != "" {
-						carrier, name, callID := partSignatureCarrier(outPart.Part)
-						trace.RecordClientOutSig(carrier, "thoughtSignature", outPart.ThoughtSignature, name, callID)
-					}
 					frame := map[string]any{
+						"modelVersion": responseModel,
 						"candidates": []any{map[string]any{
 							"content": map[string]any{"role": "model", "parts": []any{outPart.Part}},
 							"index":   0,
@@ -1092,6 +1106,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				if includeStartUsage && len(lastUsage) > 0 && !finishSet {
 					// Emit a leading usage-only frame for clients that request it.
 					terminal := map[string]any{
+						"modelVersion":  responseModel,
 						"candidates":    []any{map[string]any{"content": map[string]any{"role": "model", "parts": []any{}}, "index": 0}},
 						"usageMetadata": EncodeUsageMetadata(lastUsage),
 					}
@@ -1104,6 +1119,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				}
 				finishStr := domain.ToGeminiFinishReason(finishReason, finishSet)
 				terminal := map[string]any{
+					"modelVersion": responseModel,
 					"candidates": []any{map[string]any{
 						"content":      map[string]any{"role": "model", "parts": []any{}},
 						"finishReason": finishStr,
@@ -1117,57 +1133,37 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				if !sendFrame(ctx, out, terminal) {
 					return
 				}
-				if trace != nil {
-					trace.EmitInboundLog()
-				}
 				if tracker != nil {
-					tracker.MarkFirstByte()
 					tracker.SetFinishReason(finishStr)
 					tracker.SetUsage(lastUsage)
-					tracker.AddAttempt(requestctx.AttemptInfo{
-						AccountID:  servingID,
-						Proxy:      sess.ProxyURL,
-						StatusCode: 200,
-						ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-					})
 				}
-				s.recordStatsAndRotator(servingID, model, yielded, lastUsage, finishStr)
+				s.recordStatsAndRotator(servingID, model, attemptStart, yielded, lastUsage, finishStr)
 				return
 			}
 			lastErr = streamErr
-			if tracker != nil {
-				status, msg, _ := domain.ClassifyPayload(streamErr)
-				tracker.AddAttempt(requestctx.AttemptInfo{
-					AccountID:  servingID,
-					Proxy:      sess.ProxyURL,
-					StatusCode: status,
-					ErrorCode:  status,
-					ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-					Error:      msg,
-				})
-			}
 			if yielded {
-				_, httpErr := s.handleAttemptError(ctx, streamErr, model, servingID, &transientRetries, true, &auth403Count)
+				_, httpErr := s.handleAttemptError(ctx, streamErr, model, servingID, &retries, true)
 				s.recordTerminalError(servingID, model, httpErr)
 				if tracker != nil {
 					_, msg, _ := domain.ClassifyPayload(httpErr)
 					tracker.SetError(msg)
 				}
-				sendFrame(ctx, out, errorFrame(httpErr))
+				sendFrame(ctx, out, StreamFailureFrame(httpErr))
 				return
 			}
 			if domain.IsCorruptedThoughtSignature(streamErr) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
 				migration.Retrying = true
+				retries.account = retryAccount{id: servingID}
 				continue
 			}
-			retry, httpErr := s.handleAttemptError(ctx, streamErr, model, servingID, &transientRetries, false, &auth403Count)
+			retry, httpErr := s.handleAttemptError(ctx, streamErr, model, servingID, &retries, false)
 			if !retry {
 				s.recordTerminalError(servingID, model, httpErr)
 				if tracker != nil {
 					_, msg, _ := domain.ClassifyPayload(httpErr)
 					tracker.SetError(msg)
 				}
-				sendFrame(ctx, out, errorFrame(httpErr))
+				sendFrame(ctx, out, StreamFailureFrame(httpErr))
 				return
 			}
 			if httpErr != nil {
@@ -1182,7 +1178,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			_, msg, _ := domain.ClassifyPayload(lastErr)
 			tracker.SetError(msg)
 		}
-		sendFrame(ctx, out, errorFrame(lastErr))
+		sendFrame(ctx, out, StreamFailureFrame(lastErr))
 	}()
 	return out, nil
 }
@@ -1192,26 +1188,23 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 func (s *Service) streamBufferedAntiTruncation(ctx context.Context, model string, req *GeminiRequest, wireReq *wire.Request, normTools, normToolConfig []any, atCtx *AntiTruncationContext, migration *gateway.HistorySignatureMigration, trace *signatures.Trace, out chan map[string]any) {
 	defer close(out)
 	tracker := requestctx.GetTracker(ctx)
-	attempts := s.maxRetries() + 5
-	auth403Count := 0
-	transientRetries := 0
+	retries := generationRetries{maxAttempts: s.maxRetries()}
+	attempts := retries.maxAttempts + 5
 	var lastErr error
 	var lastServingID string
 	var prevServingID string
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
-			sendFrame(ctx, out, errorFrame(domain.AsError(ctx.Err())))
 			return
 		}
-		serving, sess, err := s.captureAccount(model)
+		serving, sess, err := s.captureAccount(model, retries.takeAccount())
 		if err != nil {
-			sendFrame(ctx, out, errorFrame(err))
+			sendFrame(ctx, out, StreamFailureFrame(err))
 			return
 		}
 		servingID := serving.ID
 		if prevServingID != "" && servingID != prevServingID {
-			auth403Count = 0
-			transientRetries = 0
+			retries.auth403 = 0
 			if req.MigrateHistory {
 				migration = gateway.NewHistorySignatureMigration()
 			}
@@ -1232,12 +1225,13 @@ func (s *Service) streamBufferedAntiTruncation(ctx context.Context, model string
 		if err == nil && len(output.Candidates) == 0 {
 			err = domain.TransportErrorf("upstream returned no usable content or finish reason on HTTP 200")
 		}
+		recordAttempt(ctx, attemptStart, err)
+		if ctx.Err() != nil {
+			return
+		}
 		if err == nil {
 			waa.Default.RecordProofAccepted(servingID)
 			RestoreAntiTruncationOutput(output, atCtx)
-			if trace != nil && len(output.Candidates) > 0 {
-				trace.RecordClientOutParts(output.Candidates[0].OrderedParts)
-			}
 			responseModel := output.Model
 			if responseModel == "" {
 				responseModel = strings.TrimPrefix(model, "models/")
@@ -1245,52 +1239,33 @@ func (s *Service) streamBufferedAntiTruncation(ctx context.Context, model string
 			resp := BuildGeminiResponse(output, responseModel)
 			finish := domain.ToGeminiFinishReason(output.Candidates[0].FinishReason, output.Candidates[0].FinishReasonSet)
 			if tracker != nil {
-				tracker.MarkFirstByte()
 				tracker.SetFinishReason(finish)
 				tracker.SetUsage(output.Usage)
-				tracker.AddAttempt(requestctx.AttemptInfo{
-					AccountID:  servingID,
-					Proxy:      sess.ProxyURL,
-					StatusCode: 200,
-					ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-				})
 			}
 			if !HasBufferedOutput(resp) {
 				resp = appendDiagnostic(resp, fmt.Sprintf(EmptyOutputDiagnostic, finish))
-				s.recordStatsAndRotator(servingID, model, false, nil, finish)
+				resp[nativeOutputDiagnostic] = true
+				s.recordStatsAndRotator(servingID, model, attemptStart, false, nil, finish)
 			} else {
-				s.recordStatsAndRotator(servingID, model, true, output.Usage, finish)
-			}
-			if trace != nil {
-				trace.EmitInboundLog()
+				s.recordStatsAndRotator(servingID, model, attemptStart, true, output.Usage, finish)
 			}
 			sendFrame(ctx, out, resp)
 			return
 		}
 		lastErr = err
-		if tracker != nil {
-			status, msg, _ := domain.ClassifyPayload(err)
-			tracker.AddAttempt(requestctx.AttemptInfo{
-				AccountID:  servingID,
-				Proxy:      sess.ProxyURL,
-				StatusCode: status,
-				ErrorCode:  status,
-				ElapsedMs:  time.Since(attemptStart).Milliseconds(),
-				Error:      msg,
-			})
-		}
 		if domain.IsCorruptedThoughtSignature(err) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
 			migration.Retrying = true
+			retries.account = retryAccount{id: servingID}
 			continue
 		}
-		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &transientRetries, false, &auth403Count)
+		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &retries, false)
 		if !retry {
 			s.recordTerminalError(servingID, model, httpErr)
 			if tracker != nil {
 				_, msg, _ := domain.ClassifyPayload(httpErr)
 				tracker.SetError(msg)
 			}
-			sendFrame(ctx, out, errorFrame(httpErr))
+			sendFrame(ctx, out, StreamFailureFrame(httpErr))
 			return
 		}
 		if httpErr != nil {
@@ -1305,12 +1280,17 @@ func (s *Service) streamBufferedAntiTruncation(ctx context.Context, model string
 		_, msg, _ := domain.ClassifyPayload(lastErr)
 		tracker.SetError(msg)
 	}
-	sendFrame(ctx, out, errorFrame(lastErr))
+	sendFrame(ctx, out, StreamFailureFrame(lastErr))
 }
 
-func errorFrame(err error) map[string]any {
+// StreamFailureFrame keeps a local interruption distinct from an upstream failure.
+func StreamFailureFrame(err error) map[string]any {
 	status, message, statusStr := domain.ClassifyPayload(err)
-	return map[string]any{"error": map[string]any{
+	frame := map[string]any{"error": map[string]any{
 		"code": status, "message": message, "status": statusStr,
 	}}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		frame[streamInterrupted] = true
+	}
+	return frame
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -16,6 +17,9 @@ import (
 	"time"
 
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/history"
+	"aistudioapi/internal/logging"
+	"aistudioapi/internal/requestctx"
 )
 
 // Bounded process-local response journal for opted-in model calls, a port of
@@ -35,44 +39,101 @@ const (
 )
 
 var runKeyRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var resumeCursorRe = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})$`)
 
 func validRunKey(key string) bool { return runKeyRe.MatchString(key) }
 
 type resumeIdentity [32]byte
 
+type sseFrameKind uint8
+
+const (
+	unknownSSEFrame sseFrameKind = iota
+	contentSSEFrame
+	terminalSSEFrame
+)
+
 type resumeRecord struct {
 	data []byte // one complete SSE data record (with its terminator)
+	kind sseFrameKind
+}
+
+type resumeReceipt struct {
+	status    int
+	firstByte *float64
+	state     string
 }
 
 type resumeRun struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	owner      resumeIdentity
-	key        resumeIdentity
-	records    []resumeRecord
-	partial    []byte
-	bytes      int
-	unary      []byte
-	isSSE      bool
-	headersSet bool
-	finished   bool
-	broken     bool
-	retired    bool
-	status     int
-	headers    [][2]string
-	expiresAt  time.Time
-	grace      time.Duration
-	attachment *resumeAttachment
-	epoch      uint64
-	timer      *time.Timer
-	writeGate  chan struct{}
-	cancel     context.CancelFunc
-	requestID  string
+	mu             sync.Mutex
+	cond           *sync.Cond
+	owner          resumeIdentity
+	key            resumeIdentity
+	records        []resumeRecord
+	partial        []byte
+	bytes          int
+	unary          []byte
+	isSSE          bool
+	headersSet     bool
+	finished       bool
+	broken         bool
+	retired        bool
+	status         int
+	headers        [][2]string
+	expiresAt      time.Time
+	grace          time.Duration
+	attachment     *resumeAttachment
+	timer          *time.Timer
+	cancel         context.CancelFunc
+	requestID      string
+	protocol       string
+	startedAt      time.Time
+	firstByte      *float64
+	physicalStatus int
+	delivered      bool
+	retireReason   string
+	tracker        *requestctx.Tracker
+	storedReceipt  resumeReceipt
+	receiptMu      sync.Mutex
 }
 
 type resumeAttachment struct {
 	context.Context
-	cancel context.CancelFunc
+	cancel     context.CancelFunc
+	controller *http.ResponseController
+	mu         sync.Mutex
+	writing    bool
+	deadline   time.Time
+}
+
+// interruptWrite releases a blocked write on a replaced or disconnected
+// attachment. A writer can set its regular deadline only before this fence.
+func (a *resumeAttachment) interruptWrite() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.writing && a.controller != nil {
+		_ = a.controller.SetWriteDeadline(time.Now().Add(-time.Millisecond))
+	}
+}
+
+func (a *resumeAttachment) write(deadline time.Time, send func() error) error {
+	a.mu.Lock()
+	if err := a.Err(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	if a.controller != nil && deadline != a.deadline {
+		_ = a.controller.SetWriteDeadline(deadline)
+		a.deadline = deadline
+	}
+	a.writing = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.writing = false
+		a.mu.Unlock()
+	}()
+	return send()
 }
 
 // resumeRegistry keeps bounded journals of streamed responses for reconnects.
@@ -86,15 +147,18 @@ type resumeRegistry struct {
 	ownerRuns  map[resumeIdentity]int
 	ownerBytes map[resumeIdentity]int
 	bytes      int
+	history    *history.Store
+	receipts   sync.WaitGroup
 }
 
 func (reg *resumeRegistry) close() {
 	reg.mu.Lock()
-	defer reg.mu.Unlock()
 	reg.closed = true
 	for _, run := range reg.runs {
-		reg.retireLocked(run, "cancelled")
+		reg.retireLocked(run, "shutdown")
 	}
+	reg.mu.Unlock()
+	reg.receipts.Wait()
 }
 
 func newResumeRegistry() *resumeRegistry {
@@ -194,12 +258,19 @@ func (reg *resumeRegistry) retireExpiredLocked(run *resumeRun, now time.Time) bo
 	if !run.expiredLocked(now) {
 		return false
 	}
-	reg.retireRunLocked(run, "expired")
+	reg.retireRunLocked(run, expiryReason(run))
 	return true
 }
 
 func (r *resumeRun) expiredLocked(now time.Time) bool {
-	return r.attachment == nil && !r.expiresAt.IsZero() && !now.Before(r.expiresAt)
+	return !r.expiresAt.IsZero() && !now.Before(r.expiresAt) && (r.attachment == nil || r.finished)
+}
+
+func expiryReason(run *resumeRun) string {
+	if run.finished {
+		return "expired"
+	}
+	return "grace_elapsed"
 }
 
 // retireRunLocked requires both the registry and run locks. In particular,
@@ -216,14 +287,19 @@ func (reg *resumeRegistry) retireRunLocked(run *resumeRun, reason string) {
 	}
 	reg.discardJournalLocked(run)
 	run.retired = true
+	run.retireReason = reason
 	run.stopTimerLocked()
 	if run.attachment != nil {
-		run.attachment.cancel()
+		attachment := run.attachment
+		attachment.cancel()
 		run.attachment = nil
+		go attachment.interruptWrite()
 	}
-	run.epoch++
-	if reason == "cancelled" && run.cancel != nil {
+	if !run.finished && run.cancel != nil {
 		run.cancel()
+	}
+	if run.finished && reg.history != nil {
+		reg.receipts.Go(func() { run.syncReceipt(reg.history) })
 	}
 	reg.tombstones[id] = time.Now().Add(resumeTombstoneTTL)
 	reg.tombOrder = append(reg.tombOrder, id)
@@ -251,47 +327,45 @@ func (r *resumeRun) stopTimerLocked() {
 	}
 }
 
-// whenIdle schedules retirement for the current attachment generation. An
-// older timer cannot cancel the producer after a new attachment has taken over.
-func (r *resumeRun) whenIdleLocked(reg *resumeRegistry, delay time.Duration, reason string) {
+// expireAtLocked fences obsolete timers. Finished responses retain a fixed
+// expiry even while a subscriber reads the saved result.
+func (r *resumeRun) expireAtLocked(reg *resumeRegistry, deadline time.Time) {
 	r.stopTimerLocked()
 	if r.retired {
 		return
 	}
-	r.epoch++
-	epoch := r.epoch
-	r.timer = time.AfterFunc(max(0, delay), func() {
+	r.expiresAt = deadline
+	r.timer = time.AfterFunc(max(0, time.Until(deadline)), func() {
 		reg.mu.Lock()
 		defer reg.mu.Unlock()
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if !r.retired && r.epoch == epoch && r.attachment == nil {
-			reg.retireRunLocked(r, reason)
+		if !r.retired && r.expiresAt.Equal(deadline) && r.expiredLocked(time.Now()) {
+			reg.retireRunLocked(r, expiryReason(r))
 		}
 	})
 }
 
 func (r *resumeRun) detach(reg *resumeRegistry, attachment *resumeAttachment) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.attachment != attachment {
+		r.mu.Unlock()
 		return
 	}
 	r.attachment = nil
-	r.epoch++
 	attachment.cancel()
 	if !r.retired {
-		if r.finished {
-			r.whenIdleLocked(reg, time.Until(r.expiresAt), "expired")
-		} else {
+		if !r.finished {
 			grace := r.grace
 			if r.broken {
 				grace = 0
 			}
-			r.whenIdleLocked(reg, grace, "cancelled")
+			r.expireAtLocked(reg, time.Now().Add(grace))
 		}
 	}
 	r.cond.Broadcast()
+	r.mu.Unlock()
+	attachment.interruptWrite()
 }
 
 // create registers a live run; returns (nil, true) when an active run with the
@@ -325,7 +399,7 @@ func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, c
 	run := &resumeRun{
 		owner: owner, key: key,
 		requestID: requestID, status: 200, cancel: cancel,
-		grace: grace, attachment: original, writeGate: make(chan struct{}, 1),
+		grace: grace, attachment: original,
 	}
 	run.cond = sync.NewCond(&run.mu)
 	reg.runs[id] = run
@@ -336,6 +410,10 @@ func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, c
 // recordWrite feeds response bytes into the run's journal (SSE record split).
 // Lock ordering is always reg.mu -> r.mu.
 func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
+	return r.recordFrame(reg, data, unknownSSEFrame)
+}
+
+func (r *resumeRun) recordFrame(reg *resumeRegistry, data []byte, kind sseFrameKind) bool {
 	if len(data) == 0 {
 		return true
 	}
@@ -347,7 +425,10 @@ func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
 		return false
 	}
 	stored := false
-	if r.isSSE {
+	if r.isSSE && kind != unknownSSEFrame && len(r.partial) == 0 {
+		// The model encoder supplied an exact single frame and its kind.
+		stored = r.appendRecordLocked(reg, data, kind)
+	} else if r.isSSE {
 		stored = r.recordSSELocked(reg, data)
 	} else if reg.reserve(r.owner, len(data)) {
 		r.unary = append(r.unary, data...)
@@ -360,6 +441,15 @@ func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
 		reg.discardJournalLocked(r)
 	}
 	return stored
+}
+
+func (r *resumeRun) appendRecordLocked(reg *resumeRegistry, data []byte, kind sseFrameKind) bool {
+	if len(r.records) >= maxResumeRecords || !reg.reserve(r.owner, len(data)) {
+		return false
+	}
+	r.records = append(r.records, resumeRecord{data: bytes.Clone(data), kind: kind})
+	r.bytes += len(data)
+	return true
 }
 
 // recordSSELocked charges only complete data records and the unfinished suffix.
@@ -388,12 +478,8 @@ func (r *resumeRun) recordSSELocked(reg *resumeRegistry, data []byte) bool {
 			continue
 		}
 		record := pending[start:scan]
-		if isDataRecord(record) {
-			if len(r.records) >= maxResumeRecords || !reg.reserve(r.owner, len(record)) {
-				return false
-			}
-			r.records = append(r.records, resumeRecord{data: bytes.Clone(record)})
-			r.bytes += len(record)
+		if isDataRecord(record) && !r.appendRecordLocked(reg, record, unknownSSEFrame) {
+			return false
 		}
 		start = scan
 	}
@@ -433,51 +519,136 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 	r.bytes -= len(r.partial)
 	r.partial = nil
 	if !r.headersSet {
-		r.broken = true
+		reg.discardJournalLocked(r)
+	}
+	if !r.headersSet {
 		if r.status == 0 || r.status == http.StatusOK {
 			r.status = http.StatusInternalServerError
 		}
 	}
 	r.finished = true
+	r.tracker = nil
 	if grace < 0 {
 		grace = defaultGrace
 	}
-	r.expiresAt = time.Now().Add(grace)
-	r.stopTimerLocked()
-	if !r.retired && r.attachment == nil && reg.runs[combinedID(r.owner, r.key)] == r {
-		r.whenIdleLocked(reg, grace, "expired")
+	if !r.retired {
+		deadline := r.expiresAt
+		if deadline.IsZero() {
+			deadline = time.Now().Add(grace)
+		}
+		r.expireAtLocked(reg, deadline)
 	}
 	r.cond.Broadcast()
 }
 
-// write allows the new subscriber to wait for an in-flight write without
-// holding the journal lock. The old attachment cannot start another write.
-func (r *resumeRun) write(attachment *resumeAttachment, send func() error) error {
-	select {
-	case r.writeGate <- struct{}{}:
-		defer func() { <-r.writeGate }()
-		if err := attachment.Err(); err != nil {
-			return err
-		}
-		return send()
-	case <-attachment.Done():
-		return attachment.Err()
+func (r *resumeRun) recordPhysicalStatus(attachment *resumeAttachment, status int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.attachment == attachment && !r.retired && r.physicalStatus == 0 {
+		r.physicalStatus = status
 	}
+}
+
+// recordAcceptedData is called only after the current connection accepts data.
+func (r *resumeRun) recordAcceptedData(attachment *resumeAttachment, delivered bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.attachment != attachment || r.retired {
+		return
+	}
+	if r.firstByte == nil && !r.startedAt.IsZero() {
+		ms := float64(time.Since(r.startedAt).Microseconds()) / 1000
+		r.firstByte = &ms
+		r.tracker.MarkFirstByte()
+	}
+	r.delivered = r.delivered || delivered
+}
+
+func (r *resumeRun) receiptLocked() resumeReceipt {
+	receipt := resumeReceipt{status: r.physicalStatus, firstByte: r.firstByte, state: "awaiting_delivery"}
+	switch {
+	case r.delivered:
+		receipt.state = "delivered"
+	case r.retired:
+		receipt.state = "expired"
+	case r.broken || !r.headersSet:
+		receipt.state = "broken"
+	}
+	return receipt
+}
+
+// syncReceipt only updates the existing history row after production has
+// persisted it. Serialize updates without holding the journal locks across SQL.
+func (r *resumeRun) syncReceipt(store *history.Store) {
+	if store == nil || r.requestID == "" {
+		return
+	}
+	r.receiptMu.Lock()
+	defer r.receiptMu.Unlock()
+	r.mu.Lock()
+	receipt := r.receiptLocked()
+	if !r.finished || receipt == r.storedReceipt {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	if err := store.SyncResumeReceipt(r.requestID, receipt.status, receipt.firstByte, receipt.state); err != nil {
+		logging.Warning("history", "更新续接交付记录失败: %v", err)
+		return
+	}
+	r.mu.Lock()
+	r.storedReceipt = receipt
+	r.mu.Unlock()
+}
+
+func isResumeTerminal(protocol string, isSSE bool, frame []byte) bool {
+	if !isSSE {
+		// Unary handlers write the complete JSON in one call. Keepalives
+		// use whitespace writes before that JSON.
+		return len(bytes.TrimSpace(frame)) > 0
+	}
+	if !bytes.HasSuffix(frame, []byte("\n\n")) {
+		return false
+	}
+	line, _, _ := bytes.Cut(frame, []byte("\n"))
+	switch string(line) {
+	case "data: [DONE]", "event: message_stop", "event: error", "event: response.completed", "event: response.incomplete", "event: response.failed":
+		return true
+	}
+	if bytes.HasPrefix(line, []byte(`data: {"error":`)) {
+		return true
+	}
+	if protocol != "gemini" || !bytes.Contains(line, []byte(`"finishReason":`)) {
+		return false
+	}
+	var payload struct {
+		Candidates []struct{ FinishReason string }
+	}
+	return bytes.HasPrefix(line, []byte("data: ")) && json.Unmarshal(line[len("data: "):], &payload) == nil &&
+		len(payload.Candidates) > 0 && payload.Candidates[0].FinishReason != ""
 }
 
 // resumeWriter journals the producer's response and sends it to the original
 // connection while it owns the attachment.
 type resumeWriter struct {
 	http.ResponseWriter
-	run        *resumeRun
-	reg        *resumeRegistry
-	attachment *resumeAttachment
-	stop       func() bool
-	cancel     context.CancelFunc
-	headersSet bool
+	run             *resumeRun
+	reg             *resumeRegistry
+	attachment      *resumeAttachment
+	stop            func() bool
+	cancel          context.CancelFunc
+	headersSet      bool
+	isSSE           bool
+	deadline        time.Time
+	pendingTerminal bool
 }
 
 func (w *resumeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *resumeWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
 
 func (w *resumeWriter) WriteHeader(status int) {
 	if w.headersSet {
@@ -496,24 +667,38 @@ func (w *resumeWriter) WriteHeader(status int) {
 			}
 		}
 	}
-	run.isSSE = strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
+	w.isSSE = strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
+	run.isSSE = w.isSSE
 	run.cond.Broadcast()
 	run.mu.Unlock()
-	_ = run.write(w.attachment, func() error {
+	_ = w.attachment.write(w.deadline, func() error {
 		w.ResponseWriter.WriteHeader(status)
 		return nil
 	})
 }
 
 func (w *resumeWriter) Write(b []byte) (int, error) {
+	return w.writeFrame(b, unknownSSEFrame)
+}
+
+func (w *resumeWriter) writeFrame(b []byte, kind sseFrameKind) (int, error) {
 	if !w.headersSet {
 		w.WriteHeader(http.StatusOK)
 	}
-	w.run.recordWrite(w.reg, b)
+	w.run.recordFrame(w.reg, b, kind)
 	var n int
-	err := w.run.write(w.attachment, func() error {
+	err := w.attachment.write(w.deadline, func() error {
 		var err error
 		n, err = w.ResponseWriter.Write(b)
+		if n > 0 {
+			if !w.isSSE {
+				w.run.recordPhysicalStatus(w.attachment, w.run.status)
+			}
+			terminal := err == nil && n == len(b) && (kind == terminalSSEFrame ||
+				kind == unknownSSEFrame && isResumeTerminal(w.run.protocol, w.isSSE, b))
+			w.pendingTerminal = w.isSSE && terminal
+			w.run.recordAcceptedData(w.attachment, !w.isSSE && terminal)
+		}
 		return err
 	})
 	if err != nil {
@@ -531,8 +716,16 @@ func (w *resumeWriter) FlushError() error {
 	if !w.headersSet {
 		w.WriteHeader(http.StatusOK)
 	}
-	err := w.run.write(w.attachment, func() error {
-		return http.NewResponseController(w.ResponseWriter).Flush()
+	err := w.attachment.write(w.deadline, func() error {
+		err := http.NewResponseController(w.ResponseWriter).Flush()
+		if err == nil || errors.Is(err, http.ErrNotSupported) {
+			w.run.recordPhysicalStatus(w.attachment, w.run.status)
+			if w.pendingTerminal {
+				w.run.recordAcceptedData(w.attachment, true)
+			}
+		}
+		w.pendingTerminal = false
+		return err
 	})
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return w.handleDisconnect(err)
@@ -553,15 +746,16 @@ func (w *resumeWriter) handleDisconnect(err error) error {
 }
 
 func (w *resumeWriter) deliveryState() string {
-	if w.headersSet && w.attachment.Err() == nil {
-		return "delivered"
-	}
 	w.run.mu.Lock()
 	defer w.run.mu.Unlock()
-	if w.run.broken || !w.headersSet {
-		return "broken"
-	}
-	return "awaiting_delivery"
+	return w.run.receiptLocked().state
+}
+
+func (s *Server) writeResumeError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeJSON(w, status, map[string]any{
+		"error": map[string]string{"code": code, "message": strings.ReplaceAll(code, "_", " ")},
+	})
 }
 
 // handleResume serves reattachment requests: GET (follow live), DELETE
@@ -572,12 +766,12 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		key = r.URL.Query().Get("run_key")
 	}
 	credential := s.extractToken(r, true)
-	if credential == "" {
-		s.writeCompatError(w, r, 403, "resume requires authentication", "")
+	if credential == "" || requestctx.KeyID(r.Context()) == "" {
+		s.writeResumeError(w, 403, "resume_requires_authentication")
 		return
 	}
 	if !validRunKey(key) {
-		s.writeCompatError(w, r, 400, "invalid run key", "")
+		s.writeResumeError(w, 400, "invalid_run_key")
 		return
 	}
 	owner := s.resumes.ownerMAC(credential)
@@ -585,45 +779,44 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	run, found, tombstoned := s.resumes.lookup(owner, runKey)
 	switch r.Method {
 	case http.MethodDelete:
-		if tombstoned || (!found && run == nil) {
+		if tombstoned {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if run == nil {
-			w.WriteHeader(http.StatusNoContent)
+			s.writeResumeError(w, 404, "run_not_found")
 			return
 		}
 		s.resumes.mu.Lock()
-		s.resumes.retireLocked(run, "cancelled")
+		s.resumes.retireLocked(run, "client_cancelled")
 		s.resumes.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return
 	case http.MethodGet:
 	default:
-		s.writeCompatError(w, r, 405, "method not allowed", "")
+		s.writeResumeError(w, 405, "method_not_allowed")
 		return
 	}
 	if tombstoned {
-		s.writeCompatError(w, r, 410, "run expired", "")
+		s.writeResumeError(w, 410, "run_expired")
 		return
 	}
 	if run == nil || !found {
-		s.writeCompatError(w, r, 404, "run not found", "")
+		s.writeResumeError(w, 404, "run_not_found")
 		return
 	}
 	query := r.URL.Query()
 	after := 0
 	if values := query["after"]; len(values) > 0 {
-		n, err := strconv.Atoi(values[0])
-		if len(values) != 1 || err != nil || n < 0 {
-			s.writeCompatError(w, r, 400, "invalid cursor", "")
+		if len(values) != 1 || !resumeCursorRe.MatchString(values[0]) {
+			s.writeResumeError(w, 400, "invalid_cursor")
 			return
 		}
-		after = n
+		after, _ = strconv.Atoi(values[0])
 	}
 	replacement := query["replace"]
 	if len(replacement) > 1 || (len(replacement) == 1 && replacement[0] != "1") {
-		s.writeCompatError(w, r, 400, "invalid_replace", "")
+		s.writeResumeError(w, 400, "invalid_replace")
 		return
 	}
 	s.serveResume(w, r, run, after, len(replacement) == 1)
@@ -647,43 +840,72 @@ func waitRunCond(ctx context.Context, run *resumeRun, shouldWait func() bool) bo
 // serveResume writes the requested record suffix then follows the live run.
 func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resumeRun, after int, replace bool) {
 	ctx, cancel := context.WithCancel(r.Context())
-	attachment := &resumeAttachment{Context: ctx, cancel: cancel}
+	attachment := &resumeAttachment{Context: ctx, cancel: cancel, controller: http.NewResponseController(w)}
 	defer cancel()
 
 	run.mu.Lock()
 	switch {
 	case run.broken || run.retired || run.expiredLocked(time.Now()):
 		run.mu.Unlock()
-		s.writeCompatError(w, r, 410, "run cancelled or expired", "")
+		s.writeResumeError(w, 410, "replay_unavailable")
 		return
 	case after > len(run.records):
 		run.mu.Unlock()
-		s.writeCompatError(w, r, 400, "cursor is beyond the recorded response", "")
+		s.writeResumeError(w, 400, "invalid_cursor")
 		return
 	case run.attachment != nil && run.attachment.Err() == nil && !replace:
 		run.mu.Unlock()
-		s.writeCompatError(w, r, 409, "still_attached", "")
+		s.writeResumeError(w, 409, "still_attached")
 		return
 	}
-	if run.attachment != nil {
-		run.attachment.cancel()
+	previous := run.attachment
+	if previous != nil {
+		previous.cancel()
 	}
-	run.epoch++
-	run.stopTimerLocked()
+	if !run.finished {
+		run.stopTimerLocked()
+		run.expiresAt = time.Time{}
+	}
 	run.attachment = attachment
 	run.cond.Broadcast()
 	run.mu.Unlock()
+	if previous != nil {
+		// The new connection has an independent response writer and can replay
+		// the journal while an in-progress write on the old socket unwinds.
+		go previous.interruptWrite()
+	}
+	stopDetach := context.AfterFunc(ctx, func() { run.detach(s.resumes, attachment) })
+	defer stopDetach()
+	defer run.syncReceipt(s.History)
 	defer run.detach(s.resumes, attachment)
 
-	sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
-	write := func(data []byte) error {
-		return run.write(attachment, func() error { return sw.writeBytes(data) })
+	sw := &sseWriter{w: w}
+	writeDeadline := func() time.Time {
+		if timeout := s.streamSendTimeout(); timeout > 0 {
+			return time.Now().Add(timeout)
+		}
+		return time.Time{}
+	}
+	write := func(data []byte, terminal bool) error {
+		return attachment.write(writeDeadline(), func() error {
+			err := sw.writeBytes(data)
+			if err == nil && len(data) > 0 {
+				run.recordAcceptedData(attachment, terminal)
+			}
+			return err
+		})
 	}
 	start := func(status int, data []byte) error {
-		return run.write(attachment, func() error {
-			sw.applyDeadlineLocked()
+		return attachment.write(writeDeadline(), func() error {
 			w.WriteHeader(status)
-			return sw.writeBytes(data)
+			err := sw.writeBytes(data)
+			if err == nil {
+				run.recordPhysicalStatus(attachment, status)
+				if len(data) > 0 {
+					run.recordAcceptedData(attachment, isResumeTerminal("", false, data))
+				}
+			}
+			return err
 		})
 	}
 	writePreHeaderAbort := func() {
@@ -694,14 +916,14 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 		gone := run.broken || run.retired
 		run.mu.Unlock()
 		if gone {
-			s.writeCompatError(w, r, 410, "run cancelled or expired", "")
+			s.writeResumeError(w, 410, "replay_unavailable")
 			return
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			s.writeCompatError(w, r, 504, "resume wait timed out", "")
+			s.writeResumeError(w, 504, "resume_wait_timed_out")
 			return
 		}
-		s.writeCompatError(w, r, 409, "attachment replaced", "")
+		s.writeResumeError(w, 409, "attachment_replaced")
 	}
 
 	// Wait for response headers if producer has not written headers yet.
@@ -715,75 +937,102 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 	run.mu.Lock()
 	if run.broken || run.retired || !run.headersSet {
 		run.mu.Unlock()
-		s.writeCompatError(w, r, 410, "run cancelled or expired", "")
+		s.writeResumeError(w, 410, "replay_unavailable")
 		return
 	}
 	isSSE := run.isSSE
+	protocol := run.protocol
 	if after > len(run.records) {
 		run.mu.Unlock()
-		s.writeCompatError(w, r, 400, "cursor is beyond the recorded response", "")
+		s.writeResumeError(w, 400, "invalid_cursor")
 		return
 	}
 	status := run.status
 	headers := append([][2]string{}, run.headers...)
 	run.mu.Unlock()
 
+	header := w.Header()
+	for _, h := range headers {
+		if !strings.EqualFold(h[0], "cache-control") {
+			header.Set(h[0], h[1])
+		}
+	}
+	header.Set("Cache-Control", "no-store, no-transform")
+
 	if !isSSE {
-		// Wait for unary producer completion before emitting body.
-		if !waitRunCond(ctx, run, func() bool {
+		waiting := func() bool {
 			return !run.finished && !run.broken && !run.retired
-		}) {
-			writePreHeaderAbort()
-			return
+		}
+		committed := false
+		for {
+			waitCtx := ctx
+			var stop context.CancelFunc
+			if s.Settings != nil && s.Settings.NonstreamKeepalive {
+				waitCtx, stop = context.WithTimeout(ctx, s.heartbeatInterval())
+			}
+			ready := waitRunCond(waitCtx, run, waiting)
+			if stop != nil {
+				stop()
+			}
+			if ready {
+				break
+			}
+			if ctx.Err() != nil {
+				if !committed {
+					writePreHeaderAbort()
+				}
+				return
+			}
+			if committed {
+				if write([]byte("\n"), false) != nil {
+					return
+				}
+			} else {
+				if start(status, []byte("\n")) != nil {
+					return
+				}
+				committed = true
+			}
 		}
 		run.mu.Lock()
 		if run.broken || run.retired {
 			run.mu.Unlock()
-			s.writeCompatError(w, r, 410, "run cancelled or expired", "")
+			if !committed {
+				s.writeResumeError(w, 410, "replay_unavailable")
+			}
 			return
 		}
-		status = run.status
-		headers = append([][2]string{}, run.headers...)
 		body := run.unary
 		run.mu.Unlock()
-		header := w.Header()
-		for _, h := range headers {
-			if strings.EqualFold(h[0], "cache-control") {
-				continue
-			}
-			header.Add(h[0], h[1])
-		}
-		header.Set("Cache-Control", "no-store, no-transform")
-		if err := start(status, body); err == nil {
-			s.recordDeliveryReceipt(run)
+		if committed {
+			_ = write(body, isResumeTerminal(protocol, false, body))
+		} else {
+			_ = start(status, body)
 		}
 		return
 	}
 
-	header := w.Header()
-	for _, h := range headers {
-		if strings.EqualFold(h[0], "cache-control") {
-			continue
-		}
-		header.Add(h[0], h[1])
-	}
 	if header.Get("Content-Type") == "" {
 		header.Set("Content-Type", "text/event-stream")
 	}
-	header.Set("Cache-Control", "no-store, no-transform")
 	header.Set("X-Accel-Buffering", "no")
 	if err := start(status, nil); err != nil {
 		return
 	}
 
 	cursor := after
+	heartbeatFrame := sseCommentHeartbeat
+	if protocol == "gemini" {
+		heartbeatFrame = modelHeartbeat(protocol)
+	}
 	for {
 		// Emit all records past the cursor.
 		run.mu.Lock()
 		for cursor < len(run.records) {
-			record := run.records[cursor].data
+			record := run.records[cursor]
 			run.mu.Unlock()
-			if err := write(record); err != nil {
+			terminal := record.kind == terminalSSEFrame || record.kind == unknownSSEFrame && isResumeTerminal(protocol, true, record.data)
+			if err := write(record.data, terminal); err != nil {
 				return
 			}
 			cursor++
@@ -791,13 +1040,7 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 		}
 		broken, finished := run.broken || run.retired, run.finished
 		run.mu.Unlock()
-		if broken {
-			return
-		}
-		if finished {
-			if ctx.Err() == nil {
-				s.recordDeliveryReceipt(run)
-			}
+		if broken || finished {
 			return
 		}
 
@@ -807,17 +1050,10 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 		})
 		stopHeartbeat()
 		if !ready {
-			if ctx.Err() != nil || write([]byte(": keepalive\n\n")) != nil {
+			if ctx.Err() != nil || write([]byte(heartbeatFrame), false) != nil {
 				return
 			}
 		}
-	}
-}
-
-// recordDeliveryReceipt updates delivery independently of generation outcome.
-func (s *Server) recordDeliveryReceipt(run *resumeRun) {
-	if s.History != nil && run.requestID != "" {
-		s.History.MarkDelivered(run.requestID)
 	}
 }
 
@@ -826,8 +1062,36 @@ func (s *Server) resumeGrace() time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// checkResumePost rejects duplicates before they consume an upload or compete
+// with their own producer for a generation slot.
+func (s *Server) checkResumePost(w http.ResponseWriter, r *http.Request, verifiedKeyID string) bool {
+	key := strings.TrimSpace(r.Header.Get("x-aistudio-run-key"))
+	if key == "" {
+		return true
+	}
+	credential := s.extractToken(r, true)
+	if credential == "" || verifiedKeyID == "" {
+		s.writeResumeError(w, 403, "resume_requires_authentication")
+		return false
+	}
+	if !validRunKey(key) {
+		s.writeResumeError(w, 400, "invalid_run_key")
+		return false
+	}
+	_, found, expired := s.resumes.lookup(s.resumes.ownerMAC(credential), s.resumes.runMAC(key))
+	if expired {
+		s.writeResumeError(w, 410, "run_expired")
+		return false
+	}
+	if found {
+		s.writeResumeError(w, 409, "use_attach")
+		return false
+	}
+	return true
+}
+
 // beginResumeRun admits resumable generation after model authentication.
-func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCtx context.Context, requestID string) (*resumeWriter, context.Context, int) {
+func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCtx context.Context, requestID string, startedAt time.Time) (*resumeWriter, context.Context, int) {
 	key := strings.TrimSpace(r.Header.Get("x-aistudio-run-key"))
 	if key == "" {
 		return nil, nil, 0
@@ -849,7 +1113,7 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 		prodCtx, prodCancel = context.WithCancel(baseCtx)
 	}
 	attachedCtx, detach := context.WithCancel(clientCtx)
-	attachment := &resumeAttachment{Context: attachedCtx, cancel: detach}
+	attachment := &resumeAttachment{Context: attachedCtx, cancel: detach, controller: http.NewResponseController(w)}
 	reg := s.resumes
 	owner := reg.ownerMAC(credential)
 	runKey := reg.runMAC(key)
@@ -858,6 +1122,9 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 		detach()
 		prodCancel()
 		if duplicate {
+			if _, _, expired := reg.lookup(owner, runKey); expired {
+				return nil, nil, http.StatusGone
+			}
 			return nil, nil, http.StatusConflict
 		}
 		select {
@@ -867,6 +1134,10 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 		}
 		return nil, nil, http.StatusTooManyRequests
 	}
+	run.mu.Lock()
+	run.protocol = protocolFromPath(r.URL.Path)
+	run.startedAt = startedAt
+	run.mu.Unlock()
 	stop := context.AfterFunc(attachedCtx, func() { run.detach(reg, attachment) })
 	return &resumeWriter{
 		ResponseWriter: w, run: run, reg: reg, attachment: attachment, stop: stop, cancel: prodCancel,
@@ -879,4 +1150,5 @@ func (s *Server) endResumeRun(rw *resumeWriter) {
 	rw.cancel()
 	rw.run.finish(rw.reg, rw.run.grace)
 	rw.run.detach(rw.reg, rw.attachment)
+	rw.run.syncReceipt(s.History)
 }

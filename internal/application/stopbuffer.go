@@ -2,6 +2,10 @@ package application
 
 import "strings"
 
+func upstreamStoppedNormally(finish string) bool {
+	return finish == "" || finish == "STOP"
+}
+
 type kmpStopPattern struct {
 	seq    string
 	prefix []int

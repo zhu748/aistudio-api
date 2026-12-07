@@ -2,12 +2,16 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"aistudioapi/internal/history"
 )
 
 func TestResumeSSEMixedLineEndingsAcrossWrites(t *testing.T) {
@@ -75,7 +79,7 @@ func TestResumeTakeoverFencesBothPreviousWriters(t *testing.T) {
 	req.Header.Set("x-aistudio-run-key", key)
 	req.Header.Set("Authorization", "Bearer sk-test-key")
 	original := httptest.NewRecorder()
-	producer, ctx, status := srv.beginResumeRun(original, req, req.Context(), "req_takeover")
+	producer, ctx, status := srv.beginResumeRun(original, req, req.Context(), "req_takeover", time.Now())
 	if producer == nil || status != 0 {
 		t.Fatalf("create status=%d", status)
 	}
@@ -100,6 +104,12 @@ func TestResumeTakeoverFencesBothPreviousWriters(t *testing.T) {
 		h.ServeHTTP(w, attach(tc.query))
 		if w.Code != tc.code {
 			t.Fatalf("%s: got %d %s", tc.query, w.Code, w.Body)
+		}
+		if tc.code == http.StatusConflict {
+			var body struct{ Error struct{ Code string } }
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Error.Code != "still_attached" {
+				t.Fatalf("resume clients require a structured busy code: %s (%v)", w.Body, err)
+			}
 		}
 	}
 	if producer.attachment.Err() != nil {
@@ -144,6 +154,272 @@ func TestResumeTakeoverFencesBothPreviousWriters(t *testing.T) {
 	}
 	if first.Body.Len() != 0 || second.Body.String() != "data: second\n\n" {
 		t.Fatalf("previous and current replay writers: %q and %q", first.Body, second.Body)
+	}
+}
+
+func TestResumeFinishedDeadlineAndEmptyCursorDoNotExtendDelivery(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	reg := srv.resumes
+	defer reg.close()
+	ctx, detach := context.WithCancel(t.Context())
+	first := &resumeAttachment{Context: ctx, cancel: detach}
+	grace := time.Minute
+	run, _ := reg.create(reg.ownerMAC("fixture"), reg.runMAC("fixture"), "req_receipt", func() {}, grace, first)
+	run.isSSE, run.headersSet = true, true
+	run.startedAt = time.Now().Add(-time.Second)
+	if !run.recordWrite(reg, []byte("data: [DONE]\n\n")) {
+		t.Fatal("failed to journal the terminal event")
+	}
+	run.detach(reg, first)
+	deadline := run.expiresAt
+	run.finish(reg, grace)
+	if deadline.IsZero() || !run.expiresAt.Equal(deadline) {
+		t.Fatalf("completion extended original expiry: %v -> %v", deadline, run.expiresAt)
+	}
+	srv.History.Finish(history.Record{
+		RequestID: run.requestID, StartedAt: float64(time.Now().Unix()), Result: "success", DeliveryState: "awaiting_delivery",
+	})
+	for _, cursor := range []int{1, 0} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/v1/request-resume", nil)
+		srv.serveResume(w, r, run, cursor, false)
+		record, _ := srv.History.Get(run.requestID)
+		if cursor == 1 && (w.Body.Len() != 0 || record.DeliveryState != "awaiting_delivery" || record.FirstByteMs != nil) {
+			t.Fatalf("empty cursor falsely marked delivery: %q %+v", w.Body, record)
+		}
+		if cursor == 0 && (w.Body.String() != "data: [DONE]\n\n" || record.DeliveryState != "delivered" || record.FirstByteMs == nil || *record.FirstByteMs < 900) {
+			t.Fatalf("terminal frame not delivered: %q %+v", w.Body, record)
+		}
+		if !run.expiresAt.Equal(deadline) {
+			t.Fatalf("attachment changed the finished deadline: %v", run.expiresAt)
+		}
+	}
+}
+
+func TestAttachedResumeWriterNeedsTerminalDataForDelivery(t *testing.T) {
+	reg := newResumeRegistry()
+	defer reg.close()
+	ctx, cancel := context.WithCancel(t.Context())
+	attachment := &resumeAttachment{Context: ctx, cancel: cancel}
+	run, _ := reg.create(reg.ownerMAC("fixture"), reg.runMAC("fixture"), "req_fixture", func() {}, defaultGrace, attachment)
+	run.protocol = "gemini"
+	run.startedAt = time.Now()
+	writer := &resumeWriter{ResponseWriter: httptest.NewRecorder(), reg: reg, run: run, attachment: attachment}
+	writer.Header().Set("Content-Type", "text/event-stream")
+	writer.WriteHeader(http.StatusOK)
+	if state := writer.deliveryState(); state == "delivered" {
+		t.Fatalf("headers alone marked delivery: %s", state)
+	}
+	_, _ = writer.Write([]byte("\n\n"))
+	_, _ = writer.Write([]byte(`data: {"candidates":[{"content":{"parts":[{"text":"prefix"}]}}]}` + "\n\n"))
+	if state := writer.deliveryState(); state == "delivered" || run.firstByte == nil {
+		t.Fatalf("a prefix was treated as a complete stream: %s, first byte=%v", state, run.firstByte)
+	}
+	_, _ = writer.Write([]byte(`data: {"candidates":[{"finishReason":"STOP"}]}` + "\n\n"))
+	writer.Flush()
+	if state := writer.deliveryState(); state != "delivered" {
+		t.Fatalf("missing delivery after terminal frame: %s", state)
+	}
+}
+
+type stalledResumeWriter struct {
+	*httptest.ResponseRecorder
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *stalledResumeWriter) Write([]byte) (int, error) {
+	close(w.started)
+	<-w.release
+	return 0, context.DeadlineExceeded
+}
+
+func (w *stalledResumeWriter) SetWriteDeadline(deadline time.Time) error {
+	if deadline.Before(time.Now()) {
+		select {
+		case <-w.release:
+		default:
+			close(w.release)
+		}
+	}
+	return nil
+}
+
+func TestResumeTakeoverInterruptsStalledOriginalWrite(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	t.Cleanup(srv.StartShutdown)
+	const key = "31000000-0000-4000-8000-000000000005"
+	post := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	post.Header.Set("X-AIStudio-Run-Key", key)
+	post.Header.Set("Authorization", "Bearer sk-test-key")
+	old := &stalledResumeWriter{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	producer, ctx, status := srv.beginResumeRun(old, post, post.Context(), "req_stalled", time.Now())
+	if status != 0 {
+		t.Fatalf("start failed: %d", status)
+	}
+	producer.Header().Set("X-Request-ID", "req_stalled")
+	producer.Header().Set("Content-Type", "text/event-stream")
+	oldDone := make(chan struct{})
+	go func() {
+		defer close(oldDone)
+		_, _ = producer.Write([]byte("data: prefix\n\n"))
+	}()
+	<-old.started
+
+	get := httptest.NewRequest(http.MethodGet, "/v1/request-resume?replace=1", nil)
+	get.Header = post.Header.Clone()
+	resumed := &flushNotice{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Handler().ServeHTTP(resumed, get)
+	}()
+	select {
+	case <-oldDone:
+	case <-time.After(time.Second):
+		t.Fatal("replaced write did not receive an immediate deadline")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("takeover cancelled generation: %v", ctx.Err())
+	}
+	_, _ = producer.Write([]byte("data: [DONE]\n\n"))
+	_ = producer.FlushError()
+	srv.endResumeRun(producer)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("replay did not finish")
+	}
+	if resumed.Body.String() != "data: prefix\n\ndata: [DONE]\n\n" || !slices.Equal(resumed.Header().Values("X-Request-ID"), []string{"req_stalled"}) {
+		t.Fatalf("replay changed response or request identity: %q %+v", resumed.Body.String(), resumed.Header())
+	}
+}
+
+func TestResumeReceiptPersistsPhysicalDeliveryAndExpiry(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	t.Cleanup(srv.StartShutdown)
+	srv.Settings.MaxConcurrentRequests = 1
+	for _, tt := range []struct {
+		name, runKey, wantState, wantResult string
+		wantStatus                          int
+	}{
+		{"replay", "31000000-0000-4000-8000-000000000006", "delivered", "success", http.StatusOK},
+		{"expiry", "31000000-0000-4000-8000-000000000007", "expired", "cancelled", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			app := srv.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(started)
+				<-release
+				srv.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			}))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			post := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			post.Header.Set("X-AIStudio-Run-Key", tt.runKey)
+			post.Header.Set("Authorization", "Bearer sk-test-key")
+			w := httptest.NewRecorder()
+			go func() {
+				defer close(done)
+				app.ServeHTTP(w, post)
+			}()
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				<-done
+			}()
+			<-started
+			duplicate := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(duplicate, post.Clone(t.Context()))
+			if duplicate.Code != http.StatusConflict || !strings.Contains(duplicate.Body.String(), `"use_attach"`) {
+				t.Fatalf("full producer pool hid the duplicate run: %d %s", duplicate.Code, duplicate.Body)
+			}
+			id := w.Header().Get("X-Request-ID")
+			cancel()
+			close(release)
+			<-done
+			rec, ok := srv.History.Get(id)
+			if !ok || rec.StatusCode != 0 || rec.FirstByteMs != nil || rec.DeliveryState != "awaiting_delivery" || rec.ProducerResult != "success" {
+				t.Fatalf("detached generation reported bytes that were never sent: %+v", rec)
+			}
+			if len(rec.Events) == 0 || !strings.Contains(rec.Events[len(rec.Events)-1].Message, "HTTP 未发送") {
+				t.Fatalf("timeline hid the detached result: %+v", rec.Events)
+			}
+			if tt.wantStatus != 0 {
+				get := httptest.NewRequest(http.MethodGet, "/v1/request-resume", nil)
+				get.Header = post.Header.Clone()
+				replay := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(replay, get)
+				if replay.Code != http.StatusOK || strings.TrimSpace(replay.Body.String()) != `{"ok":true}` ||
+					!slices.Equal(replay.Header().Values("X-Request-ID"), []string{id}) {
+					t.Fatalf("unexpected replay: %d %q %+v", replay.Code, replay.Body, replay.Header())
+				}
+			} else {
+				reg := srv.resumes
+				run, _, _ := reg.lookup(reg.ownerMAC("sk-test-key"), reg.runMAC(tt.runKey))
+				if run == nil {
+					t.Fatal("missing finished run before expiry")
+				}
+				run.mu.Lock()
+				run.expireAtLocked(reg, time.Now())
+				run.mu.Unlock()
+			}
+			deadline := time.Now().Add(time.Second)
+			for {
+				rec, _ = srv.History.Get(id)
+				if rec.DeliveryState == tt.wantState || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if rec.DeliveryState != tt.wantState || rec.Result != tt.wantResult || rec.ProducerResult != "success" ||
+				rec.StatusCode != tt.wantStatus || (rec.FirstByteMs != nil) != (tt.wantStatus != 0) {
+				t.Fatalf("incorrect persisted receipt: %+v", rec)
+			}
+		})
+	}
+}
+
+func TestUnaryResumeKeepsConnectionAliveBeforeCompletion(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	t.Cleanup(srv.StartShutdown)
+	srv.Settings.NonstreamKeepalive = true
+	srv.Settings.StreamHeartbeatInterval = .005
+	const runKey = "31000000-0000-4000-8000-000000000008"
+	post := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	post.Header.Set("X-AIStudio-Run-Key", runKey)
+	post.Header.Set("Authorization", "Bearer sk-test-key")
+	producer, _, status := srv.beginResumeRun(httptest.NewRecorder(), post, post.Context(), "req_unary", time.Now())
+	if status != 0 {
+		t.Fatalf("start failed: %d", status)
+	}
+	producer.Header().Set("Content-Type", "application/json")
+	producer.WriteHeader(http.StatusOK)
+	get := httptest.NewRequest(http.MethodGet, "/v1/request-resume?replace=1", nil)
+	get.Header = post.Header.Clone()
+	resumed := &flushNotice{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Handler().ServeHTTP(resumed, get)
+	}()
+	select {
+	case <-resumed.flushed:
+	case <-time.After(time.Second):
+		t.Fatal("resumed connection waited silently for the producer")
+	}
+	_, _ = producer.Write([]byte(`{"ok":true}`))
+	srv.endResumeRun(producer)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("resumed response did not finish")
+	}
+	if resumed.Code != http.StatusOK || !strings.HasPrefix(resumed.Body.String(), "\n") || strings.TrimSpace(resumed.Body.String()) != `{"ok":true}` {
+		t.Fatalf("unexpected keepalive body: %d %q", resumed.Code, resumed.Body.String())
 	}
 }
 
@@ -198,7 +474,7 @@ func TestClaudeResumeCursorIncludesDataPings(t *testing.T) {
 	post := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	post.Header.Set("X-AIStudio-Run-Key", key)
 	post.Header.Set("Authorization", "Bearer sk-test-key")
-	original, _, status := srv.beginResumeRun(httptest.NewRecorder(), post, post.Context(), "req_claude_resume")
+	original, _, status := srv.beginResumeRun(httptest.NewRecorder(), post, post.Context(), "req_claude_resume", time.Now())
 	if original == nil || status != 0 {
 		t.Fatalf("create status = %d", status)
 	}

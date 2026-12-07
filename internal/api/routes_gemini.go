@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -217,6 +219,7 @@ func (s *Server) parseGeminiBody(w http.ResponseWriter, r *http.Request, modelPa
 		return nil
 	}
 	req.MigrateHistory = true
+	requestctx.RecordRequestedParameters(r.Context(), req.Raw)
 	if s.validateGeminiRequest(w, req) {
 		return nil
 	}
@@ -276,8 +279,26 @@ func (s *Server) handleGenerateContent(w http.ResponseWriter, r *http.Request, m
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
 		return s.Service.GenerateContent(ctx, req.Model, req, anti)
 	}, func(resp map[string]any) any {
-		return resp
+		return application.NativeResponse(r.Context(), resp)
 	})
+}
+
+var nativeNodeRuntime = regexp.MustCompile(`^gl-node/v[0-9]+\.[0-9]+\.[0-9]+(?:[-+].+)?$`)
+
+func needsNativeSDKTerminal(r *http.Request) bool {
+	for _, header := range []string{"X-Goog-Api-Client", "User-Agent"} {
+		for _, value := range r.Header.Values(header) {
+			var sdk, runtime bool
+			for _, label := range strings.Fields(strings.ToLower(value)) {
+				sdk = sdk || strings.HasPrefix(label, "google-genai-sdk/")
+				runtime = runtime || strings.HasPrefix(label, "gl-python/") || label == "gl-node/web" || nativeNodeRuntime.MatchString(label)
+			}
+			if sdk && runtime {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func parseAntiTruncationHeader(r *http.Request) *bool {
@@ -331,6 +352,10 @@ func (sw *sseWriter) write(data string) error {
 }
 
 func (sw *sseWriter) writeBytes(data []byte) error {
+	return sw.writeFrame(data, unknownSSEFrame)
+}
+
+func (sw *sseWriter) writeFrame(data []byte, kind sseFrameKind) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	if sw.closed {
@@ -338,7 +363,17 @@ func (sw *sseWriter) writeBytes(data []byte) error {
 	}
 	sw.applyDeadlineLocked()
 	if len(data) > 0 {
-		if _, err := sw.w.Write(data); err != nil {
+		var n int
+		var err error
+		if resume, ok := sw.w.(*resumeWriter); ok && kind != unknownSSEFrame {
+			n, err = resume.writeFrame(data, kind)
+		} else {
+			n, err = sw.w.Write(data)
+		}
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
 			sw.closed = true
 			return err
 		}
@@ -356,6 +391,10 @@ func (sw *sseWriter) flushLocked() error {
 }
 
 func (sw *sseWriter) event(name string, data any) error {
+	return sw.eventWithKind(name, data, unknownSSEFrame)
+}
+
+func (sw *sseWriter) eventWithKind(name string, data any, kind sseFrameKind) error {
 	var frame bytes.Buffer
 	if name != "" {
 		frame.WriteString("event: ")
@@ -374,10 +413,25 @@ func (sw *sseWriter) event(name string, data any) error {
 		}
 	}
 	frame.WriteByte('\n')
-	return sw.writeBytes(frame.Bytes())
+	return sw.writeFrame(frame.Bytes(), kind)
 }
 
-func startHeartbeat(sw *sseWriter, interval time.Duration, ping bool, onFailure func()) func() {
+const sseCommentHeartbeat = ": keepalive\n\n"
+
+func modelHeartbeat(protocol string) string {
+	switch protocol {
+	case "gemini":
+		// Native Gemini SDK line readers skip empty lines, but may treat
+		// SSE comments as a JSON fragment.
+		return "\n\n"
+	case "claude":
+		return "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	default:
+		return sseCommentHeartbeat
+	}
+}
+
+func startHeartbeat(sw *sseWriter, interval time.Duration, heartbeat string, onFailure func()) func() {
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
@@ -398,13 +452,7 @@ func startHeartbeat(sw *sseWriter, interval time.Duration, ping bool, onFailure 
 		for {
 			select {
 			case <-ticker.C:
-				var err error
-				if ping {
-					err = sw.event("ping", map[string]any{"type": "ping"})
-				} else {
-					err = sw.write(": keepalive\n\n")
-				}
-				if err != nil {
+				if err := sw.write(heartbeat); err != nil {
 					if onFailure != nil {
 						onFailure()
 					}
@@ -450,7 +498,7 @@ func (s *Server) beginSSEStream(
 	w http.ResponseWriter,
 	ctx context.Context,
 	frames <-chan map[string]any,
-	ping bool,
+	heartbeat string,
 	onWriteFailure func(),
 	writeErr func(status int, message, statusStr string),
 ) (*sseWriter, <-chan map[string]any, func(), bool) {
@@ -465,17 +513,11 @@ func (s *Server) beginSSEStream(
 		w.WriteHeader(http.StatusOK)
 		sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
 		if sendKeepalive {
-			var err error
-			if ping {
-				err = sw.event("ping", map[string]any{"type": "ping"})
-			} else {
-				err = sw.write(": keepalive\n\n")
-			}
-			if err != nil && onWriteFailure != nil {
+			if err := sw.write(heartbeat); err != nil && onWriteFailure != nil {
 				onWriteFailure()
 			}
 		}
-		stop := startHeartbeat(sw, interval, ping, onWriteFailure)
+		stop := startHeartbeat(sw, interval, heartbeat, onWriteFailure)
 		return sw, stop
 	}
 
@@ -543,9 +585,7 @@ func (s *Server) serveUnary(
 		if err != nil {
 			var message, statusStr string
 			status, message, statusStr = domain.ClassifyPayload(err)
-			if tracker := requestctx.GetTracker(r.Context()); tracker != nil {
-				tracker.SetError(message)
-			}
+			requestctx.GetTracker(r.Context()).SetFailure(status, message)
 			body = modelErrorBody(r, status, message, statusStr)
 		} else {
 			body = formatOK(result)
@@ -649,18 +689,22 @@ func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]
 			if err == nil {
 				err = domain.TransportErrorf("upstream stream closed without a terminal response")
 			}
-			status, message, kind := domain.ClassifyPayload(err)
-			if tracker := requestctx.GetTracker(ctx); tracker != nil {
-				tracker.SetError(message)
-			}
-			send(map[string]any{"error": map[string]any{"code": status, "message": message, "status": kind}})
+			status, message, _ := domain.ClassifyPayload(err)
+			requestctx.GetTracker(ctx).SetFailure(status, message)
+			send(application.StreamFailureFrame(err))
 		}
 		relay := func(frame map[string]any) bool {
+			code, message, _, terminalError := extractFrameError(frame)
+			if terminalError {
+				if terminalSent {
+					return false
+				}
+				requestctx.GetTracker(ctx).SetFailure(code, message)
+			}
 			if !send(frame) {
 				return false
 			}
 			terminalSent = terminalSent || hasFinishReason(frame)
-			_, terminalError := frame["error"]
 			return !terminalError
 		}
 		for {
@@ -719,6 +763,7 @@ func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *a
 	original, err := s.Service.StreamGenerateContent(producer, req.Model, req, anti, false)
 	if err != nil {
 		status, message, statusStr := domain.ClassifyPayload(err)
+		requestctx.GetTracker(r.Context()).SetFailure(status, message)
 		s.writeModelError(w, r, status, message, statusStr)
 		return
 	}
@@ -735,7 +780,7 @@ func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *a
 		cancel()
 		stopDelivery()
 	}
-	sw, streamFrames, stop, ok := s.beginSSEStream(w, delivery, frames, protocol == "claude", onWriteFailure, func(status int, message, statusStr string) {
+	sw, streamFrames, stop, ok := s.beginSSEStream(w, delivery, frames, modelHeartbeat(protocol), onWriteFailure, func(status int, message, statusStr string) {
 		s.writeModelError(w, r, status, message, statusStr)
 	})
 	if !ok {
@@ -753,13 +798,20 @@ func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *a
 	case "responses":
 		events = application.ResponsesStreamWithContext(delivery, streamFrames, model)
 	default:
-		for frame := range streamFrames {
+		defer application.FinishNativeSignatureTrace(r.Context())
+		for frame := range application.NativeStreamFrames(delivery, streamFrames, needsNativeSDKTerminal(r)) {
+			kind := contentSSEFrame
 			if _, _, _, isErr := extractFrameError(frame); isErr || hasFinishReason(frame) {
+				kind = terminalSSEFrame
 				stop()
+				if isErr {
+					frame = map[string]any{"error": frame["error"]}
+				}
 			}
-			if err := sw.event("", frame); err != nil {
+			if err := sw.eventWithKind("", frame, kind); err != nil {
 				return
 			}
+			application.RecordNativeStreamSignatures(r.Context(), frame)
 		}
 		return
 	}

@@ -31,6 +31,8 @@ type ModelDailyStats struct {
 	LastUsed         *string `json:"last_used"`
 	CooldownUntil    float64 `json:"cooldown_until"`
 	DripMode         bool    `json:"drip_mode"`
+
+	lastRateLimitObserved time.Time
 }
 
 // Stats is the persisted per-account scheduling state.
@@ -48,6 +50,8 @@ type Stats struct {
 	LastSessionExpired *string                     `json:"last_session_expired"`
 	DailyDateLA        string                      `json:"daily_date_la"`
 	DailyModels        map[string]*ModelDailyStats `json:"daily_models"`
+
+	lastAuthErrorObserved time.Time
 }
 
 // Config is the rotator configuration.
@@ -63,11 +67,13 @@ type Config struct {
 		RateLimitedDrip         int `json:"rate_limited_drip"`
 		RateLimitedDripExtended int `json:"rate_limited_drip_extended"`
 	} `json:"cooldowns"`
+	tierQuotas map[string]any
 }
 
 // Rotator schedules accounts.
 type Rotator struct {
 	mu        sync.Mutex
+	refreshMu sync.Mutex
 	saveMu    sync.Mutex
 	store     *accounts.Store
 	statePath string
@@ -87,8 +93,9 @@ var (
 // New creates a rotator bound to an account store.
 func New(store *accounts.Store, statePath string, persist bool) *Rotator {
 	r := &Rotator{store: store, statePath: statePath, persist: persist, stats: map[string]*Stats{}}
-	r.cfg = loadConfig()
-	r.cfgRev = config.Revision()
+	snapshot := config.Read()
+	r.cfg = loadConfig(snapshot.Document)
+	r.cfgRev = snapshot.Revision
 	if persist {
 		r.load()
 	}
@@ -97,21 +104,26 @@ func New(store *accounts.Store, statePath string, persist bool) *Rotator {
 
 // refreshConfig loads updated rotator config outside r.mu to avoid lock contention.
 func (r *Rotator) refreshConfig() {
-	rev := config.Revision()
+	snapshot := config.Read()
 	r.mu.Lock()
-	unchanged := rev != "" && rev == r.cfgRev
+	unchanged := snapshot.Revision == r.cfgRev
 	r.mu.Unlock()
 	if unchanged {
 		return
 	}
-	cfg := loadConfig()
+	// An older reader must not overwrite a revision another refresh just
+	// published. Re-read only on the rare serialized refresh path.
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	snapshot = config.Read()
+	cfg := loadConfig(snapshot.Document)
 	r.mu.Lock()
 	r.cfg = cfg
-	r.cfgRev = rev
+	r.cfgRev = snapshot.Revision
 	r.mu.Unlock()
 }
 
-func loadConfig() Config {
+func loadConfig(doc map[string]any) Config {
 	c := Config{
 		MaxRetries: 5, Strategy: "sticky", StickinessBonus: 400, StickinessThreshold: 0.8,
 		DripPenalty: 500, TierWeights: map[string]float64{"free": 0, "plus": 0.5, "pro": 1, "ultra": 2, "ultra_20x": 3},
@@ -119,7 +131,7 @@ func loadConfig() Config {
 	c.Cooldowns.RateLimitedShort = 60
 	c.Cooldowns.RateLimitedDrip = 300
 	c.Cooldowns.RateLimitedDripExtended = 600
-	doc := config.Get()
+	c.tierQuotas, _ = doc["tier_quotas"].(map[string]any)
 	raw, ok := doc["rotator"].(map[string]any)
 	if !ok {
 		return c
@@ -401,9 +413,12 @@ func lookupMapCaseInsensitive(m map[string]any, key string) (any, bool) {
 
 // ResolveTierQuota returns the daily quota for a tier/model.
 func ResolveTierQuota(tier, model string) int {
-	doc := config.Get()
-	raw, ok := doc["tier_quotas"].(map[string]any)
-	if !ok {
+	raw, _ := config.Get()["tier_quotas"].(map[string]any)
+	return resolveTierQuota(raw, tier, model)
+}
+
+func resolveTierQuota(raw map[string]any, tier, model string) int {
+	if raw == nil {
 		return 20
 	}
 	normModel := normalizeModelKey(model)
@@ -593,7 +608,7 @@ func containsFold(list []string, v string) bool {
 func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
 	s := r.ensure(m.ID)
 	d := r.daily(m.ID, model)
-	quota := ResolveTierQuota(m.Tier, model)
+	quota := resolveTierQuota(r.cfg.tierQuotas, m.Tier, model)
 	if quota <= 0 {
 		quota = 1
 	}
@@ -627,11 +642,13 @@ func (r *Rotator) RecordRateLimited(accountID, model string) {
 	r.refreshConfig()
 	r.mu.Lock()
 	d := r.daily(accountID, model)
+	observed := time.Now()
+	d.lastRateLimitObserved = observed
 	d.RateLimited++
 	d.RateLimitedTotal++
 	s := r.ensure(accountID)
 	s.TotalRateLimited++
-	now := nowTimestampUTC()
+	now := observed.UTC().Format("2006-01-02 15:04:05")
 	s.LastRateLimited = &now
 	var duration int
 	if d.DripMode {
@@ -647,13 +664,13 @@ func (r *Rotator) RecordRateLimited(accountID, model string) {
 		duration = r.cfg.Cooldowns.RateLimitedDrip
 	}
 	effective := duration
-	if maxCooldown := secondsUntilPacificMidnight(time.Now()); effective > maxCooldown {
+	if maxCooldown := secondsUntilPacificMidnight(observed); effective > maxCooldown {
 		effective = maxCooldown
 	}
 	if effective < 1 {
 		effective = 1
 	}
-	d.CooldownUntil = float64(time.Now().Add(time.Duration(effective) * time.Second).Unix())
+	d.CooldownUntil = float64(observed.Add(time.Duration(effective) * time.Second).Unix())
 	r.stateGen++
 	r.mu.Unlock()
 }
@@ -677,6 +694,7 @@ func (r *Rotator) RecordAuthError(accountID, model string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.ensure(accountID)
+	s.lastAuthErrorObserved = time.Now()
 	s.AuthErrors++
 	now := nowTimestampUTC()
 	s.LastAuthError = &now
@@ -711,6 +729,12 @@ func (r *Rotator) RecordSessionExpired(accountID string, expired bool) {
 // RecordOutcome records request counters, success cooldown clearing, and token
 // usage in a single lock acquisition.
 func (r *Rotator) RecordOutcome(accountID, model string, success bool, usage map[string]any) {
+	r.RecordAttemptOutcome(accountID, model, time.Now(), success, usage)
+}
+
+// RecordAttemptOutcome prevents in-flight requests from clearing a quota or
+// authentication failure observed after that attempt began.
+func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Time, success bool, usage map[string]any) {
 	r.mu.Lock()
 	d := r.daily(accountID, model)
 	d.Requests++
@@ -718,11 +742,15 @@ func (r *Rotator) RecordOutcome(accountID, model string, success bool, usage map
 	if success {
 		d.Success++
 		s.TotalSuccess++
-		d.CooldownUntil = 0
-		if !d.DripMode {
-			d.RateLimited = 0
+		if !started.Before(d.lastRateLimitObserved) {
+			d.CooldownUntil = 0
+			if !d.DripMode {
+				d.RateLimited = 0
+			}
 		}
-		s.AuthErrors = 0
+		if !started.Before(s.lastAuthErrorObserved) {
+			s.AuthErrors = 0
+		}
 		if len(usage) > 0 {
 			prompt, _ := asInt(usage["prompt_tokens"])
 			completion, _ := asInt(usage["completion_tokens"])
@@ -902,6 +930,7 @@ func (r *Rotator) HealthSummary() map[string]map[string]any {
 
 // AllStats returns the full scheduling report.
 func (r *Rotator) AllStats() map[string]map[string]any {
+	r.refreshConfig()
 	all := r.store.List()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -922,7 +951,7 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 			if d == nil {
 				continue
 			}
-			quota := ResolveTierQuota(m.Tier, key)
+			quota := resolveTierQuota(r.cfg.tierQuotas, m.Tier, key)
 			quotaPct := 0.0
 			if quota > 0 {
 				quotaPct = math.Round((float64(d.Requests)/float64(quota)*100)*10) / 10
