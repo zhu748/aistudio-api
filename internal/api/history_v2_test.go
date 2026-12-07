@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -212,5 +214,88 @@ func TestPythonPortInvalidLogClearDoesNotMutate(t *testing.T) {
 		if w := historyV2Request(h, path, "admin-fixture"); w.Code != http.StatusBadRequest {
 			t.Fatalf("%s silently used default limit: %d %s", path, w.Code, w.Body)
 		}
+	}
+}
+
+func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	h := s.Handler()
+	bad := historyV2Request(h, "/api/logs/stream?with_cursor=typo", "admin-fixture")
+	if bad.Code != http.StatusBadRequest || strings.HasPrefix(bad.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("invalid cursor parameter reached SSE: %d %s", bad.Code, bad.Body)
+	}
+	server := httptest.NewServer(h)
+	defer server.Close()
+	for _, tc := range []struct {
+		name, query, level string
+		cursor             bool
+	}{
+		{"omitted", "level=%20debug%20", "DEBUG", false},
+		{"opt-out", "level=unknown&with_cursor=off", "INFO", false},
+		{"opt-in", "level=warning&with_cursor=t", "WARNING", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			marker := "audit-cursor-" + tc.name
+			logging.Warning("model", "%s before", marker)
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet,
+				server.URL+"/api/logs/stream?search="+marker+"&"+tc.query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Header.Set("Authorization", "Bearer admin-fixture")
+			response, err := server.Client().Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != 200 || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+				t.Fatalf("unexpected stream status %d: %v", response.StatusCode, response.Header)
+			}
+			scanner := bufio.NewScanner(response.Body)
+			read := func(want string) map[string]json.RawMessage {
+				t.Helper()
+				event := ""
+				for scanner.Scan() {
+					line := scanner.Text()
+					if text, ok := strings.CutPrefix(line, "event: "); ok {
+						event = text
+					}
+					if data, ok := strings.CutPrefix(line, "data: "); ok {
+						var got map[string]json.RawMessage
+						if err := json.Unmarshal([]byte(data), &got); err != nil || event != want {
+							t.Fatalf("want %s, got %s: %s (%v)", want, event, data, err)
+						}
+						return got
+					}
+				}
+				t.Fatalf("missing %s: %v", want, scanner.Err())
+				return nil
+			}
+			ready := read("ready")
+			if string(ready["level"]) != `"`+tc.level+`"` || (ready["ring_id"] != nil) != tc.cursor ||
+				(ready["ring_seq"] != nil) != tc.cursor {
+				t.Fatalf("wrong ready negotiation: %+v", ready)
+			}
+			snapshot := read("snapshot")
+			var rows []map[string]json.RawMessage
+			if err := json.Unmarshal(snapshot["logs"], &rows); err != nil || len(rows) != 1 ||
+				rows[0]["ring_seq"] != nil || (snapshot["ring_seq"] != nil) != tc.cursor {
+				t.Fatalf("wrong snapshot cursor shape: %s %s", snapshot["ring_seq"], snapshot["logs"])
+			}
+			if !tc.cursor {
+				logging.Clear()
+			}
+			logging.Warning("model", "%s after", marker)
+			entry := read("log")
+			if !strings.Contains(string(entry["message"]), "after") || (entry["ring_seq"] != nil) != tc.cursor {
+				t.Fatalf("wrong incremental cursor shape: %+v", entry)
+			}
+			ping := logStreamStats(1, 2, 3, tc.cursor)
+			if (ping["ring_seq"] != nil) != tc.cursor || ping["ring_id"] != nil {
+				t.Fatalf("wrong heartbeat shape: %+v", ping)
+			}
+		})
 	}
 }

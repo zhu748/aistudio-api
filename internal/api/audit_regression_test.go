@@ -382,7 +382,7 @@ func TestLogStreamDeliversLogsWrittenRightAfterClear(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/logs/stream?level=INFO&category=all&ticket="+ticket, nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/logs/stream?level=INFO&category=all&with_cursor=1&ticket="+ticket, nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("open log stream: %v", err)

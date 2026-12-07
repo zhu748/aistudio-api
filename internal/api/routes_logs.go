@@ -46,10 +46,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
-		level := query.text("level", 0)
-		if level == "" {
-			level = "INFO"
-		}
+		level := cleanRuntimeLogLevel(query.text("level", 0))
 		category := query.text("category", 0)
 		if strings.TrimSpace(category) == "" {
 			category = "model"
@@ -63,6 +60,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			query.text("model", 0),
 			query.text("account_id", 0),
 		)
+		if !withCursor {
+			omitLogPositions(entries)
+		}
 		resp := map[string]any{
 			"ok":       true,
 			"count":    len(entries),
@@ -147,16 +147,37 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func cleanRuntimeLogLevel(raw string) string {
+	switch level := strings.ToUpper(strings.TrimSpace(raw)); level {
+	case "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL":
+		return level
+	default:
+		return "INFO"
+	}
+}
+
+func omitLogPositions(entries []logging.Entry) {
+	for i := range entries {
+		entries[i].RingSeq = 0
+	}
+}
+
+func logStreamStats(size, capacity int, seq int64, withCursor bool) map[string]any {
+	frame := map[string]any{"ok": true, "total": size, "capacity": capacity}
+	if withCursor {
+		frame["ring_seq"] = seq
+	}
+	return frame
+}
+
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	query := parseOperationalQuery(r)
+	withCursor := query.boolean("with_cursor")
 	limit := min(500, max(1, query.intRange("limit", 300, math.MinInt, math.MaxInt)))
 	if !s.validOperationalQuery(w, query) {
 		return
 	}
-	level := query.text("level", 0)
-	if level == "" {
-		level = "INFO"
-	}
+	level := cleanRuntimeLogLevel(query.text("level", 0))
 	search := query.text("search", 0)
 	category := query.text("category", 0)
 	if strings.TrimSpace(category) == "" {
@@ -179,21 +200,22 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 
 	// Frontend LogsView expects snapshot logs in ascending chronological order.
 	entries, _, cursor := logging.QuerySnapshot(level, limit, search, "asc", category, reqID, model, accountID)
-	if err := sw.event("ready", map[string]any{
-		"ok":       true,
-		"level":    level,
-		"total":    cursor.Size,
-		"capacity": cursor.Capacity,
-		"ring_id":  cursor.ID,
-		"ring_seq": cursor.Seq,
-	}); err != nil {
+	ready := logStreamStats(cursor.Size, cursor.Capacity, cursor.Seq, withCursor)
+	ready["level"] = level
+	if withCursor {
+		ready["ring_id"] = cursor.ID
+	}
+	if err := sw.event("ready", ready); err != nil {
 		return
 	}
-	if err := sw.event("snapshot", map[string]any{
-		"count":    len(entries),
-		"logs":     entries,
-		"ring_seq": cursor.Seq,
-	}); err != nil {
+	// A single watermark covers the snapshot; only negotiated incremental
+	// events carry per-entry positions.
+	omitLogPositions(entries)
+	snapshot := map[string]any{"count": len(entries), "logs": entries}
+	if withCursor {
+		snapshot["ring_seq"] = cursor.Seq
+	}
+	if err := sw.event("snapshot", snapshot); err != nil {
 		return
 	}
 	lastSeq, lastCleared := cursor.Seq, cursor.ClearedThrough
@@ -209,7 +231,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ticker.C:
 			latest, cursor := logging.QuerySinceSeq(lastSeq, level, search, category, reqID, model, accountID)
-			if cursor.ClearedThrough > lastCleared {
+			if withCursor && cursor.ClearedThrough > lastCleared {
 				lastCleared = cursor.ClearedThrough
 				if err := sw.event("clear", map[string]any{
 					"ring_id":         cursor.ID,
@@ -223,19 +245,16 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 			}
 			lastSeq = cursor.Seq
 			for _, e := range latest {
+				if !withCursor {
+					e.RingSeq = 0
+				}
 				if err := sw.event("log", e); err != nil {
 					return
 				}
 			}
 		case <-ping.C:
-			curRingID, curSeq, size, capVal := logging.RingState()
-			if err := sw.event("ping", map[string]any{
-				"ok":       true,
-				"total":    size,
-				"capacity": capVal,
-				"ring_id":  curRingID,
-				"ring_seq": curSeq,
-			}); err != nil {
+			_, seq, size, capacity := logging.RingState()
+			if err := sw.event("ping", logStreamStats(size, capacity, seq, withCursor)); err != nil {
 				return
 			}
 		}
