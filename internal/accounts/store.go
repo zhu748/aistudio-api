@@ -252,19 +252,21 @@ func (s *Store) loadRegistry() error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return s.checkQuarantine("registry")
 		}
 		return err
 	}
-	var doc struct {
+	var doc *struct {
 		Accounts        map[string]map[string]any `json:"accounts"`
 		ActiveAccountID *string                   `json:"active_account_id"`
 	}
-	if err := json.Unmarshal(b, &doc); err != nil {
-		s.quarantine(path, "registry")
-		return fmt.Errorf("registry.json is corrupt: %w", err)
+	if err := json.Unmarshal(b, &doc); err != nil || doc == nil {
+		return s.quarantineError(path, "registry", err)
 	}
 	for id, raw := range doc.Accounts {
+		if raw == nil {
+			continue
+		}
 		meta, err := metaFromMap(id, raw)
 		if err != nil {
 			continue
@@ -284,18 +286,16 @@ func (s *Store) loadPresets() error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return s.checkQuarantine("presets")
 		}
 		return err
 	}
 	var doc map[string]map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil || (doc == nil && len(strings.TrimSpace(string(b))) > 0) {
-		s.quarantine(path, "presets")
-		logging.Warning("accounts", "presets.json 已损坏并已隔离，将以空预设列表继续启动: %v", err)
-		return nil
+	if err := json.Unmarshal(b, &doc); err != nil || doc == nil {
+		return s.quarantineError(path, "presets", err)
 	}
 	for id, raw := range doc {
-		if !IsValidAccountID(id) {
+		if raw == nil || !IsValidAccountID(id) {
 			continue
 		}
 		p := presetFromMap(id, raw)
@@ -306,9 +306,49 @@ func (s *Store) loadPresets() error {
 	return nil
 }
 
-func (s *Store) quarantine(path, kind string) {
-	stamp := fmt.Sprintf("%d", time.Now().UnixMicro())
-	_ = os.Rename(path, filepath.Join(filepath.Dir(path), "."+kind+".corrupt."+stamp+".json"))
+// A missing primary file is not a fresh installation when either the Python
+// baseline or the Go gateway has already quarantined it. A restored primary
+// file takes precedence, so operators never need to delete their backup.
+func (s *Store) checkQuarantine(kind string) error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		goMarker := strings.HasPrefix(name, "."+kind+".corrupt.")
+		pythonRegistry := kind == "registry" && strings.HasPrefix(name, "registry.corrupt.")
+		pythonPreset := kind == "presets" && strings.HasPrefix(name, ".corrupt.") && strings.HasSuffix(name, ".presets.json")
+		if goMarker || pythonRegistry || pythonPreset {
+			return fmt.Errorf("%s.json is missing after quarantine; restore it before restarting", kind)
+		}
+	}
+	return nil
+}
+
+func (s *Store) quarantineError(path, kind string, cause error) error {
+	if cause == nil {
+		cause = errors.New("expected a JSON object")
+	}
+	// Reserve a unique name. Never replace an earlier quarantined copy.
+	tmp, err := os.CreateTemp(s.dir, "."+kind+".corrupt.*.json")
+	if err == nil {
+		backup := tmp.Name()
+		err = tmp.Close()
+		if err == nil {
+			err = os.Rename(path, backup)
+		}
+		if err != nil {
+			_ = os.Remove(backup)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s.json is corrupt (%v); quarantine failed: %w", kind, cause, err)
+	}
+	return fmt.Errorf("%s.json is corrupt and has been quarantined; restore it before restarting: %w", kind, cause)
 }
 
 func metaFromMap(id string, raw map[string]any) (*Meta, error) {

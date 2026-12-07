@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"aistudioapi/internal/domain"
 	"aistudioapi/internal/requestctx"
@@ -32,13 +33,39 @@ func validateResponsesInput(input any) error {
 		}
 		for i, item := range data {
 			m := asMap(item)
-			switch pickString(m, "type") {
-			case "item_reference":
-				return domain.RequestError(400, fmt.Sprintf("input[%d] (item_reference) is not supported; provide the referenced item inline", i))
-			case "compaction":
-				return domain.RequestError(400, fmt.Sprintf("input[%d] (compaction) is not supported on this proxy", i))
+			kind := pickString(m, "type")
+			_, hasType := m["type"]
+			if kind == "item_reference" || (m["type"] == nil && ((!hasType && len(m) == 1) || (hasType && len(m) == 2))) {
+				if nonblank(m["id"]) {
+					return rejectCompat(fmt.Sprintf("input[%d].id (item_reference)", i), "state cannot be resolved; provide the referenced item inline")
+				}
 			}
-			if role := pickString(m, "role"); role != "" && role != "user" {
+			switch kind {
+			case "compaction":
+				if nonblank(m["encrypted_content"]) {
+					return rejectCompat(fmt.Sprintf("input[%d].encrypted_content (compaction)", i), "opaque compaction is not supported; send full history")
+				}
+			case "custom_tool_call", "custom_tool_call_output":
+				return rejectCompat(fmt.Sprintf("input[%d].type (%s)", i, kind), "custom tool history is not supported; provide ordinary function history or text")
+			case "reasoning":
+				if summary := pickList(m, "summary"); m["status"] == "completed" && summary != nil && len(summary) == 0 {
+					for j, b := range pickList(m, "content") {
+						p := asMap(b)
+						if p["type"] == "reasoning_text" && nonblank(p["text"]) {
+							return rejectCompat(fmt.Sprintf("input[%d].content[%d].text (reasoning_text)", i, j), "opaque reasoning history cannot be replayed as a summary")
+						}
+					}
+				}
+			case "file_search_call":
+				if m["status"] == "completed" {
+					for j, x := range pickList(m, "results") {
+						if nonblank(asMap(x)["text"]) {
+							return rejectCompat(fmt.Sprintf("input[%d].results[%d].text (file_search_call)", i, j), "provide retrieved passages as input_text")
+						}
+					}
+				}
+			}
+			if (kind != "" && kind != "message") || strings.ToLower(strings.TrimSpace(pickString(m, "role"))) != "user" {
 				continue
 			}
 			for j, block := range pickList(m, "content") {
@@ -67,10 +94,10 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 	if pickString(raw, "previous_response_id") != "" {
 		return nil, "", domain.RequestError(400, "previous_response_id is not supported: this stateless proxy cannot load prior response state; send conversation history inline in input")
 	}
-	if raw["conversation"] != nil {
+	if nonblank(raw["conversation"]) || nonblank(pickMap(raw, "conversation")["id"]) {
 		return nil, "", domain.RequestError(400, "conversation is not supported: send conversation history inline in input")
 	}
-	if raw["prompt"] != nil {
+	if nonblank(pickMap(raw, "prompt")["id"]) {
 		return nil, "", domain.RequestError(400, "hosted prompt references are not supported; provide instructions and input inline")
 	}
 	if raw["input"] == nil {
@@ -88,6 +115,9 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 	requestedModel := pickString(raw, "model")
 	if requestedModel == "" {
 		return nil, "", domain.RequestError(400, "model is required")
+	}
+	if err := validateToolSelection(raw, false); err != nil {
+		return nil, "", err
 	}
 	resolvedModel := s.ResolveCompatModel("openai", requestedModel)
 	req := &GeminiRequest{Model: resolvedModel, Raw: raw}
@@ -122,7 +152,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 		}
 		replayableCalls[id] = true
 		if name := pickString(m, "name"); name != "" {
-			callNames[id] = name
+			indexCompatCall(callNames, id, name)
 		}
 	}
 	for _, item := range items {
@@ -143,6 +173,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 						args = parsed
 					} else {
 						argsRewritten = true
+						args = map[string]any{"raw_arguments": rawArgs}
 					}
 				}
 			} else if pm, ok := m["arguments"].(map[string]any); ok {
@@ -176,15 +207,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 			if err != nil {
 				return nil, "", err
 			}
-			name := pickString(m, "name")
-			if name == "" && callID != "" {
-				name = callNames[callID]
-			}
-			nameRewritten := false
-			if name == "" {
-				name = "unknown"
-				nameRewritten = true
-			}
+			name, nameRewritten := compatResultName(callNames, callID, pickString(m, "name"))
 			response := map[string]any{"result": text}
 			trimmed := strings.TrimSpace(text)
 			if strings.HasPrefix(trimmed, "{") {
@@ -197,7 +220,9 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 				resp["id"] = callID
 			}
 			part := map[string]any{"functionResponse": resp}
-			if nameRewritten {
+			if ambiguousCompatID(callNames, callID) {
+				part = map[string]any{"text": compatTranscript("tool_result", name, callID, response)}
+			} else if nameRewritten {
 				part["_compat_name_rewritten"] = true
 			}
 			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "user" && isFunctionResponseTurn(req.Contents[n-1]) {
@@ -217,16 +242,19 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 					texts = append(texts, s)
 				}
 			}
-			part := map[string]any{"text": joinTexts(texts, "\n"), "thought": true}
-			if sig := decodeSignatureEnvelope(pickString(m, "encrypted_content")); sig != "" {
-				part["thoughtSignature"] = sig
-				hasExplicitSig = true
-			} else if sig := pickString(m, "thought_signature"); sig != "" {
-				part["thoughtSignature"] = sig
-				hasExplicitSig = true
+			summary := pickList(m, "summary")
+			body := strings.Join(texts, "")
+			sig := claudeBlockSignature(m)
+			if sig == "" {
+				sig = decodeSignatureEnvelope(pickString(m, "encrypted_content"))
 			}
-			if part["text"] == "" && part["thoughtSignature"] == nil {
+			if body == "" && !(len(summary) == 1 && asMap(summary[0])["type"] == "summary_text" && asMap(summary[0])["text"] == "" && realThoughtSignature(sig) != "") {
 				continue
+			}
+			part := map[string]any{"text": body, "thought": true}
+			if sig != "" {
+				part["thoughtSignature"] = sig
+				hasExplicitSig = true
 			}
 			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "model" {
 				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, part)
@@ -234,7 +262,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 				req.Contents = append(req.Contents, GeminiContent{Role: "model", Parts: []map[string]any{part}})
 			}
 		case "message", "":
-			role := strings.ToLower(pickString(m, "role"))
+			role := strings.ToLower(strings.TrimSpace(pickString(m, "role")))
 			var blocks []any
 			if s, ok := m["content"].(string); ok {
 				blocks = []any{map[string]any{"type": "input_text", "text": s}}
@@ -320,7 +348,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 	req.Tools = openAITools(pickList(raw, "tools"))
 	req.ToolConfig = openAIToolChoice(raw["tool_choice"])
 	gc := map[string]any{}
-	if n, ok := asInt(raw["max_output_tokens"]); ok {
+	if n, ok := compatInteger(raw["max_output_tokens"]); ok {
 		gc["maxOutputTokens"] = n
 	}
 	if v, ok := asFloat(raw["temperature"]); ok {
@@ -336,8 +364,11 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 				gc["responseMimeType"] = "application/json"
 			case "json_schema":
 				gc["responseMimeType"] = "application/json"
-				if schema := pickMap(format, "schema"); schema != nil {
+				if schema := pickMap(format, "schema"); len(schema) > 0 {
 					gc["responseSchema"] = schema
+					if desc, ok := format["description"].(string); ok && len(desc) <= 4096 && nonblank(desc) {
+						gc["_response_schema_note"] = desc
+					}
 				}
 			}
 		}
@@ -396,11 +427,11 @@ func BuildResponsesOptions(raw map[string]any, req *GeminiRequest) *ResponsesOpt
 			break
 		}
 	}
-	if instr, ok := raw["instructions"].(string); ok {
+	if instr, ok := raw["instructions"].(string); ok && len(instr) > 0 && len(instr) <= 16384 {
 		opts.Instructions = instr
 		opts.HasInstructions = true
 	}
-	if n, ok := asInt(raw["max_output_tokens"]); ok && n > 0 {
+	if n, ok := compatInteger(raw["max_output_tokens"]); ok && n > 0 {
 		opts.MaxOutputTokens = n
 		opts.HasMaxOutputTokens = true
 	}
@@ -416,13 +447,13 @@ func BuildResponsesOptions(raw map[string]any, req *GeminiRequest) *ResponsesOpt
 
 func copyResponsesMetadata(raw any) map[string]any {
 	m, ok := raw.(map[string]any)
-	if !ok || len(m) > 16 {
+	if !ok || len(m) == 0 || len(m) > 16 {
 		return nil
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
 		s, ok := v.(string)
-		if !ok || len(k) > 64 || len(s) > 512 {
+		if !ok || utf8.RuneCountInString(k) > 64 || utf8.RuneCountInString(s) > 512 {
 			return nil
 		}
 		out[k] = s
@@ -578,7 +609,7 @@ func joinTexts(parts []string, sep string) string {
 
 func responsesIncompleteReason(finishReason string) string {
 	switch finishReason {
-	case "", "STOP":
+	case "STOP":
 		return ""
 	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
 		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
@@ -634,8 +665,8 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	includeEncrypted := opts == nil || opts.IncludeEncryptedReasoning
 	candidates, _ := gemini["candidates"].([]any)
 	output := []any{}
-	status := "completed"
-	incompleteReason := ""
+	status := "incomplete"
+	incompleteReason := "max_output_tokens"
 	usage := map[string]any{
 		"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
 		"input_tokens_details":  map[string]any{"cached_tokens": 0, "cache_write_tokens": 0},
@@ -644,16 +675,26 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	if len(candidates) > 0 {
 		cm := asMap(candidates[0])
 		rawFinish := pickString(cm, "finishReason")
-		if reason := responsesIncompleteReason(rawFinish); reason != "" {
-			status, incompleteReason = "incomplete", reason
+		incompleteReason = responsesIncompleteReason(rawFinish)
+		if incompleteReason == "" {
+			status = "completed"
 		}
-		var reasoningTexts []string
-		var messageTexts []string
+		var reasoningTexts, messageTexts []string
+		var reasoningSig string
 		flushReasoning := func(itemStatus string) {
-			if len(reasoningTexts) > 0 {
-				output = append(output, responsesReasoningItem(joinTexts(reasoningTexts, ""), "", includeEncrypted, itemStatus))
-				reasoningTexts = reasoningTexts[:0]
+			if len(reasoningTexts) == 0 {
+				return
 			}
+			output = append(output, responsesReasoningItem(strings.Join(reasoningTexts, ""), reasoningSig, includeEncrypted, itemStatus))
+			if reasoningSig != "" && trace != nil {
+				field := "extra_content"
+				if includeEncrypted {
+					field = "extra_content+encrypted_content"
+				}
+				trace.RecordClientOutSig("thought", field, reasoningSig, "", "")
+			}
+			reasoningTexts = reasoningTexts[:0]
+			reasoningSig = ""
 		}
 		flushMessage := func(itemStatus string) {
 			if len(messageTexts) > 0 {
@@ -671,23 +712,17 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 				continue
 			}
 			if thought, _ := pm["thought"].(bool); thought {
-				flushMessage("completed")
 				text, sig := pickString(pm, "text"), ownedThoughtSignature(pm)
-				if sig != "" {
-					flushReasoning("completed")
-					output = append(output, responsesReasoningItem(text, sig, includeEncrypted, "completed"))
-					if trace != nil {
-						wireField := "extra_content"
-						if includeEncrypted {
-							wireField = "extra_content+encrypted_content"
-						}
-						trace.RecordClientOutSig("thought", wireField, sig, "", "")
-					}
-				} else {
+				if sig == "" {
 					recordCompatSignatureDrop(trace, pm, "unrepresentable_thought_signature")
-					if text != "" {
-						reasoningTexts = append(reasoningTexts, text)
+				}
+				if text != "" || sig != "" {
+					flushMessage("completed")
+					if sig != "" || reasoningSig != "" {
+						flushReasoning("completed")
 					}
+					reasoningTexts = append(reasoningTexts, text)
+					reasoningSig = sig
 				}
 				continue
 			}
@@ -708,12 +743,12 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 				messageTexts = append(messageTexts, code)
 			}
 			if call != nil {
-				flushReasoning("completed")
-				flushMessage("completed")
 				if !upstreamStoppedNormally(rawFinish) {
 					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
 					continue
 				}
+				flushReasoning("completed")
+				flushMessage("completed")
 				argsJSON := marshalToolArgs(call["args"])
 				callID := pickString(call, "id")
 				if callID == "" {
@@ -755,7 +790,7 @@ func responsesReasoningItem(text, sig string, includeEncrypted bool, status stri
 		status = "completed"
 	}
 	summary := []any{}
-	if text != "" {
+	if text != "" || sig != "" {
 		summary = append(summary, map[string]any{"type": "summary_text", "text": text})
 	}
 	item := map[string]any{"type": "reasoning", "id": "rs_" + randomHex(12), "status": status, "summary": summary}
@@ -956,8 +991,8 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			})
 		}
 
-		finish := "STOP"
-		for frame := range confirmedStreamFrames(ctx, frames) {
+		finish := ""
+		for frame := range confirmedCompatStreamFrames(ctx, frames) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
 				if frame[streamInterrupted] != true && (!closeReasoning("incomplete") || !closeMessage("incomplete")) {
 					return
@@ -1013,18 +1048,18 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 							}
 							rsSig = sig
 						}
+						if !rsPartAdded {
+							rsPartAdded = true
+							if !emit("response.reasoning_summary_part.added", map[string]any{
+								"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0,
+								"part": map[string]any{"type": "summary_text", "text": ""},
+							}) {
+								return
+							}
+						}
 						if text != "" {
 							if !reserveOutput(len(text)) {
 								return
-							}
-							if !rsPartAdded {
-								rsPartAdded = true
-								if !emit("response.reasoning_summary_part.added", map[string]any{
-									"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0,
-									"part": map[string]any{"type": "summary_text", "text": ""},
-								}) {
-									return
-								}
 							}
 							rsText.WriteString(text)
 							if !emit("response.reasoning_summary_text.delta", map[string]any{

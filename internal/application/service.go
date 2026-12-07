@@ -911,28 +911,12 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 	if len(req.Contents) == 0 {
 		return nil, domain.RequestError(400, "contents is required")
 	}
-	var contents []*wire.Content
-	if req.SystemInstruction != nil {
-		sc := &wire.Content{Role: "user"}
-		for _, part := range req.SystemInstruction.Parts {
-			sc.Parts = append(sc.Parts, convertPart(part))
-		}
-		contents = append(contents, sc)
-	}
-	for _, c := range req.Contents {
-		role := c.Role
-		if role == "" {
-			role = "user"
-		}
-		wc := &wire.Content{Role: role}
-		for _, part := range c.Parts {
-			wc.Parts = append(wc.Parts, convertPart(part))
-		}
-		contents = append(contents, wc)
+	contents, err := countContents(model, req)
+	if err != nil {
+		return nil, err
 	}
 	required := s.requiredTiers(model)
 	attempts := s.maxRetries() + 2
-	transientRetries := 0
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
@@ -969,18 +953,12 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 			if s.Rotator != nil && servingID != "" {
 				s.Rotator.RecordRateLimited(servingID, model)
 			}
-			if s.TrySwitchAccount(model, servingID, required, false, false) {
-				continue
-			}
-			return nil, e
+			// A count rate limit belongs to this request. Return it without
+			// selecting another account or exposing the upstream response body.
+			return nil, domain.UsageLimitf("Upstream CountTokens rate limit reached.")
 		default:
-			if domain.IsRetryableUpstreamError(e) && transientRetries < 2 {
-				tr := transientRetries
-				transientRetries++
-				if !sleepBackoff(ctx, tr) {
-					return nil, domain.AsError(ctx.Err())
-				}
-				continue
+			if e.Kind == domain.KindTransport && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				return nil, domain.TransportErrorf("Upstream CountTokens did not return a usable response.")
 			}
 			return nil, e
 		}

@@ -45,7 +45,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			category = "model"
 		}
 		limit := queryInt(r, "limit", 300, 1, 1000)
-		entries, total, capacity, ringID, seq := logging.QueryWithCursor(
+		entries, _, cursor := logging.QuerySnapshot(
 			level, limit,
 			r.URL.Query().Get("search"),
 			r.URL.Query().Get("order"),
@@ -57,13 +57,13 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{
 			"ok":       true,
 			"count":    len(entries),
-			"total":    total,
-			"capacity": capacity,
+			"total":    cursor.Size,
+			"capacity": cursor.Capacity,
 			"logs":     entries,
 		}
 		if queryBoolTrue(r, "with_cursor") {
-			resp["ring_id"] = ringID
-			resp["ring_seq"] = seq
+			resp["ring_id"] = cursor.ID
+			resp["ring_seq"] = cursor.Seq
 		}
 		s.writeJSON(w, 200, resp)
 	case path == "/stream-ticket":
@@ -83,12 +83,16 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		page := queryInt(r, "page", 1, 1, 100000)
 		pageSize := queryInt(r, "page_size", 100, 1, 500)
+		category := r.URL.Query().Get("category")
+		if strings.TrimSpace(category) == "" {
+			category = "model"
+		}
 		slice, total, capacity, err := logging.QueryArchiveContext(
 			r.Context(),
 			level,
 			r.URL.Query().Get("search"),
 			r.URL.Query().Get("order"),
-			r.URL.Query().Get("category"),
+			category,
 			r.URL.Query().Get("request_id"),
 			r.URL.Query().Get("model"),
 			r.URL.Query().Get("account_id"),
@@ -107,14 +111,16 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			slice = []logging.Entry{}
 		}
 		s.writeJSON(w, 200, map[string]any{
-			"ok":        true,
-			"items":     slice,
-			"logs":      slice,
-			"count":     len(slice),
-			"total":     total,
-			"capacity":  capacity,
-			"page":      page,
-			"page_size": pageSize,
+			"ok":              true,
+			"items":           slice,
+			"logs":            slice,
+			"count":           len(slice),
+			"total":           total,
+			"capacity":        capacity,
+			"page":            page,
+			"page_size":       pageSize,
+			"total_truncated": false,
+			"dropped":         logging.ArchiveDropped(),
 		})
 	case path == "/stream":
 		if r.Method != http.MethodGet {

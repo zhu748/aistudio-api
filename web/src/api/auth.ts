@@ -23,6 +23,13 @@ export const authApi = {
     return request<void>('/auth/verify')
   },
 
+  async revokeSession(token: string): Promise<void> {
+    await request('/auth/session', {
+      method: 'DELETE', timeoutMs: 8000, expectedStatus: 204, logoutOn401: false,
+      headers: { Authorization: `Bearer ${token}` },
+    })
+  },
+
   async verifyToken(token: string): Promise<void> {
     await request('/auth/verify', {
       timeoutMs: 8000,

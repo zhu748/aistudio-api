@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -521,6 +523,24 @@ func yamlRevision(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Restricted views must not publish the checksum of secret-bearing YAML. Their
+// opaque, process-local receipts still detect concurrent writes and fail safely
+// after a restart. Administrator receipts retain their original format.
+var maskedRevisionKey = func() (key [32]byte) { rand.Read(key[:]); return }()
+
+func MaskedRevision(revision string) string {
+	if revision == "" {
+		return ""
+	}
+	tag := hmac.New(sha256.New, maskedRevisionKey[:])
+	io.WriteString(tag, revision)
+	return hex.EncodeToString(tag.Sum(nil))
+}
+
+func matchesRevision(base, current string) bool {
+	return base == current || base == MaskedRevision(current)
+}
+
 // Snapshot binds the original YAML text and its parsed document to a revision.
 // The Document map is read-only.
 type Snapshot struct {
@@ -583,7 +603,7 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if baseRevision != nil && *baseRevision != "" && *baseRevision != currentRevision {
+	if baseRevision != nil && !matchesRevision(*baseRevision, currentRevision) {
 		return Snapshot{}, ErrConfigConflict
 	}
 	doc, err := ParseYAML(raw)
@@ -613,12 +633,12 @@ func UpdateRawYAML(text string, baseRevision *string) (string, error) {
 	defer writeMu.Unlock()
 
 	path := ConfigFileResolution()
-	if baseRevision != nil && *baseRevision != "" {
+	if baseRevision != nil {
 		_, currentRev, err := readForWrite(path)
 		if err != nil {
 			return "", err
 		}
-		if *baseRevision != currentRev {
+		if !matchesRevision(*baseRevision, currentRev) {
 			return "", ErrConfigConflict
 		}
 	}
@@ -704,26 +724,29 @@ func APIKeyItems() []APIKeyItem {
 func (s Snapshot) APIKeyItems() []APIKeyItem {
 	var items []APIKeyItem
 	raw, _ := s.Document["api_keys"].([]any)
-	for _, k := range raw {
-		switch v := k.(type) {
-		case map[string]any:
-			key := stringField(v, "key")
-			if key == "" {
-				continue
-			}
-			name := stringField(v, "name")
-			if name == "" {
-				name = "API Key"
-			}
-			created := stringField(v, "created_at")
-			items = append(items, APIKeyItem{Key: key, Name: name, CreatedAt: created})
-		case string:
-			if s := strings.TrimSpace(v); s != "" {
-				items = append(items, APIKeyItem{Key: s, Name: "API Key"})
-			}
+	for _, item := range raw {
+		if normalized, ok := ParseAPIKeyItem(item); ok {
+			items = append(items, normalized)
 		}
 	}
 	return items
+}
+
+// ParseAPIKeyItem is shared by auth, listing and mutations so that legacy
+// spellings can be renamed and revoked using the ID advertised by the API.
+func ParseAPIKeyItem(raw any) (APIKeyItem, bool) {
+	item := APIKeyItem{Name: "API Key"}
+	switch v := raw.(type) {
+	case string:
+		item.Key = strings.TrimSpace(v)
+	case map[string]any:
+		item.Key = stringField(v, "key")
+		if name := stringField(v, "name"); name != "" {
+			item.Name = name
+		}
+		item.CreatedAt = stringField(v, "created_at")
+	}
+	return item, item.Key != ""
 }
 
 // AllAPIKeys merges env keys and config keys.

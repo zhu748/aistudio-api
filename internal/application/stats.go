@@ -2,6 +2,7 @@ package application
 
 import (
 	"encoding/json"
+	"io"
 	"maps"
 	"os"
 	"strings"
@@ -40,6 +41,8 @@ type Stats struct {
 	savedGen uint64
 }
 
+const maxTrackedModels = 1000
+
 // NewStats creates a stats collector.
 func NewStats(path string, persist bool, timezone string) *Stats {
 	loc, err := time.LoadLocation(timezone)
@@ -51,26 +54,51 @@ func NewStats(path string, persist bool, timezone string) *Stats {
 
 // Load reads persisted stats.
 func (s *Stats) Load() {
-	if s == nil {
+	if s == nil || !s.persist {
 		return
 	}
-	b, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		return
 	}
-	var doc map[string]*ModelStatsItem
-	if err := json.Unmarshal(b, &doc); err != nil || doc == nil {
+	defer f.Close()
+	// Decode rows individually, in file order as in the Python loader. A
+	// single malformed value must not erase the other models' counters.
+	d := json.NewDecoder(f)
+	start, err := d.Token()
+	if err != nil || start != json.Delim('{') {
 		return
 	}
-	sanitized := make(map[string]*ModelStatsItem, len(doc))
-	for k, v := range doc {
-		if v == nil {
+	sanitized := make(map[string]*ModelStatsItem)
+	for d.More() && len(sanitized) < maxTrackedModels {
+		token, err := d.Token()
+		if err != nil {
+			return
+		}
+		key, ok := token.(string)
+		if !ok {
+			return
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return
+		}
+		var row *ModelStatsItem
+		if err := json.Unmarshal(raw, &row); err != nil || row == nil {
 			continue
 		}
-		if v.FinishReasons == nil {
-			v.FinishReasons = map[string]int{}
+		if row.FinishReasons == nil {
+			row.FinishReasons = map[string]int{}
 		}
-		sanitized[k] = v
+		sanitized[key] = row
+	}
+	if len(sanitized) < maxTrackedModels {
+		if end, err := d.Token(); err != nil || end != json.Delim('}') {
+			return
+		}
+		if _, err := d.Token(); err != io.EOF {
+			return
+		}
 	}
 	s.mu.Lock()
 	s.models = sanitized
@@ -143,7 +171,7 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 	defer s.mu.Unlock()
 	item := s.models[key]
 	if item == nil {
-		if len(s.models) >= 1000 {
+		if len(s.models) >= maxTrackedModels {
 			return
 		}
 		item = &ModelStatsItem{FinishReasons: map[string]int{}}
@@ -158,21 +186,21 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 		item.Success++
 	case "rate_limited":
 		item.RateLimited++
-	default:
+	case "error", "errors":
 		item.Errors++
 	}
 	if usage != nil {
-		if n, ok := asInt(usage["prompt_tokens"]); ok {
-			item.PromptTokens += n
+		prompt, _ := asInt(usage["prompt_tokens"])
+		completion, _ := asInt(usage["completion_tokens"])
+		total, _ := asInt(usage["total_tokens"])
+		if total == 0 {
+			total = prompt + completion
 		}
-		if n, ok := asInt(usage["completion_tokens"]); ok {
-			item.CompletionTokens += n
-		}
+		item.PromptTokens += prompt
+		item.CompletionTokens += completion
+		item.TotalTokens += total
 		if n, ok := asInt(usage["cached_tokens"]); ok {
 			item.CachedTokens += n
-		}
-		if n, ok := asInt(usage["total_tokens"]); ok {
-			item.TotalTokens += n
 		}
 		if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
 			if n, ok := asInt(details["reasoning_tokens"]); ok {
@@ -182,7 +210,7 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 			item.ReasoningTokens += n
 		}
 	}
-	if finishReason != "" {
+	if finishReason = strings.ToUpper(strings.TrimSpace(finishReason)); finishReason != "" {
 		item.FinishReasons[finishReason]++
 	}
 	now := time.Now().In(s.tz).Format("2006-01-02 15:04:05")

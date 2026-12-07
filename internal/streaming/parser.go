@@ -121,7 +121,21 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 				dec := json.NewDecoder(bytes.NewReader(raw))
 				dec.UseNumber()
 				if err := dec.Decode(&chunk); err != nil {
-					return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
+					// Some providers send an actual LF/TAB inside a string. This is
+					// a structurally closed row: escape controls, but never salvage
+					// by dropping elements (that is only safe at physical EOF).
+					const maxControlRepair = 1 << 20
+					var syntaxErr *json.SyntaxError
+					if len(raw) > maxControlRepair || !errors.As(err, &syntaxErr) ||
+						syntaxErr.Offset <= 0 || raw[syntaxErr.Offset-1] >= 0x20 {
+						return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
+					}
+					fixed := closeJSONFragment(string(raw))
+					repaired := json.NewDecoder(strings.NewReader(fixed))
+					repaired.UseNumber()
+					if err2 := repaired.Decode(&chunk); err2 != nil {
+						return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
+					}
 				}
 				out = append(out, chunk)
 			}
@@ -172,8 +186,14 @@ func (p *Parser) FinishRecovery() RecoveryResult {
 	p.inString = false
 	p.escaped = false
 	p.stack = nil
+	p.started = false
 	if strings.TrimSpace(fragment) == "" {
 		return RecoveryResult{}
+	}
+	// Validate the physical cut before repair: a high surrogate can be
+	// completed by a partial low-surrogate escape, not an arbitrary one.
+	if err := wire.ValidateJSONSurrogates(fragment, true); err != nil {
+		return RecoveryResult{Err: err}
 	}
 	fragment = trimIncompleteTextSuffix(fragment)
 	if !utf8.ValidString(fragment) {

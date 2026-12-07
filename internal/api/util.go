@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"aistudioapi/internal/requestmemory"
 )
@@ -32,6 +33,10 @@ func decodeBodyLimit(r *http.Request, v any, limit int) error {
 	}
 	if len(data) == 0 {
 		return nil
+	}
+	// A management update must not persist a silently altered value.
+	if !utf8.Valid(data) {
+		return errors.New("request body is not valid UTF-8")
 	}
 	return json.Unmarshal(data, v)
 }

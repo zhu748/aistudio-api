@@ -149,7 +149,7 @@ func sanitizeHeaders(headers [][2]string) []any {
 	out := make([]any, 0, len(headers))
 	for _, header := range headers {
 		name, value := header[0], header[1]
-		if sensitiveHeaders[strings.ToLower(name)] {
+		if sensitiveHeaders[strings.ToLower(strings.TrimSpace(name))] || logging.IsSensitiveKey(name) {
 			out = append(out, []any{name, fmt.Sprintf("<redacted len=%d>", len(value))})
 			continue
 		}

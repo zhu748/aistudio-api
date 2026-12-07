@@ -188,7 +188,7 @@ func TestLogsCursorHistoryProxiesAndConfigContracts(t *testing.T) {
 	logging.Info("server", "hello-log-2")
 
 	// History returns Page<LogEntry> with items.
-	rec := authReq(http.MethodGet, "/api/logs/history?page=1&page_size=10", "")
+	rec := authReq(http.MethodGet, "/api/logs/history?page=1&page_size=10&category=system", "")
 	if rec.Code != 200 {
 		t.Fatalf("GET /api/logs/history = %d", rec.Code)
 	}

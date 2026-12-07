@@ -66,7 +66,7 @@ func (s *Server) applyLiveProgress(rec *history.Record, nowMs int64, withTrace b
 		rec.ThoughtSignature = observation.trace.ToDict()
 	}
 	if rec.ElapsedMs == 0 && rec.StartedAt > 0 {
-		rec.ElapsedMs = max(0, nowMs-int64(rec.StartedAt*1000))
+		rec.ElapsedMs = float64(max(0, nowMs-int64(rec.StartedAt*1000)))
 	}
 }
 
@@ -115,19 +115,25 @@ func (s *Server) labelRequestSummary(summary json.RawMessage) json.RawMessage {
 	return updated
 }
 
+func inAPIFamily(path, base string) bool {
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
-	case strings.HasPrefix(path, "/api/accounts"):
+	case inAPIFamily(path, "/api/accounts"):
 		s.requireWebAuth(s.handleAccounts)(w, r)
-	case strings.HasPrefix(path, "/api/logs"):
+	case inAPIFamily(path, "/api/logs"):
 		s.requireWebAuth(s.handleLogs)(w, r)
-	case strings.HasPrefix(path, "/api/requests"):
+	case inAPIFamily(path, "/api/requests"):
 		s.requireWebAuth(s.handleRequests)(w, r)
-	case strings.HasPrefix(path, "/api/proxies"):
+	case inAPIFamily(path, "/api/proxies"):
 		s.requireWebAuth(s.handleProxies)(w, r)
 	case path == "/api/ready":
-		s.handleReady(w, r)
+		if readOnly(w, r) {
+			s.handleReady(w, r)
+		}
 	default:
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
 	}
@@ -253,14 +259,22 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		active := s.History.Active()
-		out := make([]map[string]any, 0, len(active))
 		nowMs := time.Now().UnixMilli()
-		for _, item := range active {
-			s.applyLiveProgress(&item, nowMs, false)
-			item.AccountName = s.requestAccountLabel(item.AccountID, item.AccountName)
-			out = append(out, item.Summary())
+		summary := queryBoolPtr(r, "summary")
+		summaryOnly := summary != nil && *summary
+		for i := range active {
+			s.applyLiveProgress(&active[i], nowMs, !summaryOnly)
+			active[i].AccountName = s.requestAccountLabel(active[i].AccountID, active[i].AccountName)
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		if !summaryOnly {
+			s.writeJSON(w, 200, map[string]any{"items": active, "total": len(active)})
+			return
+		}
+		out := make([]map[string]any, 0, len(active))
+		for _, record := range active {
+			out = append(out, record.Summary())
+		}
 		s.writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
 	case path == "/stats":
 		if r.Method != http.MethodGet {
@@ -338,7 +352,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-		if len(parts) >= 1 && strings.HasPrefix(parts[0], "req_") {
+		if len(parts) >= 1 && len(parts) <= 2 && strings.HasPrefix(parts[0], "req_") {
 			id := parts[0]
 			if !upstreamdump.IsValidRequestID(id) {
 				s.writeJSON(w, 400, map[string]any{"detail": "无效的请求 ID"})
@@ -420,7 +434,7 @@ func (s *Server) requestHistoryFilters(r *http.Request) history.QueryFilters {
 	filters := history.QueryFilters{
 		Model: query.Get("model"), AccountID: query.Get("account_id"), KeyID: query.Get("key_id"),
 		Result: query.Get("result"), Search: query.Get("search"), Protocol: query.Get("protocol"),
-		Retried: queryBoolPtr(r, "retried"), MinElapsed: int64(queryInt(r, "min_elapsed_ms", 0, 0, 1<<30)),
+		Retried: queryBoolPtr(r, "retried"), MinElapsed: queryFloat(r, "min_elapsed_ms", 0),
 		Since: queryFloat(r, "since", 0), Until: queryFloat(r, "until", 0),
 	}
 	if s.Store != nil && filters.Search != "" {
@@ -440,6 +454,8 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.exporting.CompareAndSwap(false, true) {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Cache-Control", "no-store")
 		s.writeJSON(w, 429, map[string]any{"detail": "已有历史导出正在进行"})
 		return
 	}
@@ -522,13 +538,7 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	}
 	headers := make([][2]string, 0, len(rec.ClientHeaders))
 	for _, h := range rec.ClientHeaders {
-		val := h[1]
-		switch strings.ToLower(strings.TrimSpace(h[0])) {
-		case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "x-aistudio-run-key":
-			val = "[REDACTED]"
-		default:
-			val = logging.RedactText(val)
-		}
+		val := logging.DiagnosticHeaderValue(h[0], h[1])
 		headers = append(headers, [2]string{h[0], val})
 	}
 	bodyBytes := rec.ClientBodyBytes

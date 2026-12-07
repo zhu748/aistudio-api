@@ -146,7 +146,7 @@ func TestAuthVerifyHardeningAndRateLimit(t *testing.T) {
 	srv.Settings.AllowNoAuth = false
 	h := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodPost, "/auth/verify", nil)
+	req := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 503 {
@@ -167,7 +167,7 @@ func TestAuthVerifyHardeningAndRateLimit(t *testing.T) {
 	// Repeated failures from same IP must eventually trigger 429 rate-limit.
 	got429 := false
 	for i := 0; i < 15; i++ {
-		r := httptest.NewRequest(http.MethodPost, "/auth/verify", nil)
+		r := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
 		r.RemoteAddr = "198.51.100.8:22222"
 		r.Header.Set("Authorization", "Bearer wrong")
 		w := httptest.NewRecorder()

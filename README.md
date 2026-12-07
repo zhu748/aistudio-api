@@ -79,6 +79,8 @@ make bridge
 ./bin/aistudio-api server --port 8080
 ```
 
+与 Python 基线不同，原生 Go 进程不会自动读取当前目录的 `.env`；请通过终端或服务管理器注入启动环境。上面的 Docker Compose 示例会读取 `.env`。`server --port 0` 可由系统分配空闲端口，实际端口会在启动日志中显示。
+
 首次启动会自动基于内嵌默认模板初始化 `config.yaml` 与 `data/` 目录，Web 管理控制台由 `static/` 目录直接托管。
 
 ### 方式三：一键部署到 Render
@@ -128,6 +130,8 @@ curl http://localhost:8080/v1/responses \
     "input": "Summarize the key points of HTTP/2 multiplexing."
   }'
 ```
+
+公开模型接口的 OpenAPI 3.1 文档：`GET /openapi.json`。浏览器可打开 `/docs` 或 `/redoc` 查看离线只读索引；不加载外部脚本，也不列出管理面板的私有接口。
 
 ### Gemini 原生接口
 

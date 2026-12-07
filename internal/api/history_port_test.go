@@ -1,0 +1,110 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"aistudioapi/internal/history"
+	"aistudioapi/internal/logging"
+)
+
+func TestHistoryManagementContractFromPython(t *testing.T) {
+	srv, _ := newTestServer(t, "local-fixture")
+	h := srv.Handler()
+	now := float64(time.Now().Unix())
+	srv.History.Begin(history.Record{RequestID: "req_live", Result: "running", Path: "/example", Method: "POST", StartedAt: now, Events: []history.Event{{Stage: "received"}}})
+	for _, row := range []history.Record{{RequestID: "req_short", Result: "success", ElapsedMs: 10, StartedAt: now}, {RequestID: "req_long", Result: "success", ElapsedMs: 10.75, StartedAt: now, Attempts: []history.Attempt{{}, {}}}} {
+		srv.History.Finish(row)
+	}
+	get := func(path string) (map[string]any, http.Header, int) {
+		t.Helper()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer local-fixture")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("bad response at %s: %v", path, err)
+		}
+		return resp, rec.Header(), rec.Code
+	}
+	for _, tc := range []struct {
+		path string
+		want string
+		not  string
+	}{{"/api/requests/active", "method", "attempt_count"}, {"/api/requests/active?summary=true", "attempt_count", "method"}} {
+		result, _, code := get(tc.path)
+		rows := result["items"].([]any)
+		row := rows[0].(map[string]any)
+		if code != 200 || row[tc.want] == nil || row[tc.not] != nil {
+			t.Fatalf("projection at %s: %+v", tc.path, row)
+		}
+	}
+	for _, tc := range []struct {
+		path  string
+		count float64
+	}{{"/api/requests?min_elapsed_ms=10.5", 1}, {"/api/requests?retried=false", 2}, {"/api/requests?retried=true", 1}} {
+		result, _, code := get(tc.path)
+		if code != 200 || result["total"] != tc.count || len(result["items"].([]any)) != int(tc.count) {
+			t.Fatalf("filter at %s: %+v", tc.path, result)
+		}
+	}
+	result, _, code := get("/api/requests/export")
+	if code != 200 || result["total"] != 2.0 || result["page"] != 1.0 || result["page_size"] != 5000.0 || result["truncated"] != false {
+		t.Fatalf("export envelope: %+v", result)
+	}
+	srv.exporting.Store(true)
+	_, headers, code := get("/api/requests/export")
+	if code != 429 || headers.Get("Retry-After") != "1" || headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("busy export: %d %v", code, headers)
+	}
+}
+
+func TestLogRoutesReportRingOccupancyAndDefaultCategory(t *testing.T) {
+	srv, _ := newTestServer(t, "log-fixture")
+	h := srv.Handler()
+	logging.Clear()
+	logging.WithContext("INFO", "requests", "req_hist", "models/unit", "a", "chronology")
+	logging.Info("server", "chronology")
+	get := func(path string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer log-fixture")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
+			t.Fatalf("%s: %d %v", path, rec.Code, err)
+		}
+		return resp
+	}
+	result := get("/api/logs?model=unit&search=chronology")
+	if result["count"] != 1.0 || result["total"].(float64) < 2 {
+		t.Fatalf("ring filter/count: %+v", result)
+	}
+	result = get("/api/logs/history?search=chronology")
+	if result["total"] != 1.0 || result["dropped"] != 0.0 || result["total_truncated"] != false {
+		t.Fatalf("archive default: %+v", result)
+	}
+	result = get("/api/logs/history?category=all&search=chronology")
+	if result["total"] != 2.0 {
+		t.Fatalf("all categories: %+v", result)
+	}
+}
+
+func TestManagementRouteBoundaries(t *testing.T) {
+	srv, _ := newTestServer(t, "local-fixture")
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{{"POST", "/api/ready", 405}, {"GET", "/api/requestsnot-a-route", 404}, {"GET", "/api/logsx", 404}} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s => %d (want %d)", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+}

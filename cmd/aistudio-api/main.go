@@ -53,7 +53,8 @@ func main() {
 }
 
 func parseServerArgs(args []string, output io.Writer) (int, error) {
-	if len(args) > 0 && args[0] == "server" {
+	leadingServer := len(args) > 0 && args[0] == "server"
+	if leadingServer {
 		args = args[1:]
 	}
 	flags := flag.NewFlagSet("aistudio-api [server]", flag.ContinueOnError)
@@ -62,11 +63,20 @@ func parseServerArgs(args []string, output io.Writer) (int, error) {
 	if err := flags.Parse(args); err != nil {
 		return 0, err
 	}
-	if flags.NArg() != 0 && (flags.NArg() != 1 || flags.Arg(0) != "server") {
+	if flags.NArg() != 0 && (leadingServer || flags.NArg() != 1 || flags.Arg(0) != "server") {
 		return 0, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 	if *port < 0 || *port > 65535 {
 		return 0, fmt.Errorf("port must be in the range 0–65535")
+	}
+	specified := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			specified = true
+		}
+	})
+	if !specified {
+		return -1, nil
 	}
 	return *port, nil
 }
@@ -76,7 +86,7 @@ func run(portOverride int) error {
 		return fmt.Errorf("seed config: %w", err)
 	}
 	settings := config.Load()
-	if portOverride > 0 {
+	if portOverride >= 0 {
 		settings.Port = portOverride
 	}
 	if err := os.MkdirAll(settings.DataDir, 0o700); err != nil {
@@ -95,7 +105,17 @@ func run(portOverride int) error {
 		_ = logging.StartFileLogging(dumpDir)
 	}
 	defer logging.StopFileLogging()
-	ensureAuthConfigured(settings)
+	if err := ensureAuthConfigured(settings); err != nil {
+		return fmt.Errorf("configure authentication: %w", err)
+	}
+	// Bind before launching workers. An explicit --port 0 requests an OS-
+	// assigned port, not the configured default; publish the actual port.
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", settings.Port))
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	defer listener.Close()
+	settings.Port = listener.Addr().(*net.TCPAddr).Port
 	logging.Info("server", "AI Studio API (Go) starting on port %d", settings.Port)
 
 	manager := transport.NewManager()
@@ -220,7 +240,7 @@ func run(portOverride int) error {
 	errCh := make(chan error, 1)
 	go func() {
 		logging.Info("server", "listening on %s", addr)
-		errCh <- srv.ListenAndServe()
+		errCh <- srv.Serve(listener)
 	}()
 	select {
 	case err := <-errCh:
@@ -296,9 +316,13 @@ func (k *keepaliveRunner) Reconfigure(rawURL string, intervalSec int, allowPriva
 	}()
 }
 
-func ensureAuthConfigured(settings *config.Settings) {
+func ensureAuthConfigured(settings *config.Settings) error {
+	return configureAuthWithConsole(settings, os.Stderr)
+}
+
+func configureAuthWithConsole(settings *config.Settings, console io.Writer) error {
 	if settings == nil {
-		return
+		return nil
 	}
 	webPWSet := strings.TrimSpace(settings.WebPassword) != ""
 	cfgKeys := config.Read().APIKeyItems()
@@ -306,25 +330,26 @@ func ensureAuthConfigured(settings *config.Settings) {
 	if !webPWSet && !hasKeys {
 		if settings.AllowNoAuth {
 			logging.Warning("auth", "未配置任何鉴权（AISTUDIO_API_KEYS / AISTUDIO_WEB_PASSWORD / config.yaml api_keys）且已显式设置 AISTUDIO_ALLOW_NO_AUTH=1：服务将以完全开放模式运行，请仅在可信内网使用")
-			return
+			return nil
 		}
 		buf := make([]byte, 12)
 		if _, err := rand.Read(buf); err != nil {
-			logging.Warning("auth", "无法生成临时管理密码: %v", err)
-			return
+			return fmt.Errorf("generate bootstrap password: %w", err)
 		}
 		generated := base64.RawURLEncoding.EncodeToString(buf)
+		// Operators need the password once on the process console. Never put it in
+		// the application ring, the management API or persistent JSONL archives.
+		if _, err := fmt.Fprintf(console, "[auth] 临时管理密码（仅启动时显示）: %s\n", generated); err != nil {
+			return fmt.Errorf("display bootstrap password: %w", err)
+		}
 		settings.WebPassword = generated
-		logging.Warning("auth", "================================================================")
-		logging.Warning("auth", "未检测到任何凭据，已自动生成随机管理密码保护管理面板（每次重启都会重新生成）：")
-		logging.Warning("auth", "  管理密码: %s", generated)
-		logging.Warning("auth", "  如需固定密码请设置环境变量 AISTUDIO_WEB_PASSWORD；如需在可信内网完全开放请设置 AISTUDIO_ALLOW_NO_AUTH=1")
-		logging.Warning("auth", "================================================================")
-		return
+		logging.Warning("auth", "已生成临时管理密码。重启后会重新生成；要固定密码，请设置 AISTUDIO_WEB_PASSWORD。")
+		return nil
 	}
 	if hasKeys && !webPWSet {
 		logging.Warning("auth", "已配置 API Key 但未设置管理密码（AISTUDIO_WEB_PASSWORD）：管理控制台将允许任意有效 API Key 登录，敏感写操作仍受保护。建议设置独立管理密码以隔离面板与 API 权限。")
 	}
+	return nil
 }
 
 func isDisallowedKeepaliveHost(host string) bool {
@@ -555,7 +580,9 @@ func loadConfigPresets(store *accounts.Store) {
 			}
 		}
 		if p.ID != "" {
-			if existing, ok := store.GetPreset(p.ID); ok && presetUnchanged(existing, p) {
+			// Python startup keeps a user-owned preset when a configuration
+			// template introduces the same ID. Do not silently rewrite user data.
+			if existing, ok := store.GetPreset(p.ID); ok && (!existing.IsSystem || presetUnchanged(existing, p)) {
 				continue
 			}
 		}

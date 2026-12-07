@@ -1,9 +1,13 @@
 package api
 
 import (
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,8 +59,8 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	if s.isAdminPasswordSession(r) {
 		yamlText, revision = snapshot.EditorYAML()
 	} else {
-		out, _ := yaml.Marshal(maskConfig(snapshot.Document))
-		yamlText = string(out)
+		yamlText = maskedEditorYAML(snapshot)
+		revision = config.MaskedRevision(revision)
 	}
 	loggingSettings := snapshot.Logging()
 	activeWAA := snapshot.ActiveWAAServer()
@@ -83,29 +87,58 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Anchors can declare a private value anywhere, not just at the sensitive path.
+// A restricted viewer must never receive the source of a redacted alias.
+func maskedEditorYAML(snapshot config.Snapshot) string {
+	const hidden = "(配置包含不能安全显示的内容，请使用管理密码会话查看原文。)"
+	if strings.Contains(snapshot.Raw, "*") {
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(snapshot.Raw), &doc); err != nil {
+			return hidden
+		}
+		pending := []*yaml.Node{&doc}
+		for len(pending) > 0 {
+			n := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			if n.Kind == yaml.AliasNode {
+				return hidden
+			}
+			pending = append(pending, n.Content...)
+		}
+	}
+	data, err := yaml.Marshal(maskConfig(snapshot.Document))
+	if err != nil {
+		return hidden
+	}
+	return string(data)
+}
+
+func (s *Server) protectRevision(r *http.Request, payload map[string]any, name string) map[string]any {
+	if v, ok := payload[name].(string); ok && !s.isAdminPasswordSession(r) {
+		payload[name] = config.MaskedRevision(v)
+	}
+	return payload
+}
+
 func maskAPIKeyEntry(item any) any {
 	switch entry := item.(type) {
 	case string:
 		return maskAPIKey(entry)
 	case map[string]any:
-		masked := map[string]any{}
-		for k, v := range entry {
-			masked[k] = v
-		}
+		masked := maps.Clone(entry)
 		if key, ok := entry["key"].(string); ok {
 			masked["key"] = maskAPIKey(key)
+		} else if _, present := entry["key"]; present {
+			masked["key"] = "***"
 		}
 		return masked
 	default:
-		return item
+		return "***"
 	}
 }
 
 func maskConfig(doc map[string]any) map[string]any {
-	out := map[string]any{}
-	for k, v := range doc {
-		out[k] = v
-	}
+	out := maps.Clone(doc)
 	switch keys := out["api_keys"].(type) {
 	case []any:
 		masked := make([]any, len(keys))
@@ -115,18 +148,71 @@ func maskConfig(doc map[string]any) map[string]any {
 		out["api_keys"] = masked
 	case string, map[string]any:
 		out["api_keys"] = maskAPIKeyEntry(keys)
+	case nil:
+	default:
+		out["api_keys"] = "***"
+	}
+	if v, present := out["waa"]; present {
+		out["waa"] = maskedSignerSection(v)
 	}
 	if network, ok := out["network"].(map[string]any); ok {
-		masked := make(map[string]any, len(network))
-		for k, v := range network {
-			masked[k] = v
-		}
-		if proxy, ok := network["proxy_url"].(string); ok {
-			masked["proxy_url"] = logging.RedactText(proxy)
+		masked := maps.Clone(network)
+		for _, field := range []string{"proxy_url", "keepalive_url"} {
+			if url, ok := network[field].(string); ok {
+				masked[field] = logging.RedactText(url)
+			}
 		}
 		out["network"] = masked
+	} else if _, present := out["network"]; present {
+		out["network"] = "***"
 	}
 	return out
+}
+
+// Only the returned projection is changed; live signer settings remain immutable.
+func maskedSignerSection(raw any) any {
+	section, ok := raw.(map[string]any)
+	if !ok {
+		return "***"
+	}
+	result := maps.Clone(section)
+	rawServers, exists := section["servers"]
+	if !exists {
+		return result
+	}
+	servers, ok := rawServers.([]any)
+	if !ok {
+		result["servers"] = "***"
+		return result
+	}
+	views := make([]any, len(servers))
+	for i, server := range servers {
+		entry, ok := server.(map[string]any)
+		if !ok {
+			views[i] = "***"
+			continue
+		}
+		m := maps.Clone(entry)
+		if rawHeaders, exists := entry["headers"]; exists {
+			m["headers"] = "***"
+			if headers, ok := rawHeaders.(map[string]any); ok {
+				masked := make(map[string]string, len(headers))
+				for name := range headers {
+					masked[name] = "***"
+				}
+				m["headers"] = masked
+			}
+		}
+		if _, exists := entry["auth_token_env"]; exists {
+			m["auth_token_env"] = "***"
+		}
+		if url, ok := entry["url"].(string); ok {
+			m["url"] = logging.RedactText(url)
+		}
+		views[i] = m
+	}
+	result["servers"] = views
+	return result
 }
 
 func yamlContainsMaskedSecret(doc map[string]any) bool {
@@ -157,8 +243,27 @@ func yamlContainsMaskedSecret(doc map[string]any) bool {
 		}
 	}
 	if network, ok := doc["network"].(map[string]any); ok {
-		if proxy, ok := network["proxy_url"].(string); ok && strings.Contains(proxy, "***") {
-			return true
+		for _, field := range []string{"proxy_url", "keepalive_url"} {
+			if url, ok := network[field].(string); ok && strings.Contains(url, "***") {
+				return true
+			}
+		}
+	}
+	if section, ok := doc["waa"].(map[string]any); ok {
+		if servers, ok := section["servers"].([]any); ok {
+			for _, raw := range servers {
+				m, _ := raw.(map[string]any)
+				if m["auth_token_env"] == "***" || m["headers"] == "***" {
+					return true
+				}
+				if h, ok := m["headers"].(map[string]any); ok {
+					for _, v := range h {
+						if str, ok := v.(string); ok && str == "***" {
+							return true
+						}
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -231,6 +336,13 @@ func (s *Server) handleConfigYAMLPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after, _ := doc["network"].(map[string]any)
+	if grace, present := after["disconnect_grace_seconds"]; present {
+		n, ok := grace.(int)
+		if !ok || n < 0 || n > 120 {
+			s.writeJSON(w, 400, map[string]any{"detail": "disconnect_grace_seconds 必须是 0 至 120 的整数"})
+			return
+		}
+	}
 	newProxy, _ := after["proxy_url"].(string)
 	newProxy = strings.TrimSpace(newProxy)
 	if newProxy != "" && !validProxy(newProxy) {
@@ -259,38 +371,40 @@ func (s *Server) handleConfigYAMLPut(w http.ResponseWriter, r *http.Request) {
 	if keepalive != config.KeepaliveFromYAML(before) {
 		s.applyKeepalive(keepalive.WithEnvironment(), false)
 	}
-	s.writeJSON(w, 200, map[string]any{"ok": true, "message": "配置已保存并重载", "yaml_revision": rev})
+	s.writeJSON(w, 200, s.protectRevision(r, map[string]any{"ok": true, "message": "配置已保存并重载", "yaml_revision": rev}, "yaml_revision"))
 }
 
 func reconnectPayload(snapshot config.Snapshot) map[string]any {
 	network, _ := snapshot.Document["network"].(map[string]any)
 	value, source := config.DisconnectGrace(network)
 	var baseRev any
-	if snapshot.Revision != "" {
-		baseRev = snapshot.Revision
+	if field := snapshot.ReconnectRevision(); field != "" {
+		baseRev = field
 	}
 	return map[string]any{"disconnect_grace_seconds": value, "source": source, "base_revision": baseRev}
 }
 
 func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		s.writeJSON(w, 200, reconnectPayload(config.Read()))
+		s.writeJSON(w, 200, s.protectRevision(r, reconnectPayload(config.Read()), "base_revision"))
 		return
 	}
 	if r.Method != http.MethodPut {
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 		return
 	}
-	var body struct {
-		DisconnectGraceSeconds *int    `json:"disconnect_grace_seconds"`
-		BaseRevision           *string `json:"base_revision"`
-	}
-	if err := decodeBody(r, &body); err != nil || body.DisconnectGraceSeconds == nil ||
-		*body.DisconnectGraceSeconds < 0 || *body.DisconnectGraceSeconds > 120 {
-		s.writeJSON(w, 400, map[string]any{"detail": "disconnect_grace_seconds must be 0-120"})
+	var fields map[string]json.RawMessage
+	var seconds *int
+	var base string
+	if err := decodeBody(r, &fields); err != nil || len(fields) != 2 || json.Unmarshal(fields["disconnect_grace_seconds"], &seconds) != nil || seconds == nil || *seconds < 0 || *seconds > 120 || json.Unmarshal(fields["base_revision"], &base) != nil || len(base) != 64 {
+		s.writeJSON(w, 400, map[string]any{"detail": "disconnect_grace_seconds 必须是 0 至 120 的整数，并且必须提交当前配置版本"})
 		return
 	}
-	saved, err := config.EditNetwork(body.BaseRevision, map[string]any{"disconnect_grace_seconds": *body.DisconnectGraceSeconds})
+	if _, err := hex.DecodeString(base); err != nil || base != strings.ToLower(base) {
+		s.writeJSON(w, 400, map[string]any{"detail": "base_revision 不是有效的配置版本"})
+		return
+	}
+	saved, err := config.EditReconnect(base, *seconds)
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "服务器配置已变化，未写入；请先复制草稿并载入最新配置"})
 		return
@@ -303,7 +417,7 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 500, map[string]any{"detail": "无法保存断线宽限期，请检查文件权限后重试"})
 		return
 	}
-	s.writeJSON(w, 200, reconnectPayload(saved))
+	s.writeJSON(w, 200, s.protectRevision(r, reconnectPayload(saved), "base_revision"))
 }
 
 func (s *Server) handleLoggingPut(w http.ResponseWriter, r *http.Request) {
@@ -345,6 +459,19 @@ func (s *Server) buildAntiTruncationPayload(snapshot config.Snapshot) map[string
 		for _, m := range s.Discovery.Models() {
 			id, _ := m["id"].(string)
 			display, _ := m["displayName"].(string)
+			if m["is_image_model"] == true || m["is_video_model"] == true || m["is_audio_model"] == true {
+				continue
+			}
+			if id == "" {
+				id, _ = m["name"].(string)
+			}
+			id = strings.TrimPrefix(id, "models/")
+			if id == "" {
+				continue
+			}
+			if display == "" {
+				display = id
+			}
 			available = append(available, map[string]any{"id": id, "displayName": display})
 		}
 	}
@@ -359,7 +486,7 @@ func (s *Server) buildAntiTruncationPayload(snapshot config.Snapshot) map[string
 
 func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		s.writeJSON(w, 200, s.buildAntiTruncationPayload(config.Read()))
+		s.writeJSON(w, 200, s.protectRevision(r, s.buildAntiTruncationPayload(config.Read()), "yaml_revision"))
 		return
 	}
 	if r.Method != http.MethodPut {
@@ -385,7 +512,7 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		if body.Enabled != nil {
 			at["enabled"] = *body.Enabled
 		}
-		if body.ToolName != nil {
+		if body.ToolName != nil && strings.TrimSpace(*body.ToolName) != "" {
 			at["tool_name"] = strings.TrimSpace(*body.ToolName)
 		}
 		variants, _ := at["model_variants"].(map[string]any)
@@ -412,7 +539,7 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := s.buildAntiTruncationPayload(saved)
 	resp["ok"] = true
-	s.writeJSON(w, 200, resp)
+	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
 }
 
 func thinkingLevelName(v any) string {
@@ -422,6 +549,9 @@ func thinkingLevelName(v any) string {
 	case int64:
 		return wire.ThinkingLevel(x).Name()
 	case float64:
+		if x != float64(int(x)) {
+			return ""
+		}
 		return wire.ThinkingLevel(x).Name()
 	case string:
 		upper := strings.ToUpper(strings.TrimSpace(x))
@@ -436,7 +566,9 @@ func thinkingLevelName(v any) string {
 			return upper
 		case "VERYHIGH":
 			return "VERY_HIGH"
-		case "EXTRAHIGH", "MAX", "XHIGH":
+		case "MIN", "MINIMUM":
+			return "MINIMAL"
+		case "EXTRAHIGH", "MAX", "MAXIMUM", "XHIGH":
 			return "EXTRA_HIGH"
 		}
 		return upper
@@ -515,16 +647,33 @@ func entryThinkingLevelAndLock(entry map[string]any) (string, bool, bool) {
 	return levelName, locked, lockSet
 }
 
+// Reuse the spelling already present in an upgraded Python config, instead of
+// introducing two model entries that normalize to the same runtime key.
+func thinkingModelKeys(raw map[string]any) map[string]string {
+	out := make(map[string]string, len(raw))
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		norm := modeldefs.NormalizeModelName(k)
+		if _, exists := out[norm]; !exists || k == norm {
+			out[norm] = k
+		}
+	}
+	return out
+}
+
 func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string]any {
 	doc := snapshot.Document
 	md, _ := doc["model_defaults"].(map[string]any)
 	rawModels, _ := md["models"].(map[string]any)
+	configuredNames := thinkingModelKeys(rawModels)
 	known := map[string]bool{}
 	models := make([]map[string]any, 0)
 	if s.Discovery != nil {
 		for _, m := range s.Discovery.Models() {
 			id, _ := m["id"].(string)
 			normID := modeldefs.NormalizeModelName(id)
+			if normID == "" || known[normID] {
+				continue
+			}
 			known[normID] = true
 			display, _ := m["displayName"].(string)
 			levels := extractThinkingIntLevels(m["thinkingLevels"])
@@ -534,12 +683,8 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 			}
 			// Explicit model-level override in config.yaml
 			var modelEntry map[string]any
-			if rawModels != nil {
-				if e, ok := rawModels[normID].(map[string]any); ok {
-					modelEntry = e
-				} else if e, ok := rawModels[id].(map[string]any); ok {
-					modelEntry = e
-				}
+			if k, exists := configuredNames[normID]; exists {
+				modelEntry, _ = rawModels[k].(map[string]any)
 			}
 			explicitLevel, explicitLock, explicitLockSet := entryThinkingLevelAndLock(modelEntry)
 
@@ -594,9 +739,12 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 		}
 	}
 	unlisted := []string{}
-	for k := range rawModels {
-		norm := modeldefs.NormalizeModelName(k)
-		if !known[norm] {
+	for norm, k := range configuredNames {
+		entry, _ := rawModels[k].(map[string]any)
+		gc, _ := entry["generation_config_defaults"].(map[string]any)
+		_, thinking := gc["thinking_config"]
+		_, _, hasLock := entryThinkingLevelAndLock(entry)
+		if !known[norm] && (thinking || hasLock) {
 			unlisted = append(unlisted, norm)
 		}
 	}
@@ -634,7 +782,9 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			ints := extractThinkingIntLevels(m["thinkingLevels"])
-			if len(ints) == 0 {
+			switch m["thinkingLevels"].(type) {
+			case []any, []int:
+			default:
 				continue
 			}
 			set := map[string]bool{}
@@ -643,9 +793,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 					set[name] = true
 				}
 			}
-			if len(set) > 0 {
-				supportedByModel[normID] = set
-			}
+			supportedByModel[normID] = set
 		}
 	}
 	type validatedItem struct {
@@ -668,7 +816,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		v := validatedItem{key: key}
 		if rawLevel, hasLevel := item["level"]; hasLevel {
 			v.hasLevel = true
-			if rawLevel == nil || strings.TrimSpace(thinkingLevelName(rawLevel)) == "" {
+			if rawLevel == nil {
 				v.clearLvl = true
 			} else {
 				name := thinkingLevelName(rawLevel)
@@ -678,7 +826,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 					s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 的思考档位不合法: " + name})
 					return
 				}
-				if sup := supportedByModel[key]; len(sup) > 0 && !sup[name] {
+				if sup, known := supportedByModel[key]; known && !sup[name] {
 					s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 不支持思考档位 " + name})
 					return
 				}
@@ -705,8 +853,12 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		if models == nil {
 			models = map[string]any{}
 		}
+		names := thinkingModelKeys(models)
 		for _, item := range validated {
 			key := item.key
+			if k, exists := names[key]; exists {
+				key = k
+			}
 			entry, _ := models[key].(map[string]any)
 			if entry == nil {
 				entry = map[string]any{}
@@ -715,16 +867,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 				gc, _ := entry["generation_config_defaults"].(map[string]any)
 				if item.clearLvl {
 					if gc != nil {
-						if tc, ok := gc["thinking_config"].(map[string]any); ok {
-							delete(tc, "level")
-							delete(tc, "thinking_level")
-							delete(tc, "thinkingLevel")
-							if len(tc) == 0 {
-								delete(gc, "thinking_config")
-							}
-						} else {
-							delete(gc, "thinking_config")
-						}
+						delete(gc, "thinking_config")
 						if len(gc) == 0 {
 							delete(entry, "generation_config_defaults")
 						}
@@ -733,12 +876,25 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 					if gc == nil {
 						gc = map[string]any{}
 					}
-					tc, _ := gc["thinking_config"].(map[string]any)
-					if tc == nil {
-						tc = map[string]any{}
+					if existing, ok := gc["thinking_config"].([]any); ok {
+						for len(existing) <= wire.ThinkingLevelSlot {
+							existing = append(existing, nil)
+						}
+						for code := wire.ThinkingLow; code <= wire.ThinkingExtraHigh; code++ {
+							if code.Name() == item.level {
+								existing[wire.ThinkingLevelSlot] = int(code)
+								break
+							}
+						}
+						gc["thinking_config"] = existing
+					} else {
+						tc, _ := gc["thinking_config"].(map[string]any)
+						if tc == nil {
+							tc = map[string]any{}
+						}
+						tc["level"] = item.level
+						gc["thinking_config"] = tc
 					}
-					tc["level"] = item.level
-					gc["thinking_config"] = tc
 					entry["generation_config_defaults"] = gc
 				}
 			}
@@ -808,7 +964,7 @@ func keepaliveEnvOverrides() map[string]string {
 	return overrides
 }
 
-func (s *Server) keepalivePayload(snapshot config.Snapshot) map[string]any {
+func (s *Server) keepalivePayload(snapshot config.Snapshot, r *http.Request) map[string]any {
 	network, _ := snapshot.Document["network"].(map[string]any)
 	stored := config.KeepaliveFromYAML(network)
 	s.mu.Lock()
@@ -817,18 +973,23 @@ func (s *Server) keepalivePayload(snapshot config.Snapshot) map[string]any {
 	allowPrivate := s.Settings.KeepaliveAllowPrivate
 	override := s.keepaliveOverride
 	s.mu.Unlock()
+	_, accepted := config.ValidateKeepaliveURL(urlVal, allowPrivate)
+	if !s.isAdminPasswordSession(r) {
+		urlVal = logging.RedactText(urlVal)
+		stored.URL = logging.RedactText(stored.URL)
+	}
 	return map[string]any{
 		"url": urlVal, "interval": intervalVal, "allow_private": allowPrivate,
 		"yaml_revision": snapshot.Revision,
 		"yaml_url":      stored.URL, "yaml_interval": stored.Interval, "yaml_allow_private": stored.AllowPrivate,
-		"running": urlVal != "", "env_overrides": keepaliveEnvOverrides(), "runtime_override_active": override,
+		"running": accepted, "env_overrides": keepaliveEnvOverrides(), "runtime_override_active": override,
 	}
 }
 
 func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		s.configApplyMu.Lock()
-		payload := s.keepalivePayload(config.Read())
+		payload := s.protectRevision(r, s.keepalivePayload(config.Read(), r), "yaml_revision")
 		s.configApplyMu.Unlock()
 		s.writeJSON(w, 200, payload)
 		return
@@ -839,20 +1000,26 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		URL          string  `json:"url"`
-		Interval     int     `json:"interval"`
+		Interval     *int    `json:"interval"`
 		AllowPrivate bool    `json:"allow_private"`
 		BaseRevision *string `json:"base_revision"`
 	}
+	defaultInterval := 60
+	body.Interval = &defaultInterval
 	if err := decodeBody(r, &body); err != nil {
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
-	if body.Interval < 5 || body.Interval > 86400 {
+	if body.Interval == nil || *body.Interval < 5 || *body.Interval > 86400 {
 		s.writeJSON(w, 400, map[string]any{"detail": "interval must be between 5 and 86400 seconds"})
 		return
 	}
 	body.URL = strings.TrimSpace(body.URL)
 	if body.URL != "" {
+		if !s.isAdminPasswordSession(r) && strings.Contains(body.URL, "***") {
+			s.writeJSON(w, 400, map[string]any{"detail": "不能保存已经脱敏的保活地址"})
+			return
+		}
 		if _, ok := config.ValidateKeepaliveURL(body.URL, body.AllowPrivate); !ok {
 			s.writeJSON(w, 400, map[string]any{"detail": "保活 URL 无效或指向禁止访问的内网/元数据地址"})
 			return
@@ -861,7 +1028,7 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	s.configApplyMu.Lock()
 	defer s.configApplyMu.Unlock()
 	saved, err := config.EditNetwork(body.BaseRevision, map[string]any{
-		"keepalive_url": body.URL, "keepalive_interval": body.Interval, "keepalive_allow_private": body.AllowPrivate,
+		"keepalive_url": body.URL, "keepalive_interval": *body.Interval, "keepalive_allow_private": body.AllowPrivate,
 	})
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "保活配置已变化，未写入；请先读取最新保活配置"})
@@ -876,8 +1043,8 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.applyKeepalive(config.KeepaliveSettings{URL: body.URL, Interval: body.Interval, AllowPrivate: body.AllowPrivate}, true)
-	s.writeJSON(w, 200, s.keepalivePayload(saved))
+	s.applyKeepalive(config.KeepaliveSettings{URL: body.URL, Interval: *body.Interval, AllowPrivate: body.AllowPrivate}, true)
+	s.writeJSON(w, 200, s.protectRevision(r, s.keepalivePayload(saved, r), "yaml_revision"))
 }
 
 func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
@@ -933,14 +1100,8 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 		err := config.Update(func(doc map[string]any) error {
 			raw, _ := doc["api_keys"].([]any)
 			for _, item := range raw {
-				existing := ""
-				switch x := item.(type) {
-				case map[string]any:
-					existing, _ = x["key"].(string)
-				case string:
-					existing = x
-				}
-				if strings.TrimSpace(existing) == key {
+				parsed, ok := config.ParseAPIKeyItem(item)
+				if ok && parsed.Key == key {
 					return errDuplicateKey
 				}
 			}
@@ -967,14 +1128,8 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			var kept []any
 			deleted := false
 			for _, item := range raw {
-				key := ""
-				switch x := item.(type) {
-				case map[string]any:
-					key, _ = x["key"].(string)
-				case string:
-					key = x
-				}
-				if key == selector || hashKey(key) == selector {
+				parsed, valid := config.ParseAPIKeyItem(item)
+				if valid && (parsed.Key == selector || hashKey(parsed.Key) == selector) {
 					deleted = true
 					continue
 				}
@@ -1015,21 +1170,17 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			raw, _ := doc["api_keys"].([]any)
 			found := false
 			for i, item := range raw {
-				switch x := item.(type) {
-				case map[string]any:
-					key, _ := x["key"].(string)
-					if key == path || hashKey(key) == path {
-						x["name"] = name
-						updatedKey = key
-						updatedCreated, _ = x["created_at"].(string)
-						found = true
-					}
-				case string:
-					if x == path || hashKey(x) == path {
-						raw[i] = map[string]any{"name": name, "key": x}
-						updatedKey = x
-						found = true
-					}
+				entry, valid := config.ParseAPIKeyItem(item)
+				if !valid || (entry.Key != path && hashKey(entry.Key) != path) {
+					continue
+				}
+				updatedKey = entry.Key
+				updatedCreated = entry.CreatedAt
+				found = true
+				if x, ok := item.(map[string]any); ok {
+					x["name"] = name
+				} else {
+					raw[i] = map[string]any{"name": name, "key": entry.Key}
 				}
 			}
 			if !found {

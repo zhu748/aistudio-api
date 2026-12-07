@@ -249,3 +249,31 @@ test('login redirect uses the original in-app destination, not the login page it
     expect(loginDestination(router, raw)).toBe('/')
   }
 })
+
+test.each([false, true])('unconfigured mode is never an open console (auth_enabled %s)', async flag => {
+  const auth = useAuthStore()
+  next('/auth/check', () => json(200, { auth_enabled: flag, mode: 'unconfigured' }))
+  expect(await check(auth)).toBe(false)
+  expect(auth.state).toBe('unconfigured')
+  expect(getToken()).toBe('saved-A')
+})
+
+test.each([204, 503])('explicit logout immediately clears local state, reports server status %s', async status => {
+  const auth = useAuthStore()
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  let sent: unknown[] = []
+  install('fetch', async (path: string, init: RequestInit) => {
+    sent = [path, init.method, new Headers(init.headers).get('Authorization')]
+    await pending
+    return json(status)
+  })
+  const result = auth.endSession()
+  expect(auth.canAccess).toBe(false)
+  expect(getToken()).toBe('')
+  expect(sent).toEqual(['/auth/session', 'DELETE', 'Bearer saved-A'])
+  setToken('next-session')
+  release()
+  expect(await result).toBe(status === 204)
+  expect(getToken()).toBe('next-session')
+})

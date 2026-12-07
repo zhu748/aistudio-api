@@ -67,7 +67,7 @@ func AntiTruncationSettings() AntiTruncationConfig {
 
 // AntiTruncationSettingsFrom resolves the effective settings for one config revision.
 func AntiTruncationSettingsFrom(snapshot config.Snapshot) AntiTruncationConfig {
-	c := AntiTruncationConfig{ToolName: DefaultToolName, Variants: true}
+	c := AntiTruncationConfig{ToolName: DefaultToolName}
 	m, ok := snapshot.Document["anti_truncation"].(map[string]any)
 	if ok {
 		c.Enabled, _ = m["enabled"].(bool)
@@ -89,8 +89,8 @@ func AntiTruncationSettingsFrom(snapshot config.Snapshot) AntiTruncationConfig {
 		switch strings.ToLower(v) {
 		case "1", "true", "yes", "on", "y", "t":
 			c.Enabled = true
-		case "0", "false", "no", "off", "n", "f":
-			c.Enabled = false
+		default:
+			c.Enabled = false // an explicit unrecognized value is never an opt-in
 		}
 	}
 	return c

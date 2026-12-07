@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"strings"
 
 	"aistudioapi/internal/logging"
 )
@@ -94,7 +93,7 @@ func parameterScalar(value any) any {
 	case string:
 		if len(v) <= 256 {
 			safe := logging.RedactText(v)
-			return strings.ToValidUTF8(safe[:min(64, len(safe))], "")
+			return logging.TextPrefix(safe, 64)
 		}
 	}
 	return nil

@@ -13,6 +13,7 @@ import {
   Copy,
   Check,
 } from 'lucide-vue-next'
+import { useToastStore } from '@/stores/toast.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useRouter, useRoute } from 'vue-router'
@@ -29,6 +30,7 @@ const emit = defineEmits<{
 }>()
 
 const authStore = useAuthStore()
+const toast = useToastStore()
 const accountsStore = useAccountsStore()
 const router = useRouter()
 const route = useRoute()
@@ -81,9 +83,10 @@ function handleNav(path: string) {
   emit('update:open', false)
 }
 
-function handleLogout() {
-  authStore.logout()
-  router.push('/login')
+async function handleLogout() {
+  const ended = authStore.endSession()
+  void router.push('/login')
+  if (!await ended) toast.warning('本机已退出，暂时无法确认服务端会话是否已注销。')
 }
 </script>
 

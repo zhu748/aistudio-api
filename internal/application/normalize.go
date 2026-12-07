@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"aistudioapi/internal/domain"
 	"aistudioapi/internal/modeldefs"
@@ -16,6 +17,11 @@ import (
 
 // decodeObject parses JSON preserving number literals.
 func decodeObject(data []byte) (map[string]any, error) {
+	// encoding/json substitutes U+FFFD for invalid bytes inside strings.
+	// Reject malformed input rather than changing the caller's prompt.
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("request body must be valid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var out map[string]any
@@ -162,20 +168,8 @@ type GeminiContent struct {
 	Parts []map[string]any
 }
 
-// ParseGeminiRequest parses a native Gemini JSON body.
-// Supports both direct requests and countTokens's generateContentRequest wrapper.
-func ParseGeminiRequest(model string, body []byte) (*GeminiRequest, error) {
-	raw, err := decodeObject(body)
-	if err != nil {
-		return nil, err
-	}
-	src := raw
-	if wrapped := pickMap(raw, "generateContentRequest", "generate_content_request"); wrapped != nil {
-		if m := pickString(wrapped, "model"); m != "" && model == "" {
-			model = m
-		}
-		src = wrapped
-	}
+// parseGeminiObject converts an already selected, validated native request.
+func parseGeminiObject(model string, src map[string]any) (*GeminiRequest, error) {
 	req := &GeminiRequest{Model: model, Raw: src}
 	contents := pickList(src, "contents")
 	for _, item := range contents {
@@ -241,6 +235,19 @@ func parseGeminiContent(raw map[string]any) (GeminiContent, error) {
 			}
 			if err := validateGeminiInlineMedia(attachment); err != nil {
 				return GeminiContent{}, err
+			}
+			// FunctionResponseBlob uses displayName for references between the
+			// result payload and its attachments. Ordinary Gemini Blobs do not.
+			blobKey := selectedKey(attachment, "inlineData", "inline_data")
+			if blob := asMap(attachment[blobKey]); blob != nil {
+				if _, named := pickOK(blob, "filename", "file_name"); !named {
+					if name, ok := pick(blob, "displayName", "display_name").(string); ok {
+						blob = maps.Clone(blob)
+						blob["filename"] = name
+						attachment = maps.Clone(attachment)
+						attachment[blobKey] = blob
+					}
+				}
 			}
 			if attachment["text"] != nil || pick(attachment, "inlineData", "inline_data") != nil {
 				content.Parts = append(content.Parts, attachment)
@@ -600,8 +607,11 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 	if s := pickString(gc, "responseMimeType", "response_mime_type"); s != "" {
 		out["response_mime_type"] = s
 	}
-	if schema := pickMap(gc, "responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"); schema != nil {
+	switch schema := pick(gc, "responseSchema", "response_schema", "responseJsonSchema", "response_json_schema").(type) {
+	case map[string]any:
 		out["response_schema"] = EncodeResponseSchema(schema, pickString(gc, "_response_schema_note"))
+	case []any:
+		out["response_schema"] = schema // native Gemini already-encoded schema
 	}
 	if f, ok := asFloat(pick(gc, "presencePenalty", "presence_penalty")); ok {
 		out["presence_penalty"] = f

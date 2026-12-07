@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"aistudioapi/internal/domain"
 )
@@ -780,36 +782,34 @@ func RecoveredResponseText(row []any) []domain.ResponsePart {
 
 // ExtractOuterJSON extracts outer JSON documents from a response body.
 func ExtractOuterJSON(raw string) []any {
-	trimmed := strings.TrimLeft(raw, " \t\r\n")
-	if strings.HasPrefix(trimmed, ")]}'") {
-		trimmed = strings.TrimLeft(trimmed[4:], " \t\r\n")
+	trimmed := strings.TrimFunc(raw, isPySpace)
+	if rest, ok := strings.CutPrefix(trimmed, ")]}'"); ok {
+		trimmed = strings.TrimLeftFunc(rest, isPySpace)
 	}
-	if trimmed == "" {
+	decodeOne := func(doc string) (any, bool) {
+		if doc == "" {
+			return nil, false
+		}
+		dec := json.NewDecoder(strings.NewReader(doc))
+		dec.UseNumber()
+		var value any
+		// The caller stripped surrounding framing. A valid JSON prefix is not
+		// a complete record, and adjacent documents require an actual newline.
+		if err := dec.Decode(&value); err != nil || dec.InputOffset() != int64(len(doc)) {
+			return nil, false
+		}
+		return value, true
+	}
+	if value, ok := decodeOne(trimmed); ok {
+		return []any{value}
+	}
+	if !strings.Contains(trimmed, "\n") {
 		return nil
 	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
 	var results []any
-	for {
-		var parsed any
-		if err := dec.Decode(&parsed); err != nil {
-			break
-		}
-		results = append(results, parsed)
-	}
-	if len(results) > 0 {
-		return results
-	}
-	for _, line := range strings.Split(trimmed, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var item any
-		d := json.NewDecoder(strings.NewReader(line))
-		d.UseNumber()
-		if err := d.Decode(&item); err == nil {
-			results = append(results, item)
+	for line := range strings.SplitSeq(trimmed, "\n") {
+		if value, ok := decodeOne(strings.TrimFunc(line, isPySpace)); ok {
+			results = append(results, value)
 		}
 	}
 	return results
@@ -817,6 +817,10 @@ func ExtractOuterJSON(raw string) []any {
 
 // ParseTextOutput parses a buffered upstream response.
 func ParseTextOutput(raw string) (*domain.ModelOutput, error) {
+	// encoding/json silently replaces invalid input bytes with U+FFFD.
+	if !utf8.ValidString(raw) {
+		return nil, errors.New("invalid UTF-8 in upstream JSON response")
+	}
 	if err := ValidateJSONSurrogates(raw, false); err != nil {
 		return nil, err
 	}

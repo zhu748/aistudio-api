@@ -808,6 +808,9 @@ func (c *Client) CountTokens(ctx context.Context, model string, contents []*wire
 		return 0, upstreamResponseError(ctx, err, timeout)
 	}
 	c.observeSetCookies(sess.AuthFile, sess.Cookies, resp.Header)
+	if resp.Status >= 200 && resp.Status < 400 && resp.Status != http.StatusOK {
+		return 0, domain.TransportErrorf("Upstream CountTokens did not return a usable response.")
+	}
 	if resp.Status != 200 {
 		return 0, classifyStatus(resp.Status, string(resp.Body), resp.Header)
 	}
@@ -815,21 +818,15 @@ func (c *Client) CountTokens(ctx context.Context, model string, contents []*wire
 		return 0, err
 	}
 	text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(resp.Body)), ")]}'"))
-	var root []any
-	if err := transport.DecodeJSON([]byte(text), &root); err != nil {
+	// Only the first field is a count. Never substitute numeric metadata,
+	// negative totals, null, fractions, or a valid prefix of a broken body.
+	var fields []json.RawMessage
+	var total *int
+	if json.Unmarshal([]byte(text), &fields) != nil || len(fields) == 0 ||
+		json.Unmarshal(fields[0], &total) != nil || total == nil || *total < 0 {
 		return 0, domain.TransportErrorf("Upstream CountTokens did not return a usable response.")
 	}
-	for _, item := range root {
-		if n, ok := item.(json.Number); ok {
-			if v, err := n.Int64(); err == nil {
-				return int(v), nil
-			}
-		}
-		if f, ok := item.(float64); ok {
-			return int(f), nil
-		}
-	}
-	return 0, domain.TransportErrorf("Upstream CountTokens did not return a usable response.")
+	return *total, nil
 }
 
 // ListModels signs and sends a ListModels RPC.

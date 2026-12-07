@@ -21,11 +21,7 @@ import (
 )
 
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/accounts") &&
-		strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
-		s.serveSPA(w, r, "index.html")
-		return
-	}
+	w.Header().Set("Cache-Control", "no-store")
 	path := r.URL.Path
 	path = strings.TrimPrefix(path, "/api/accounts")
 	path = strings.TrimPrefix(path, "/accounts")
@@ -94,14 +90,29 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeJSON(w, 200, out)
 	case path == "/presets":
-		if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		var p accounts.Preset
-		if err := decodeBody(r, &p); err != nil {
-			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		// Copy only client-owned attributes. A create is never an upsert of
+		// another ID (e.g. when duplicating a documented response object).
+		var body struct {
+			Name         *string  `json:"name"`
+			Description  string   `json:"description"`
+			Action       string   `json:"action"`
+			AccountIDs   []string `json:"account_ids"`
+			TargetTiers  []string `json:"target_tiers"`
+			TargetGroups []string `json:"target_groups"`
+		}
+		if err := decodeBody(r, &body); err != nil || body.Name == nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "name is required"})
 			return
+		}
+		p := accounts.Preset{Name: strings.TrimSpace(*body.Name), Description: strings.TrimSpace(body.Description), Action: body.Action,
+			AccountIDs: body.AccountIDs, TargetTiers: body.TargetTiers, TargetGroups: body.TargetGroups}
+		if p.Name == "" {
+			p.Name = "自定义方案"
 		}
 		saved, err := s.Store.CreateOrUpdatePreset(p)
 		if err != nil {
@@ -115,14 +126,17 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
+			Name        *string `json:"name"`
+			Description string  `json:"description"`
 		}
-		if err := decodeBody(r, &body); err != nil {
+		if err := decodeBody(r, &body); err != nil || body.Name == nil {
 			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 			return
 		}
-		p := accounts.Preset{Name: body.Name, Description: body.Description, Action: "snapshot"}
+		p := accounts.Preset{Name: strings.TrimSpace(*body.Name), Description: strings.TrimSpace(body.Description), Action: "snapshot"}
+		if p.Name == "" {
+			p.Name = "自定义快照方案"
+		}
 		for _, m := range s.Store.List() {
 			if m.Enabled {
 				p.AccountIDs = append(p.AccountIDs, m.ID)

@@ -178,7 +178,7 @@ func TestExportFitsExactBudgetAndReportsSkippedRecords(t *testing.T) {
 	}
 	dst.Reset()
 	result, err = s.Export(t.Context(), &dst, QueryFilters{}, false, 1<<20)
-	want = `{"items":[` + payload + `],"total":2,"truncated":true}` + "\n"
+	want = `{"items":[` + payload + `],"total":2,"page":1,"page_size":5000,"truncated":true}` + "\n"
 	if err != nil || result.Count != 1 || result.Total != 2 || !result.Truncated || dst.String() != want {
 		t.Fatalf("export with skipped row: result=%+v body=%q err=%v", result, dst.String(), err)
 	}

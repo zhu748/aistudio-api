@@ -2,9 +2,16 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"math"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"aistudioapi/internal/application"
 	"aistudioapi/internal/domain"
@@ -34,8 +41,23 @@ func (s *Server) handleCompat(w http.ResponseWriter, r *http.Request) {
 }
 
 func streamRequested(raw map[string]any) bool {
-	v, _ := raw["stream"].(bool)
-	return v
+	if n, ok := raw["stream"].(json.Number); ok && n.String() == "1" {
+		return true
+	}
+	return compatTruthy(raw["stream"])
+}
+
+func compatTruthy(v any) bool {
+	if flag, ok := v.(bool); ok {
+		return flag
+	}
+	if s, ok := v.(string); ok {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "1", "true", "yes", "on", "y", "t":
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +67,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := readBody(r)
 	if err != nil {
+		rejectResume(r.Context())
 		if errors.Is(err, ErrBodyTooLarge) {
 			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
 			return
@@ -69,7 +92,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	activateResume(r.Context())
 	includeUsage := false
 	if opts, ok := raw["stream_options"].(map[string]any); ok {
-		includeUsage, _ = opts["include_usage"].(bool)
+		includeUsage = compatTruthy(opts["include_usage"])
 	}
 	anti := parseAntiTruncationHeader(r)
 	if streamRequested(raw) {
@@ -184,20 +207,182 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func estimateStringTokens(text string) float64 {
-	var total float64
-	for _, r := range text {
+// Accumulate the character classes of Python's json.dumps(ensure_ascii=False)
+// representation without allocating a second serialized request. Count the
+// standard separators and string escapes, then apply one rounding step.
+type claudeCount struct{ ascii, cjk, other int64 }
+
+func (c *claudeCount) quoted(s string) {
+	c.ascii += 2 // quotes
+	for _, r := range s {
 		switch {
+		case r == '"' || r == '\\' || r == '\b' || r == '\t' || r == '\n' || r == '\f' || r == '\r':
+			c.ascii += 2
+		case r < 0x20:
+			c.ascii += 6
 		case r < 0x80:
-			total += 1.0 / 3.5
-		case (r >= 0x3000 && r <= 0x9FFF) || (r >= 0xAC00 && r <= 0xD7AF) ||
-			(r >= 0xF900 && r <= 0xFAFF) || (r >= 0x20000 && r <= 0x2FA1F):
-			total += 1.0
+			c.ascii++
+		case r >= 0x3040 && r <= 0x30ff || r >= 0x3400 && r <= 0x4dbf || r >= 0x4e00 && r <= 0x9fff || r >= 0xac00 && r <= 0xd7af || r >= 0xf900 && r <= 0xfaff:
+			c.cjk++
 		default:
-			total += 1.0 / 1.5
+			c.other++
 		}
 	}
-	return total
+}
+
+func (c *claudeCount) value(v any) {
+	switch x := v.(type) {
+	case []any:
+		c.ascii += 2 + int64(2*max(0, len(x)-1)) // brackets plus ", "
+		for _, item := range x {
+			c.value(item)
+		}
+	case map[string]any:
+		c.ascii += 2 + int64(2*max(0, len(x)-1)+2*len(x)) // braces, ", " and ": "
+		for k, v := range x {
+			c.quoted(k)
+			c.value(v)
+		}
+	case string:
+		c.quoted(x)
+	case json.Number:
+		repr := x.String()
+		if strings.ContainsAny(repr, "eE.") {
+			if f, err := x.Float64(); err == nil {
+				repr = strconv.FormatFloat(f, 'g', -1, 64)
+				if abs := math.Abs(f); (abs >= 1e-4 && abs < 1e16) || abs == 0 {
+					repr = strconv.FormatFloat(f, 'f', -1, 64)
+					if !strings.Contains(repr, ".") {
+						repr += ".0"
+					}
+				}
+			}
+		} else if repr == "-0" {
+			repr = "0"
+		}
+		c.ascii += int64(len(repr))
+	case bool:
+		if x {
+			c.ascii += 4
+		} else {
+			c.ascii += 5
+		}
+	default:
+		c.ascii += 4 // null
+	}
+}
+
+// Match just a complete encoded image/PDF source in a message block, not
+// plain text, arbitrary JSON, or a tool schema that happens to say "base64".
+var claudeDataHeader = regexp.MustCompile(`(?i)^data:([\pL\pN_.+\-]+/[\pL\pN_.+\-]+)?(?:;[\pL\pN_.=\-]+|;"[^"]*")*;base64$`)
+
+func countClaudeMediaBlock(c *claudeCount, raw any) {
+	m, _ := raw.(map[string]any)
+	if m["type"] != "document" && m["type"] != "image" {
+		c.value(raw)
+		return
+	}
+	src, _ := m["source"].(map[string]any)
+	key := "data"
+	mime, _ := src["media_type"].(string)
+	value, _ := src[key].(string)
+	payload := value
+	switch src["type"] {
+	case "base64":
+		if _, present := src["media_type"]; !present {
+			if m["type"] == "image" {
+				mime = "image/png"
+			} else {
+				mime = "application/pdf"
+			}
+		}
+	case "url":
+		key = "url"
+		value, _ = src[key].(string)
+		s := strings.TrimSpace(value)
+		header, data, ok := strings.Cut(s, ",")
+		if !ok || !claudeDataHeader.MatchString(header) {
+			c.value(raw)
+			return
+		}
+		mime, _, _ = strings.Cut(header[len("data:"):], ";")
+		payload = data
+	default:
+		c.value(raw)
+		return
+	}
+	if len(value) <= 256 || (m["type"] == "image" && !strings.HasPrefix(strings.ToLower(mime), "image/")) || (m["type"] == "document" && !strings.EqualFold(mime, "application/pdf")) || !claudeBase64Chars(payload) {
+		c.value(raw)
+		return
+	}
+	size := len(value)
+	if key == "url" {
+		size = utf8.RuneCountInString(value)
+		if size <= 256 {
+			c.value(raw)
+			return
+		}
+	}
+	projectedSrc := maps.Clone(src)
+	projectedSrc[key] = fmt.Sprintf("<base64 media: %d chars>", size)
+	projectedBlock := maps.Clone(m)
+	projectedBlock["source"] = projectedSrc
+	c.value(projectedBlock)
+}
+
+func claudeBase64Chars(s string) bool {
+	end := strings.TrimRight(s, "=")
+	if len(end) == 0 || len(s)-len(end) > 2 {
+		return false
+	}
+	for i := 0; i < len(end); i++ {
+		b := end[i]
+		if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '/' || b == '+') {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *claudeCount) blocks(v any, toolResults bool) {
+	blocks, ok := v.([]any)
+	if !ok {
+		c.value(v)
+		return
+	}
+	c.ascii += 2 + int64(2*max(0, len(blocks)-1))
+	for _, item := range blocks {
+		m, _ := item.(map[string]any)
+		if toolResults && m["type"] == "tool_result" {
+			if _, ok := m["content"].([]any); ok {
+				c.ascii += 2 + int64(2*max(0, len(m)-1)+2*len(m))
+				for k, v := range m {
+					c.quoted(k)
+					if k == "content" {
+						c.blocks(v, false)
+					} else {
+						c.value(v)
+					}
+				}
+				continue
+			}
+		}
+		countClaudeMediaBlock(c, item)
+	}
+}
+
+func estimateClaudeRequest(raw map[string]any, messages []any) int {
+	var c claudeCount
+	c.ascii = int64(len(`{"system": , "tools": , "messages": []}`) + 2*max(0, len(messages)-1))
+	c.value(raw["system"])
+	c.value(raw["tools"])
+	for _, item := range messages {
+		m, _ := item.(map[string]any)
+		c.ascii += int64(len(`{"role": , "content": }`))
+		c.value(m["role"])
+		c.blocks(m["content"], true)
+	}
+	return max(1, int(float64(c.ascii)/3.5+float64(c.cjk)+float64(c.other)/1.5+0.5))
 }
 
 func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request) {
@@ -224,48 +409,7 @@ func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request)
 		s.writeCompatError(w, r, 400, "messages is required", "invalid_request_error")
 		return
 	}
-	var total float64
-	var count func(v any)
-	count = func(v any) {
-		switch x := v.(type) {
-		case string:
-			trimmed := strings.TrimSpace(x)
-			if len(trimmed) > 256 && strings.HasPrefix(strings.ToLower(trimmed), "data:") {
-				total += estimateStringTokens("<base64 media>")
-				return
-			}
-			total += estimateStringTokens(x)
-		case []any:
-			total += float64(len(x)+1) / 3.5
-			for _, item := range x {
-				count(item)
-			}
-		case map[string]any:
-			if stringValue(x["type"]) == "base64" {
-				if data, hasData := x["data"].(string); hasData && len(data) > 256 {
-					total += estimateStringTokens("<base64 media>")
-					return
-				}
-			}
-			total += float64(len(x)*4+2) / 3.5
-			for key, val := range x {
-				total += estimateStringTokens(key)
-				count(val)
-			}
-		case bool:
-			total += 5.0 / 3.5
-		case float64, int, int64:
-			total += 4.0 / 3.5
-		}
-	}
-	count(raw["system"])
-	count(raw["tools"])
-	count(msgs)
-	tokens := int(total + 0.5)
-	if tokens < 1 {
-		tokens = 1
-	}
-	s.writeJSON(w, 200, map[string]any{"input_tokens": tokens})
+	s.writeJSON(w, 200, map[string]any{"input_tokens": estimateClaudeRequest(raw, msgs)})
 }
 
 func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
@@ -280,7 +424,7 @@ func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 			id := strings.TrimPrefix(stringValue(m["name"]), "models/")
 			data = append(data, map[string]any{"type": "model", "id": id, "display_name": m["displayName"], "created_at": "2025-01-01T00:00:00Z"})
 		}
-		first, last := "", ""
+		var first, last any
 		if len(data) > 0 {
 			first = stringValue(pickMapAt(data, 0)["id"])
 			last = stringValue(pickMapAt(data, len(data)-1)["id"])
@@ -316,6 +460,9 @@ func (s *Server) handleCompatModel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		s.writeCompatError(w, r, 404, "model not found", "not_found_error")
 		return
+	}
+	if clean := strings.TrimPrefix(stringValue(model["name"]), "models/"); clean != "" {
+		id = clean
 	}
 	if isClaudeRequest(r) {
 		s.writeJSON(w, 200, map[string]any{

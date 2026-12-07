@@ -28,15 +28,16 @@ const hasSession = computed(() => Boolean(authStore.token))
 async function handleLogout() {
   const ok = await confirm({
     title: '退出当前会话',
-    message: '将清除本浏览器保存的会话令牌并返回登录页，确定退出登录吗？',
+    message: '将退出当前登录并清除本浏览器保存的会话凭据，确定继续吗？',
     confirmText: '退出登录',
     variant: 'danger',
   })
   if (!ok) return
-  authStore.logout()
-  toast.info('已退出登录，本地会话已清除')
+  const ended = authStore.endSession()
   emit('update:modelValue', false)
   void router.push('/login')
+  if (await ended) toast.info('已退出登录')
+  else toast.warning('本机已退出，暂时无法确认服务端会话是否已注销。')
 }
 </script>
 
@@ -51,7 +52,7 @@ async function handleLogout() {
       <div class="flex items-start gap-2.5 p-3 bg-slate-50 rounded-lg border border-slate-200/80 text-xs text-slate-600 leading-relaxed">
         <KeyRound class="w-4 h-4 text-brand-600 shrink-0 mt-0.5" />
         <div>
-          登录成功后，服务端会签发一枚与管理密码分离的随机会话令牌（30 天内免密复用、可随时撤销），保存在本浏览器并自动用于所有受保护接口与实时日志流；修改管理密码会使全部会话立即失效。会话凭据仅能通过登录页获取，不支持在此手动修改。
+          使用管理密码登录后，浏览器保存的是服务端签发的会话令牌，不是密码。退出时会注销此会话。使用 API Key 登录时，退出只会清除本机凭据，不会停用该 Key。
         </div>
       </div>
 

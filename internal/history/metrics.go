@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -79,6 +80,14 @@ func number(v any) float64 {
 	return 0
 }
 
+// roundMetric rounds the underlying float to two decimal places, as Python
+// round(value, 2) does. Scaling before rounding can create a false halfway
+// case (for example 2.675 -> 267.5).
+func roundMetric(v float64) float64 {
+	out, _ := strconv.ParseFloat(strconv.FormatFloat(v, 'f', 2, 64), 64)
+	return out
+}
+
 func sortedPercentile(values []float64, fraction float64) any {
 	if len(values) == 0 {
 		return nil
@@ -87,7 +96,7 @@ func sortedPercentile(values []float64, fraction float64) any {
 	lower := int(math.Floor(index))
 	upper := int(math.Ceil(index))
 	value := values[lower] + (values[upper]-values[lower])*(index-float64(lower))
-	return math.Round(value*100) / 100
+	return roundMetric(value)
 }
 
 func (g *metricsGroup) export() map[string]any {
@@ -95,12 +104,18 @@ func (g *metricsGroup) export() map[string]any {
 	sort.Float64s(g.firstByte)
 	var successRate, retryRate any
 	if g.requests > 0 {
-		successRate = math.Round(float64(g.success)/float64(g.requests)*10000) / 100
-		retryRate = math.Round(float64(g.retried)/float64(g.requests)*10000) / 100
+		successRate = roundMetric(float64(g.success) / float64(g.requests) * 100)
+		retryRate = roundMetric(float64(g.retried) / float64(g.requests) * 100)
 	}
 	var lastUsed any
 	if g.lastUsed > 0 {
-		lastUsed = time.Unix(int64(g.lastUsed), 0).UTC().Format(time.RFC3339)
+		seconds, frac := math.Modf(g.lastUsed)
+		stamp := time.Unix(int64(seconds), int64(math.RoundToEven(frac*1e6))*1000).UTC()
+		layout := "2006-01-02T15:04:05-07:00"
+		if stamp.Nanosecond() != 0 {
+			layout = "2006-01-02T15:04:05.000000-07:00"
+		}
+		lastUsed = stamp.Format(layout)
 	}
 	return map[string]any{
 		"requests": g.requests, "success": g.success, "rate_limited": g.rateLimited,
@@ -224,6 +239,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	accounts := map[string]*metricsGroup{}
 	keys := map[string]*metricsGroup{}
 	modelAccounts := map[string]map[string]*metricsGroup{}
+	accountOrder := map[string][]string{}
 	type accountLabel struct {
 		name string
 		at   float64
@@ -241,7 +257,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		if err := rows.Scan(&row.model, &row.accountID, &row.keyID, &row.result, &row.startedAt,
 			&row.elapsed, &row.firstByte, &accountName, &row.prompt, &row.completion,
 			&row.total, &row.reasoning, &row.cached, &row.finish, &row.attempts); err != nil {
-			continue
+			return nil, err
 		}
 		modelKey := row.model
 		if modelKey == "" {
@@ -267,6 +283,9 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		if perAccount == nil {
 			perAccount = map[string]*metricsGroup{}
 			modelAccounts[modelKey] = perAccount
+		}
+		if perAccount[accountKey] == nil {
+			accountOrder[modelKey] = append(accountOrder[modelKey], accountKey)
 		}
 		groups := [...]*metricsGroup{totals, groupAt(models, modelKey), groupAt(accounts, accountKey), groupAt(keys, keyKey), groupAt(series, bucket), groupAt(perAccount, accountKey)}
 		sample := row.sample()
@@ -299,8 +318,8 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	modelsOut := map[string]any{}
 	for key, value := range models {
 		accountsOut := make([]any, 0, len(modelAccounts[key]))
-		for account, metrics := range modelAccounts[key] {
-			entry := metrics.export()
+		for _, account := range accountOrder[key] {
+			entry := modelAccounts[key][account].export()
 			entry["account_id"] = account
 			entry["name"] = nameFor(account)
 			accountsOut = append(accountsOut, entry)

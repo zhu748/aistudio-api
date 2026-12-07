@@ -1,0 +1,742 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI Studio API",
+    "version": "1.0",
+    "description": "Public model API and liveness reference. Core wire shapes describe supported requests; server-side validation can reject unsupported combinations. Private management endpoints are not included."
+  },
+  "security": [{"bearer": []}, {"apiKey": []}, {"googleKey": []}],
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Health",
+        "operationId": "health_health_get",
+        "tags": ["Service"],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealthResponse"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1beta/models/{model}:generateContent": {
+      "post": {
+        "summary": "Generate Content",
+        "operationId": "generate_content_v1beta__model_path__generateContent_post",
+        "tags": ["Gemini"],
+        "parameters": [{"name": "model", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeminiGenerateContentRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeminiGenerateContentResponse"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1beta/models/{model}:countTokens": {
+      "post": {
+        "summary": "Count Tokens",
+        "operationId": "count_tokens_v1beta__model_path__countTokens_post",
+        "tags": ["Gemini"],
+        "parameters": [{"name": "model", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeminiCountTokensRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["totalTokens"],
+                  "properties": {"totalTokens": {"type": "integer", "minimum": 0}}
+                }
+              }
+            }
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1beta/models/{model}:streamGenerateContent": {
+      "post": {
+        "summary": "Stream Generate Content",
+        "operationId": "stream_generate_content_v1beta__model_path__streamGenerateContent_post",
+        "tags": ["Gemini"],
+        "parameters": [{"name": "model", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeminiGenerateContentRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "Success", "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1beta/models": {
+      "get": {
+        "summary": "List Models",
+        "operationId": "list_models_v1beta_models_get",
+        "tags": ["Gemini"],
+        "parameters": [
+          {"in": "query", "name": "pageSize", "schema": {"type": "integer", "minimum": 0}},
+          {"in": "query", "name": "pageToken", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeminiModelListResponse"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1beta/models/{model_id}": {
+      "get": {
+        "summary": "Get Model",
+        "operationId": "get_model_v1beta_models__model_id__get",
+        "tags": ["Gemini"],
+        "parameters": [{"name": "model_id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeminiModelResponse"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "summary": "Create a chat completion",
+        "operationId": "openai_chat_completions_v1_chat_completions_post",
+        "tags": ["OpenAI compatibility"],
+        "requestBody": {
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIChatCompletionRequest"}}},
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {}}, "text/event-stream": {"schema": {"type": "string"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "summary": "Create a response",
+        "operationId": "openai_responses_v1_responses_post",
+        "tags": ["OpenAI compatibility"],
+        "requestBody": {
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIResponsesRequest"}}},
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {}}, "text/event-stream": {"schema": {"type": "string"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "summary": "Create a message",
+        "operationId": "claude_messages_v1_messages_post",
+        "tags": ["Messages"],
+        "requestBody": {
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaudeMessagesCreateRequest"}}},
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {}}, "text/event-stream": {"schema": {"type": "string"}}}
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1/messages/count_tokens": {
+      "post": {
+        "summary": "Estimate input tokens",
+        "operationId": "claude_count_tokens_v1_messages_count_tokens_post",
+        "tags": ["Messages"],
+        "requestBody": {
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaudeMessagesRequest"}}},
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["input_tokens"],
+                  "properties": {"input_tokens": {"type": "integer", "minimum": 0}}
+                }
+              }
+            }
+          },
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "summary": "List Models Compat",
+        "operationId": "list_models_compat_v1_models_get",
+        "tags": ["OpenAI compatibility"],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {}}}},
+          "default": {"description": "Request or service error"}
+        }
+      }
+    },
+    "/v1/models/{model_id}": {
+      "get": {
+        "summary": "Get Model Compat",
+        "operationId": "get_model_compat_v1_models__model_id__get",
+        "tags": ["OpenAI compatibility"],
+        "parameters": [{"name": "model_id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {}}}},
+          "default": {"description": "Request or service error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer"},
+      "apiKey": {"type": "apiKey", "name": "x-api-key", "in": "header"},
+      "googleKey": {"type": "apiKey", "name": "x-goog-api-key", "in": "header"}
+    },
+    "schemas": {
+      "ClaudeMessage": {
+        "properties": {
+          "role": {"type": "string"},
+          "content": {
+            "anyOf": [
+              {"type": "string"},
+              {"items": {"additionalProperties": true, "type": "object"}, "type": "array"}
+            ]
+          }
+        },
+        "type": "object",
+        "required": ["role", "content"]
+      },
+      "ClaudeMessagesCreateRequest": {
+        "properties": {
+          "model": {"type": "string"},
+          "messages": {"items": {"$ref": "#/components/schemas/ClaudeMessage"}, "type": "array"},
+          "max_tokens": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "system": {
+            "anyOf": [
+              {"type": "string"},
+              {"items": {"additionalProperties": true, "type": "object"}, "type": "array"},
+              {"type": "null"}
+            ]
+          },
+          "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "top_p": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "top_k": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "stop_sequences": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]},
+          "stream": {"type": "boolean", "default": false},
+          "tools": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          },
+          "tool_choice": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "thinking": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "output_config": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "metadata": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "thread": {"anyOf": [{}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["model", "messages"]
+      },
+      "ClaudeMessagesRequest": {
+        "properties": {
+          "model": {"type": "string"},
+          "messages": {"items": {"$ref": "#/components/schemas/ClaudeMessage"}, "type": "array"},
+          "max_tokens": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "system": {
+            "anyOf": [
+              {"type": "string"},
+              {"items": {"additionalProperties": true, "type": "object"}, "type": "array"},
+              {"type": "null"}
+            ]
+          },
+          "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "top_p": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "top_k": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "stop_sequences": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]},
+          "stream": {"type": "boolean", "default": false},
+          "tools": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          },
+          "tool_choice": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "thinking": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "output_config": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "metadata": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["model", "messages"]
+      },
+      "GeminiCandidateResponse": {
+        "properties": {
+          "content": {"$ref": "#/components/schemas/GeminiContentResponse"},
+          "finishReason": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "index": {"type": "integer", "default": 0}
+        },
+        "type": "object",
+        "required": ["content"]
+      },
+      "GeminiCodeExecutionResult": {
+        "properties": {
+          "outcome": {"type": "string"},
+          "output": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "id": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["outcome"]
+      },
+      "GeminiContent": {
+        "properties": {
+          "role": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "parts": {"items": {"$ref": "#/components/schemas/GeminiPart"}, "type": "array"}
+        },
+        "type": "object",
+        "required": ["parts"]
+      },
+      "GeminiContentResponse": {
+        "properties": {
+          "role": {"type": "string", "const": "model", "default": "model"},
+          "parts": {"items": {"$ref": "#/components/schemas/GeminiPartResponse"}, "type": "array"}
+        },
+        "type": "object",
+        "required": ["parts"]
+      },
+      "GeminiCountTokensRequest": {
+        "properties": {
+          "contents": {
+            "anyOf": [{"items": {"$ref": "#/components/schemas/GeminiContent"}, "type": "array"}, {"type": "null"}]
+          },
+          "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "generateContentRequest": {"anyOf": [{"$ref": "#/components/schemas/GeminiGenerateContentRequest"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiExecutableCode": {
+        "properties": {
+          "code": {"type": "string"},
+          "language": {"type": "string", "default": "PYTHON"},
+          "id": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["code"]
+      },
+      "GeminiFileData": {
+        "properties": {"mimeType": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "fileUri": {"type": "string"}},
+        "type": "object",
+        "required": ["fileUri"]
+      },
+      "GeminiFunctionCall": {
+        "properties": {
+          "name": {"type": "string"},
+          "args": {
+            "anyOf": [
+              {"additionalProperties": true, "type": "object"},
+              {"items": {}, "type": "array"},
+              {},
+              {"type": "null"}
+            ]
+          },
+          "id": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["name"]
+      },
+      "GeminiFunctionCallPayload": {
+        "properties": {
+          "name": {"type": "string"},
+          "args": {"anyOf": [{}, {"type": "null"}]},
+          "id": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["name"]
+      },
+      "GeminiFunctionResponse": {
+        "properties": {
+          "name": {"type": "string", "default": ""},
+          "response": {
+            "anyOf": [
+              {"additionalProperties": true, "type": "object"},
+              {"items": {}, "type": "array"},
+              {},
+              {"type": "null"}
+            ]
+          },
+          "id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "parts": {
+            "anyOf": [{"items": {"$ref": "#/components/schemas/GeminiPart"}, "type": "array"}, {"type": "null"}]
+          }
+        },
+        "type": "object"
+      },
+      "GeminiFunctionResponsePayload": {
+        "properties": {
+          "name": {"type": "string"},
+          "response": {"anyOf": [{}, {"type": "null"}]},
+          "id": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["name"]
+      },
+      "GeminiGenerateContentRequest": {
+        "properties": {
+          "contents": {"items": {"$ref": "#/components/schemas/GeminiContent"}, "type": "array"},
+          "systemInstruction": {"anyOf": [{"$ref": "#/components/schemas/GeminiContent"}, {"type": "null"}]},
+          "tools": {
+            "anyOf": [{"items": {"$ref": "#/components/schemas/GeminiTool"}, "type": "array"}, {"type": "null"}]
+          },
+          "generationConfig": {"anyOf": [{"$ref": "#/components/schemas/GeminiGenerationConfig"}, {"type": "null"}]},
+          "safetySettings": {
+            "anyOf": [
+              {"items": {"$ref": "#/components/schemas/GeminiSafetySetting"}, "type": "array"},
+              {"type": "null"}
+            ]
+          },
+          "toolConfig": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "reasoningEffort": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["contents"]
+      },
+      "GeminiGenerateContentResponse": {
+        "properties": {
+          "candidates": {"items": {"$ref": "#/components/schemas/GeminiCandidateResponse"}, "type": "array"},
+          "usageMetadata": {"anyOf": [{"$ref": "#/components/schemas/GeminiUsageMetadata"}, {"type": "null"}]},
+          "modelVersion": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "responseId": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["candidates"]
+      },
+      "GeminiGenerationConfig": {
+        "properties": {
+          "candidateCount": {"anyOf": [{}, {"type": "null"}]},
+          "stopSequences": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]},
+          "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "topP": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "topK": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "maxOutputTokens": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "responseModalities": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]},
+          "responseMimeType": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "responseSchema": {
+            "anyOf": [
+              {"items": {}, "type": "array"},
+              {"additionalProperties": true, "type": "object"},
+              {"type": "null"}
+            ]
+          },
+          "responseJsonSchema": {"anyOf": [{}, {"type": "null"}]},
+          "presencePenalty": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "frequencyPenalty": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "responseLogprobs": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "logprobs": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "seed": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "mediaResolution": {
+            "anyOf": [{"items": {}, "type": "array"}, {"type": "integer"}, {"type": "string"}, {"type": "null"}]
+          },
+          "thinkingConfig": {
+            "anyOf": [
+              {"items": {}, "type": "array"},
+              {"additionalProperties": true, "type": "object"},
+              {"type": "null"}
+            ]
+          },
+          "reasoningEffort": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "imageConfig": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "speechConfig": {
+            "anyOf": [
+              {"$ref": "#/components/schemas/GeminiSpeechConfig"},
+              {"additionalProperties": true, "type": "object"},
+              {"type": "null"}
+            ]
+          },
+          "videoConfig": {
+            "anyOf": [
+              {"$ref": "#/components/schemas/GeminiVideoConfig"},
+              {"additionalProperties": true, "type": "object"},
+              {"type": "null"}
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "GeminiInlineData": {
+        "properties": {
+          "mimeType": {"type": "string"},
+          "data": {"type": "string"},
+          "filename": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["mimeType", "data"]
+      },
+      "GeminiInlineDataResponse": {
+        "properties": {"mimeType": {"type": "string"}, "data": {"type": "string"}},
+        "type": "object",
+        "required": ["mimeType", "data"]
+      },
+      "GeminiModelListResponse": {
+        "properties": {
+          "models": {"items": {"$ref": "#/components/schemas/GeminiModelResponse"}, "type": "array"},
+          "nextPageToken": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["models"]
+      },
+      "GeminiModelResponse": {
+        "properties": {
+          "name": {"type": "string"},
+          "version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": "001"},
+          "displayName": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "inputTokenLimit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "outputTokenLimit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "supportedGenerationMethods": {"items": {"type": "string"}, "type": "array", "default": ["generateContent", "countTokens"]},
+          "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "topP": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "topK": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["name"]
+      },
+      "GeminiMultiSpeakerVoiceConfig": {
+        "properties": {
+          "speakerVoiceConfigs": {"items": {"$ref": "#/components/schemas/GeminiSpeakerVoiceConfig"}, "type": "array"},
+          "mode": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["speakerVoiceConfigs"]
+      },
+      "GeminiPart": {
+        "properties": {
+          "text": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "inlineData": {"anyOf": [{"$ref": "#/components/schemas/GeminiInlineData"}, {"type": "null"}]},
+          "fileData": {"anyOf": [{"$ref": "#/components/schemas/GeminiFileData"}, {"type": "null"}]},
+          "thought": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "thoughtSignature": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "functionCall": {"anyOf": [{"$ref": "#/components/schemas/GeminiFunctionCall"}, {"type": "null"}]},
+          "functionResponse": {"anyOf": [{"$ref": "#/components/schemas/GeminiFunctionResponse"}, {"type": "null"}]},
+          "executableCode": {"anyOf": [{"$ref": "#/components/schemas/GeminiExecutableCode"}, {"type": "null"}]},
+          "codeExecutionResult": {"anyOf": [{"$ref": "#/components/schemas/GeminiCodeExecutionResult"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiPartResponse": {
+        "properties": {
+          "text": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "thought": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "inlineData": {"anyOf": [{"$ref": "#/components/schemas/GeminiInlineDataResponse"}, {"type": "null"}]},
+          "fileData": {"anyOf": [{"$ref": "#/components/schemas/GeminiFileData"}, {"type": "null"}]},
+          "videoMetadata": {"anyOf": [{"$ref": "#/components/schemas/GeminiVideoMetadataResponse"}, {"type": "null"}]},
+          "thoughtSignature": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "functionCall": {"anyOf": [{"$ref": "#/components/schemas/GeminiFunctionCallPayload"}, {"type": "null"}]},
+          "functionResponse": {"anyOf": [{"$ref": "#/components/schemas/GeminiFunctionResponsePayload"}, {"type": "null"}]},
+          "executableCode": {"anyOf": [{"$ref": "#/components/schemas/GeminiExecutableCode"}, {"type": "null"}]},
+          "codeExecutionResult": {"anyOf": [{"$ref": "#/components/schemas/GeminiCodeExecutionResult"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiPrebuiltVoiceConfig": {"properties": {"voiceName": {"anyOf": [{"type": "string"}, {"type": "null"}]}}, "type": "object"},
+      "GeminiSafetySetting": {
+        "properties": {"category": {"type": "string"}, "threshold": {"type": "string"}},
+        "type": "object",
+        "required": ["category", "threshold"]
+      },
+      "GeminiSpeakerVoiceConfig": {
+        "properties": {"speaker": {"type": "string"}, "voiceConfig": {"$ref": "#/components/schemas/GeminiVoiceConfig"}},
+        "type": "object",
+        "required": ["speaker", "voiceConfig"]
+      },
+      "GeminiSpeechConfig": {
+        "properties": {
+          "voiceConfig": {"anyOf": [{"$ref": "#/components/schemas/GeminiVoiceConfig"}, {"type": "null"}]},
+          "languageCode": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "multiSpeakerVoiceConfig": {"anyOf": [{"$ref": "#/components/schemas/GeminiMultiSpeakerVoiceConfig"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiTool": {
+        "properties": {
+          "fileSearch": {"anyOf": [{}, {"type": "null"}]},
+          "codeExecution": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "googleSearch": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "googleSearchRetrieval": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "googleMaps": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "urlContext": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "functionDeclarations": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          }
+        },
+        "type": "object"
+      },
+      "GeminiUsageMetadata": {
+        "properties": {
+          "promptTokenCount": {"type": "integer", "default": 0},
+          "candidatesTokenCount": {"type": "integer", "default": 0},
+          "thoughtsTokenCount": {"type": "integer", "default": 0},
+          "totalTokenCount": {"type": "integer", "default": 0},
+          "cachedContentTokenCount": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiVideoConfig": {
+        "properties": {
+          "aspectRatio": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "duration": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "resolution": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "task": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiVideoMetadataResponse": {
+        "properties": {
+          "startOffset": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "endOffset": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "fps": {"anyOf": [{"type": "number"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "GeminiVoiceConfig": {
+        "properties": {
+          "prebuiltVoiceConfig": {"anyOf": [{"$ref": "#/components/schemas/GeminiPrebuiltVoiceConfig"}, {"type": "null"}]},
+          "voice": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "type": "object"
+      },
+      "HealthResponse": {"properties": {"status": {"type": "string"}}, "type": "object", "required": ["status"]},
+      "OpenAIChatCompletionRequest": {
+        "properties": {
+          "model": {"type": "string"},
+          "messages": {"items": {"$ref": "#/components/schemas/OpenAIChatMessage"}, "type": "array"},
+          "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "top_p": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "max_tokens": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "max_completion_tokens": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "stop": {"anyOf": [{"type": "string"}, {"items": {"type": "string"}, "type": "array"}, {"type": "null"}]},
+          "frequency_penalty": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "presence_penalty": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "seed": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "logprobs": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "top_logprobs": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "response_format": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "stream": {"type": "boolean", "default": false},
+          "stream_options": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "tools": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          },
+          "tool_choice": {
+            "anyOf": [{"type": "string"}, {"additionalProperties": true, "type": "object"}, {"type": "null"}]
+          },
+          "parallel_tool_calls": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "n": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "user": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "reasoning_effort": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "reasoning": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "thinking": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "enable_thinking": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "chat_template_kwargs": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["model", "messages"]
+      },
+      "OpenAIChatMessage": {
+        "properties": {
+          "role": {"type": "string"},
+          "content": {
+            "anyOf": [
+              {"type": "string"},
+              {"items": {"additionalProperties": true, "type": "object"}, "type": "array"},
+              {"type": "null"}
+            ]
+          },
+          "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "tool_calls": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          },
+          "function_call": {"anyOf": [{}, {"type": "null"}]},
+          "tool_call_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "reasoning_content": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "reasoning": {
+            "anyOf": [{"type": "string"}, {"additionalProperties": true, "type": "object"}, {"type": "null"}]
+          },
+          "extra_content": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "thought_signature": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "thoughtSignature": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "provider_specific_fields": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "reasoning_details": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          },
+          "refusal": {"anyOf": [{}, {"type": "null"}]},
+          "audio": {"anyOf": [{}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["role"]
+      },
+      "OpenAIResponsesRequest": {
+        "properties": {
+          "model": {"type": "string"},
+          "input": {
+            "anyOf": [
+              {"type": "string"},
+              {"items": {"additionalProperties": true, "type": "object"}, "type": "array"},
+              {"type": "null"}
+            ]
+          },
+          "instructions": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "max_output_tokens": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+          "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "top_p": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+          "stream": {"type": "boolean", "default": false},
+          "tools": {
+            "anyOf": [{"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, {"type": "null"}]
+          },
+          "tool_choice": {
+            "anyOf": [{"type": "string"}, {"additionalProperties": true, "type": "object"}, {"type": "null"}]
+          },
+          "parallel_tool_calls": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "reasoning": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "text": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "metadata": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}]},
+          "store": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+          "background": {"anyOf": [{}, {"type": "null"}]},
+          "previous_response_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "conversation": {"anyOf": [{}, {"type": "null"}]},
+          "prompt": {"anyOf": [{}, {"type": "null"}]},
+          "truncation": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "user": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "include": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]}
+        },
+        "type": "object",
+        "required": ["model"]
+      }
+    }
+  }
+}

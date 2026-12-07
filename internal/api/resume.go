@@ -72,6 +72,8 @@ type resumeRun struct {
 	key            resumeIdentity
 	records        []resumeRecord
 	partial        []byte
+	sseLineHasText bool
+	ssePendingCR   bool
 	bytes          int
 	unary          []byte
 	isSSE          bool
@@ -502,61 +504,108 @@ func (r *resumeRun) appendRecordLocked(reg *resumeRegistry, data []byte, kind ss
 	return true
 }
 
-// recordSSELocked charges only complete data records and the unfinished suffix.
+// feedSSELocked handles the EventSource line endings (LF, CRLF or bare CR)
+// independently of Write boundaries. Delay only an ambiguous trailing CR;
+// keep original wire bytes and reserve any incomplete suffix before copying.
 func (r *resumeRun) recordSSELocked(reg *resumeRegistry, data []byte) bool {
-	scan := len(r.partial)
-	hadPartial := scan > 0
-	pending := data
-	if hadPartial {
-		reg.reserve(r.owner, -scan)
-		r.bytes -= scan
-		pending = append(r.partial, data...)
-	}
-	r.partial = nil
-	start := 0
-	for scan < len(pending) {
-		rel := bytes.IndexByte(pending[scan:], '\n')
-		if rel < 0 {
-			break
-		}
-		lineEnd := scan + rel
-		scan = lineEnd + 1
-		if lineEnd > start && pending[lineEnd-1] == '\r' {
-			lineEnd--
-		}
-		if lineEnd > start && pending[lineEnd-1] != '\n' {
-			continue
-		}
-		record := pending[start:scan]
-		if isDataRecord(record) && !r.appendRecordLocked(reg, record, unknownSSEFrame) {
-			return false
-		}
-		start = scan
-	}
-	// Retain only the unfinished suffix, never the caller's write buffer or
-	// an allocation that also held already counted or discarded records.
-	pending = pending[start:]
-	if len(pending) > 0 {
-		if !reg.reserve(r.owner, len(pending)) {
-			return false
-		}
-		r.bytes += len(pending)
-		if hadPartial && start == 0 {
-			r.partial = pending
-		} else {
-			r.partial = bytes.Clone(pending)
-		}
-	}
-	return true
+	return r.feedSSELocked(reg, data, false)
 }
 
-func isDataRecord(record []byte) bool {
-	for line := range bytes.SplitSeq(record, []byte("\n")) {
-		if bytes.HasPrefix(line, []byte("data:")) || bytes.Equal(bytes.TrimSuffix(line, []byte("\r")), []byte("data")) {
+func (r *resumeRun) feedSSELocked(reg *resumeRegistry, data []byte, final bool) bool {
+	start, pos := 0, 0
+	emit := func(end int) bool {
+		part := data[start:end]
+		start = end
+		if len(r.partial) == 0 {
+			dataField, control := sseFields(part)
+			if dataField {
+				return r.appendRecordLocked(reg, part, unknownSSEFrame)
+			}
+			return !control // An id/retry-only event cannot be silently discarded.
+		}
+		if !reg.reserve(r.owner, len(part)) {
+			return false
+		}
+		r.bytes += len(part)
+		record := append(r.partial, part...)
+		r.partial = nil
+		dataField, control := sseFields(record)
+		if dataField {
+			if len(r.records) >= maxResumeRecords {
+				return false
+			}
+			r.records = append(r.records, resumeRecord{data: record, kind: unknownSSEFrame})
 			return true
 		}
+		reg.reserve(r.owner, -len(record))
+		r.bytes -= len(record)
+		return !control
 	}
-	return false
+	endLine := func(end int) bool {
+		blank := !r.sseLineHasText
+		r.sseLineHasText = false
+		return !blank || emit(end)
+	}
+	if r.ssePendingCR && (len(data) > 0 || final) {
+		r.ssePendingCR = false
+		if len(data) > 0 && data[0] == '\n' {
+			pos++
+		}
+		if !endLine(pos) {
+			return false
+		}
+	}
+	for pos < len(data) {
+		i := bytes.IndexAny(data[pos:], "\r\n")
+		if i < 0 {
+			r.sseLineHasText = true
+			break
+		}
+		if i > 0 {
+			r.sseLineHasText = true
+		}
+		pos += i + 1
+		if data[pos-1] == '\r' {
+			if pos == len(data) && !final {
+				r.ssePendingCR = true
+				break
+			}
+			if pos < len(data) && data[pos] == '\n' {
+				pos++
+			}
+		}
+		if !endLine(pos) {
+			return false
+		}
+	}
+	if rest := data[start:]; len(rest) > 0 {
+		if !reg.reserve(r.owner, len(rest)) {
+			return false
+		}
+		r.partial = append(r.partial, rest...)
+		r.bytes += len(rest)
+	}
+	return !final || len(r.partial) == 0
+}
+
+func sseFields(record []byte) (data, control bool) {
+	for len(record) > 0 {
+		line := record
+		end := bytes.IndexAny(record, "\r\n")
+		if end >= 0 {
+			line, record = record[:end], record[end+1:]
+		} else {
+			record = nil
+		}
+		field, _, _ := bytes.Cut(line, []byte(":"))
+		switch string(field) {
+		case "data":
+			return true, control
+		case "id", "retry":
+			control = true
+		}
+	}
+	return false, control
 }
 
 // finish seals the journal after the producer exits.
@@ -565,9 +614,11 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 	defer reg.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	reg.reserve(r.owner, -len(r.partial))
-	r.bytes -= len(r.partial)
-	r.partial = nil
+	// A partial final event is not a successful EOF. A following GET must
+	// report that the journal is unavailable, not replay a truncated 200.
+	if r.isSSE && !r.broken && !r.feedSSELocked(reg, nil, true) {
+		reg.discardJournalLocked(r)
+	}
 	if !r.activated {
 		id := combinedID(r.owner, r.key)
 		if reg.runs[id] == r {
@@ -675,10 +726,26 @@ func isResumeTerminal(protocol string, isSSE bool, frame []byte) bool {
 		// use whitespace writes before that JSON.
 		return len(bytes.TrimSpace(frame)) > 0
 	}
-	if !bytes.HasSuffix(frame, []byte("\n\n")) {
-		return false
+	// A dispatched SSE event ends in two line endings. Count CRLF as one
+	// even when the previous event was journalled from separate writes.
+	end := len(frame)
+	for range 2 {
+		if end == 0 {
+			return false
+		}
+		switch frame[end-1] {
+		case '\n':
+			end--
+			if end > 0 && frame[end-1] == '\r' {
+				end--
+			}
+		case '\r':
+			end--
+		default:
+			return false
+		}
 	}
-	line, _, _ := bytes.Cut(frame, []byte("\n"))
+	line := frame[:bytes.IndexAny(frame, "\r\n")]
 	switch string(line) {
 	case "data: [DONE]", "event: message_stop", "event: error", "event: response.completed", "event: response.incomplete", "event: response.failed":
 		return true
@@ -1162,9 +1229,14 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 			cursor++
 			run.mu.Lock()
 		}
-		broken, finished := run.broken || run.retired, run.finished
+		invalidJournal, retired, finished := run.broken, run.retired, run.finished
 		run.mu.Unlock()
-		if broken || finished {
+		if invalidJournal && !retired {
+			// A 200 stream is already committed. Closing it cleanly would turn
+			// missing frames into a successful replay; abort it as net/http intends.
+			panic(http.ErrAbortHandler)
+		}
+		if retired || finished {
 			return
 		}
 

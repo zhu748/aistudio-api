@@ -3,7 +3,7 @@ package application
 import "strings"
 
 func upstreamStoppedNormally(finish string) bool {
-	return finish == "" || finish == "STOP"
+	return finish == "STOP"
 }
 
 type kmpStopPattern struct {

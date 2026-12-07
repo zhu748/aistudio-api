@@ -4,6 +4,8 @@ package logging
 import (
 	"bufio"
 	"bytes"
+	"cmp"
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -19,10 +21,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	archiveFileName     = "logs.jsonl"
+	pythonArchiveName   = "runtime.jsonl"
 	archiveMaxFileBytes = 5 << 20 // 5 MB per file
 	archiveMaxBackups   = 5       // active + 5 rotated = 6 files (30 MB)
 	archiveMaxScans     = 2
@@ -68,6 +72,7 @@ type Logger struct {
 	archiveDir     string
 	archiveFile    *os.File
 	archiveSize    int64
+	archiveDropped atomic.Int64
 	ringID         string
 	seq            int64
 	clearedThrough int64
@@ -226,12 +231,19 @@ func emit(level, name, requestID, model, accountID, stage string, sigMeta map[st
 		Stage:     stage,
 		SigMeta:   sigMeta,
 	}
+	ringEntry := e
+	ringEntry.Message = TextPrefix(message, 2048)
+	if len(ringEntry.Message) < len(message) {
+		ringEntry.Message += fmt.Sprintf("\n...[已截断，原长 %d 字符]", utf8.RuneCountInString(message))
+	}
 	std.mu.Lock()
 	std.seq++
-	e.RingSeq = std.seq
-	std.pushLocked(e)
+	ringEntry.RingSeq = std.seq
+	std.pushLocked(ringEntry)
 	std.mu.Unlock()
 
+	e.RingSeq = ringEntry.RingSeq
+	e.Message = TextPrefix(message, 8192)
 	std.writeFileLog(e)
 	std.appendArchive(e)
 
@@ -300,30 +312,38 @@ func (l *Logger) appendArchive(e Entry) {
 	l.archiveMu.Lock()
 	defer l.archiveMu.Unlock()
 	if l.archiveFile == nil {
+		if l.archiveDir != "" {
+			l.archiveDropped.Add(1)
+		}
 		return
 	}
 	line, err := json.Marshal(e)
 	if err != nil {
+		l.archiveDropped.Add(1)
 		return
 	}
 	line = append(line, '\n')
 	if l.archiveSize+int64(len(line)) > archiveMaxFileBytes {
 		l.rotateArchiveLocked()
 		if l.archiveFile == nil {
+			l.archiveDropped.Add(1)
 			return
 		}
 	}
-	if n, err := l.archiveFile.Write(line); err == nil {
-		l.archiveSize += int64(n)
+	n, err := l.archiveFile.Write(line)
+	l.archiveSize += int64(n)
+	if err != nil || n != len(line) {
+		l.archiveDropped.Add(1)
 	}
 }
 
 func (l *Logger) rotateArchiveLocked() {
+	base := filepath.Join(l.archiveDir, archiveFileName)
 	if l.archiveFile != nil {
+		base = l.archiveFile.Name()
 		_ = l.archiveFile.Close()
 		l.archiveFile = nil
 	}
-	base := filepath.Join(l.archiveDir, archiveFileName)
 	for i := archiveMaxBackups; i >= 1; i-- {
 		dst := fmt.Sprintf("%s.%d", base, i)
 		if i == archiveMaxBackups {
@@ -354,9 +374,28 @@ func StartArchive(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, archiveFileName)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
+		return err
+	}
+	defer root.Close()
+	name := archiveFileName
+	// An upgrade directly from Python can keep rotating its original family
+	// of six files. Never rename or delete archives merely to adopt a name.
+	if _, err := root.Lstat(name); errors.Is(err, os.ErrNotExist) {
+		if st, err := root.Lstat(pythonArchiveName); err == nil && st.Mode().IsRegular() {
+			name = pythonArchiveName
+		}
+	}
+	if st, err := root.Lstat(name); err == nil && !st.Mode().IsRegular() {
+		return fmt.Errorf("archive is not a regular file: %s", name)
+	}
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return err
 	}
 	var size int64
@@ -367,6 +406,7 @@ func StartArchive(dir string) error {
 	old := std.archiveFile
 	std.archiveDir = dir
 	std.archiveFile = f
+	std.archiveDropped.Store(0)
 	std.archiveSize = size
 	std.archiveMu.Unlock()
 	if old != nil {
@@ -375,12 +415,16 @@ func StartArchive(dir string) error {
 	return nil
 }
 
+// ArchiveDropped counts records the active archive writer could not persist.
+func ArchiveDropped() int64 { return std.archiveDropped.Load() }
+
 // StopArchive closes the persistent JSONL archive writer.
 func StopArchive() {
 	std.archiveMu.Lock()
 	f := std.archiveFile
 	std.archiveFile = nil
 	std.archiveDir = ""
+	std.archiveDropped.Store(0)
 	std.archiveSize = 0
 	std.archiveMu.Unlock()
 	if f != nil {
@@ -422,21 +466,30 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	dir := std.archiveDir
 	var files []archiveSnapshot
 	if dir != "" {
-		base := filepath.Join(dir, archiveFileName)
-		paths := make([]string, 0, archiveMaxBackups+1)
-		for i := archiveMaxBackups; i >= 1; i-- {
-			paths = append(paths, fmt.Sprintf("%s.%d", base, i))
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			std.archiveMu.RUnlock()
+			return nil, 0, 0, err
 		}
-		paths = append(paths, base)
-		for _, p := range paths {
-			if f, err := os.Open(p); err == nil {
-				if info, err := f.Stat(); err == nil {
-					files = append(files, archiveSnapshot{f, info.Size()})
-				} else {
-					_ = f.Close()
+		for _, name := range []string{pythonArchiveName, archiveFileName} {
+			for i := archiveMaxBackups; i >= 0; i-- {
+				rel := name
+				if i > 0 {
+					rel = fmt.Sprintf("%s.%d", name, i)
+				}
+				if st, err := root.Lstat(rel); err != nil || !st.Mode().IsRegular() {
+					continue
+				}
+				if f, err := root.Open(rel); err == nil {
+					if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+						files = append(files, archiveSnapshot{f, info.Size()})
+					} else {
+						_ = f.Close()
+					}
 				}
 			}
 		}
+		_ = root.Close()
 	}
 	std.archiveMu.RUnlock()
 
@@ -454,38 +507,95 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	searchLower := strings.ToLower(strings.TrimSpace(search))
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 
-	startIdx := archivePageOffset(page, pageSize)
+	start := archivePageOffset(page, pageSize)
+	end := start + min(pageSize, math.MaxInt-start)
+	// Concurrent producers can write timestamps out of order across rotations.
+	// Keep only small ranked locators, not all matched messages, and reread the
+	// requested page from the same pinned files and lengths.
+	best := archiveLocators{asc: asc}
 	total := 0
-	pageEntries := make([]Entry, 0, min(pageSize, 500))
-	collect := func(e Entry) {
-		if !matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
-			return
-		}
-		if total >= startIdx && len(pageEntries) < pageSize {
-			pageEntries = append(pageEntries, e)
-		}
-		total++
-	}
-	if !asc {
-		slices.Reverse(files)
-	}
-	for _, f := range files {
-		var err error
-		if asc {
-			err = scanJSONLFile(ctx, io.NewSectionReader(f.file, 0, f.size), collect)
-		} else {
-			err = scanJSONLReverse(ctx, f.file, f.size, collect)
-		}
+	for i, f := range files {
+		reader := io.NewSectionReader(f.file, 0, f.size)
+		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
+			var entry Entry
+			if !decodeArchiveLine(line, &entry) || !matchesEntry(entry, minRank, searchLower, category, requestID, model, accountID) {
+				return
+			}
+			total++
+			loc := archiveLocator{stamp: entry.TSMs, file: i, offset: offset, size: len(line)}
+			if len(best.items) < end {
+				heap.Push(&best, loc)
+			} else if end > 0 && best.compare(loc, best.items[0]) < 0 {
+				best.items[0] = loc
+				heap.Fix(&best, 0)
+			}
+		})
 		if err != nil {
 			return nil, 0, 0, err
 		}
 	}
+	out := make([]Entry, max(0, len(best.items)-start))
+	var line []byte
+	for i := len(out) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		loc := heap.Pop(&best).(archiveLocator)
+		if cap(line) < loc.size {
+			line = make([]byte, loc.size)
+		} else {
+			line = line[:loc.size]
+		}
+		if _, err := files[loc.file].file.ReadAt(line, loc.offset); err != nil {
+			return nil, 0, 0, err
+		}
+		if !decodeArchiveLine(line, &out[i]) {
+			return nil, 0, 0, errors.New("archive entry changed while reading")
+		}
+	}
 	_, _, _, capacity := RingState()
-	return pageEntries, total, capacity, nil
+	return out, total, capacity, nil
+}
+
+type archiveLocator struct {
+	stamp, offset int64
+	file, size    int
+}
+type archiveLocators struct {
+	asc   bool
+	items []archiveLocator
+}
+
+func (h *archiveLocators) compare(a, b archiveLocator) int {
+	n := cmp.Or(cmp.Compare(a.stamp, b.stamp), cmp.Compare(a.file, b.file), cmp.Compare(a.offset, b.offset))
+	if !h.asc {
+		return -n
+	}
+	return n
+}
+func (h *archiveLocators) Len() int           { return len(h.items) }
+func (h *archiveLocators) Less(i, j int) bool { return h.compare(h.items[i], h.items[j]) > 0 }
+func (h *archiveLocators) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *archiveLocators) Push(v any)         { h.items = append(h.items, v.(archiveLocator)) }
+func (h *archiveLocators) Pop() any {
+	i := len(h.items) - 1
+	last := h.items[i]
+	h.items = h.items[:i]
+	return last
+}
+
+func decodeArchiveLine(line []byte, e *Entry) bool {
+	trimmed := bytes.TrimSpace(line)
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, e) == nil
 }
 
 func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
+	return scanArchiveLines(ctx, r, func(line []byte, _ int64) { visitArchiveLine(line, fn) })
+}
+
+func scanArchiveLines(ctx context.Context, r io.Reader, fn func([]byte, int64)) error {
 	br := bufio.NewReaderSize(r, 64*1024)
+	var offset int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -496,7 +606,8 @@ func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
 			line, err = br.ReadBytes('\n')
 			line = append(prefix, line...)
 		}
-		visitArchiveLine(line, fn)
+		fn(line, offset)
+		offset += int64(len(line))
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -613,7 +724,7 @@ func matchesEntry(e Entry, minRank int, searchLower, category, requestID, model,
 			return false
 		}
 	case "thought_signature":
-		if e.Name != "thought_signature" && e.SigMeta == nil {
+		if e.Name != "thought_signature" && e.Name != "aistudio.thought_signature" && e.SigMeta == nil {
 			return false
 		}
 	default:
@@ -624,7 +735,7 @@ func matchesEntry(e Entry, minRank int, searchLower, category, requestID, model,
 	if requestID != "" && e.RequestID != requestID {
 		return false
 	}
-	if model != "" && e.Model != model {
+	if model != "" && strings.TrimPrefix(e.Model, "models/") != strings.TrimPrefix(model, "models/") {
 		return false
 	}
 	if accountID != "" && e.AccountID != accountID {
@@ -633,6 +744,9 @@ func matchesEntry(e Entry, minRank int, searchLower, category, requestID, model,
 	if searchLower != "" {
 		if !strings.Contains(strings.ToLower(e.Message), searchLower) &&
 			!strings.Contains(strings.ToLower(e.Name), searchLower) &&
+			!strings.Contains(strings.ToLower(e.Level), searchLower) &&
+			!strings.Contains(strings.ToLower(e.Stage), searchLower) &&
+			!strings.Contains(strings.ToLower(e.TS), searchLower) &&
 			!strings.Contains(strings.ToLower(e.Category), searchLower) &&
 			!strings.Contains(strings.ToLower(e.RequestID), searchLower) &&
 			!strings.Contains(strings.ToLower(e.Model), searchLower) &&

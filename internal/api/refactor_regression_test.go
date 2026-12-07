@@ -243,8 +243,8 @@ func TestResumeOverflowAndDeliveryReceipt(t *testing.T) {
 	})
 	w = httptest.NewRecorder()
 	srv.serveResume(w, httptest.NewRequest(http.MethodGet, "/v1/request-resume", nil), run, 0, false)
-	if w.Code != 200 || w.Body.String() != "data: first\n\n" {
-		t.Fatalf("expected replay of complete records only, got %d %q", w.Code, w.Body)
+	if w.Code != http.StatusGone || !strings.Contains(w.Body.String(), "replay_unavailable") || strings.Contains(w.Body.String(), "data: first") {
+		t.Fatalf("a truncated stream must not replay as a successful prefix, got %d %q", w.Code, w.Body)
 	}
 	row, _ := srv.History.Get("req_fixture")
 	if row.Result != "error" || row.Error != "upstream closed" || row.DeliveryState != "awaiting_delivery" {

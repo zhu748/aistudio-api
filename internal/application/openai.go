@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"iter"
+	"maps"
 	"strings"
 	"time"
 
@@ -39,6 +40,7 @@ type OpenAIMessage struct {
 	Name             string
 	ToolCallID       string
 	ToolCalls        []any
+	LegacyCall       map[string]any
 	ReasoningContent *string
 	ReasoningSig     string
 	ReasoningDetails []any
@@ -70,6 +72,7 @@ func parseOpenAIMessages(raw []any) []OpenAIMessage {
 			Name:             pickString(m, "name"),
 			ToolCallID:       pickString(m, "tool_call_id"),
 			ToolCalls:        pickList(m, "tool_calls"),
+			LegacyCall:       pickMap(m, "function_call"),
 			ReasoningContent: reasoningContent,
 			ReasoningSig:     sig,
 			ReasoningDetails: pickList(m, "reasoning_details"),
@@ -223,7 +226,16 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 	hasExplicitSig := false
 	fmtTrace := traceFromContext(ctx)
 	for msgIndex, msg := range messages {
-		role := strings.ToLower(msg.Role)
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		if role == "user" {
+			for j, block := range asList(msg.Content) {
+				b := asMap(block)
+				file := pickMap(b, "file")
+				if b["type"] == "file" && nonblank(file["file_id"]) && !hasDataScheme(pickString(file, "file_data", "file_data_url")) {
+					return nil, "", rejectCompat(fmt.Sprintf("messages[%d].content[%d].file.file_id", msgIndex, j), "hosted file references are not supported; provide inline file_data")
+				}
+			}
+		}
 		if role == "assistant" && msg.Audio != nil {
 			if audioID := strings.TrimSpace(pickString(msg.Audio, "id")); audioID != "" {
 				return nil, "", domain.RequestError(400, fmt.Sprintf("messages[%d].audio.id is not supported for Chat Completions; send the transcript as assistant text or provide base64-encoded audio bytes in a user input_audio content block", msgIndex))
@@ -243,18 +255,28 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 					continue
 				}
 				if id := pickString(tcm, "id"); id != "" {
-					toolNames[id] = pickString(fn, "name")
+					indexCompatCall(toolNames, id, pickString(fn, "name"))
 				}
 			}
 		}
 	}
+	if err := validateToolSelection(raw, true); err != nil {
+		return nil, "", err
+	}
+	legacyNames := map[string]bool{}
+	newModelGroup := true
 	for _, msg := range messages {
-		switch strings.ToLower(msg.Role) {
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		switch role {
 		case "system", "developer":
 			for _, text := range textFromContent(msg.Content) {
 				systemParts = append(systemParts, map[string]any{"text": text})
 			}
 		case "assistant":
+			if newModelGroup {
+				clear(legacyNames)
+				newModelGroup = false
+			}
 			content := GeminiContent{Role: "model"}
 			toolCallCounts := map[string]int{}
 			for _, tc := range msg.ToolCalls {
@@ -269,16 +291,34 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 				content.Parts = append(content.Parts, part)
 				hasExplicitSig = hasExplicitSig || part["thoughtSignature"] != nil
 			}
-			if msg.Refusal != nil {
-				if s, ok := msg.Refusal.(string); ok && s != "" {
-					content.Parts = append(content.Parts, map[string]any{"text": s})
-				}
-			}
+
 			parts, err := openAIContentParts(ctx, msg.Content, proxy)
 			if err != nil {
 				return nil, "", mediaRequestError(err)
 			}
 			content.Parts = append(content.Parts, parts...)
+			if refusal, ok := msg.Refusal.(string); ok && nonblank(refusal) {
+				duplicate := false
+				for _, p := range parts {
+					if p["text"] == refusal {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					content.Parts = append(content.Parts, map[string]any{"text": refusal})
+				}
+			}
+			if msg.LegacyCall != nil {
+				name, _ := msg.LegacyCall["name"].(string)
+				args, ok := msg.LegacyCall["arguments"].(string)
+				if nonblank(name) && ok {
+					legacyNames[name] = true
+					if len(msg.ToolCalls) == 0 {
+						content.Parts = append(content.Parts, map[string]any{"text": compatTranscript("tool_call", name, "", args)})
+					}
+				}
+			}
 			for _, tc := range msg.ToolCalls {
 				tcm := asMap(tc)
 				if tcm == nil {
@@ -326,6 +366,7 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 				req.Contents = append(req.Contents, content)
 			}
 		case "tool", "function":
+			newModelGroup = true
 			text := strings.Join(textFromContent(msg.Content), "\n")
 			response := map[string]any{"result": text}
 			trimmed := strings.TrimSpace(text)
@@ -334,21 +375,15 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 					response = parsed
 				}
 			}
-			name := msg.Name
-			if name == "" && msg.ToolCallID != "" {
-				name = toolNames[msg.ToolCallID]
-			}
-			nameRewritten := false
-			if name == "" {
-				name = "unknown"
-				nameRewritten = true
-			}
+			name, nameRewritten := compatResultName(toolNames, msg.ToolCallID, msg.Name)
 			resp := map[string]any{"name": name, "response": response}
 			if msg.ToolCallID != "" {
 				resp["id"] = msg.ToolCallID
 			}
 			part := map[string]any{"functionResponse": resp}
-			if nameRewritten {
+			if ambiguousCompatID(toolNames, msg.ToolCallID) || (role == "function" && msg.ToolCallID == "" && legacyNames[msg.Name]) {
+				part = map[string]any{"text": compatTranscript("tool_result", name, msg.ToolCallID, response)}
+			} else if nameRewritten {
 				part["_compat_name_rewritten"] = true
 			}
 			// Merge consecutive tool responses into a single user turn so
@@ -367,6 +402,13 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 			content.Parts = append(content.Parts, parts...)
 			if len(content.Parts) == 0 {
 				content.Parts = append(content.Parts, map[string]any{"text": ""})
+			}
+			for _, part := range content.Parts {
+				if part["text"] != "" || len(part) > 1 {
+					clear(legacyNames)
+					newModelGroup = true
+					break
+				}
 			}
 			req.Contents = append(req.Contents, content)
 		}
@@ -530,84 +572,120 @@ func openAITools(tools []any) []map[string]any {
 		if fn == nil {
 			fn = m
 		}
-		decl := map[string]any{"name": pickString(fn, "name")}
-		if desc := pickString(fn, "description"); desc != "" {
+		name := pickString(fn, "name")
+		if name == "" {
+			name = pickString(m, "name")
+		}
+		if name == "" {
+			continue
+		}
+		decl := map[string]any{"name": name}
+		desc := pickString(fn, "description")
+		if desc == "" {
+			desc = pickString(m, "description")
+		}
+		if desc != "" {
 			decl["description"] = desc
 		}
-		if params := pickMap(fn, "parameters"); params != nil {
+		params := pickMap(fn, "parameters")
+		if len(params) == 0 {
+			params = pickMap(m, "parameters")
+		}
+		if len(params) > 0 {
 			decl["parameters"] = params
 		}
-		if strict, ok := fn["strict"].(bool); ok {
+		strict, ok := fn["strict"].(bool)
+		if !ok {
+			strict, ok = m["strict"].(bool)
+		}
+		if ok {
 			decl["strict"] = strict
 		}
 		decls = append(decls, decl)
 	}
 	if len(decls) == 0 {
+		if tools != nil {
+			return []map[string]any{}
+		}
 		return nil
 	}
 	return []map[string]any{{"functionDeclarations": decls}}
 }
 
 func openAIToolChoice(choice any) map[string]any {
-	if choice == nil {
-		return nil
-	}
-	if s, ok := choice.(string); ok {
-		switch strings.ToLower(s) {
-		case "none":
-			return map[string]any{"functionCallingConfig": map[string]any{"mode": "NONE"}}
-		case "required":
-			return map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY"}}
-		default:
-			return map[string]any{"functionCallingConfig": map[string]any{"mode": "AUTO"}}
-		}
-	}
-	m := asMap(choice)
-	if m == nil {
-		return nil
-	}
-	switch pickString(m, "type") {
-	case "function":
-		name := pickString(pickMap(m, "function"), "name")
-		if name == "" {
-			name = pickString(m, "name")
-		}
-		return map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY", "allowedFunctionNames": []string{name}}}
-	case "none":
-		return map[string]any{"functionCallingConfig": map[string]any{"mode": "NONE"}}
-	case "allowed_tools":
-		src := m
-		if nested := pickMap(m, "allowed_tools"); nested != nil {
-			src = nested
-		}
-		mode := "AUTO"
-		switch strings.ToLower(pickString(src, "mode")) {
+	var mode string
+	var names []string
+	if word, ok := choice.(string); ok {
+		switch strings.ToLower(strings.TrimSpace(word)) {
+		case "auto":
+			mode = "AUTO"
 		case "required":
 			mode = "ANY"
 		case "none":
 			mode = "NONE"
+		default:
+			return nil
 		}
-		names := []string{}
-		for _, t := range pickList(src, "tools") {
-			if s, ok := t.(string); ok && s != "" {
-				names = append(names, s)
-			} else if tm := asMap(t); tm != nil {
-				if fn := pickMap(tm, "function"); fn != nil {
-					if n := pickString(fn, "name"); n != "" {
-						names = append(names, n)
+	} else {
+		m := asMap(choice)
+		switch pickString(m, "type") {
+		case "auto":
+			mode = "AUTO"
+		case "any", "required":
+			mode = "ANY"
+		case "none":
+			mode = "NONE"
+		case "function":
+			name := pickString(pickMap(m, "function"), "name")
+			if name == "" {
+				name = pickString(m, "name")
+			}
+			if name == "" {
+				return nil
+			}
+			mode = "ANY"
+			names = []string{name}
+		case "allowed_tools":
+			src := m
+			nested := false
+			if env := pickMap(m, "allowed_tools"); env != nil {
+				src = env
+				nested = true
+			}
+			for _, entry := range pickList(src, "tools") {
+				t := asMap(entry)
+				var name string
+				if nested {
+					if t["type"] != "function" {
+						continue
 					}
-				} else if n := pickString(tm, "name"); n != "" {
-					names = append(names, n)
+					name = pickString(pickMap(t, "function"), "name")
+				} else if t != nil {
+					name = pickString(pickMap(t, "function"), "name")
+					if name == "" {
+						name = pickString(t, "name")
+					}
+				} else {
+					name, _ = entry.(string)
+				}
+				if name != "" {
+					names = append(names, name)
 				}
 			}
+			if len(names) == 0 {
+				return nil
+			}
+			// This transport supports narrowing declarations, not forcing a call.
+			mode = "AUTO"
+		default:
+			return nil
 		}
-		cfg := map[string]any{"mode": mode}
-		if len(names) > 0 {
-			cfg["allowedFunctionNames"] = names
-		}
-		return map[string]any{"functionCallingConfig": cfg}
 	}
-	return nil
+	fc := map[string]any{"mode": mode}
+	if len(names) > 0 {
+		fc["allowedFunctionNames"] = names
+	}
+	return map[string]any{"functionCallingConfig": fc}
 }
 
 func openAIGenerationConfig(raw map[string]any) map[string]any {
@@ -618,7 +696,11 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 	if v, ok := asFloat(raw["top_p"]); ok {
 		gc["topP"] = v
 	}
-	if n, ok := asInt(pick(raw, "max_completion_tokens", "max_tokens")); ok {
+	maxTokens := raw["max_completion_tokens"]
+	if maxTokens == nil {
+		maxTokens = raw["max_tokens"]
+	}
+	if n, ok := compatInteger(maxTokens); ok {
 		gc["maxOutputTokens"] = n
 	}
 	if stop := raw["stop"]; stop != nil {
@@ -648,11 +730,11 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 	if n, ok := asInt(raw["seed"]); ok {
 		gc["seed"] = n
 	}
-	if v, ok := raw["logprobs"].(bool); ok {
-		gc["responseLogprobs"] = v
-	}
-	if n, ok := asInt(raw["top_logprobs"]); ok {
-		gc["logprobs"] = n
+	if raw["logprobs"] == true {
+		gc["responseLogprobs"] = true
+		if n, ok := asInt(raw["top_logprobs"]); ok {
+			gc["logprobs"] = n
+		}
 	}
 	if rf := pickMap(raw, "response_format"); rf != nil {
 		switch pickString(rf, "type") {
@@ -661,8 +743,11 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 		case "json_schema":
 			if schema := pickMap(rf, "json_schema"); schema != nil {
 				gc["responseMimeType"] = "application/json"
-				if s := pickMap(schema, "schema"); s != nil {
+				if s := pickMap(schema, "schema"); len(s) > 0 {
 					gc["responseSchema"] = s
+					if desc, ok := schema["description"].(string); ok && len(desc) <= 4096 && nonblank(desc) {
+						gc["_response_schema_note"] = desc
+					}
 				}
 			}
 		}
@@ -879,7 +964,7 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	candidates, _ := gemini["candidates"].([]any)
 	var contentParts, reasoningParts []string
 	var toolCalls []any
-	rawFinish := "STOP"
+	rawFinish := ""
 	usage := map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 	stops := NewStopSequenceBuffer(stopSequences)
 	flushContent := func() {
@@ -1017,7 +1102,7 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 
 func openAIFinishReason(raw string, hasTools bool) string {
 	switch raw {
-	case "", "STOP":
+	case "STOP":
 		if hasTools {
 			return "tool_calls"
 		}
@@ -1035,6 +1120,16 @@ func openAIFinishReason(raw string, hasTools bool) string {
 }
 
 func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
+	return streamFramesWithConfirmedCalls(ctx, frames, false)
+}
+
+// The compatibility protocols expose exactly one candidate. A clean EOF for
+// that candidate is an incomplete model turn, not an upstream transport error.
+func confirmedCompatStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
+	return streamFramesWithConfirmedCalls(ctx, frames, true)
+}
+
+func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[string]any, compat bool) iter.Seq[map[string]any] {
 	return func(yield func(map[string]any) bool) {
 		// A complete JSON object can still be an unfinished tool call in a
 		// truncated generation. Preserve order while waiting for an explicit STOP.
@@ -1059,7 +1154,7 @@ func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) it
 				return
 			case frame, ok := <-frames:
 				if !ok {
-					if len(pending) > 0 && ctx.Err() == nil && publishPending(false) {
+					if len(pending) > 0 && ctx.Err() == nil && publishPending(false) && !compat {
 						yield(StreamFailureFrame(domain.TransportErrorf("upstream stream closed before confirming its tool calls")))
 					}
 					return
@@ -1069,6 +1164,12 @@ func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) it
 						yield(frame)
 					}
 					return
+				}
+				if candidates := pickList(frame, "candidates"); compat && len(candidates) > 1 {
+					// A second candidate must not confirm or supply tool calls to
+					// the first candidate, or inject its text into that answer.
+					frame = maps.Clone(frame)
+					frame["candidates"] = candidates[:1:1]
 				}
 				finish := ""
 				for _, c := range pickList(frame, "candidates") {
@@ -1147,13 +1248,13 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 			return
 		}
 		var usage map[string]any
-		rawFinish := "STOP"
+		rawFinish := ""
 		toolIndex := 0
 		stopBuf := NewStopSequenceBuffer(stopSequences)
 		emitContent := func(text string) bool {
 			return text == "" || emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": text}, nil)})
 		}
-		for frame := range confirmedStreamFrames(ctx, frames) {
+		for frame := range confirmedCompatStreamFrames(ctx, frames) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
 				if frame[streamInterrupted] != true && !emitContent(stopBuf.Flush()) {
 					return

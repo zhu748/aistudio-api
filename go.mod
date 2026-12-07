@@ -3,6 +3,7 @@ module aistudioapi
 go 1.27
 
 require (
+	github.com/dchest/blake2s v1.0.0
 	golang.org/x/net v0.63.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.34.4

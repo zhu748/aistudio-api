@@ -45,6 +45,9 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 	if len(rawMessages) == 0 {
 		return nil, "", domain.RequestError(400, "messages is required")
 	}
+	if err := claudePreflight(raw); err != nil {
+		return nil, "", err
+	}
 	resolvedModel := s.ResolveCompatModel("claude", requestedModel)
 	req := &GeminiRequest{Model: resolvedModel, Raw: raw}
 	proxy := s.activeProxy()
@@ -56,6 +59,9 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 		if m == nil {
 			continue
 		}
+		if !strings.EqualFold(strings.TrimSpace(pickString(m, "role")), "assistant") {
+			continue
+		}
 		for _, block := range pickList(m, "content") {
 			bm := asMap(block)
 			if bm == nil {
@@ -63,7 +69,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 			}
 			if pickString(bm, "type") == "tool_use" {
 				if id := pickString(bm, "id"); id != "" {
-					toolNames[id] = pickString(bm, "name")
+					indexCompatCall(toolNames, id, pickString(bm, "name"))
 				}
 			}
 		}
@@ -92,7 +98,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 		if m == nil {
 			continue
 		}
-		role := strings.ToLower(pickString(m, "role"))
+		role := strings.ToLower(strings.TrimSpace(pickString(m, "role")))
 		if role == "system" {
 			for _, text := range claudeTexts(m["content"]) {
 				appendSystem(text)
@@ -202,18 +208,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 				}
 				content.Parts = append(content.Parts, part)
 			case "tool_result":
-				name := ""
-				if sig := pickString(bm, "tool_name"); sig != "" {
-					name = sig
-				}
-				if name == "" {
-					name = toolNames[pickString(bm, "tool_use_id")]
-				}
-				nameRewritten := false
-				if name == "" {
-					name = "unknown"
-					nameRewritten = true
-				}
+				name, nameRewritten := compatResultName(toolNames, pickString(bm, "tool_use_id"), pickString(bm, "tool_name"))
 				var texts []string
 				var media []map[string]any
 				if contentList, ok := bm["content"].([]any); ok {
@@ -225,8 +220,24 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 						switch pickString(im, "type") {
 						case "text":
 							texts = append(texts, pickString(im, "text"))
+						case "document":
+							if role == "user" {
+								docText, docMedia, err := claudeResultDocument(im)
+								if err != nil {
+									return nil, "", mediaRequestError(err)
+								}
+								texts = append(texts, docText...)
+								if docMedia != nil {
+									media = append(media, docMedia)
+								}
+							}
 						case "image":
-							inline, err := claudeSourceToInline(ctx, pickMap(im, "source"), proxy, "image/png")
+							// Remote tool output is untrusted. Never fetch a URL on a tool's behalf.
+							source := pickMap(im, "source")
+							if source["type"] != "base64" && !(source["type"] == "url" && hasDataScheme(pickString(source, "url"))) {
+								continue
+							}
+							inline, err := claudeSourceToInline(ctx, source, proxy, "image/png")
 							if err != nil {
 								return nil, "", mediaRequestError(err)
 							}
@@ -236,7 +247,20 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 				} else if s, ok := bm["content"].(string); ok {
 					texts = append(texts, s)
 				}
-				response := map[string]any{"result": strings.Join(texts, "\n")}
+				response := map[string]any{}
+				if text, ok := bm["content"].(string); ok {
+					response["result"] = text
+				} else {
+					nonempty := texts[:0]
+					for _, text := range texts {
+						if text != "" {
+							nonempty = append(nonempty, text)
+						}
+					}
+					if len(nonempty) > 0 {
+						response["result"] = strings.Join(nonempty, "\n")
+					}
+				}
 				if isError, _ := bm["is_error"].(bool); isError {
 					response["is_error"] = true
 				}
@@ -245,7 +269,9 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 					resp["id"] = id
 				}
 				part := map[string]any{"functionResponse": resp}
-				if nameRewritten {
+				if ambiguousCompatID(toolNames, pickString(bm, "tool_use_id")) {
+					part = map[string]any{"text": compatTranscript("tool_result", name, pickString(bm, "tool_use_id"), response)}
+				} else if nameRewritten {
 					part["_compat_name_rewritten"] = true
 				}
 				content.Parts = append(content.Parts, part)
@@ -346,7 +372,11 @@ func claudeTools(tools []any) []map[string]any {
 		if t := pickString(m, "type"); t != "" && t != "custom" {
 			continue
 		}
-		decl := map[string]any{"name": pickString(m, "name")}
+		name := pickString(m, "name")
+		if name == "" {
+			continue
+		}
+		decl := map[string]any{"name": name}
 		if desc := pickString(m, "description"); desc != "" {
 			decl["description"] = desc
 		}
@@ -356,6 +386,9 @@ func claudeTools(tools []any) []map[string]any {
 		decls = append(decls, decl)
 	}
 	if len(decls) == 0 {
+		if tools != nil {
+			return []map[string]any{}
+		}
 		return nil
 	}
 	return []map[string]any{{"functionDeclarations": decls}}
@@ -490,11 +523,11 @@ func claudeUsageFromGemini(um map[string]any) map[string]any {
 	if inputTokens < 0 {
 		inputTokens = 0
 	}
-	return map[string]any{
-		"input_tokens":            inputTokens,
-		"output_tokens":           candidatesTokens + thoughts,
-		"cache_read_input_tokens": cached,
+	out := map[string]any{"input_tokens": inputTokens, "output_tokens": candidatesTokens + thoughts}
+	if cached != 0 {
+		out["cache_read_input_tokens"] = cached
 	}
+	return out
 }
 
 func claudeErrorType(status int) string {
@@ -530,7 +563,7 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	}
 	candidates, _ := gemini["candidates"].([]any)
 	var blocks []any
-	rawFinish := "STOP"
+	rawFinish := ""
 	var stopSequence any
 	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
 	hasToolUse := false
@@ -601,9 +634,10 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 				}
 			}
 			if !stops.Matched() {
-				if md := inlineDataMarkdown(pm); md != "" {
+				if notice := claudeMediaNotice(pm); notice != "" {
 					flushPending()
-					appendText("text", md, "")
+					flushText()
+					blocks = append(blocks, map[string]any{"type": "text", "text": notice})
 				}
 			}
 			if code := codeText(pm); code != "" && !stops.Matched() {
@@ -663,9 +697,23 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	}
 }
 
+// Messages cannot return binary content as a text block. Report the format
+// limitation rather than turning a potentially large attachment into prose.
+func claudeMediaNotice(part map[string]any) string {
+	inline := pickMap(part, "inlineData", "inline_data")
+	if pickString(inline, "data") == "" {
+		return ""
+	}
+	kind := "Inline media"
+	if strings.HasPrefix(strings.ToLower(pickString(inline, "mimeType", "mime_type")), "image/") {
+		kind = "Image"
+	}
+	return "[" + kind + " output is unavailable in the Claude Messages format. Use the native Gemini endpoint for binary output.]"
+}
+
 func claudeStopReason(raw string, hasToolUse bool) string {
 	switch raw {
-	case "", "STOP":
+	case "STOP":
 		if hasToolUse {
 			return "tool_use"
 		}
@@ -723,24 +771,29 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 			defer trace.EmitInboundLog()
 		}
 		id := "msg_" + randomHex(12)
-		if !emitStreamEvent(ctx, out, StreamEvent{Event: "message_start", Data: map[string]any{
-			"type": "message_start",
-			"message": map[string]any{
-				"id": id, "type": "message", "role": "assistant", "model": requestedModel,
-				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-				"usage": map[string]any{"input_tokens": 0, "output_tokens": 0},
-			},
-		}}) {
-			return
-		}
-		if !emitStreamEvent(ctx, out, StreamEvent{Event: "ping", Data: map[string]any{"type": "ping"}}) {
-			return
+		started, startCached := false, false
+		startMessage := func(meter map[string]any) bool {
+			if started {
+				return true
+			}
+			usage := claudeUsageFromGemini(meter)
+			if usage["output_tokens"] == 0 {
+				usage["output_tokens"] = 1
+			}
+			_, startCached = usage["cache_read_input_tokens"]
+			started = true
+			return emitStreamEvent(ctx, out, StreamEvent{Event: "message_start", Data: map[string]any{
+				"type": "message_start", "message": map[string]any{
+					"id": id, "type": "message", "role": "assistant", "model": requestedModel,
+					"content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": usage,
+				},
+			}}) && emitStreamEvent(ctx, out, StreamEvent{Event: "ping", Data: map[string]any{"type": "ping"}})
 		}
 		blockIndex := 0
 		openBlock := ""
 		thinkingSigned := false
 		usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
-		rawFinish := "STOP"
+		rawFinish := ""
 		hasToolUse := false
 		stopBuf := NewStopSequenceBuffer(stopSequences)
 		closeBlock := func() bool {
@@ -775,7 +828,12 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 				"delta": map[string]any{"type": "text_delta", "text": textOut},
 			}})
 		}
-		for frame := range confirmedStreamFrames(ctx, frames) {
+		for frame := range confirmedCompatStreamFrames(ctx, frames) {
+			// Anthropic clients may read initial input usage only from message_start.
+			// Use the first publishable frame; do not wait for a later meter.
+			if !startMessage(pickMap(frame, "usageMetadata")) {
+				return
+			}
 			if errMap := pickMap(frame, "error"); errMap != nil {
 				if frame[streamInterrupted] != true && (!emitText(stopBuf.Flush()) || !closeBlock()) {
 					return
@@ -860,8 +918,8 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						return
 					}
 					if !stopBuf.Matched() {
-						if md := inlineDataMarkdown(pm); md != "" {
-							if !emitText(stopBuf.Flush()) || !emitText(md) {
+						if notice := claudeMediaNotice(pm); notice != "" {
+							if !emitText(stopBuf.Flush()) || !closeBlock() || !emitText(notice) || !closeBlock() {
 								return
 							}
 						}
@@ -907,8 +965,11 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 				}
 			}
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !startMessage(nil) {
 			return
+		}
+		if _, ok := usage["cache_read_input_tokens"]; startCached && !ok {
+			usage["cache_read_input_tokens"] = 0
 		}
 		if !emitText(stopBuf.Flush()) || !closeBlock() {
 			return

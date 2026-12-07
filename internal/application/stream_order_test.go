@@ -272,10 +272,14 @@ func TestCompatAdaptersReturnWhenCanceledWhileWaitingForInput(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			events := adapt(ctx, nil)
-			select {
-			case <-events:
-			case <-time.After(time.Second):
-				t.Fatal("adapter did not produce initial event")
+			// Claude's start usage comes from its first publishable frame. A nil
+			// input never supplies one; cancellation must still close the adapter.
+			if name != "claude" {
+				select {
+				case <-events:
+				case <-time.After(time.Second):
+					t.Fatal("adapter did not produce initial event")
+				}
 			}
 			cancel()
 			deadline := time.NewTimer(time.Second)

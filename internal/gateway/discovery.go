@@ -882,7 +882,9 @@ func formatModelEntry(m map[string]any) map[string]any {
 			filtered = append(filtered, method)
 		}
 	}
-	if len(filtered) == 0 {
+	// Defaults apply only when the catalog supplied no methods, not when
+	// filtering out unsupported operations left an explicitly empty result.
+	if len(methods) == 0 {
 		filtered = []string{"generateContent", "countTokens"}
 	}
 	entry["supportedGenerationMethods"] = filtered

@@ -30,7 +30,7 @@ async function handleLogin() {
   if (loading.value || authStore.checking) return
   const token = inputToken.value.trim()
   if (!token) {
-    errorMsg.value = '请输入控制台访问密码'
+    errorMsg.value = authStore.mode === 'api_key' ? '请输入 API Key' : '请输入控制台访问密码'
     return
   }
 
@@ -44,8 +44,8 @@ async function handleLogin() {
       toast.success('身份验证通过')
       void router.replace(loginDestination(router, route.query.redirect))
     } else if (result === 'denied') {
-      errorMsg.value = '管理密码校验失败，请检查 AISTUDIO_WEB_PASSWORD 配置'
-      toast.error('密码错误或无权访问')
+      errorMsg.value = authStore.mode === 'api_key' ? 'API Key 校验失败，请检查输入的凭据' : '管理密码校验失败，请检查 AISTUDIO_WEB_PASSWORD 配置'
+      toast.error('凭据错误或无权访问')
     } else {
       errorMsg.value = result === 'limited' ? '登录请求过于频繁，请稍后重试' : '暂时无法登录，请确认网关服务在线后重试'
     }
@@ -76,12 +76,17 @@ async function handleLogin() {
       <!-- 服务不可达提示（L16）：被重定向到登录页但真实原因是后端探测失败时，
            必须明确告知“服务不可达”而非让用户误以为密码错误 -->
       <div
-        v-if="authStore.state === 'unavailable' || authStore.checking"
+        v-if="authStore.state === 'unavailable' || authStore.state === 'unconfigured' || authStore.checking"
         class="mb-5 p-3 bg-amber-50 border border-amber-200/80 rounded-xl text-xs font-medium text-amber-900 flex items-start gap-2"
       >
         <AlertCircle class="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
         <div>
-          <p>{{ authStore.token ? '暂时无法验证已保存的会话。重试时无需重新输入密码。' : '暂时无法确认是否需要登录，请稍后重试。' }}</p>
+          <p v-if="authStore.state === 'unconfigured'">
+            服务端尚未配置访问凭据。请设置管理密码或 API Key 后重新验证。
+          </p>
+          <p v-else>
+            {{ authStore.token ? '暂时无法验证已保存的会话。重试时无需重新输入密码。' : '暂时无法确认是否需要登录，请稍后重试。' }}
+          </p>
           <button
             type="button"
             class="mt-2 font-semibold underline"
@@ -104,12 +109,13 @@ async function handleLogin() {
 
       <!-- Form -->
       <form
+        v-if="authStore.state !== 'unconfigured'"
         class="space-y-4"
         @submit.prevent="handleLogin"
       >
         <div class="space-y-1.5">
           <label class="block text-xs font-semibold text-slate-700">
-            管理访问密码 (Web Password)
+            {{ authStore.mode === 'api_key' ? '控制台 API Key' : '管理访问密码 (Web Password)' }}
           </label>
           <div class="relative">
             <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
@@ -118,7 +124,7 @@ async function handleLogin() {
             <input
               v-model="inputToken"
               :type="showPassword ? 'text' : 'password'"
-              placeholder="输入 AISTUDIO_WEB_PASSWORD"
+              :placeholder="authStore.mode === 'api_key' ? '输入 API Key' : '输入 AISTUDIO_WEB_PASSWORD'"
               autocomplete="current-password"
               autofocus
               class="w-full pl-9 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all font-mono"

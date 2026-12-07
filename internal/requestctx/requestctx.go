@@ -29,16 +29,16 @@ type AttemptInfo struct {
 	AccountID  string
 	Proxy      string
 	StatusCode int
-	ElapsedMs  int64
+	ElapsedMs  float64
 	Error      string
 }
 
 // Event is one stage transition on the request timeline.
 type Event struct {
-	Stage     string `json:"stage"`
-	Message   string `json:"message"`
-	ElapsedMs int64  `json:"elapsed_ms"`
-	AccountID string `json:"account_id,omitempty"`
+	Stage     string  `json:"stage"`
+	Message   string  `json:"message"`
+	ElapsedMs float64 `json:"elapsed_ms"`
+	AccountID string  `json:"account_id,omitempty"`
 }
 
 // TrackerSnapshot is an immutable snapshot of request execution telemetry.
@@ -173,7 +173,7 @@ func recordEvent(ctx context.Context, stage, message string, seal bool) {
 	}
 	t.sealed = seal
 	if seal && !t.upstreamStart.IsZero() {
-		t.attempts[len(t.attempts)-1].ElapsedMs = time.Since(t.upstreamStart).Milliseconds()
+		t.attempts[len(t.attempts)-1].ElapsedMs = float64(time.Since(t.upstreamStart).Microseconds()) / 1000
 		t.upstreamStart = time.Time{}
 	}
 	event := t.appendEvent(stage, logging.RedactText(message))
@@ -185,8 +185,8 @@ func recordEvent(ctx context.Context, stage, message string, seal bool) {
 func (t *Tracker) appendEvent(stage, message string) Event {
 	t.stage = stage
 	event := Event{
-		Stage: stage, Message: message,
-		ElapsedMs: time.Since(t.startedAt).Milliseconds(), AccountID: t.accountID,
+		Stage: stage, Message: logging.TextPrefix(message, 500),
+		ElapsedMs: float64(time.Since(t.startedAt).Microseconds()) / 1000, AccountID: t.accountID,
 	}
 	if len(t.events) < 100 {
 		t.events = append(t.events, event)
@@ -326,13 +326,13 @@ func EndAttempt(ctx context.Context, elapsed time.Duration, errorCode int, messa
 	if t == nil {
 		return
 	}
-	message = logging.RedactText(message)
+	message = logging.TextPrefix(logging.RedactText(message), 500)
 	t.mu.Lock()
 	if t.sealed {
 		t.mu.Unlock()
 		return
 	}
-	a := AttemptInfo{AccountID: t.accountID, Proxy: t.proxy, ElapsedMs: elapsed.Milliseconds(), ErrorCode: errorCode, Error: message}
+	a := AttemptInfo{AccountID: t.accountID, Proxy: t.proxy, ElapsedMs: float64(elapsed.Microseconds()) / 1000, ErrorCode: errorCode, Error: message}
 	if t.upstreamStart.IsZero() {
 		t.attempts = append(t.attempts, a)
 	} else {
@@ -381,7 +381,7 @@ func (t *Tracker) Snapshot() TrackerSnapshot {
 	}
 	attempts := slices.Clone(t.attempts)
 	if !t.upstreamStart.IsZero() {
-		attempts[len(attempts)-1].ElapsedMs = time.Since(t.upstreamStart).Milliseconds()
+		attempts[len(attempts)-1].ElapsedMs = float64(time.Since(t.upstreamStart).Microseconds()) / 1000
 	}
 	return TrackerSnapshot{
 		KeyID:               t.keyID,

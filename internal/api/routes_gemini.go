@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"runtime/debug"
@@ -22,6 +24,8 @@ import (
 	"aistudioapi/internal/domain"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/requestctx"
+
+	"github.com/dchest/blake2s"
 )
 
 func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
@@ -84,10 +88,16 @@ func isMediaModelInfo(info map[string]any) bool {
 }
 
 func (s *Server) listModelsWithVariants() []map[string]any {
+	rows, _ := s.listedModelRows()
+	return rows
+}
+
+// Keep the base/variant boundary: a real catalog model can itself end in "-at".
+func (s *Server) listedModelRows() ([]map[string]any, int) {
 	base := s.Discovery.ListModelsResponse()
 	atCfg := application.AntiTruncationSettings()
 	if !atCfg.Variants || len(atCfg.Models) == 0 {
-		return base
+		return base, len(base)
 	}
 	variantSet := map[string]bool{}
 	for _, m := range atCfg.Models {
@@ -103,24 +113,20 @@ func (s *Server) listModelsWithVariants() []map[string]any {
 		if isMediaModelInfo(s.Discovery.GetCachedModelInfo(rawName)) {
 			continue
 		}
-		for _, suffix := range []struct {
-			id    string
-			label string
-		}{
-			{application.StreamVariantSuffix, " [防截断流式]"},
-			{application.BufferVariantSuffix, " [防截断]"},
-		} {
-			cloned := make(map[string]any, len(m))
-			for k, v := range m {
-				cloned[k] = v
-			}
-			cloned["name"] = "models/" + rawName + suffix.id
-			if dn := stringValue(m["displayName"]); dn != "" {
-				cloned["displayName"] = dn + suffix.label
-			}
-			out = append(out, cloned)
-		}
+		out = append(out, variantMetadata(m, rawName, false), variantMetadata(m, rawName, true))
 	}
+	return out, len(base)
+}
+
+func variantMetadata(base map[string]any, rawName string, buffered bool) map[string]any {
+	out := maps.Clone(base)
+	suffix, label, detail := application.StreamVariantSuffix, "（流式抗截断）", "（抗截断传输：流式增量还原）"
+	if buffered {
+		suffix, label, detail = application.BufferVariantSuffix, "（非流式抗截断）", "（抗截断传输：缓冲上游，整体还原后单条下发；请求侧亦接受 [防截断] 后缀别名）"
+	}
+	out["name"] = "models/" + rawName + suffix
+	out["displayName"] = stringValue(base["displayName"]) + label
+	out["description"] = stringValue(base["description"]) + detail
 	return out
 }
 
@@ -132,34 +138,53 @@ func (s *Server) getModelWithVariants(id string) (map[string]any, bool) {
 	if !ok || !variant.AntiTruncation {
 		return nil, false
 	}
-	if isMediaModelInfo(s.Discovery.GetCachedModelInfo(variant.ModelPath)) {
+	info := s.Discovery.GetCachedModelInfo(variant.ModelPath)
+	if isMediaModelInfo(info) {
 		return nil, false
 	}
 	base, ok := s.Discovery.GetModel(variant.ModelPath)
 	if !ok {
 		return nil, false
 	}
-	cloned := make(map[string]any, len(base))
-	for k, v := range base {
-		cloned[k] = v
+	name := stringValue(info["id"])
+	if name == "" {
+		name = stringValue(base["name"])
 	}
-	clean := strings.TrimPrefix(id, "models/")
-	cloned["name"] = "models/" + clean
-	if dn := stringValue(base["displayName"]); dn != "" {
-		if variant.Buffered {
-			cloned["displayName"] = dn + " [防截断]"
-		} else {
-			cloned["displayName"] = dn + " [防截断流式]"
-		}
-	}
-	return cloned, true
+	return variantMetadata(base, strings.TrimPrefix(name, "models/"), variant.Buffered), true
 }
 
 var structuredPageTokenPattern = regexp.MustCompile(`^v1\.([1-9][0-9]{0,3})\.([1-9][0-9]{0,18})\.([0-9a-f]{32})$`)
 
-func catalogFingerprint(models []map[string]any) string {
+func writeCatalogIdentity(h hash.Hash, kind byte, name string) {
+	var prefix [9]byte
+	prefix[0] = kind
+	binary.BigEndian.PutUint64(prefix[1:], uint64(len(name)))
+	h.Write(prefix[:])
+	h.Write([]byte(name))
+}
+
+func catalogFingerprint(models []map[string]any, baseCount int) string {
+	// Match hashlib.blake2s(digest_size=16), not a truncated 256-bit digest.
+	h, _ := blake2s.New(&blake2s.Config{Size: 16}) // constant valid config
+	for i, m := range models {
+		name := strings.TrimPrefix(stringValue(m["name"]), "models/")
+		kind := byte('B')
+		if i >= baseCount {
+			if base, ok := strings.CutSuffix(name, application.StreamVariantSuffix); ok {
+				kind, name = 'S', base
+			} else if base, ok := strings.CutSuffix(name, application.BufferVariantSuffix); ok {
+				kind, name = 'N', base
+			}
+		}
+		writeCatalogIdentity(h, kind, name)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Accept structured cursors issued by the pre-parity Go server on their
+// original catalog. Never issue new cursors using this legacy encoding.
+func legacyCatalogFingerprint(models []map[string]any) string {
 	h := sha256.New()
-	var lenBuf [8]byte
 	for _, m := range models {
 		name := strings.TrimPrefix(stringValue(m["name"]), "models/")
 		kind := byte('B')
@@ -168,12 +193,26 @@ func catalogFingerprint(models []map[string]any) string {
 		} else if strings.HasSuffix(name, application.StreamVariantSuffix) {
 			kind = 'S'
 		}
-		_, _ = h.Write([]byte{kind})
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(name)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.Write([]byte(name))
+		writeCatalogIdentity(h, kind, name)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// A zero size requests an unlimited page; positive sizes saturate at 1000.
+// Accumulating into a capped integer also handles arbitrarily many leading zeros.
+func modelPageSize(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = min(1000, n*10+int(b-'0'))
+	}
+	return n, true
 }
 
 func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
@@ -185,7 +224,8 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 	rest = strings.TrimPrefix(rest, "/")
 	if rest == "" {
 		q := r.URL.Query()
-		if rawRefresh := strings.ToLower(strings.TrimSpace(q.Get("force_refresh"))); rawRefresh == "true" || rawRefresh == "1" {
+		rawRefresh := strings.ToLower(strings.TrimSpace(q.Get("force_refresh")))
+		if rawRefresh == "true" || rawRefresh == "1" {
 			if !s.isManagementSession(r) {
 				s.writeError(w, 403, "force_refresh requires management privileges", "PERMISSION_DENIED")
 				return
@@ -194,32 +234,26 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 				s.Discovery.InvalidateCache()
 				s.Discovery.Refresh(r.Context())
 			}
+			// A management refresh returns a fresh, complete snapshot.
+			s.writeJSON(w, 200, map[string]any{"models": s.listModelsWithVariants()})
+			return
 		}
-		models := s.listModelsWithVariants()
+		models, baseCount := s.listedModelRows()
 		pageSize := 0
-		if rawSize := strings.TrimSpace(q.Get("pageSize")); rawSize != "" {
-			n, err := strconv.Atoi(rawSize)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) && rawSize[0] != '-' {
-					n = 1000
-				} else {
-					s.writeError(w, 400, "pageSize must be a positive integer", "INVALID_ARGUMENT")
-					return
-				}
-			}
-			if n <= 0 {
-				s.writeError(w, 400, "pageSize must be a positive integer", "INVALID_ARGUMENT")
+		if q.Has("pageSize") {
+			var ok bool
+			pageSize, ok = modelPageSize(q.Get("pageSize"))
+			if !ok {
+				s.writeError(w, 400, "pageSize must be a nonnegative integer", "INVALID_ARGUMENT")
 				return
 			}
-			if n > 1000 {
-				n = 1000
-			}
-			pageSize = n
 		}
 		offset := 0
 		expectedFP := ""
-		structured := false
-		if rawTok := strings.TrimSpace(q.Get("pageToken")); rawTok != "" {
+		// New clients always receive a catalog-scoped cursor. Clients already
+		// walking an older numeric cursor may finish that same legacy walk.
+		structured := true
+		if rawTok := q.Get("pageToken"); rawTok != "" {
 			if m := structuredPageTokenPattern.FindStringSubmatch(rawTok); m != nil {
 				tokSize, _ := strconv.Atoi(m[1])
 				tokOffset, err := strconv.Atoi(m[2])
@@ -229,7 +263,6 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 				}
 				offset = tokOffset
 				expectedFP = m[3]
-				structured = true
 			} else {
 				n, err := strconv.Atoi(rawTok)
 				if err != nil || n < 0 {
@@ -237,16 +270,17 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				offset = n
+				structured = false
 			}
-			if len(models) > 0 && offset >= len(models) {
+			if offset >= len(models) && (offset != 0 || expectedFP != "") {
 				s.writeError(w, 400, "Catalog or pageToken changed; restart pagination", "INVALID_ARGUMENT")
 				return
 			}
 		}
 		fp := ""
-		if expectedFP != "" || structured {
-			fp = catalogFingerprint(models)
-			if expectedFP != fp {
+		if expectedFP != "" || structured && pageSize > 0 && pageSize < len(models)-offset {
+			fp = catalogFingerprint(models, baseCount)
+			if expectedFP != "" && expectedFP != fp && expectedFP != legacyCatalogFingerprint(models) {
 				s.writeError(w, 400, "Catalog or pageToken changed; restart pagination", "INVALID_ARGUMENT")
 				return
 			}
@@ -300,50 +334,7 @@ func (s *Server) parseGeminiBody(w http.ResponseWriter, r *http.Request, modelPa
 	}
 	req.MigrateHistory = true
 	requestctx.RecordRequestedParameters(r.Context(), req.Raw)
-	if s.validateGeminiRequest(w, req) {
-		return nil
-	}
 	return req
-}
-
-func (s *Server) validateGeminiRequest(w http.ResponseWriter, req *application.GeminiRequest) bool {
-	if len(req.Contents) == 0 {
-		s.writeError(w, 400, "contents is required", "INVALID_ARGUMENT")
-		return true
-	}
-	if gc := req.GenerationConfig; gc != nil {
-		if _, ok := gc["responseJsonSchema"]; ok {
-			s.writeError(w, 400, "generationConfig.responseJsonSchema is not supported; use responseSchema for a Gemini Schema", "INVALID_ARGUMENT")
-			return true
-		}
-		if _, ok := gc["response_json_schema"]; ok {
-			s.writeError(w, 400, "generationConfig.response_json_schema is not supported; use responseSchema for a Gemini Schema", "INVALID_ARGUMENT")
-			return true
-		}
-		candidateCount := gc["candidateCount"]
-		if candidateCount == nil {
-			candidateCount = gc["candidate_count"]
-		}
-		if n, ok := application.AsInt(candidateCount); candidateCount != nil && (!ok || n != 1) {
-			s.writeError(w, 400, "generationConfig.candidateCount: this proxy supports only 1 candidate", "INVALID_ARGUMENT")
-			return true
-		}
-	}
-	if req.Raw["cachedContent"] != nil || req.Raw["cached_content"] != nil {
-		s.writeError(w, 400, "cachedContent is not supported: the proxy cannot load stored prompt context. Send the history in contents and any system instruction in systemInstruction inline instead", "INVALID_ARGUMENT")
-		return true
-	}
-	for _, content := range req.Contents {
-		for _, part := range content.Parts {
-			for _, key := range []string{"videoMetadata", "video_metadata", "mediaResolution", "media_resolution"} {
-				if _, ok := part[key]; ok {
-					s.writeError(w, 400, "contents.parts."+key+" is not supported on a Gemini Part", "INVALID_ARGUMENT")
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 func (s *Server) handleGenerateContent(w http.ResponseWriter, r *http.Request, modelPath string, stream bool) {
@@ -930,12 +921,9 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request, model
 		s.writeError(w, 400, "Unable to read request body", "INVALID_ARGUMENT")
 		return
 	}
-	req, err := application.ParseGeminiRequest(modelPath, body)
+	req, err := application.ParseGeminiCountRequest(modelPath, body)
 	if err != nil {
 		s.writeError(w, 400, err.Error(), "INVALID_ARGUMENT")
-		return
-	}
-	if s.validateGeminiRequest(w, req) {
 		return
 	}
 	resp, err := s.Service.CountTokens(r.Context(), req.Model, req)

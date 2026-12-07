@@ -2,6 +2,7 @@
 package api
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -54,10 +55,12 @@ type Server struct {
 	mu                sync.Mutex
 	configApplyMu     sync.Mutex
 	sessionSaveMu     sync.Mutex
+	sessionLoadFailed bool // protected by sessionSaveMu; never overwrite an unreadable store
 	sessions          map[string]time.Time
 	sessionFP         string
 	tickets           map[string]time.Time
-	authFailures      map[string][]time.Time
+	authFailures      map[string]*list.Element
+	authOrder         list.List
 	cachedCfgKeys     [][sha256.Size]byte
 	cachedKeysRev     string
 	activeTrackers    map[string]requestObservation
@@ -85,7 +88,7 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 		StaticDir:      "static",
 		sessions:       map[string]time.Time{},
 		tickets:        map[string]time.Time{},
-		authFailures:   map[string][]time.Time{},
+		authFailures:   map[string]*list.Element{},
 		activeTrackers: map[string]requestObservation{},
 		startedAt:      time.Now(),
 		sessionPath:    filepath.Join(settings.DataDir, "web_sessions.json"),
@@ -134,6 +137,7 @@ func (s *Server) staticDir() string {
 // Handler builds the middleware-wrapped root handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	registerPublicDocs(mux)
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/auth/check", s.handleAuthCheck)
@@ -156,10 +160,25 @@ func (s *Server) Handler() http.Handler {
 	return s.middleware(mux)
 }
 
+func browserNavigation(r *http.Request) bool {
+	accept := r.Header.Get("Accept")
+	return r.Method == http.MethodGet && strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json")
+}
+
+func readOnly(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	w.Header().Set("Allow", "GET, HEAD")
+	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	return false
+}
+
 func (s *Server) handleAccountsOrSPA(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet &&
-		strings.Contains(r.Header.Get("Accept"), "text/html") &&
-		!strings.Contains(r.Header.Get("Accept"), "application/json") {
+	// Python serves this namespace as SPA navigation only for browser HTML;
+	// JSON and mixed Accept requests always use the authenticated API.
+	w.Header().Set("Cache-Control", "no-store")
+	if browserNavigation(r) {
 		s.serveSPA(w, r, "index.html")
 		return
 	}
@@ -435,7 +454,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 						IsStream:            isStream,
 						Result:              result,
 						StatusCode:          statusCode,
-						ElapsedMs:           time.Since(start).Milliseconds(),
+						ElapsedMs:           float64(time.Since(start).Microseconds()) / 1000,
 						Payload:             storedRaw,
 						ClientBody:          clientBody,
 						ClientHeaders:       clientHeaders,
@@ -484,6 +503,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 
 		defer func() {
 			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(rec)
+				}
 				panicked = true
 				logging.WithContext("ERROR", "server", requestID, "", "", "panic serving %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
 				if tracker != nil {
@@ -641,15 +663,8 @@ func captureClientHeaders(r *http.Request) [][2]string {
 	sort.Strings(keys)
 	out := make([][2]string, 0, len(keys))
 	for _, k := range keys {
-		lower := strings.ToLower(k)
 		v := strings.Join(r.Header[k], ", ")
-		switch lower {
-		case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "x-aistudio-run-key":
-			v = "[REDACTED]"
-		default:
-			v = logging.RedactText(v)
-		}
-		out = append(out, [2]string{k, v})
+		out = append(out, [2]string{k, logging.DiagnosticHeaderValue(k, v)})
 	}
 	return out
 }
@@ -745,8 +760,10 @@ func (s *Server) originAllowed(origin string) bool {
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" {
-		accept := r.Header.Get("Accept")
-		if strings.Contains(accept, "text/html") {
+		if !readOnly(w, r) {
+			return
+		}
+		if browserNavigation(r) {
 			s.serveSPA(w, r, "index.html")
 			return
 		}
@@ -764,7 +781,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		strings.HasPrefix(p, "/health") || strings.HasPrefix(p, "/stats") ||
 		strings.HasPrefix(p, "/rotation") || strings.HasPrefix(p, "/config") ||
 		strings.HasPrefix(p, "/api-keys") || strings.HasPrefix(p, "/memory") ||
-		strings.HasPrefix(p, "/docs") {
+		strings.HasPrefix(p, "/docs") || p == "/openapi.json" || strings.HasPrefix(p, "/redoc") || !browserNavigation(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -789,6 +806,9 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
+	if !readOnly(w, r) {
+		return
+	}
 	clean := filepath.Clean("/" + strings.TrimPrefix(r.URL.Path, "/"))
 	if strings.Contains(clean, "..") {
 		http.NotFound(w, r)
@@ -859,6 +879,9 @@ func contentType(path string) string {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !readOnly(w, r) {
+		return
+	}
 	s.writeJSON(w, 200, map[string]any{"status": "ok"})
 }
 
@@ -969,16 +992,17 @@ func sessionTokenHash(token string) string {
 }
 
 func maskAPIKey(key string) string {
-	if key == "" {
+	chars := []rune(strings.TrimSpace(key))
+	switch {
+	case len(chars) == 0:
 		return ""
+	case len(chars) < 12:
+		return "***"
+	case len(chars) < 16:
+		return string(chars[:2]) + "***" + string(chars[len(chars)-2:])
+	default:
+		return string(chars[:6]) + "***" + string(chars[len(chars)-4:])
 	}
-	if len(key) <= 8 {
-		if len(key) > 4 {
-			return key[:2] + "***" + key[len(key)-2:]
-		}
-		return key[:1] + "***"
-	}
-	return key[:6] + "***" + key[len(key)-4:]
 }
 
 func (s *Server) sessionFingerprint() string {
@@ -991,113 +1015,209 @@ type persistedSessionsDoc struct {
 	Tokens      map[string]float64 `json:"tokens"`
 }
 
+// readSessionFile accepts live password-bound Python v1 sessions and the Go
+// store, returning only token digests. A read/parse failure is distinct from
+// an empty store so a new login cannot destroy sessions during a transient I/O error.
+func readSessionFile(path, fp string, now time.Time) (tokens map[string]time.Time, migrate bool, err error) {
+	out := map[string]time.Time{}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return out, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return nil, false, err
+	}
+	if fields == nil {
+		return nil, false, errors.New("invalid session store")
+	}
+	accept := func(digest string, exp float64) {
+		expiry := time.Unix(int64(exp), int64((exp-float64(int64(exp)))*1e9))
+		if expiry.After(now) {
+			out[digest] = expiry
+		}
+	}
+	if _, ok := fields["tokens"]; ok {
+		var env persistedSessionsDoc
+		if err := json.Unmarshal(b, &env); err != nil {
+			return nil, false, err
+		}
+		if env.Fingerprint == fp {
+			for digest, exp := range env.Tokens {
+				if decoded, err := hex.DecodeString(digest); err == nil && len(decoded) == sha256.Size {
+					accept(digest, exp)
+				}
+			}
+		}
+		return out, false, nil
+	}
+	if raw, ok := fields["sessions"]; ok {
+		var version int
+		if err := json.Unmarshal(fields["version"], &version); err != nil || version != 1 {
+			return nil, false, errors.New("unsupported session store version")
+		}
+		var items map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, false, err
+		}
+		for token, entry := range items {
+			var meta struct {
+				Fingerprint string  `json:"fingerprint"`
+				Expiry      float64 `json:"expires_at"`
+			}
+			if token != "" && json.Unmarshal(entry, &meta) == nil && meta.Fingerprint == fp {
+				accept(sessionTokenHash(token), meta.Expiry)
+			}
+		}
+		return out, true, nil
+	}
+	if _, reserved := fields["version"]; reserved {
+		return nil, false, errors.New("unsupported session store version")
+	}
+	// Older Go port compatibility: a flat map of plaintext token to expiry.
+	var legacy map[string]float64
+	if err := json.Unmarshal(b, &legacy); err != nil {
+		return nil, false, err
+	}
+	for tok, exp := range legacy {
+		if tok != "" {
+			accept(sessionTokenHash(tok), exp)
+		}
+	}
+	return out, true, nil
+}
+
+func sessionSnapshot(sessions map[string]time.Time) map[string]float64 {
+	out := make(map[string]float64, len(sessions))
+	for digest, exp := range sessions {
+		out[digest] = float64(exp.Unix()) + float64(exp.Nanosecond())/1e9
+	}
+	return out
+}
+
+func trimSessions(sessions map[string]time.Time, now time.Time, maxCount int) {
+	for k, exp := range sessions {
+		if !exp.After(now) {
+			delete(sessions, k)
+		}
+	}
+	for len(sessions) > maxCount {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range sessions {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey, oldestExp = k, exp
+			}
+		}
+		delete(sessions, oldestKey)
+	}
+}
+
+// reloadSessions runs under sessionSaveMu. Preserve memory-only sessions if a
+// previously unreadable disk store recovered, but never cross password epochs.
+func (s *Server) reloadSessions(fp string) {
+	now := time.Now()
+	loaded, migrate, err := readSessionFile(s.sessionPath, fp, now)
+	if err != nil {
+		s.sessionLoadFailed = true
+		return
+	}
+	s.mu.Lock()
+	if s.sessionLoadFailed && s.sessionFP == fp {
+		for k, exp := range s.sessions {
+			loaded[k] = exp
+		}
+	}
+	trimSessions(loaded, now, 64)
+	s.sessions = loaded
+	s.sessionFP = fp
+	s.sessionLoadFailed = false
+	var snapshot map[string]float64
+	if migrate {
+		snapshot = sessionSnapshot(loaded)
+	}
+	s.mu.Unlock()
+	if migrate {
+		_ = s.persistSessionsLocked(fp, snapshot)
+	}
+}
+
 func (s *Server) loadSessions() {
 	if strings.TrimSpace(s.Settings.WebPassword) == "" {
 		return
 	}
-	b, err := os.ReadFile(s.sessionPath)
-	if err != nil {
-		return
-	}
-	now := time.Now()
-	fp := s.sessionFingerprint()
-	var env persistedSessionsDoc
-	if json.Unmarshal(b, &env) == nil && env.Tokens != nil {
-		if env.Fingerprint != "" && env.Fingerprint != fp {
-			// Web password changed: discard stale persisted sessions.
-			return
-		}
-		s.mu.Lock()
-		s.sessionFP = fp
-		for digest, exp := range env.Tokens {
-			if t := time.Unix(int64(exp), 0); t.After(now) {
-				s.sessions[digest] = t
-			}
-		}
-		s.mu.Unlock()
-		return
-	}
-	// Legacy flat map[plaintextToken]expUnix compatibility.
-	var legacy map[string]float64
-	if json.Unmarshal(b, &legacy) == nil {
-		s.mu.Lock()
-		s.sessionFP = fp
-		for token, exp := range legacy {
-			if t := time.Unix(int64(exp), 0); t.After(now) {
-				s.sessions[sessionTokenHash(token)] = t
-			}
-		}
-		s.mu.Unlock()
-	}
+	s.sessionSaveMu.Lock()
+	defer s.sessionSaveMu.Unlock()
+	s.reloadSessions(s.sessionFingerprint())
 }
 
-func (s *Server) persistSessionsLocked(fp string, tokens map[string]float64) {
-	doc := persistedSessionsDoc{
-		Fingerprint: fp,
-		Tokens:      tokens,
+func (s *Server) persistSessionsLocked(fp string, tokens map[string]float64) error {
+	if s.sessionLoadFailed {
+		return errors.New("saved sessions could not be read")
 	}
-	_ = accounts.AtomicWriteJSON(s.sessionPath, doc, true)
+	return accounts.AtomicWriteJSON(s.sessionPath, persistedSessionsDoc{Fingerprint: fp, Tokens: tokens}, true)
 }
 
 func (s *Server) issueSession() (string, float64) {
 	token := randomHex(32)
-	digest := sessionTokenHash(token)
 	fp := s.sessionFingerprint()
 	now := time.Now()
 	expires := now.Add(30 * 24 * time.Hour)
 	s.sessionSaveMu.Lock()
 	defer s.sessionSaveMu.Unlock()
+	if s.sessionLoadFailed {
+		s.reloadSessions(fp)
+	}
 	s.mu.Lock()
 	if s.sessionFP != "" && s.sessionFP != fp {
 		clear(s.sessions)
 	}
 	s.sessionFP = fp
-	for k, exp := range s.sessions {
-		if !exp.After(now) {
-			delete(s.sessions, k)
-		}
-	}
-	for len(s.sessions) >= 64 {
-		oldestKey := ""
-		var oldestExp time.Time
-		for k, exp := range s.sessions {
-			if oldestKey == "" || exp.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = exp
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(s.sessions, oldestKey)
-	}
-	s.sessions[digest] = expires
-	tokens := make(map[string]float64, len(s.sessions))
-	for t, exp := range s.sessions {
-		tokens[t] = float64(exp.Unix())
-	}
+	trimSessions(s.sessions, now, 63)
+	s.sessions[sessionTokenHash(token)] = expires
+	tokens := sessionSnapshot(s.sessions)
 	s.mu.Unlock()
-	s.persistSessionsLocked(fp, tokens)
+	// A temporary disk issue must not block login or overwrite unknown old sessions.
+	_ = s.persistSessionsLocked(fp, tokens)
 	return token, float64(expires.Unix())
 }
 
-func (s *Server) revokeSession(token string) {
+func (s *Server) revokeSession(token string) error {
 	digest := sessionTokenHash(token)
 	fp := s.sessionFingerprint()
 	s.sessionSaveMu.Lock()
 	defer s.sessionSaveMu.Unlock()
+	if s.sessionLoadFailed {
+		s.reloadSessions(fp)
+	}
 	s.mu.Lock()
-	if _, existed := s.sessions[digest]; !existed {
+	if s.sessionFP != "" && s.sessionFP != fp {
+		clear(s.sessions)
+		s.sessionFP = fp
+	}
+	_, existed := s.sessions[digest]
+	if !existed {
 		s.mu.Unlock()
-		return
+		if s.sessionLoadFailed {
+			return errors.New("saved sessions could not be read")
+		}
+		return nil
 	}
-	delete(s.sessions, digest)
-	tokens := make(map[string]float64, len(s.sessions))
-	for t, exp := range s.sessions {
-		tokens[t] = float64(exp.Unix())
-	}
+	tokens := sessionSnapshot(s.sessions)
+	delete(tokens, digest)
 	s.mu.Unlock()
-	s.persistSessionsLocked(fp, tokens)
+	// A logout that fails to persist must not confirm revocation. Serialize
+	// with other store mutations without holding the general server lock during I/O.
+	if err := s.persistSessionsLocked(fp, tokens); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.sessions, digest)
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Server) validSession(token string) bool {

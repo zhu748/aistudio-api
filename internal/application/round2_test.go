@@ -79,7 +79,7 @@ func TestEncodeSchemaToWireRound2(t *testing.T) {
 	}
 }
 
-func TestParseGeminiRequestUnwrapsCountTokensEnvelope(t *testing.T) {
+func TestParseGeminiCountRequestUnwrapsCountTokensEnvelope(t *testing.T) {
 	body := []byte(`{
 		"generateContentRequest": {
 			"model": "models/gemini-3.8-flash",
@@ -87,7 +87,7 @@ func TestParseGeminiRequestUnwrapsCountTokensEnvelope(t *testing.T) {
 			"systemInstruction": {"parts": [{"text": "sys"}]}
 		}
 	}`)
-	req, err := ParseGeminiRequest("gemini-3.8-flash", body)
+	req, err := ParseGeminiCountRequest("gemini-3.8-flash", body)
 	if err != nil {
 		t.Fatalf("ParseGeminiRequest failed: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestCompatProtocolsRound2Regressions(t *testing.T) {
 		}
 	}
 
-	// 2. Claude output_config effort + format and inlineData markdown rendering + default stop_reason.
+	// 2. Claude output_config effort/format and each adapter's media/finish contract.
 	claudeBody := []byte(`{
 		"model": "claude-3-7-sonnet",
 		"output_config": {
@@ -163,10 +163,10 @@ func TestCompatProtocolsRound2Regressions(t *testing.T) {
 		t.Fatalf("OpenAIResponse completion_tokens = %v, want 20", oa["usage"])
 	}
 
-	// Claude defaults empty finishReason to "end_turn", renders inlineData, sums output_tokens.
+	// An absent finish is incomplete; inlineData and usage are still delivered.
 	cl := ClaudeResponse(geminiWithImageAndUsage, "claude-3-7-sonnet")
-	if cl["stop_reason"] != "end_turn" {
-		t.Fatalf("ClaudeResponse stop_reason = %v, want end_turn", cl["stop_reason"])
+	if cl["stop_reason"] != "max_tokens" {
+		t.Fatalf("ClaudeResponse stop_reason = %v, want max_tokens", cl["stop_reason"])
 	}
 	if cl["usage"].(map[string]any)["output_tokens"] != 20 {
 		t.Fatalf("ClaudeResponse output_tokens = %v, want 20", cl["usage"])

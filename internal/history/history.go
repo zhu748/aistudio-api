@@ -29,12 +29,12 @@ import (
 
 // Attempt records one upstream delivery attempt.
 type Attempt struct {
-	ErrorCode  int    `json:"error_code,omitempty"`
-	AccountID  string `json:"account_id,omitempty"`
-	Proxy      string `json:"proxy,omitempty"`
-	StatusCode int    `json:"status_code"`
-	ElapsedMs  int64  `json:"elapsed_ms"`
-	Error      string `json:"error,omitempty"`
+	ErrorCode  int     `json:"error_code,omitempty"`
+	AccountID  string  `json:"account_id,omitempty"`
+	Proxy      string  `json:"proxy,omitempty"`
+	StatusCode int     `json:"status_code"`
+	ElapsedMs  float64 `json:"elapsed_ms"`
+	Error      string  `json:"error,omitempty"`
 }
 
 // Event records one stage transition during a request lifecycle.
@@ -59,7 +59,7 @@ type Record struct {
 	Stage               string          `json:"stage,omitempty"`
 	StatusCode          int             `json:"status_code"`
 	Protocol            string          `json:"protocol"`
-	ElapsedMs           int64           `json:"elapsed_ms"`
+	ElapsedMs           float64         `json:"elapsed_ms"`
 	Payload             json.RawMessage `json:"payload,omitempty"`
 	ClientBody          string          `json:"client_body,omitempty"`
 	ClientHeaders       [][2]string     `json:"client_headers,omitempty"`
@@ -264,7 +264,57 @@ func (s *Store) Close() {
 	}
 }
 
+// safeHeaders uses copy-on-write so observers never mutate caller-owned data.
+func safeHeaders(pairs [][2]string) ([][2]string, bool) {
+	out := pairs
+	changed := false
+	for i, header := range pairs {
+		val := logging.DiagnosticHeaderValue(header[0], header[1])
+		if val == header[1] {
+			continue
+		}
+		if !changed {
+			out = slices.Clone(pairs)
+			changed = true
+		}
+		out[i][1] = val
+	}
+	return out, changed
+}
+
+// Keep unknown legacy fields (including exact JSON numbers) when protecting
+// archived headers. Rows with no captured headers retain their original bytes.
+func exportRecord(payload string) (string, bool) {
+	var meta struct {
+		ClientHeaders json.RawMessage `json:"client_headers"`
+	}
+	raw := []byte(payload)
+	if err := json.Unmarshal(raw, &meta); err != nil || meta.ClientHeaders == nil && strings.TrimSpace(payload) == "null" {
+		return "", false
+	}
+	if meta.ClientHeaders == nil {
+		return payload, true
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return "", false
+	}
+	for key, value := range fields {
+		if strings.EqualFold(key, "client_headers") {
+			var headers [][2]string
+			if err := json.Unmarshal(value, &headers); err != nil {
+				return "", false
+			}
+			safe, _ := safeHeaders(headers)
+			fields[key], _ = json.Marshal(safe)
+		}
+	}
+	encoded, err := json.Marshal(fields)
+	return string(encoded), err == nil
+}
+
 func (s *Store) payload(r Record) string {
+	r.ClientHeaders, _ = safeHeaders(r.ClientHeaders)
 	if r.Attempts == nil {
 		r.Attempts = []Attempt{}
 	}
@@ -327,6 +377,7 @@ func (s *Store) Begin(r Record) {
 	if r.Usage == nil {
 		r.Usage = map[string]any{}
 	}
+	r.ClientHeaders, _ = safeHeaders(r.ClientHeaders)
 	s.active[r.RequestID] = r
 	if s.enabled {
 		_ = s.insert(r)
@@ -421,7 +472,7 @@ type QueryFilters struct {
 	Model, AccountID, KeyID, Result, Search, Protocol string
 	SearchAccountIDs                                  []string
 	Retried                                           *bool
-	MinElapsed                                        int64
+	MinElapsed                                        float64
 	Since, Until                                      float64
 }
 
@@ -432,13 +483,14 @@ type ExportResult struct {
 	Truncated bool
 }
 
+const maxExportRows = 5000
+
 // Export writes a bounded JSON download from one SQLite read snapshot. Its
 // destination should be prepared before sending HTTP headers.
 func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, itemsOnly bool, maxBytes int) (ExportResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ExportResult{}, err
 	}
-	const maxExportRows = 5000
 	prefix := "["
 	if !itemsOnly {
 		prefix = `{"items":[`
@@ -482,14 +534,15 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 			if !payload.Valid {
 				break
 			}
-			if !json.Valid([]byte(payload.String)) {
+			record, ok := exportRecord(payload.String)
+			if !ok {
 				continue
 			}
 			separatorSize := 0
 			if result.Count > 0 {
 				separatorSize = 1
 			}
-			if used+len(payload.String)+tailSize+separatorSize > maxBytes {
+			if used+len(record)+tailSize+separatorSize > maxBytes {
 				break
 			}
 			if result.Count > 0 {
@@ -498,7 +551,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 				}
 				used++
 			}
-			n, err := io.WriteString(dst, payload.String)
+			n, err := io.WriteString(dst, record)
 			if err != nil {
 				return result, err
 			}
@@ -522,7 +575,7 @@ func exportSuffix(itemsOnly bool, result ExportResult) string {
 	if itemsOnly {
 		return "]\n"
 	}
-	return fmt.Sprintf("],\"total\":%d,\"truncated\":%t}\n", result.Total, result.Truncated)
+	return fmt.Sprintf("],\"total\":%d,\"page\":1,\"page_size\":%d,\"truncated\":%t}\n", result.Total, maxExportRows, result.Truncated)
 }
 
 func (f QueryFilters) conditions() (string, []any) {
@@ -591,12 +644,8 @@ func (f QueryFilters) conditions() (string, []any) {
 		clauses = append(clauses, "json_extract(payload, '$.protocol') = ?")
 		params = append(params, f.Protocol)
 	}
-	if f.Retried != nil {
-		if *f.Retried {
-			clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) > 1")
-		} else {
-			clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) <= 1")
-		}
+	if f.Retried != nil && *f.Retried {
+		clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) > 1")
 	}
 	if f.MinElapsed > 0 {
 		clauses = append(clauses, "json_extract(payload, '$.elapsed_ms') >= ?")
@@ -616,6 +665,7 @@ func decodeRecord(payload string) (Record, bool) {
 	if record.Usage == nil {
 		record.Usage = map[string]any{}
 	}
+	record.ClientHeaders, _ = safeHeaders(record.ClientHeaders)
 	return record, true
 }
 
@@ -628,7 +678,7 @@ func (s *Store) Query(page, pageSize int, model, accountID, keyID, result, searc
 func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, search, protocol string, retried *bool, minElapsed int64, since, until float64) ([]Record, int) {
 	filters := QueryFilters{
 		Model: model, AccountID: accountID, KeyID: keyID, Result: result,
-		Search: search, Protocol: protocol, Retried: retried, MinElapsed: minElapsed,
+		Search: search, Protocol: protocol, Retried: retried, MinElapsed: float64(minElapsed),
 		Since: since, Until: until,
 	}
 	if pageSize <= 0 {
@@ -654,7 +704,7 @@ func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters 
 		'key_id', key_id, 'result', result, 'stage', NULLIF(json_extract(payload, '$.stage'), ''),
 		'status_code', status_code,
 		'is_stream', json(CASE WHEN json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
-		'elapsed_ms', COALESCE(json_extract(payload, '$.elapsed_ms'), 0),
+		'elapsed_ms', json_extract(payload, '$.elapsed_ms'),
 		'first_byte_ms', json_extract(payload, '$.first_byte_ms'),
 		'attempt_count', COALESCE(json_extract(payload, '$.attempt_count'), 0),
 		'total_tokens', json_extract(payload, '$.total_tokens'))`
@@ -834,7 +884,12 @@ func (s *Store) RecoverInterrupted() error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(
-		"UPDATE requests SET result = 'interrupted', status_code = 0, payload = CASE WHEN json_valid(payload) THEN json_set(payload, '$.result', 'interrupted', '$.stage', 'finished', '$.error', '服务重启前调用未完成', '$.status_code', 0, '$.elapsed_ms', NULL, '$.first_byte_ms', NULL) ELSE payload END WHERE result = 'running'",
+		`UPDATE requests SET result = 'interrupted', status_code = 0, payload = json_set(
+            CASE WHEN (CASE WHEN json_valid(payload) THEN json_type(payload) END) = 'object'
+                THEN payload ELSE json_object('request_id', request_id, 'started_at', started_at,
+                    'model', model, 'account_id', account_id, 'key_id', key_id) END,
+            '$.result', 'interrupted', '$.stage', 'finished', '$.error', '服务重启前调用未完成',
+            '$.status_code', 0, '$.elapsed_ms', NULL, '$.first_byte_ms', NULL) WHERE result = 'running'`,
 	); err != nil {
 		return err
 	}
