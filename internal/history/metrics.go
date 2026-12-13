@@ -254,7 +254,11 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		out["active"] = activeCount
 		return out, nil
 	}
-	clauses := []string{"started_at >= ?", "started_at <= ?", "result != 'running'"}
+	// A detached producer can finish before delivery. Ignore both legacy
+	// result markers and separate pending receipts, even on producer errors.
+	// IS NOT includes ordinary rows whose delivery_state is SQL NULL.
+	clauses := []string{"started_at >= ?", "started_at <= ?", "result NOT IN ('running', 'awaiting_delivery')",
+		"json_extract(payload, '$.delivery_state') IS NOT 'awaiting_delivery'"}
 	params := []any{since, until}
 	if model != "" {
 		clean := strings.TrimPrefix(model, "models/")

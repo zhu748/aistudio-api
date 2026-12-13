@@ -339,3 +339,63 @@ func TestRequestStatsPercentilesAcrossModelsAndAccounts(t *testing.T) {
 	check("model y", response.Models["y"], 1, 80.0, 80.0, 8.0, 8.0)
 	check("model z", response.Models["z"], 1, nil, nil, nil, nil)
 }
+
+func TestDashboardExcludesPendingReceiptsWithoutHidingHistory(t *testing.T) {
+	s, _ := newTestServer(t, "dashboard")
+	h := s.Handler()
+	now := float64(time.Now().Unix() - 1)
+	for _, row := range []history.Record{
+		{RequestID: "req_ordinary", Result: "success"},
+		{RequestID: "req_expired", Result: "cancelled", DeliveryState: "expired"},
+		{RequestID: "req_new", Result: "success", DeliveryState: "awaiting_delivery"},
+		{RequestID: "req_error", Result: "error", DeliveryState: "awaiting_delivery"},
+		{RequestID: "req_old", Result: "awaiting_delivery"},
+	} {
+		row.StartedAt, row.Model, row.AccountID, row.KeyID = now, "models/fixture", "a", "k"
+		if row.DeliveryState == "awaiting_delivery" || row.Result == "awaiting_delivery" {
+			row.Usage = map[string]any{"total_tokens": 99}
+			row.Attempts = []history.Attempt{{}, {}}
+			row.FirstByteMs = new(4.0)
+		}
+		s.History.Finish(row)
+	}
+	// Ordinary history and exports describe the producer before delivery.
+	for _, path := range []string{"/api/requests", "/api/requests?summary=true", "/api/requests/export"} {
+		w := historyV2Request(h, path, "dashboard")
+		var page struct {
+			Items []history.Record
+			Total int
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
+			len(page.Items) != 5 || page.Total != 5 {
+			t.Errorf("%s: status %d, count %d/%d, want 5, err %v", path, w.Code, len(page.Items), page.Total, err)
+		}
+	}
+	w := historyV2Request(h, "/api/requests/stats?model=fixture&account_id=a", "dashboard")
+	var stats struct {
+		Totals                 map[string]any
+		Models, Accounts, Keys map[string]map[string]any
+		Series                 []map[string]any
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil || w.Code != 200 {
+		t.Fatalf("stats: status %d, err %v", w.Code, err)
+	}
+	check := func(group map[string]any) {
+		t.Helper()
+		if group["requests"] != 2.0 || group["success"] != 1.0 || group["success_rate"] != 50.0 ||
+			group["errors"] != 1.0 || group["attempts"] != 0.0 || group["first_byte_p50_ms"] != nil ||
+			group["total_tokens"] != 0.0 {
+			t.Errorf("pending receipt counted in final metrics: %v", group)
+		}
+	}
+	check(stats.Totals)
+	check(stats.Models["fixture"])
+	check(stats.Accounts["a"])
+	check(stats.Keys["k"])
+	check(stats.Models["fixture"]["accounts"].([]any)[0].(map[string]any))
+	for _, bucket := range stats.Series {
+		if bucket["requests"] != 0.0 {
+			check(bucket)
+		}
+	}
+}

@@ -221,11 +221,11 @@ async function exportRows() {
 }
 async function clear() {
   const session = getTokenGeneration()
-  if (!(await confirm('清空全部已完成请求历史和对应统计？执行中的调用会保留。此操作无法恢复。'))) return
+  if (!(await confirm('清空全部请求历史和对应统计？这会删除筛选范围外和等待交付的记录，保留执行中的调用。此操作无法恢复。'))) return
   if (session !== getTokenGeneration()) return
   try {
     const cleared = await systemStore.clearRequestHistory()
-    if (cleared && session === getTokenGeneration()) toast.success('已清空已完成请求历史')
+    if (cleared && session === getTokenGeneration()) toast.success('已清空请求历史')
   } catch (err) {
     if (session === getTokenGeneration()) toast.error(errorMessage(err, '清空失败'))
   }
@@ -413,7 +413,7 @@ usePageRefresh(refresh)
                 <Trash2
                   aria-hidden="true"
                   class="size-3.5"
-                />清空已完成记录
+                />清空请求历史
               </Button>
             </div>
           </details>

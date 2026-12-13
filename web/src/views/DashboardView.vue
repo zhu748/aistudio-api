@@ -158,7 +158,7 @@ watch(
       v-if="stats && !stats.history_enabled"
       class="rounded-xl bg-amber-50 p-3 text-sm text-amber-800"
     >
-      请求历史采集已关闭，当前仅展示已保留记录。
+      请求历史采集已关闭，无法读取已保存的记录或生成调用统计。
     </p>
     <template v-if="stats">
       <dl class="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
@@ -254,7 +254,7 @@ watch(
         />
       </div>
       <p class="text-xs leading-relaxed text-slate-500">
-        统计来自保留期内的请求记录（最多 {{ stats.history_days || 14 }} 天）。清空历史也会清除相应统计。
+        统计来自保留期内已有最终结果的请求（最多 {{ stats.history_days || 14 }} 天）。等待交付的调用及其用量暂不计入统计，点击查看记录时仍可看到这些调用。清空历史也会清除相应统计。
       </p>
     </template>
     <details class="surface-card group p-5">

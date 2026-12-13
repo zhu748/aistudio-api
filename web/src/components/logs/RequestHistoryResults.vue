@@ -24,7 +24,7 @@ function shortId(id: string) {
       id="finished-requests-title"
       class="text-sm font-semibold"
     >
-      已完成请求
+      历史请求
     </h2>
     <p
       class="mt-1 text-xs text-slate-600"
@@ -32,7 +32,7 @@ function shortId(id: string) {
     >
       {{ showingSnapshot
         ? (loading ? '已显示上次记录，正在更新…' : '当前显示上次读取的记录')
-        : '查看每次调用的模型、结果、耗时和详情。' }}
+        : '等待交付的记录也会显示在这里，暂不计入看板统计。' }}
     </p>
   </div>
   <div
@@ -40,7 +40,7 @@ function shortId(id: string) {
     class="relative hidden overflow-x-auto xl:block"
     tabindex="0"
     role="region"
-    aria-label="已完成请求列表"
+    aria-label="历史请求列表"
   >
     <table class="w-full text-sm text-left whitespace-nowrap">
       <thead class="border-y border-slate-100 bg-slate-50/90 text-xs text-slate-600">
@@ -199,7 +199,7 @@ function shortId(id: string) {
       />
     </div>
     <p class="text-sm font-semibold text-slate-800">
-      {{ loading ? '正在加载请求记录…' : !sameFilters ? '尚未取得当前筛选的请求记录' : '当前筛选条件下暂无已完成请求' }}
+      {{ loading ? '正在加载请求记录…' : !sameFilters ? '尚未取得当前筛选的请求记录' : '当前筛选条件下暂无历史请求' }}
     </p>
     <p
       v-if="!loading && sameFilters"

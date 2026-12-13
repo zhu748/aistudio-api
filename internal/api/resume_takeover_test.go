@@ -223,6 +223,28 @@ func TestAttachedResumeWriterNeedsTerminalDataForDelivery(t *testing.T) {
 	}
 }
 
+func TestResumeWriteStopsBeforeChildCancellation(t *testing.T) {
+	// Model the interval after net/http signals a disconnect but before
+	// the derived attachment context has been canceled.
+	clientDone := make(chan struct{})
+	attachment := &resumeAttachment{Context: t.Context(), clientDone: clientDone}
+	writes := 0
+	send := func() error { writes++; return nil }
+	if err := attachment.write(time.Time{}, send); err != nil {
+		t.Fatal(err)
+	}
+	close(clientDone)
+	if err := attachment.write(time.Time{}, send); !errors.Is(err, context.Canceled) {
+		t.Fatalf("write after disconnect: %v", err)
+	}
+	if err := attachment.flush(time.Time{}, send); !errors.Is(err, context.Canceled) {
+		t.Fatalf("flush after disconnect: %v", err)
+	}
+	if writes != 1 {
+		t.Fatalf("started %d writes, want only the one before disconnect", writes)
+	}
+}
+
 type stalledResumeWriter struct {
 	*httptest.ResponseRecorder
 	started chan struct{}
@@ -297,7 +319,7 @@ func TestResumeTakeoverInterruptsStalledOriginalWrite(t *testing.T) {
 }
 
 func TestResumeReceiptPersistsPhysicalDeliveryAndExpiry(t *testing.T) {
-	srv, _ := newTestServer(t, "")
+	srv, _ := newTestServer(t, "dashboard")
 	t.Cleanup(srv.StartShutdown)
 	srv.Settings.MaxConcurrentRequests = 1
 	for _, tt := range []struct {
@@ -308,6 +330,18 @@ func TestResumeReceiptPersistsPhysicalDeliveryAndExpiry(t *testing.T) {
 		{"expiry", "31000000-0000-4000-8000-000000000007", "expired", "cancelled", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			readTotals := func() (int, int) {
+				t.Helper()
+				w := historyV2Request(srv.Handler(), "/api/requests/stats", "dashboard")
+				var stats struct {
+					Totals struct{ Requests, Success int }
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil || w.Code != http.StatusOK {
+					t.Fatalf("stats: %d, %v", w.Code, err)
+				}
+				return stats.Totals.Requests, stats.Totals.Success
+			}
+			before, successes := readTotals()
 			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			app := srv.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				close(started)
@@ -349,6 +383,9 @@ func TestResumeReceiptPersistsPhysicalDeliveryAndExpiry(t *testing.T) {
 			if len(rec.Events) == 0 || !strings.Contains(rec.Events[len(rec.Events)-1].Message, "HTTP 未发送") {
 				t.Fatalf("timeline hid the detached result: %+v", rec.Events)
 			}
+			if n, ok := readTotals(); n != before || ok != successes {
+				t.Errorf("pending receipt changed counts: %d/%d -> %d/%d", successes, before, ok, n)
+			}
 			if tt.wantStatus != 0 {
 				get := httptest.NewRequest(http.MethodGet, "/v1/request-resume", nil)
 				get.Header = post.Header.Clone()
@@ -379,6 +416,15 @@ func TestResumeReceiptPersistsPhysicalDeliveryAndExpiry(t *testing.T) {
 			if rec.DeliveryState != tt.wantState || rec.Result != tt.wantResult || rec.ProducerResult != "success" ||
 				rec.StatusCode != tt.wantStatus || (rec.FirstByteMs != nil) != (tt.wantStatus != 0) {
 				t.Fatalf("incorrect persisted receipt: %+v", rec)
+			}
+			// The expiry worker can commit the row just before it invalidates
+			// the cached dashboard. Check the counts after the worker returns.
+			srv.resumes.receipts.Wait()
+			if tt.wantResult == "success" {
+				successes++
+			}
+			if n, ok := readTotals(); n != before+1 || ok != successes {
+				t.Errorf("final receipt: %d/%d, want %d/%d", ok, n, successes, before+1)
 			}
 		})
 	}
@@ -504,10 +550,11 @@ func TestShutdownReleasesLongLivedRequests(t *testing.T) {
 	srv, _ := newTestServer(t, "admin-fixture")
 	t.Cleanup(srv.StartShutdown)
 	const key = "31000000-0000-4000-8000-000000000003"
+	flushed := make(chan error, 1)
 	handler := srv.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: partial\n\n"))
-		_ = http.NewResponseController(w).Flush()
+		flushed <- http.NewResponseController(w).Flush()
 		<-r.Context().Done()
 	}))
 	post := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gemini-fixture","stream":true}`))
@@ -533,6 +580,16 @@ func TestShutdownReleasesLongLivedRequests(t *testing.T) {
 	}
 	response, producerDone := start(handler, post)
 	_, logDone := start(srv.Handler(), logs)
+	// The underlying writer notifies start before the resumable writer
+	// has recorded the successful flush. Cancel only after it returns.
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("producer flush did not finish")
+	}
 	srv.StartShutdown()
 	for _, done := range []<-chan struct{}{producerDone, logDone} {
 		select {

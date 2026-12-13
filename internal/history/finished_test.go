@@ -131,3 +131,27 @@ func TestHistorySummariesExposeDeliveryState(t *testing.T) {
 	rec.DeliveryState = "delivered"
 	check("delivered")
 }
+
+func TestDashboardCountsExpiredReceiptAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.sqlite3")
+	s := New(path, true, 7, 1000)
+	t.Cleanup(s.Close)
+	now := float64(time.Now().Unix() - 1)
+	s.Finish(Record{RequestID: "pending", StartedAt: now, Result: "success",
+		ProducerResult: "success", DeliveryState: "awaiting_delivery"})
+	check := func(want int) {
+		t.Helper()
+		stats, err := s.DashboardMetrics(0, 0, 24, "", "")
+		if err != nil || stats["totals"].(map[string]any)["requests"] != want {
+			t.Fatalf("final metrics: %v, %v", stats, err)
+		}
+	}
+	check(0)
+	s.Close()
+	s = New(path, true, 7, 1000)
+	t.Cleanup(s.Close)
+	check(1)
+	if r, ok := s.Get("pending"); !ok || r.DeliveryState != "expired" || r.Result != "cancelled" {
+		t.Fatalf("missing expiry on restart: %+v", r)
+	}
+}

@@ -122,6 +122,7 @@ func rejectResume(ctx context.Context) {
 
 type resumeAttachment struct {
 	context.Context
+	clientDone <-chan struct{}
 	cancel     context.CancelFunc
 	controller *http.ResponseController
 	mu         sync.Mutex
@@ -144,6 +145,15 @@ func (a *resumeAttachment) write(deadline time.Time, send func() error) error {
 	if err := a.Err(); err != nil {
 		a.mu.Unlock()
 		return err
+	}
+	// The HTTP request can be canceled before cancellation propagates to
+	// our child context. Don't start another write (or a terminal flush)
+	// on that connection in the gap. In-flight writes keep their semantics.
+	select {
+	case <-a.clientDone:
+		a.mu.Unlock()
+		return context.Canceled
+	default:
 	}
 	if a.controller != nil && deadline != a.deadline {
 		_ = a.controller.SetWriteDeadline(deadline)
@@ -1058,7 +1068,9 @@ func waitRunCond(ctx context.Context, run *resumeRun, shouldWait func() bool) bo
 // serveResume writes the requested record suffix then follows the live run.
 func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resumeRun, after int, replace bool) {
 	ctx, cancel := context.WithCancel(r.Context())
-	attachment := &resumeAttachment{Context: ctx, cancel: cancel, controller: http.NewResponseController(w)}
+	attachment := &resumeAttachment{
+		Context: ctx, cancel: cancel, clientDone: r.Context().Done(), controller: http.NewResponseController(w),
+	}
 	defer cancel()
 
 	run.mu.Lock()
@@ -1357,7 +1369,9 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 		prodCtx, prodCancel = context.WithCancel(baseCtx)
 	}
 	attachedCtx, detach := context.WithCancel(clientCtx)
-	attachment := &resumeAttachment{Context: attachedCtx, cancel: detach, controller: http.NewResponseController(w)}
+	attachment := &resumeAttachment{
+		Context: attachedCtx, cancel: detach, clientDone: clientCtx.Done(), controller: http.NewResponseController(w),
+	}
 	reg := s.resumes
 	owner := reg.ownerMAC(credential)
 	runKey := reg.runMAC(key)
