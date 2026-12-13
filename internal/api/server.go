@@ -339,7 +339,8 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "正在验证启动状态，请稍后重试。"})
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/") {
+		modelAPI := strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/")
+		if modelAPI {
 			w.Header().Add("Vary", "Origin")
 			s.corsHeaders(w, r)
 			if r.Method == http.MethodOptions {
@@ -599,7 +600,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}()
 		} else {
 			defer func() {
-				logging.WithContext("INFO", "requests", requestID, "", "", "%s %s %s", r.Method, r.URL.Path, time.Since(start))
+				logging.HTTPRequest("INFO", "requests", requestID, modelAPI, "%s %s %s", r.Method, r.URL.Path, time.Since(start))
 			}()
 		}
 
@@ -609,7 +610,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					panic(rec)
 				}
 				panicked = true
-				logging.WithContext("ERROR", "server", requestID, "", "", "panic serving %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+				logging.HTTPRequest("ERROR", "server", requestID, modelAPI, "panic serving %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
 				if tracker != nil {
 					tracker.SetError("internal server error")
 				}

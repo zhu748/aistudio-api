@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -224,6 +225,11 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if err := sw.event("snapshot", snapshot); err != nil {
 		return
 	}
+	// Coalesce only entries already returned by this poll. Control frames
+	// still flush immediately, and each log keeps its own EventSource event.
+	batch := logBatch{stream: sw}
+	enc := json.NewEncoder(&batch)
+	enc.SetEscapeHTML(false)
 	lastSeq, lastCleared := cursor.Seq, cursor.ClearedThrough
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -250,13 +256,18 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			lastSeq = cursor.Seq
-			for _, e := range latest {
+			for i := range latest {
 				if !withCursor {
-					e.RingSeq = 0
+					latest[i].RingSeq = 0
 				}
-				if err := sw.event("log", e); err != nil {
+				if err := enc.Encode(&latest[i]); err != nil {
+					// Preserve valid predecessors if a metadata value is not JSON.
+					_ = batch.flush()
 					return
 				}
+			}
+			if err := batch.flush(); err != nil {
+				return
 			}
 		case <-ping.C:
 			_, seq, size, capacity := logging.RingState()
@@ -265,4 +276,44 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// json.Encoder writes one newline-terminated JSON value at a time. Keep
+// whole SSE events together and bypass the batch for oversized metadata.
+type logBatch struct {
+	stream *sseWriter
+	buf    []byte
+}
+
+func (b *logBatch) Write(line []byte) (int, error) {
+	const prefix = "event: log\ndata: "
+	const limit = 4 << 10
+	size := len(prefix) + len(line) + 1
+	if len(b.buf)+size > limit {
+		if err := b.flush(); err != nil {
+			return 0, err
+		}
+		if size > limit {
+			if err := b.stream.writeFrame(unknownSSEFrame, []byte(prefix), line, []byte("\n")); err != nil {
+				return 0, err
+			}
+			return len(line), nil
+		}
+	}
+	if b.buf == nil {
+		b.buf = make([]byte, 0, limit)
+	}
+	b.buf = append(b.buf, prefix...)
+	b.buf = append(b.buf, line...)
+	b.buf = append(b.buf, '\n')
+	return len(line), nil
+}
+
+func (b *logBatch) flush() error {
+	if len(b.buf) == 0 {
+		return nil
+	}
+	err := b.stream.writeBytes(b.buf)
+	b.buf = b.buf[:0]
+	return err
 }

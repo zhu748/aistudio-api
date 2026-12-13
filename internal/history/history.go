@@ -4,6 +4,7 @@
 package history
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -325,33 +326,40 @@ func safeHeaders(pairs [][2]string) ([][2]string, bool) {
 
 // Keep unknown legacy fields (including exact JSON numbers) when protecting
 // archived headers. Rows with no captured headers retain their original bytes.
-func exportRecord(payload string) (string, bool) {
+func exportRecord(payload string, buf *bytes.Buffer) bool {
 	var meta struct {
 		ClientHeaders json.RawMessage `json:"client_headers"`
 	}
-	raw := []byte(payload)
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.ClientHeaders == nil && strings.TrimSpace(payload) == "null" {
-		return "", false
+	buf.Reset()
+	buf.WriteString(payload)
+	if err := json.Unmarshal(buf.Bytes(), &meta); err != nil || meta.ClientHeaders == nil && strings.TrimSpace(payload) == "null" {
+		return false
 	}
 	if meta.ClientHeaders == nil {
-		return payload, true
+		return true
 	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return "", false
+	if err := json.Unmarshal(buf.Bytes(), &fields); err != nil {
+		return false
 	}
 	for key, value := range fields {
 		if strings.EqualFold(key, "client_headers") {
 			var headers [][2]string
 			if err := json.Unmarshal(value, &headers); err != nil {
-				return "", false
+				return false
 			}
 			safe, _ := safeHeaders(headers)
 			fields[key], _ = json.Marshal(safe)
 		}
 	}
-	encoded, err := json.Marshal(fields)
-	return string(encoded), err == nil
+	// RawMessage owns a copy of each field. Reuse the input space for
+	// the protected record, omitting the encoder's trailing newline.
+	buf.Reset()
+	if err := json.NewEncoder(buf).Encode(fields); err != nil {
+		return false
+	}
+	buf.Truncate(buf.Len() - 1)
+	return true
 }
 
 func (s *Store) payload(r Record) string {
@@ -601,23 +609,23 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		}
 		defer rows.Close()
 		tailSize := len(exportSuffix(itemsOnly, result)) // false occupies the most bytes
+		var payload sql.NullString
+		var record bytes.Buffer
 		for rows.Next() {
-			var payload sql.NullString
 			if err := rows.Scan(&payload); err != nil {
 				return result, err
 			}
 			if !payload.Valid {
 				break
 			}
-			record, ok := exportRecord(payload.String)
-			if !ok {
+			if !exportRecord(payload.String, &record) {
 				continue
 			}
 			separatorSize := 0
 			if result.Count > 0 {
 				separatorSize = 1
 			}
-			if used+len(record)+tailSize+separatorSize > maxBytes {
+			if used+record.Len()+tailSize+separatorSize > maxBytes {
 				break
 			}
 			if result.Count > 0 {
@@ -626,7 +634,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 				}
 				used++
 			}
-			n, err := io.WriteString(dst, record)
+			n, err := dst.Write(record.Bytes())
 			if err != nil {
 				return result, err
 			}

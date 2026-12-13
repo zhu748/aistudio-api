@@ -198,9 +198,9 @@ func (l *Logger) snapshotSinceLocked(afterSeq int64) []Entry {
 	return l.snapshotFromLocked(int(max(afterSeq, oldest-1) - (oldest - 1)))
 }
 
-func emit(level, name, requestID, model, accountID, stage string, sigMeta map[string]any, message string, args ...any) {
-	normLevel := normalizeLevel(level)
-	if levelRank[normLevel] < int(std.minRank.Load()) {
+func emit(e Entry, message string, args ...any) {
+	e.Level = normalizeLevel(e.Level)
+	if levelRank[e.Level] < int(std.minRank.Load()) {
 		return
 	}
 	if len(args) > 0 {
@@ -208,24 +208,14 @@ func emit(level, name, requestID, model, accountID, stage string, sigMeta map[st
 	}
 	message = RedactText(message)
 	now := time.Now()
-	ts := now.Format("2006-01-02 15:04:05")
-	cat := classifyCategory(name, requestID, model, sigMeta)
-	if name == "" {
-		name = cat
+	e.TS = now.Format("2006-01-02 15:04:05")
+	e.Time = e.TS
+	e.TSMs = now.UnixMilli()
+	if e.Category == "" {
+		e.Category = classifyCategory(e.Name, e.RequestID, e.Model, e.SigMeta)
 	}
-	e := Entry{
-		Time:      ts,
-		TS:        ts,
-		TSMs:      now.UnixMilli(),
-		Level:     normLevel,
-		Name:      name,
-		Category:  cat,
-		Message:   message,
-		RequestID: requestID,
-		Model:     model,
-		AccountID: accountID,
-		Stage:     stage,
-		SigMeta:   sigMeta,
+	if e.Name == "" {
+		e.Name = e.Category
 	}
 	ringEntry := e
 	ringEntry.Message = TextPrefix(message, 2048)
@@ -243,7 +233,7 @@ func emit(level, name, requestID, model, accountID, stage string, sigMeta map[st
 	std.writeFileLog(e)
 	std.appendArchive(e)
 
-	if normLevel == "ERROR" || normLevel == "CRITICAL" || normLevel == "WARNING" {
+	if e.Level == "ERROR" || e.Level == "CRITICAL" || e.Level == "WARNING" {
 		fmt.Fprintf(os.Stderr, "%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
 	} else {
 		fmt.Fprintf(os.Stdout, "%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
@@ -252,7 +242,7 @@ func emit(level, name, requestID, model, accountID, stage string, sigMeta map[st
 
 // Critical logs at CRITICAL level.
 func Critical(name, format string, args ...any) {
-	emit("CRITICAL", name, "", "", "", "", nil, format, args...)
+	Log("CRITICAL", name, format, args...)
 }
 
 func (l *Logger) writeFileLog(e Entry) {
@@ -664,7 +654,7 @@ func paginateEntries(entries []Entry, page, pageSize int) []Entry {
 
 // Log writes a record.
 func Log(level, name, message string, args ...any) {
-	emit(level, name, "", "", "", "", nil, message, args...)
+	emit(Entry{Level: level, Name: name}, message, args...)
 }
 
 // Debug logs at debug level.
@@ -679,14 +669,27 @@ func Warning(name, message string, args ...any) { Log("WARNING", name, message, 
 // Error logs at error level.
 func Error(name, message string, args ...any) { Log("ERROR", name, message, args...) }
 
+// HTTPRequest keeps the correlation ID for all routes, including console
+// requests and health checks where an ID does not imply a model call.
+func HTTPRequest(level, name, requestID string, modelAPI bool, message string, args ...any) {
+	category := "system"
+	if modelAPI {
+		category = "model"
+	}
+	emit(Entry{Level: level, Name: name, RequestID: requestID, Category: category}, message, args...)
+}
+
 // WithContext logs with request metadata.
 func WithContext(level, name, requestID, model, accountID, message string, args ...any) {
-	emit(level, name, requestID, model, accountID, "", nil, message, args...)
+	WithMeta(level, name, requestID, model, accountID, "", nil, message, args...)
 }
 
 // WithMeta logs with request metadata, stage, and optional thought_signature metadata.
 func WithMeta(level, name, requestID, model, accountID, stage string, sigMeta map[string]any, message string, args ...any) {
-	emit(level, name, requestID, model, accountID, stage, sigMeta, message, args...)
+	emit(Entry{
+		Level: level, Name: name, RequestID: requestID, Model: model,
+		AccountID: accountID, Stage: stage, SigMeta: sigMeta,
+	}, message, args...)
 }
 
 type entryFilter struct {

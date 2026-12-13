@@ -27,14 +27,30 @@ type metricsGroup struct {
 	cachedTokens  int
 	results       map[string]int
 	finishReasons map[string]int
-	latency       []float64
-	firstByte     []float64
+	latency       metricSamples
+	firstByte     metricSamples
 	parts         []*metricsGroup
 	lastUsed      float64
 }
 
 func newMetricsGroup() *metricsGroup {
 	return &metricsGroup{results: map[string]int{}, finishReasons: map[string]int{}}
+}
+
+// Keep full blocks instead of copying every prior sample as a window grows.
+// Only one contiguous workspace is needed to sort each exact distribution.
+type metricSamples [][]float64
+
+func (s metricSamples) append(value float64) metricSamples {
+	n := len(s)
+	if n == 0 || len(s[n-1]) == cap(s[n-1]) {
+		// Start with two samples, then double total capacity up to 8 KiB blocks.
+		size := 1 << min(max(n, 1), 10)
+		s = append(s, make([]float64, 0, size))
+		n++
+	}
+	s[n-1] = append(s[n-1], value)
+	return s
 }
 
 type metricsRow struct {
@@ -101,32 +117,26 @@ func sortedPercentile(values []float64, fraction float64) any {
 	return roundMetric(value)
 }
 
-func (g *metricsGroup) export() map[string]any {
-	return g.exportWithScratch(nil)
-}
-
 // The model/account pairs partition each model, each account and the total.
 // Sort their actual samples (not their percentiles) in a shared workspace.
 // Only scalar results escape; latency and first byte can reuse the same space.
-func (g *metricsGroup) exportWithScratch(scratch []float64) map[string]any {
-	percentiles := func(values func(*metricsGroup) []float64) (any, any) {
-		var samples []float64
-		switch len(g.parts) {
-		case 0:
-			samples = values(g)
-		case 1:
-			samples = values(g.parts[0])
-		default:
-			samples = scratch[:0]
-			for _, part := range g.parts {
-				samples = append(samples, values(part)...)
+func (g *metricsGroup) export(scratch []float64) map[string]any {
+	percentiles := func(values func(*metricsGroup) metricSamples) (any, any) {
+		samples := scratch[:0]
+		parts := g.parts
+		if len(parts) == 0 {
+			parts = []*metricsGroup{g}
+		}
+		for _, part := range parts {
+			for _, block := range values(part) {
+				samples = append(samples, block...)
 			}
 		}
 		sort.Float64s(samples)
 		return sortedPercentile(samples, 0.5), sortedPercentile(samples, 0.95)
 	}
-	p50, p95 := percentiles(func(part *metricsGroup) []float64 { return part.latency })
-	first50, first95 := percentiles(func(part *metricsGroup) []float64 { return part.firstByte })
+	p50, p95 := percentiles(func(part *metricsGroup) metricSamples { return part.latency })
+	first50, first95 := percentiles(func(part *metricsGroup) metricSamples { return part.firstByte })
 	var successRate, retryRate any
 	if g.requests > 0 {
 		successRate = roundMetric(float64(g.success) / float64(g.requests) * 100)
@@ -202,10 +212,10 @@ func (g *metricsGroup) add(sample metricsSample) {
 	g.cachedTokens += sample.cached
 	if len(g.parts) == 0 {
 		if sample.hasElapsed {
-			g.latency = append(g.latency, sample.elapsed)
+			g.latency = g.latency.append(sample.elapsed)
 		}
 		if sample.hasFirstByte {
-			g.firstByte = append(g.firstByte, sample.firstByte)
+			g.firstByte = g.firstByte.append(sample.firstByte)
 		}
 	}
 	if sample.startedAt > g.lastUsed {
@@ -292,6 +302,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	// Scan overwrites all fields, including NULL scalars. Reuse the destinations
 	// instead of allocating a new escaping row for every SQLite result.
 	var row metricsRow
+	var latency, firstByte int
 	var accountName any
 	for rows.Next() {
 		if err := rows.Scan(&row.model, &row.accountID, &row.keyID, &row.result, &row.startedAt,
@@ -334,6 +345,12 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		}
 		groups := [...]*metricsGroup{totals, modelGroup, accountGroup, groupAt(keys, keyKey), groupAt(series, bucket), pair}
 		sample := row.sample()
+		if sample.hasElapsed {
+			latency++
+		}
+		if sample.hasFirstByte {
+			firstByte++
+		}
 		for _, g := range groups {
 			g.add(sample)
 		}
@@ -360,14 +377,20 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		}
 		return account
 	}
-	var scratch []float64
-	if len(totals.parts) > 1 {
-		var latency, firstByte int
-		for _, part := range totals.parts {
-			latency += len(part.latency)
-			firstByte += len(part.firstByte)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	scratch := make([]float64, 0, max(latency, firstByte))
+	totalsOut := totals.export(scratch)
+	export := func(g *metricsGroup) map[string]any {
+		// Each group is a subset of this window. If the counts agree, the
+		// samples are identical: don't copy and sort the whole window again.
+		if g.requests != totals.requests {
+			return g.export(scratch)
 		}
-		scratch = make([]float64, max(latency, firstByte))
+		entry := maps.Clone(totalsOut)
+		entry["results"], entry["finish_reasons"] = g.results, g.finishReasons
+		return entry
 	}
 	modelsOut := map[string]any{}
 	for key, value := range models {
@@ -376,12 +399,12 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			entry := modelAccounts[key][account].export()
+			entry := export(modelAccounts[key][account])
 			entry["account_id"] = account
 			entry["name"] = nameFor(account)
 			accountsOut = append(accountsOut, entry)
 		}
-		entry := value.exportWithScratch(scratch)
+		entry := export(value)
 		entry["accounts"] = accountsOut
 		modelsOut[key] = entry
 	}
@@ -390,7 +413,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entry := value.exportWithScratch(scratch)
+		entry := export(value)
 		entry["name"] = nameFor(key)
 		accountsOut2[key] = entry
 	}
@@ -399,21 +422,17 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		keysOut[key] = value.export()
+		keysOut[key] = export(value)
 	}
 	seriesList := make([]any, 0, len(series))
 	for _, bucket := range sortedBuckets(series) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entry := series[bucket].export()
+		entry := export(series[bucket])
 		entry["timestamp"] = bucket
 		seriesList = append(seriesList, entry)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	totalsOut := totals.exportWithScratch(scratch)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -453,7 +472,7 @@ func sortedBuckets(m map[int64]*metricsGroup) []int64 {
 
 func emptyMetrics(since, until float64) map[string]any {
 	return map[string]any{
-		"totals": newMetricsGroup().export(), "models": map[string]any{},
+		"totals": newMetricsGroup().export(nil), "models": map[string]any{},
 		"accounts": map[string]any{}, "keys": map[string]any{}, "series": []any{},
 		"since": since, "until": until, "interval_seconds": 3600,
 		"history_days": 0, "history_enabled": false, "active": 0,
