@@ -2,21 +2,23 @@ import { afterEach, expect, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick } from 'vue'
+import { matchedRouteKey } from 'vue-router'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { systemApi } from '../src/api/system.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
 
-// Compile the settings view and key manager; stub unrelated cards and dialogs.
+// Compile the settings view, key manager and editor; stub unrelated cards and dialogs.
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
-    (importer.endsWith('/SettingsView.vue') && !path.endsWith('/ApiKeyManagerCard.vue')) || importer.endsWith('/ApiKeyManagerCard.vue')
+    (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
+    /\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
     exports: { default: { render: () => h('section', { 'data-card': path.split('/').at(-1) }) } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -34,6 +36,7 @@ class Host {
   constructor(readonly tag: string, private focused: (el: Host) => void) {}
   top = 0
   getBoundingClientRect() { return { top: this.top } }
+  addEventListener() {} // v-model on the visual editor's search box
   scrollIntoView() { this.top = 0 }
   focus() {
     this.focused(this)
@@ -100,6 +103,7 @@ async function mount() {
   restore = () => read.mockRestore()
   const app = renderer.createApp(Page)
   app.use(createPinia())
+  app.provide(matchedRouteKey, { value: { leaveGuards: new Set() } })
   app.mount(root)
   unmount = () => app.unmount()
   await Promise.resolve()
@@ -115,6 +119,42 @@ async function mount() {
     expect(prevented).toBeTrue()
   }
   return { root, tab, panel, findCard, keydown, read, focus: () => currentFocus }
+}
+
+for (const target of ['profile', 'override', 'defaults']) {
+  test(`a pending ${target} confirmation cannot mutate a document replaced by a sibling save`, async () => {
+    const { tab, findCard, root, read } = await mount()
+    const doc = (name: string) => ({
+      port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_revision: name,
+      yaml_content: `model_defaults: {profiles: [{name: ${name}}], models: {demo: {label: ${name}}}}\n`,
+    })
+    tab('transport').fire('onClick')
+    tab('thinking').fire('onClick')
+    tab('models').fire('onClick')
+    await nextTick()
+    const [first, next] = ['previous', 'replacement'].map(doc)
+    read.mockResolvedValueOnce(first).mockResolvedValueOnce(next)
+    await findCard('KeepaliveCard')!.fire('onSaved')
+    await nextTick()
+    const remove = () => target === 'profile' ? findCard('ProfileCard')!.fire('onDelete')
+      : target === 'override' ? findCard('ModelOverrideCard')!.fire('onDelete', 'demo')
+        : root.find(n => n.props.title === '重置模型分组为官方推荐规则')!.fire('onClick')
+    const dialog = useConfirm()
+    const pending = remove()
+    expect(dialog.isOpen.value).toBe(true)
+    await findCard(target === 'profile' ? 'ReconnectCard' : 'ThinkingLevelsCard')!.fire('onSaved')
+    await nextTick()
+    dialog.handleConfirm()
+    await pending; await nextTick()
+    expect(findCard('ProfileCard')!.props.profile).toEqual({ name: 'replacement' })
+    expect(findCard('ModelOverrideCard')!.props.models).toEqual({ demo: { label: 'replacement' } })
+    expect(read).toHaveBeenCalledTimes(3)
+    const current = remove()
+    dialog.handleConfirm()
+    await current; await nextTick()
+    if (target === 'profile') expect(findCard('ProfileCard')).toBeUndefined()
+    else expect(findCard('ModelOverrideCard')!.props.models).toEqual({})
+  })
 }
 
 test('manually activated tabs move focus without mounting; focus returns to selected tab stop on exit', async () => {

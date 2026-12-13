@@ -8,7 +8,6 @@ import {
   MEDIA_RESOLUTION_OPTIONS,
   thinkingLevelForSelect,
 } from './schema.ts'
-import { useConfirm } from '@/composables/useConfirm.ts'
 import ConfigSwitch from './ConfigSwitch.vue'
 import ConfigSelect from './ConfigSelect.vue'
 import ConfigInput from './ConfigInput.vue'
@@ -35,7 +34,6 @@ const emit = defineEmits<{
   delete: []
 }>()
 
-const { confirm } = useConfirm()
 const expanded = ref(props.index === 0)
 
 watch(
@@ -46,18 +44,6 @@ watch(
     }
   },
 )
-
-async function handleDelete() {
-  const ok = await confirm({
-    title: '删除模型规则组',
-    message: `确定要删除规则组「${props.profile.name || 'unnamed'}」吗？`,
-    confirmText: '确认删除',
-    variant: 'danger',
-  })
-  if (ok) {
-    emit('delete')
-  }
-}
 
 function updateField<K extends keyof ModelProfileItem>(key: K, val: ModelProfileItem[K]) {
   const next = { ...props.profile, [key]: val }
@@ -167,7 +153,7 @@ function toggleLockedSlot(slot: number, on: boolean) {
           type="button"
           class="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
           title="删除该规则预设"
-          @click="handleDelete"
+          @click="emit('delete')"
         >
           <Trash2 class="w-3.5 h-3.5" />
         </button>

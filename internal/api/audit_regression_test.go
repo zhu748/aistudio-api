@@ -455,7 +455,8 @@ func TestUsageFrameAfterFinishDoesNotProduceAnError(t *testing.T) {
 	source <- map[string]any{"error": map[string]any{"code": 502, "message": "late cleanup failure"}}
 	close(source)
 	count := 0
-	for frame := range forwardModelFrames(context.Background(), context.Background(), source) {
+	frames, _ := forwardModelFrames(context.Background(), context.Background(), source)
+	for frame := range frames {
 		count++
 		if frame["error"] != nil {
 			t.Fatalf("successful stream acquired an error: %v", frame["error"])
@@ -475,10 +476,12 @@ func TestProducerDeadlinePreservesQueuedStreamOutcome(t *testing.T) {
 		queued    []map[string]any
 		wantCount int
 		wantError int
+		wantStart int
 	}{
-		{"finish and usage", []map[string]any{finish, usage}, 2, 0},
-		{"queued error", []map[string]any{limited}, 1, 429},
-		{"no terminal frame", []map[string]any{usage}, 2, 504},
+		{"finish and usage", []map[string]any{finish, usage}, 2, 0, 0},
+		{"queued error", []map[string]any{limited}, 1, 429, 429},
+		{"no terminal frame", []map[string]any{usage}, 2, 504, 0},
+		{"expired before first", nil, 1, 504, 504},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
@@ -490,11 +493,17 @@ func TestProducerDeadlinePreservesQueuedStreamOutcome(t *testing.T) {
 			// A producer may still be cleaning up when the deadline fires.
 			defer close(source)
 			count, errorCode := 0, 0
-			for frame := range forwardModelFrames(ctx, t.Context(), source) {
+			// The heartbeat may have already committed the stream. A late
+			// first frame must flow even if nobody reads the startup status.
+			frames, ready := forwardModelFrames(ctx, t.Context(), source)
+			for frame := range frames {
 				count++
 				if code, _, _, ok := extractFrameError(frame); ok {
 					errorCode = code
 				}
+			}
+			if first, ok := <-ready; !ok || first.code != tt.wantStart {
+				t.Fatalf("unexpected first-frame status: %+v", first)
 			}
 			if count != tt.wantCount || errorCode != tt.wantError {
 				t.Fatalf("got %d frames and error %d, want %d frames and error %d", count, errorCode, tt.wantCount, tt.wantError)

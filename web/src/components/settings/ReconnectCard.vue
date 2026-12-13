@@ -7,9 +7,13 @@ import { useToastStore } from '@/stores/toast.ts'
 import { useReconnectSettings } from './useReconnectSettings.ts'
 
 const props = defineProps<{ visible: boolean }>()
+const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 const { current, draft, busy, problem, unread, seconds, canSave, reload, save } =
-  useReconnectSettings(() => props.visible, systemApi, () => toast.success('断线宽限期已保存，对新请求生效'))
+  useReconnectSettings(() => props.visible, systemApi, () => {
+    emit('saved')
+    toast.success('断线宽限期已保存，对新请求生效')
+  })
 </script>
 
 <template>

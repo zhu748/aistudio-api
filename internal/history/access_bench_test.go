@@ -36,6 +36,15 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 	if err := tx.Commit(); err != nil {
 		b.Fatal(err)
 	}
+	b.Run("options", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			options, err := store.OptionsContext(b.Context())
+			if err != nil || len(options["models"].([]string)) != 1 {
+				b.Fatalf("unexpected options: %v, %v", options, err)
+			}
+		}
+	})
 	b.Run("metrics", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {

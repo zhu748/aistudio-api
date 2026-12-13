@@ -181,3 +181,27 @@ func TestServerShutdownDrainsProbes(t *testing.T) {
 	s.startProbe(func(context.Context) { t.Error("started a probe after shutdown") })
 	s.probes.Wait()
 }
+
+// A direct, non-resumable JSON response can fit in the server's write
+// buffer. Completing the model call is not proof the flush succeeded.
+func TestDirectUnaryRequiresFinalFlush(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	defer s.StartShutdown()
+	w := failedJSONFlush{httptest.NewRecorder(), make(chan struct{}, 1)}
+	h := s.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
+			requestctx.GetTracker(ctx).SetFinishReason("STOP")
+			return map[string]any{"text": "<ok>&"}, nil
+		}, func(m map[string]any) any { return m })
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer sk-test-key")
+	h.ServeHTTP(w, req)
+	rec, ok := s.History.Get(w.Header().Get("x-request-id"))
+	if !ok || rec.Result != "cancelled" || rec.ProducerResult != "success" || rec.DeliveryState != "broken" {
+		t.Errorf("failed flush: found=%t result=%q producer=%q delivery=%q", ok, rec.Result, rec.ProducerResult, rec.DeliveryState)
+	}
+	if w.Body.String() != "{\"text\":\"<ok>&\"}\n" {
+		t.Errorf("expected exactly one JSON body, got %q", w.Body)
+	}
+}

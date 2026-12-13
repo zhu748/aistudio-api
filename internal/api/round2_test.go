@@ -33,7 +33,8 @@ func TestStreamingPreFirstByteErrorStatus(t *testing.T) {
 	rec := httptest.NewRecorder()
 	var gotStatus int
 	var gotMsg string
-	_, _, _, ok := srv.beginSSEStream(rec, context.Background(), frames, sseCommentHeartbeat, nil, func(status int, message, statusStr string) {
+	_, ready := forwardModelFrames(t.Context(), t.Context(), frames)
+	_, _, ok := srv.beginSSEStream(rec, t.Context(), ready, sseCommentHeartbeat, nil, func(status int, message, statusStr string) {
 		gotStatus = status
 		gotMsg = message
 		srv.writeError(rec, status, message, statusStr)

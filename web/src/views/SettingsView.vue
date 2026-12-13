@@ -210,12 +210,22 @@ usePageRefresh(loadConfig)
             </template>
 
             <template v-else-if="tab.key === 'transport'">
-              <KeepaliveCard :visible="activeTab === 'transport'" />
-              <ReconnectCard :visible="activeTab === 'transport'" />
+              <KeepaliveCard
+                :visible="activeTab === 'transport'"
+                :yaml-revision="config?.yaml_revision"
+                @saved="loadConfig"
+              />
+              <ReconnectCard
+                :visible="activeTab === 'transport'"
+                @saved="loadConfig"
+              />
               <AntiTruncationCard />
             </template>
 
-            <ThinkingLevelsCard v-else-if="tab.key === 'thinking'" />
+            <ThinkingLevelsCard
+              v-else-if="tab.key === 'thinking'"
+              @saved="loadConfig"
+            />
             <ApiKeyManagerCard
               v-else-if="tab.key === 'apikeys'"
               :visible="activeTab === 'apikeys'"

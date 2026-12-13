@@ -14,7 +14,12 @@ function sameDraft(a: Draft, b: Draft) {
   return a.url === b.url && a.interval === b.interval && a.allow_private === b.allow_private
 }
 
-export function useKeepaliveSettings(visible: () => boolean, api: Api, saved: (value: KeepaliveConfig) => void) {
+export function useKeepaliveSettings(
+  visible: () => boolean,
+  api: Api,
+  saved: (value: KeepaliveConfig) => void,
+  sharedRevision: () => string | null | undefined,
+) {
   const current = shallowRef<KeepaliveConfig | null>(null)
   const base = shallowRef<KeepaliveConfig | null>(null)
   const draft = ref<Draft>({ url: '', interval: 60, allow_private: false })
@@ -58,6 +63,19 @@ export function useKeepaliveSettings(visible: () => boolean, api: Api, saved: (v
       void read('observe') // A visit can cancel the first load before it got any values.
     }
   }, { flush: 'sync' })
+  // Keepalive uses the whole document's revision, not a field revision.
+  // Re-read its effective values after a sibling edit; never copy the new
+  // revision into a draft. A page refresh may already have fetched the value.
+  let observedRevision = sharedRevision()
+  watch([visible, sharedRevision], async ([shown, revision]) => {
+    if (!shown || !revision || revision === observedRevision) return
+    const owner = visit
+    if (pendingWrite) await pendingWrite
+    if (pendingRead) await pendingRead
+    if (!active || owner !== visit || sharedRevision() !== revision || readError.value) return
+    if (current.value && current.value.yaml_revision !== revision) await read('observe')
+    if (owner === visit) observedRevision = revision
+  })
   onScopeDispose(() => { active = false })
 
   function receive(next: KeepaliveConfig, intent: Intent) {

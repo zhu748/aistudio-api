@@ -101,3 +101,35 @@ func TestResponsesLateFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestUnaryEncodingFailure(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	defer s.StartShutdown()
+	s.Settings.StreamHeartbeatInterval = .005
+	for _, late := range []bool{false, true} {
+		s.Settings.NonstreamKeepalive = late
+		tracker := requestctx.NewTracker(time.Now())
+		r := httptest.NewRequestWithContext(requestctx.WithTracker(t.Context(), tracker), http.MethodPost, "/v1/responses", nil)
+		w := &flushNotice{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{}, 1)}
+		s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
+			if late {
+				select {
+				case <-w.flushed:
+				case <-time.After(time.Second):
+					return nil, context.DeadlineExceeded
+				}
+			}
+			return map[string]any{"unsupported": make(chan int)}, nil
+		}, func(m map[string]any) any { return m })
+		var got struct {
+			Status string
+			Error  struct{ Message string }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Error.Message == "" || tracker.Outcome().ErrorCode != 500 {
+			t.Fatalf("late=%v body=%q error=%v tracker=%+v", late, w.Body, err, tracker.Outcome())
+		}
+		if (!late && w.Code != 500) || (late && (w.Code != 200 || got.Status != "failed")) {
+			t.Errorf("late=%v: HTTP %d, body=%s", late, w.Code, w.Body)
+		}
+	}
+}

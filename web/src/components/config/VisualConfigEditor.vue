@@ -14,7 +14,7 @@ import { systemApi } from '@/api/system.ts'
 import { ApiError } from '@/api/client.ts'
 import type { ConfigYamlSource } from '@/types/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
-import { useConfirm } from '@/composables/useConfirm.ts'
+import { useConfirm, type ConfirmOptions } from '@/composables/useConfirm.ts'
 import {
   FileCode,
   SlidersHorizontal,
@@ -161,20 +161,47 @@ function updateProfile(index: number, updated: ModelProfileItem) {
   updateModelDefault('profiles', currentProfiles)
 }
 
-function deleteProfile(index: number) {
-  const currentProfiles = [...(parsedConfig.value.model_defaults?.profiles || [])]
-  currentProfiles.splice(index, 1)
-  updateModelDefault('profiles', currentProfiles)
+// Visual edits replace the document. A refresh can reuse a row's index or
+// model key while the confirmation for its previous contents is still open.
+async function confirmVisualChange(options: ConfirmOptions, apply: () => void) {
+  const original = parsedConfig.value
+  if (!await confirm(options)) return
+  if (parsedConfig.value !== original || activeTab.value !== 'visual') {
+    toast.warning('配置已更新，请核对后重新操作')
+    return
+  }
+  apply()
 }
 
-async function handleResetDefaults() {
-  const ok = await confirm({
+function deleteProfile(index: number) {
+  const profiles = parsedConfig.value.model_defaults?.profiles
+  if (!profiles?.[index]) return
+  return confirmVisualChange({
+    title: '删除模型规则组',
+    message: `确定要删除规则组「${profiles[index].name || 'unnamed'}」吗？`,
+    confirmText: '确认删除',
+  }, () => updateModelDefault('profiles', profiles.filter((_, i) => i !== index)))
+}
+
+function deleteModel(key: string) {
+  return confirmVisualChange({
+    title: '删除单模型覆盖规则',
+    message: `确定要删除模型「${key}」的专用覆盖规则吗？`,
+    confirmText: '确认删除',
+  }, () => {
+    const next = { ...allModelOverrides.value }
+    delete next[key]
+    updateModelDefault('models', next)
+  })
+}
+
+function handleResetDefaults() {
+  return confirmVisualChange({
     title: '重置模型默认规则',
     message: '确定要将模型分组规则重置为官方推荐默认预设吗？（您的 API Keys、调度器与配额配置将被完整保留）',
     confirmText: '确认重置',
     variant: 'warning',
-  })
-  if (ok) {
+  }, () => {
     const nextDoc: ParsedConfigYaml = {
       ...parsedConfig.value,
       model_defaults: {
@@ -227,7 +254,7 @@ async function handleResetDefaults() {
     }
     if (!updateForm(nextDoc)) return
     toast.info('已载入推荐默认规则，请点击右上角「保存并热重载」使其生效')
-  }
+  })
 }
 
 async function handleSave() {
@@ -496,6 +523,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
         :models="allModelOverrides"
         :filter-keyword="filterKeyword"
         @update:models="updateModelDefault('models', $event)"
+        @delete="deleteModel"
       />
     </div>
 

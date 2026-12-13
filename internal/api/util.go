@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,14 +70,4 @@ type requestBody struct {
 
 func withRequestBody(r *http.Request, data []byte, onCompatParsed func(map[string]any)) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), requestBodyKey{}, requestBody{data, onCompatParsed}))
-}
-
-func marshalJSONNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }

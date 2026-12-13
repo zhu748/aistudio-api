@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -78,5 +79,39 @@ func TestHTTP2SendDeadlineEndsAfterFlush(t *testing.T) {
 				t.Fatalf("tail=%q err=%v", tail, err)
 			}
 		})
+	}
+}
+
+// The final JSON is small enough to stay buffered until an explicit flush.
+// A slow history write after generation must not consume the send timeout.
+func TestUnarySendDeadlineEndsBeforeCleanup(t *testing.T) {
+	app, _ := newTestServer(t, "")
+	defer app.StartShutdown()
+	app.Settings.StreamSendTimeout = .1
+	h := app.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		app.serveUnary(w, r, func(context.Context) (map[string]any, error) {
+			return map[string]any{"ok": true}, nil
+		}, func(m map[string]any) any { return m })
+		time.Sleep(2 * app.streamSendTimeout())
+	}))
+	srv := httptest.NewUnstartedServer(h)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 3 * time.Second
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer sk-test-key")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if res.ProtoMajor != 2 || res.StatusCode != http.StatusOK || err != nil || string(body) != "{\"ok\":true}\n" {
+		t.Fatalf("%s HTTP %d: %q, %v", res.Proto, res.StatusCode, body, err)
 	}
 }

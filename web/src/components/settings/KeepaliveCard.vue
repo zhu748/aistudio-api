@@ -14,12 +14,15 @@ import {
 } from 'lucide-vue-next'
 import { useKeepaliveSettings } from './useKeepaliveSettings.ts'
 
-const props = defineProps<{ visible: boolean }>()
+const props = defineProps<{ visible: boolean; yamlRevision?: string | null }>()
+const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 const { current, draft, comparing, problem, busy, canSave, canKeep, reload, save } = useKeepaliveSettings(
   () => props.visible, systemApi, ({ url }) => {
+    emit('saved')
     toast.success(url ? '保活配置已保存并生效' : '保活配置已保存（URL 为空，保活任务已停止）')
   },
+  () => props.yamlRevision,
 )
 
 const editingDisabled = computed(() => !current.value || busy.value)

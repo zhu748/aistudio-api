@@ -19,6 +19,7 @@ function mount() {
   const reads: { result: PromiseWithResolvers<KeepaliveConfig>; signal?: AbortSignal }[] = []
   const writes: { result: PromiseWithResolvers<KeepaliveConfig>; payload: UpdateKeepaliveConfigRequest }[] = []
   const visible = ref(true)
+  const sharedRevision = ref(initial.yaml_revision)
   let form!: ReturnType<typeof useKeepaliveSettings>
   const receipts: KeepaliveConfig[] = []
   const app = renderer.createApp({ setup() {
@@ -33,12 +34,53 @@ function mount() {
         writes.push({ result, payload })
         return result.promise
       },
-    }, value => receipts.push(value))
+    }, value => receipts.push(value), () => sharedRevision.value)
     return () => null
   } })
   app.mount({})
-  return { form, visible, reads, writes, receipts, close: () => app.unmount() }
+  return { form, visible, reads, writes, receipts, sharedRevision, close: () => app.unmount() }
 }
+
+test('a sibling save reloads visible effective values once, never rebasing dirty fields', async () => {
+  for (const dirty of [false, true]) {
+    const { form, visible, sharedRevision, reads, writes, close } = mount()
+    try {
+      reads[0]!.result.resolve(initial); await settle()
+      if (dirty) form.draft.value.interval = 72
+      visible.value = false
+      sharedRevision.value = later.yaml_revision
+      await settle(); expect(reads).toHaveLength(1)
+      visible.value = true
+      await settle(); expect(reads).toHaveLength(2)
+      const refresh = refreshCurrentPage()
+      reads[1]!.result.resolve(later)
+      expect(await refresh).toBe(true)
+      expect(form.current.value).toEqual(later)
+      expect(form.draft.value.interval).toBe(dirty ? 72 : 90)
+      expect(form.canSave.value).toBe(!dirty)
+      expect(reads).toHaveLength(2)
+      expect(writes).toHaveLength(0)
+    } finally { close() }
+  }
+})
+
+test('no duplicate read for an acknowledged save or a refresh already getting the same revision', async () => {
+  const { form, sharedRevision, reads, writes, close } = mount()
+  try {
+    reads[0]!.result.resolve(initial); await settle()
+    form.draft.value.interval = 90
+    const save = form.save()
+    writes[0]!.result.resolve(later)
+    await save; sharedRevision.value = later.yaml_revision
+    await settle(); expect(reads).toHaveLength(1)
+    const refresh = refreshCurrentPage()
+    sharedRevision.value = initial.yaml_revision
+    await settle(); expect(reads).toHaveLength(2)
+    reads[1]!.result.resolve(initial); await refresh; await settle()
+    expect(reads).toHaveLength(2)
+    expect(form.draft.value.interval).toBe(60)
+  } finally { close() }
+})
 
 test('visible refresh shares a pending read; hidden refresh performs no reads', async () => {
   const { form, visible, reads, close } = mount()

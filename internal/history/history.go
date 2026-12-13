@@ -900,6 +900,27 @@ func (s *Store) Options() map[string]any {
 	return options
 }
 
+// Both Go and Python use indexed BINARY TEXT columns: nonempty values
+// sort after the empty string. Seek past up to 128 runs, then use a
+// sequential DISTINCT on the tail. The seek limit never truncates results.
+// Keep the constant label outside DISTINCT so SQLite can deduplicate in
+// index order without building a second tree. Only schema constants are used.
+const optionValuesSQL = `SELECT '%[1]s', value FROM (
+	WITH RECURSIVE first_values(value) AS (
+		SELECT min(%[2]s) FROM requests WHERE %[2]s > ''
+		UNION ALL
+		SELECT (SELECT min(%[2]s) FROM requests WHERE %[2]s > first_values.value)
+		FROM first_values WHERE value IS NOT NULL LIMIT 128
+	)
+	SELECT value FROM first_values WHERE value IS NOT NULL
+	UNION ALL
+	SELECT DISTINCT %[2]s FROM requests WHERE %[2]s > (SELECT max(value) FROM first_values)
+)`
+
+var optionsSQL = fmt.Sprintf(optionValuesSQL, "models", "model") + " UNION ALL " +
+	fmt.Sprintf(optionValuesSQL, "keys", "key_id") + " UNION ALL " +
+	fmt.Sprintf(optionValuesSQL, "accounts", "account_id")
+
 // OptionsContext reads all distinct filter values from the same SQL snapshot.
 func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
 	s.mu.RLock()
@@ -912,11 +933,7 @@ func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
 	if err := ctx.Err(); err != nil || db == nil {
 		return out, err
 	}
-	rows, err := db.QueryContext(ctx, `
-		SELECT DISTINCT 'models', model FROM requests WHERE model != ''
-		UNION ALL SELECT DISTINCT 'keys', key_id FROM requests WHERE key_id != ''
-		UNION ALL SELECT DISTINCT 'accounts', account_id FROM requests WHERE account_id != ''
-	`)
+	rows, err := db.QueryContext(ctx, optionsSQL)
 	if err != nil {
 		return out, err
 	}

@@ -13,6 +13,7 @@ import { errorMessage } from '@/utils/errors.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 
+const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 
 /** 下拉框「遵循档案 / 默认」的占位值（空串），与 null 档位区分。 */
@@ -124,6 +125,7 @@ async function handleSave() {
     if (!active) return
     drafts.settle(true)
     applyPayload(res)
+    emit('saved')
     toast.success(`已保存 ${payload.models.length} 个模型的思考强度设置`)
   } catch (err: unknown) {
     if (!active) return

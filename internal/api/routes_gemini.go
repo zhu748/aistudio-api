@@ -584,6 +584,11 @@ func extractFrameError(frame map[string]any) (int, string, string, bool) {
 	return code, msg, statusStr, true
 }
 
+type streamStart struct {
+	code            int
+	message, status string
+}
+
 // beginSSEStream waits up to one heartbeat interval for the first frame so
 // pre-first-byte upstream errors (400/401/403/429/500/503) return their real
 // HTTP status code instead of HTTP 200 OK. If generation takes longer than one
@@ -592,11 +597,11 @@ func extractFrameError(frame map[string]any) (int, string, string, bool) {
 func (s *Server) beginSSEStream(
 	w http.ResponseWriter,
 	ctx context.Context,
-	frames <-chan map[string]any,
+	ready <-chan streamStart,
 	heartbeat string,
 	onWriteFailure func(),
 	writeErr func(status int, message, statusStr string),
-) (*sseWriter, <-chan map[string]any, func(), bool) {
+) (*sseWriter, func(), bool) {
 	interval := s.heartbeatInterval()
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
@@ -618,51 +623,44 @@ func (s *Server) beginSSEStream(
 
 	select {
 	case <-ctx.Done():
-		return nil, nil, nil, false
-	case first, ok := <-frames:
+		return nil, nil, false
+	case first, ok := <-ready:
 		if !ok {
 			writeErr(502, "upstream stream closed without response", "UNAVAILABLE")
-			return nil, nil, nil, false
+			return nil, nil, false
 		}
-		if code, msg, statusStr, isErr := extractFrameError(first); isErr {
-			writeErr(code, msg, statusStr)
-			return nil, nil, nil, false
+		if first.code != 0 {
+			writeErr(first.code, first.message, first.status)
+			return nil, nil, false
 		}
 		sw, stop := commit(false)
-		merged := make(chan map[string]any)
-		go func() {
-			defer close(merged)
-			defer func() {
-				if rec := recover(); rec != nil {
-					logging.Error("server", "panic in SSE frame forwarder: %v\n%s", rec, debug.Stack())
-				}
-			}()
-			select {
-			case merged <- first:
-			case <-ctx.Done():
-				return
-			}
-			for {
-				select {
-				case f, ok := <-frames:
-					if !ok {
-						return
-					}
-					select {
-					case merged <- f:
-					case <-ctx.Done():
-						return
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-		return sw, merged, stop, true
+		return sw, stop, true
 	case <-timer.C:
 		sw, stop := commit(true)
-		return sw, frames, stop, true
+		return sw, stop, true
 	}
+}
+
+// json.Encoder supplies the complete JSON (including the newline) in one
+// Write. Start the send deadline only after encoding, and end it at the
+// final flush, not after request history and other handler cleanup.
+type unaryJSONWriter struct {
+	stream    *sseWriter
+	status    int
+	committed bool
+}
+
+func (out *unaryJSONWriter) Write(data []byte) (int, error) {
+	if !out.committed {
+		w := out.stream.w
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(out.status)
+		out.committed = true
+	}
+	if err := out.stream.writeBytes(data); err != nil {
+		return 0, err
+	}
+	return len(data), nil
 }
 
 // serveUnary writes one JSON response. Whitespace heartbeats can commit the
@@ -675,27 +673,27 @@ func (s *Server) serveUnary(
 ) {
 	sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
 	respond := func(result map[string]any, err error, committed bool) {
-		status := http.StatusOK
-		var body any
-		if err != nil {
-			var message, statusStr string
-			status, message, statusStr = domain.ClassifyPayload(err)
+		out := &unaryJSONWriter{stream: sw, status: http.StatusOK, committed: committed}
+		failure := func(status int, message, statusStr string) any {
+			out.status = status
 			requestctx.GetTracker(r.Context()).SetFailure(status, message)
 			if committed && r.URL.Path == "/v1/responses" {
-				body = application.ResponsesUnaryFailure(r.Context(), status, message)
-			} else {
-				body = modelErrorBody(r, status, message, statusStr)
+				return application.ResponsesUnaryFailure(r.Context(), status, message)
 			}
+			return modelErrorBody(r, status, message, statusStr)
+		}
+		var body any
+		if err != nil {
+			body = failure(domain.ClassifyPayload(err))
 		} else {
 			body = formatOK(result)
 		}
-		if !committed {
-			sw.applyDeadlineLocked()
-			s.writeJSON(w, status, body)
-			return
-		}
-		if data, err := marshalJSONNoEscape(body); err == nil {
-			_ = sw.writeBytes(append(data, '\n'))
+		enc := json.NewEncoder(out)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(body); err != nil && !sw.closed {
+			// Encoding failed before Write. Never append a second body after
+			// a partial write or a failed flush.
+			_ = enc.Encode(failure(http.StatusInternalServerError, "Unable to encode model response", "INTERNAL"))
 		}
 	}
 	if s.Settings == nil || !s.Settings.NonstreamKeepalive {
@@ -762,17 +760,27 @@ func (s *Server) serveUnary(
 
 // forwardModelFrames lets the last error reach a writable downstream when
 // the producer deadline expires, even though the upstream context is done.
-func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]any) <-chan map[string]any {
+func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]any) (<-chan map[string]any, <-chan streamStart) {
 	out := make(chan map[string]any)
+	// Announce just the initial HTTP status without consuming the first
+	// data frame. A heartbeat may have committed the stream already, so
+	// reporting the status must never wait for a reader.
+	ready := make(chan streamStart, 1)
 	go func() {
+		defer close(ready)
 		defer close(out)
 		defer func() {
 			if rec := recover(); rec != nil {
 				logging.Error("server", "panic in forwardModelFrames: %v\n%s", rec, debug.Stack())
 			}
 		}()
-		terminalSent := false
+		started, terminalSent := false, false
 		send := func(frame map[string]any) bool {
+			if !started {
+				code, message, status, _ := extractFrameError(frame)
+				ready <- streamStart{code, message, status}
+				started = true
+			}
 			select {
 			case out <- frame:
 				return true
@@ -800,11 +808,8 @@ func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]
 				}
 				requestctx.GetTracker(ctx).SetFailure(code, message)
 			}
-			if !send(frame) {
-				return false
-			}
 			terminalSent = terminalSent || hasFinishReason(frame)
-			return !terminalError
+			return send(frame) && !terminalError
 		}
 		for {
 			select {
@@ -842,7 +847,7 @@ func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]
 			}
 		}
 	}()
-	return out
+	return out, ready
 }
 
 func hasFinishReason(frame map[string]any) bool {
@@ -873,13 +878,13 @@ func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *a
 	}()
 	delivery, stopDelivery := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer stopDelivery()
-	frames := forwardModelFrames(producer, delivery, original)
+	streamFrames, ready := forwardModelFrames(producer, delivery, original)
 	protocol := protocolFromPath(r.URL.Path)
 	onWriteFailure := func() {
 		cancel()
 		stopDelivery()
 	}
-	sw, streamFrames, stop, ok := s.beginSSEStream(w, delivery, frames, modelHeartbeat(protocol), onWriteFailure, func(status int, message, statusStr string) {
+	sw, stop, ok := s.beginSSEStream(w, delivery, ready, modelHeartbeat(protocol), onWriteFailure, func(status int, message, statusStr string) {
 		s.writeModelError(w, r, status, message, statusStr)
 	})
 	if !ok {

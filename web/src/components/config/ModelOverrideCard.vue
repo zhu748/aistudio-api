@@ -8,7 +8,6 @@ import {
   MEDIA_RESOLUTION_OPTIONS,
   thinkingLevelForSelect,
 } from './schema.ts'
-import { useConfirm } from '@/composables/useConfirm.ts'
 import ConfigSelect from './ConfigSelect.vue'
 import ConfigTagList from './ConfigTagList.vue'
 import ConfigSafetyGrid from './ConfigSafetyGrid.vue'
@@ -27,9 +26,9 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:models': [val: ModelOverrideMap]
+  delete: [key: string]
 }>()
 
-const { confirm } = useConfirm()
 const newModelName = ref('')
 const expandedMap = ref<Record<string, boolean>>({})
 
@@ -61,20 +60,6 @@ function handleAddModel() {
     emit('update:models', next)
   }
   newModelName.value = ''
-}
-
-async function handleDeleteModel(modelKey: string) {
-  const ok = await confirm({
-    title: '删除单模型覆盖规则',
-    message: `确定要删除模型「${modelKey}」的专用覆盖规则吗？`,
-    confirmText: '确认删除',
-    variant: 'danger',
-  })
-  if (ok) {
-    const next: ModelOverrideMap = { ...(props.models || {}) }
-    delete next[modelKey]
-    emit('update:models', next)
-  }
 }
 
 function updateModelField<K extends keyof ModelOverrideItem>(
@@ -214,7 +199,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
             type="button"
             class="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
             title="删除此模型覆盖"
-            @click.stop="handleDeleteModel(String(modelKey))"
+            @click.stop="emit('delete', String(modelKey))"
           >
             <Trash2 class="w-3.5 h-3.5" />
           </button>
