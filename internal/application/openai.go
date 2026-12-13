@@ -523,22 +523,27 @@ func openAIContentParts(ctx context.Context, content any, proxy string) ([]map[s
 }
 
 func inlineDataMarkdown(pm map[string]any) string {
-	inline := pickMap(pm, "inlineData", "inline_data")
-	if inline == nil {
-		return ""
-	}
-	mimeType := pickString(inline, "mimeType", "mime_type")
-	data := pickString(inline, "data")
+	mimeType, data := inlineImageData(pm)
 	if data == "" {
 		return ""
 	}
+	return "![image](data:" + mimeType + ";base64," + data + ")"
+}
+
+func inlineImageData(pm map[string]any) (mimeType, data string) {
+	inline := pickMap(pm, "inlineData", "inline_data")
+	data = pickString(inline, "data")
+	if data == "" {
+		return "", ""
+	}
+	mimeType = pickString(inline, "mimeType", "mime_type")
 	if mimeType == "" {
 		mimeType = "image/png"
 	}
-	if strings.HasPrefix(strings.ToLower(mimeType), "image/") {
-		return "![image](data:" + mimeType + ";base64," + data + ")"
+	if !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		return "", ""
 	}
-	return ""
+	return mimeType, data
 }
 
 // codeText presents native code tool payloads (executableCode.code and
@@ -1117,23 +1122,26 @@ func openAIFinishReason(raw string, hasTools bool) string {
 }
 
 func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
-	return streamFramesWithConfirmedCalls(ctx, frames, false)
+	return streamFramesWithConfirmedCalls(ctx, frames, false, nil)
 }
 
 // The compatibility protocols expose exactly one candidate. A clean EOF for
 // that candidate is an incomplete model turn, not an upstream transport error.
 func confirmedCompatStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
-	return streamFramesWithConfirmedCalls(ctx, frames, true)
+	var countCalls compatCallCounter
+	if responsesOptionsFromContext(ctx).singleToolCall() {
+		countCalls = countCompatBatchCalls
+	}
+	return streamFramesWithConfirmedCalls(ctx, frames, true, countCalls)
 }
 
-func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[string]any, compat bool) iter.Seq[map[string]any] {
+func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[string]any, compat bool, countCalls compatCallCounter) iter.Seq[map[string]any] {
 	return func(yield func(map[string]any) bool) {
 		// A complete JSON object can still be an unfinished tool call in a
 		// truncated generation. Preserve order while waiting for an explicit STOP.
 		mem := requestmemory.FromContext(ctx)
 		trace := traceFromContext(ctx)
 		var pending []map[string]any
-		singleCall := compat && responsesOptionsFromContext(ctx).singleToolCall()
 		confirmedCalls := 0
 		publishPending := func(confirmed bool) bool {
 			for _, frame := range pending {
@@ -1181,16 +1189,10 @@ func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[strin
 					confirmed := finish == "STOP"
 					// Check the entire confirmed batch before releasing its first
 					// call. The ordinary incomplete/error path still owns drafts.
-					if confirmed && singleCall {
-						confirmedCalls += responsesCallCount(frame)
-						for _, held := range pending {
-							confirmedCalls += responsesCallCount(held)
-							if confirmedCalls > 1 {
-								break
-							}
-						}
+					if confirmed && countCalls != nil {
+						confirmedCalls += countCalls(pending, frame, 1-confirmedCalls)
 						if confirmedCalls > 1 {
-							failed := StreamFailureFrame(parallelResponseError(ctx))
+							failed := StreamFailureFrame(parallelToolCallError(ctx))
 							failed["usageMetadata"] = frame["usageMetadata"]
 							yield(failed)
 							return
@@ -1275,7 +1277,13 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 			needsMediaBreak = !strings.HasSuffix(text, "\n")
 			return emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": text}, nil)})
 		}
-		for frame := range confirmedCompatStreamFrames(ctx, frames) {
+		var countCalls compatCallCounter
+		if chatSingleToolCallRequested(ctx) {
+			countCalls = func(pending []map[string]any, terminal map[string]any, limit int) int {
+				return countChatBatchCalls(pending, terminal, limit, stopBuf, true)
+			}
+		}
+		for frame := range streamFramesWithConfirmedCalls(ctx, frames, true, countCalls) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
 				if frame[streamInterrupted] != true && !emitContent(stopBuf.Flush()) {
 					return

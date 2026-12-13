@@ -628,6 +628,10 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 	defer reg.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// The cancel closure holds the producer's parent context, including the
+	// original upload. Only the response belongs in the sealed replay journal.
+	r.cancel = nil
+	r.tracker = nil
 	// A partial final event is not a successful EOF. A following GET must
 	// report that the journal is unavailable, not replay a truncated 200.
 	if r.isSSE && !r.broken && !r.feedSSELocked(reg, nil, true) {
@@ -646,7 +650,6 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 		r.retired = true
 		r.retireReason = "validation_rejected"
 		r.finished = true
-		r.tracker = nil
 		r.stopTimerLocked()
 		r.cond.Broadcast()
 		return
@@ -658,7 +661,6 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 		}
 	}
 	r.finished = true
-	r.tracker = nil
 	if grace < 0 {
 		grace = defaultGrace
 	}
@@ -846,8 +848,8 @@ func (w *resumeWriter) writeFrame(b []byte, kind sseFrameKind) (int, error) {
 			}
 			terminal := err == nil && n == len(b) && (kind == terminalSSEFrame ||
 				kind == unknownSSEFrame && isResumeTerminal(w.run.protocol, w.isSSE, b))
-			w.pendingTerminal = w.isSSE && terminal
-			w.run.recordAcceptedData(w.attachment, !w.isSSE && terminal)
+			w.pendingTerminal = terminal
+			w.run.recordAcceptedData(w.attachment, false)
 		}
 		return err
 	})

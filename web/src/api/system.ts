@@ -93,8 +93,8 @@ export const systemApi = {
     })
   },
 
-  getKeepaliveConfig(): Promise<KeepaliveConfig> {
-    return request<KeepaliveConfig>('/config/keepalive')
+  getKeepaliveConfig(signal?: AbortSignal): Promise<KeepaliveConfig> {
+    return request<KeepaliveConfig>('/config/keepalive', { signal })
   },
 
   getReconnectConfig(): Promise<ReconnectConfig> {

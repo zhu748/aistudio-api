@@ -994,6 +994,10 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 		if recorder, ok := w.(*statusRecorder); ok && recorder.deliveryErr == nil {
 			recorder.deliveryErr = err
 		}
+	} else if rw, ok := w.(*resumeWriter); ok {
+		// A small JSON response can still be buffered in net/http. Flush it
+		// before recording the receipt, just like the keepalive and SSE paths.
+		_ = rw.FlushError()
 	}
 }
 

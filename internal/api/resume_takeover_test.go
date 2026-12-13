@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -569,5 +570,80 @@ func TestResumeHeartbeatDoesNotExhaustAFullJournal(t *testing.T) {
 	}
 	if stream.recordWrite(reg, []byte("data: useful\n\n")) || !stream.broken || other.broken {
 		t.Fatal("only the journal that goes over the budget should be discarded")
+	}
+}
+
+// Simulate a socket that accepts a buffered JSON write but fails when the
+// server tries to flush it. Earlier whitespace keepalives may have succeeded.
+type failedJSONFlush struct {
+	*httptest.ResponseRecorder
+	heartbeat chan struct{}
+}
+
+func (w failedJSONFlush) FlushError() error {
+	if strings.TrimSpace(w.Body.String()) != "" {
+		return io.ErrClosedPipe
+	}
+	select {
+	case w.heartbeat <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestResumeUnaryRequiresFinalFlush(t *testing.T) {
+	const key = "31000000-0000-4000-8000-000000000026"
+	for _, mode := range []string{"immediate", "after heartbeat"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := newTestServer(t, "")
+			defer s.StartShutdown()
+			s.Settings.NonstreamKeepalive = mode == "after heartbeat"
+			s.Settings.StreamHeartbeatInterval = .005
+			w := failedJSONFlush{httptest.NewRecorder(), make(chan struct{}, 1)}
+			handler := s.middleware(http.HandlerFunc(func(wr http.ResponseWriter, r *http.Request) {
+				s.serveUnary(wr, r, func(ctx context.Context) (map[string]any, error) {
+					if s.Settings.NonstreamKeepalive {
+						select {
+						case <-w.heartbeat:
+						case <-time.After(time.Second):
+							return nil, context.DeadlineExceeded
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					return map[string]any{"ok": true}, nil
+				}, func(m map[string]any) any { return m })
+			}))
+			post := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			post.Header.Set("Authorization", "Bearer sk-test-key")
+			post.Header.Set("X-AIStudio-Run-Key", key)
+			handler.ServeHTTP(w, post)
+
+			id := w.Header().Get("X-Request-ID")
+			row, ok := s.History.Get(id)
+			if !ok || row.ProducerResult != "success" || row.DeliveryState != "awaiting_delivery" {
+				t.Errorf("after failed flush: producer=%q delivery=%q", row.ProducerResult, row.DeliveryState)
+			}
+			reg := s.resumes
+			run, _, _ := reg.lookup(reg.ownerMAC("sk-test-key"), reg.runMAC(key))
+			if run == nil {
+				t.Fatal("lost replay")
+			}
+			run.mu.Lock()
+			holdsProducer := run.cancel != nil || run.tracker != nil || run.attachment != nil
+			run.mu.Unlock()
+			if holdsProducer {
+				t.Error("sealed journal retains producer context or original connection")
+			}
+
+			get := httptest.NewRequest(http.MethodGet, "/v1/request-resume", nil)
+			get.Header = post.Header.Clone()
+			replay := httptest.NewRecorder()
+			s.Handler().ServeHTTP(replay, get)
+			row, _ = s.History.Get(id)
+			if replay.Code != 200 || strings.TrimSpace(replay.Body.String()) != `{"ok":true}` || row.DeliveryState != "delivered" {
+				t.Fatalf("replay: HTTP %d %q delivery=%q", replay.Code, replay.Body.String(), row.DeliveryState)
+			}
+		})
 	}
 }

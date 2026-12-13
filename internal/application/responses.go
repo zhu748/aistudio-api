@@ -537,33 +537,6 @@ func (opts *ResponsesOptions) singleToolCall() bool {
 	return opts != nil && opts.DisableParallelToolCalls
 }
 
-// Count only calls the Responses adapter would actually expose. Inputs here
-// are assembled parts, not argument fragments or previous turns. Two
-// is sufficient to establish a conflict.
-func responsesCallCount(frame map[string]any) int {
-	candidates := pickList(frame, "candidates")
-	if len(candidates) == 0 {
-		return 0
-	}
-	n := 0
-	for _, entry := range pickList(pickMap(asMap(candidates[0]), "content"), "parts") {
-		part := asMap(entry)
-		if part["thought"] != true && pickMap(part, "functionCall") != nil {
-			n++
-			if n > 1 {
-				break
-			}
-		}
-	}
-	return n
-}
-
-func parallelResponseError(ctx context.Context) *domain.Error {
-	err := domain.TransportErrorf("Model returned multiple function calls with parallel_tool_calls=false; cannot deliver this batch")
-	requestctx.GetTracker(ctx).SetFailure(err.Status, err.Message)
-	return err
-}
-
 func responsesBase(requestedModel string, opts *ResponsesOptions) map[string]any {
 	resp := map[string]any{
 		"id": "resp_" + randomHex(24), "object": "response", "created_at": time.Now().Unix(),
@@ -744,8 +717,8 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 		rawFinish := pickString(cm, "finishReason")
 		incompleteReason = responsesIncompleteReason(rawFinish)
 		if incompleteReason == "" {
-			if opts.singleToolCall() && responsesCallCount(gemini) > 1 {
-				err := parallelResponseError(ctx)
+			if opts.singleToolCall() && countCompatBatchCalls(nil, gemini, 1) > 1 {
+				err := parallelToolCallError(ctx)
 				setResponsesFailure(resp, err.Status, err.Message)
 				return resp
 			}

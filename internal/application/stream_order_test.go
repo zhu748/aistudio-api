@@ -297,3 +297,64 @@ func TestCompatAdaptersReturnWhenCanceledWhileWaitingForInput(t *testing.T) {
 		})
 	}
 }
+
+func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
+	frame := func(finish string, parts ...any) map[string]any {
+		return map[string]any{"candidates": []any{map[string]any{
+			"finishReason": finish, "content": map[string]any{"parts": parts},
+		}}}
+	}
+	text := func(text string) map[string]any { return map[string]any{"text": text} }
+	call := map[string]any{"functionCall": map[string]any{"name": "lookup"}}
+	const visible = "Visible. "
+
+	for _, thoughtText := range []string{"", "thinking"} {
+		t.Run("thought="+thoughtText, func(t *testing.T) {
+			thought := map[string]any{"thought": true, "text": thoughtText, "thoughtSignature": "Zml4dHVyZS1zaWduYXR1cmU="}
+			parts := []any{text(visible + "<EN"), thought, text("D> after thought"), call, call}
+			stops := []string{"<END>"}
+			// A unary thought always separates text parts, even when it
+			// has only a signature and no reasoning text.
+			tracker := requestctx.NewTracker(time.Now())
+			ctx := requestctx.WithTracker(t.Context(), tracker)
+			if err := ValidateSingleChatToolCall(ctx, frame("STOP", parts...), stops); err == nil || tracker.Outcome().ErrorCode != 502 {
+				t.Fatalf("unary stop preview wrongly crossed a thought part: %v, status %d", err, tracker.Outcome().ErrorCode)
+			}
+
+			// Streaming separates text parts only when a thought emitted
+			// visible text. It must not reject calls hidden behind a stop.
+			frames := make(chan map[string]any, len(parts)+1)
+			for _, p := range parts {
+				frames <- frame("", p)
+			}
+			frames <- frame("STOP")
+			close(frames)
+			tracker = requestctx.NewTracker(time.Now())
+			ctx = WithSingleChatToolCall(requestctx.WithTracker(t.Context(), tracker))
+			var gotText, gotFinish string
+			errors := 0
+			for event := range OpenAIStreamWithContext(ctx, frames, "fixture", false, stops...) {
+				if event.Data["error"] != nil {
+					errors++
+					continue
+				}
+				choice := asMap(pickList(event.Data, "choices")[0])
+				delta := pickMap(choice, "delta")
+				if delta["tool_calls"] != nil {
+					t.Fatalf("preview published calls across a stop or published part of a rejected batch: %v", delta)
+				}
+				gotText += pickString(delta, "content")
+				if finish := pickString(choice, "finish_reason"); finish != "" {
+					gotFinish = finish
+				}
+			}
+			if thoughtText == "" {
+				if errors != 0 || gotText != visible || gotFinish != "stop" || tracker.Outcome().ErrorCode != 0 {
+					t.Fatalf("a signature-only thought changed the stream stop: text=%q finish=%q error count=%d", gotText, gotFinish, errors)
+				}
+			} else if errors != 1 || gotText != visible+"<END> after thought" || gotFinish != "" || tracker.Outcome().ErrorCode != 502 {
+				t.Fatalf("displayed reasoning did not separate text: text=%q finish=%q error count=%d", gotText, gotFinish, errors)
+			}
+		})
+	}
+}

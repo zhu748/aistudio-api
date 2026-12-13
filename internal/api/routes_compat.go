@@ -111,15 +111,24 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		includeUsage = compatTruthy(opts["include_usage"])
 	}
 	anti := parseAntiTruncationHeader(r)
+	singleToolCall := raw["parallel_tool_calls"] == false
 	if streamRequested(raw) {
+		if singleToolCall {
+			r = r.WithContext(application.WithSingleChatToolCall(r.Context()))
+		}
 		s.serveModelStream(w, r, req, anti, model, includeUsage)
 		return
 	}
+	stops := application.ExtractStopSequences(req)
 	r = r.WithContext(application.WithUnaryChatPrefix(r.Context(), &application.UnaryChatPrefix{}))
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
-		return s.Service.GenerateContent(ctx, req.Model, req, anti)
+		resp, err := s.Service.GenerateContent(ctx, req.Model, req, anti)
+		if err == nil && singleToolCall {
+			err = application.ValidateSingleChatToolCall(ctx, resp, stops)
+		}
+		return resp, err
 	}, func(resp map[string]any) any {
-		return application.OpenAIResponseWithContext(r.Context(), resp, model, application.ExtractStopSequences(req)...)
+		return application.OpenAIResponseWithContext(r.Context(), resp, model, stops...)
 	})
 }
 

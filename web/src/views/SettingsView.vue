@@ -210,7 +210,7 @@ usePageRefresh(loadConfig)
             </template>
 
             <template v-else-if="tab.key === 'transport'">
-              <KeepaliveCard />
+              <KeepaliveCard :visible="activeTab === 'transport'" />
               <ReconnectCard :visible="activeTab === 'transport'" />
               <AntiTruncationCard />
             </template>
