@@ -2,11 +2,13 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"aistudioapi/internal/config"
@@ -68,5 +70,38 @@ func BenchmarkCompatGenerationPreflight(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Measure the reader and JSON response, excluding SQLite and authentication.
+func BenchmarkClientCaptureRead(b *testing.B) {
+	s := NewServer(&config.Settings{DataDir: b.TempDir()}, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	b.Cleanup(s.StartShutdown)
+	for _, item := range []struct {
+		name, text string
+		legacy     bool
+	}{
+		{"240KiB", `{"padding":"` + strings.Repeat("x", 240<<10) + `中<&>","password":"fixture"}`, false},
+		{"500Messages", `{"messages":[` + strings.Repeat(`{"role":"user","content":"hello"},`, 499) + `{"role":"user","content":"hello"}]}`, false},
+		{"legacyText", strings.Repeat("中文", 41000), true},
+	} {
+		rec := history.Record{RequestID: "req_demo", Payload: json.RawMessage(item.text)}
+		if item.legacy {
+			rec.ClientBody = item.text
+			rec.Payload = nil
+		}
+		for _, query := range []string{"preview=1", "download=1", "preview=0"} {
+			b.Run(item.name+"/"+query, func(b *testing.B) {
+				b.ReportAllocs()
+				req := httptest.NewRequest(http.MethodGet, "/api/requests/req_demo/payload?"+query, nil)
+				for b.Loop() {
+					w := httptest.NewRecorder()
+					s.handleRequestPayload(w, req, rec)
+					if w.Code != 200 {
+						b.Fatal(w.Code)
+					}
+				}
+			})
+		}
 	}
 }

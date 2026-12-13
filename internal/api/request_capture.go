@@ -142,3 +142,23 @@ func readLegacyCapture(dir string, rec history.Record) (history.Record, bool) {
 func (s *Server) legacyCaptureEnabled(r *http.Request) bool {
 	return s.Settings.ReadLegacyClientDumps && s.isAdminPasswordSession(r)
 }
+
+// Re-mask on read, including records saved by older versions. Prefer the
+// legacy text when both fields are present. It can be a truncated prefix,
+// so check it before attempting to decode a potentially large JSON tree.
+func maskedClientBody(raw json.RawMessage, text string) []byte {
+	if text != "" {
+		raw = []byte(text)
+		if !json.Valid(raw) {
+			// Only reuse the private copy, never the caller's payload.
+			return append(raw[:0], logging.RedactText(text)...)
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	if masked, ok := logging.MaskJSONBytes(raw); ok {
+		return masked
+	}
+	return []byte(logging.RedactText(string(raw)))
+}

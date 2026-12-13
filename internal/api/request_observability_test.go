@@ -370,3 +370,38 @@ func TestHistoryDisplaysEmailForLegacyAccountLabels(t *testing.T) {
 		t.Fatalf("legacy history snapshot changed on read: %+v", stored)
 	}
 }
+
+func TestCapturePreviewMasksBeforeCutting(t *testing.T) {
+	srv, _ := newTestServer(t, "admin-fixture")
+	const prefix = `{"id":9007199254740993,"password":"***","text":"`
+	text := strings.Repeat("x", (32<<10)-len(prefix)-1)
+	raw := `{"id":9007199254740993,"password":"fixture","text":"` + text + `中"}`
+	rec := history.Record{RequestID: "req_preview", Payload: json.RawMessage(raw)}
+	for _, preview := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/requests/req_preview/payload?preview=%t", preview), nil)
+		w := httptest.NewRecorder()
+		srv.handleRequestPayload(w, req, rec)
+		var out struct {
+			Payload struct {
+				Client struct {
+					Body    string `json:"body"`
+					Bytes   int    `json:"body_bytes"`
+					Preview bool   `json:"preview_truncated"`
+				} `json:"client_request"`
+				Body json.RawMessage `json:"body"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+			t.Fatalf("preview=%t: %d %v", preview, w.Code, err)
+		}
+		full := prefix + text + `中"}`
+		want, parsed := full, full
+		if preview {
+			want, parsed = prefix+text, "null"
+		}
+		client := out.Payload.Client
+		if client.Body != want || client.Bytes != len(full) || client.Preview != preview || string(out.Payload.Body) != parsed || string(rec.Payload) != raw {
+			t.Fatalf("preview=%t: body %d, count %d, raw %d", preview, len(client.Body), client.Bytes, len(out.Payload.Body))
+		}
+	}
+}

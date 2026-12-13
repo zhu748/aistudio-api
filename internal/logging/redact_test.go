@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -37,6 +38,12 @@ func TestRedactText(t *testing.T) {
 		{"HSID=Ab12Cd", "HSID=***"},
 		{"refresh_token=tok123", "refresh_token=***"},
 		{"no secrets here", "no secrets here"},
+		{"GET /API-KEYſ/fixture", "GET /API-KEYſ/***"},
+		{"PROXY-AUTHORIZATION: demo", "PROXY-AUTHORIZATION: ***"},
+		{"SET-COOKiE: x=y", "SET-COOKiE: ***"},
+		{"field beARer\ffixture", "field beARer\f***"},
+		{"SID=", "SID="},
+		{"SID==", "SID=***"},
 	}
 	for _, c := range cases {
 		if got := RedactText(c.in); got != c.want {
@@ -101,6 +108,7 @@ func TestMaskJSONBytesAndMaskEmail(t *testing.T) {
 
 func BenchmarkRedactDiagnosticText(b *testing.B) {
 	for _, tc := range []struct{ name, text string }{
+		{"console", "GET /api/requests 246.405µs"},
 		{"ordinary", "generation complete: 1487 ms, account fixture, processed 305 tokens"},
 		{"long_plain", strings.Repeat("request finished: worker=local status=success elapsed=0.213s 输出完成。 ", 120)},
 		{"synthetic_credentials", "GET https://user:fixture-token@localhost/path?key=fixture-key\nAuthorization: Bearer fixture-token\nCookie: SID=fixture-cookie\n"},
@@ -112,5 +120,25 @@ func BenchmarkRedactDiagnosticText(b *testing.B) {
 				_ = RedactText(tc.text)
 			}
 		})
+	}
+}
+
+func TestMaskJSONRespectsInputOwnership(t *testing.T) {
+	inner := map[string]any{"password": "fixture", "note": "Bearer fixture", "id": json.Number("9007199254740993")}
+	input := []any{inner}
+	original, _ := json.Marshal(input)
+	out := MaskJSONValue(input).([]any)
+	want := `[{"id":9007199254740993,"note":"Bearer ***","password":"***"}]`
+	if body, err := json.Marshal(out); err != nil || string(body) != want {
+		t.Fatalf("masked object: %s (%v)", body, err)
+	}
+	out[0].(map[string]any)["id"] = "changed"
+	out[0] = nil
+	masked, ok := MaskJSONBytes(original)
+	if !ok || string(masked) != want {
+		t.Fatalf("masked bytes: %s (%t)", masked, ok)
+	}
+	if body, err := json.Marshal(input); err != nil || string(body) != string(original) {
+		t.Fatal("masking changed caller-owned data")
 	}
 }

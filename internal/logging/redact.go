@@ -47,36 +47,55 @@ func TextPrefix(value string, limit int) string {
 // RedactText masks credentials inside free-form text (log messages, panel
 // payloads). It is a faithful port of the Python redact_text pipeline.
 func RedactText(value string) string {
-	if value == "" {
+	return redactText(value, false)
+}
+
+func redactText(text string, owned bool) string {
+	if text == "" {
 		return ""
 	}
-	// Skip searches only when a literal required by the pattern is absent.
-	// Keep the original regexp and ordering for all possible matches.
-	text := value
+	// ReplaceAllString returns a copy even on a miss. Do not scan twice
+	// with MatchString first: the first hit may be at the end of a long line.
+	replace := func(pattern *regexp.Regexp, replacement string) {
+		text = pattern.ReplaceAllString(text, replacement)
+		owned = true
+	}
+	// Only skip a pattern when a required literal is absent. Keep the
+	// original ordering, checking the text produced by each prior step.
 	if strings.Contains(text, "@") {
-		text = urlUserinfoRe.ReplaceAllString(text, "${1}://***@")
+		replace(urlUserinfoRe, "${1}://***@")
 	}
 	if strings.Contains(text, `"`) && strings.Contains(text, ":") {
-		text = jsonSecretRe.ReplaceAllString(text, `${1}"***"`)
+		replace(jsonSecretRe, `${1}"***"`)
 	}
-	if strings.Contains(text, "/") {
-		text = keyPathRe.ReplaceAllString(text, "${1}***")
+	if strings.Contains(text, "/") && strings.Contains(text, "-") {
+		replace(keyPathRe, "${1}***")
 	}
 	if strings.ContainsAny(text, "?&") && strings.Contains(text, "=") {
-		text = querySecretRe.ReplaceAllString(text, "${1}***")
+		replace(querySecretRe, "${1}***")
 	}
-	if strings.Contains(text, ":") {
-		text = authHeaderRe.ReplaceAllString(text, "${1}***")
+	// These header names end in "n:" and "e:" respectively. The letters
+	// n, e and the initial b of Bearer have only ASCII case variants.
+	if strings.Contains(text, "n:") || strings.Contains(text, "N:") {
+		replace(authHeaderRe, "${1}***")
 	}
-	text = bearerRe.ReplaceAllString(text, "${1}***")
-	if strings.Contains(text, ":") {
-		text = cookieHeadRe.ReplaceAllString(text, "${1}***")
+	if (strings.Contains(text, "b") || strings.Contains(text, "B")) &&
+		strings.ContainsAny(text, " \t\n\f\r") {
+		replace(bearerRe, "${1}***")
+	}
+	if strings.Contains(text, "e:") || strings.Contains(text, "E:") {
+		replace(cookieHeadRe, "${1}***")
 	}
 	if strings.Contains(text, "@") {
 		text = redactBareUserinfo(text)
 	}
-	if strings.ContainsAny(text, ":=") {
-		text = namedSecretRe.ReplaceAllString(text, "${1}***")
+	// A final separator alone cannot introduce a value.
+	if i := strings.IndexAny(text, ":="); i >= 0 && i+1 < len(text) {
+		replace(namedSecretRe, "${1}***")
+	}
+	if !owned {
+		// Avoid retaining a large backing string in the log ring or timeline.
+		return strings.Clone(text)
 	}
 	return text
 }
@@ -221,13 +240,16 @@ func DiagnosticHeaderValue(name, value string) string {
 
 // MaskJSONValue recursively masks credential fields inside parsed JSON structures.
 func MaskJSONValue(value any) any {
-	return maskJSONTree(value, make(map[string]bool))
+	return maskJSONTree(value, make(map[string]bool), false)
 }
 
-func maskJSONTree(value any, cache map[string]bool) any {
+func maskJSONTree(value any, cache map[string]bool, owned bool) any {
 	switch v := value.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(v))
+		out := v
+		if !owned {
+			out = make(map[string]any, len(v))
+		}
 		for k, entry := range v {
 			hidden, ok := cache[k]
 			if !ok {
@@ -239,18 +261,21 @@ func maskJSONTree(value any, cache map[string]bool) any {
 			if hidden {
 				out[k] = "***"
 			} else {
-				out[k] = maskJSONTree(entry, cache)
+				out[k] = maskJSONTree(entry, cache, owned)
 			}
 		}
 		return out
 	case []any:
-		out := make([]any, len(v))
+		out := v
+		if !owned {
+			out = make([]any, len(v))
+		}
 		for i, entry := range v {
-			out[i] = maskJSONTree(entry, cache)
+			out[i] = maskJSONTree(entry, cache, owned)
 		}
 		return out
 	case string:
-		return RedactText(v)
+		return redactText(v, owned)
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return nil
@@ -269,7 +294,9 @@ func MaskJSONBytes(raw []byte) ([]byte, bool) {
 	if err := decoder.Decode(&parsed); err != nil || len(bytes.Trim(raw[decoder.InputOffset():], " \n\r\t")) != 0 {
 		return nil, false
 	}
-	masked := MaskJSONValue(parsed)
+	// This tree belongs only to the decoder. Unlike MaskJSONValue we
+	// can reuse its strings, maps and lists without affecting the caller.
+	masked := maskJSONTree(parsed, make(map[string]bool), true)
 	out, err := json.Marshal(masked)
 	if err != nil {
 		return nil, false

@@ -656,22 +656,8 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 			rec, legacy = readLegacyCapture(s.legacyCaptureDir(), rec)
 		}()
 	}
-	bodyText := rec.ClientBody
-	if bodyText == "" && len(rec.Payload) > 0 {
-		bodyText = string(rec.Payload)
-	}
-	if bodyText != "" {
-		if json.Valid([]byte(bodyText)) {
-			if masked, ok := logging.MaskJSONBytes([]byte(bodyText)); ok {
-				bodyText = string(masked)
-			} else {
-				bodyText = logging.RedactText(bodyText)
-			}
-		} else {
-			bodyText = logging.RedactText(bodyText)
-		}
-	}
-	if bodyText == "" {
+	body := maskedClientBody(rec.Payload, rec.ClientBody)
+	if len(body) == 0 {
 		if isDownload {
 			s.writeJSON(w, 404, map[string]any{"detail": "此请求无保存的客户端请求体"})
 			return
@@ -690,12 +676,16 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	}
 	bodyBytes := rec.ClientBodyBytes
 	if bodyBytes == 0 {
-		bodyBytes = len(bodyText)
+		bodyBytes = len(body)
 	}
 	const previewLimit = 32 << 10
-	previewTruncated := !isDownload && preview && len(bodyText) > previewLimit
+	previewTruncated := !isDownload && preview && len(body) > previewLimit
+	var bodyText string
 	if previewTruncated {
-		bodyText = truncateUTF8([]byte(bodyText), previewLimit)
+		bodyText = truncateUTF8(body, previewLimit)
+		body = body[:len(bodyText)]
+	} else {
+		bodyText = string(body)
 	}
 	clientReq := map[string]any{
 		"source":            "client",
@@ -716,8 +706,8 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	var parsedBody json.RawMessage
-	if json.Valid([]byte(bodyText)) {
-		parsedBody = json.RawMessage(bodyText)
+	if json.Valid(body) {
+		parsedBody = body
 	}
 	note := "已保存客户端请求正文（鉴权凭据与敏感字段已脱敏）。"
 	if legacy {
