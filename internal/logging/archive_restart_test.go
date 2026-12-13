@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,5 +54,48 @@ func TestLogArchiveRestartSeparatesUnterminatedTail(t *testing.T) {
 				t.Fatalf("archive after first append: rows=%q total=%d err=%v; want %q", got, total, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestArchiveRotationPreservesBackupsPastGap(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, archiveFileName)
+	const old = "{\"message\":\"previous\"}\n"
+	for _, suffix := range []string{"", ".5"} {
+		if err := os.WriteFile(base+suffix, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(base+".1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer StopArchive()
+	next := Entry{Message: "next"}
+	line, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force a rotation while the first backup slot is blocked.
+	std.archiveMu.Lock()
+	std.archiveSize = archiveMaxFileBytes
+	std.archiveMu.Unlock()
+	std.appendArchive(next)
+	if ArchiveDropped() != 1 {
+		t.Fatal("rotation past a non-file backup slot should fail")
+	}
+	if err := os.Remove(base + ".1"); err != nil {
+		t.Fatal(err)
+	}
+	std.appendArchive(next)
+	for path, want := range map[string]string{base: string(line) + "\n", base + ".1": old, base + ".5": old} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s = %q, err=%v, want %q", path, got, err, want)
+		}
+	}
+	if ArchiveDropped() != 1 || std.archiveSize != int64(len(line)+1) {
+		t.Errorf("recovered archive: dropped=%d size=%d", ArchiveDropped(), std.archiveSize)
 	}
 }

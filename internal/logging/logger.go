@@ -73,6 +73,7 @@ type Logger struct {
 	archiveDir     string
 	archiveFile    *os.File
 	archiveSize    int64
+	archivePartial bool
 	archiveDropped atomic.Int64
 	ringID         string
 	seq            int64
@@ -309,47 +310,73 @@ func (l *Logger) appendArchive(e Entry) {
 		return
 	}
 	line = append(line, '\n')
-	if l.archiveSize+int64(len(line)) > archiveMaxFileBytes {
-		l.rotateArchiveLocked()
-		if l.archiveFile == nil {
-			l.archiveDropped.Add(1)
-			return
-		}
+	size := l.archiveSize + int64(len(line))
+	if l.archivePartial {
+		size++ // Leave room to separate the previous short write.
 	}
-	n, err := l.archiveFile.Write(line)
-	l.archiveSize += int64(n)
-	if err != nil || n != len(line) {
+	if size > archiveMaxFileBytes && !l.rotateArchiveLocked() {
 		l.archiveDropped.Add(1)
-	}
-}
-
-func (l *Logger) rotateArchiveLocked() {
-	base := filepath.Join(l.archiveDir, archiveFileName)
-	if l.archiveFile != nil {
-		base = l.archiveFile.Name()
-		_ = l.archiveFile.Close()
-		l.archiveFile = nil
-	}
-	for i := archiveMaxBackups; i >= 1; i-- {
-		dst := fmt.Sprintf("%s.%d", base, i)
-		if i == archiveMaxBackups {
-			_ = os.Remove(dst)
-		}
-		src := base
-		if i > 1 {
-			src = fmt.Sprintf("%s.%d", base, i-1)
-		}
-		if _, err := os.Stat(src); err == nil {
-			_ = os.Rename(src, dst)
-		}
-	}
-	f, err := os.OpenFile(base, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		l.archiveSize = 0
 		return
 	}
+	// Never replay or truncate a failed record. Separate it only when
+	// appending to the same file, not after a successful rotation.
+	if l.archivePartial && !l.writeArchiveLocked([]byte{'\n'}) {
+		return
+	}
+	l.writeArchiveLocked(line)
+}
+
+func (l *Logger) writeArchiveLocked(line []byte) bool {
+	n, err := l.archiveFile.Write(line)
+	l.archiveSize += int64(n)
+	if n > 0 {
+		// No progress leaves the previous tail (if any) unchanged.
+		l.archivePartial = line[n-1] != '\n'
+	}
+	if err != nil || n != len(line) {
+		l.archiveDropped.Add(1)
+		return false
+	}
+	return true
+}
+
+func (l *Logger) rotateArchiveLocked() bool {
+	// Move only as far as the first free slot. A retry after a failed
+	// rename must not keep aging out older backups across a new gap.
+	paths := [archiveMaxBackups + 1]string{l.archiveFile.Name()}
+	used := 0
+	for i := range paths {
+		if i > 0 {
+			paths[i] = fmt.Sprintf("%s.%d", paths[0], i)
+		}
+		info, err := os.Lstat(paths[i])
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		used++
+	}
+	// Only a full set replaces the oldest backup.
+	for i := min(used, archiveMaxBackups); i > 1; i-- {
+		if err := os.Rename(paths[i-1], paths[i]); err != nil {
+			return false
+		}
+	}
+	_ = l.archiveFile.Close()
+	if used > 0 {
+		if err := os.Rename(paths[0], paths[1]); err != nil {
+			// Reopen without resetting size or tail state so rotation can retry.
+			l.archiveFile, _ = os.OpenFile(paths[0], os.O_APPEND|os.O_WRONLY, 0)
+			return false
+		}
+	}
+	f, err := os.OpenFile(paths[0], os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_WRONLY, 0o600)
 	l.archiveFile = f
 	l.archiveSize = 0
+	l.archivePartial = false
+	return err == nil
 }
 
 // StartArchive enables persistent rotating JSONL log archiving under dir.
@@ -396,6 +423,7 @@ func StartArchive(dir string) error {
 	std.archiveFile = f
 	std.archiveDropped.Store(0)
 	std.archiveSize = size
+	std.archivePartial = false
 	std.archiveMu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -450,6 +478,7 @@ func StopArchive() {
 	std.archiveDir = ""
 	std.archiveDropped.Store(0)
 	std.archiveSize = 0
+	std.archivePartial = false
 	std.archiveMu.Unlock()
 	if f != nil {
 		_ = f.Close()
