@@ -10,30 +10,36 @@ import (
 	"time"
 )
 
+func newEncodedStore(t *testing.T, enc string) *Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "history.sqlite3")
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("PRAGMA encoding = '" + enc + "'; " + requestsSchema); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := New(path, true, 7, 100)
+	t.Cleanup(s.Close)
+	if s.db == nil {
+		t.Fatal("history unavailable")
+	}
+	var actual string
+	if err := s.db.QueryRow("PRAGMA encoding").Scan(&actual); err != nil || actual != enc {
+		t.Fatalf("encoding = %q: %v", actual, err)
+	}
+	return s
+}
+
 func TestDetailReadsPreserveTextAndBorrowedRows(t *testing.T) {
 	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
 		t.Run(enc, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "history.sqlite3")
-			db, err := sql.Open("sqlite", sqliteDSN(path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			if _, err = db.Exec("PRAGMA encoding = '" + enc + "'; " + requestsSchema); err != nil {
-				t.Fatal(err)
-			}
-			if err = db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			s := New(path, true, 7, 100)
-			t.Cleanup(s.Close)
-			if s.db == nil {
-				t.Fatal("history unavailable")
-			}
-			var actual string
-			if err := s.db.QueryRow("PRAGMA encoding").Scan(&actual); err != nil || actual != enc {
-				t.Fatalf("encoding = %q: %v", actual, err)
-			}
+			s := newEncodedStore(t, enc)
 			now := float64(time.Now().Unix())
 			for i := range 4 {
 				id := fmt.Sprintf("req_%d", i)
@@ -243,5 +249,23 @@ func TestUnknownDurationsDoNotLowerPercentiles(t *testing.T) {
 	totals := stats["totals"].(map[string]any)
 	if totals["requests"] != len(values) || totals["latency_p50_ms"] != 50.0 || totals["first_byte_p95_ms"] != 95.0 {
 		t.Fatalf("wrong counts or percentiles: %v", totals)
+	}
+}
+
+func TestNullDetailIsNotAnEmptyRecord(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
+	t.Cleanup(s.Close)
+	now := time.Now().Unix()
+	for i, raw := range []string{" \t null\n", `{"request_id":"1"}`} {
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", fmt.Sprint(i), now-int64(i), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, found, err := s.GetContext(t.Context(), "0"); found || err == nil {
+		t.Errorf("null detail: found=%v err=%v", found, err)
+	}
+	rows, n, err := s.QueryPage(t.Context(), 1, 10, QueryFilters{})
+	if err != nil || n != 2 || len(rows) != 1 || rows[0].RequestID != "1" {
+		t.Errorf("page with null detail: %d/%d err=%v", len(rows), n, err)
 	}
 }

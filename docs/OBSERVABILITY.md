@@ -47,7 +47,9 @@ Go 版开启请求历史后默认仅记录调用元数据与计量信息。只�
 
 SQLite 历史记录在单个写入槽上串行处理，并发模型请求名额包含收尾写入。仪表盘的常用时间范围共享最长 15 秒的统计缓存。记录更新后缓存按版本失效，同一版本下参数一致的并发请求只执行一次统计查询。等待中的客户端可单独取消请求。失败上游快照按 `AISTUDIO_DUMP_MAX_FILES` 和 `AISTUDIO_DUMP_MAX_AGE_DAYS` 清理。成功与失败快照共享 `AISTUDIO_DUMP_MAX_TOTAL_BYTES` 限额。
 
-请求历史每次最多导出 5000 条或 `AISTUDIO_HISTORY_EXPORT_MAX_BYTES`（默认 64 MiB）。同一实例一次处理一个导出。导出先逐条写入数据目录中的临时文件，关闭 SQLite 读取事务后再下载，下载结束或断开时清理临时文件。响应头 `X-AIStudio-Export-Count` 和 `X-AIStudio-Export-Total` 分别报告已导出和总匹配条数。条数、字节上限或无法解析的记录导致下载不完整时，响应头 `X-AIStudio-Export-Truncated` 为 `true`。
+请求历史每次最多导出 5000 条或 `AISTUDIO_HISTORY_EXPORT_MAX_BYTES`（默认 64 MiB）。按下载的 UTF-8 JSON 字节数计算，包含分隔符、外层结构和末尾换行，与 SQLite 的存储编码无关。单条原文转成 UTF-8 后就已超过整个上限，或脱敏后放不进剩余空间时，导出停在该条之前，不跳到更早的小记录。
+
+同一实例一次处理一个导出。导出先逐条写入数据目录中的临时文件，关闭 SQLite 读取事务后再下载，下载结束或断开时清理临时文件。响应头 `X-AIStudio-Export-Count` 和 `X-AIStudio-Export-Total` 分别报告已导出和总匹配条数。条数、字节上限或无法解析的记录导致下载不完整时，响应头 `X-AIStudio-Export-Truncated` 为 `true`。
 
 请求详情按标签读取正文、上游快照和关联日志。历史统计、筛选和列表读取 SQLite 中的紧凑摘要表，详情与下载按需读取完整记录。升级后首次启动时，SQLite 在同一事务中根据旧记录填充摘要表并安装同步触发器。后续更新、保留清理和清空历史同时更新摘要。账号 Bundle 本地文件读取上限由 `AISTUDIO_IMPORT_BUNDLE_MAX_BYTES` 控制，默认 8 MiB。
 

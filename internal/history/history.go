@@ -326,23 +326,36 @@ func safeHeaders(pairs [][2]string) ([][2]string, bool) {
 // keep looking for valid records, including in legacy databases.
 type exportRow struct {
 	bytes.Buffer
-	missing bool
+	limit int
+	stop  bool
 }
 
 func (row *exportRow) Scan(src any) error {
 	row.Reset()
-	row.missing = false
+	row.stop = false
 	switch v := src.(type) {
 	case []byte:
 		row.Write(v)
 	case string:
+		// SQLite text can grow on conversion to UTF-8. Check before
+		// copying or redacting even if the protected row would be smaller.
+		if len(v) > row.limit {
+			row.stop = true
+			break
+		}
 		row.WriteString(v)
 	case nil:
-		row.missing = true
+		row.stop = true
 	default:
 		return fmt.Errorf("invalid request history document type %T", src)
 	}
 	return nil
+}
+
+// JSON null unmarshals into a struct without error. It is not a record,
+// either in a detail response or in a download.
+func decodeDocument(payload []byte, dst any) bool {
+	return !bytes.Equal(bytes.TrimSpace(payload), []byte("null")) && json.Unmarshal(payload, dst) == nil
 }
 
 // Keep unknown legacy fields (including exact JSON numbers) when protecting
@@ -351,7 +364,7 @@ func (buf *exportRow) protect() bool {
 	var meta struct {
 		ClientHeaders json.RawMessage `json:"client_headers"`
 	}
-	if err := json.Unmarshal(buf.Bytes(), &meta); err != nil || bytes.Equal(bytes.TrimSpace(buf.Bytes()), []byte("null")) {
+	if !decodeDocument(buf.Bytes(), &meta) {
 		return false
 	}
 	if meta.ClientHeaders == nil {
@@ -625,13 +638,17 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, params...).Scan(&result.Total); err != nil {
 			return result, err
 		}
-		// SQLite returns a NULL placeholder when one row exceeds the whole
-		// download budget so it never copies that payload into the Go heap.
+		// octet_length can reject large rows without reading their bodies.
+		// In UTF-16, JSON can take twice its UTF-8 size on disk. For the
+		// additional candidates, compare a byte-limited UTF-8 %s against
+		// the original; never return the formatted (possibly clipped) text.
 		args := append([]any{maxBytes}, params...)
-		const bounded = "SELECT CASE WHEN length(CAST(detail AS BLOB)) <= ? THEN "
-		projection := bounded + "detail END" + finishedWithDetail
+		projection := `SELECT CASE
+			WHEN octet_length(detail) <= ?1 THEN detail
+			WHEN octet_length(detail) <= 2 * ?1 AND printf('%.*s', ?1, detail) = detail COLLATE BINARY THEN detail
+			END` + finishedWithDetail
 		if s.utf8 {
-			projection = bounded + "CAST(detail AS BLOB) END" + finishedWithDetail
+			projection = "SELECT CASE WHEN octet_length(detail) <= ? THEN CAST(detail AS BLOB) END" + finishedWithDetail
 		}
 		rows, err := tx.QueryContext(ctx, projection+
 			where+" ORDER BY started_at DESC, request_id DESC LIMIT ?", append(args, maxExportRows)...)
@@ -640,22 +657,26 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		}
 		defer rows.Close()
 		tailSize := len(exportSuffix(itemsOnly, result)) // false occupies the most bytes
-		var record exportRow
+		record := exportRow{limit: maxBytes}
 		for rows.Next() {
 			if err := rows.Scan(&record); err != nil {
 				return result, err
 			}
-			if record.missing {
+			if record.stop {
 				break
 			}
 			if !record.protect() {
 				continue
 			}
-			separatorSize := 0
+			remaining := maxBytes - used - tailSize
 			if result.Count > 0 {
-				separatorSize = 1
+				remaining-- // comma
 			}
-			if used+record.Len()+tailSize+separatorSize > maxBytes {
+			if !itemsOnly && result.Count+1 < result.Total {
+				// A partial prefix ends in true, one byte shorter than false.
+				remaining++
+			}
+			if record.Len() > remaining {
 				break
 			}
 			if result.Count > 0 {
@@ -677,7 +698,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		result.Truncated = result.Count < result.Total
 	}
 	suffix := exportSuffix(itemsOnly, result)
-	if used+len(suffix) > maxBytes {
+	if len(suffix) > maxBytes-used {
 		return result, fmt.Errorf("history export limit is too small for the JSON envelope")
 	}
 	_, err = io.WriteString(dst, suffix)
@@ -808,7 +829,7 @@ func decodeRecord(payload []byte) (Record, bool) {
 		FirstContentMs storedMillis `json:"first_content_ms"`
 		GenerationMs   storedMillis `json:"generation_ms"`
 	}
-	if json.Unmarshal(payload, &row) != nil {
+	if !decodeDocument(payload, &row) {
 		return Record{}, false
 	}
 	record := row.Record

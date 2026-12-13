@@ -100,3 +100,61 @@ func BenchmarkHistoryExportCaptures(b *testing.B) {
 		})
 	}
 }
+
+func TestExportUsesUTF8BudgetAcrossDatabaseEncodings(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			now := time.Now().Unix()
+			first := `{"id":"first","legacy":9007199254740993,"text":"` + strings.Repeat("abc中🙂", 120) + `"}`
+			// The raw row exceeds the budget in UTF-8 but not UTF-16. Do not
+			// admit it just because protecting old headers would shrink it.
+			large := `{"client_headers":[["Authorization","` + strings.Repeat("汉", 500) + `"]]}`
+			for i, raw := range []string{first, large, `{"id":"tail"}`} {
+				if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-int64(i), raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			array := "[" + first + "]\n"
+			wrapped := `{"items":[` + first + `],"total":1,"page":1,"page_size":5000,"truncated":false}` + "\n"
+			for _, tc := range []struct {
+				itemsOnly bool
+				limit     int
+				count     int
+				want      string
+			}{
+				{true, len(array), 1, array},
+				{true, len(array) - 1, 0, "[]\n"},
+				{false, len(wrapped), 1, wrapped},
+				{false, len(wrapped) - 1, 0, `{"items":[],"total":1,"page":1,"page_size":5000,"truncated":true}` + "\n"},
+			} {
+				var dst bytes.Buffer
+				r, err := s.Export(t.Context(), &dst, QueryFilters{Since: float64(now)}, tc.itemsOnly, tc.limit)
+				if err != nil || r.Total != 1 || r.Count != tc.count || r.Truncated != (tc.count == 0) || dst.String() != tc.want {
+					t.Errorf("items=%t cap=%d: %+v bytes=%d err=%v", tc.itemsOnly, tc.limit, r, dst.Len(), err)
+				}
+			}
+			var dst bytes.Buffer
+			r, err := s.Export(t.Context(), &dst, QueryFilters{}, true, len(array)+128)
+			if err != nil || r.Total != 3 || !r.Truncated || r.Count != 1 || dst.String() != array {
+				t.Fatalf("oversized raw document: %+v bytes=%d err=%v", r, dst.Len(), err)
+			}
+		})
+	}
+}
+
+func TestExportFitsExactTruncatedEnvelope(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	now := time.Now().Unix()
+	for i, raw := range []string{`{"id":"first"}`, `{"id":"second"}`} {
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-int64(i), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const want = `{"items":[{"id":"first"}],"total":2,"page":1,"page_size":5000,"truncated":true}` + "\n"
+	var dst bytes.Buffer
+	r, err := s.Export(t.Context(), &dst, QueryFilters{}, false, len(want))
+	if err != nil || !r.Truncated || r.Count != 1 || r.Total != 2 || dst.String() != want {
+		t.Fatalf("exact truncated envelope: %+v body=%q err=%v", r, dst.String(), err)
+	}
+}
