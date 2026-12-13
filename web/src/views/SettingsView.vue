@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { onMounted, onScopeDispose, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
+import { useLoggingWrites } from '@/stores/loggingWrites.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
+import { getTokenGeneration } from '@/api/client.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig } from '@/types/system.ts'
@@ -103,24 +106,28 @@ function onYamlWrite() {
   void loadConfig()
 }
 
-let readVersion = 0
-onScopeDispose(() => { readVersion++ })
+const reads = useReadOwner()
+const session = getTokenGeneration()
 
 async function loadConfig() {
-  const version = ++readVersion
+  if (session !== getTokenGeneration()) return refreshSuperseded
+  const signal = reads.begin()
+  if (!signal) return refreshSuperseded
+  const current = () => reads.owns(signal) && session === getTokenGeneration()
   loading.value = true
   try {
-    const latest = await systemApi.getConfig()
+    const latest = await systemApi.getConfig(signal)
     // A refresh begun before Save must not undo the newer post-save reload.
-    if (version !== readVersion) return refreshSuperseded
+    if (!current()) return refreshSuperseded
     config.value = latest
     return true
   } catch (err: unknown) {
-    if (version !== readVersion) return refreshSuperseded
+    if (!current()) return refreshSuperseded
     toast.error(errorMessage(err, '获取系统配置失败'))
     return false
   } finally {
-    if (version === readVersion) loading.value = false
+    if (current()) loading.value = false
+    reads.finish(signal)
   }
 }
 
@@ -129,7 +136,8 @@ onMounted(() => {
 })
 usePageRefresh(loadConfig)
 const keyWrites = useApiKeyWrites()
-watch(() => keyWrites.revision, loadConfig)
+const loggingWrites = useLoggingWrites()
+watch([() => keyWrites.revision, () => loggingWrites.revision], loadConfig)
 </script>
 
 <template>
@@ -216,7 +224,8 @@ watch(() => keyWrites.revision, loadConfig)
               <LogConfigCard
                 v-if="config"
                 :initial-config="config"
-                @saved="loadConfig"
+                :visible="activeTab === 'general'"
+                :yaml-writes="yamlWrites"
               />
             </template>
 

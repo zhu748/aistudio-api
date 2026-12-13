@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onScopeDispose, shallowRef, watch } from 'vue'
+import { ApiError, getTokenGeneration } from '@/api/client.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { useLoggingWrites, type LoggingAction } from '@/stores/loggingWrites.ts'
 import { systemApi } from '@/api/system.ts'
 import { operationsApi } from '@/api/operations.ts'
 import { useLoggingDraft } from './useLoggingDraft.ts'
@@ -26,37 +30,53 @@ import { errorMessage } from '@/utils/errors.ts'
 
 const props = defineProps<{
   initialConfig: SystemConfig
-}>()
-
-const emit = defineEmits<{
-  saved: []
+  visible: boolean
+  yamlWrites: number
 }>()
 
 const toast = useToastStore()
-
 const draft = useLoggingDraft(props.initialConfig)
 const { form, debugEnvActive } = draft
-const snapshotStats = ref<{ success: number; error: number; bytes: number } | null>(null)
-const snapshotClearing = ref('')
-const saving = ref(false)
+watch(() => props.initialConfig, cfg => draft.receive(cfg))
 
-watch(
-  () => props.initialConfig,
-  (cfg) => draft.receive(cfg),
-  { deep: true },
-)
+const session = getTokenGeneration()
+let active = true
+onScopeDispose(() => { active = false })
+const current = () => active && session === getTokenGeneration()
+const writes = useLoggingWrites()
+const pending = computed(() => writes.pending?.session === session ? writes.pending.action : undefined)
+
+// undefined: not yet read, null: failed. Never allow a clear based on a failed count.
+const snapshotStats = shallowRef<Awaited<ReturnType<typeof operationsApi.upstreamSnapshotStats>> | null>()
+const reads = useReadOwner()
+const validCount = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
 
 async function loadSnapshotStats() {
+  if (!current()) return refreshSuperseded
+  const signal = reads.begin()
+  if (!signal) return refreshSuperseded
   try {
-    snapshotStats.value = await operationsApi.upstreamSnapshotStats()
+    const stats = await operationsApi.upstreamSnapshotStats(signal)
+    if (!current() || !reads.owns(signal)) return refreshSuperseded
+    if (!validCount(stats?.success) || !validCount(stats.error) || !validCount(stats.bytes)) throw new Error('快照库存数据无效')
+    snapshotStats.value = stats
+    return true
   } catch {
+    if (!current() || !reads.owns(signal)) return refreshSuperseded
     snapshotStats.value = null
+    return false
+  } finally {
+    reads.finish(signal)
   }
 }
 
-onMounted(() => {
-  void loadSnapshotStats()
-})
+usePageRefresh(() => props.visible ? loadSnapshotStats() : undefined)
+watch([() => props.visible, () => writes.inventoryRevision, () => props.yamlWrites],
+  ([visible, inventory, yaml], [, previous, priorYaml]) => {
+    if (inventory !== previous || yaml !== priorYaml) snapshotStats.value = undefined
+    if (!visible) reads.cancel()
+    else if (!snapshotStats.value) void loadSnapshotStats()
+  }, { immediate: true })
 
 const logLevels = [
   { value: 'DEBUG', label: '调试 (DEBUG)', description: '输出详细底层跟踪日志' },
@@ -65,42 +85,62 @@ const logLevels = [
   { value: 'ERROR', label: '错误 (ERROR)', description: '仅记录故障错误' },
 ]
 
-async function handleSave() {
-  if (saving.value) return
-  try {
-    const changes = draft.beginSave()
-    if (!changes) {
-      toast.info('没有需要保存的修改')
-      return
-    }
-    saving.value = true
-    const res = await systemApi.updateLoggingConfig(changes)
-    draft.receive(res, true)
-    toast.success('日志与转储配置已更新')
-    emit('saved')
-    void loadSnapshotStats()
-  } catch (err: unknown) {
-    const msg = errorMessage(err, '保存配置失败')
-    toast.error(msg)
-  } finally {
-    draft.endSave()
-    saving.value = false
-  }
+function disabled(action: LoggingAction) {
+  if (pending.value) return true
+  if (action === 'save') return false
+  const stats = snapshotStats.value
+  return !(stats?.success || (action === 'all' && stats?.error))
 }
 
-async function handleClearSnapshots(scope: 'all' | 'success') {
-  snapshotClearing.value = scope
+async function handleWrite(action: LoggingAction) {
+  if (!current() || disabled(action)) return
+  const saving = action === 'save'
+
+  let reconcile = false
   try {
-    const res = await operationsApi.clearUpstreamSnapshots(scope)
-    toast.success(
-      `已清理快照：成功 ${res.removed.success} 条${scope === 'all' ? `，错误 ${res.removed.error} 条` : ''}`,
-    )
-    void loadSnapshotStats()
-  } catch (err: unknown) {
-    const msg = errorMessage(err, '清理快照失败')
-    toast.error(msg)
+    if (saving) {
+      const changes = draft.beginSave()
+      if (!changes) {
+        toast.info('没有需要保存的修改')
+        return
+      }
+      writes.pending = { session, action }
+      const res = await systemApi.updateLoggingConfig(changes)
+      if (res?.ok !== true || typeof res.log_level !== 'string' || !res.log_level.trim() ||
+        typeof res.dump_dir !== 'string' ||
+        typeof res.dump_requests !== 'boolean' || typeof res.dump_to_file !== 'boolean' ||
+        typeof res.debug_env_active !== 'boolean' || !validCount(res.upstream_snapshot_keep) || res.upstream_snapshot_keep > 1000) {
+        throw new Error('日志配置回执不完整')
+      }
+      if (current()) {
+        draft.receive(res, true)
+        toast.success('日志与转储配置已更新')
+      }
+    } else {
+      writes.pending = { session, action }
+      const res = await operationsApi.clearUpstreamSnapshots(action)
+      if (res?.ok !== true || res.scope !== action || !validCount(res.removed?.success) || !validCount(res.removed.error)) {
+        throw new Error('清理回执不完整')
+      }
+      if (current()) toast.success(
+        `已清理快照：成功 ${res.removed.success} 条${action === 'all' ? `，错误 ${res.removed.error} 条` : ''}`,
+      )
+    }
+    reconcile = true
+  } catch (err) {
+    // A lost reply can follow a committed change. Read back, never replay.
+    reconcile = !!pending.value && (!(err instanceof ApiError) || err.status === 0 || err.status === 408 || err.status >= 500)
+    if (current()) {
+      if (reconcile) toast.warning(saving ? '未能确认保存结果，请核对日志配置' : '未能确认清理结果，请核对快照库存')
+      else toast.error(errorMessage(err, saving ? '保存配置失败' : '清理快照失败'))
+    }
   } finally {
-    snapshotClearing.value = ''
+    if (saving) draft.endSave()
+    if (writes.pending?.session === session) writes.pending = null
+    if (reconcile && session === getTokenGeneration()) {
+      if (saving) writes.revision++
+      writes.inventoryRevision++
+    }
   }
 }
 </script>
@@ -128,8 +168,9 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
         <Button
           variant="primary"
           size="sm"
-          :loading="saving"
-          @click="handleSave"
+          :loading="pending === 'save'"
+          :disabled="disabled('save')"
+          @click="handleWrite('save')"
         >
           <Save class="w-3.5 h-3.5" />
           <span>保存日志配置</span>
@@ -218,18 +259,18 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
           <Button
             size="xs"
             variant="ghost"
-            :loading="snapshotClearing === 'success'"
-            :disabled="!snapshotStats?.success"
-            @click="handleClearSnapshots('success')"
+            :loading="pending === 'success'"
+            :disabled="disabled('success')"
+            @click="handleWrite('success')"
           >
             <Trash2 class="w-3.5 h-3.5" />仅清成功
           </Button>
           <Button
             size="xs"
             variant="ghost"
-            :loading="snapshotClearing === 'all'"
-            :disabled="!snapshotStats || (!snapshotStats.success && !snapshotStats.error)"
-            @click="handleClearSnapshots('all')"
+            :loading="pending === 'all'"
+            :disabled="disabled('all')"
+            @click="handleWrite('all')"
           >
             <Trash2 class="w-3.5 h-3.5" />全部清理
           </Button>
@@ -246,14 +287,19 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
             @update:model-value="draft.editSnapshotKeep"
           />
           <p class="text-xs leading-relaxed text-slate-600">
-            随日志配置保存生效。填 0 不采集成功快照，错误快照不受此限制。
+            保存后按生效值清理。设为 0 并生效后，将停止采集并清理当前目录的成功快照。错误快照另受文件数和保留天数限制，两类快照共享容量上限。
           </p>
         </div>
         <div class="text-[11px] text-slate-400 leading-relaxed self-end">
           <template v-if="snapshotStats">
-            当前库存：成功 {{ snapshotStats.success }} 条 · 错误 {{ snapshotStats.error }} 条（不受条数限制）· 占用
+            当前库存：成功 {{ snapshotStats.success }} 条 · 错误 {{ snapshotStats.error }} 条 · 占用
             {{ (snapshotStats.bytes / 1024).toFixed(1) }} KiB
           </template>
+          <span
+            v-else-if="snapshotStats === null"
+            role="alert"
+            class="text-rose-700"
+          >快照库存读取失败，请用顶部刷新按钮重试。</span>
           <template v-else>
             正在获取快照库存…
           </template>

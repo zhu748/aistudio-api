@@ -272,13 +272,13 @@ export const operationsApi = {
     )
     return blob
   },
-  upstreamSnapshotStats() {
+  upstreamSnapshotStats(signal?: AbortSignal) {
     return request<{
       success: number
       error: number
       bytes: number
       keep: number
-    }>('/api/requests/upstream-snapshots')
+    }>('/api/requests/upstream-snapshots', { signal })
   },
   clearUpstreamSnapshots(scope: 'all' | 'success') {
     return request<{

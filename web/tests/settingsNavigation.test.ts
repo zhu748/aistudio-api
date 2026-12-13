@@ -1,11 +1,12 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, type Component } from 'vue'
+import { createRenderer, h, nextTick, ref, type Component } from 'vue'
 import { matchedRouteKey } from 'vue-router'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { systemApi } from '../src/api/system.ts'
-import { ApiError } from '../src/api/client.ts'
+import { operationsApi } from '../src/api/operations.ts'
+import { ApiError, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
@@ -15,17 +16,17 @@ const siblings = new Map<string, Component>()
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
-    /\/(ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard)\.vue$/.test(importer)
+    /\/(ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|LogConfigCard)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
     exports: { default: { inject: ['siblings'], render() {
       const name = path.split('/').at(-1)!
       const card = this.siblings.get(name)
-      return card ? h(card) : h('section', { 'data-card': name }, this.$slots.actions?.())
+      return card ? h(card) : h('section', { 'data-card': name }, name === 'Button.vue' ? this.$slots.default?.() : this.$slots.actions?.())
     } } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|LogConfigCard)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -113,7 +114,8 @@ async function mount(component: Component = Page, props: Record<string, unknown>
     port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_content: '', yaml_revision: null,
   })
   restore = () => read.mockRestore()
-  const app = renderer.createApp(component, props)
+  const route = ref(0)
+  const app = renderer.createApp({ render: () => h(component, { ...props, key: route.value }) })
   app.use(createPinia())
   app.provide('siblings', siblings)
   app.provide(matchedRouteKey, { value: { leaveGuards: new Set() } })
@@ -131,7 +133,9 @@ async function mount(component: Component = Page, props: Record<string, unknown>
     await nextTick()
     expect(prevented).toBeTrue()
   }
-  return { root, tab, panel, findCard, keydown, read, focus: () => currentFocus }
+  return { root, tab, panel, findCard, keydown, read, focus: () => currentFocus,
+    remount: async () => { route.value++; await nextTick(); await settingsTick() },
+  }
 }
 
 for (const target of ['profile', 'override', 'defaults']) {
@@ -331,7 +335,7 @@ async function mountEditor() {
   const config = { port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false,
     yaml_revision: 'a'.repeat(64), yaml_content: 'network: {disconnect_grace_seconds: 30}\nmodel_defaults: {models: {demo: {generation_config_defaults: {thinking_config: {level: LOW}}}}}\n' }
   read.mockResolvedValue(config)
-  await findCard('LogConfigCard')!.fire('onSaved')
+  await refreshCurrentPage()
   const levels = spyOn(systemApi, 'getThinkingLevelsConfig').mockResolvedValue(initialLevels)
   const reconnect = spyOn(systemApi, 'getReconnectConfig').mockResolvedValue(grace(30, 'c'))
   const write = spyOn(systemApi, 'updateConfigYaml').mockImplementation(async yaml_content => {
@@ -469,4 +473,195 @@ test('a YAML confirmation received during a model save queues a fresh read after
     expect(levels.mock.calls).toEqual([[false], [false]])
     expect(save).toHaveBeenCalledTimes(1)
   } finally { save.mockRestore() }
+})
+
+const stock = { success: 8, error: 2, bytes: 1024, keep: 10 }
+const empty = { ...stock, success: 0, error: 0, bytes: 0 }
+const logged = { ok: true, log_level: 'WARNING', dump_requests: false, debug_env_active: false,
+  dump_to_file: false, dump_dir: 'dumps', upstream_snapshot_keep: 10 }
+const updated = { ...logged, port: 8080, auth_enabled: true, proxy_configured: false, yaml_revision: null, yaml_content: '' }
+const cleared = { ok: true, scope: 'all', removed: { success: 8, error: 2 } }
+
+async function mountLogging() {
+  siblings.set('LogConfigCard.vue', (await import('../src/components/settings/LogConfigCard.vue')).default)
+  const inventory = spyOn(operationsApi, 'upstreamSnapshotStats').mockResolvedValue(stock)
+  const save = spyOn(systemApi, 'updateLoggingConfig').mockResolvedValue(logged)
+  const clear = spyOn(operationsApi, 'clearUpstreamSnapshots').mockResolvedValue(cleared)
+  const ui = await mount()
+  await settingsTick()
+  const before = restore
+  restore = () => {
+    before?.(); inventory.mockRestore(); save.mockRestore(); clear.mockRestore()
+    setToken('')
+  }
+  const section = () => ui.panel('general')
+  const select = () => ui.findCard('ConfigSelect')!
+  const keep = () => section().find(n => n.props.label === '成功快照保留条数')!
+  const button = (label: string) => section().find(n => n.props['data-card'] === 'Button.vue' && n.content.includes(label))!
+  const submit = () => button('保存日志配置').fire('onClick')
+  const remove = () => button('全部清理').fire('onClick')
+  const edit = () => select().fire('onUpdate:modelValue', 'WARNING')
+  const toasts = () => useToastStore().toasts.map(t => t.type)
+  return { ...ui, inventory, save, clear, section, select, keep, button, submit, remove, edit, toasts }
+}
+
+test('a log save follows the active settings page without replacing a new draft or repeating the PUT', async () => {
+  const ui = await mountLogging()
+  const ack = Promise.withResolvers<typeof logged>()
+  ui.save.mockReturnValueOnce(ack.promise)
+  ui.edit()
+  const saving = ui.submit()
+  await ui.remount()
+  ui.keep().fire('onUpdate:modelValue', '42')
+  const busy = ui.button('保存日志配置').props.loading
+  await ui.submit()
+  ui.read.mockResolvedValue(updated)
+  ack.resolve(logged); await saving; await settingsTick()
+  expect(ui.save.mock.calls).toEqual([[{ level: 'WARNING' }]])
+  expect([busy, ui.toasts(), ui.read.mock.calls.length, ui.inventory.mock.calls.length]).toEqual([true, [], 3, 3])
+  expect(ui.section().content).not.toContain('不受条数限制')
+  expect([ui.select().props['model-value'], ui.keep().props['model-value']]).toEqual(['WARNING', '42'])
+  await ui.submit()
+  expect(ui.save.mock.calls.at(-1)).toEqual([{ upstream_snapshot_keep: 42 }])
+})
+
+test('an inventory failure is not perpetual loading; topbar retries only a visible card', async () => {
+  const ui = await mountLogging()
+  ui.inventory.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(empty)
+  expect(await refreshCurrentPage()).toBe(false)
+  expect(ui.section().content).toContain('库存读取失败')
+  expect(ui.button('全部清理').props.disabled).toBe(true)
+  ui.tab('transport').fire('onClick'); await nextTick()
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(ui.inventory).toHaveBeenCalledTimes(2)
+  ui.tab('general').fire('onClick'); await settingsTick()
+  expect(ui.section().content).toContain('成功 0 条')
+  expect(ui.section().content).not.toContain('库存读取失败')
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(ui.inventory).toHaveBeenCalledTimes(4)
+})
+
+test.each([true, false])('clearing supersedes a slow inventory read (late success: %p) and serializes mutations', async ok => {
+  const ui = await mountLogging()
+  const old = Promise.withResolvers<typeof stock>()
+  const ack = Promise.withResolvers<typeof cleared>()
+  ui.inventory.mockReturnValueOnce(old.promise).mockResolvedValue(empty)
+  ui.clear.mockReturnValueOnce(ack.promise)
+  const refresh = refreshCurrentPage()
+  const removing = ui.remove()
+  ui.edit()
+  await ui.submit()
+  await ui.button('仅清成功').fire('onClick')
+  ack.resolve(cleared); await removing; await settingsTick()
+  if (ok) old.resolve(stock)
+  else old.reject(new Error('late'))
+  await refresh; await nextTick()
+  expect(ui.clear.mock.calls).toEqual([['all']])
+  expect(ui.save).not.toHaveBeenCalled()
+  expect(ui.inventory).toHaveBeenCalledTimes(3)
+  expect(ui.inventory.mock.calls[1]![0]?.aborted).toBe(true)
+  expect(ui.section().content).toContain('成功 0 条')
+  expect(ui.button('全部清理').props.disabled).toBe(true)
+  expect(ui.select().props['model-value']).toBe('WARNING')
+})
+
+test('the current card rechecks a clear after navigation, never behind a hidden tab', async () => {
+  const ui = await mountLogging()
+  const ack = Promise.withResolvers<typeof cleared>()
+  ui.clear.mockReturnValueOnce(ack.promise)
+  const clearing = ui.remove()
+  await ui.remount()
+  const locked = ui.button('仅清成功').props.disabled
+  ui.tab('models').fire('onClick'); await nextTick()
+  ui.inventory.mockResolvedValue(empty)
+  ack.resolve(cleared); await clearing; await nextTick()
+  expect([locked, ui.toasts(), ui.inventory.mock.calls.length]).toEqual([true, [], 2])
+  ui.tab('general').fire('onClick'); await settingsTick()
+  expect(ui.inventory).toHaveBeenCalledTimes(3)
+  expect(ui.section().content).toContain('成功 0 条')
+  expect(ui.read).toHaveBeenCalledTimes(2)
+})
+
+test.each([true, false])('an old log receipt (success: %p) cannot refresh or unlock another session', async ok => {
+  const ui = await mountLogging()
+  const ack = Promise.withResolvers<typeof logged>()
+  const next = Promise.withResolvers<typeof cleared>()
+  ui.save.mockReturnValueOnce(ack.promise)
+  ui.clear.mockReturnValueOnce(next.promise)
+  ui.edit()
+  const saving = ui.submit()
+  setToken('new-session-fixture'); await ui.remount()
+  const clearing = ui.remove()
+  if (ok) ack.resolve(logged)
+  else ack.reject(new Error('old failed'))
+  await saving; await nextTick()
+  const locked = ui.button('仅清成功').props.disabled
+  const prior = [ui.toasts(), ui.inventory.mock.calls.length, ui.read.mock.calls.length]
+  next.resolve(cleared); await clearing; await settingsTick()
+  expect([locked, prior]).toEqual([true, [[], 2, 2]])
+  expect(ui.toasts()).toEqual(['success'])
+})
+
+test.each(['lost', 'empty', 'invalid', 'rejected'])('logging: %s receipt never confirms or repeats a write', async kind => {
+  const ui = await mountLogging()
+  if (kind === 'empty') ui.save.mockResolvedValueOnce({} as never)
+  else if (kind === 'invalid') ui.save.mockResolvedValueOnce({ ...logged, log_level: 22 } as never)
+  else ui.save.mockRejectedValueOnce(kind === 'lost' ? new Error('offline') : new ApiError(400, 'invalid'))
+  ui.edit()
+  await ui.submit(); await settingsTick()
+  const expected = kind === 'rejected' ? 1 : 2
+  expect(ui.save).toHaveBeenCalledTimes(1)
+  expect(ui.select().props['model-value']).toBe('WARNING')
+  expect(ui.toasts()).toEqual([kind === 'rejected' ? 'error' : 'warning'])
+  expect(ui.read).toHaveBeenCalledTimes(expected)
+  expect(ui.inventory).toHaveBeenCalledTimes(expected)
+})
+
+test('an unexpected clear scope prompts a fresh inventory, not a success or another deletion', async () => {
+  const ui = await mountLogging()
+  ui.clear.mockResolvedValueOnce({ ...cleared, scope: 'success' })
+  ui.inventory.mockResolvedValue({ ...stock, success: 0 })
+  await ui.remove(); await settingsTick()
+  expect(ui.clear.mock.calls).toEqual([['all']])
+  expect(ui.toasts()).toEqual(['warning'])
+  expect(ui.inventory).toHaveBeenCalledTimes(2)
+  expect(ui.read).toHaveBeenCalledTimes(1)
+  expect(ui.button('仅清成功').props.disabled).toBe(true)
+  expect(ui.button('全部清理').props.disabled).toBe(false)
+})
+
+test('a successful log PUT aborts earlier config and inventory reads and preserves a later edit', async () => {
+  const ui = await mountLogging()
+  const old = Promise.withResolvers<typeof updated>()
+  const late = Promise.withResolvers<typeof stock>()
+  const ack = Promise.withResolvers<typeof logged>()
+  ui.read.mockReturnValueOnce(old.promise).mockResolvedValue(updated)
+  ui.inventory.mockReturnValueOnce(late.promise).mockResolvedValue(empty)
+  ui.save.mockReturnValueOnce(ack.promise)
+  const refresh = refreshCurrentPage()
+  ui.edit()
+  const saving = ui.submit()
+  ui.keep().fire('onUpdate:modelValue', '27')
+  ack.resolve(logged); await saving; await settingsTick()
+  old.resolve({ ...updated, log_level: 'ERROR' }); late.resolve(stock)
+  await refresh; await nextTick()
+  expect(ui.read.mock.calls[1]![0]?.aborted).toBe(true)
+  expect(ui.inventory.mock.calls[1]![0]?.aborted).toBe(true)
+  expect(ui.section().content).toContain('成功 0 条')
+  expect([ui.select().props['model-value'], ui.keep().props['model-value']]).toEqual(['WARNING', '27'])
+  expect(ui.toasts()).toEqual(['success'])
+})
+
+test('invalid inventory counts do not enable a destructive action; unchanged tab switches reuse a good read', async () => {
+  const ui = await mountLogging()
+  ui.tab('transport').fire('onClick'); await nextTick()
+  ui.tab('general').fire('onClick'); await nextTick()
+  expect(ui.inventory).toHaveBeenCalledTimes(1)
+  ui.inventory.mockResolvedValueOnce({ ...stock, success: -1 })
+  expect(await refreshCurrentPage()).toBe(false)
+  expect(ui.section().content).toContain('库存读取失败')
+  await ui.remove()
+  expect(ui.clear).not.toHaveBeenCalled()
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(ui.section().content).toContain('成功 8 条')
 })
