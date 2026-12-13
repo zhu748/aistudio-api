@@ -6,12 +6,7 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +25,7 @@ import (
 var errLayout = errors.New("unsafe launcher installation or ownership")
 
 type state struct {
+	Format             string
 	Active             string
 	Candidate, Cleanup *receipt
 	Switching          bool
@@ -39,12 +35,13 @@ type state struct {
 }
 
 type launcher struct {
-	base, port string
-	lock       *os.File
-	key        ed25519.PublicKey
-	state      state
-	current    release
-	client     *http.Client
+	base, port  string
+	lock        *os.File
+	fingerprint string
+	verifier    func(manifest, []byte, []byte) error
+	state       state
+	current     release
+	client      *http.Client
 }
 
 func owned(path string, dir bool) error {
@@ -123,22 +120,15 @@ func (l *launcher) save(s state) error {
 }
 
 func (l *launcher) load(init bool) error {
-	pub, err := readPrivate(filepath.Join(l.base, "release-key.pem"), 2048)
-	if err != nil {
-		return err
+	if _, err := os.Lstat(filepath.Join(l.base, "release-key.pem")); !os.IsNotExist(err) {
+		return errors.New("legacy key installation requires an explicit migration")
 	}
-	block, rest := pem.Decode(pub)
-	if block == nil || block.Type != "PUBLIC KEY" || strings.TrimSpace(string(rest)) != "" {
+	roots, err := readPrivate(filepath.Join(l.base, rootName), 1<<20)
+	if err != nil || !validRoots(roots) {
 		return errLayout
 	}
-	pk, err := x509.ParsePKIXPublicKey(block.Bytes)
-	key, ok := pk.(ed25519.PublicKey)
-	if !ok || err != nil {
-		return errLayout
-	}
-	l.key = key
-	digest := sha256.Sum256(key)
-	fingerprint := hex.EncodeToString(digest[:])
+	fingerprint := digest(roots)
+	l.fingerprint = fingerprint
 	path := filepath.Join(l.base, "state.json")
 	if init {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -170,7 +160,7 @@ func (l *launcher) load(init bool) error {
 				return err
 			}
 		}
-		if err := syncPath(filepath.Join(l.base, "release-key.pem")); err != nil {
+		if err := syncPath(filepath.Join(l.base, rootName)); err != nil {
 			return err
 		}
 		if err := syncPath(seed); err != nil {
@@ -179,11 +169,11 @@ func (l *launcher) load(init bool) error {
 		if err := os.Rename(seed, target); err != nil {
 			return err
 		}
-		return l.save(state{Active: r.Tag, High: serial(r.Tag), Fingerprint: fingerprint, Outcome: "installed"})
+		return l.save(state{Format: stateFormat, Active: r.Tag, High: serial(r.Tag), Fingerprint: fingerprint, Outcome: "installed"})
 	}
-	data, err := readPrivate(path, 16384)
+	data, err := readPrivate(path, 256<<10)
 	var s state
-	if err != nil || json.Unmarshal(data, &s) != nil || s.Fingerprint != fingerprint || serial(s.Active) == 0 ||
+	if err != nil || json.Unmarshal(data, &s) != nil || s.Format != stateFormat || s.Fingerprint != fingerprint || serial(s.Active) == 0 ||
 		s.High < serial(s.Active) || s.Cleanup != nil && s.Candidate != nil || s.Switching && s.Candidate == nil {
 		return errLayout
 	}
@@ -242,12 +232,15 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer lock.Close()
 	l := &launcher{base: base, client: releaseClient(), lock: lock}
-	if err := l.load(args[0] == "install"); err != nil {
-		return err
-	}
 	if args[0] == "install" {
+		if err := l.install(ctx); err != nil {
+			return err
+		}
 		fmt.Println("Verified and installed", l.state.Active)
 		return nil
+	}
+	if err := l.load(false); err != nil {
+		return err
 	}
 	if strings.TrimSpace(os.Getenv("AISTUDIO_WEB_PASSWORD")) == "" {
 		return errors.New("admin password required")

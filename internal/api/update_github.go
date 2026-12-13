@@ -20,10 +20,9 @@ const (
 )
 
 type metadataCache struct {
-	etag      string
-	value     string
-	assets    int
-	immutable bool
+	etag   string
+	value  string
+	assets int
 }
 
 func readUpdateJSON(body io.Reader, out any) bool {
@@ -113,9 +112,9 @@ var releaseTag = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
 
 func (m *updateManager) latestRelease(ctx context.Context, c *updateCheck) {
 	var release struct {
-		Tag                          string `json:"tag_name"`
-		Draft, Prerelease, Immutable bool
-		Assets                       []struct{}
+		Tag               string `json:"tag_name"`
+		Draft, Prerelease bool
+		Assets            []struct{}
 	}
 	code, reason := m.github(ctx, "/releases/latest", &release, &m.release)
 	switch code {
@@ -132,7 +131,6 @@ func (m *updateManager) latestRelease(ctx context.Context, c *updateCheck) {
 		}
 		m.release.value = release.Tag
 		m.release.assets = len(release.Assets)
-		m.release.immutable = release.Immutable
 	case 304:
 	default:
 		c.ReleaseError = reason
@@ -155,6 +153,9 @@ func (m *updateManager) verifyForward(ctx context.Context, head string) string {
 	}
 	if _, reason := m.github(ctx, "/compare/"+m.info.Commit+"..."+head+"?per_page=1", &comparison, nil); reason != "" {
 		return reason
+	}
+	if comparison.Status == "behind" {
+		return "当前版本领先于目标，不允许自动降级。"
 	}
 	if comparison.Status != "ahead" || comparison.Ahead < 1 || comparison.Behind != 0 || comparison.Base.SHA != m.info.Commit {
 		return "当前版本不是目标提交的祖先，不能自动降级或切换分支。"

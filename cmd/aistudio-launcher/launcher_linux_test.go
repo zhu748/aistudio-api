@@ -8,10 +8,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -54,10 +52,64 @@ type fixtureRelease struct {
 	binary []byte
 }
 
+func (f fixtureRelease) index() []byte {
+	layers := []layer{}
+	for _, obj := range []struct {
+		name, media string
+		data        []byte
+	}{{asset, "application/octet-stream", f.binary}, {asset + ".json", "application/json", f.raw}, {asset + ".bundle.json", bundleMedia, f.sig}} {
+		layers = append(layers, layer{obj.media, "sha256:" + digest(obj.data), int64(len(obj.data)), map[string]string{"org.opencontainers.image.title": obj.name}})
+	}
+	b, _ := json.Marshal(map[string]any{"schemaVersion": 2, "mediaType": manifestMedia, "artifactType": nativeMedia, "layers": layers})
+	return b
+}
+
+func (f fixtureRelease) prepare() nativeupdate.Request {
+	return nativeupdate.Request{Action: "prepare", Tag: f.Tag, Commit: f.Commit, RunID: f.RunID, Attempt: f.Attempt, Digest: digest(f.index())}
+}
+
 func (f fixtureRelease) RoundTrip(req *http.Request) (*http.Response, error) {
-	prefix := "https://github.com/" + nativeupdate.Repo + "/releases/download/" + f.Tag + "/" + asset
-	data, ok := map[string][]byte{prefix: f.binary, prefix + ".json": f.raw, prefix + ".json.sig": f.sig}[req.URL.String()]
-	if !ok || req.Method != "GET" || req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" {
+	if req.URL.Host == "api.github.com" {
+		if req.Header.Get("Authorization") != "" || req.Method != "GET" || req.URL.Scheme != "https" {
+			return nil, fmt.Errorf("unexpected API credentials")
+		}
+		repo := map[string]any{"full_name": nativeupdate.Repo, "id": nativeupdate.RepoID, "owner": map[string]any{"id": nativeupdate.OwnerID}}
+		var value any
+		switch strings.TrimPrefix(req.URL.Path, "/repos/"+nativeupdate.Repo) {
+		case "/branches/main":
+			value = map[string]any{"name": "main", "commit": map[string]string{"sha": f.Commit}}
+		case "/actions/workflows/native.yml/runs":
+			if req.URL.Query().Get("head_sha") != f.Commit {
+				return nil, fmt.Errorf("wrong commit")
+			}
+			value = map[string]any{"workflow_runs": []any{map[string]any{
+				"id": f.RunID, "run_number": serial(f.Tag), "run_attempt": f.Attempt, "head_branch": "main", "head_sha": f.Commit, "event": "push", "status": "completed", "conclusion": "success", "path": nativeupdate.Workflow, "repository": repo, "head_repository": repo,
+			}}}
+		case fmt.Sprintf("/actions/runs/%d/attempts/%d/jobs", f.RunID, f.Attempt):
+			var jobs []any
+			for _, name := range []string{"Build and test native gateways", "Publish native amd64", "Publish native arm64"} {
+				jobs = append(jobs, map[string]any{"run_id": f.RunID, "run_attempt": f.Attempt, "name": name, "status": "completed", "conclusion": "success", "head_sha": f.Commit})
+			}
+			value = map[string]any{"jobs": jobs}
+		default:
+			return nil, fmt.Errorf("unexpected path")
+		}
+		data, _ := json.Marshal(value)
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(data)), Body: io.NopCloser(bytes.NewReader(data)), Header: make(http.Header)}, nil
+	}
+	ref := fmt.Sprintf("native-%s-%d-%d-%s", f.Commit, f.RunID, f.Attempt, runtime.GOARCH)
+	index := f.index()
+	address := req.URL.String()
+	data, ok := map[string][]byte{
+		anonymous:                     []byte(`{"token":"public-read"}`),
+		registry + "manifests/" + ref: index, registry + "manifests/sha256:" + digest(index): index,
+		registry + "blobs/sha256:" + digest(f.binary): f.binary, registry + "blobs/sha256:" + digest(f.raw): f.raw, registry + "blobs/sha256:" + digest(f.sig): f.sig,
+	}[address]
+	want := "Bearer public-read"
+	if address == anonymous {
+		want = ""
+	}
+	if !ok || req.Method != "GET" || req.Header.Get("Authorization") != want || req.Header.Get("Cookie") != "" {
 		return nil, fmt.Errorf("unexpected request")
 	}
 	return &http.Response{StatusCode: 200, ContentLength: int64(len(data)), Body: io.NopCloser(bytes.NewReader(data)), Header: make(http.Header)}, nil
@@ -106,12 +158,12 @@ func testReleases(t *testing.T) (ed25519.PrivateKey, fixtureRelease, fixtureRele
 		run("go", "build", "-trimpath", "-tags", "aistudio_native", "-ldflags=-s -w", "-o", path, "./cmd/aistudio-api")
 		b := read(t, path)
 		h := sha256.Sum256(b)
-		m := manifest{1, 1, nativeupdate.Repo, tag, runtime.GOOS, runtime.GOARCH, sha, hex.EncodeToString(h[:]), int64(len(b))}
+		m := manifest{serial(tag) + 100, 1, 2, 1, nativeupdate.Repo, tag, runtime.GOOS, runtime.GOARCH, sha, hex.EncodeToString(h[:]), int64(len(b))}
 		raw, err := json.Marshal(m)
 		must(t, err)
 		return fixtureRelease{release{m, raw, ed25519.Sign(priv, raw)}, b}
 	}
-	return priv, build("v1"), build("v2")
+	return priv, build("build-1"), build("build-2")
 }
 
 func installFixture(t *testing.T, priv ed25519.PrivateKey, old, next fixtureRelease) *launcher {
@@ -120,16 +172,14 @@ func installFixture(t *testing.T, priv ed25519.PrivateKey, old, next fixtureRele
 	must(t, os.Chmod(base, 0700))
 	must(t, os.Mkdir(filepath.Join(base, "runtime"), 0700))
 	must(t, durable(filepath.Join(base, "runtime", "accounts.db"), []byte("preserve")))
-	seed := filepath.Join(base, "seed")
-	must(t, os.Mkdir(seed, 0700))
-	pub, err := x509.MarshalPKIXPublicKey(priv.Public())
-	must(t, err)
-	must(t, durable(filepath.Join(base, "release-key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})))
-	for suffix, b := range map[string][]byte{"": old.binary, ".json": old.raw, ".json.sig": old.sig} {
-		must(t, durable(filepath.Join(seed, asset+suffix), b))
-	}
-	l := &launcher{base: base, client: &http.Client{Transport: next}}
-	must(t, l.load(true))
+	l := &launcher{base: base, client: &http.Client{Transport: old}, verifier: func(m manifest, raw, bundle []byte) error {
+		if !ed25519.Verify(priv.Public().(ed25519.PublicKey), raw, bundle) {
+			return errRelease
+		}
+		return nil
+	}}
+	must(t, l.installCurrent(t.Context(), func(context.Context) ([]byte, error) { return []byte(`{"mediaType":"test-only"}`), nil }))
+	l.client.Transport = next
 	if l.load(true) == nil {
 		t.Fatal("reinstalled over existing state")
 	}
@@ -142,7 +192,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 	priv, old, next := testReleases(t)
 	t.Run("reject-wrong-signature-platform-version", func(t *testing.T) {
 		l := installFixture(t, priv, old, next)
-		if _, err := signed(l.key, next.raw, old.sig); err == nil {
+		if _, err := l.signed(next.raw, old.sig); err == nil {
 			t.Fatal("accepted wrong signature")
 		}
 		for _, change := range []func(*manifest){
@@ -158,12 +208,12 @@ func TestSignedNativeLifecycle(t *testing.T) {
 			change(&m)
 			raw, err := json.Marshal(m)
 			must(t, err)
-			if _, err := signed(l.key, raw, ed25519.Sign(priv, raw)); err == nil {
+			if _, err := l.signed(raw, ed25519.Sign(priv, raw)); err == nil {
 				t.Fatal("accepted unsupported manifest")
 			}
 		}
-		for _, tag := range []string{"v0", "v1", "v01", "latest", "../../anything"} {
-			if _, err := l.candidate(t.Context(), tag); err == nil {
+		for _, tag := range []string{"build-0", "build-1", "build-01", "latest", "../../anything"} {
+			if _, err := l.candidate(t.Context(), nativeupdate.Request{Action: "check", Tag: tag, Commit: next.Commit, RunID: next.RunID, Attempt: next.Attempt}); err == nil {
 				t.Fatal("allowed rollback")
 			}
 		}
@@ -171,7 +221,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 			t.Fatal("accepted wrong digest")
 		}
 		must(t, l.discard(false))
-		absent(t, filepath.Join(l.base, ".stage-v2"))
+		absent(t, filepath.Join(l.base, ".stage-build-2"))
 		m := old.manifest
 		m.Commit = next.Commit
 		path := filepath.Join(l.base, old.Tag, asset)
@@ -198,6 +248,29 @@ func TestSignedNativeLifecycle(t *testing.T) {
 			t.Fatal("accepted hardlink")
 		}
 	})
+	t.Run("old-key-installation-and-stale-reference", func(t *testing.T) {
+		l := installFixture(t, priv, old, next)
+		for _, change := range []func(*nativeupdate.Request){
+			func(q *nativeupdate.Request) { q.Digest = strings.Repeat("a", 64) },
+			func(q *nativeupdate.Request) { q.Attempt++ },
+			func(q *nativeupdate.Request) { q.RunID++ },
+			func(q *nativeupdate.Request) { q.Commit = old.Commit },
+			func(q *nativeupdate.Request) { q.Tag = "build-3" },
+		} {
+			q := next.prepare()
+			change(&q)
+			if _, err := l.candidate(t.Context(), q); err == nil {
+				t.Fatal("candidate changed after confirmation")
+			}
+		}
+		must(t, durable(filepath.Join(l.base, "release-key.pem"), []byte("legacy")))
+		if l.load(false) == nil || l.install(t.Context()) == nil {
+			t.Fatal("silently changed legacy trust model")
+		}
+		if !l.matches(old.release) {
+			t.Fatal("modified legacy installation")
+		}
+	})
 	t.Run("lost-private-ack", func(t *testing.T) {
 		l := installFixture(t, priv, old, next)
 		// The old gateway times out while the launcher is saving its journal.
@@ -210,7 +283,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 		p := &process{conn: conn, dec: json.NewDecoder(conn), enc: json.NewEncoder(conn)}
 		done := make(chan string, 1)
 		go func() { done <- l.handle(ctx, p) }()
-		q := nativeupdate.Request{Action: "prepare", Tag: next.Tag, Commit: next.Commit}
+		q := next.prepare()
 		must(t, json.NewEncoder(peer).Encode(q))
 		var reply nativeupdate.Reply
 		must(t, json.NewDecoder(peer).Decode(&reply))
@@ -273,7 +346,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 				t.Fatalf("wrong outcome: %+v", l.state)
 			}
 			absent(t, filepath.Join(l.base, removed))
-			absent(t, filepath.Join(l.base, ".stage-v2"))
+			absent(t, filepath.Join(l.base, ".stage-build-2"))
 			if string(read(t, filepath.Join(runtimeDir, "accounts.db"))) != "preserve" {
 				t.Fatal("data changed")
 			}
@@ -282,9 +355,9 @@ func TestSignedNativeLifecycle(t *testing.T) {
 	for _, phase := range []string{"prepared", "probation", "committed", "partial-cleanup", "cleanup-warning"} {
 		t.Run(phase, func(t *testing.T) {
 			l := installFixture(t, priv, old, next)
-			_, err := l.prepare(t.Context(), nativeupdate.Request{Tag: next.Tag, Commit: next.Commit})
+			_, err := l.prepare(t.Context(), next.prepare())
 			must(t, err)
-			if _, err := l.candidate(t.Context(), next.Tag); err == nil {
+			if _, err := l.candidate(t.Context(), next.prepare()); err == nil {
 				t.Fatal("second update during preparation")
 			}
 			s := l.state
@@ -306,7 +379,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 			if phase == "cleanup-warning" {
 				must(t, durable(sentinel, []byte("preserve")))
 			}
-			l = &launcher{base: l.base}
+			l = &launcher{base: l.base, verifier: l.verifier}
 			must(t, l.load(false))
 			if phase == "committed" && !l.matches(old.release) {
 				t.Fatal("retired old version before restart admission")
@@ -331,11 +404,12 @@ func TestSignedNativeLifecycle(t *testing.T) {
 
 func TestAssetRedirectAllowlist(t *testing.T) {
 	client := releaseClient()
-	for _, host := range []string{"github.com", "release-assets.githubusercontent.com", "release-assets.githubusercontent.com.evil.invalid", "elsewhere.invalid"} {
+	for _, host := range []string{"github.com", "pkg-containers.githubusercontent.com", "release-assets.githubusercontent.com.evil.invalid", "elsewhere.invalid"} {
 		req := &http.Request{URL: &url.URL{Scheme: "https", Host: host}, Header: make(http.Header)}
 		req.Header.Set("Referer", "sensitive")
-		err := client.CheckRedirect(req, []*http.Request{{}})
-		if (err == nil) != (host == "release-assets.githubusercontent.com") || (err == nil && req.Referer() != "") {
+		req.Header.Set("Authorization", "must-not-redirect")
+		err := client.CheckRedirect(req, []*http.Request{{URL: &url.URL{Scheme: "https", Host: "ghcr.io", Path: "/v2/" + nativeupdate.Repo + "/blobs/sha256:test"}}})
+		if (err == nil) != (host == "pkg-containers.githubusercontent.com") || (err == nil && (req.Referer() != "" || req.Header.Get("Authorization") != "")) {
 			t.Fatalf("bad redirect policy %q", host)
 		}
 	}

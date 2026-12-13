@@ -53,6 +53,9 @@ func (s *Server) AwaitNative() error {
 }
 
 type nativeCandidate struct {
+	build        nativeupdate.Build
+	digest       string
+	RunID        int64  `json:"run_id"`
 	Tag          string `json:"tag"`
 	Commit       string `json:"commit"`
 	Confirmation string `json:"confirmation"`
@@ -69,6 +72,10 @@ func (m *updateManager) nativeStatus(s *Server) *nativeupdate.Reply {
 	return &r
 }
 
+func (m *updateManager) nativeBuild(ctx context.Context, head string) (nativeupdate.Build, string) {
+	return nativeupdate.Current(head, func(path string, out any) string { _, reason := m.github(ctx, path, out, nil); return reason })
+}
+
 func (m *updateManager) nativeCheck(ctx context.Context, s *Server, c *updateCheck) string {
 	status := m.nativeStatus(s)
 	if status.Error != "" {
@@ -77,20 +84,21 @@ func (m *updateManager) nativeCheck(ctx context.Context, s *Server, c *updateChe
 	if status.CleanupPending {
 		return "启动器将在下次启动重试清理，请先检查文件权限。"
 	}
-	if c.Release == "" || !m.release.immutable {
-		return "暂无可核实的不可变正式版。不会直接安装 main 或普通附件。"
-	}
-	if c.Release == status.Tag {
-		return "当前已是最新正式版。"
-	}
-	r := s.native.Call(nativeupdate.Request{Action: "check", Tag: c.Release})
-	if r.Error != "" || r.Tag != c.Release || !fullSHA.MatchString(r.Commit) {
-		return "未找到适合本平台的更高签名版本，或暂时无法验证。"
-	}
-	if reason := m.verifyForward(ctx, r.Commit); reason != "" {
+	if reason := m.verifyForward(ctx, c.Head); reason != "" {
 		return reason
 	}
-	c.Native = &nativeCandidate{Tag: r.Tag, Commit: r.Commit, Confirmation: randomHex(24)}
+	b, reason := m.nativeBuild(ctx, c.Head)
+	if reason != "" {
+		return reason
+	}
+	r := s.native.Call(nativeupdate.Request{Action: "check", Tag: b.Tag(), Commit: b.Commit, RunID: b.ID, Attempt: b.Attempt})
+	if r.Error != "" || r.Tag != b.Tag() || r.Commit != b.Commit || r.Digest == "" {
+		return "尚无可验证的更新。请检查本平台的 GitHub 构建来源、下载连接和启动器版本。"
+	}
+	if head, reason := m.mainHead(ctx); reason != "" || head != b.Commit {
+		return "主分支已变化或无法核实，请重新检查。"
+	}
+	c.Native = &nativeCandidate{Tag: b.Tag(), Commit: b.Commit, Confirmation: randomHex(24), RunID: b.ID, build: b, digest: r.Digest}
 	return ""
 }
 
@@ -109,7 +117,7 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 		reject("当前版本或启动器状态无法核实。")
 		return
 	}
-	q := nativeupdate.Request{Action: "prepare", Tag: n.Tag, Commit: n.Commit}
+	q := nativeupdate.Request{Action: "prepare", Tag: n.Tag, Commit: n.Commit, RunID: n.build.ID, Attempt: n.build.Attempt, Digest: n.digest}
 	prepared := s.native.Call(q)
 	if prepared.Error != "" {
 		reject("下载或签名、架构、提交、摘要复核失败。")
@@ -121,10 +129,13 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 			s.native.Call(nativeupdate.Request{Action: "cancel"})
 		}
 	}()
-	var latest updateCheck
-	m.latestRelease(ctx, &latest)
-	if prepared.Commit != target || prepared.Tag != n.Tag || latest.Release != n.Tag || !m.release.immutable || m.verifyForward(ctx, target) != "" {
-		reject("正式版已变化或无法复核，未切换。请重新检查版本。")
+	latest, why := m.nativeBuild(ctx, target)
+	if prepared.Commit != target || prepared.Tag != n.Tag || why != "" || latest != n.build || m.verifyForward(ctx, target) != "" {
+		reject("构建或提交已变化，未切换。请重新检查版本。")
+		return
+	}
+	if head, reason := m.mainHead(ctx); reason != "" || head != target {
+		reject("main 已变化或无法核实，未切换。请重新检查版本。")
 		return
 	}
 	s.mu.Lock()

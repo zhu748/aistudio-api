@@ -8,6 +8,7 @@ export interface Deployment {
 }
 
 interface SignedCandidate {
+  run_id?: number
   tag: string
   commit: string
   confirmation: string
@@ -64,7 +65,7 @@ function post<T>(path: string, data: object = {}, expectedStatus?: number) {
 
 export const updatesApi = {
   local: () => request<UpdateInfo>('/api/updates', { cache: 'no-store', redirect: 'error' }),
-  check: () => post<UpdateInfo>('check'),
+  check: () => request<UpdateInfo>('/api/updates/check', { method: 'POST', body: '{}', redirect: 'error', cache: 'no-store', timeoutMs: 90000 }),
   token: (token: string, revision: string) => post<UpdateInfo>('token', { token, revision }),
   async applyNative(candidate: SignedCandidate) {
     if (!candidate.confirmation || !/^[a-f0-9]{40}$/.test(candidate.commit)) throw new Error('请重新检查版本。')

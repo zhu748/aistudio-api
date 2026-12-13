@@ -22,16 +22,16 @@ func (c *mockLauncher) Call(q nativeupdate.Request) nativeupdate.Reply {
 		return nativeupdate.Reply{Error: "invalid"}
 	}
 	if q.Action == "status" || q.Action == "ready" {
-		return nativeupdate.Reply{Tag: "v1", Commit: updateOld, Outcome: "installed"}
+		return nativeupdate.Reply{Tag: "build-1", Commit: updateOld, Outcome: "installed"}
 	}
 	if q.Action == "prepare" && c.started != nil {
 		close(c.started)
 		<-c.proceed
 	}
-	if q.Action != "cancel" && (q.Tag != "v2" || q.Action != "check" && q.Commit != updateNew) {
+	if q.Action != "cancel" && (q.Tag != "build-2" || q.Commit != updateNew || q.RunID != 81 || q.Attempt != 1 || (q.Action == "prepare" && q.Digest != strings.Repeat("d", 64))) {
 		panic("client controls the target")
 	}
-	return nativeupdate.Reply{Tag: "v2", Commit: updateNew}
+	return nativeupdate.Reply{Tag: "build-2", Commit: updateNew, Digest: strings.Repeat("d", 64)}
 }
 
 func nativeFixture(t *testing.T) (*mockUpdate, *mockLauncher) {
@@ -50,7 +50,7 @@ func (f *mockUpdate) nativeProof() string {
 	var info updateInfo
 	raw := f.do("/check", "{}", 200)
 	if json.Unmarshal([]byte(raw), &info) != nil || info.Native == nil || info.Native.Commit != updateOld || info.Check == nil ||
-		info.Check.Native == nil || info.Check.Native.Commit != updateNew || info.Check.Native.Tag != "v2" || info.Check.Native.Confirmation == "" || info.Check.Confirmation != "" {
+		info.Check.Native == nil || info.Check.Native.Commit != updateNew || info.Check.Native.Tag != "build-2" || info.Check.Native.Confirmation == "" || info.Check.Confirmation != "" {
 		f.t.Fatalf("bad native offer: %s", raw)
 	}
 	return fmt.Sprintf(`{"confirmation":"%s","target":"%s","accept_restart":true}`, info.Check.Native.Confirmation, updateNew)
@@ -94,8 +94,8 @@ func TestNativeProbation(t *testing.T) {
 func TestNativeUpdateWithoutBranchMetadata(t *testing.T) {
 	f, _ := nativeFixture(t)
 	f.fault = "native-no-main"
-	f.nativeProof()
-	if f.server.updates.info.Check.Head != "" || f.writes.Load() != 0 {
+	res := f.do("/check", "{}", 200)
+	if strings.Contains(res, "confirmation") || f.server.updates.info.Check.Head != "" || f.writes.Load() != 0 {
 		t.Fatal("unexpected branch or deployment")
 	}
 }
@@ -111,7 +111,7 @@ func TestNativeUpdateAdmission(t *testing.T) {
 	f.do(path, strings.ReplaceAll(proof, updateNew, updateOld), 409)
 	f.do(path, strings.ReplaceAll(proof, "true", "false"), 409)
 	f.do("/apply", proof, 409)
-	f.fault = "native304"
+	f.fault = "304"
 	done := make(chan string, 1)
 	go func() { done <- f.do(path, proof, 202) }()
 	select {
@@ -131,7 +131,7 @@ func TestNativeUpdateAdmission(t *testing.T) {
 }
 
 func TestNativeUpdateUnavailable(t *testing.T) {
-	for _, mode := range []string{"unmanaged", "dirty", "unknown", "docker", "no-release", "mutable", "bad-signature", "broken-launcher", "expired", "busy", "changed", "delay", "corrupt", "no-ack"} {
+	for _, mode := range []string{"unmanaged", "dirty", "unknown", "docker", "working", "bad-workflow", "wrong-head", "wrong-attempt", "missing-job", "diverged", "fork", "bad-signature", "broken-launcher", "expired", "busy", "changed", "delay", "corrupt", "no-ack"} {
 		t.Run(mode, func(t *testing.T) {
 			f, link := nativeFixture(t)
 			m := f.server.updates
@@ -146,7 +146,7 @@ func TestNativeUpdateUnavailable(t *testing.T) {
 				m.info.Commit = ""
 			case "docker":
 				m.info.Mode = "docker"
-			case "no-release", "mutable":
+			case "working", "bad-workflow", "wrong-head", "wrong-attempt", "missing-job", "diverged", "fork":
 				f.fault = mode
 			case "bad-signature":
 				link.corrupt = "check"
@@ -164,7 +164,7 @@ func TestNativeUpdateUnavailable(t *testing.T) {
 				case "delay":
 					f.server.updateGuard.edits = 1
 				case "changed":
-					f.fault = "no-release"
+					f.fault = "changed"
 				case "corrupt":
 					link.corrupt = "prepare"
 				case "no-ack":

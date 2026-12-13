@@ -30,7 +30,7 @@ const storage = {
   unavailable: '部署密钥或密文不可用，请检查服务端配置。',
 }
 const instructions = {
-  standalone: '普通 Go 构建、go run、Windows 等未托管程序需备份数据、重新构建并手动切换。仅 Linux amd64 / arm64 专用启动器可安装官方签名版。',
+  standalone: '普通 Go 构建、go run、Windows 等未托管程序需备份数据、重新构建并手动切换。仅 Linux amd64 / arm64 专用启动器可自动验证 main 构建。',
   docker: 'Docker / Compose：备份数据卷，核对目标镜像的完整摘要与提交，在宿主机按摘要重新部署。请保留旧摘要以便回滚。',
   render: 'Render：也可在控制台选择 Manual Deploy → Deploy a specific commit。挂载磁盘可能短暂停机；无磁盘时本地数据不会保留。',
 }
@@ -202,7 +202,7 @@ onMounted(() => { void load() })
             {{ info.native.error }}
           </p>
           <template v-else>
-            <p>Linux 启动器 · 当前签名版 {{ info.native.tag }}</p>
+            <p>Linux 启动器 · 当前构建 {{ info.native.tag }}</p>
             <p v-if="info.native.outcome === 'updated'">
               最近一次更新已通过版本与进程健康检查。刷新页面加载新版界面。
             </p>
@@ -222,7 +222,8 @@ onMounted(() => { void load() })
           class="space-y-2"
         >
           <p>
-            GitHub 正式版：{{ check.release ? check.release + ' · ' + check.assets + ' 个附件' : check.release_error }}
+            <span v-if="info.native">Linux · main 最新推送</span>
+            <span v-else>GitHub 正式版：{{ check.release ? check.release + ' · ' + check.assets + ' 个附件' : check.release_error }}</span>
             · {{ new Date(check.checked_at).toLocaleString() }}
           </p>
           <p
@@ -236,7 +237,12 @@ onMounted(() => { void load() })
             class="space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900"
           >
             <p class="break-all">
-              已验证签名清单 · {{ check.native.tag }} · {{ check.native.commit }}
+              已验证 GitHub 构建来源 · <a
+                class="underline"
+                :href="repository + '/actions/runs/' + check.native.run_id"
+                target="_blank"
+                rel="noreferrer"
+              >{{ check.native.tag }}</a> · {{ check.native.commit }}
             </p>
             <p>下载并验证程序后将短暂重启，可能中断流式请求。启动检查失败自动恢复旧版；成功后清理旧程序，不删除配置、账号和数据。</p>
             <label class="flex items-start gap-2">
@@ -329,7 +335,7 @@ onMounted(() => { void load() })
           正在下载和验证。如连接中断，请重新登录核实，勿重复提交。
         </p>
         <p class="leading-relaxed">
-          {{ info.native ? '仅接受维护者签名的更高正式版，不直接安装 main。' : instructions[info.mode] }}
+          {{ info.native ? '跟随 main 最新推送。只有对应的 Linux 构建成功且 GitHub 来源核验通过，才能确认更新。' : instructions[info.mode] }}
           <a
             class="text-brand-700 underline"
             :href="repository + '/blob/main/docs/' + (info.mode === 'standalone' ? 'NATIVE_UPDATE.md' : 'ONLINE_UPDATE.md')"
@@ -360,7 +366,7 @@ onMounted(() => { void load() })
       <h3 class="font-semibold text-sm text-slate-900">
         GitHub Token（可选） · {{ info.token_set ? '已配置' : '未配置' }}
       </h3>
-      <p>用于提高版本检查限额，仅需 Contents 读取权限，Render 部署核验另需 Actions 读取权限。{{ storage[info.token_source] }}</p>
+      <p>用于提高版本检查限额，仅需 Contents 读取权限，核验 Linux 或 Render 构建另需 Actions 读取权限。{{ storage[info.token_source] }}</p>
       <p
         v-if="!canWrite"
         class="text-amber-700"

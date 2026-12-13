@@ -169,15 +169,15 @@ func (l *launcher) healthy(ctx context.Context, p *process) bool {
 func (l *launcher) prepare(ctx context.Context, q nativeupdate.Request) (release, error) {
 	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
-	r, err := l.candidate(ctx, q.Tag)
+	r, err := l.candidate(ctx, q)
 	if err != nil || r.Commit != q.Commit {
 		return release{}, errRelease
 	}
 	if l.current.Tag != l.state.Active || !l.matches(l.current) {
 		return release{}, errRelease
 	}
-	err = l.stage(r, func(w io.Writer) error { return l.download(ctx, q.Tag, "", r.Size, w) })
-	return r, err
+	err = l.stage(r.release, func(w io.Writer) error { return l.downloadBinary(ctx, r, w) })
+	return r.release, err
 }
 
 func (l *launcher) handle(ctx context.Context, p *process) string {
@@ -193,13 +193,13 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 		switch q.Action {
 		case "status":
 		case "check":
-			check, cancel := context.WithTimeout(ctx, 7*time.Second)
-			candidate, err := l.candidate(check, q.Tag)
+			check, cancel := context.WithTimeout(ctx, 25*time.Second)
+			candidate, err := l.candidate(check, q)
 			cancel()
 			if err != nil {
 				reply.Error = "没有可验证的更高版本，或签名、平台不匹配。"
 			} else {
-				reply.Tag, reply.Commit = candidate.Tag, candidate.Commit
+				reply.Tag, reply.Commit, reply.Digest = candidate.Tag, candidate.Commit, candidate.ociDigest
 			}
 		case "prepare":
 			r, err := l.prepare(ctx, q)
@@ -219,7 +219,7 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 			}
 			prepared = release{}
 		case "activate":
-			if prepared.Tag == "" || q.Tag != prepared.Tag || q.Commit != prepared.Commit {
+			if prepared.Tag == "" || q.Tag != prepared.Tag || q.Commit != prepared.Commit || q.RunID != prepared.RunID || q.Attempt != prepared.Attempt {
 				return ""
 			}
 			// The administrator's final admission checks run after staging. Verify

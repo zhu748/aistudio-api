@@ -3,36 +3,30 @@
 package main
 
 import (
-	"bytes"
-	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
-	"time"
-
-	"aistudioapi/internal/nativeupdate"
 )
 
 const asset = "aistudio-api-linux-" + runtime.GOARCH
 const maxBinary = 96 << 20
 
-var tagFormat = regexp.MustCompile(`^v[1-9][0-9]{0,11}$`)
-var shaFormat = regexp.MustCompile(`^[a-f0-9]{40}$`)
+var tagFormat = regexp.MustCompile(`^build-[1-9][0-9]{0,11}$`)
+
 var digestFormat = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var errRelease = errors.New("invalid signed native release")
 
 type manifest struct {
+	RunID      int64  `json:"run_id"`
+	Attempt    int64  `json:"run_attempt"`
 	Schema     int    `json:"schema"`
 	DataSchema int    `json:"data_schema"`
 	Repo       string `json:"repo"`
@@ -53,20 +47,8 @@ func serial(tag string) int64 {
 	if !tagFormat.MatchString(tag) {
 		return 0
 	}
-	n, _ := strconv.ParseInt(tag[1:], 10, 64)
+	n, _ := strconv.ParseInt(tag[6:], 10, 64)
 	return n
-}
-
-func signed(key ed25519.PublicKey, raw, sig []byte) (release, error) {
-	var m manifest
-	if len(key) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize || len(raw) > 4096 ||
-		!ed25519.Verify(key, raw, sig) || json.Unmarshal(raw, &m) != nil ||
-		m.Schema != 1 || m.DataSchema != 1 || m.Repo != nativeupdate.Repo || serial(m.Tag) == 0 ||
-		m.OS != runtime.GOOS || m.Arch != runtime.GOARCH || !shaFormat.MatchString(m.Commit) ||
-		!digestFormat.MatchString(m.Digest) || m.Size <= 0 || m.Size > maxBinary {
-		return release{}, errRelease
-	}
-	return release{m, raw, sig}, nil
 }
 
 func verifyExecutable(path string, m manifest) error {
@@ -105,70 +87,15 @@ func (l *launcher) local(dir string) (release, error) {
 	if err != nil {
 		return release{}, err
 	}
-	sig, err := readPrivate(filepath.Join(dir, asset+".json.sig"), ed25519.SignatureSize)
+	sig, err := readPrivate(filepath.Join(dir, asset+".bundle.json"), maxBundle)
 	if err != nil {
 		return release{}, err
 	}
-	rel, err := signed(l.key, raw, sig)
+	rel, err := l.signed(raw, sig)
 	if err != nil {
 		return release{}, err
 	}
 	return rel, verifyExecutable(filepath.Join(dir, asset), rel.manifest)
-}
-
-func releaseClient() *http.Client {
-	return &http.Client{
-		Timeout:   55 * time.Second,
-		Transport: &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 15 * time.Second},
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			// Public assets only. No API token, cookies, environment proxy, mirrors
-			// or response-provided download URLs. Permit just GitHub's asset CDN.
-			if len(via) != 1 || r.URL.Scheme != "https" || r.URL.Host != "release-assets.githubusercontent.com" || r.URL.User != nil {
-				return http.ErrUseLastResponse
-			}
-			r.Header.Del("Referer")
-			return nil
-		},
-	}
-}
-
-func (l *launcher) download(ctx context.Context, tag, suffix string, limit int64, w io.Writer) error {
-	if serial(tag) == 0 || (suffix != "" && suffix != ".json" && suffix != ".json.sig") {
-		return errRelease
-	}
-	address := "https://github.com/" + nativeupdate.Repo + "/releases/download/" + tag + "/" + asset + suffix
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return errRelease
-	}
-	res, err := l.client.Do(req)
-	if err != nil {
-		return errRelease
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 || res.ContentLength > limit {
-		return errRelease
-	}
-	n, err := io.Copy(w, io.LimitReader(res.Body, limit+1))
-	if err != nil || n > limit {
-		return errRelease
-	}
-	return nil
-}
-
-func (l *launcher) candidate(ctx context.Context, tag string) (release, error) {
-	if serial(tag) <= l.state.High || l.state.Cleanup != nil || l.state.Candidate != nil {
-		return release{}, errRelease
-	}
-	raw, sig := new(bytes.Buffer), new(bytes.Buffer)
-	if l.download(ctx, tag, ".json", 4096, raw) != nil || l.download(ctx, tag, ".json.sig", 64, sig) != nil {
-		return release{}, errRelease
-	}
-	r, err := signed(l.key, raw.Bytes(), sig.Bytes())
-	if err != nil || r.Tag != tag || r.Commit == l.current.Commit {
-		return release{}, errRelease
-	}
-	return r, nil
 }
 
 // No archives, extraction paths or hooks. Publish a complete immutable slot
@@ -192,7 +119,7 @@ func (l *launcher) stage(r release, copyBinary func(io.Writer) error) error {
 	if err := durable(filepath.Join(tmp, asset+".json"), r.raw); err != nil {
 		return err
 	}
-	if err := durable(filepath.Join(tmp, asset+".json.sig"), r.sig); err != nil {
+	if err := durable(filepath.Join(tmp, asset+".bundle.json"), r.sig); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(filepath.Join(tmp, asset), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0500)

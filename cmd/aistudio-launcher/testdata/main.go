@@ -61,8 +61,12 @@ func main() {
 		if err := os.Rename("request", "requested"); err != nil {
 			panic(err)
 		}
+		var digest string
 		for _, action := range []string{"check", "prepare", "activate"} {
-			r := c.Call(nativeupdate.Request{Action: action, Tag: "v2", Commit: string(target)})
+			r := c.Call(nativeupdate.Request{Action: action, Tag: "build-2", Commit: string(target), RunID: 102, Attempt: 1, Digest: digest})
+			if action == "check" {
+				digest = r.Digest
+			}
 			if r.Commit != string(target) || r.Error != "" {
 				panic("request rejected: " + action)
 			}

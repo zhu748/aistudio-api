@@ -15,11 +15,14 @@ const ControlEnv = "AISTUDIO_NATIVE_CONTROL"
 const Repo = "zhu748/aistudio-api"
 
 type Request struct {
-	Action string
-	Tag    string
-	Commit string
+	RunID, Attempt int64
+	Digest         string
+	Action         string
+	Tag            string
+	Commit         string
 }
 type Reply struct {
+	Digest         string `json:"digest,omitempty"`
 	CleanupPending bool   `json:"cleanup_pending,omitempty"`
 	Tag            string `json:"tag,omitempty"`
 	Commit         string `json:"commit,omitempty"`
@@ -60,6 +63,8 @@ func (c *Client) Call(q Request) Reply {
 	defer c.mu.Unlock()
 	timeout := 10 * time.Second
 	switch q.Action {
+	case "check", "activate":
+		timeout = 35 * time.Second
 	case "prepare":
 		timeout = 90 * time.Second
 	case "ready":

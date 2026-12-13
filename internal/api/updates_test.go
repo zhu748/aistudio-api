@@ -173,18 +173,40 @@ func (f *mockUpdate) RoundTrip(r *http.Request) (*http.Response, error) {
 			status = 304
 		}
 		body = `{"tag_name":"v1.0.0","assets":[{"browser_download_url":"https://elsewhere.invalid/"}]}`
-		if f.fault == "native" || f.fault == "native-no-main" {
-			body = `{"tag_name":"v2","immutable":true,"assets":[{},{},{}]}`
-			headers.Set("ETag", `"native"`)
-		}
-		if f.fault == "native304" && r.Header.Get("If-None-Match") == `"native"` {
-			status = 304
-		}
 	case strings.HasSuffix(u.Path, "/compare/"+updateOld+"..."+updateNew):
 		body = `{"status":"ahead","ahead_by":3,"behind_by":0,"merge_base_commit":{"sha":"` + updateOld + `"}}`
 		if f.fault == "diverged" {
 			body = strings.ReplaceAll(body, "ahead", "diverged")
 		}
+	case strings.HasSuffix(u.Path, "/actions/workflows/native.yml/runs"):
+		if u.Query().Get("head_sha") != updateNew || u.Query().Get("event") != "push" || u.Query().Get("branch") != "main" {
+			f.t.Fatal("native branch binding")
+		}
+		repo := `{"full_name":"zhu748/aistudio-api","id":1486114678,"owner":{"id":212748551}}`
+		body = `{"workflow_runs":[{"id":81,"run_number":2,"run_attempt":1,"head_branch":"main","head_sha":"` + updateNew + `","event":"push","status":"completed","conclusion":"success","path":".github/workflows/native.yml","repository":` + repo + `,"head_repository":` + repo + `}]}`
+		switch f.fault {
+		case "working":
+			body = strings.ReplaceAll(body, "completed", "in_progress")
+		case "bad-workflow":
+			body = strings.ReplaceAll(body, "native.yml", "other.yml")
+		case "fork":
+			body = strings.ReplaceAll(body, "1486114678", "123")
+		case "wrong-head":
+			body = strings.ReplaceAll(body, updateNew, updateOld)
+		}
+	case strings.HasSuffix(u.Path, "/actions/runs/81/attempts/1/jobs"):
+		var jobs []map[string]any
+		for _, name := range []string{"Build and test native gateways", "Publish native amd64", "Publish native arm64"} {
+			jobs = append(jobs, map[string]any{"run_id": 81, "run_attempt": 1, "head_sha": updateNew, "name": name, "status": "completed", "conclusion": "success"})
+		}
+		if f.fault == "missing-job" {
+			jobs = jobs[1:]
+		}
+		if f.fault == "wrong-attempt" {
+			jobs[1]["run_attempt"] = 3
+		}
+		b, _ := json.Marshal(map[string]any{"jobs": jobs})
+		body = string(b)
 	case strings.HasSuffix(u.Path, "/actions/workflows/docker.yml/runs"):
 		if u.Query().Get("head_sha") != updateNew || u.Query().Get("branch") != "main" || u.Query().Get("event") != "push" {
 			f.t.Error("not bound to target")

@@ -3,12 +3,12 @@
 用管理密码登录，在 **系统与协议配置 → 版本与更新** 检查。打开页面或点击「读取本机信息」只刷新本地版本和令牌状态，点击「检查更新」才会访问 GitHub。代理须保留原始 Host，通过同源 HTTPS 或本机回环访问。结果缓存 1 分钟；主分支和正式版支持 ETag。请求失败、受限或凭据失效时不会用旧结果提交部署。
 
 - **当前版本**：新版官方 amd64 / arm64 镜像在构建时将实际检出的完整提交写入二进制，不依赖 Docker socket。普通 Git 工作区的 Go 构建读取 VCS 记录，Render Git 服务读取平台提交。多种记录须一致，否则标为冲突并禁止更新；一致时优先显示平台、镜像、VCS。仅无构建信息的非 Render 容器可用 `AISTUDIO_IMAGE_REVISION` 声明核实过的 OCI `org.opencontainers.image.revision`（换镜像时同步更新）。缺失时显示未知，不根据 `latest` 猜测。
-- **main 最新提交**和 **GitHub 最新正式版**是两回事。正式版附件数量不表示可安装；只有专用 Linux 启动器会获取签名清单，手动确认后才下载程序。短 SHA 镜像标签和 CI 成功都不是签名。
-- **GitHub Token 可选**。只给本仓库 Contents 读取，Render 部署核验另需 Actions 读取。只通过 HTTPS 请求头发往 `api.github.com`，不跟随重定向。面板只写，不回显；默认仅存于服务进程，重启清除。优先使用平台 Secret File `/etc/secrets/aistudio-github-token`，不可通过面板修改。非 Render 部署也可单独挂载 `/etc/secrets/aistudio-update-key`（32 个随机字节的 64 位十六进制表示，限服务读取），面板设置将以 AES-256-GCM 写入数据目录下的 `github-update-token.enc`。密钥不可放在数据卷、配置、静态目录或仓库里。密钥丢失或密文损坏时需由操作者恢复，面板不会覆盖。
+- **main 最新提交**和 **GitHub 最新正式版**是两回事。正式版附件数量不表示可安装；Linux 专用启动器按 main 检查 GitHub 自动构建来源，不依赖 Release，手动确认后才下载程序。短 SHA 镜像标签和 CI 成功都不是签名。
+- **GitHub Token 可选**。只给本仓库 Contents 读取，Linux 或 Render 构建核验另需 Actions 读取。只通过 HTTPS 请求头发往 `api.github.com`，不跟随重定向。面板只写，不回显；默认仅存于服务进程，重启清除。优先使用平台 Secret File `/etc/secrets/aistudio-github-token`，不可通过面板修改。非 Render 部署也可单独挂载 `/etc/secrets/aistudio-update-key`（32 个随机字节的 64 位十六进制表示，限服务读取），面板设置将以 AES-256-GCM 写入数据目录下的 `github-update-token.enc`。密钥不可放在数据卷、配置、静态目录或仓库里。密钥丢失或密文损坏时需由操作者恢复，面板不会覆盖。
 
-## Linux 原生签名版（可选）
+## Linux 原生程序：跟随 main（可选）
 
-[独立安装说明](NATIVE_UPDATE.md)：仅已配置专用启动器、独立可信发布公钥和官方签名程序的 Linux amd64 / arm64 主机支持。维护者尚需提供相应公钥和不可变发行版。短暂重启，失败恢复旧版，健康及提交通过后清理旧程序，保留运行数据。普通自编译程序和 Windows 不会被覆盖。
+[独立安装说明](NATIVE_UPDATE.md)：仅已配置专用启动器和固定版本 GitHub CLI 的 Linux amd64 / arm64 主机支持。最新 main 推送通过对应流水线和来源核验后可确认更新，无需自行签名、配置发布公钥或发布 Release。短暂重启，失败恢复旧版，健康及提交通过后清理旧程序，保留运行数据。普通自编译程序和 Windows 不会被覆盖。
 
 ## Render Git 部署（可选）
 

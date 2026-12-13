@@ -208,6 +208,9 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	timeout := 24 * time.Second
+	if path == "/check" && s.native != nil {
+		timeout = 70 * time.Second
+	}
 	if path == "/native-apply" {
 		timeout = 105 * time.Second
 	}
@@ -303,10 +306,8 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 func (m *updateManager) check(ctx context.Context, s *Server, r *http.Request, apply bool) *updateCheck {
 	c := &updateCheck{CheckedAt: time.Now().UTC()}
 	managed := !apply && s.native != nil
-	if !managed {
-		c.Head, c.Reason = m.mainHead(ctx)
-	}
-	if !apply {
+	c.Head, c.Reason = m.mainHead(ctx)
+	if !apply && !managed {
 		m.latestRelease(ctx, c)
 	}
 	if c.Reason != "" {
@@ -321,13 +322,10 @@ func (m *updateManager) check(ctx context.Context, s *Server, r *http.Request, a
 		c.Reason = "当前构建包含本地修改，不能直接替换。"
 	case m.info.Commit == "":
 		c.Reason = "当前构建没有可识别的提交信息，无法比较。"
-	case managed:
-		c.Reason = m.nativeCheck(ctx, s, c)
-		// Main is only displayed for signed releases. Spend the check budget
-		// on the immutable release and ancestry before reading branch metadata.
-		c.Head, _ = m.mainHead(ctx)
 	case c.Head == m.info.Commit:
 		c.Reason = "当前提交与 main 相同。"
+	case managed:
+		c.Reason = m.nativeCheck(ctx, s, c)
 	default:
 		c.Reason = m.renderEligibility(s, r)
 		if c.Reason == "" {

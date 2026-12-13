@@ -56,7 +56,7 @@ func (l *launcher) retryCleanup() {
 
 func (l *launcher) cleanup() error {
 	s := l.state
-	r, err := signed(l.key, s.Cleanup.Raw, s.Cleanup.Sig)
+	r, err := l.signed(s.Cleanup.Raw, s.Cleanup.Sig)
 	if err != nil || r.Tag == s.Active {
 		return errLayout
 	}
@@ -77,7 +77,7 @@ func (l *launcher) cleanup() error {
 		} else if err != nil {
 			return err
 		}
-		for _, suffix := range []string{"", ".json.sig", ".json"} {
+		for _, suffix := range []string{"", ".bundle.json", ".json"} {
 			path := filepath.Join(dir, asset+suffix)
 			if err := owned(path, false); os.IsNotExist(err) {
 				continue
@@ -93,10 +93,10 @@ func (l *launcher) cleanup() error {
 					}
 				} else {
 					want := r.raw
-					if suffix == ".json.sig" {
+					if suffix == ".bundle.json" {
 						want = r.sig
 					}
-					b, err := readPrivate(path, 4096)
+					b, err := readPrivate(path, maxBundle)
 					if err != nil || !bytes.Equal(b, want) {
 						return errLayout
 					}
