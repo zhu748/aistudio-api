@@ -788,3 +788,89 @@ test('a legacy snapshot watermark is never used as a row identity', () => {
   ui.source().frame('clear', cleared(5))
   expect(ui.shown()).toEqual([])
 })
+
+const gap = (from_seq: number, through_seq: number, ring_id = 'A') => ({
+  ring_id, from_seq, through_seq, ring_seq: through_seq + 100, total: 100, capacity: 100,
+})
+
+test('overruns count overwritten positions before filtering, without inserting or replaying rows', () => {
+  const ui = liveRows(false, { request_id: 'rare' })
+  ui.ready('A', 400); ui.snapshot(400, ['snapshot'])
+  ui.row(480, 'new'); ui.source().frame('ping', { ring_seq: 600, total: 100, capacity: 100 })
+  expect(ui.d.logGap.value).toBeUndefined()
+  ui.source().frame('gap', gap(501, 503))
+  ui.source().frame('gap', gap(501, 503))
+  ui.source().frame('gap', gap(610, 610))
+  ui.flush()
+  expect(ui.d.logGap.value.count).toBe(4)
+  expect(ui.shown()).toEqual(['snapshot', 'new'])
+  ui.d.search.value = 'absent'
+  expect(ui.d.visibleLogs.value).toEqual([])
+  expect(ui.d.logGap.value.count).toBe(4)
+})
+
+test('a late clear removes old warnings but cannot erase or recount the gap after its cut', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(0, [])
+  const reply = Promise.withResolvers<ReturnType<typeof cleared>>()
+  spyOn(systemApi, 'clearLogs').mockReturnValue(reply.promise)
+  const wait = ui.d.handleClear()
+  ui.source().frame('gap', gap(1, 2))
+  ui.source().frame('clear', cleared(103, 'A', 208))
+  ui.source().frame('gap', gap(104, 108))
+  reply.resolve(cleared(103)); await wait
+  expect(ui.d.logGap.value.count).toBe(5)
+  expect(ui.d.total.value).toBe(100)
+  ui.source().frame('clear', cleared(208))
+  ui.source().frame('gap', gap(104, 108))
+  expect(ui.d.logGap.value).toBeUndefined()
+  expect(ui.d.total.value).toBe(0)
+})
+
+test('a replacement snapshot or scope discards the gap, but pausing and opening a socket do not', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(0, [])
+  const old = ui.source()
+  old.frame('gap', gap(1, 2))
+  ui.d.live.value = false; await nextTick()
+  expect(ui.d.logGap.value.count).toBe(2)
+  ui.d.live.value = true; await nextTick()
+  ui.ready('A', 900)
+  expect(ui.d.logGap.value.count).toBe(2)
+  ui.snapshot(900, ['latest'])
+  old.frame('gap', gap(901, 910))
+  expect(ui.d.logGap.value).toBeUndefined()
+  ui.source().frame('gap', gap(901, 910))
+  await ui.navigate({ model: 'other' })
+  expect(ui.d.logGap.value).toBeUndefined()
+})
+
+test('cursorless, malformed or cross-ring notices cannot introduce or reset an overrun', () => {
+  const ui = liveRows()
+  ui.source().frame('ready', { total: 0 }); ui.snapshot(0, [])
+  ui.source().frame('gap', gap(1, 2))
+  expect(ui.d.logGap.value).toBeUndefined()
+  ui.ready('B'); ui.snapshot(0, [])
+  for (const data of [null, gap(1, 4), gap(2, 1, 'B'), gap(0, 1, 'B'), gap(1, 2.5, 'B')]) {
+    ui.source().frame('gap', data)
+  }
+  expect(ui.d.logGap.value).toBeUndefined()
+  ui.source().frame('gap', gap(1, 3, 'B'))
+  ui.source().frame('clear', cleared(104, 'A'))
+  expect(ui.d.logGap.value.count).toBe(3)
+  ui.ready('C'); ui.snapshot(0, [])
+  expect(ui.d.logGap.value).toBeUndefined()
+})
+
+test('a full-ring burst bounds pending rows without confusing the local view limit with an overrun', () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(0, [])
+  for (let i = 1; i <= 5000; i++) ui.row(i, String(i))
+  expect(ui.d.pendingEntries.length).toBeLessThan(2000)
+  expect(ui.shown()).toEqual([])
+  ui.flush()
+  expect(ui.shown()).toEqual(Array.from({ length: 1000 }, (_, i) => String(i + 4001)))
+  expect(ui.d.logGap.value).toBeUndefined()
+
+  for (let i = 5001; i <= 7001; i++) ui.row(i, String(i))
+  ui.source().frame('clear', cleared(6999))
+  ui.flush()
+  expect(ui.shown()).toEqual(['7000', '7001'])
+})

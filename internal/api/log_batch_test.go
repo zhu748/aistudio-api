@@ -112,3 +112,60 @@ func TestManagementAccessDoesNotPolluteModelLogs(t *testing.T) {
 		}
 	}
 }
+
+func TestLogStreamCursorOverrunsExcludeClearsAndPolledRows(t *testing.T) {
+	before := logging.RingCursor{ID: "fixture", Seq: 100, Size: 5, Capacity: 5, ClearedThrough: 80}
+	for _, tc := range []struct {
+		name        string
+		seq, cut    int64
+		size        int
+		first, last int64
+	}{
+		{"idle", 100, 80, 5, 0, 0},
+		{"exact capacity", 105, 80, 5, 0, 0},
+		{"one overwritten", 106, 80, 5, 101, 101},
+		{"multiple wraps", 114, 80, 5, 101, 109},
+		{"cleared before poll", 114, 114, 0, 0, 0},
+		{"clear then refill", 119, 114, 5, 0, 0},
+		{"clear then overrun", 123, 114, 5, 115, 118},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := logging.RingCursor{ID: before.ID, Seq: tc.seq, Size: tc.size, Capacity: 5, ClearedThrough: tc.cut}
+			w := httptest.NewRecorder()
+			sw := &sseWriter{w: w}
+			if err := sendLogCursorChanges(sw, before, next); err != nil {
+				t.Fatal(err)
+			}
+			// Advancing the cursor must not resend either notice on an idle poll.
+			if err := sendLogCursorChanges(sw, next, next); err != nil {
+				t.Fatal(err)
+			}
+			body := w.Body.String()
+			if tc.cut > before.ClearedThrough {
+				frame, rest, ok := strings.Cut(body, "\n\n")
+				if !ok || !strings.HasPrefix(frame, "event: clear\n") {
+					t.Fatalf("missing leading clear: %q", body)
+				}
+				body = rest
+			}
+			if tc.first == 0 {
+				if body != "" {
+					t.Fatalf("unexpected notice: %q", body)
+				}
+				return
+			}
+			line, ok := strings.CutPrefix(body, "event: gap\ndata: ")
+			var gap struct {
+				Ring            string `json:"ring_id"`
+				From            int64  `json:"from_seq"`
+				Through         int64  `json:"through_seq"`
+				Seq             int64  `json:"ring_seq"`
+				Total, Capacity int
+			}
+			if !ok || json.Unmarshal([]byte(line), &gap) != nil || gap.Ring != before.ID ||
+				gap.From != tc.first || gap.Through != tc.last || gap.Seq != tc.seq || gap.Total != tc.size || gap.Capacity != next.Capacity {
+				t.Fatalf("wrong gap: %q", body)
+			}
+		})
+	}
+}

@@ -179,6 +179,9 @@ interface StreamStats {
 }
 
 const clearedThrough = new Map<string, number>()
+// Count only explicit overrun events. Filtered rows need not be consecutive.
+// A clear always precedes any gap after its cut on the same stream.
+const logGap = shallowRef<{ ring: string; through: number; count: number }>()
 let statsRing: string | undefined
 let statsSeq = -1
 let disposed = false
@@ -284,6 +287,11 @@ function commitLogBatch() {
 
 function queueLogEntry(entry: LiveEntry) {
   pendingEntries.push(entry)
+  // A poll can deliver a full ring before the timer fires. No old prefix
+  // beyond the view limit can survive the flush; trim only once per window.
+  if (pendingEntries.length === 2 * MAX_LOCAL_ENTRIES) {
+    pendingEntries = pendingEntries.slice(-MAX_LOCAL_ENTRIES)
+  }
   if (flushTimer === null) {
     batchStarted = performance.now()
     flushTimer = setTimeout(commitLogBatch, FLUSH_INTERVAL_MS)
@@ -370,6 +378,7 @@ async function openStream(seq: number) {
     if (!Array.isArray(data?.logs)) return
     const logs = data.logs.length > MAX_LOCAL_ENTRIES ? data.logs.slice(-MAX_LOCAL_ENTRIES) : data.logs
     entries.value = reconcileSnapshot(logs, ring, data.ring_seq)
+    logGap.value = undefined
     loadError.value = ''
     finishRefresh?.(true)
   })
@@ -380,6 +389,17 @@ async function openStream(seq: number) {
       entry.ring_id = ring
       if (survivesClear(entry)) queueLogEntry(entry)
     }
+  })
+  source.addEventListener('gap', (ev) => {
+    if (!isCurrent(seq) || !ring) return
+    const data = parseEventData<StreamStats & { from_seq: number; through_seq: number }>(ev)
+    if (data?.ring_id !== ring) return
+    const { from_seq: from, through_seq: through } = data
+    const prior = logGap.value
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(through) || through < from
+      || from <= Math.max(clearedThrough.get(ring) ?? 0, prior?.through ?? 0)) return
+    logGap.value = { ring, through, count: (prior?.count ?? 0) + (through - from + 1) }
+    applyStats(data, ring)
   })
   source.addEventListener('clear', (ev) => {
     if (!isCurrent(seq)) return
@@ -432,11 +452,13 @@ function applyClear(data: StreamStats | null, position?: { ring: string; cut: nu
     const { ring, cut } = position
     // The server cut owns both rendered and queued rows, even for out-of-order receipts.
     clearedThrough.set(ring, Math.max(clearedThrough.get(ring) ?? -1, cut))
+    if (logGap.value?.ring === ring && logGap.value.through <= cut) logGap.value = undefined
     entries.value = entries.value.filter(survivesClear)
     pendingEntries = pendingEntries.filter(survivesClear)
     if (statsRing === undefined || statsRing === ring) applyStats(data, ring)
   } else {
     entries.value = []
+    logGap.value = undefined
     pendingEntries.length = 0
     total.value = data?.total ?? 0
   }
@@ -479,7 +501,7 @@ const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
   open: openStream,
   close: closeStream,
   idle: () => { connState.value = 'idle' },
-  clearScope: () => { entries.value = []; loadError.value = '' },
+  clearScope: () => { entries.value = []; logGap.value = undefined; loadError.value = '' },
 })
 
 watch(linkedSearch, value => {
@@ -746,6 +768,14 @@ usePageRefresh(() => {
         class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 [overflow-wrap:anywhere]"
       >
         日志流连接失败：{{ loadError }}（请确认控制台登录状态与后端网关服务在线）
+      </p>
+
+      <p
+        v-if="logGap"
+        role="status"
+        class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+      >
+        实时缓冲区有 {{ logGap.count }} 条日志在读取前被覆盖。此数字是筛选前的总数，可尝试在「历史归档」中查找。
       </p>
 
       <section

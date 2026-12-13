@@ -233,7 +233,6 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	batch := logBatch{stream: sw}
 	enc := json.NewEncoder(&batch)
 	enc.SetEscapeHTML(false)
-	lastSeq, lastCleared := cursor.Seq, cursor.ClearedThrough
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	ping := time.NewTicker(20 * time.Second)
@@ -245,20 +244,11 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			latest, cursor := logging.QuerySinceSeq(lastSeq, level, search, category, reqID, model, accountID)
-			if withCursor && cursor.ClearedThrough > lastCleared {
-				lastCleared = cursor.ClearedThrough
-				if err := sw.event("clear", map[string]any{
-					"ring_id":         cursor.ID,
-					"cleared_through": cursor.ClearedThrough,
-					"ring_seq":        cursor.Seq,
-					"total":           cursor.Size,
-					"capacity":        cursor.Capacity,
-				}); err != nil {
-					return
-				}
+			latest, next := logging.QuerySinceSeq(cursor.Seq, level, search, category, reqID, model, accountID)
+			if withCursor && sendLogCursorChanges(sw, cursor, next) != nil {
+				return
 			}
-			lastSeq = cursor.Seq
+			cursor = next
 			for i := range latest {
 				if !withCursor {
 					latest[i].RingSeq = 0
@@ -279,6 +269,37 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// Base both notices on the poll's unfiltered snapshot. A jump between
+// matching rows (or in a heartbeat) says nothing about lost records.
+func sendLogCursorChanges(sw *sseWriter, previous, current logging.RingCursor) error {
+	if current.ClearedThrough > previous.ClearedThrough {
+		if err := sw.event("clear", map[string]any{
+			"ring_id":         current.ID,
+			"cleared_through": current.ClearedThrough,
+			"ring_seq":        current.Seq,
+			"total":           current.Size,
+			"capacity":        current.Capacity,
+		}); err != nil {
+			return err
+		}
+	}
+	// Everything through this position has left the ring. Ignore records
+	// already polled or deliberately cleared, even if the ring wrapped again.
+	through := current.Seq - int64(current.Size)
+	after := max(previous.Seq, current.ClearedThrough)
+	if through <= after {
+		return nil
+	}
+	return sw.event("gap", map[string]any{
+		"ring_id":     current.ID,
+		"from_seq":    after + 1,
+		"through_seq": through,
+		"ring_seq":    current.Seq,
+		"total":       current.Size,
+		"capacity":    current.Capacity,
+	})
 }
 
 // json.Encoder writes one newline-terminated JSON value at a time. Keep
