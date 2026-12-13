@@ -99,8 +99,12 @@ func TestArchiveAppendAndRotationWithConcurrentReaders(t *testing.T) {
 	t.Cleanup(StopArchive)
 	var wg sync.WaitGroup
 	const rows = 300
+	// Pair each success with a failed write. A snapshot may fall between the
+	// two, but must not include failures from later than its pinned file sizes.
+	unencodable := Entry{SigMeta: map[string]any{"invalid": make(chan int)}}
 	appendEntry := func(i int) {
 		std.appendArchive(Entry{TSMs: int64(i), Level: "INFO", Message: "fixture"})
+		std.appendArchive(unencodable)
 	}
 	appendEntry(1)
 	wg.Go(func() {
@@ -116,7 +120,12 @@ func TestArchiveAppendAndRotationWithConcurrentReaders(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 24 {
-				items, total, _, err := QueryArchiveContext(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 3)
+				page, err := QueryArchivePage(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 3)
+				items, total := page.Entries, page.Total
+				if page.Source != "archive" || page.Dropped < int64(total-1) || page.Dropped > int64(total) {
+					t.Errorf("archive snapshot source=%q dropped=%d total=%d err=%v", page.Source, page.Dropped, total, err)
+					return
+				}
 				if err != nil || total < 1 || total > rows || len(items) != min(total, 3) {
 					t.Errorf("archive snapshot: items=%d total=%d err=%v", len(items), total, err)
 					return

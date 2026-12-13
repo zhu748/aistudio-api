@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -116,4 +118,53 @@ func TestManagementRouteBoundaries(t *testing.T) {
 			t.Fatalf("%s %s => %d (want %d)", tc.method, tc.path, rec.Code, tc.want)
 		}
 	}
+}
+
+func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
+	srv, _ := newTestServer(t, "log-fixture")
+	h := srv.Handler()
+	logging.Clear()
+	t.Cleanup(logging.Clear)
+	bad, good := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(bad, "logs.jsonl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logging.StopArchive)
+	check := func(source string, rows, dropped float64) {
+		t.Helper()
+		w := historyV2Request(h, "/api/logs/history?request_id=source-test", "log-fixture")
+		var page map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
+			page["source"] != source || page["dropped"] != dropped || page["total"] != rows ||
+			page["count"] != rows || !reflect.DeepEqual(page["logs"], page["items"]) {
+			t.Fatalf("want %s, rows=%v, dropped=%v; got %d %s", source, rows, dropped, w.Code, w.Body)
+		}
+	}
+	if logging.StartArchive(bad) == nil {
+		t.Fatal("archive opened a directory as a file")
+	}
+	logging.WithContext("INFO", "requests", "source-test", "", "", "only in ring")
+	check("memory", 1, 0)
+	logging.Clear()
+	check("memory", 0, 0)
+
+	if err := logging.StartArchive(good); err != nil {
+		t.Fatal(err)
+	}
+	logging.WithContext("INFO", "requests", "source-test", "", "", "on disk")
+	logging.Clear()
+	check("archive", 1, 0)
+	// This other request cannot be encoded. The failure is global, not filtered.
+	logging.WithMeta("INFO", "requests", "other", "", "", "", map[string]any{"bad": make(chan int)}, "bad")
+	logging.Clear()
+	if logging.StartArchive(bad) == nil {
+		t.Fatal("unexpected archive replacement")
+	}
+	check("archive", 1, 1)
+	logging.StopArchive()
+	check("memory", 0, 0)
+	if err := logging.StartArchive(good); err != nil {
+		t.Fatal(err)
+	}
+	check("archive", 1, 0)
 }

@@ -17,8 +17,11 @@ plugin({ name: 'log-route-fixture', setup(build) {
     const { descriptor } = parse(await Bun.file(file).text(), { filename: file })
     return { contents: compileScript(descriptor, { id: 'log-scope', inlineTemplate: path.endsWith('?render') }).content, loader: 'ts' }
   })
-  build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) =>
-    importer.startsWith('log-scope:') ? { path, namespace: 'log-route-child' } : undefined)
+  build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) => {
+    if (!importer.startsWith('log-scope:')) return
+    if (path.endsWith('/ArchiveNotice.vue')) return { path: 'components/logs/ArchiveNotice?render', namespace: 'log-scope' }
+    return { path, namespace: 'log-route-child' }
+  })
   build.onLoad({ filter: /.*/, namespace: 'log-route-child' }, ({ path }) => ({
     contents: path.endsWith('/LogRow.vue')
       ? "import { h } from 'vue'; export default { props: ['entry'], render() { return h('row', { id: this.entry.request_id }) } }"
@@ -145,17 +148,8 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   expect(sent()).toMatchObject({ page: '1', search: 'linked', level: 'DEBUG' })
 })
 
-test('refresh correctly reconciles distinct archive rows with duplicate timestamp/message keys', async () => {
-  jest.useFakeTimers()
-  const row = (request_id: string, message = 'repeat') => ({
-    ts: 'fixed', ts_ms: 100, level: 'INFO', name: 'fixture', request_id, message,
-  })
-  const page = (items: ReturnType<typeof row>[]) => ({ page: 1, total: items.length, page_size: 100, items })
-  spyOn(operationsApi, 'logs')
-    .mockResolvedValueOnce(page([row('old-1'), row('old-2'), row('old-3', 'old tail')]))
-    .mockResolvedValueOnce(page([row('new-1', 'new head'), row('new-2'), row('new-3')]))
-
-  type Node = { tag: string; id?: string; children: Node[]; parent?: Node }
+async function renderArchive() {
+  type Node = { tag: string; id?: string; text?: string; children: Node[]; parent?: Node }
   const create = (tag: string): Node => ({ tag, children: [] })
   function remove(node: Node) {
     const parent = node.parent
@@ -165,9 +159,9 @@ test('refresh correctly reconciles distinct archive rows with duplicate timestam
     }
   }
   const renderer = createRenderer<Node, Node>({
-    createElement: tag => Object.assign(new EventTarget(), create(tag), { options: [] }), createText: () => create('#text'), createComment: () => create('#comment'),
+    createElement: tag => Object.assign(new EventTarget(), create(tag), { options: [] }), createText: text => ({ ...create('#text'), text }), createComment: () => create('#comment'),
     patchProp(node, key, _, value) { if (key === 'id') node.id = value },
-    setText() {}, setElementText() {}, remove,
+    setText(node, text) { node.text = text }, setElementText(node, text) { node.text = text }, remove,
     insert(node, parent, anchor) {
       remove(node)
       node.parent = parent
@@ -179,15 +173,55 @@ test('refresh correctly reconciles distinct archive rows with duplicate timestam
   const root = create('root')
   const renderedRows = (node: Node): string[] =>
     node.tag === 'row' ? [node.id!] : node.children.flatMap(renderedRows)
+  const content = (node: Node): string => (node.text ?? '') + node.children.map(content).join('')
   const app = renderer.createApp({
     render: () => h(RenderedArchive, { category: 'model', requestId: '', model: '', accountId: '', linkedSearchRevision: 0 }),
   })
   app.mount(root); stop = () => app.unmount()
   jest.advanceTimersByTime(300)
   await Promise.resolve(); await nextTick()
-  expect(renderedRows(root)).toEqual(['old-1', 'old-2', 'old-3'])
+  return { rows: () => renderedRows(root), text: () => content(root) }
+}
+
+test('refresh correctly reconciles distinct archive rows with duplicate timestamp/message keys', async () => {
+  jest.useFakeTimers()
+  const row = (request_id: string, message = 'repeat') => ({
+    ts: 'fixed', ts_ms: 100, level: 'INFO', name: 'fixture', request_id, message,
+  })
+  const page = (items: ReturnType<typeof row>[]) => ({ page: 1, total: items.length, page_size: 100, items })
+  spyOn(operationsApi, 'logs')
+    .mockResolvedValueOnce(page([row('old-1'), row('old-2'), row('old-3', 'old tail')]))
+    .mockResolvedValueOnce(page([row('new-1', 'new head'), row('new-2'), row('new-3')]))
+
+  const { rows } = await renderArchive()
+  expect(rows()).toEqual(['old-1', 'old-2', 'old-3'])
   await refreshCurrentPage(); await nextTick()
-  expect(renderedRows(root)).toEqual(['new-1', 'new-2', 'new-3'])
+  expect(rows()).toEqual(['new-1', 'new-2', 'new-3'])
+})
+
+test('archive notice follows the displayed rows through failed reads, empty pages and old servers', async () => {
+  jest.useFakeTimers()
+  const empty = { page: 1, total: 0, page_size: 100, items: [] }
+  const read = spyOn(operationsApi, 'logs').mockResolvedValueOnce({ ...empty, source: 'memory', dropped: 0 })
+    .mockRejectedValueOnce(new Error('read failed'))
+    .mockResolvedValueOnce({ ...empty, source: 'archive', dropped: 2 })
+    .mockResolvedValueOnce({ ...empty, source: 'archive', dropped: 0 })
+    .mockResolvedValueOnce(empty)
+  const { text } = await renderArchive()
+  const refresh = async () => { await refreshCurrentPage(); await nextTick() }
+  expect(text()).toMatch(/内存.*清空.*重启/)
+  await refresh()
+  expect(text()).toContain('read failed')
+  expect(text()).toMatch(/内存.*清空.*重启/)
+  await refresh()
+  expect(text()).not.toContain('内存')
+  expect(text()).toMatch(/2 条日志写入失败.*筛选/)
+  await refresh()
+  expect(text()).toContain('文件归档')
+  expect(text()).not.toContain('写入失败')
+  await refresh()
+  expect(text()).not.toMatch(/重启|内存|文件归档|写入失败/)
+  expect(read).toHaveBeenCalledTimes(5)
 })
 
 async function flushRefreshFeedback() {

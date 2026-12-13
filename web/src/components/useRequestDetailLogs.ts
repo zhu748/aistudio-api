@@ -1,17 +1,16 @@
 import { computed, ref, watch } from 'vue'
-import type { Page } from '@/api/operations.ts'
-import type { LogEntry } from '@/types'
+import type { LogPage } from '@/api/operations.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 const pageSize = 100
 const lastPage = (total: number) => Math.max(1, Math.ceil(total / pageSize))
-const emptyPage = (): Page<LogEntry> => ({ items: [], total: 0, page: 1, page_size: pageSize })
+const emptyPage = (): LogPage => ({ items: [], total: 0, page: 1, page_size: pageSize })
 
 export function useRequestDetailLogs(
   requestId: () => string,
   isActive: () => boolean,
-  readLogs: (params: URLSearchParams, signal: AbortSignal) => Promise<Page<LogEntry>>,
+  readLogs: (params: URLSearchParams, signal: AbortSignal) => Promise<LogPage>,
 ) {
   const displayed = ref(emptyPage())
   const pages = computed(() => lastPage(displayed.value.total))
@@ -50,7 +49,7 @@ export function useRequestDetailLogs(
           page = last
           continue
         }
-        displayed.value = result.total ? result : emptyPage()
+        displayed.value = result.total ? result : { ...result, page: 1 }
         submittedPage = displayed.value.page
         error.value = ''
         return

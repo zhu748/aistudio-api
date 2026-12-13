@@ -174,6 +174,11 @@ export interface Page<T> {
   page_size: number
 }
 
+export interface LogPage extends Page<LogEntry> {
+  source?: 'archive' | 'memory'
+  dropped?: number
+}
+
 export interface ProxyAccount {
   account_id: string
   name: string
@@ -311,7 +316,7 @@ export const operationsApi = {
   logs(params: URLSearchParams, signal?: AbortSignal) {
     const query = new URLSearchParams(params)
     query.set('items_only', 'true')
-    return request<Page<LogEntry>>(`/api/logs/history?${query}`, { signal })
+    return request<LogPage>(`/api/logs/history?${query}`, { signal })
   },
   proxies() {
     return request<ProxyStatus>('/api/proxies')

@@ -5,6 +5,7 @@ import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import ThoughtSignaturePanel from '@/components/ThoughtSignaturePanel.vue'
+import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -762,6 +763,7 @@ async function downloadClientCapture() {
         >
           {{ logsError }}
         </p>
+        <ArchiveNotice :page="logPage" />
         <div
           class="max-h-96 overflow-auto rounded-xl bg-[#11182a] px-4 py-2 font-mono text-xs whitespace-pre-wrap text-slate-200"
           tabindex="0"
@@ -778,7 +780,7 @@ async function downloadClientCapture() {
             v-if="!logPage.items.length"
             class="text-slate-400 py-8 text-center"
           >
-            {{ logsLoading ? '加载中…' : '暂无关联日志，或归档已轮转。' }}
+            {{ logsLoading ? '加载中…' : '暂无关联日志。' }}
           </p>
         </div>
         <div class="flex justify-between items-center text-xs text-slate-500">

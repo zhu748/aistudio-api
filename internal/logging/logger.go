@@ -465,14 +465,29 @@ func QueryArchive(level, search, order, category, requestID, model, accountID st
 
 // QueryArchiveContext stops waiting or scanning when the caller disconnects.
 func QueryArchiveContext(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) ([]Entry, int, int, error) {
+	result, err := QueryArchivePage(ctx, level, search, order, category, requestID, model, accountID, page, pageSize)
+	return result.Entries, result.Total, result.Capacity, err
+}
+
+// ArchivePage identifies the store used for this page, including empty results.
+// Dropped counts failed writes for that archive session, before any filters.
+type ArchivePage struct {
+	Entries         []Entry
+	Total, Capacity int
+	Source          string
+	Dropped         int64
+}
+
+// QueryArchivePage reports source and write failures from the same snapshot as the rows.
+func QueryArchivePage(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) (ArchivePage, error) {
 	select {
 	case archiveScans <- struct{}{}:
 		defer func() { <-archiveScans }()
 	case <-ctx.Done():
-		return nil, 0, 0, ctx.Err()
+		return ArchivePage{}, ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, 0, 0, err
+		return ArchivePage{}, err
 	}
 	if page <= 0 {
 		page = 1
@@ -489,12 +504,14 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	}
 	std.archiveMu.RLock()
 	dir := std.archiveDir
+	// A restart or failed write during the scan belongs to a later snapshot.
+	dropped := std.archiveDropped.Load()
 	var files []archiveSnapshot
 	if dir != "" {
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			std.archiveMu.RUnlock()
-			return nil, 0, 0, err
+			return ArchivePage{}, err
 		}
 		for _, name := range []string{pythonArchiveName, archiveFileName} {
 			for i := archiveMaxBackups; i >= 0; i-- {
@@ -520,7 +537,10 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 
 	if dir == "" {
 		entries, total, capacity := Query(level, 0, search, order, category, requestID, model, accountID)
-		return paginateEntries(entries, page, pageSize), total, capacity, nil
+		return ArchivePage{
+			Entries: paginateEntries(entries, page, pageSize), Total: total, Capacity: capacity,
+			Source: "memory",
+		}, nil
 	}
 	defer func() {
 		for _, f := range files {
@@ -540,11 +560,11 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	total := 0
 	for i, f := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, 0, 0, err
+			return ArchivePage{}, err
 		}
 		n, err := best.addFile(ctx, f.file, f.info, i, filter, end, f.active)
 		if err != nil {
-			return nil, 0, 0, err
+			return ArchivePage{}, err
 		}
 		total += n
 	}
@@ -552,7 +572,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	var line []byte
 	for i := len(out) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
-			return nil, 0, 0, err
+			return ArchivePage{}, err
 		}
 		loc := heap.Pop(&best).(archiveLocator)
 		if cap(line) < loc.size {
@@ -561,14 +581,17 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 			line = line[:loc.size]
 		}
 		if _, err := files[loc.file].file.ReadAt(line, loc.offset); err != nil {
-			return nil, 0, 0, err
+			return ArchivePage{}, err
 		}
 		if !decodeArchiveLine(line, &out[i]) {
-			return nil, 0, 0, errors.New("archive entry changed while reading")
+			return ArchivePage{}, errors.New("archive entry changed while reading")
 		}
 	}
 	_, _, _, capacity := RingState()
-	return out, total, capacity, nil
+	return ArchivePage{
+		Entries: out, Total: total, Capacity: capacity,
+		Source: "archive", Dropped: dropped,
+	}, nil
 }
 
 type archiveLocator struct {

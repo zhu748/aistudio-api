@@ -94,7 +94,7 @@ test('replacing a filter clears its page metadata and prevents late rows or erro
   const nextScope = { ...initial, model: 'model-B' }
   pager.clear(nextScope)
   expect(stale.signal.aborted).toBe(true)
-  expect(pager.displayed.value).toEqual({ page: 1, total: 0, items: [] })
+  expect(pager.displayed.value).toEqual({ page: 1, total: 0, page_size: 100, items: [] })
   expect([pager.error.value, pager.loading.value]).toEqual(['', false])
   const retry = pager.load()
   request(1, nextScope).ok(1)

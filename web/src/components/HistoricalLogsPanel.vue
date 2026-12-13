@@ -4,6 +4,7 @@ import { Archive, Search } from 'lucide-vue-next'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import { operationsApi } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
+import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
@@ -91,7 +92,7 @@ onUnmounted(() => {
           查询归档
         </h2>
         <p class="mt-1 text-xs leading-relaxed text-slate-600">
-          归档在服务重启后保留，最多保留 6 个 5 MB 日志文件。若当前页已滚出归档，会回到首页。
+          若当前页的日志已被清理，查询会回到首页。
         </p>
       </div>
       <div class="flex flex-wrap items-end gap-3">
@@ -140,13 +141,14 @@ onUnmounted(() => {
     >
       {{ error }}
     </p>
+    <ArchiveNotice :page="displayed" />
     <section
       class="min-w-0 rounded-2xl border border-slate-800 bg-[#11182a] text-slate-200 shadow-sm"
       aria-labelledby="archive-log-title"
     >
       <LogConsoleHeader
         id="archive-log-title"
-        title="归档输出"
+        title="查询结果"
       >
         <span class="text-slate-400 tabular-nums">
           <strong class="text-slate-200">{{ displayed.total.toLocaleString() }}</strong> 条匹配
@@ -193,7 +195,7 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t border-slate-700/70 bg-white/[0.03] p-3 text-xs text-slate-300 sm:px-4">
-        <span class="tabular-nums">第 {{ displayed.page }} / {{ Math.max(1, Math.ceil(displayed.total / 100)) }} 页</span>
+        <span class="tabular-nums">第 {{ displayed.page }} / {{ Math.max(1, Math.ceil(displayed.total / displayed.page_size)) }} 页</span>
         <div class="flex gap-2">
           <Button
             size="sm"
@@ -204,7 +206,7 @@ onUnmounted(() => {
           </Button>
           <Button
             size="sm"
-            :disabled="displayed.page * 100 >= displayed.total || loading"
+            :disabled="displayed.page * displayed.page_size >= displayed.total || loading"
             @click="turn(1)"
           >
             下一页

@@ -189,3 +189,18 @@ test('unmount fences pending rows/errors/finally, corrected-page rereads and det
   expect(logs.displayed.value).toBe(previous)
   expect([logs.loading.value, logs.error.value]).toEqual([true, ''])
 })
+
+test('an empty detail page keeps its log source, but switching records clears it', async () => {
+  const id = ref(A)
+  const scope = effectScope()
+  const logs = scope.run(() => useRequestDetailLogs(() => id.value, () => true, async () => ({
+    page: 3, page_size: 100, items: [], total: 0, source: 'memory' as const, dropped: 0,
+  })))!
+  try {
+    await logs.load(3)
+    expect(logs.displayed.value).toMatchObject({ page: 1, source: 'memory', dropped: 0 })
+    id.value = 'B'
+    expect(logs.displayed.value.source).toBeUndefined()
+    expect(logs.displayed.value.dropped).toBeUndefined()
+  } finally { scope.stop() }
+})

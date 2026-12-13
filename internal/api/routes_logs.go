@@ -103,7 +103,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(category) == "" {
 			category = "model"
 		}
-		slice, total, capacity, err := logging.QueryArchiveContext(
+		result, err := logging.QueryArchivePage(
 			r.Context(),
 			level,
 			search,
@@ -123,6 +123,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		slice := result.Entries
 		if slice == nil {
 			slice = []logging.Entry{}
 		}
@@ -130,12 +131,13 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"ok":              true,
 			"items":           slice,
 			"count":           len(slice),
-			"total":           total,
-			"capacity":        capacity,
+			"total":           result.Total,
+			"capacity":        result.Capacity,
 			"page":            page,
 			"page_size":       pageSize,
 			"total_truncated": false,
-			"dropped":         logging.ArchiveDropped(),
+			"source":          result.Source,
+			"dropped":         result.Dropped,
 		}
 		if !itemsOnly {
 			resp["logs"] = slice // Legacy alias; the console already reads items.

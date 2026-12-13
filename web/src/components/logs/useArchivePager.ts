@@ -1,15 +1,14 @@
 import { ref, shallowRef } from 'vue'
-import type { Page } from '@/api/operations.ts'
-import type { LogEntry } from '@/types'
+import type { LogPage } from '@/api/operations.ts'
 import { refreshSuperseded } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 type ReadResult = boolean | typeof refreshSuperseded
 
-const emptyPage = () => ({ page: 1, total: 0, items: [] as LogEntry[] })
+const emptyPage = (): LogPage => ({ page: 1, total: 0, page_size: 100, items: [] })
 
 export function useArchivePager<Filters>(
-  initial: Filters, readPage: (page: number, filters: Filters, signal: AbortSignal) => Promise<Page<LogEntry>>,
+  initial: Filters, readPage: (page: number, filters: Filters, signal: AbortSignal) => Promise<LogPage>,
 ) {
   const displayed = shallowRef(emptyPage())
   const loading = ref(false)

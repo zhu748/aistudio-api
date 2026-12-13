@@ -569,7 +569,7 @@ usePageRefresh(() => {
             日志来源
           </h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
-            实时查看当前进程的日志，或查询已保存的归档。
+            实时查看当前进程的日志，或按条件查询历史日志。
           </p>
         </div>
         <div
