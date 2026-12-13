@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import { Archive, Search } from 'lucide-vue-next'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import { operationsApi } from '@/api/operations.ts'
@@ -8,8 +8,10 @@ import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
+import type { ArchivePosition } from '@/components/logs/archiveReturn.ts'
 
 const props = defineProps<{
+  previous?: ArchivePosition
   category: string
   requestId: string
   model: string
@@ -17,8 +19,8 @@ const props = defineProps<{
   initialSearch?: string
   linkedSearchRevision: number
 }>()
-const search = ref(props.initialSearch || '')
-const level = ref('INFO')
+const search = ref(props.previous?.draftSearch ?? props.initialSearch ?? '')
+const level = ref(props.previous?.draftLevel ?? 'INFO')
 function archiveFilters() {
   return {
     search: search.value,
@@ -29,10 +31,71 @@ function archiveFilters() {
     level: level.value,
   }
 }
-const { displayed, loading, error, load, refresh, turn, clear, invalidate } = useArchivePager(
-  archiveFilters(),
+const initial = archiveFilters()
+if (props.previous) {
+  initial.search = props.previous.search
+  initial.level = props.previous.level
+}
+const { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate } = useArchivePager(
+  initial,
   (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
 )
+const panel = ref<HTMLElement>()
+const restoringHeight = ref(props.previous?.height)
+const pane = ref<HTMLElement>()
+const controls = ref<HTMLElement>()
+const draft = computed(() => search.value !== displayedFilters.value.search || level.value !== displayedFilters.value.level)
+const turnError = ref(false)
+function position(): ArchivePosition | undefined {
+  if (!panel.value || !pane.value || !displayed.value.items.length) return
+  const { search: applied, level: severity } = displayedFilters.value
+  return {
+    page: displayed.value.page, top: pane.value.scrollTop, height: panel.value.offsetHeight,
+    search: applied, level: severity, draftSearch: search.value, draftLevel: level.value,
+  }
+}
+defineExpose({ position })
+
+// A reused row slot must never silently retarget a focused request link.
+watch(displayed, (page, previous) => {
+  turnError.value = false
+  if (page.items === previous.items) return
+  const link = pane.value?.querySelector<HTMLAnchorElement>('a:focus')
+  if (!link) return
+  const href = link.href
+  void nextTick(() => {
+    if (link.matches(':focus') && href !== link.href) pane.value?.focus({ preventScroll: true })
+  })
+})
+watch([displayed, displayedFilters], ([page, filters], [previous, old]) => {
+  if (pane.value && (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level))
+    pane.value.scrollTop = 0
+}, { flush: 'post' })
+
+function revealResults() {
+  pane.value?.focus({ preventScroll: true })
+  pane.value?.scrollIntoView({ block: 'start' })
+}
+
+async function turnPage(delta: -1 | 1) {
+  const page = displayed.value.page
+  controls.value?.focus({ preventScroll: true })
+  turnError.value = true
+  if (await turn(delta) && page !== displayed.value.page && controls.value?.matches(':focus')) revealResults()
+}
+
+async function submitForm(event: SubmitEvent) {
+  const form = event.currentTarget as HTMLFormElement
+  // Loading disables the submit button. Preserve a stable focus owner but
+  // don't blur a still-active search input when Enter submits the form.
+  if (document.activeElement === event.submitter || document.activeElement === document.body)
+    form.focus({ preventScroll: true })
+  const owner = document.activeElement
+  const top = window.scrollY
+  if (await submitDraft() && !draft.value && owner === document.activeElement
+    && form.contains(owner) && top === window.scrollY) revealResults()
+}
+
 let scopeTimer: ReturnType<typeof setTimeout> | undefined
 function cancelScopeQuery() {
   if (scopeTimer !== undefined) {
@@ -43,6 +106,7 @@ function cancelScopeQuery() {
 function submitDraft() {
   // Submitting already reads the current scope; never sample the draft again later.
   cancelScopeQuery()
+  turnError.value = false
   return load(1, archiveFilters())
 }
 function filterByFp(fp: string) {
@@ -55,7 +119,13 @@ usePageRefresh(() => {
   cancelScopeQuery()
   return refresh()
 })
-onMounted(() => { void load() })
+onMounted(async () => {
+  const previous = props.previous
+  const ok = await load(previous?.page)
+  restoringHeight.value = undefined
+  if (ok && previous && displayed.value.page === previous.page && pane.value)
+    pane.value.scrollTop = previous.top
+})
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
     () => props.category, () => props.requestId, () => props.model, () => props.accountId],
@@ -78,11 +148,16 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div
+    ref="panel"
+    class="space-y-4"
+    :style="{ minHeight: restoringHeight ? restoringHeight + 'px' : undefined }"
+  >
     <form
       class="surface-card space-y-3 rounded-2xl p-4 sm:p-5"
       aria-labelledby="archive-search-title"
-      @submit.prevent="submitDraft"
+      tabindex="-1"
+      @submit.prevent="submitForm"
     >
       <div>
         <h2
@@ -135,7 +210,7 @@ onUnmounted(() => {
       </div>
     </form>
     <p
-      v-if="error"
+      v-if="error && !turnError"
       role="alert"
       class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 [overflow-wrap:anywhere]"
     >
@@ -150,19 +225,25 @@ onUnmounted(() => {
         id="archive-log-title"
         title="查询结果"
       >
+        <span
+          v-if="draft"
+          class="text-amber-300"
+          role="status"
+        >筛选尚未应用</span>
         <span class="text-slate-400 tabular-nums">
           <strong class="text-slate-200">{{ displayed.total.toLocaleString() }}</strong> 条匹配
         </span>
       </LogConsoleHeader>
       <div
-        class="min-h-64 max-h-[min(65vh,640px)] overflow-auto px-3 py-2 text-xs outline-offset-[-3px] sm:px-4"
+        ref="pane"
+        class="min-h-64 max-h-[min(65vh,640px)] scroll-mt-36 overflow-auto px-3 py-2 text-xs outline-offset-[-3px] sm:px-4"
         tabindex="0"
         role="region"
         aria-label="归档日志内容"
       >
         <!-- Archive rows are stateless slots: the API has no unique row ID. -->
         <div
-          v-if="displayed.items.length"
+          v-memo="[displayed.items]"
           class="divide-y divide-slate-800 font-mono"
         >
           <LogRow
@@ -174,7 +255,7 @@ onUnmounted(() => {
           />
         </div>
         <div
-          v-else
+          v-if="!displayed.items.length"
           class="flex min-h-56 flex-col items-center justify-center gap-2 px-3 py-7 text-center"
         >
           <span class="mb-1 grid size-10 place-items-center rounded-xl border border-slate-700 bg-slate-800/80 text-brand-300">
@@ -202,20 +283,33 @@ onUnmounted(() => {
           </p>
         </div>
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t border-slate-700/70 bg-white/[0.03] p-3 text-xs text-slate-300 sm:px-4">
+      <p
+        v-if="error && turnError"
+        role="alert"
+        class="px-4 pt-2 text-sm text-rose-300 [overflow-wrap:anywhere]"
+      >
+        {{ error }}
+      </p>
+      <div
+        ref="controls"
+        tabindex="-1"
+        role="group"
+        aria-label="归档日志翻页"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t border-slate-700/70 bg-white/[0.03] p-3 text-xs text-slate-300 sm:px-4"
+      >
         <span class="tabular-nums">第 {{ displayed.page }} / {{ Math.max(1, Math.ceil(displayed.total / displayed.page_size)) }} 页</span>
         <div class="flex gap-2">
           <Button
             size="sm"
             :disabled="displayed.page <= 1 || loading"
-            @click="turn(-1)"
+            @click="turnPage(-1)"
           >
             上一页
           </Button>
           <Button
             size="sm"
             :disabled="displayed.page * displayed.page_size >= displayed.total || loading"
-            @click="turn(1)"
+            @click="turnPage(1)"
           >
             下一页
           </Button>

@@ -246,3 +246,28 @@ test.each(['first', 'follow-up'] as const)('unmount during the %s read suppresse
   expect(pager.displayed.value).toBe(previous)
   expect(calls).toHaveLength(0)
 })
+
+test('archive refresh reuses identical rows but still updates notices, link identity and nested metadata', async () => {
+  const original = { ts: 'fixed', ts_ms: 100, level: 'INFO', name: 'fixture', message: 'same', request_id: 'a' }
+  let row: LogEntry = original
+  let dropped = 0
+  const pager = useArchivePager(initial, async () => ({
+    items: [{ ...row }], total: 1, page: 1, page_size: 100, dropped, partial: !!dropped,
+  }))
+  await pager.load()
+  const first = pager.displayed.value.items
+  dropped = 2
+  await pager.refresh()
+  expect(pager.displayed.value.items).toBe(first)
+  expect(pager.displayed.value).toMatchObject({ dropped: 2, partial: true })
+  for (const update of [
+    { request_id: 'b' }, { name: 'aistudio.thought_signature' },
+    { sig_meta: { direction: 'outbound', protocol: 'test', status: 'ok', warm_hits: 1 } },
+    { sig_meta: { direction: 'outbound', protocol: 'test', status: 'ok', warm_hits: 2 } },
+    { model: 'test' }, { account_id: 'test' }, {},
+  ] as const) {
+    row = { ...original, ...update }
+    await pager.refresh()
+    expect(pager.displayed.value.items).toEqual([row])
+  }
+})

@@ -7,6 +7,7 @@ import { routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
+import { createArchiveReturn, type ArchivePosition } from '../src/components/logs/archiveReturn.ts'
 import { operationsApi } from '../src/api/operations.ts'
 import { useAuthStore } from '../src/stores/auth.ts'
 
@@ -105,9 +106,9 @@ test('CLOSED reconnect probes the current session without delaying the next stre
   }
 })
 
-function panel() {
+function panel(previous?: ArchivePosition) {
   jest.useFakeTimers()
-  const props = reactive({ category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
+  const props = reactive({ previous, category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
   const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 1, total: 0, page_size: 100, items: [] })
   let d!: ReturnType<typeof Archive.setup>
   const app = renderer.createApp({ setup() { d = Archive.setup(props, { expose() {} }); return () => null } })
@@ -148,6 +149,117 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   expect(sent()).toMatchObject({ page: '1', search: 'linked', level: 'DEBUG' })
 })
 
+const archiveResult = (page: number) => ({
+  page, page_size: 1, total: 3, items: [{ ts: 'fixed', ts_ms: 100, level: 'INFO', name: 'fixture', message: 'repeat', request_id: 'r' + page }],
+})
+
+test('archive turns reset only a newly displayed page, never a failure or same-page refresh', async () => {
+  const { d, read } = panel()
+  await flushRefreshFeedback()
+  let controlsFocused = false
+  const pane = { scrollTop: 600, focus: mock(), scrollIntoView: mock(), querySelector: () => null }
+  d.pane.value = pane
+  d.controls.value = { focus: () => { controlsFocused = true }, matches: () => controlsFocused }
+  read.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(archiveResult(2))
+  await d.turnPage(1)
+  expect([d.error.value, pane.scrollTop, d.displayed.value.page]).toEqual(['unavailable', 600, 1])
+  expect(pane.focus).not.toHaveBeenCalled()
+  await d.turnPage(1)
+  expect([d.error.value, pane.scrollTop, d.displayed.value.page]).toEqual(['', 0, 2])
+  expect(pane.scrollIntoView).toHaveBeenCalledTimes(1)
+  expect(pane.focus).toHaveBeenCalledTimes(1)
+  pane.scrollTop = 300
+  await refreshCurrentPage()
+  expect(pane.scrollTop).toBe(300)
+  read.mockResolvedValueOnce(archiveResult(1))
+  const back = d.turnPage(-1)
+  controlsFocused = false
+  await back
+  expect(pane.scrollTop).toBe(0)
+  expect(pane.focus).toHaveBeenCalledTimes(1)
+  expect(pane.scrollIntoView).toHaveBeenCalledTimes(1)
+})
+
+test('archive draft notice and return position keep the displayed query separate from a failed submission', async () => {
+  const { d, read } = panel()
+  await flushRefreshFeedback()
+  read.mockResolvedValueOnce(archiveResult(2)).mockRejectedValueOnce(new Error('offline'))
+  await d.load(2)
+  d.panel.value = { offsetHeight: 800 }
+  d.pane.value = { scrollTop: 121, querySelector: () => null }
+  d.search.value = 'draft'
+  d.level.value = 'WARNING'
+  await d.submitDraft()
+  expect(d.draft.value).toBe(true)
+  expect(d.position()).toEqual({
+    search: '', level: 'INFO', draftSearch: 'draft', draftLevel: 'WARNING', page: 2, top: 121, height: 800,
+  })
+  read.mockResolvedValueOnce(archiveResult(1))
+  await refreshCurrentPage()
+  expect(d.draft.value).toBe(false)
+  expect(d.position()).toMatchObject({ search: 'draft', level: 'WARNING', page: 1, top: 0 })
+})
+
+test('archive return reads the displayed page once, not the separate unsubmitted input', async () => {
+  const { d, read } = panel({
+    search: 'applied', level: 'WARNING', draftSearch: 'edited', draftLevel: 'ERROR', page: 2, top: 250, height: 800,
+  })
+  await flushRefreshFeedback()
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(Object.fromEntries(read.mock.calls[0]![0])).toMatchObject({ search: 'applied', level: 'WARNING', page: '2' })
+  expect([d.search.value, d.level.value, d.draft.value]).toEqual(['edited', 'ERROR', true])
+  expect(d.restoringHeight.value).toBeUndefined()
+})
+
+test('archive refresh disarms only a link whose destination actually changed during the patch', async () => {
+  const { d, read } = panel()
+  await flushRefreshFeedback()
+  const link = { href: '/requests?request_id=r1', matches: () => true }
+  const focus = mock()
+  d.pane.value = { focus, querySelector: () => link }
+  read.mockResolvedValueOnce(archiveResult(1)).mockResolvedValueOnce(archiveResult(2))
+  await d.load()
+  expect(focus).not.toHaveBeenCalled()
+  const update = d.load(2)
+  await Promise.resolve(); await nextTick()
+  link.href = '/requests?request_id=r2'
+  await update
+  expect(focus).toHaveBeenCalledTimes(1)
+})
+
+test('archive return is bounded, session-owned and consumed once for the matching history entry only', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const state = { current: '/logs', position: 2, forward: '/requests?request_id=r1' }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history: { state } } })
+  try {
+    const owner = spyOn(client, 'getTokenGeneration').mockReturnValue(5)
+    const entry = createArchiveReturn()
+    const query = { page: 2, top: 121, height: 600, category: 'system', model: 'local', request: 'r1',
+      account: 'account', level: 'INFO', search: 'first', draftSearch: 'second', draftLevel: 'ERROR' }
+    entry.remember('/logs', query)
+    expect(state).toEqual({ current: '/logs', position: 2, forward: '/requests?request_id=r1' })
+    expect(entry.take('/logs')).toEqual(query)
+    expect(entry.take('/logs')).toBeUndefined()
+    entry.remember('/logs', query)
+    state.position++
+    expect(entry.take('/logs')).toBeUndefined()
+    entry.remember('/logs', query)
+    expect(entry.take('/logs?search=other')).toBeUndefined()
+    entry.remember('/logs', query)
+    state.forward = ''
+    expect(entry.take('/logs')).toBeUndefined()
+    state.forward = '/requests?request_id=r1'
+    entry.remember('/logs', { ...query, draftSearch: 'Q'.repeat(8192) })
+    expect(entry.take('/logs')).toBeUndefined()
+    entry.remember('/logs', query)
+    owner.mockReturnValue(6)
+    expect(entry.take('/logs')).toBeUndefined()
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
 async function renderArchive() {
   type Node = { tag: string; id?: string; text?: string; children: Node[]; parent?: Node }
   const create = (tag: string): Node => ({ tag, children: [] })
@@ -159,7 +271,7 @@ async function renderArchive() {
     }
   }
   const renderer = createRenderer<Node, Node>({
-    createElement: tag => Object.assign(new EventTarget(), create(tag), { options: [] }), createText: text => ({ ...create('#text'), text }), createComment: () => create('#comment'),
+    createElement: tag => Object.assign(new EventTarget(), create(tag), { options: [], querySelector: () => null }), createText: text => ({ ...create('#text'), text }), createComment: () => create('#comment'),
     patchProp(node, key, _, value) { if (key === 'id') node.id = value },
     setText(node, text) { node.text = text }, setElementText(node, text) { node.text = text }, remove,
     insert(node, parent, anchor) {

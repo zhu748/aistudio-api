@@ -7,6 +7,16 @@ type ReadResult = boolean | typeof refreshSuperseded
 
 const emptyPage = (): LogPage => ({ page: 1, total: 0, page_size: 100, items: [] })
 
+// Rows have no stable ID. Reuse a complete unchanged page only after a
+// shallow comparison of every JSON field. Nested metadata is read afresh.
+function sameRows(previous: LogPage['items'], next: LogPage['items']) {
+  return previous.length === next.length && previous.every((row, index) => {
+    const other = next[index]
+    const keys = Object.keys(row) as (keyof typeof row)[]
+    return keys.length === Object.keys(other).length && keys.every(key => row[key] === other[key])
+  })
+}
+
 export function useArchivePager<Filters>(
   initial: Filters, readPage: (page: number, filters: Filters, signal: AbortSignal) => Promise<LogPage>,
 ) {
@@ -22,7 +32,7 @@ export function useArchivePager<Filters>(
   }
   // 刷新属于最近提交的完整目标；前后翻页属于实际显示的结果，即使新查询失败。
   let submitted = { page: 1, filters: initial }
-  let displayedFilters = initial
+  const displayedFilters = shallowRef<Filters>(initial)
 
   function read(page: number, filters: Filters) {
     invalidate()
@@ -49,8 +59,9 @@ export function useArchivePager<Filters>(
         if (signal.aborted) return refreshSuperseded
         submitted.page = 1
       }
-      displayedFilters = filters
-      displayed.value = result
+      displayedFilters.value = filters
+      const { items } = displayed.value
+      displayed.value = sameRows(items, result.items) ? { ...result, items } : result
       error.value = ''
       return true
     } catch (err) {
@@ -70,17 +81,17 @@ export function useArchivePager<Filters>(
   }
 
   function turn(delta: -1 | 1) {
-    return load(displayed.value.page + delta, displayedFilters)
+    return load(displayed.value.page + delta, displayedFilters.value)
   }
 
   function clear(filters: Filters) {
     invalidate()
     submitted = { page: 1, filters }
-    displayedFilters = filters
+    displayedFilters.value = filters
     displayed.value = emptyPage()
     loading.value = false
     error.value = ''
   }
 
-  return { displayed, loading, error, load, refresh, turn, clear, invalidate }
+  return { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate }
 }

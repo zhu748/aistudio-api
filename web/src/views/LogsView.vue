@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, watch, onUnmounted } from 'vue'
+import { ref, shallowRef, computed, inject, watch, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, Archive, ArrowDownToLine, Radio, Pause, Logs, Terminal } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { authApi } from '@/api/auth.ts'
@@ -7,7 +7,8 @@ import { systemApi } from '@/api/system.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
-import { useRoute } from 'vue-router'
+import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { archiveReturnKey } from '@/components/logs/archiveReturn.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -41,7 +42,26 @@ watch(linkedCategory, value => { category.value = value ?? 'model' })
 const [requestFilter, requestId] = linkedFilter('request_id')
 const [modelFilter, model] = linkedFilter('model')
 const [accountFilter, accountId] = linkedFilter('account_id')
-const historical = ref(false)
+const archive = inject(archiveReturnKey, null)
+const panel = ref<InstanceType<typeof HistoricalLogsPanel>>()
+const previous = shallowRef(archive?.take(route.fullPath))
+const historical = ref(!!previous.value)
+if (previous.value) {
+  const { category: selected, request, model, account } = previous.value
+  category.value = selected
+  requestFilter.value = request
+  modelFilter.value = model
+  accountFilter.value = account
+}
+watch(historical, active => { if (!active) previous.value = undefined })
+if (archive) onBeforeRouteLeave((to, from) => {
+  if (to.name !== 'requests' || !to.query.request_id) return
+  const position = panel.value?.position()
+  if (position) archive.remember(from.fullPath, {
+    ...position, category: category.value, request: requestFilter.value,
+    model: modelFilter.value, account: accountFilter.value,
+  })
+})
 // Scope live positions to their ring and keep them out of the search index.
 type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number; snapshot_seq?: number }
 // A received row is immutable once displayed. Only whole batches need reactivity.
@@ -652,6 +672,8 @@ usePageRefresh(() => {
     </section>
     <HistoricalLogsPanel
       v-if="historical"
+      ref="panel"
+      :previous="previous"
       :category="category"
       :request-id="requestId"
       :model="model"
