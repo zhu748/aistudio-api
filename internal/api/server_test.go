@@ -20,12 +20,17 @@ import (
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/rotator"
 	"aistudioapi/internal/transport"
+	"aistudioapi/internal/upstreamdump"
 	"aistudioapi/internal/waa"
 )
 
 func newTestServer(t *testing.T, webPassword string) (*Server, string) {
 	t.Helper()
 	dir := t.TempDir()
+	// Configuration routes can rebind the process-wide snapshot directory.
+	// Restore it before TempDir cleanup, fencing queued writes to the old path.
+	dumpDir := upstreamdump.Dir()
+	t.Cleanup(func() { upstreamdump.SetDir(dumpDir) })
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(`
 api_keys:
@@ -363,5 +368,25 @@ func TestResumeDeleteUnblocksFollowerAndAccountsBytes(t *testing.T) {
 	}
 	if !bytes.Contains(rec.Body.Bytes(), []byte("data: hello\n\n")) {
 		t.Fatalf("expected buffered SSE event delivered, got %q", rec.Body.String())
+	}
+}
+
+func TestAPIFixtureRestoresSnapshotDirectory(t *testing.T) {
+	outerDir := t.TempDir()
+	previous := upstreamdump.Dir()
+	upstreamdump.SetDir(outerDir)
+	t.Cleanup(func() { upstreamdump.SetDir(previous) })
+	t.Run("change logging", func(t *testing.T) {
+		srv, dir := newTestServer(t, "fixture-pass")
+		req := httptest.NewRequest(http.MethodPut, "/config/logging", strings.NewReader(`{"level":"INFO"}`))
+		req.Header.Set("Authorization", "Bearer fixture-pass")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK || upstreamdump.Dir() != filepath.Join(dir, "dump") {
+			t.Fatalf("logging update: HTTP %d, dump dir %q", w.Code, upstreamdump.Dir())
+		}
+	})
+	if got := upstreamdump.Dir(); got != outerDir {
+		t.Fatalf("next snapshot would reopen a removed directory: got %q, want %q", got, outerDir)
 	}
 }

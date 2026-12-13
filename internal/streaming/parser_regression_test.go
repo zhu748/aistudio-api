@@ -10,18 +10,18 @@ import (
 
 func TestCloseJSONFragmentBackslashAndUnclosedString(t *testing.T) {
 	// Even number of trailing backslashes inside a string: must keep them!
-	got := closeJSONFragment(`{"a":"path\\`)
-	if got != `{"a":"path\\"}` {
+	got := closeJSONFragment([]byte(`{"a":"path\\`))
+	if string(got) != `{"a":"path\\"}` {
 		t.Fatalf("unexpected close for even backslashes: %q", got)
 	}
 	// Odd number of trailing backslashes: strip the dangling escape only.
-	got = closeJSONFragment(`{"a":"path\`)
-	if got != `{"a":"path"}` {
+	got = closeJSONFragment([]byte(`{"a":"path\`))
+	if string(got) != `{"a":"path"}` {
 		t.Fatalf("unexpected close for odd backslash: %q", got)
 	}
 	// Unclosed string ending with comma must NOT have the comma stripped!
-	got = closeJSONFragment(`{"a":"hello,`)
-	if got != `{"a":"hello,"}` {
+	got = closeJSONFragment([]byte(`{"a":"hello,`))
+	if string(got) != `{"a":"hello,"}` {
 		t.Fatalf("unexpected close for string ending with comma: %q", got)
 	}
 }
@@ -113,5 +113,42 @@ func TestFeedSurrogateBoundaries(t *testing.T) {
 				t.Fatalf("split %d: preceding rows changed: %v", split, rows)
 			}
 		}
+	}
+}
+
+func TestEOFRecoveryPreservesPrefixAndParserLimit(t *testing.T) {
+	// The first repair expands controls, but fails on a damaged second
+	// part. Cutting at the preceding comma must still see the original.
+	const text = "prefix\x00\t\r\n\b\f\x1f"
+	const row = `[[[[[[null,"` + text + `"],broken`
+	p := New(len(row))
+	input := []byte("[[" + row)
+	if got, err := p.Feed(input); err != nil || len(got) != 0 {
+		t.Fatalf("partial row: %v, %v", got, err)
+	}
+	clear(input)
+	recovered := p.FinishRecovery()
+	if recovered.Err != nil || len(recovered.Parts) != 1 || p.BufferedBytes() != 0 {
+		t.Fatalf("unexpected recovery: %+v, buffered %d", recovered, p.BufferedBytes())
+	}
+	if _, err := p.Feed([]byte("[[" + row + "x")); err != ErrChunkTooLarge {
+		t.Fatalf("after reset: got %v, want size limit", err)
+	}
+	if got := recovered.Parts[0].Text; got != text {
+		t.Fatalf("recovered prefix changed: got %q, want %q", got, text)
+	}
+}
+
+func TestClosedControlRepairKeepsNumberAndNextRow(t *testing.T) {
+	const data = "[[[\"a\x01\n\x1fb\",9007199254740993],[\"x\"]]]"
+	p := New(len(data))
+	rows, err := p.Feed([]byte(data))
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("closed rows: %v, %v", rows, err)
+	}
+	first := rows[0].([]any)
+	if first[0] != "a\x01\n\x1fb" || first[1] != json.Number("9007199254740993") ||
+		rows[1].([]any)[0] != "x" {
+		t.Fatalf("changed content or number precision: %v", rows)
 	}
 }

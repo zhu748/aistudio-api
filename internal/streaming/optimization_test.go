@@ -44,8 +44,8 @@ func TestWave3DParserDelimiterStackNestingLimitAndFinishRecovery(t *testing.T) {
 	}
 
 	// 4. closeJSONFragment keeps unmatched outer bracket if mismatched inner brace appears.
-	closed := closeJSONFragment(`[{"a":[1}`)
-	if !strings.HasSuffix(closed, "]") {
+	closed := closeJSONFragment([]byte(`[{"a":[1}`))
+	if !strings.HasSuffix(string(closed), "]") {
 		t.Fatalf("closeJSONFragment should preserve unclosed outer array: %q", closed)
 	}
 }

@@ -6,7 +6,7 @@ import (
 )
 
 func BenchmarkRecoverTruncatedJSON(b *testing.B) {
-	fragment := `[[[[[[null,"visible",null,"{}"],[null,"` + strings.Repeat("a", 1<<20)
+	fragment := []byte(`[[[[[[null,"visible",null,"{}"],[null,"` + strings.Repeat("a", 1<<20))
 	b.SetBytes(int64(len(fragment)))
 	b.ReportAllocs()
 	for b.Loop() {
@@ -50,6 +50,31 @@ func BenchmarkFeedJSONRow(b *testing.B) {
 				}
 				if rows != 1 {
 					b.Fatalf("got %d rows", rows)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFeedEOF(b *testing.B) {
+	for _, tc := range []struct{ name, fragment string }{
+		{"short", "hello world"},
+		{"64KiB", strings.Repeat("a", 64<<10)},
+		{"1MiB", strings.Repeat("a", 1<<20)},
+		{"1MiB-bad-tail", strings.Repeat("a", 1<<20) + `"],broken`},
+		{"controls", strings.Repeat("abcd\t\x01", 150000)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte(`[[[[[[[[null,"` + tc.fragment)
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				p := New(2 << 20)
+				if rows, err := p.Feed(data); len(rows) != 0 || err != nil {
+					b.Fatalf("incomplete row: %v, %v", rows, err)
+				}
+				if parts, err := p.Finish(); len(parts) != 1 || err != nil {
+					b.Fatalf("recovery: %d parts, %v", len(parts), err)
 				}
 			}
 		})

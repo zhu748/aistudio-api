@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"aistudioapi/internal/domain"
@@ -134,8 +133,8 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 						syntaxErr.Offset <= 0 || raw[syntaxErr.Offset-1] >= 0x20 {
 						return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
 					}
-					fixed := closeJSONFragment(string(raw))
-					repaired := json.NewDecoder(strings.NewReader(fixed))
+					fixed := closeJSONFragment(raw)
+					repaired := json.NewDecoder(bytes.NewReader(fixed))
 					repaired.UseNumber()
 					if err2 := repaired.Decode(&chunk); err2 != nil {
 						return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
@@ -179,19 +178,14 @@ func (p *Parser) compact() {
 // FinishRecovery salvages the final truncated chunk at physical EOF with
 // structured diagnostics while resetting internal parser buffers.
 func (p *Parser) FinishRecovery() RecoveryResult {
-	var fragment string
+	// A pending row starts at '['. Detach it and keep it read-only:
+	// failed repairs must leave the original intact for shorter candidates.
+	var fragment []byte
 	if p.chunkStart >= 0 && p.chunkStart < len(p.buf) {
-		fragment = string(p.buf[p.chunkStart:])
+		fragment = p.buf[p.chunkStart:]
 	}
-	p.buf = nil
-	p.pos = 0
-	p.chunkStart = -1
-	p.emitFrom = 0
-	p.inString = false
-	p.escaped = false
-	p.stack = nil
-	p.started = false
-	if strings.TrimSpace(fragment) == "" {
+	*p = Parser{chunkStart: -1, maxChunk: p.maxChunk}
+	if len(fragment) == 0 {
 		return RecoveryResult{}
 	}
 	// Validate the physical cut before repair: a high surrogate can be
@@ -200,7 +194,7 @@ func (p *Parser) FinishRecovery() RecoveryResult {
 		return RecoveryResult{Err: err}
 	}
 	fragment = trimIncompleteTextSuffix(fragment)
-	if !utf8.ValidString(fragment) {
+	if !utf8.Valid(fragment) {
 		return RecoveryResult{Err: fmt.Errorf("invalid UTF-8 in upstream JSON fragment")}
 	}
 	if err := wire.ValidateJSONSurrogates(fragment, false); err != nil {
@@ -226,13 +220,13 @@ func (p *Parser) Finish() ([]domain.ResponsePart, error) {
 	return res.Parts, res.Err
 }
 
-func trimIncompleteTextSuffix(fragment string) string {
+func trimIncompleteTextSuffix(fragment []byte) []byte {
 	end := len(fragment)
 	start := end - 1
 	for start >= 0 && fragment[start]&0xc0 == 0x80 {
 		start--
 	}
-	if start >= 0 && !utf8.FullRuneInString(fragment[start:]) {
+	if start >= 0 && !utf8.FullRune(fragment[start:]) {
 		fragment = fragment[:start]
 	}
 	// Strip a dangling unescaped trailing backslash (e.g. truncated "\uD83D\")
@@ -240,24 +234,24 @@ func trimIncompleteTextSuffix(fragment string) string {
 	if len(fragment) > 0 && fragment[len(fragment)-1] == '\\' && !isEscaped(fragment, len(fragment)-1) {
 		fragment = fragment[:len(fragment)-1]
 	}
-	i := strings.LastIndex(fragment, "\\u")
+	i := bytes.LastIndex(fragment, []byte("\\u"))
 	if i >= 0 && len(fragment)-i < 6 && !isEscaped(fragment, i) {
 		digits := fragment[i+2:]
-		if _, err := strconv.ParseUint(digits, 16, 16); digits == "" || err == nil {
+		if _, err := strconv.ParseUint(string(digits), 16, 16); len(digits) == 0 || err == nil {
 			fragment = fragment[:i]
 		}
 	}
 	// A complete high surrogate followed by a sliced or missing low one.
 	i = len(fragment) - 6
-	if i >= 0 && fragment[i:i+2] == "\\u" && !isEscaped(fragment, i) {
-		if code, err := strconv.ParseUint(fragment[i+2:], 16, 16); err == nil && code >= 0xd800 && code <= 0xdbff {
+	if i >= 0 && string(fragment[i:i+2]) == "\\u" && !isEscaped(fragment, i) {
+		if code, err := strconv.ParseUint(string(fragment[i+2:]), 16, 16); err == nil && code >= 0xd800 && code <= 0xdbff {
 			fragment = fragment[:i]
 		}
 	}
 	return fragment
 }
 
-func isEscaped(text string, index int) bool {
+func isEscaped(text []byte, index int) bool {
 	start := index
 	for start > 0 && text[start-1] == '\\' {
 		start--
@@ -265,13 +259,13 @@ func isEscaped(text string, index int) bool {
 	return (index-start)%2 != 0
 }
 
-func repairTruncatedJSON(fragment string) (any, error) {
+func repairTruncatedJSON(fragment []byte) (any, error) {
 	if v, ok := decodeRepairedCandidate(fragment); ok {
 		return v, nil
 	}
 	for _, targetDepth := range []int{5, 3, 1, 0} {
 		cut := cutAtLastCommaAtDepth(fragment, targetDepth)
-		if cut == "" || cut == fragment {
+		if len(cut) == 0 {
 			continue
 		}
 		if v, ok := decodeRepairedCandidate(cut); ok {
@@ -283,105 +277,96 @@ func repairTruncatedJSON(fragment string) (any, error) {
 
 // Decode candidates in recovery order, building a repaired copy only when
 // the original fails. Large fragments commonly need only their closing delimiters.
-func decodeRepairedCandidate(fragment string) (any, bool) {
-	if !json.Valid([]byte(fragment)) {
+func decodeRepairedCandidate(fragment []byte) (any, bool) {
+	if !json.Valid(fragment) {
 		closed := closeJSONFragment(fragment)
-		if closed == fragment || !json.Valid([]byte(closed)) {
+		if bytes.Equal(closed, fragment) || !json.Valid(closed) {
 			return nil, false
 		}
 		fragment = closed
 	}
 	var value any
-	dec := json.NewDecoder(strings.NewReader(fragment))
+	dec := json.NewDecoder(bytes.NewReader(fragment))
 	dec.UseNumber()
 	err := dec.Decode(&value)
 	return value, err == nil
 }
 
-func closeJSONFragment(fragment string) string {
-	var b strings.Builder
-	b.Grow(len(fragment) + 8)
+func closeJSONFragment(fragment []byte) []byte {
+	b := make([]byte, 0, len(fragment)+8)
 	var stack []byte
 	inString := false
 	escaped := false
-	for i := 0; i < len(fragment); i++ {
-		c := fragment[i]
+	for _, c := range fragment {
 		if inString {
 			if escaped {
 				escaped = false
-				b.WriteByte(c)
+				b = append(b, c)
 				continue
 			}
 			switch c {
 			case '\\':
 				escaped = true
-				b.WriteByte(c)
+				b = append(b, c)
 			case '"':
 				inString = false
-				b.WriteByte(c)
+				b = append(b, c)
 			case '\n':
-				b.WriteString("\\n")
+				b = append(b, "\\n"...)
 			case '\r':
-				b.WriteString("\\r")
+				b = append(b, "\\r"...)
 			case '\t':
-				b.WriteString("\\t")
+				b = append(b, "\\t"...)
 			case '\b':
-				b.WriteString("\\b")
+				b = append(b, "\\b"...)
 			case '\f':
-				b.WriteString("\\f")
+				b = append(b, "\\f"...)
 			default:
 				if c < 0x20 {
-					b.WriteString(fmt.Sprintf("\\u%04x", c))
+					const hex = "0123456789abcdef"
+					b = append(b, '\\', 'u', '0', '0', hex[c>>4], hex[c&15])
 				} else {
-					b.WriteByte(c)
+					b = append(b, c)
 				}
 			}
 			continue
 		}
+		b = append(b, c)
 		switch c {
 		case '"':
 			inString = true
-			b.WriteByte(c)
 		case '[':
 			stack = append(stack, ']')
-			b.WriteByte(c)
 		case '{':
 			stack = append(stack, '}')
-			b.WriteByte(c)
 		case ']', '}':
 			if len(stack) > 0 && stack[len(stack)-1] == c {
 				stack = stack[:len(stack)-1]
 			}
-			b.WriteByte(c)
-		default:
-			b.WriteByte(c)
 		}
 	}
-	s := b.String()
-	suffix := make([]byte, 0, len(stack)+1)
 	if inString {
-		if escaped && strings.HasSuffix(s, "\\") {
-			s = s[:len(s)-1]
+		if escaped {
+			b = b[:len(b)-1]
 		}
-		suffix = append(suffix, '"')
+		b = append(b, '"')
 	} else {
-		s = strings.TrimRight(s, " \t\r\n,")
+		b = bytes.TrimRight(b, " \t\r\n,")
 	}
 	for i := len(stack) - 1; i >= 0; i-- {
-		suffix = append(suffix, stack[i])
+		b = append(b, stack[i])
 	}
-	return s + string(suffix)
+	return b
 }
 
 // cutAtLastCommaAtDepth truncates fragment before the last comma at targetDepth
 // (or at any depth when targetDepth == 0).
-func cutAtLastCommaAtDepth(fragment string, targetDepth int) string {
+func cutAtLastCommaAtDepth(fragment []byte, targetDepth int) []byte {
 	depth := 0
 	inString := false
 	escaped := false
 	last := -1
-	for i := 0; i < len(fragment); i++ {
-		c := fragment[i]
+	for i, c := range fragment {
 		if inString {
 			if escaped {
 				escaped = false
@@ -408,5 +393,5 @@ func cutAtLastCommaAtDepth(fragment string, targetDepth int) string {
 	if last > 0 {
 		return fragment[:last]
 	}
-	return ""
+	return nil
 }
