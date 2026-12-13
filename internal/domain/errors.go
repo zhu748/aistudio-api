@@ -183,10 +183,8 @@ func IsHTMLPayload(text, contentType string) bool {
 	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
 		return true
 	}
-	head := strings.ToLower(strings.TrimLeft(text, " \t\r\n"))
-	if len(head) > 120 {
-		head = head[:120]
-	}
+	head := strings.TrimLeft(text, " \t\r\n")
+	head = strings.ToLower(head[:min(len(head), 120)])
 	return strings.HasPrefix(head, "<!doctype html") || strings.HasPrefix(head, "<html")
 }
 
@@ -279,10 +277,15 @@ func ClassifyGenerationErrorWithContentType(status int, body, contentType string
 // ClassifyStandaloneError detects a complete error inside a 200 response.
 func ClassifyStandaloneError(body string) *Error {
 	text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), ")]}'"))
-	if strings.HasPrefix(text, "[,") {
-		text = "[null," + text[2:]
-	}
-	if !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "[") {
+	if rest, array := strings.CutPrefix(text, "["); array {
+		// Standalone array errors start with null (sometimes omitted).
+		// Don't decode a normal nested response a second time just to rule it out.
+		if strings.HasPrefix(rest, ",") {
+			text = "[null" + rest
+		} else if !strings.HasPrefix(strings.TrimLeft(rest, " \t\r\n"), "null") {
+			return nil
+		}
+	} else if !strings.HasPrefix(text, "{") {
 		return nil
 	}
 	dec := json.NewDecoder(strings.NewReader(text))
