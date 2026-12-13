@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { systemApi } from '@/api/system.ts'
+import SettingsCardHeader from './SettingsCardHeader.vue'
+import { Radio } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
 import { useToastStore } from '@/stores/toast.ts'
 import { useReconnectSettings } from './useReconnectSettings.ts'
@@ -11,13 +13,12 @@ const { current, draft, busy, problem, unread, seconds, canSave, reload, save } 
 </script>
 
 <template>
-  <section class="bg-white border border-slate-200/90 rounded-xl p-5 shadow-2xs space-y-3">
-    <h3 class="font-semibold text-slate-900 text-sm">
-      断线后保留生成
-    </h3>
-    <p class="text-xs text-slate-600">
-      仅适用于主动启用续接的客户端。默认 30 秒，0 秒表示断线即取消。保存后只影响新请求，不改变进行中的生成，也不延长请求总时限。
-    </p>
+  <section class="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+    <SettingsCardHeader
+      title="断线后保留生成"
+      description="仅适用于主动启用续接的客户端。默认 30 秒，0 秒表示断线即取消。保存后只影响新请求，不改变进行中的生成，也不延长请求总时限。"
+      :icon="Radio"
+    />
     <div class="flex flex-wrap items-center gap-2 text-xs">
       <label
         for="disconnect-grace"
@@ -30,7 +31,7 @@ const { current, draft, busy, problem, unread, seconds, canSave, reload, save } 
         inputmode="numeric"
         :disabled="busy || !current"
         :aria-invalid="!!current && seconds === null"
-        class="w-20 px-3 py-1.5 border border-slate-200 rounded-lg font-mono"
+        class="field-input w-20 font-mono"
       >
       <Button
         size="sm"

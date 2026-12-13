@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { Archive, Search } from 'lucide-vue-next'
+import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import { operationsApi } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
 import LogRow from '@/components/logs/LogRow.vue'
@@ -75,77 +77,140 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="space-y-3">
+  <div class="space-y-4">
     <form
-      class="flex flex-wrap gap-2 bg-white border border-slate-200 rounded-xl p-4"
+      class="surface-card space-y-3 rounded-2xl p-4 sm:p-5"
+      aria-labelledby="archive-search-title"
       @submit.prevent="submitDraft"
     >
-      <input
-        v-model="search"
-        aria-label="历史日志关键词"
-        placeholder="历史日志关键词"
-        class="flex-1 border border-slate-200 rounded-lg p-2 text-xs"
-      ><select
-        v-model="level"
-        aria-label="最低级别"
-        class="border border-slate-200 rounded-lg p-2 text-xs"
-      >
-        <option
-          v-for="item in ['DEBUG', 'INFO', 'WARNING', 'ERROR']"
-          :key="item"
+      <div>
+        <h2
+          id="archive-search-title"
+          class="text-sm font-semibold"
         >
-          {{ item }}
-        </option>
-      </select><Button
-        type="submit"
-        :loading="loading"
-      >
-        查询归档
-      </Button>
+          查询归档
+        </h2>
+        <p class="mt-1 text-xs leading-relaxed text-slate-600">
+          归档在服务重启后保留，最多保留 6 个 5 MB 日志文件。若当前页已滚出归档，会回到首页。
+        </p>
+      </div>
+      <div class="flex flex-wrap items-end gap-3">
+        <label class="field-label basis-full sm:flex-1 sm:basis-52">
+          关键词
+          <input
+            v-model="search"
+            type="search"
+            aria-label="历史日志关键词"
+            placeholder="搜索归档内容"
+            class="field-input"
+          >
+        </label>
+        <label class="field-label">
+          最低级别
+          <select
+            v-model="level"
+            aria-label="最低级别"
+            class="field-input"
+          >
+            <option
+              v-for="item in ['DEBUG', 'INFO', 'WARNING', 'ERROR']"
+              :key="item"
+            >
+              {{ item }}
+            </option>
+          </select>
+        </label>
+        <Button
+          type="submit"
+          variant="primary"
+          :loading="loading"
+        >
+          <Search
+            aria-hidden="true"
+            class="size-3.5"
+          />
+          查询归档
+        </Button>
+      </div>
     </form>
-    <p class="text-xs text-slate-500">
-      归档随服务重启保留，最多保留 6 个 5MB 日志文件。若当前页已滚出归档，会回到首页。当前匹配 {{ displayed.total }} 条。
-    </p>
     <p
       v-if="error"
       role="alert"
-      class="text-rose-600 text-sm"
+      class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 [overflow-wrap:anywhere]"
     >
       {{ error }}
     </p>
-    <div
-      class="bg-slate-950 text-slate-200 rounded-xl p-4 max-h-[65vh] min-h-80 overflow-auto text-xs font-mono"
+    <section
+      class="min-w-0 rounded-2xl border border-slate-800 bg-[#11182a] text-slate-200 shadow-sm"
+      aria-labelledby="archive-log-title"
     >
-      <!-- Archive rows are stateless slots: the API has no unique row ID. -->
-      <LogRow
-        v-for="(entry, index) in displayed.items"
-        :key="index"
-        :entry="entry"
-        variant="archive"
-        @filter-fp="filterByFp"
-      />
-      <p
-        v-if="!displayed.items.length"
-        class="text-slate-500 py-12 text-center"
+      <LogConsoleHeader
+        id="archive-log-title"
+        title="归档输出"
       >
-        暂无历史日志
-      </p>
-    </div>
-    <div class="flex items-center justify-between text-xs text-slate-500">
-      <span>第 {{ displayed.page }} / {{ Math.max(1, Math.ceil(displayed.total / 100)) }} 页</span>
-      <div class="flex gap-2">
-        <Button
-          :disabled="displayed.page <= 1 || loading"
-          @click="turn(-1)"
+        <span class="text-slate-400 tabular-nums">
+          <strong class="text-slate-200">{{ displayed.total.toLocaleString() }}</strong> 条匹配
+        </span>
+      </LogConsoleHeader>
+      <div
+        class="min-h-64 max-h-[min(65vh,640px)] overflow-auto px-3 py-2 text-xs outline-offset-[-3px] sm:px-4"
+        tabindex="0"
+        role="region"
+        aria-label="归档日志内容"
+      >
+        <!-- Archive rows are stateless slots: the API has no unique row ID. -->
+        <div
+          v-if="displayed.items.length"
+          class="divide-y divide-slate-800 font-mono"
         >
-          上一页
-        </Button><Button
-          :disabled="displayed.page * 100 >= displayed.total || loading"
-          @click="turn(1)"
+          <LogRow
+            v-for="(entry, index) in displayed.items"
+            :key="index"
+            :entry="entry"
+            variant="archive"
+            @filter-fp="filterByFp"
+          />
+        </div>
+        <div
+          v-else
+          class="flex min-h-56 flex-col items-center justify-center gap-2 px-3 py-7 text-center"
         >
-          下一页
-        </Button>
+          <span class="mb-1 grid size-10 place-items-center rounded-xl border border-slate-700 bg-slate-800/80 text-brand-300">
+            <Archive
+              aria-hidden="true"
+              class="size-5"
+            />
+          </span>
+          <p class="text-sm font-semibold text-slate-200">
+            {{ loading ? '正在查询归档…' : error ? '暂时无法读取归档' : '暂无历史日志' }}
+          </p>
+          <p
+            v-if="!loading && !error"
+            class="max-w-md text-xs leading-relaxed text-slate-400"
+          >
+            尝试更换关键词或降低日志级别。
+          </p>
+        </div>
       </div>
-    </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t border-slate-700/70 bg-white/[0.03] p-3 text-xs text-slate-300 sm:px-4">
+        <span class="tabular-nums">第 {{ displayed.page }} / {{ Math.max(1, Math.ceil(displayed.total / 100)) }} 页</span>
+        <div class="flex gap-2">
+          <Button
+            size="sm"
+            :disabled="displayed.page <= 1 || loading"
+            @click="turn(-1)"
+          >
+            上一页
+          </Button>
+          <Button
+            size="sm"
+            :disabled="displayed.page * 100 >= displayed.total || loading"
+            @click="turn(1)"
+          >
+            下一页
+          </Button>
+        </div>
+      </div>
+    </section>
   </div>
 </template>

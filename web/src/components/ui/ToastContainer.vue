@@ -6,7 +6,11 @@ const toastStore = useToastStore()
 </script>
 
 <template>
-  <div class="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0">
+  <div
+    aria-live="polite"
+    aria-relevant="additions"
+    class="fixed top-4 right-4 z-[70] flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] pointer-events-none"
+  >
     <TransitionGroup
       enter-active-class="transition duration-200 ease-out"
       enter-from-class="opacity-0 translate-y-[-8px] scale-95"
@@ -43,13 +47,14 @@ const toastStore = useToastStore()
           class="w-4 h-4 text-sky-500 shrink-0 mt-0.5"
         />
 
-        <div class="flex-1 leading-relaxed break-words pt-px">
+        <div class="flex-1 min-w-0 leading-relaxed wrap-anywhere pt-px">
           {{ toast.message }}
         </div>
 
         <button
           type="button"
-          class="text-slate-400 hover:text-slate-600 rounded-md p-0.5 transition-colors cursor-pointer"
+          aria-label="关闭通知"
+          class="text-slate-500 hover:text-slate-800 rounded-md p-1 transition-colors cursor-pointer"
           @click="toastStore.remove(toast.id)"
         >
           <X class="w-3.5 h-3.5" />

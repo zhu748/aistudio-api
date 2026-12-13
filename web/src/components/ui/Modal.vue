@@ -107,7 +107,7 @@ const widthClasses: Record<string, string> = {
     >
       <div
         v-if="modelValue"
-        class="fixed inset-0 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs overflow-y-auto"
+        class="fixed inset-0 flex items-center justify-center p-2 sm:p-4 bg-slate-950/45 backdrop-blur-xs overflow-y-auto"
         :style="{ zIndex: 50 + Math.max(0, modalStackIndex(titleId)) }"
         @click.self="closeModal"
       >
@@ -127,7 +127,7 @@ const widthClasses: Record<string, string> = {
             :aria-labelledby="titleId"
             tabindex="-1"
             :class="[
-              'w-full bg-white rounded-xl shadow-2xl border border-slate-200/90 flex flex-col overflow-hidden my-4 max-h-[94dvh] outline-none',
+              'w-full bg-white rounded-2xl shadow-2xl border border-slate-200/90 flex flex-col overflow-hidden max-h-[calc(100dvh-2rem)] outline-none',
               widthClasses[maxWidth] || 'max-w-md',
             ]"
           >
@@ -136,7 +136,7 @@ const widthClasses: Record<string, string> = {
               <div class="min-w-0">
                 <h3
                   :id="titleId"
-                  class="text-sm font-semibold text-slate-900 tracking-tight"
+                  class="text-base font-semibold text-slate-900 break-words"
                 >
                   {{ title }}
                 </h3>
@@ -150,7 +150,7 @@ const widthClasses: Record<string, string> = {
               <button
                 type="button"
                 aria-label="关闭对话框"
-                class="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                class="text-slate-500 hover:text-slate-800 shrink-0 p-2 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
                 @click="closeModal"
               >
                 <X class="w-4 h-4" />
@@ -158,14 +158,14 @@ const widthClasses: Record<string, string> = {
             </div>
 
             <!-- Modal Body -->
-            <div class="px-5 py-4 overflow-y-auto min-h-0">
+            <div class="px-4 sm:px-5 py-4 overflow-y-auto overscroll-contain min-h-0">
               <slot />
             </div>
 
             <!-- Modal Footer -->
             <div
               v-if="$slots.footer"
-              class="px-5 py-3 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-2.5"
+              class="px-4 sm:px-5 py-3 bg-slate-50/80 border-t border-slate-100 flex flex-wrap shrink-0 items-center justify-end gap-2.5"
             >
               <slot name="footer" />
             </div>

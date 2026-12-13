@@ -1,41 +1,26 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import {
-  LayoutDashboard,
-  Users,
-  Sliders,
-  Key,
-  LogOut,
-  ScrollText,
-  Terminal,
-  Network,
-  ListChecks,
-  Copy,
-  Check,
-} from 'lucide-vue-next'
-import { useToastStore } from '@/stores/toast.ts'
+import { computed, ref } from 'vue'
+import { Key, LogOut, Copy, Check, X } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
-import { useRouter, useRoute } from 'vue-router'
-import { useSystemHealth } from '@/composables/useSystemHealth.ts'
+import { useRouter } from 'vue-router'
+import { useSystemHealth, type SystemHealthState } from '@/composables/useSystemHealth.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
+import type { RouteGroup } from '@/router/index.ts'
+import GatewayMark from './GatewayMark.vue'
 
-defineProps<{
-  open: boolean
-}>()
-
-const emit = defineEmits<{
-  'update:open': [val: boolean]
-  openTokenModal: []
-}>()
+const props = defineProps<{ mobile: boolean; open: boolean }>()
+const emit = defineEmits<{ close: []; navigate: []; openTokenModal: []; logout: [] }>()
 
 const authStore = useAuthStore()
-const toast = useToastStore()
 const accountsStore = useAccountsStore()
 const router = useRouter()
-const route = useRoute()
 const { state: healthState, readiness } = useSystemHealth(30000)
 const { copied, copy } = useClipboard()
+const panel = ref<HTMLElement | null>(null)
+const closeButton = ref<HTMLButtonElement | null>(null)
+
+defineExpose({ focusDrawer: () => closeButton.value?.focus() })
 
 const protocolEndpoints = [
   { id: 'gemini', label: 'Gemini', path: '/v1beta', copyPath: '/v1beta' },
@@ -43,213 +28,318 @@ const protocolEndpoints = [
   { id: 'claude', label: 'Claude', path: '/v1/messages', copyPath: '' },
 ]
 
-function copyEndpoint(item: { id: string; label: string; copyPath: string }) {
-  const origin = typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'http://localhost:8080'
-  const fullUrl = `${origin}${item.copyPath}`
-  void copy(fullUrl, item.id, `已复制 ${item.label} Base URL: ${fullUrl}`)
+const healthLabels: Record<SystemHealthState, string> = {
+  online: '模型服务就绪',
+  degraded: '在线 · 尚未就绪',
+  offline: '网关服务离线',
+  checking: '健康探测中…',
 }
+
+const groups: { id: RouteGroup; label: string }[] = [
+  { id: 'overview', label: '概览' },
+  { id: 'observability', label: '监控与排查' },
+  { id: 'management', label: '管理' },
+]
+
+const navigation = router.getRoutes().flatMap(({ meta, name, path }) =>
+  meta.navigation ? [{ ...meta.navigation, name, path, title: meta.title }] : [],
+)
+const navGroups = groups.map(({ id, label }) => ({
+  label,
+  items: navigation.filter((item) => item.group === id).sort((a, b) => a.order - b.order),
+}))
 
 const accountCountBadge = computed(() => {
   const total = accountsStore.poolHealth.all
   return total ? `${accountsStore.sidebarReady}/${total}` : ''
 })
 
-const navItems = computed(() => [
-  {
-    name: '控制面板',
-    path: '/',
-    icon: LayoutDashboard,
-    badge: '',
-  },
-  {
-    name: '账号凭据池',
-    path: '/accounts',
-    icon: Users,
-    badge: accountCountBadge.value,
-  },
-  { name: '请求记录', path: '/requests', icon: ListChecks, badge: '' },
-  { name: '模型请求日志', path: '/logs', icon: ScrollText, badge: '实时' },
-  { name: '代理与出口', path: '/proxies', icon: Network, badge: '' },
-  {
-    name: '系统与协议配置',
-    path: '/settings',
-    icon: Sliders,
-    badge: '',
-  },
-])
-
-function handleNav(path: string) {
-  router.push(path)
-  emit('update:open', false)
+function copyEndpoint(item: typeof protocolEndpoints[number]) {
+  const fullUrl = `${window.location.origin}${item.copyPath}`
+  void copy(fullUrl, item.id, `已复制 ${item.label} Base URL: ${fullUrl}`)
 }
 
-async function handleLogout() {
-  const ended = authStore.endSession()
-  void router.push('/login')
-  if (!await ended) toast.warning('本机已退出，暂时无法确认服务端会话是否已注销。')
+function handleDrawerKeydown(event: KeyboardEvent) {
+  if (!props.mobile || !props.open) return
+  if (event.key === 'Escape') {
+    event.stopPropagation()
+    emit('close')
+  } else if (event.key === 'Tab') {
+    const available = Array.from(panel.value?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)') || [])
+    const first = available[0]
+    const last = available.at(-1)
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last?.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first?.focus()
+    }
+  }
 }
 </script>
 
 <template>
-  <!-- Mobile Backdrop -->
   <div
-    v-if="open"
-    class="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-xs lg:hidden transition-opacity"
-    @click="emit('update:open', false)"
+    v-if="mobile && open"
+    aria-hidden="true"
+    class="fixed inset-0 z-40 bg-slate-950/55 backdrop-blur-xs"
+    @click="emit('close')"
   />
 
-  <!-- Sidebar -->
   <aside
-    :class="[
-      'fixed top-0 bottom-0 left-0 z-40 w-60 bg-white border-r border-slate-200/90 flex flex-col transition-transform duration-200 ease-in-out lg:translate-x-0 select-none',
-      open ? 'translate-x-0 shadow-2xl lg:shadow-none' : '-translate-x-full',
-    ]"
+    id="console-navigation"
+    ref="panel"
+    :role="mobile && open ? 'dialog' : undefined"
+    :aria-modal="mobile && open ? true : undefined"
+    aria-label="控制台导航"
+    :inert="mobile && !open"
+    :aria-hidden="mobile && !open ? true : undefined"
+    class="gateway-sidebar fixed inset-y-0 left-0 z-40 flex max-w-[calc(100%-2rem)] flex-col text-slate-300 transition-transform duration-200 motion-reduce:transition-none"
+    :class="mobile && !open ? '-translate-x-full' : 'translate-x-0'"
+    @keydown="handleDrawerKeydown"
   >
-    <!-- Brand Identity Header -->
-    <div class="h-14 px-4 border-b border-slate-100 flex items-center justify-between">
-      <div class="flex items-center gap-2.5 min-w-0">
-        <div
-          class="w-7 h-7 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-2xs shrink-0"
-        >
-          <Terminal class="w-3.5 h-3.5 text-brand-400" />
+    <div class="gateway-sidebar-brand">
+      <GatewayMark class="h-9 w-9" />
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-[15px] font-semibold tracking-tight text-white">
+          AI Studio Gateway
         </div>
-        <div class="min-w-0">
-          <div class="font-bold text-[13px] text-slate-900 tracking-tight truncate leading-tight">
-            AI Studio Gateway
-          </div>
-          <div class="text-[10px] font-mono text-slate-400 tracking-tight truncate">
-            v1beta · OpenAI · Claude
-          </div>
+        <div class="mt-0.5 font-mono text-[10px] font-medium tracking-[.16em] text-slate-400">
+          MANAGEMENT CONSOLE
         </div>
       </div>
+      <button
+        v-if="mobile"
+        ref="closeButton"
+        type="button"
+        aria-label="关闭导航"
+        class="sidebar-icon-button -mr-2"
+        @click="emit('close')"
+      >
+        <X
+          :size="18"
+          aria-hidden="true"
+        />
+      </button>
     </div>
 
-    <!-- Navigation -->
-    <div class="flex-1 px-3 py-4 space-y-5 overflow-y-auto">
-      <div class="space-y-1">
-        <div class="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-          核心控制台
-        </div>
-        <button
-          v-for="item in navItems"
-          :key="item.path"
-          type="button"
-          :class="[
-            'w-full group relative flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-[13px] transition-all text-left cursor-pointer',
-            route.path === item.path
-              ? 'bg-slate-900 text-white font-medium shadow-2xs'
-              : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900',
-          ]"
-          @click="handleNav(item.path)"
+    <div class="flex-1 overflow-y-auto overscroll-contain px-3 py-5">
+      <nav
+        aria-label="主导航"
+        class="flex flex-col gap-5"
+      >
+        <div
+          v-for="group in navGroups"
+          :key="group.label"
         >
-          <div class="flex items-center gap-2.5 min-w-0">
-            <component
-              :is="item.icon"
-              class="w-4 h-4 shrink-0 transition-colors"
-              :class="
-                route.path === item.path ? 'text-brand-400' : 'text-slate-400 group-hover:text-slate-600'
-              "
-            />
-            <span class="truncate">{{ item.name }}</span>
+          <div class="sidebar-section-label">
+            {{ group.label }}
           </div>
-
-          <span
-            v-if="item.badge"
-            class="px-1.5 py-0.5 text-[10px] font-mono rounded tabular-nums shrink-0"
-            :class="route.path === item.path ? 'bg-slate-800 text-slate-200' : 'bg-slate-100 text-slate-500'"
-          >
-            {{ item.badge }}
-          </span>
-        </button>
-      </div>
-
-      <!-- Protocol Endpoint Quick Reference -->
-      <div class="px-2.5 pt-2 border-t border-slate-100 space-y-2">
-        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-          已挂载协议端点
+          <div class="grid gap-1">
+            <router-link
+              v-for="item in group.items"
+              :key="item.path"
+              :to="item.path"
+              class="sidebar-link"
+              @click="emit('navigate')"
+            >
+              <component
+                :is="item.icon"
+                class="sidebar-link-icon"
+                aria-hidden="true"
+              />
+              <span class="min-w-0 flex-1 truncate">{{ item.title }}</span>
+              <span
+                v-if="item.name === 'accounts' && accountCountBadge"
+                class="sidebar-count"
+              >
+                {{ accountCountBadge }}
+              </span>
+            </router-link>
+          </div>
         </div>
-        <div class="space-y-1.5 font-mono text-[11px]">
+      </nav>
+
+      <div class="mt-6 border-t border-white/10 pt-4">
+        <div class="sidebar-section-label mb-2">
+          协议端点
+        </div>
+        <div class="grid gap-1.5">
           <button
             v-for="ep in protocolEndpoints"
             :key="ep.id"
             type="button"
-            class="w-full group flex items-center justify-between px-2 py-1 rounded-md bg-slate-50 hover:bg-slate-100/90 border border-slate-200/60 hover:border-slate-300/80 text-slate-600 transition-colors cursor-pointer text-left"
-            :title="`点击复制 ${ep.label} Base URL`"
+            class="sidebar-endpoint"
+            :aria-label="`复制 ${ep.label} Base URL`"
+            :title="`复制 ${ep.label} Base URL`"
             @click="copyEndpoint(ep)"
           >
-            <span class="text-slate-400">{{ ep.label }}</span>
-            <span class="flex items-center gap-1.5 text-slate-800 font-medium">
-              <span>{{ ep.path }}</span>
-              <Check
-                v-if="copied === ep.id"
-                class="w-3 h-3 text-emerald-500 shrink-0"
-              />
-              <Copy
-                v-else
-                class="w-3 h-3 text-slate-300 group-hover:text-slate-500 transition-colors shrink-0"
-              />
-            </span>
+            <span>{{ ep.label }}</span>
+            <span class="ml-auto font-mono text-[11px] text-slate-300">{{ ep.path }}</span>
+            <Check
+              v-if="copied === ep.id"
+              class="h-3 w-3 text-emerald-400"
+              aria-hidden="true"
+            />
+            <Copy
+              v-else
+              class="h-3 w-3 text-slate-400"
+              aria-hidden="true"
+            />
           </button>
         </div>
       </div>
     </div>
 
-    <!-- Footer Status & Security Controls -->
-    <div class="p-3 border-t border-slate-100 bg-slate-50/50 space-y-1.5">
+    <div class="grid gap-2 border-t border-white/10 p-3">
       <button
         v-if="authStore.authEnabled"
         type="button"
-        class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-white hover:shadow-2xs border border-transparent hover:border-slate-200/80 transition-all cursor-pointer"
+        class="sidebar-link text-left"
         @click="emit('openTokenModal')"
       >
-        <div class="flex items-center gap-2">
-          <Key class="w-3.5 h-3.5 text-slate-400" />
-          <span>登录会话</span>
-        </div>
-        <span class="text-[10px] text-slate-400 font-mono">管理</span>
+        <Key
+          class="sidebar-link-icon"
+          aria-hidden="true"
+        />
+        <span>登录会话</span>
       </button>
-
-      <div
-        class="flex items-center justify-between px-2.5 py-2 bg-white border border-slate-200/80 rounded-lg text-xs"
-        :title="
-          readiness
-            ? `可用账号 ${readiness.available_accounts} · 签名服务${readiness.signer_ok ? '就绪' : '不可用'}`
-            : '检查服务与模型调用条件'
-        "
-      >
-        <div class="flex items-center gap-2 min-w-0">
+      <div class="flex min-h-10 items-center gap-2 rounded-lg border border-white/10 bg-white/5 pl-3 pr-1">
+        <div
+          role="status"
+          class="flex min-w-0 flex-1 items-center gap-2 text-xs text-slate-200"
+          :title="readiness ? `可用账号 ${readiness.available_accounts} · 签名服务${readiness.signer_ok ? '就绪' : '不可用'}` : undefined"
+        >
           <span
-            class="w-2 h-2 rounded-full shrink-0 transition-colors"
-            :class="{
-              'bg-emerald-500 animate-pulse': healthState === 'online',
-              'bg-rose-500': healthState === 'offline',
-              'bg-amber-400 animate-pulse': healthState === 'checking',
-              'bg-amber-500': healthState === 'degraded',
-            }"
+            class="sidebar-status-dot"
+            :data-state="healthState"
+            aria-hidden="true"
           />
-          <span class="font-medium text-slate-700 truncate">
-            {{
-              healthState === 'online'
-                ? '模型服务就绪'
-                : healthState === 'degraded'
-                  ? '在线 · 尚未就绪'
-                  : healthState === 'offline'
-                    ? '网关服务离线'
-                    : '健康探测中…'
-            }}
-          </span>
+          {{ healthLabels[healthState] }}
         </div>
-
         <button
           v-if="authStore.authEnabled"
           type="button"
-          class="text-slate-400 hover:text-rose-600 transition-colors p-1 rounded hover:bg-rose-50 cursor-pointer shrink-0"
+          aria-label="退出登录"
           title="退出登录"
-          @click="handleLogout"
+          class="sidebar-icon-button hover:text-rose-300"
+          @click="emit('logout')"
         >
-          <LogOut class="w-3.5 h-3.5" />
+          <LogOut
+            :size="15"
+            aria-hidden="true"
+          />
         </button>
       </div>
     </div>
   </aside>
 </template>
+
+<style scoped>
+.gateway-sidebar {
+  width: var(--gateway-sidebar-width);
+  background: #101324;
+  border-right: 1px solid #272b42;
+}
+.gateway-sidebar[aria-modal="true"] { box-shadow: 12px 0 36px rgb(11 14 26 / 18%); }
+.gateway-sidebar-brand {
+  display: flex;
+  flex: none;
+  min-height: 76px;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 17px;
+  border-bottom: 1px solid #272b42;
+  background: radial-gradient(ellipse at 0% 0%, #262149 0, transparent 72%);
+}
+.sidebar-section-label {
+  padding: 0 11px 6px;
+  color: #a2a9be;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .075em;
+}
+.sidebar-link, .sidebar-endpoint {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background-color 140ms, color 140ms;
+}
+.sidebar-link {
+  min-height: 41px;
+  gap: 10px;
+  padding: 6px 11px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.sidebar-link:hover, .sidebar-icon-button:hover {
+  background: #20253b;
+  color: #fff;
+}
+.sidebar-link[aria-current="page"] {
+  border-color: #424171;
+  background: #302854;
+  box-shadow: inset 2px 0 #a99aff;
+  color: #f2edff;
+  font-weight: 600;
+}
+.sidebar-link-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: #a4aec9;
+}
+.sidebar-link[aria-current="page"] .sidebar-link-icon {
+  color: #c4b7ff;
+}
+.sidebar-count {
+  border-radius: 5px;
+  padding: 2px 5px;
+  background: rgb(255 255 255 / 8%);
+  font: 10px var(--font-mono);
+}
+.sidebar-endpoint {
+  min-height: 34px;
+  gap: 8px;
+  padding: 5px 10px;
+  border-color: #2b3048;
+  background: #191d30;
+  font-size: 12px;
+}
+.sidebar-endpoint:hover {
+  border-color: #54517c;
+  background: #29263f;
+  color: #fff;
+}
+.sidebar-icon-button {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  place-items: center;
+  border-radius: 8px;
+  cursor: pointer;
+}
+@media (max-width: 63.999rem) {
+  .gateway-sidebar { width: 18rem; }
+  .sidebar-link { min-height: 44px; }
+  .sidebar-icon-button { width: 44px; height: 44px; }
+}
+.sidebar-link:focus-visible, .sidebar-endpoint:focus-visible, .sidebar-icon-button:focus-visible {
+  outline: 2px solid #c4b7ff;
+  outline-offset: 1px;
+}
+.sidebar-status-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: #fbbf24;
+}
+.sidebar-status-dot[data-state="online"] { background: #34d399; }
+.sidebar-status-dot[data-state="offline"] { background: #fb7185; }
+</style>

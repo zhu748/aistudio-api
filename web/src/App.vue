@@ -12,11 +12,18 @@ const isLoginPage = computed(() => route.meta.public === true)
 </script>
 
 <template>
-  <div class="min-h-screen bg-slate-50 text-slate-900">
+  <div class="min-h-dvh">
     <ConfirmDialog />
     <router-view v-if="isLoginPage" />
     <AppLayout v-else-if="route.matched.length && authStore.canAccess">
       <router-view />
     </AppLayout>
+    <div
+      v-else-if="!route.matched.length"
+      role="status"
+      class="grid min-h-dvh place-items-center text-sm font-medium text-slate-600"
+    >
+      正在载入控制台…
+    </div>
   </div>
 </template>

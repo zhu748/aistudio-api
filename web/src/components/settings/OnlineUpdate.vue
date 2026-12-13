@@ -137,13 +137,13 @@ onMounted(() => { void load() })
 
 <template>
   <section class="space-y-4 text-xs text-slate-600">
-    <div class="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
         <div>
-          <h3 class="font-semibold text-sm text-slate-900">
+          <h3 class="text-base font-semibold tracking-tight text-slate-900">
             版本与更新
           </h3>
-          <p class="mt-1">
+          <p class="mt-1 text-sm leading-relaxed">
             zhu748/aistudio-api · 手动检查，结果缓存 1 分钟
           </p>
         </div>

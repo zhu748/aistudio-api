@@ -23,13 +23,13 @@ const modelRows = computed(() => {
 </script>
 
 <template>
-  <div class="mt-2.5 pt-2.5 border-t border-slate-100 space-y-2 bg-slate-50/70 p-3 rounded-lg">
-    <div class="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+  <div class="mt-3 space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 sm:p-3">
+    <div class="flex flex-wrap items-center justify-between gap-y-1.5 text-xs font-semibold text-slate-700">
       <span class="flex items-center gap-1.5">
         <Flame class="w-3.5 h-3.5 text-brand-600" />
         <span>模型今日用量 · 本地参考额度</span>
       </span>
-      <span class="text-slate-400 font-normal font-mono tabular-nums">
+      <span class="font-mono text-[11px] font-normal text-slate-600 tabular-nums">
         最近活跃: {{ formatDate(account.last_used) }}
       </span>
     </div>
@@ -44,9 +44,9 @@ const modelRows = computed(() => {
         class="p-2.5 bg-white rounded-lg border border-slate-200/90 flex flex-col justify-between text-xs shadow-2xs gap-1.5 tabular-nums"
       >
         <div>
-          <div class="flex items-center justify-between gap-1 font-mono">
+          <div class="flex flex-wrap items-center justify-between gap-1 font-mono">
             <span
-              class="font-semibold text-slate-900 truncate text-[11px]"
+              class="min-w-0 max-w-full truncate text-[11px] font-semibold text-slate-900"
               :title="modelKey"
             >
               {{ modelKey.replace(/^models\//, '') }}
@@ -159,7 +159,7 @@ const modelRows = computed(() => {
     </div>
     <div
       v-else
-      class="text-[11px] text-slate-400 py-1"
+      class="py-1 text-[11px] text-slate-600"
     >
       今日暂无模型调用记录
     </div>

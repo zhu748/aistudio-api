@@ -108,3 +108,17 @@ test('superseded manual refresh cancels its history read but last-page correctio
   expect(ui.state.total.value).toBe(64)
   expect(ui.state.error.value).toBe('')
 })
+
+test('reset clears unsubmitted filter controls even on the unfiltered route', async () => {
+  const ui = setup()
+  ui.state.filters.value.search = 'unsubmitted'
+  ui.state.filters.value.protocol = 'openai'
+  const reset = ui.state.reset()
+  await nextTick()
+  expect(ui.state.filters.value.search).toBe('')
+  expect(ui.state.filters.value.protocol).toBe('')
+  expect(ui.queries()).toEqual({})
+  ui.history.at(-1)?.reply(page(1, 0))
+  ui.active[0].reply(empty)
+  await reset
+})

@@ -230,7 +230,7 @@ async function downloadClientCapture() {
       v-if="record"
       class="space-y-5"
     >
-      <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/65 p-3">
         <span
           class="status-pill"
           :class="resultClass(record.result)"
@@ -270,16 +270,18 @@ async function downloadClientCapture() {
       >
         {{ record.error }}
       </div>
-      <div class="flex gap-1 border-b border-slate-200 overflow-x-auto">
+      <div
+        class="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1"
+        role="group"
+        aria-label="请求详情视图"
+      >
         <button
           v-for="item in tabs"
           :key="item.id"
-          class="px-3 py-2.5 text-sm whitespace-nowrap border-b-2 cursor-pointer"
-          :class="
-            tab === item.id
-              ? 'border-brand-600 text-brand-700 font-semibold'
-              : 'border-transparent text-slate-500'
-          "
+          type="button"
+          class="min-h-9 cursor-pointer rounded-lg px-2.5 py-2 text-xs whitespace-nowrap sm:px-3"
+          :class="tab === item.id ? 'bg-white font-semibold text-brand-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+          :aria-pressed="tab === item.id"
           @click="tab = item.id"
         >
           <span>{{ item.label }}</span>
@@ -364,7 +366,10 @@ async function downloadClientCapture() {
             查看签名详情 →
           </button>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div
+          class="grid grid-cols-2 gap-2 sm:grid-cols-4"
+          aria-label="调用耗时"
+        >
           <div
             v-for="(amount, label) in {
               首包时间: record.first_byte_ms,
@@ -373,7 +378,7 @@ async function downloadClientCapture() {
               总回复耗时: record.elapsed_ms,
             }"
             :key="label"
-            class="rounded-lg bg-slate-50 p-3"
+            class="min-w-0 rounded-xl border border-slate-200 bg-slate-50/70 p-3"
           >
             <p class="text-xs text-slate-500">
               {{ label }}
@@ -383,7 +388,7 @@ async function downloadClientCapture() {
             </p>
           </div>
         </div>
-        <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm">
+        <dl class="grid grid-cols-1 gap-x-6 gap-y-4 rounded-xl border border-slate-200 p-4 text-sm sm:grid-cols-2">
           <div>
             <dt class="text-xs text-slate-500 mb-1">
               客户端模型 → 实际模型
@@ -434,7 +439,7 @@ async function downloadClientCapture() {
           <div
             v-for="(amount, label) in usage"
             :key="label"
-            class="rounded-lg bg-slate-50 p-3"
+            class="min-w-0 rounded-xl border border-slate-200 bg-slate-50/70 p-3"
           >
             <p class="text-xs text-slate-500">
               {{ label }} Token
@@ -742,7 +747,10 @@ async function downloadClientCapture() {
           {{ logsError }}
         </p>
         <div
-          class="bg-slate-950 text-slate-200 p-4 rounded-lg max-h-96 overflow-auto font-mono text-xs whitespace-pre-wrap break-words"
+          class="max-h-96 overflow-auto rounded-xl bg-[#11182a] px-4 py-2 font-mono text-xs whitespace-pre-wrap text-slate-200"
+          tabindex="0"
+          role="region"
+          aria-label="关联日志内容"
         >
           <LogRow
             v-for="(log, logIndex) in logPage.items"

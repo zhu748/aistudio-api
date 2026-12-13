@@ -10,6 +10,7 @@ import type { AccountWithStats } from '@/types/accounts.ts'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
+import AccountPoolSummary from '@/components/accounts/AccountPoolSummary.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
 import EditAccountModal from '@/components/modals/EditAccountModal.vue'
 import {
@@ -73,19 +74,12 @@ const groupOptions = computed(() => [
     value: ALL_GROUPS_KEY,
     label: '全部分组',
     count: accountsStore.accounts.length,
-    activeClass: 'bg-slate-900 text-white shadow-2xs',
-    idleClass: 'text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200/70',
-    itemClass: 'px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer tabular-nums',
   },
   ...allGroups.value.map((grp) => ({
     value: NAMED_GROUP_PREFIX + grp,
     label: grp,
     icon: Folder,
-    iconClass: 'w-3 h-3 opacity-75',
-    activeClass: 'bg-brand-600 text-white shadow-2xs',
-    idleClass: 'text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200/70',
-    itemClass:
-      'px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer flex items-center gap-1.5',
+    iconClass: 'size-3 shrink-0 opacity-75',
   })),
 ])
 
@@ -154,19 +148,28 @@ async function handleDeletePreset(presetId: string, name: string) {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <!-- Consolidated Top Control Deck: Groups + Primary Operations + Presets -->
-    <div class="bg-white border border-slate-200/90 rounded-xl p-4 shadow-2xs space-y-3">
-      <!-- Row 1: Group Filter Tabs & Primary Action Buttons -->
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <SegmentedControl
-          v-model="selectedGroupKey"
-          :options="groupOptions"
-          variant="dark"
-        />
-
-        <!-- Primary Action Cluster -->
-        <div class="flex items-center gap-2 flex-wrap shrink-0">
+  <div class="space-y-5">
+    <section
+      class="surface-card overflow-hidden rounded-2xl"
+      aria-labelledby="account-pool-title"
+    >
+      <div class="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 px-4 py-4 sm:items-center sm:px-6 sm:py-5">
+        <div>
+          <p class="mb-1.5 flex items-center gap-2 text-[10px] font-semibold tracking-[0.18em] text-brand-700">
+            <span class="size-1.5 rounded-full bg-brand-500" />
+            ACCOUNT POOL
+          </p>
+          <h2
+            id="account-pool-title"
+            class="text-lg font-semibold tracking-tight text-slate-900"
+          >
+            账号池概览
+          </h2>
+          <p class="mt-1 text-xs leading-relaxed text-slate-600">
+            查看整个凭据池的启用和就绪状态，管理调度节点。
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
             size="sm"
@@ -174,10 +177,9 @@ async function handleDeletePreset(presetId: string, name: string) {
             title="清除所有账号的 429 冷却与配额耗尽标记"
             @click="handleClearAllCooldowns"
           >
-            <RotateCcw class="w-3.5 h-3.5" />
+            <RotateCcw class="size-3.5" />
             <span>重置锁定</span>
           </Button>
-
           <Button
             variant="outline"
             size="sm"
@@ -185,78 +187,127 @@ async function handleDeletePreset(presetId: string, name: string) {
             title="手动顺延切换至下一个可用账号"
             @click="handleForceNext"
           >
-            <ArrowRightLeft class="w-3.5 h-3.5" />
+            <ArrowRightLeft class="size-3.5" />
             <span>切换下一账号</span>
           </Button>
-
           <Button
-            variant="primary"
+            variant="brand"
             size="sm"
             @click="importModalOpen = true"
           >
-            <Plus class="w-3.5 h-3.5" />
+            <Plus class="size-3.5" />
             <span>导入凭据</span>
           </Button>
         </div>
       </div>
+      <div class="bg-slate-50/60 px-4 py-4 sm:px-6">
+        <AccountPoolSummary
+          :total="accountsStore.poolHealth.all"
+          :enabled="enabledCount"
+          :ready="accountsStore.poolHealth.ready"
+        />
+      </div>
+    </section>
 
-      <!-- Row 2: Compact Presets Strip -->
-      <div class="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
-        <div class="flex items-center gap-1.5 flex-wrap">
-          <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 mr-1">
-            <SlidersHorizontal class="w-3 h-3 text-brand-600" />
-            <span>预设池方案:</span>
+    <section
+      class="surface-card space-y-3 rounded-2xl px-4 py-4 sm:px-6"
+      aria-labelledby="account-presets-title"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex min-w-0 items-start gap-3">
+          <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700">
+            <SlidersHorizontal class="size-4" />
           </span>
-
-          <div
-            v-for="p in accountsStore.presets"
-            :key="p.id"
-            class="inline-flex items-center rounded-md border text-[11px] font-medium transition-all"
-            :class="[
-              accountsStore.applyingPresetId === p.id
-                ? 'bg-brand-50 border-brand-300 text-brand-800'
-                : 'bg-slate-50/80 border-slate-200/80 text-slate-700 hover:bg-slate-100 hover:border-slate-300',
-            ]"
-          >
-            <button
-              type="button"
-              class="px-2 py-0.5 cursor-pointer flex items-center gap-1"
-              :title="p.description || p.name"
-              :disabled="accountsStore.applyingPresetId !== null"
-              @click="handleApplyPreset(p.id)"
+          <div>
+            <h2
+              id="account-presets-title"
+              class="text-sm font-semibold text-slate-900"
             >
-              <span>{{ p.name }}</span>
-            </button>
-            <button
-              v-if="!p.is_system"
-              type="button"
-              class="pr-1.5 pl-0.5 py-0.5 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
-              title="删除此方案"
-              @click.stop="handleDeletePreset(p.id, p.name)"
-            >
-              <Trash2 class="w-3 h-3" />
-            </button>
+              预设池方案
+            </h2>
+            <p class="mt-0.5 text-xs leading-relaxed text-slate-600">
+              应用预设可切换启用组合，也可以保存当前组合。
+            </p>
           </div>
         </div>
-
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 text-[11px] font-medium text-brand-700 hover:text-brand-800 bg-brand-50 hover:bg-brand-100/70 border border-brand-200/60 px-2 py-0.5 rounded-md transition-colors cursor-pointer shrink-0"
+        <Button
+          variant="outline"
+          size="sm"
           @click="snapshotModalOpen = true"
         >
-          <BookmarkPlus class="w-3 h-3" />
+          <BookmarkPlus class="size-3.5 text-brand-600" />
           <span>保存当前方案</span>
-        </button>
+        </Button>
       </div>
-    </div>
+      <div
+        v-if="accountsStore.presets.length"
+        class="flex flex-wrap gap-2 border-t border-slate-100 pt-3"
+      >
+        <div
+          v-for="p in accountsStore.presets"
+          :key="p.id"
+          class="inline-flex max-w-full items-center rounded-lg border text-xs font-medium"
+          :class="accountsStore.applyingPresetId === p.id
+            ? 'border-brand-200 bg-brand-50 text-brand-800'
+            : 'border-slate-200 bg-slate-50/80 text-slate-700'"
+        >
+          <button
+            type="button"
+            class="min-h-8 min-w-0 break-words rounded-lg px-2.5 text-left hover:text-brand-700 disabled:cursor-wait"
+            :title="p.description || p.name"
+            :disabled="accountsStore.applyingPresetId !== null"
+            @click="handleApplyPreset(p.id)"
+          >
+            {{ p.name }}
+          </button>
+          <button
+            v-if="!p.is_system"
+            type="button"
+            class="mr-1 flex size-7 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+            :aria-label="`删除方案 ${p.name}`"
+            title="删除此方案"
+            @click.stop="handleDeletePreset(p.id, p.name)"
+          >
+            <Trash2 class="size-3.5" />
+          </button>
+        </div>
+      </div>
+      <p
+        v-else
+        class="border-t border-slate-100 pt-3 text-xs text-slate-600"
+      >
+        暂无可用方案。
+      </p>
+    </section>
 
-    <!-- Account Table -->
     <AccountTable
       :accounts="filteredAccounts"
       :active-id="accountsStore.activeId"
+      :group-filtered="selectedGroupKey !== ALL_GROUPS_KEY"
       @edit-name="handleEditName"
       @open-import="importModalOpen = true"
-    />
+      @clear-group-filter="selectedGroupKey = ALL_GROUPS_KEY"
+    >
+      <template #groups>
+        <div class="flex min-w-0 flex-wrap items-start gap-2.5">
+          <span class="inline-flex min-h-8 shrink-0 items-center gap-1.5 text-xs font-medium text-slate-600">
+            <Folder class="size-3.5 text-slate-500" />
+            账号分组
+          </span>
+          <SegmentedControl
+            v-model="selectedGroupKey"
+            :options="groupOptions"
+            role="group"
+            aria-label="账号分组"
+            count-style="muted"
+            container-class="flex min-w-0 flex-wrap items-center gap-1.5"
+            item-class="inline-flex min-h-8 min-w-0 max-w-full items-center gap-1.5 break-all rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium cursor-pointer"
+            active-class="border-brand-200 bg-brand-50 text-brand-700"
+            idle-class="border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+          />
+        </div>
+      </template>
+    </AccountTable>
 
     <!-- Snapshot Save Modal (Unified Modal Component) -->
     <Modal
@@ -270,22 +321,30 @@ async function handleDeletePreset(presetId: string, name: string) {
           当前快照将记录 <strong class="text-brand-700 font-mono">{{ enabledCount }}</strong> 个已启用账号
         </div>
         <div class="space-y-1.5">
-          <label class="block font-semibold text-slate-700">方案名称</label>
+          <label
+            for="account-snapshot-name"
+            class="block font-semibold text-slate-700"
+          >方案名称</label>
           <input
+            id="account-snapshot-name"
             v-model="snapshotName"
             type="text"
             placeholder="如：主力高并发池、夜间备份池"
-            class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            class="field-input w-full"
             @input="trackSnapshotInput($event, snapshotName)"
           >
         </div>
         <div class="space-y-1.5">
-          <label class="block font-semibold text-slate-700">方案备注 <span class="text-slate-400 font-normal">(可选)</span></label>
+          <label
+            for="account-snapshot-notes"
+            class="block font-semibold text-slate-700"
+          >方案备注 <span class="text-slate-400 font-normal">(可选)</span></label>
           <input
+            id="account-snapshot-notes"
             v-model="snapshotDesc"
             type="text"
             placeholder="说明此预设方案的适用场景"
-            class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            class="field-input w-full"
             @input="trackSnapshotInput($event, snapshotDesc)"
           >
         </div>

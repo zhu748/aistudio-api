@@ -5,6 +5,7 @@ import { operationsApi } from '@/api/operations.ts'
 import { useLoggingDraft } from './useLoggingDraft.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig } from '@/types/system.ts'
+import SettingsCardHeader from './SettingsCardHeader.vue'
 import Button from '@/components/ui/Button.vue'
 import ConfigSelect from '@/components/config/ConfigSelect.vue'
 import ConfigSwitch from '@/components/config/ConfigSwitch.vue'
@@ -105,29 +106,25 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
 </script>
 
 <template>
-  <div class="bg-white border border-slate-200/90 rounded-xl p-5 shadow-2xs space-y-5">
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-      <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-slate-900 text-brand-400 flex items-center justify-center shrink-0">
-          <Activity class="w-4 h-4" />
-        </div>
-        <div>
-          <h3 class="font-semibold text-slate-900 text-sm flex items-center gap-2">
-            <span>日志输出与报文转储</span>
-            <span
-              v-if="debugEnvActive"
-              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
-            >
-              <Bug class="w-3 h-3" /> DEBUG 环境变量生效中
-            </span>
-          </h3>
-          <p class="text-[11px] text-slate-400 mt-0.5">
-            保存客户端发给本程序的原始请求，并单独查看转换后的上游快照
-          </p>
-        </div>
-      </div>
-
-      <div class="flex items-center gap-2">
+  <div class="surface-card rounded-2xl p-4 sm:p-5 space-y-5">
+    <SettingsCardHeader
+      title="日志输出与报文转储"
+      description="保存客户端发给本程序的原始请求，并单独查看转换后的上游快照"
+      :icon="Activity"
+    >
+      <template #badge>
+        <span
+          v-if="debugEnvActive"
+          class="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700"
+        >
+          <Bug
+            class="size-3"
+            aria-hidden="true"
+          />
+          DEBUG 环境变量生效中
+        </span>
+      </template>
+      <template #actions>
         <Button
           variant="primary"
           size="sm"
@@ -137,8 +134,8 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
           <Save class="w-3.5 h-3.5" />
           <span>保存日志配置</span>
         </Button>
-      </div>
-    </div>
+      </template>
+    </SettingsCardHeader>
 
     <!-- Env variable hint banner if DEBUG is active -->
     <div
@@ -239,15 +236,19 @@ async function handleClearSnapshots(scope: 'all' | 'success') {
         </div>
       </div>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <ConfigInput
-          :model-value="form.upstream_snapshot_keep"
-          type="number"
-          preserve-number-text
-          label="成功快照保留条数（随保存日志配置生效）"
-          placeholder="10"
-          description="0 = 不采集成功快照；错误快照不受此限制"
-          @update:model-value="draft.editSnapshotKeep"
-        />
+        <div class="min-w-0 space-y-1.5">
+          <ConfigInput
+            :model-value="form.upstream_snapshot_keep"
+            type="number"
+            preserve-number-text
+            label="成功快照保留条数"
+            placeholder="10"
+            @update:model-value="draft.editSnapshotKeep"
+          />
+          <p class="text-xs leading-relaxed text-slate-600">
+            随日志配置保存生效。填 0 不采集成功快照，错误快照不受此限制。
+          </p>
+        </div>
         <div class="text-[11px] text-slate-400 leading-relaxed self-end">
           <template v-if="snapshotStats">
             当前库存：成功 {{ snapshotStats.success }} 条 · 错误 {{ snapshotStats.error }} 条（不受条数限制）· 占用

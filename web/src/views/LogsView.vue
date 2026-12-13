@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, watch, onUnmounted } from 'vue'
-import { RefreshCw, Trash2, Search, ArrowDownToLine, Radio, Pause } from 'lucide-vue-next'
+import { RefreshCw, Trash2, Search, Archive, ArrowDownToLine, Radio, Pause, Logs, Terminal } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { authApi } from '@/api/auth.ts'
 import { systemApi } from '@/api/system.ts'
@@ -11,6 +11,8 @@ import { useRoute } from 'vue-router'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
+import Button from '@/components/ui/Button.vue'
+import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 
@@ -468,55 +470,105 @@ usePageRefresh(() => {
 </script>
 
 <template>
-  <div class="flex flex-col gap-3.5">
-    <div class="surface-card rounded-xl p-4 space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <SegmentedControl
-          :model-value="category"
-          :options="categoryOptions"
-          container-class="flex flex-wrap gap-1 rounded-lg bg-slate-100 p-1"
-          item-class="rounded-md px-3 py-1.5 text-sm cursor-pointer"
-          active-class="bg-white text-brand-700 shadow-2xs font-semibold"
-          idle-class="text-slate-500"
-          @update:model-value="category = $event"
-        />
-        <p class="text-xs text-slate-500">
-          {{ categoryDescriptions[category] || categoryDescriptions.all }}
-        </p>
+  <div class="min-w-0 space-y-4">
+    <section
+      class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
+      aria-labelledby="log-source-title"
+    >
+      <header class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
+          <h2
+            id="log-source-title"
+            class="flex items-center gap-2 text-base font-semibold tracking-tight"
+          >
+            <Logs
+              aria-hidden="true"
+              class="size-4 text-brand-600"
+            />
+            日志来源
+          </h2>
+          <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
+            实时查看当前进程的日志，或查询已保存的归档。
+          </p>
+        </div>
+        <div
+          class="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1"
+          role="group"
+          aria-label="日志来源"
+        >
+          <button
+            type="button"
+            class="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
+            :class="!historical ? 'bg-white text-brand-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+            :aria-pressed="!historical"
+            @click="historical = false"
+          >
+            <Radio
+              aria-hidden="true"
+              class="size-3.5"
+            />
+            实时日志
+          </button>
+          <button
+            type="button"
+            class="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-semibold"
+            :class="historical ? 'bg-white text-brand-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+            :aria-pressed="historical"
+            @click="historical = true"
+          >
+            <Archive
+              aria-hidden="true"
+              class="size-3.5"
+            />
+            历史归档
+          </button>
+        </div>
+      </header>
+      <div class="space-y-3 border-t border-slate-100 pt-4">
+        <div>
+          <SegmentedControl
+            :model-value="category"
+            :options="categoryOptions"
+            role="group"
+            aria-label="日志分类"
+            container-class="flex w-fit flex-wrap gap-1 rounded-xl bg-slate-100 p-1"
+            item-class="min-h-8 rounded-lg px-3 py-1.5 text-xs cursor-pointer"
+            active-class="bg-white text-brand-700 shadow-xs font-semibold"
+            idle-class="text-slate-600 hover:text-slate-900"
+            @update:model-value="category = $event"
+          />
+          <p class="mt-2 text-xs leading-relaxed text-slate-600">
+            {{ categoryDescriptions[category] || categoryDescriptions.all }}
+          </p>
+        </div>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <label class="field-label">
+            请求 ID
+            <input
+              v-model="requestFilter"
+              class="field-input font-mono"
+              placeholder="完整 Request ID"
+            >
+          </label>
+          <label class="field-label">
+            模型
+            <input
+              v-model="modelFilter"
+              class="field-input"
+              placeholder="全部模型"
+            >
+          </label>
+          <label class="field-label">
+            账号
+            <input
+              v-model="accountFilter"
+              class="field-input"
+              placeholder="账号 ID"
+            >
+          </label>
+        </div>
       </div>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <label class="field-label">请求 ID<input
-          v-model="requestFilter"
-          class="field-input font-mono"
-          placeholder="完整 Request ID"
-        ></label><label class="field-label">模型<input
-          v-model="modelFilter"
-          class="field-input"
-          placeholder="全部模型"
-        ></label><label class="field-label">账号<input
-          v-model="accountFilter"
-          class="field-input"
-          placeholder="账号 ID"
-        ></label>
-      </div>
-    </div>
-    <div class="flex gap-2 text-xs">
-      <button
-        type="button"
-        class="px-3 py-2 rounded-lg border"
-        :class="!historical ? 'bg-slate-900 text-white' : 'bg-white'"
-        @click="historical = false"
-      >
-        实时日志
-      </button><button
-        type="button"
-        class="px-3 py-2 rounded-lg border"
-        :class="historical ? 'bg-slate-900 text-white' : 'bg-white'"
-        @click="historical = true"
-      >
-        历史归档
-      </button>
-    </div>
+    </section>
     <HistoricalLogsPanel
       v-if="historical"
       :category="category"
@@ -527,166 +579,180 @@ usePageRefresh(() => {
       :linked-search-revision="linkedSearchRevision"
     />
     <template v-else>
-      <!-- Consolidated Log Control Bar -->
-      <div class="bg-white border border-slate-200/90 rounded-xl p-3.5 shadow-2xs space-y-3">
+      <section
+        class="surface-card space-y-3 rounded-2xl p-4 sm:p-5"
+        aria-label="实时日志操作"
+      >
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <!-- Connection Status & Buffer Telemetry -->
-          <div class="flex items-center gap-2.5 min-w-0">
-            <span
-              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold"
-              :class="
-                connState === 'open'
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                  : connState === 'retrying'
-                    ? 'bg-rose-50 text-rose-700 border-rose-200'
-                    : 'bg-slate-100 text-slate-600 border-slate-200'
-              "
-            >
-              <span
-                class="w-2 h-2 rounded-full"
-                :class="connDotClass[connState]"
-              />
-              <span>{{ connLabel[connState] }}</span>
-            </span>
-
-            <span class="text-xs text-slate-500 font-mono tabular-nums truncate">
-              缓冲 <strong class="text-slate-800">{{ total }}</strong> / {{ capacity }} · 视图
-              <strong class="text-slate-800">{{ visibleLogs.length }}</strong> 条
-            </span>
-          </div>
-
-          <!-- Level Segmented Selector & Stream Actions -->
-          <div class="flex items-center gap-2 flex-wrap">
-            <!-- Level Pills -->
-            <SegmentedControl
-              :model-value="level"
-              :options="levelOptions"
-              container-class="flex items-center bg-slate-100 p-0.5 rounded-lg text-xs font-mono font-medium"
-              active-class="bg-white text-slate-900 font-bold shadow-2xs"
-              idle-class="text-slate-500 hover:text-slate-900"
-              @update:model-value="level = $event"
-            />
-
-            <!-- Live Toggle Button -->
-            <button
-              type="button"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer"
-              :class="
-                live
-                  ? 'bg-brand-50 text-brand-700 border-brand-200'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-              "
+          <SegmentedControl
+            :model-value="level"
+            :options="levelOptions"
+            role="group"
+            aria-label="最低日志级别"
+            container-class="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 text-xs font-medium"
+            item-class="min-h-8 rounded-lg px-2.5 cursor-pointer"
+            active-class="bg-white text-brand-700 shadow-xs font-semibold"
+            @update:model-value="level = $event"
+          />
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Button
+              :variant="live ? 'brand' : 'secondary'"
+              :aria-pressed="live"
+              aria-label="实时订阅"
               @click="live = !live"
             >
               <Radio
                 v-if="live"
-                class="w-3.5 h-3.5"
+                aria-hidden="true"
+                class="size-3.5"
               />
               <Pause
                 v-else
-                class="w-3.5 h-3.5"
+                aria-hidden="true"
+                class="size-3.5"
               />
-              <span>{{ live ? '实时订阅中' : '已暂停' }}</span>
-            </button>
-
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 transition-colors cursor-pointer"
-              :class="{ 'opacity-60 pointer-events-none': connState === 'connecting' }"
+              {{ live ? '实时订阅中' : '已暂停' }}
+            </Button>
+            <Button
+              :disabled="!live || connState === 'connecting'"
               @click="connectStream()"
             >
               <RefreshCw
-                class="w-3.5 h-3.5"
+                aria-hidden="true"
+                class="size-3.5"
                 :class="{ 'animate-spin': connState === 'connecting' }"
-              />
-              <span>重连</span>
-            </button>
-
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+              />重连
+            </Button>
+            <Button
+              variant="ghost"
+              class="text-rose-700"
               @click="handleClear"
             >
-              <Trash2 class="w-3.5 h-3.5" />
-              <span>清空</span>
-            </button>
+              <Trash2
+                aria-hidden="true"
+                class="size-3.5"
+              />清空
+            </Button>
           </div>
         </div>
-
-        <!-- Second Row: Search Input & Sort Direction -->
-        <div class="flex flex-wrap items-center gap-2.5 pt-2.5 border-t border-slate-100">
-          <div class="relative flex-1 min-w-[200px]">
-            <Search class="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+        <div class="flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-3">
+          <div class="relative min-w-0 basis-full sm:flex-1 sm:basis-56">
+            <Search
+              aria-hidden="true"
+              class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-slate-500"
+            />
             <input
               v-model="searchInput"
-              type="text"
+              type="search"
+              aria-label="筛选实时日志"
               :placeholder="
                 category === 'thought_signature'
-                  ? '过滤 8 位签名指纹 (fp)、载体、协议、模型、Request ID…'
-                  : '过滤内容、模型、账号、Request ID…'
+                  ? '指纹 (fp)、载体、协议、模型、请求 ID…'
+                  : '搜索内容、模型、账号、请求 ID…'
               "
-              class="w-full bg-slate-50 border border-slate-200 rounded-lg pl-8 pr-3 py-1.5 text-xs font-mono text-slate-700 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+              class="field-input w-full pl-9"
             >
           </div>
-
           <SegmentedControl
             :model-value="order"
             :options="orderOptions"
-            container-class="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-medium"
+            role="group"
+            aria-label="日志排序"
+            container-class="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 text-xs font-medium"
+            item-class="min-h-8 rounded-lg px-2.5 cursor-pointer"
+            active-class="bg-white text-brand-700 shadow-xs font-semibold"
             @update:model-value="order = $event as 'desc' | 'asc'"
           />
-
           <label
             v-if="order === 'asc'"
-            class="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-slate-50"
+            class="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs text-slate-600 hover:bg-slate-50"
           >
-            <ArrowDownToLine class="w-3.5 h-3.5 text-slate-400" />
+            <ArrowDownToLine
+              aria-hidden="true"
+              class="size-3.5 text-brand-600"
+            />
             <input
               v-model="autoScroll"
               type="checkbox"
-              class="accent-brand-600 w-3.5 h-3.5 cursor-pointer"
+              class="size-3.5 cursor-pointer accent-brand-600"
             >
-            <span>跟随底部</span>
+            跟随底部
           </label>
         </div>
-      </div>
+      </section>
 
-      <!-- Connection Error Banner -->
-      <div
+      <p
         v-if="loadError"
-        class="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-800"
+        role="alert"
+        class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 [overflow-wrap:anywhere]"
       >
         日志流连接失败：{{ loadError }}（请确认控制台登录状态与后端网关服务在线）
-      </div>
+      </p>
 
-      <!-- Terminal Log Stream Viewport -->
-      <div
-        ref="logContainer"
-        class="bg-slate-950 rounded-xl border border-slate-800 p-3.5 font-mono text-xs leading-relaxed overflow-y-auto shadow-inner"
-        style="max-height: calc(100vh - 280px); min-height: 360px"
+      <section
+        class="min-w-0 rounded-2xl border border-slate-800 bg-[#11182a] text-slate-200 shadow-sm"
+        aria-labelledby="live-log-title"
       >
-        <div
-          v-if="visibleLogs.length === 0"
-          class="h-full flex flex-col items-center justify-center gap-2 text-slate-500 py-16 font-sans"
+        <LogConsoleHeader
+          id="live-log-title"
+          title="实时输出"
         >
-          <span class="text-sm font-medium text-slate-400">
-            {{ connState === 'connecting' ? '正在接入实时日志流…' : '当前过滤条件下暂无日志' }}
-          </span>
           <span
-            v-if="connState !== 'connecting'"
-            class="text-xs text-slate-600"
+            class="inline-flex items-center gap-1.5 rounded-full border border-slate-600 px-2 py-1 font-medium text-slate-200"
+            role="status"
           >
-            可切换上方级别至「DEBUG+」，或在「系统与协议配置 → 日志与调试」中调整输出级别
+            <span
+              aria-hidden="true"
+              class="size-1.5 rounded-full"
+              :class="connDotClass[connState]"
+            />
+            {{ connLabel[connState] }}
           </span>
-        </div>
+          <span class="text-slate-400 tabular-nums">
+            缓冲 {{ total }} / {{ capacity }} · 视图 <span class="font-semibold text-slate-200">{{ visibleLogs.length }}</span> 条
+          </span>
+        </LogConsoleHeader>
+        <div
+          ref="logContainer"
+          class="min-h-64 max-h-[min(65vh,640px)] overflow-y-auto rounded-b-2xl px-3 py-2 text-xs leading-relaxed outline-offset-[-3px] sm:px-4"
+          tabindex="0"
+          role="region"
+          aria-label="实时日志内容"
+        >
+          <div
+            v-if="visibleLogs.length === 0"
+            class="flex min-h-56 flex-col items-center justify-center gap-2 px-3 py-7 text-center"
+          >
+            <span class="mb-1 grid size-10 place-items-center rounded-xl border border-slate-700 bg-slate-800/80 text-brand-300">
+              <Terminal
+                aria-hidden="true"
+                class="size-5"
+              />
+            </span>
+            <p class="text-sm font-semibold text-slate-200">
+              {{ connState === 'connecting' ? '正在接入实时日志流…' : '当前过滤条件下暂无日志' }}
+            </p>
+            <p
+              v-if="connState !== 'connecting'"
+              class="max-w-md text-xs leading-relaxed text-slate-400"
+            >
+              尝试调整过滤条件或切换至 DEBUG+。输出级别可在「系统与协议配置 → 日志与调试」中调整。
+            </p>
+          </div>
 
-        <LogRow
-          v-for="entry in visibleLogs"
-          :key="keyOf(entry)"
-          :entry="entry"
-          @filter-fp="applyFingerprintFilter"
-        />
-      </div>
+          <div
+            v-else
+            class="divide-y divide-slate-800 font-mono"
+          >
+            <LogRow
+              v-for="entry in visibleLogs"
+              :key="keyOf(entry)"
+              :entry="entry"
+              @filter-fp="applyFingerprintFilter"
+            />
+          </div>
+        </div>
+      </section>
     </template>
   </div>
 </template>

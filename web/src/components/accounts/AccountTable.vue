@@ -19,7 +19,7 @@ import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
 import Button from '@/components/ui/Button.vue'
-import { Cookie, Search, Layers, Clock, Trash2, Plus, ChevronsUpDown } from 'lucide-vue-next'
+import { Cookie, Search, SearchX, Layers, Clock, Trash2, Plus, ChevronsUpDown, ListChecks } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 import { AI_STUDIO_VERIFY_URL } from '@/utils/constants.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
@@ -27,11 +27,13 @@ import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 const props = defineProps<{
   accounts: AccountWithStats[]
   activeId: string
+  groupFiltered?: boolean
 }>()
 
 const emit = defineEmits<{
   editName: [account: AccountWithStats]
   openImport: []
+  clearGroupFilter: []
 }>()
 
 const accountsStore = useAccountsStore()
@@ -55,6 +57,7 @@ function closeDetails() {
 
 // Search & status filter
 const searchKeyword = ref('')
+const searchField = ref<HTMLInputElement | null>(null)
 type StatusKey = 'all' | AccountHealthStatus
 const statusFilter = ref<StatusKey>('all')
 const selectedIds = ref<Set<string>>(new Set())
@@ -159,55 +162,34 @@ async function batch(action: 'enable' | 'disable' | 'probe') {
 
 const statusCounts = computed(() => countAccountHealth(props.accounts))
 
-const statusOptions = computed<
-  { value: StatusKey; label: string; count: number; activeClass: string; idleClass?: string; itemClass?: string }[]
->(() => [
-  {
-    value: 'all',
-    label: '全部',
-    count: statusCounts.value.all,
-    activeClass: 'bg-white text-slate-900 font-semibold shadow-2xs',
-  },
-  {
-    value: 'ready',
-    label: '就绪',
-    count: statusCounts.value.ready,
-    activeClass: 'bg-white text-emerald-700 font-semibold shadow-2xs',
-  },
-  {
-    value: 'limited',
-    label: '受限',
-    count: statusCounts.value.limited,
-    activeClass: 'bg-white text-amber-700 font-semibold shadow-2xs',
-  },
-  {
-    value: 'verification',
-    label: '待验证',
-    count: statusCounts.value.verification,
-    activeClass: 'bg-white text-orange-700 font-semibold shadow-2xs',
-    idleClass:
-      statusCounts.value.verification > 0
-        ? 'text-orange-700 hover:text-orange-900'
-        : 'text-slate-600 hover:text-slate-900',
-  },
-  {
-    value: 'expired',
-    label: '失效',
-    count: statusCounts.value.expired,
-    activeClass: 'bg-white text-rose-700 font-semibold shadow-2xs',
-  },
-  {
-    value: 'disabled',
-    label: '停用',
-    count: statusCounts.value.disabled,
-    activeClass: 'bg-white text-slate-800 shadow-2xs',
-    idleClass: 'text-slate-500',
-    itemClass: 'px-2.5 py-1 rounded-md cursor-pointer',
-  },
-])
+const statusLabels: Record<StatusKey, string> = {
+  all: '全部',
+  ready: '就绪',
+  limited: '受限',
+  verification: '待验证',
+  expired: '失效',
+  disabled: '停用',
+}
+const statusOptions = computed(() =>
+  (Object.keys(statusLabels) as StatusKey[]).map((key) => ({
+    value: key,
+    label: statusLabels[key],
+    count: statusCounts.value[key],
+  })),
+)
+const hasFilters = computed(() =>
+  Boolean(searchKeyword.value.trim() || statusFilter.value !== 'all' || props.groupFiltered),
+)
 
 function setStatusFilter(value: string) {
   statusFilter.value = value as StatusKey
+}
+
+function clearFilters() {
+  searchKeyword.value = ''
+  statusFilter.value = 'all'
+  emit('clearGroupFilter')
+  searchField.value?.focus()
 }
 
 const filteredAccounts = computed<AccountWithStats[]>(() => {
@@ -361,115 +343,155 @@ async function handleClearModelCooldown(accountId: string, model: string) {
 </script>
 
 <template>
-  <div class="bg-white border border-slate-200/90 rounded-xl shadow-2xs overflow-hidden">
-    <!-- Consolidated Filter & View Toolbar -->
-    <div
-      class="px-4 py-3 border-b border-slate-100 bg-slate-50/50 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-    >
-      <!-- Left: Search Input & Status Segmented Filter -->
-      <div class="flex items-center gap-2.5 flex-wrap flex-1 min-w-0">
-        <div class="relative w-full sm:w-60">
+  <section
+    class="surface-card overflow-hidden rounded-2xl"
+    aria-labelledby="account-directory-title"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:px-6">
+      <div>
+        <h2
+          id="account-directory-title"
+          class="text-base font-semibold tracking-tight text-slate-900"
+        >
+          凭据目录
+        </h2>
+        <p class="mt-1 text-xs text-slate-600">
+          按分组和状态查看账号与模型用量。
+        </p>
+      </div>
+      <span
+        class="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600"
+        title="美西时间 00:00 (PST/PDT) 自动重置每日模型配额计数"
+      >
+        <Clock class="size-3.5 text-brand-600" />
+        配额重置 <strong class="font-mono font-medium tabular-nums">{{ hoursUntilPacificMidnight }}</strong>
+      </span>
+    </div>
+
+    <div class="min-w-0 space-y-3 border-b border-slate-100 bg-slate-50/60 px-4 py-4 sm:px-6">
+      <slot name="groups" />
+      <div class="flex flex-wrap items-center gap-2.5">
+        <div class="relative min-w-0 w-full sm:w-60">
           <Search
-            class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            aria-hidden="true"
+            class="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-slate-500"
           />
           <input
+            ref="searchField"
             v-model="searchKeyword"
-            type="text"
+            type="search"
+            aria-label="搜索账号"
             placeholder="搜索邮箱、备注、u/0、等级…"
-            class="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 font-mono transition-all"
+            class="field-input w-full pl-9"
           >
         </div>
-
-        <!-- Status Segmented Control with Live Counts -->
         <SegmentedControl
           :model-value="statusFilter"
           :options="statusOptions"
-          container-class="flex items-center bg-slate-200/60 p-0.5 rounded-lg text-xs font-medium tabular-nums"
-          idle-class="text-slate-600 hover:text-slate-900"
+          role="group"
+          aria-label="账号状态"
+          count-style="muted"
+          container-class="flex flex-wrap items-center gap-0.5 rounded-lg bg-slate-200/55 p-0.5 text-xs font-medium"
+          active-class="bg-white text-brand-700 font-semibold shadow-2xs"
           @update:model-value="setStatusFilter"
         />
       </div>
+    </div>
 
-      <!-- Right: Quota Reset Timer & View Toggles -->
-      <div class="flex items-center gap-2 flex-wrap shrink-0">
-        <button
-          type="button"
-          class="px-2.5 py-1 text-xs border border-slate-200 rounded-lg bg-white cursor-pointer"
-          :class="batchMode ? 'text-brand-700 border-brand-300' : 'text-slate-600'"
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-100 px-4 py-2.5 sm:px-6">
+      <div class="flex items-center gap-2">
+        <p
+          role="status"
+          class="text-xs font-medium text-slate-600 tabular-nums"
+        >
+          显示 {{ filteredAccounts.length }} / {{ accounts.length }} 个账号
+        </p>
+        <Button
+          v-if="hasFilters && filteredAccounts.length"
+          size="xs"
+          variant="ghost"
+          class="text-brand-700"
+          @click="clearFilters"
+        >
+          清空筛选
+        </Button>
+      </div>
+      <div
+        class="flex flex-wrap items-center gap-1"
+        role="group"
+        aria-label="目录工具"
+      >
+        <Button
+          variant="ghost"
+          size="xs"
+          :aria-pressed="batchMode"
+          :class="{ 'bg-brand-50 text-brand-700': batchMode }"
           :disabled="batching"
           @click="toggleBatchMode"
         >
+          <ListChecks class="size-3.5" />
           {{ batchMode ? '结束批量管理' : '批量管理' }}
-        </button>
-        <div
-          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-slate-200/80 text-[11px] text-slate-500 font-mono tabular-nums"
-          title="美西时间 00:00 (PST/PDT) 自动重置每日模型配额计数"
-        >
-          <Clock class="w-3 h-3 text-brand-600" />
-          <span>配额重置: {{ hoursUntilPacificMidnight }}</span>
-        </div>
-
-        <button
-          type="button"
-          class="px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer flex items-center gap-1"
-          :class="
-            forceExpandAllModels
-              ? 'bg-brand-50 text-brand-700 border-brand-200'
-              : 'bg-white text-slate-600 border-slate-200/80 hover:bg-slate-100'
-          "
+        </Button>
+        <Button
+          variant="ghost"
+          size="xs"
+          :aria-pressed="forceExpandAllModels"
           title="一键展开或收起所有账号的模型今日配额面板"
           @click="toggleAllModels"
         >
-          <Layers class="w-3.5 h-3.5" />
-          <span>{{ forceExpandAllModels ? '收起配额' : '展开配额' }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="px-2.5 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200/80 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
+          <Layers class="size-3.5" />
+          {{ forceExpandAllModels ? '收起配额' : '展开配额' }}
+        </Button>
+        <Button
+          variant="ghost"
+          size="xs"
           @click="toggleAllGroups"
         >
-          <ChevronsUpDown class="w-3.5 h-3.5 text-slate-400" />
-          <span>{{ allGroupsCollapsed ? '展开分组' : '折叠分组' }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="px-2 py-1 text-xs font-medium text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
+          <ChevronsUpDown class="size-3.5" />
+          {{ allGroupsCollapsed ? '展开分组' : '折叠分组' }}
+        </Button>
+        <Button
+          variant="ghost"
+          size="xs"
           title="清除已从存储中删除但残留在调度器中的幽灵状态"
-          :disabled="cleaningGhosts"
+          :loading="cleaningGhosts"
           @click="handleCleanupGhosts"
         >
-          <Trash2 class="w-3.5 h-3.5" />
-          <span class="hidden sm:inline">{{ cleaningGhosts ? '清理中…' : '清理残留' }}</span>
-        </button>
+          <Trash2 class="size-3.5" />
+          清理残留
+        </Button>
       </div>
     </div>
 
     <!-- Tree Body -->
     <div
       v-if="batchMode"
-      class="p-3 flex flex-wrap items-center gap-3 bg-brand-50/50 border-b border-brand-100 text-xs"
+      class="flex flex-wrap items-center gap-2.5 border-b border-brand-100 bg-brand-50 px-4 py-3 text-xs sm:px-6"
     >
-      <button
-        class="text-brand-700 cursor-pointer"
+      <Button
+        size="xs"
+        variant="outline"
         :disabled="batching"
         @click="selectVisible"
       >
         选择/取消当前筛选结果
-      </button><span class="text-slate-500">已选 {{ selectedIds.size }} 个</span><Button
+      </Button>
+      <span class="font-medium text-brand-700">已选 {{ selectedIds.size }} 个</span>
+      <Button
         size="xs"
         :disabled="!selectedIds.size || batching"
         @click="batch('enable')"
       >
         启用
-      </Button><Button
+      </Button>
+      <Button
         size="xs"
         :disabled="!selectedIds.size || batching"
         @click="batch('disable')"
       >
         停用
-      </Button><Button
+      </Button>
+      <Button
         size="xs"
         :loading="batching"
         :disabled="!selectedIds.size"
@@ -508,38 +530,42 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         />
       </CookieGroupBlock>
 
-      <!-- Empty State -->
       <div
         v-if="!filteredAccounts.length"
-        class="py-14 text-center space-y-3"
+        class="space-y-3 px-5 py-10 text-center sm:py-14"
       >
-        <div
-          class="w-10 h-10 rounded-xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto"
-        >
-          <Cookie class="w-5 h-5" />
+        <div class="mx-auto flex size-12 items-center justify-center rounded-2xl border border-brand-100 bg-brand-50 text-brand-700">
+          <component
+            :is="hasFilters ? SearchX : Cookie"
+            class="size-5"
+            aria-hidden="true"
+          />
         </div>
-        <div class="space-y-1">
-          <div class="text-sm font-semibold text-slate-700">
-            {{ searchKeyword || statusFilter !== 'all' ? '未找到匹配的账号节点' : '凭据池为空' }}
-          </div>
-          <p class="text-xs text-slate-400 max-w-sm mx-auto">
-            {{
-              searchKeyword || statusFilter !== 'all'
-                ? '请尝试清空搜索词或切换上方状态筛选条件。'
-                : '导入 Google AI Studio Cookie 凭据即可开始多账号粘性轮询。'
-            }}
+        <div class="space-y-1.5">
+          <h3 class="text-sm font-semibold text-slate-800">
+            {{ hasFilters ? '未找到匹配的账号' : '凭据池为空' }}
+          </h3>
+          <p class="mx-auto max-w-sm text-xs leading-relaxed text-slate-600">
+            {{ hasFilters ? '清空筛选，或调整关键词、分组和状态。' : '导入凭据后，可在这里查看账号状态和用量。' }}
           </p>
         </div>
-        <div v-if="!searchKeyword && statusFilter === 'all'">
-          <Button
-            variant="primary"
-            size="sm"
-            @click="emit('openImport')"
-          >
-            <Plus class="w-3.5 h-3.5" />
-            <span>立即导入凭据</span>
-          </Button>
-        </div>
+        <Button
+          v-if="hasFilters"
+          variant="outline"
+          size="sm"
+          @click="clearFilters"
+        >
+          清空筛选
+        </Button>
+        <Button
+          v-else
+          variant="brand"
+          size="sm"
+          @click="emit('openImport')"
+        >
+          <Plus class="size-3.5" />
+          <span>立即导入凭据</span>
+        </Button>
       </div>
     </div>
     <Modal
@@ -617,7 +643,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </div>
         <div
           v-if="detailAccount.verification_required"
-          class="flex items-center justify-between gap-3 p-3 rounded-lg bg-orange-50 border border-orange-200 text-xs text-orange-800"
+          class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-orange-50 border border-orange-200 text-xs text-orange-800"
         >
           <span>该账号触发 Google 403 验证拦截，已自动禁用。请完成验证后重新启用该账号即可恢复调度。</span>
           <a
@@ -631,7 +657,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </div>
         <p
           v-if="detailAccount.notes"
-          class="p-3 rounded-lg bg-slate-50 text-sm text-slate-600 whitespace-pre-wrap"
+          class="p-3 rounded-lg bg-slate-50 text-sm text-slate-600 whitespace-pre-wrap [overflow-wrap:anywhere]"
         >
           {{ detailAccount.notes }}
         </p>
@@ -727,5 +753,5 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </div>
       </div>
     </Modal>
-  </div>
+  </section>
 </template>

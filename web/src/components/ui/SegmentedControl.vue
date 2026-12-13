@@ -51,15 +51,15 @@ const emit = defineEmits<{
 const defaultContainer = () =>
   props.variant === 'dark'
     ? 'flex items-center gap-1.5 flex-wrap'
-    : 'flex items-center rounded-lg bg-slate-100 p-0.5 text-xs font-medium'
+    : 'flex flex-wrap items-center gap-0.5 rounded-xl bg-slate-100 p-1 text-xs font-medium'
 const defaultItem = () =>
   props.size === 'xs'
-    ? 'px-2 py-0.5 rounded-md text-[11px] transition-all cursor-pointer'
-    : 'px-2.5 py-1 rounded-md transition-all cursor-pointer'
+    ? 'inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-xs transition-colors'
+    : 'inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors'
 const defaultActive = () =>
   props.variant === 'dark'
-    ? 'bg-slate-900 text-white shadow-2xs'
-    : 'bg-white text-slate-900 font-semibold shadow-2xs'
+    ? 'bg-brand-600 text-white shadow-xs'
+    : 'bg-white text-brand-700 font-semibold shadow-xs'
 const defaultIdle = () =>
   props.variant === 'dark'
     ? 'text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200/70'
@@ -72,6 +72,7 @@ const defaultIdle = () =>
       v-for="opt in options"
       :key="opt.value"
       type="button"
+      :aria-pressed="modelValue === opt.value"
       :class="[
         opt.itemClass || itemClass || defaultItem(),
         modelValue === opt.value

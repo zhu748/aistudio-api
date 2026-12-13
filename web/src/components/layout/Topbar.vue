@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { Menu, Key, RefreshCw, ShieldAlert, ShieldCheck, Radio } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
@@ -8,6 +8,7 @@ defineProps<{
   title: string
   subtitle?: string
   refreshing?: boolean
+  navigationOpen: boolean
 }>()
 
 const emit = defineEmits<{
@@ -16,99 +17,154 @@ const emit = defineEmits<{
   refresh: []
 }>()
 
+const menuButton = ref<HTMLButtonElement | null>(null)
+defineExpose({ focusMenu: () => menuButton.value?.focus() })
+
 const authStore = useAuthStore()
 const accountsStore = useAccountsStore()
-
-const activeNodeLabel = computed(() => {
+const activeNode = computed(() => {
   const acc = accountsStore.activeAccount
   if (!acc) return null
   const label = acc.email || acc.name || acc.id
-  const u = acc.auth_user != null && acc.auth_user !== '' ? `u/${acc.auth_user}` : ''
-  return { label, u, tier: acc.tier || 'Free' }
+  const slot = acc.auth_user != null && acc.auth_user !== '' ? `u/${acc.auth_user}` : ''
+  return { label, slot, tier: acc.tier || 'Free' }
 })
 </script>
 
 <template>
-  <header class="h-14 bg-white/85 backdrop-blur-md border-b border-slate-200/90 px-4 sm:px-6 flex items-center justify-between sticky top-0 z-30">
-    <div class="flex items-center gap-3 min-w-0">
-      <button
-        type="button"
-        class="lg:hidden p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
-        @click="emit('toggleSidebar')"
-      >
-        <Menu class="w-5 h-5" />
-      </button>
-      <div class="flex items-baseline gap-2.5 min-w-0">
-        <h1 class="text-sm sm:text-base font-bold text-slate-900 tracking-tight truncate">
-          {{ title }}
-        </h1>
-        <span
-          v-if="subtitle"
-          class="hidden md:inline text-xs text-slate-400 truncate"
+  <header class="sticky top-0 z-30 border-b border-slate-200/90 bg-white/95 backdrop-blur-md">
+    <div class="mx-auto flex min-h-[76px] max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-5 sm:px-7 xl:px-8">
+      <div class="flex min-w-0 items-center gap-2 sm:gap-3">
+        <button
+          ref="menuButton"
+          type="button"
+          aria-label="打开导航"
+          aria-controls="console-navigation"
+          :aria-expanded="navigationOpen"
+          class="toolbar-button inline-flex w-11 shrink-0 px-0 lg:hidden"
+          @click="emit('toggleSidebar')"
         >
-          {{ subtitle }}
-        </span>
+          <Menu
+            :size="19"
+            aria-hidden="true"
+          />
+        </button>
+        <div class="min-w-0">
+          <h1 class="wrap-break-word text-base font-bold leading-tight tracking-tight text-slate-950 sm:text-xl">
+            {{ title }}
+          </h1>
+          <p
+            v-if="subtitle"
+            class="mt-1 hidden text-xs leading-snug text-slate-600 sm:block"
+          >
+            {{ subtitle }}
+          </p>
+        </div>
       </div>
-    </div>
 
-    <div class="flex items-center gap-2">
-      <!-- Active Node Telemetry Pill -->
-      <router-link
-        v-if="activeNodeLabel"
-        to="/accounts"
-        class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200/80 text-[11px] font-mono text-slate-700 transition-colors"
-        :title="`当前激活调度节点: ${activeNodeLabel.label} (${activeNodeLabel.tier})，点击前往账号池`"
-      >
-        <Radio class="w-3 h-3 text-emerald-500 shrink-0" />
+      <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <router-link
+          v-if="activeNode"
+          to="/accounts"
+          class="toolbar-button hidden max-w-36 font-mono md:inline-flex xl:max-w-52"
+          :title="`当前激活调度节点: ${activeNode.label} (${activeNode.tier})，点击前往账号池`"
+        >
+          <Radio
+            class="h-3.5 w-3.5 shrink-0 text-emerald-600"
+            aria-hidden="true"
+          />
+          <span
+            v-if="activeNode.slot"
+            class="shrink-0 font-semibold text-brand-700"
+          >{{ activeNode.slot }}</span>
+          <span class="truncate">{{ activeNode.label }}</span>
+        </router-link>
+
         <span
-          v-if="activeNodeLabel.u"
-          class="font-bold text-brand-700 shrink-0"
-        >{{ activeNodeLabel.u }}</span>
-        <span class="truncate max-w-[200px] xl:max-w-[240px]">{{ activeNodeLabel.label }}</span>
-      </router-link>
+          class="items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium"
+          :class="authStore.authEnabled ? 'hidden bg-emerald-50 text-emerald-800 md:inline-flex' : 'inline-flex bg-amber-50 text-amber-900'"
+        >
+          <ShieldCheck
+            v-if="authStore.authEnabled"
+            class="h-3.5 w-3.5"
+            aria-hidden="true"
+          />
+          <ShieldAlert
+            v-else
+            class="h-3.5 w-3.5"
+            aria-hidden="true"
+          />
+          {{ authStore.authEnabled ? '已鉴权' : '免密访问' }}
+        </span>
 
-      <!-- Auth State Badge -->
-      <div
-        v-if="!authStore.authEnabled"
-        class="hidden md:flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50/80 border border-amber-200/70 text-[11px] font-medium text-amber-800"
-        title="服务端未设置 AISTUDIO_WEB_PASSWORD，当前处于免密公开访问模式"
-      >
-        <ShieldAlert class="w-3 h-3 text-amber-600 shrink-0" />
-        <span>免密访问</span>
+        <button
+          type="button"
+          :disabled="refreshing"
+          :aria-busy="refreshing"
+          aria-label="刷新当前页面"
+          title="刷新当前页面"
+          class="toolbar-button inline-flex w-11 sm:w-auto"
+          @click="emit('refresh')"
+        >
+          <RefreshCw
+            class="h-4 w-4 shrink-0"
+            :class="{ 'motion-safe:animate-spin text-brand-600': refreshing }"
+            aria-hidden="true"
+          />
+          <span class="hidden sm:inline">刷新</span>
+        </button>
+
+        <button
+          v-if="authStore.authEnabled"
+          type="button"
+          class="toolbar-button toolbar-session inline-flex w-11 sm:w-auto"
+          aria-label="登录会话管理"
+          title="登录会话管理"
+          @click="emit('openTokenModal')"
+        >
+          <Key
+            class="h-4 w-4 shrink-0"
+            aria-hidden="true"
+          />
+          <span class="hidden sm:inline">会话</span>
+        </button>
       </div>
-      <div
-        v-else
-        class="hidden md:flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50/80 border border-emerald-200/70 text-[11px] font-medium text-emerald-800"
-        title="服务端已启用 AISTUDIO_WEB_PASSWORD 控制台鉴权"
-      >
-        <ShieldCheck class="w-3 h-3 text-emerald-600 shrink-0" />
-        <span>已鉴权</span>
-      </div>
-
-      <!-- Refresh Button -->
-      <button
-        type="button"
-        :disabled="refreshing"
-        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200/90 rounded-lg transition-all cursor-pointer disabled:opacity-50 shadow-2xs"
-        title="立即刷新全局状态与统计数据"
-        @click="emit('refresh')"
-      >
-        <RefreshCw
-          class="w-3.5 h-3.5 transition-transform"
-          :class="{ 'animate-spin text-brand-600': refreshing }"
-        />
-        <span class="hidden sm:inline">刷新</span>
-      </button>
-
-      <button
-        v-if="authStore.authEnabled"
-        type="button"
-        class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-lg transition-colors cursor-pointer"
-        @click="emit('openTokenModal')"
-      >
-        <Key class="w-3.5 h-3.5 text-slate-500" />
-        <span class="hidden sm:inline">会话</span>
-      </button>
     </div>
   </header>
 </template>
+
+<style scoped>
+.toolbar-button {
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding-inline: 10px;
+  border: 1px solid #e2e5ee;
+  border-radius: 10px;
+  background: #fff;
+  color: #394156;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms, border-color 140ms;
+}
+.toolbar-button:hover:not(:disabled) {
+  border-color: #c9c1ed;
+  background: var(--color-brand-50);
+  color: var(--color-brand-700);
+}
+.toolbar-button:focus-visible {
+  outline: 2px solid var(--color-brand-600);
+  outline-offset: 2px;
+}
+.toolbar-button:disabled { cursor: wait; opacity: .65; }
+.toolbar-session {
+  border-color: #e6e0fc;
+  background: var(--color-brand-50);
+  color: var(--color-brand-700);
+}
+@media (min-width: 40rem) {
+  .toolbar-button { min-height: 36px; }
+}
+</style>

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Download, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
+import { Activity, ChevronRight, Download, Ellipsis, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
 import { operationsApi, type RequestSummary } from '@/api/operations.ts'
+import RequestHistoryResults from '@/components/logs/RequestHistoryResults.vue'
 import RequestDetail from '@/components/RequestDetail.vue'
 import Button from '@/components/ui/Button.vue'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -11,7 +12,6 @@ import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import {
   duration,
-  resultClass,
   resultLabels,
   protocolLabels,
   stageLabels,
@@ -56,6 +56,7 @@ const appliedFilters = computed(() => {
   }
   return result
 })
+const appliedFilterCount = computed(() => Object.keys(appliedFilters.value).length)
 const submitted = computed(() => ({
   page: Math.max(1, Math.floor(Number(route.query.page) || 1)),
   scope: JSON.stringify(appliedFilters.value),
@@ -156,6 +157,7 @@ async function apply() {
   if (route.fullPath === previous) await load()
 }
 async function reset() {
+  for (const key of filterKeys) filters.value[key] = ''
   const previous = route.fullPath
   await router.replace({ path: '/requests', query: {} })
   if (route.fullPath === previous) await load()
@@ -288,54 +290,87 @@ usePageRefresh(refresh)
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="surface-card rounded-xl p-5 flex flex-wrap justify-between gap-3">
-      <div>
-        <h2 class="text-base font-semibold">
-          请求记录 <span class="text-brand-700 tabular-nums ml-2">{{ total.toLocaleString() }}</span>
-        </h2>
-        <p class="text-xs text-slate-500 mt-1">
-          每次调用保留一条最终记录 · {{ options?.history_days || 14 }} 天保留期<span v-if="updatedAt">
-            · 更新于 {{ updatedAt }}</span>
-        </p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <Button
-          :loading="loading"
-          @click="refresh"
+  <div class="min-w-0 space-y-5">
+    <section class="surface-card rounded-2xl p-4 sm:p-5">
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div class="min-w-0">
+          <h2 class="flex flex-wrap items-center gap-2.5 text-base font-semibold tracking-tight">
+            记录工作台
+            <span
+              v-if="displayed"
+              class="rounded-full bg-brand-50 px-2 py-0.5 text-xs font-semibold tabular-nums text-brand-700"
+            >{{ total.toLocaleString() }} 条{{ !sameFilters ? '（上次筛选）' : '' }}</span>
+          </h2>
+          <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
+            每次调用保留一条最终记录 · {{ options?.history_days || 14 }} 天保留期<span v-if="updatedAt">
+              · 更新于 {{ updatedAt }}</span>
+          </p>
+        </div>
+        <div
+          class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center"
+          role="group"
+          aria-label="请求记录操作"
         >
-          <RefreshCw class="w-3.5 h-3.5" />刷新
-        </Button><Button
-          :loading="exporting"
-          @click="exportRows"
-        >
-          <Download class="w-3.5 h-3.5" />导出
-        </Button><Button @click="autoRefresh = !autoRefresh">
-          <Pause
-            v-if="autoRefresh"
-            class="w-3.5 h-3.5"
-          /><Play
-            v-else
-            class="w-3.5 h-3.5"
-          />{{ autoRefresh ? '自动刷新' : '已暂停' }}
-        </Button>
-        <details class="relative">
-          <summary class="text-sm px-2 cursor-pointer text-slate-500">
-            更多
-          </summary>
-          <div
-            class="absolute right-0 top-8 z-10 p-2 rounded-lg bg-white shadow-lg border border-slate-200 whitespace-nowrap"
+          <Button
+            :loading="loading"
+            @click="refresh"
           >
-            <Button
-              variant="danger"
-              @click="clear"
+            <RefreshCw
+              aria-hidden="true"
+              class="size-3.5"
+            />刷新
+          </Button>
+          <Button
+            :loading="exporting"
+            @click="exportRows"
+          >
+            <Download
+              aria-hidden="true"
+              class="size-3.5"
+            />导出
+          </Button>
+          <Button
+            :aria-pressed="autoRefresh"
+            aria-label="自动刷新"
+            @click="autoRefresh = !autoRefresh"
+          >
+            <Pause
+              v-if="autoRefresh"
+              aria-hidden="true"
+              class="size-3.5 text-brand-600"
+            />
+            <Play
+              v-else
+              aria-hidden="true"
+              class="size-3.5"
+            />
+            {{ autoRefresh ? '自动刷新' : '已暂停' }}
+          </Button>
+          <details class="relative sm:ml-auto">
+            <summary
+              class="flex min-h-9 cursor-pointer list-none items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 sm:border-transparent [&::-webkit-details-marker]:hidden"
+              aria-label="更多记录操作"
             >
-              <Trash2 class="w-3.5 h-3.5" />清空已完成记录
-            </Button>
-          </div>
-        </details>
+              <Ellipsis
+                aria-hidden="true"
+                class="size-4"
+              />更多
+            </summary>
+            <div class="absolute right-0 top-full z-10 mt-1 w-max rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+              <Button
+                variant="danger"
+                @click="clear"
+              >
+                <Trash2
+                  aria-hidden="true"
+                  class="size-3.5"
+                />清空已完成记录
+              </Button>
+            </div>
+          </details>
+        </div>
       </div>
-    </div>
+    </section>
     <p
       v-if="options && !options.enabled"
       class="bg-amber-50 text-amber-800 rounded-lg p-3 text-sm"
@@ -343,9 +378,26 @@ usePageRefresh(refresh)
       请求历史采集已关闭，新的调用结束后不会保存。执行中状态仍可查看。
     </p>
     <form
-      class="surface-card rounded-xl p-4 space-y-4"
+      class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
+      aria-labelledby="request-filters-title"
       @submit.prevent="apply"
     >
+      <div class="flex flex-wrap items-center gap-2">
+        <SlidersHorizontal
+          aria-hidden="true"
+          class="size-4 text-brand-600"
+        />
+        <h2
+          id="request-filters-title"
+          class="text-sm font-semibold"
+        >
+          筛选请求
+        </h2>
+        <span
+          v-if="appliedFilterCount"
+          class="rounded-full bg-brand-50 px-2 py-0.5 text-xs text-brand-700"
+        >已应用 {{ appliedFilterCount }} 项</span>
+      </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <label class="field-label">关键词<input
           v-model="filters.search"
@@ -394,8 +446,9 @@ usePageRefresh(refresh)
         </select></label>
       </div>
       <div
-        v-if="advanced"
-        class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-3 border-t border-slate-100"
+        v-show="advanced"
+        id="request-advanced-filters"
+        class="grid grid-cols-1 gap-3 rounded-xl bg-slate-50/80 p-3 sm:grid-cols-2 xl:grid-cols-4"
       >
         <label class="field-label">开始时间<input
           v-model="filters.since"
@@ -432,15 +485,15 @@ usePageRefresh(refresh)
           </option>
         </datalist></label>
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
         <div class="flex flex-wrap gap-4 items-center text-xs text-slate-600">
-          <label class="flex gap-1.5 items-center"><input
+          <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"><input
             v-model="filters.retried"
             type="checkbox"
             true-value="true"
             false-value=""
             class="accent-brand-600"
-          >有重试</label><label class="flex gap-1.5 items-center"><input
+          >有重试</label><label class="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"><input
             v-model="filters.min_elapsed_ms"
             type="checkbox"
             true-value="30000"
@@ -448,10 +501,15 @@ usePageRefresh(refresh)
             class="accent-brand-600"
           >慢请求 ≥ 30s</label><button
             type="button"
-            class="inline-flex gap-1 items-center text-slate-500 cursor-pointer"
+            class="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-brand-700 hover:bg-brand-50"
+            :aria-expanded="advanced"
+            aria-controls="request-advanced-filters"
             @click="advanced = !advanced"
           >
-            <SlidersHorizontal class="w-3.5 h-3.5" />{{ advanced ? '收起筛选' : '更多筛选' }}
+            <SlidersHorizontal
+              aria-hidden="true"
+              class="size-3.5"
+            />{{ advanced ? '收起筛选' : '更多筛选' }}
           </button>
         </div>
         <div class="flex gap-2">
@@ -482,139 +540,51 @@ usePageRefresh(refresh)
     </p>
     <section
       v-if="visibleActive.length"
-      class="rounded-xl border border-sky-200 bg-sky-50/60 p-4 space-y-3"
+      class="space-y-3 rounded-2xl border border-brand-100 bg-brand-50/70 p-4 sm:p-5"
+      aria-labelledby="active-requests-title"
     >
-      <h3 class="font-semibold text-sm text-sky-800">
-        正在执行 · {{ visibleActive.length }}
-      </h3>
+      <h2
+        id="active-requests-title"
+        class="flex items-center gap-2 text-sm font-semibold text-brand-800"
+      >
+        <Activity
+          aria-hidden="true"
+          class="size-4"
+        />
+        正在执行
+        <span class="rounded-full bg-white px-2 py-0.5 text-xs tabular-nums">{{ visibleActive.length }}</span>
+      </h2>
       <button
         v-for="row in visibleActive"
         :key="row.request_id"
-        class="w-full text-left rounded-lg bg-white border border-sky-100 p-3 flex flex-wrap items-center justify-between gap-2 cursor-pointer"
+        type="button"
+        class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-100 bg-white p-3 text-left hover:border-brand-300"
         @click="showDetail(row)"
       >
         <span class="text-sm font-medium break-all">{{ row.model || row.requested_model || '正在解析模型'
         }}<span class="text-slate-400 font-normal text-xs ml-2">{{
           row.account_name || row.account_id || '等待调度'
-        }}</span></span><span class="text-xs text-sky-700">{{ stageLabels[row.stage || ''] || row.stage }} · {{ duration(row.elapsed_ms) }} ·
-          {{ row.attempt_count }} 次尝试</span>
+        }}</span></span><span class="flex flex-wrap items-center gap-1.5 text-xs text-brand-700">
+          {{ stageLabels[row.stage || ''] || row.stage }} · {{ duration(row.elapsed_ms) }} · {{ row.attempt_count }} 次尝试
+          <ChevronRight
+            aria-hidden="true"
+            class="size-3.5"
+          />
+        </span>
       </button>
     </section>
-    <div class="surface-card rounded-xl overflow-hidden">
-      <div class="hidden md:block overflow-x-auto">
-        <table class="w-full text-sm text-left whitespace-nowrap">
-          <thead class="bg-slate-50 text-xs text-slate-500">
-            <tr>
-              <th class="p-4">
-                时间 / 请求 ID
-              </th>
-              <th class="p-3">
-                模型 / 协议
-              </th>
-              <th class="p-3">
-                账号
-              </th>
-              <th class="p-3">
-                结果 / HTTP
-              </th>
-              <th class="p-3 text-right">
-                首包 / 总耗时
-              </th>
-              <th class="p-3 text-right">
-                尝试 / Token
-              </th>
-              <th class="p-4" />
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr
-              v-for="row in rows"
-              :key="row.request_id"
-              class="hover:bg-slate-50/70"
-            >
-              <td class="p-4 text-xs">
-                {{ new Date(row.started_at * 1000).toLocaleString() }}
-                <div
-                  class="text-slate-400 font-mono mt-1"
-                  :title="row.request_id"
-                >
-                  {{ row.request_id.slice(0, 16) }}…
-                </div>
-              </td>
-              <td class="p-3">
-                <div class="font-mono text-xs">
-                  {{ row.model || '未解析' }}
-                </div>
-                <div class="text-xs text-slate-400 mt-1">
-                  {{ protocolLabels[row.protocol || ''] || row.protocol || '—' }} ·
-                  {{ row.is_stream ? '流式' : '非流式' }}
-                </div>
-              </td>
-              <td
-                class="p-3 max-w-48 truncate text-xs"
-                :title="row.account_name || row.account_id"
-              >
-                {{ row.account_name || row.account_id || '未调度' }}
-              </td>
-              <td class="p-3">
-                <span
-                  class="status-pill"
-                  :class="resultClass(row.result)"
-                >{{ resultLabels[row.result] || row.result }}</span><span
-                  class="text-xs text-slate-400 ml-2"
-                >{{ row.status_code || '—' }}</span>
-              </td>
-              <td class="p-3 text-right text-xs tabular-nums">
-                {{ duration(row.first_byte_ms) }} / {{ duration(row.elapsed_ms) }}
-              </td>
-              <td class="p-3 text-right text-xs tabular-nums">
-                {{ row.attempt_count }} 次
-                <div class="text-slate-400 mt-1">
-                  {{ row.total_tokens ?? '—' }}
-                </div>
-              </td>
-              <td class="p-4">
-                <Button
-                  size="xs"
-                  @click="showDetail(row)"
-                >
-                  查看
-                </Button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="md:hidden divide-y divide-slate-100">
-        <button
-          v-for="row in rows"
-          :key="row.request_id"
-          class="w-full p-4 text-left space-y-3 cursor-pointer hover:bg-slate-50"
-          @click="showDetail(row)"
-        >
-          <div class="flex justify-between items-start gap-3">
-            <span class="text-sm font-medium font-mono break-all">{{ row.model || '未解析模型' }}</span><span
-              class="status-pill shrink-0"
-              :class="resultClass(row.result)"
-            >{{ resultLabels[row.result] || row.result }}</span>
-          </div>
-          <p class="text-xs text-slate-500 truncate">
-            {{ row.account_name || row.account_id || '未调度' }}
-          </p>
-          <div class="flex flex-wrap justify-between gap-2 text-xs text-slate-500">
-            <span>{{ new Date(row.started_at * 1000).toLocaleString() }}</span><span>{{ duration(row.elapsed_ms) }} · {{ row.attempt_count }} 次尝试 ·
-              {{ row.total_tokens ?? '—' }} Token</span>
-          </div>
-        </button>
-      </div>
+    <section
+      class="surface-card overflow-hidden rounded-2xl"
+      aria-labelledby="finished-requests-title"
+    >
+      <RequestHistoryResults
+        :rows="rows"
+        :loading="loading"
+        :same-filters="sameFilters"
+        @show="showDetail"
+      />
       <div
-        v-if="!rows.length"
-        class="p-12 text-center text-slate-400 text-sm"
-      >
-        {{ loading ? '正在加载请求记录…' : !sameFilters ? '尚未取得当前筛选的请求记录' : '当前筛选条件下暂无已完成请求' }}
-      </div>
-      <div
-        class="flex flex-wrap justify-between items-center gap-2 p-4 border-t border-slate-100 text-xs text-slate-500"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/60 p-4 text-xs text-slate-600"
       >
         <span v-if="displayed">第 {{ displayed.page }} / {{ pages }} 页 · 每页 {{ requestListPageSize }} 条<span v-if="!sameFilters">（上次筛选结果）</span></span>
         <span v-else>每页 {{ requestListPageSize }} 条</span>
@@ -632,7 +602,7 @@ usePageRefresh(refresh)
           </Button>
         </div>
       </div>
-    </div>
+    </section>
     <RequestDetail
       :request-id="selectedId"
       :initial-tab="selectedTab"

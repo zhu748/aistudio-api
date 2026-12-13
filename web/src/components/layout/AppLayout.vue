@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, nextTick, watch, onMounted, onBeforeUnmount, useId } from 'vue'
 import { useRefreshFeedback } from '@/composables/usePageRefresh.ts'
-import { useRoute } from 'vue-router'
+import { isTopModal, setModalScroll } from '@/composables/modalScroll.ts'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth.ts'
+import { useConfirm } from '@/composables/useConfirm.ts'
+import { getTokenGeneration } from '@/api/client.ts'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
@@ -10,88 +14,142 @@ import { useAccountsStore } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
 
 const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const { confirm } = useConfirm()
 const accountsStore = useAccountsStore()
 const toast = useToastStore()
 
+const desktopQuery = window.matchMedia('(min-width: 64rem)')
+const mobile = ref(!desktopQuery.matches)
+const sidebar = ref<InstanceType<typeof Sidebar> | null>(null)
+const topbar = ref<InstanceType<typeof Topbar> | null>(null)
+const main = ref<HTMLElement | null>(null)
+const drawerId = useId()
 const sidebarOpen = ref(false)
 const tokenModalOpen = ref(false)
+
 const { refreshing, refresh: handleRefresh } = useRefreshFeedback(() => route.name, (ok) => {
   if (ok) toast.success('当前页面数据已刷新')
   else toast.error('部分数据刷新失败，请查看页面提示')
 })
 
-const routeMetaMap: Record<string, { title: string; subtitle: string }> = {
-  '/requests': { title: '请求记录', subtitle: '查询最终结果、重试链路、耗时和关联日志' },
-  '/proxies': { title: '代理与出口', subtitle: '管理全局代理与账号出口，检查连通性和出口 IP' },
-  '/': {
-    title: '控制面板',
-    subtitle: '实时监控多账号轮询状态、模型调用吞吐与配额水位',
-  },
-  '/accounts': {
-    title: '账号凭据池',
-    subtitle: '管理 Google AI Studio 会话凭据、订阅等级探测与模型 429 冷却',
-  },
-  '/settings': {
-    title: '系统与协议配置',
-    subtitle: '配置日志转储、抗截断传输、WAA 签名引擎、客户端密钥与模型映射规则',
-  },
-  '/logs': {
-    title: '模型请求日志',
-    subtitle: '查看模型调用、生成参数、耗时与 Token，按请求关联排查',
-  },
+async function openSidebar() {
+  if (!mobile.value || sidebarOpen.value) return
+  setModalScroll(drawerId, true)
+  sidebarOpen.value = true
+  await nextTick()
+  if (sidebarOpen.value) sidebar.value?.focusDrawer()
 }
 
-const currentHeader = computed(() => {
-  return (
-    routeMetaMap[route.path] || {
-      title:
-        typeof route.meta.title === 'string'
-          ? route.meta.title.replace(' - AI Studio Proxy', '')
-          : 'AI Studio Proxy',
-      subtitle: '',
-    }
-  )
-})
+async function closeSidebar(restoreFocus = true) {
+  if (!sidebarOpen.value) return
+  setModalScroll(drawerId, false)
+  sidebarOpen.value = false
+  await nextTick()
+  if (restoreFocus && mobile.value && !sidebarOpen.value) topbar.value?.focusMenu()
+}
+
+async function openTokenModal() {
+  await closeSidebar()
+  tokenModalOpen.value = true
+}
+
+async function handleLogout() {
+  const owner = getTokenGeneration()
+  const accepted = await confirm({
+    title: '退出当前会话',
+    message: '将退出当前登录并清除本浏览器保存的会话凭据，确定继续吗？',
+    confirmText: '退出登录',
+    variant: 'danger',
+  })
+  if (!accepted || getTokenGeneration() !== owner) return
+
+  const ended = auth.endSession()
+  tokenModalOpen.value = false
+  void router.push('/login')
+  if (await ended) toast.info('已退出登录')
+  else toast.warning('本机已退出，暂时无法确认服务端会话是否已注销。')
+}
+
+function handleViewportChange(event: MediaQueryListEvent) {
+  mobile.value = !event.matches
+  if (event.matches && sidebarOpen.value) {
+    const drawerHadFocus = isTopModal(drawerId)
+    void closeSidebar(false)
+    if (drawerHadFocus) void nextTick(() => main.value?.focus())
+  }
+}
+
+watch(() => route.name, () => void closeSidebar())
 
 onMounted(() => {
-  // 首帧去重：控制面板/账号池等视图挂载时已通过 usePolling(immediate) 拉起
-  // fetchAll（子组件先于本布局 mounted，此时 loading 必为 true），布局层仅在
-  // 没有进行中且没有任何数据时兜底拉取一次——否则直接落在 /logs、/settings
-  // 等不拉账号的页面时，侧边栏账号徽标与顶栏激活节点会一直空着。
+  desktopQuery.addEventListener('change', handleViewportChange)
+  // Child views may already have populated or started loading this snapshot.
   if (!accountsStore.loading && !accountsStore.accounts.length) {
     void accountsStore.fetchAll()
   }
 })
+
+onBeforeUnmount(() => {
+  desktopQuery.removeEventListener('change', handleViewportChange)
+  setModalScroll(drawerId, false)
+})
 </script>
 
 <template>
-  <div class="min-h-screen bg-slate-50 flex">
+  <div class="gateway-shell min-h-dvh">
     <ToastContainer />
 
-    <!-- Sidebar -->
+    <a
+      href="#gateway-content"
+      :inert="sidebarOpen"
+      class="fixed top-2 left-2 z-50 -translate-y-20 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white focus:translate-y-0"
+      @click.prevent="main?.focus()"
+    >跳到主要内容</a>
+
     <Sidebar
+      ref="sidebar"
+      :mobile="mobile"
       :open="sidebarOpen"
-      @update:open="sidebarOpen = $event"
-      @open-token-modal="tokenModalOpen = true"
+      @close="closeSidebar()"
+      @navigate="closeSidebar()"
+      @open-token-modal="openTokenModal"
+      @logout="handleLogout"
     />
 
-    <!-- Main Content Area -->
-    <div class="flex-1 lg:pl-60 flex flex-col min-w-0">
+    <div
+      class="min-w-0 lg:pl-(--gateway-sidebar-width)"
+      :inert="sidebarOpen"
+    >
       <Topbar
-        :title="currentHeader.title"
-        :subtitle="currentHeader.subtitle"
+        ref="topbar"
+        :title="route.meta.title || 'AI Studio Gateway'"
+        :subtitle="route.meta.subtitle"
         :refreshing="refreshing"
-        @toggle-sidebar="sidebarOpen = !sidebarOpen"
-        @open-token-modal="tokenModalOpen = true"
+        :navigation-open="sidebarOpen"
+        @toggle-sidebar="openSidebar"
+        @open-token-modal="openTokenModal"
         @refresh="handleRefresh"
       />
 
-      <main class="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
+      <main
+        id="gateway-content"
+        ref="main"
+        tabindex="-1"
+        class="mx-auto w-full max-w-[1440px] p-4 outline-none sm:px-7 sm:py-6 xl:px-8"
+      >
         <slot />
       </main>
     </div>
 
-    <!-- Global Token Settings Modal -->
-    <TokenSettingsModal v-model="tokenModalOpen" />
+    <TokenSettingsModal
+      v-model="tokenModalOpen"
+      @logout="handleLogout"
+    />
   </div>
 </template>
+
+<style scoped>
+.gateway-shell { --gateway-sidebar-width: 15.75rem; }
+</style>

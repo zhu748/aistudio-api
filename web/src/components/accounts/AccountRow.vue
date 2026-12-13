@@ -133,29 +133,29 @@ async function handleDetectTier() {
 
 <template>
   <div
-    class="relative bg-white border rounded-xl px-3.5 py-2.5 transition-all"
+    class="relative rounded-xl border bg-white px-2.5 py-3 transition-colors sm:px-3.5"
     :class="[
       account.verification_required
         ? 'border-orange-300 bg-orange-50/35'
         : !isEnabled
-          ? 'border-slate-200/80 bg-slate-50/70 opacity-65'
+          ? 'border-slate-200/80 bg-slate-50/70'
           : account.session_expired
             ? 'border-rose-300 bg-rose-50/20'
             : active
-              ? 'border-brand-400 bg-white ring-1 ring-brand-500/15 shadow-2xs'
+              ? 'border-brand-200 bg-white ring-1 ring-brand-500/15 shadow-2xs'
               : 'border-slate-200/90 hover:border-slate-300',
     ]"
   >
     <!-- Sub-Account Blade Row -->
-    <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+    <div class="flex min-w-0 flex-col justify-between gap-3 2xl:flex-row 2xl:items-center">
       <!-- Left Zone: Switch + Index + Identity + Badges -->
-      <div class="flex items-center gap-2.5 min-w-0 flex-wrap sm:flex-nowrap">
+      <div class="flex min-w-0 items-start gap-2.5">
         <input
           v-if="selectable"
           type="checkbox"
           :checked="selected"
           :aria-label="`选择账号 ${account.email || account.name || account.id}`"
-          class="accent-brand-600 w-4 h-4"
+          class="mt-0.5 size-4 shrink-0 accent-brand-600"
           @change="emit('select')"
         >
         <!-- Enable/Disable Switch -->
@@ -163,8 +163,9 @@ async function handleDetectTier() {
           type="button"
           role="switch"
           :aria-checked="isEnabled"
+          :aria-label="`启用账号 ${account.email || account.name || account.id}`"
           :disabled="togglingEnabled"
-          class="relative inline-flex h-4.5 w-8 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+          class="relative mt-0.5 inline-flex h-4.5 w-8 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
           :class="[
             isEnabled ? 'bg-brand-600' : 'bg-slate-300',
             { 'opacity-50 cursor-wait': togglingEnabled },
@@ -180,7 +181,7 @@ async function handleDetectTier() {
 
         <!-- User Index Badge: u/0, u/1... -->
         <span
-          class="px-2 py-0.5 rounded-md text-[11px] font-mono font-bold shrink-0 tabular-nums"
+          class="px-2 py-0.5 rounded-md text-[11px] font-mono font-bold shrink-0 tabular-nums max-w-20 truncate"
           :class="[
             account.verification_required
               ? 'bg-orange-100 text-orange-800 border border-orange-200'
@@ -189,7 +190,7 @@ async function handleDetectTier() {
                 : account.session_expired
                   ? 'bg-rose-100 text-rose-800 border border-rose-200'
                   : active
-                    ? 'bg-slate-900 text-brand-400'
+                    ? 'bg-brand-50 text-brand-800 border border-brand-100'
                     : 'bg-slate-100 text-slate-700 border border-slate-200/80',
           ]"
         >
@@ -198,9 +199,10 @@ async function handleDetectTier() {
 
         <!-- Primary Identity & Secondary Meta -->
         <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-1.5 flex-wrap">
+          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
             <button
-              class="font-semibold text-slate-900 hover:text-brand-700 text-sm truncate max-w-[260px] cursor-pointer text-left"
+              type="button"
+              class="max-w-full min-w-0 cursor-pointer truncate rounded-sm text-left text-sm font-semibold text-slate-900 hover:text-brand-700 lg:max-w-72"
               :title="`${account.email || account.name || 'Google Account'} · 查看账号详情与最近调用`"
               @click="emit('details')"
             >
@@ -209,7 +211,8 @@ async function handleDetectTier() {
 
             <button
               type="button"
-              class="text-slate-300 hover:text-slate-600 transition-colors cursor-pointer p-0.5"
+              class="flex size-6 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-brand-700"
+              aria-label="编辑备注名称与独立代理"
               title="编辑备注名称与独立代理"
               @click="emit('editName')"
             >
@@ -238,7 +241,7 @@ async function handleDetectTier() {
             </button>
 
             <!-- Group Tag / Inline Editor -->
-            <div class="inline-flex items-center">
+            <div class="inline-flex min-w-0 max-w-full items-center">
               <div
                 v-if="editingGroup"
                 class="flex items-center gap-1"
@@ -247,6 +250,7 @@ async function handleDetectTier() {
                   v-model="groupInput"
                   type="text"
                   class="px-1.5 py-0.5 text-[11px] font-mono border border-brand-400 rounded focus:outline-none w-20"
+                  aria-label="账号分组"
                   placeholder="group"
                   @keydown.enter="saveGroup"
                   @blur="saveGroup"
@@ -254,6 +258,7 @@ async function handleDetectTier() {
                 <button
                   type="button"
                   class="text-emerald-600 hover:text-emerald-700 cursor-pointer"
+                  aria-label="保存分组"
                   @click="saveGroup"
                 >
                   <Check class="w-3 h-3" />
@@ -262,12 +267,12 @@ async function handleDetectTier() {
               <button
                 v-else
                 type="button"
-                class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium text-slate-500 bg-slate-50 hover:bg-slate-100 transition-colors cursor-pointer border border-slate-200/80"
+                class="inline-flex min-w-0 items-center gap-1 rounded border border-slate-200/80 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
                 title="点击修改所属分组"
                 @click="startEditGroup"
               >
-                <Tag class="w-2.5 h-2.5 text-slate-400" />
-                <span>{{ account.group || 'default' }}</span>
+                <Tag class="size-2.5 shrink-0 text-slate-500" />
+                <span class="min-w-0 max-w-30 truncate">{{ account.group || 'default' }}</span>
               </button>
             </div>
 
@@ -282,7 +287,7 @@ async function handleDetectTier() {
             </span>
           </div>
 
-          <div class="text-[11px] text-slate-400 font-mono flex items-center flex-wrap gap-x-1.5 gap-y-0.5 mt-0.5">
+          <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-slate-600">
             <span
               v-if="account.email && account.name && account.name !== account.email"
               class="text-slate-500 truncate max-w-[180px]"
@@ -300,10 +305,10 @@ async function handleDetectTier() {
       </div>
 
       <!-- Right Zone: Telemetry Readout + Status Pill + Action Cluster -->
-      <div class="flex items-center justify-between lg:justify-end gap-2.5 shrink-0 flex-wrap">
+      <div class="flex min-w-0 flex-wrap items-center gap-2.5 border-t border-slate-100 pt-2.5 sm:justify-between 2xl:shrink-0 2xl:justify-end 2xl:border-0 2xl:pt-0">
         <!-- Tabular Telemetry -->
         <div
-          class="flex items-center gap-2 text-xs font-mono tabular-nums"
+          class="flex flex-wrap items-center gap-2 text-xs tabular-nums"
           title="账号调用数含调度重试事件，最终客户端调用请查看请求记录"
         >
           <span class="text-slate-600">今日 <strong class="text-slate-900">{{ todayRequests }}</strong></span>
@@ -313,7 +318,7 @@ async function handleDetectTier() {
             variant="green"
             size="sm"
           >
-            {{ account.success || 0 }}
+            成功 {{ account.success || 0 }}
           </Badge>
           <Badge
             :variant="(account.rate_limited || 0) > 0 ? 'amber' : 'gray'"
@@ -368,7 +373,7 @@ async function handleDetectTier() {
         </div>
 
         <!-- Compact Action Cluster -->
-        <div class="flex items-center gap-1 lg:border-l lg:border-slate-100 lg:pl-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-1 2xl:border-l 2xl:border-slate-100 2xl:pl-2">
           <a
             v-if="account.verification_required"
             :href="AI_STUDIO_VERIFY_URL"
@@ -404,22 +409,28 @@ async function handleDetectTier() {
 
           <button
             type="button"
-            class="px-1.5 py-1 text-[11px] font-mono rounded-md transition-colors cursor-pointer flex items-center gap-1 border"
+            class="flex min-h-8 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors"
             :class="
               modelsExpanded
                 ? 'text-brand-700 bg-brand-50 border-brand-200'
                 : 'text-slate-500 bg-white border-slate-200/80 hover:bg-slate-50 hover:text-slate-800'
             "
+            :aria-expanded="modelsExpanded"
             title="展开/收起各模型今日配额明细"
             @click="modelsExpanded = !modelsExpanded"
           >
             <Layers class="w-3 h-3" />
-            <span v-if="modelCount > 0">{{ modelCount }}</span>
+            <span>配额</span>
+            <span
+              v-if="modelCount > 0"
+              class="rounded bg-slate-100 px-1 text-[10px] tabular-nums"
+            >{{ modelCount }}</span>
           </button>
 
           <button
             type="button"
-            class="p-1 text-slate-400 hover:text-brand-600 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
+            class="flex size-8 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-brand-700"
+            aria-label="探测真实邮箱与订阅等级"
             :class="{ 'opacity-50 cursor-not-allowed': detectingEmail }"
             title="探测真实邮箱与订阅等级"
             :disabled="detectingEmail"
@@ -431,7 +442,8 @@ async function handleDetectTier() {
           <button
             v-if="(account.rate_limited || 0) > 0 && !account.session_expired"
             type="button"
-            class="p-1 text-amber-600 hover:text-amber-700 hover:bg-amber-50 rounded-md transition-colors cursor-pointer"
+            class="flex size-8 items-center justify-center rounded-md text-amber-700 transition-colors hover:bg-amber-50"
+            aria-label="清除此账号 429 锁定"
             title="清除此账号 429 锁定"
             @click="emit('clearCooldown')"
           >
@@ -440,7 +452,8 @@ async function handleDetectTier() {
 
           <button
             type="button"
-            class="p-1 text-slate-300 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors cursor-pointer"
+            class="flex size-8 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-rose-50 hover:text-rose-700"
+            aria-label="删除此子账号"
             title="删除此子账号"
             @click="emit('delete')"
           >

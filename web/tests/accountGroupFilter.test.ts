@@ -17,8 +17,8 @@ plugin({ name: 'account-group-view', setup(build) {
   })
   build.onLoad({ filter: /.*/, namespace: 'account-group-child' }, ({ path }) => {
     const tag = path.split('/').pop()!.split('.')[0]!
-    const child = defineComponent({ props: ['modelValue', 'options', 'accounts'], setup(props, { attrs }) {
-      return () => h(tag, { ...attrs, ...props })
+    const child = defineComponent({ props: ['modelValue', 'options', 'accounts', 'groupFiltered'], setup(props, { attrs, slots }) {
+      return () => h(tag, { ...attrs, ...props }, slots.groups?.())
     } })
     return { exports: { default: child }, loader: 'object' }
   })
@@ -55,6 +55,7 @@ test('account group tabs have distinct scopes and preserve the selected name acr
     for (const [label, expected] of [['Blue', ['two']], ['all', ['three']], ['group:ALL', ['four']], ['default', ['five']], ['Empty', []], ['ALL', ['one']]] as const) {
       await choose(label)
       expect(ids()).toEqual(expected)
+      expect(table.groupFiltered).toBe(true)
     }
     store.accounts = [row('two', 'Blue')]
     store.groups = ['Blue']
@@ -64,6 +65,11 @@ test('account group tabs have distinct scopes and preserve the selected name acr
     store.accounts.push(row('new', 'ALL'))
     await nextTick()
     expect(ids()).toEqual(['new'])
+    ;(table.onClearGroupFilter as () => void)()
+    await nextTick()
+    expect(table.groupFiltered).toBe(false)
+    expect(ids()).toEqual(['two', 'new'])
+    await choose('Blue')
     await choose('全部分组')
     expect(ids()).toEqual(['two', 'new'])
   } finally { app.unmount() }

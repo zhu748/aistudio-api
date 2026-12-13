@@ -13,20 +13,17 @@ import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
 import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import {
-  Server,
-  CheckCircle2,
   AlertCircle,
-  Cpu,
-  Globe,
-  Lock,
   Activity,
-  KeyRound,
   Key,
   SlidersHorizontal,
   BrainCircuit,
   CloudDownload,
+  Waypoints,
+  ChevronRight,
 } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
+import SettingsOverview from '@/components/settings/SettingsOverview.vue'
 
 const toast = useToastStore()
 
@@ -40,19 +37,62 @@ const activeTab = ref<SettingsTab>('general')
 // 只记录访问过的 Tab，首次访问前不挂载，避免首屏并发拉四份配置。
 const mountedTabs = ref<Set<SettingsTab>>(new Set<SettingsTab>(['general']))
 
+const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activity }[] = [
+  { key: 'general', label: '日志与调试', desc: '日志级别与报文转储', icon: Activity },
+  { key: 'transport', label: '传输与保活', desc: '断线续接与传输策略', icon: Waypoints },
+  { key: 'thinking', label: '思考强度', desc: '模型思考档位与锁定', icon: BrainCircuit },
+  { key: 'apikeys', label: '客户端密钥', desc: '入站 API 访问控制', icon: Key },
+  { key: 'updates', label: '版本与更新', desc: '本机构建与部署状态', icon: CloudDownload },
+  { key: 'models', label: '模型与协议规则', desc: '协议映射与 YAML', icon: SlidersHorizontal },
+]
+
+const focusedTab = ref<SettingsTab>('general')
+const tablist = ref<HTMLElement | null>(null)
+const content = ref<HTMLElement | null>(null)
+
 function switchTab(tab: SettingsTab) {
+  // Sticky desktop tabs can be used far down a long form.
+  const panel = content.value
+  if (tab !== activeTab.value && panel && panel.getBoundingClientRect().top < 0) {
+    panel.scrollIntoView({ block: 'start' })
+  }
   activeTab.value = tab
+  focusedTab.value = tab
   mountedTabs.value.add(tab)
 }
 
-const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activity }[] = [
-  { key: 'general', label: '日志与调试', desc: '日志级别与请求报文转储', icon: Activity },
-  { key: 'transport', label: '传输与保活', desc: '断线保留、抗截断与出站保活', icon: KeyRound },
-  { key: 'thinking', label: '思考强度', desc: '按模型设置并锁定思考档位', icon: BrainCircuit },
-  { key: 'apikeys', label: '客户端密钥', desc: '入站 API Keys 鉴权管理', icon: Key },
-  { key: 'updates', label: '版本与更新', desc: '检查版本与部署状态', icon: CloudDownload },
-  { key: 'models', label: '模型与协议规则', desc: 'OpenAI/Claude 映射与 YAML', icon: SlidersHorizontal },
-]
+function handleTabKeys(event: KeyboardEvent, index: number) {
+  let next: number
+  switch (event.key) {
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      next = (index + tabs.length - 1) % tabs.length
+      break
+    case 'ArrowRight':
+    case 'ArrowDown':
+      next = (index + 1) % tabs.length
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = tabs.length - 1
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  const tab = tabs[next]
+  if (!tab) return
+  focusedTab.value = tab.key
+  tablist.value?.querySelector<HTMLElement>(`#settings-tab-${tab.key}`)?.focus()
+}
+
+function restoreTabStop(event: FocusEvent) {
+  if (!tablist.value?.contains(event.relatedTarget as Node | null)) {
+    focusedTab.value = activeTab.value
+  }
+}
 
 let readVersion = 0
 onScopeDispose(() => { readVersion++ })
@@ -80,198 +120,188 @@ usePageRefresh(loadConfig)
 </script>
 
 <template>
-  <div class="space-y-5">
-    <!-- Compact Runtime Telemetry Bar -->
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-      <div
-        class="bg-white border border-slate-200/90 rounded-xl p-3.5 shadow-2xs flex items-center justify-between"
-      >
-        <div>
-          <div class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-            监听端口
-          </div>
-          <div class="text-base font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-            :{{ config?.port || 8080 }}
-          </div>
-        </div>
-        <div class="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
-          <Server class="w-4 h-4" />
-        </div>
-      </div>
+  <div class="min-w-0 space-y-5">
+    <SettingsOverview :config="config" />
 
-      <div
-        class="bg-white border border-slate-200/90 rounded-xl p-3.5 shadow-2xs flex items-center justify-between"
-      >
-        <div>
-          <div class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-            日志级别
-          </div>
-          <div class="flex items-baseline gap-2 mt-0.5">
-            <span class="text-base font-bold text-slate-900 font-mono">{{
-              config?.log_level || 'INFO'
-            }}</span>
-            <span class="text-[11px] text-slate-400">{{
-              config?.dump_to_file ? '· 正文转储开' : '· 正文转储关'
-            }}</span>
-          </div>
-        </div>
-        <div class="w-8 h-8 rounded-lg bg-brand-50 text-brand-600 flex items-center justify-center">
-          <Cpu class="w-4 h-4" />
-        </div>
-      </div>
-
-      <div
-        class="bg-white border border-slate-200/90 rounded-xl p-3.5 shadow-2xs flex items-center justify-between"
-      >
-        <div>
-          <div class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-            全局出口代理
-          </div>
-          <div class="text-sm font-bold mt-0.5">
-            <span
-              v-if="config?.proxy_configured"
-              class="text-emerald-600 flex items-center gap-1"
-            >
-              <CheckCircle2 class="w-3.5 h-3.5" /> 已启用代理
-            </span>
-            <span
-              v-else
-              class="text-slate-600"
-            >直连模式</span>
-          </div>
-        </div>
-        <div class="w-8 h-8 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center">
-          <Globe class="w-4 h-4" />
-        </div>
-      </div>
-
-      <div
-        class="bg-white border border-slate-200/90 rounded-xl p-3.5 shadow-2xs flex items-center justify-between"
-      >
-        <div>
-          <div class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-            控制台鉴权
-          </div>
-          <div class="text-sm font-bold mt-0.5">
-            <span
-              v-if="config?.auth_enabled"
-              class="text-emerald-600 flex items-center gap-1"
-            >
-              <CheckCircle2 class="w-3.5 h-3.5" /> 密码已保护
-            </span>
-            <span
-              v-else
-              class="text-amber-600 flex items-center gap-1"
-            >
-              <AlertCircle class="w-3.5 h-3.5" /> 免密访问
-            </span>
-          </div>
-        </div>
-        <div class="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center">
-          <Lock class="w-4 h-4" />
-        </div>
-      </div>
-    </div>
-
-    <!-- Section Sub-Navigation Tabs -->
-    <div
-      class="bg-white border border-slate-200/90 rounded-xl p-1.5 shadow-2xs grid grid-cols-2 md:flex md:items-center gap-1.5"
-    >
-      <button
-        v-for="tab in tabs"
-        :key="tab.key"
-        type="button"
-        class="min-w-0 md:flex-1 flex items-center justify-start gap-2.5 px-3 py-2.5 rounded-lg text-left transition-all cursor-pointer"
-        :class="
-          activeTab === tab.key
-            ? 'bg-slate-900 text-white shadow-2xs'
-            : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-        "
-        @click="switchTab(tab.key)"
-      >
-        <component
-          :is="tab.icon"
-          class="w-4 h-4 shrink-0"
-          :class="activeTab === tab.key ? 'text-brand-400' : 'text-slate-400'"
-        />
-        <div class="min-w-0">
-          <div class="text-xs font-semibold leading-tight truncate">
-            {{ tab.label }}
-          </div>
-          <div
-            class="hidden md:block text-[10px] truncate mt-0.5"
-            :class="activeTab === tab.key ? 'text-slate-300' : 'text-slate-400'"
+    <div class="settings-workspace">
+      <div class="settings-nav surface-card self-start rounded-2xl p-2.5">
+        <h2
+          id="settings-nav-title"
+          class="px-2 pt-1 pb-2 text-xs font-semibold text-slate-600"
+        >
+          配置分类
+        </h2>
+        <div
+          ref="tablist"
+          class="settings-tabs"
+          role="tablist"
+          aria-labelledby="settings-nav-title"
+          @focusout="restoreTabStop"
+        >
+          <button
+            v-for="(tab, index) in tabs"
+            :id="`settings-tab-${tab.key}`"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            class="settings-tab"
+            :aria-label="tab.label"
+            :aria-selected="activeTab === tab.key"
+            :aria-controls="`settings-panel-${tab.key}`"
+            :tabindex="focusedTab === tab.key ? 0 : -1"
+            @focus="focusedTab = tab.key"
+            @click="switchTab(tab.key)"
+            @keydown="handleTabKeys($event, index)"
           >
-            {{ tab.desc }}
-          </div>
-        </div>
-      </button>
-    </div>
-
-    <!-- Tab 1: General & Logging -->
-    <div
-      v-if="mountedTabs.has('general')"
-      v-show="activeTab === 'general'"
-      class="space-y-4"
-    >
-      <div
-        v-if="config && !config.auth_enabled"
-        class="px-4 py-3 bg-amber-50/80 border border-amber-200/80 rounded-xl flex items-center justify-between gap-3 text-xs text-amber-900"
-      >
-        <div class="flex items-center gap-2">
-          <AlertCircle class="w-4 h-4 text-amber-600 shrink-0" />
-          <span>控制台当前处于免密访问模式。公网部署建议设置环境变量
-            <code class="font-mono font-semibold bg-white/80 px-1.5 py-0.5 rounded border border-amber-200">AISTUDIO_WEB_PASSWORD</code>
-            开启后台密码保护。</span>
+            <component
+              :is="tab.icon"
+              class="size-4 shrink-0 settings-tab-icon"
+              aria-hidden="true"
+            />
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold leading-tight">{{ tab.label }}</span>
+              <span class="settings-tab-description">{{ tab.desc }}</span>
+            </span>
+            <ChevronRight
+              class="settings-tab-chevron ml-auto size-3.5 shrink-0"
+              aria-hidden="true"
+            />
+          </button>
         </div>
       </div>
 
-      <LogConfigCard
-        v-if="config"
-        :initial-config="config"
-        @saved="loadConfig"
-      />
-    </div>
+      <div
+        ref="content"
+        class="min-w-0"
+      >
+        <div
+          v-for="tab in tabs"
+          v-show="activeTab === tab.key"
+          :id="`settings-panel-${tab.key}`"
+          :key="tab.key"
+          :aria-labelledby="`settings-tab-${tab.key}`"
+          role="tabpanel"
+          tabindex="0"
+          class="min-w-0 space-y-4 rounded-2xl"
+        >
+          <template v-if="mountedTabs.has(tab.key)">
+            <template v-if="tab.key === 'general'">
+              <div
+                v-if="config && !config.auth_enabled"
+                class="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-relaxed text-amber-900"
+              >
+                <AlertCircle
+                  class="mt-0.5 size-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <p>
+                  控制台当前处于免密访问模式。公网部署建议设置环境变量
+                  <code class="break-all rounded bg-white/80 px-1 py-0.5 font-mono text-xs font-semibold">AISTUDIO_WEB_PASSWORD</code>
+                  开启后台密码保护。
+                </p>
+              </div>
+              <LogConfigCard
+                v-if="config"
+                :initial-config="config"
+                @saved="loadConfig"
+              />
+            </template>
 
-    <!-- Tab 2: Anti-Truncation Transport & Keepalive -->
-    <div
-      v-if="mountedTabs.has('transport')"
-      v-show="activeTab === 'transport'"
-      class="space-y-5"
-    >
-      <KeepaliveCard />
-      <ReconnectCard :visible="activeTab === 'transport'" />
-      <AntiTruncationCard />
-    </div>
+            <template v-else-if="tab.key === 'transport'">
+              <KeepaliveCard />
+              <ReconnectCard :visible="activeTab === 'transport'" />
+              <AntiTruncationCard />
+            </template>
 
-    <!-- Tab 3: Thinking Levels -->
-    <div
-      v-if="mountedTabs.has('thinking')"
-      v-show="activeTab === 'thinking'"
-    >
-      <ThinkingLevelsCard />
-    </div>
+            <ThinkingLevelsCard v-else-if="tab.key === 'thinking'" />
+            <ApiKeyManagerCard v-else-if="tab.key === 'apikeys'" />
+            <OnlineUpdate v-else-if="tab.key === 'updates' && activeTab === 'updates'" />
+            <VisualConfigEditor
+              v-else-if="tab.key === 'models' && config"
+              :initial-config="config"
+              @saved="loadConfig"
+            />
 
-    <!-- Tab 4: Client API Keys -->
-    <div
-      v-if="mountedTabs.has('apikeys')"
-      v-show="activeTab === 'apikeys'"
-    >
-      <ApiKeyManagerCard />
-    </div>
-
-    <OnlineUpdate v-if="activeTab === 'updates'" />
-
-    <!-- Tab 5: Model Rules, Protocol Compat & YAML -->
-    <div
-      v-if="mountedTabs.has('models')"
-      v-show="activeTab === 'models'"
-    >
-      <VisualConfigEditor
-        v-if="config"
-        :initial-config="config"
-        @saved="loadConfig"
-      />
+            <div
+              v-if="!config && (tab.key === 'general' || tab.key === 'models')"
+              class="surface-card rounded-2xl px-5 py-8 text-center text-sm text-slate-600"
+              :role="loading ? 'status' : 'alert'"
+            >
+              {{ loading ? '正在读取系统配置…' : '暂时无法读取配置，请用顶部刷新按钮重试。' }}
+            </div>
+          </template>
+        </div>
+      </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.settings-workspace {
+  display: grid;
+  gap: 1.125rem;
+}
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.25rem;
+}
+.settings-tab {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.625rem;
+  text-align: left;
+  color: var(--color-slate-700);
+  cursor: pointer;
+}
+.settings-tab:hover {
+  background: var(--color-slate-50);
+}
+.settings-tab[aria-selected='true'] {
+  background: var(--color-brand-50);
+  color: var(--color-brand-700);
+}
+.settings-tab-icon {
+  color: var(--color-slate-500);
+}
+.settings-tab[aria-selected='true'] .settings-tab-icon {
+  color: var(--color-brand-600);
+}
+.settings-tab-description,
+.settings-tab-chevron {
+  display: none;
+}
+@media (min-width: 40rem) {
+  .settings-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (min-width: 80rem) {
+  .settings-workspace {
+    grid-template-columns: 13.25rem minmax(0, 1fr);
+  }
+  .settings-nav {
+    position: sticky;
+    top: 6rem;
+  }
+  .settings-tabs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-tab {
+    min-height: 3.25rem;
+  }
+  .settings-tab-description {
+    display: block;
+    margin-top: 0.25rem;
+    font-size: 0.6875rem;
+    color: var(--color-slate-600);
+  }
+  .settings-tab[aria-selected='true'] .settings-tab-chevron {
+    display: block;
+  }
+}
+</style>

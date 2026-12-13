@@ -1,12 +1,8 @@
 <script setup lang="ts">
+import { useId } from 'vue'
 import type { CookieGroup } from './useCookieGroups.ts'
 import { formatDate } from '@/utils/format.ts'
-import {
-  Cookie,
-  ChevronDown,
-  ChevronRight,
-  FolderMinus,
-} from 'lucide-vue-next'
+import { ChevronRight, Cookie, FolderMinus } from 'lucide-vue-next'
 
 defineProps<{
   group: CookieGroup
@@ -17,106 +13,95 @@ const emit = defineEmits<{
   toggle: []
   deleteGroup: []
 }>()
+
+const titleId = useId()
+const panelId = useId()
 </script>
 
 <template>
-  <div class="transition-colors">
-    <!-- Level 1: Cookie Credential Parent Node -->
+  <div>
     <div
-      class="px-4 py-3 flex items-center justify-between gap-3 cursor-pointer select-none transition-colors"
-      :class="[
-        group.hasActive ? 'bg-brand-50/25 hover:bg-brand-50/40' : 'bg-white hover:bg-slate-50/80',
-      ]"
-      @click="emit('toggle')"
+      class="flex items-center justify-between gap-1.5 px-3 py-1.5 sm:gap-3 sm:px-5"
+      :class="group.hasActive ? 'bg-brand-50/60' : 'bg-white'"
     >
-      <div class="flex items-center gap-2.5 min-w-0">
-        <!-- Expand Chevron -->
-        <button
-          type="button"
-          class="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors"
+      <button
+        type="button"
+        :aria-expanded="!collapsed"
+        :aria-controls="panelId"
+        :aria-labelledby="titleId"
+        class="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1 py-2 text-left hover:bg-slate-100/80 sm:gap-3 sm:px-1.5"
+        @click="emit('toggle')"
+      >
+        <ChevronRight
+          class="size-4 shrink-0 text-slate-500 transition-transform"
+          :class="{ 'rotate-90': !collapsed }"
+          aria-hidden="true"
+        />
+        <span
+          class="hidden size-8 shrink-0 items-center justify-center rounded-lg sm:flex"
+          :class="group.hasActive ? 'bg-brand-100 text-brand-700' : 'bg-slate-100 text-slate-600'"
         >
-          <ChevronDown
-            v-if="!collapsed"
-            class="w-4 h-4"
+          <Cookie
+            class="size-4"
+            aria-hidden="true"
           />
-          <ChevronRight
-            v-else
-            class="w-4 h-4"
-          />
-        </button>
-
-        <!-- Cookie Icon -->
-        <div
-          class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border"
-          :class="
-            group.hasActive
-              ? 'bg-slate-900 text-brand-400 border-slate-800'
-              : 'bg-slate-100 text-slate-600 border-slate-200/80'
-          "
-        >
-          <Cookie class="w-3.5 h-3.5" />
-        </div>
-
-        <!-- Group Info -->
-        <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-x-2 gap-y-1 flex-wrap">
-            <span class="font-semibold text-slate-900 text-xs tracking-tight">
+        </span>
+        <span class="min-w-0 flex-1">
+          <span class="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span
+              :id="titleId"
+              class="min-w-0 break-words text-sm font-semibold text-slate-900"
+            >
               {{ group.name }}
             </span>
-            <span class="text-[11px] font-mono text-slate-400 tabular-nums whitespace-nowrap">
-              · {{ group.accounts.length }} 个子账号
+            <span class="whitespace-nowrap text-xs text-slate-600 tabular-nums">
+              {{ group.accounts.length }} 个子账号
             </span>
             <span
               v-if="group.hasActive"
-              class="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 whitespace-nowrap"
+              class="whitespace-nowrap rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700"
             >
               含激活节点
             </span>
-          </div>
-          <div class="text-[11px] text-slate-400 font-mono flex items-center flex-wrap gap-x-2 gap-y-0.5 mt-0.5 tabular-nums">
-            <span class="whitespace-nowrap">导入: {{ formatDate(group.createdAt) }}</span>
-            <span class="hidden sm:inline">·</span>
+          </span>
+          <span class="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600 tabular-nums">
+            <span class="whitespace-nowrap">导入 {{ formatDate(group.createdAt) }}</span>
             <span
-              class="truncate max-w-[180px] sm:max-w-[220px]"
+              class="min-w-0 max-w-full truncate font-mono sm:max-w-56"
               :title="group.id"
-            >指纹: {{ String(group.id || '').replace(/^cookie_/, '') }}</span>
-          </div>
-        </div>
-      </div>
+            >指纹 {{ String(group.id || '').replace(/^cookie_/, '') }}</span>
+          </span>
+        </span>
+      </button>
 
-      <!-- Group Summary & Group Actions -->
-      <div
-        class="flex items-center gap-3 shrink-0"
-        @click.stop
-      >
-        <div class="hidden sm:flex items-center gap-2.5 text-xs font-mono tabular-nums">
-          <span class="text-slate-500">累计调用 <strong class="text-slate-800">{{ group.totalRequests }}</strong></span>
-          <span class="text-slate-200">|</span>
-          <span :class="group.totalRateLimited > 0 ? 'text-amber-600 font-semibold' : 'text-slate-400'">
+      <div class="flex shrink-0 items-center gap-2 sm:gap-3">
+        <div class="hidden items-center gap-2.5 text-xs tabular-nums md:flex">
+          <span class="text-slate-600">累计调用 <strong class="text-slate-800">{{ group.totalRequests }}</strong></span>
+          <span :class="group.totalRateLimited > 0 ? 'font-semibold text-amber-700' : 'text-slate-600'">
             429: {{ group.totalRateLimited }}
           </span>
         </div>
-
         <button
           type="button"
-          class="flex items-center gap-1 px-2 py-1 text-[11px] text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors cursor-pointer"
+          class="flex min-h-8 items-center gap-1 rounded-md px-2 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+          :aria-label="`删除整组 ${group.name}`"
           title="删除整份 Cookie 及其下所有子账号"
           @click="emit('deleteGroup')"
         >
-          <FolderMinus class="w-3.5 h-3.5" />
+          <FolderMinus class="size-4" />
           <span class="hidden md:inline">删除整组</span>
         </button>
       </div>
     </div>
 
-    <!-- Level 2: Sub-Accounts Container -->
     <div
-      v-if="!collapsed"
-      class="bg-slate-50/60 px-4 sm:px-5 py-2.5 border-t border-slate-100"
+      :id="panelId"
+      :hidden="collapsed"
+      class="space-y-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-2.5 sm:px-5"
     >
-      <div class="space-y-2">
+      <template v-if="!collapsed">
         <slot />
-      </div>
+      </template>
     </div>
   </div>
 </template>

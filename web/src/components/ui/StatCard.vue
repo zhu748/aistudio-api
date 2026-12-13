@@ -1,61 +1,40 @@
 <script setup lang="ts">
-interface Props {
-  label: string
-  value: string | number
-  valueTitle?: string
-  subValue?: string
-  color?: 'default' | 'green' | 'amber' | 'red' | 'blue'
-  mono?: boolean
-  compactValue?: boolean
-}
+import type { Component } from 'vue'
 
-withDefaults(defineProps<Props>(), {
-  valueTitle: '',
-  subValue: '',
-  color: 'default',
-  mono: true,
-  compactValue: false,
-})
+defineProps<{
+  label: string
+  icon: Component
+  tone: 'violet' | 'green' | 'blue' | 'orange'
+  value: string
+}>()
+
+const iconTone = {
+  violet: 'bg-brand-50 text-brand-700',
+  green: 'bg-emerald-50 text-emerald-700',
+  blue: 'bg-sky-50 text-sky-700',
+  orange: 'bg-orange-50 text-orange-700',
+}
 </script>
 
 <template>
-  <div class="bg-white border border-slate-200/90 rounded-xl p-4 shadow-2xs transition-all hover:border-slate-300/90 flex flex-col justify-between gap-2.5 min-w-0">
-    <div class="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-      <span class="truncate">{{ label }}</span>
-      <div class="flex items-center gap-1.5 shrink-0">
-        <slot name="action" />
-        <slot name="icon" />
-      </div>
-    </div>
-
-    <div class="space-y-1 min-w-0">
-      <div class="flex items-baseline justify-between gap-x-2 gap-y-0.5 flex-wrap min-w-0">
-        <div
-          :title="valueTitle || String(value)"
-          class="font-bold tracking-tight min-w-0 max-w-full"
-          :class="[
-            compactValue ? 'text-base sm:text-[17px] leading-snug truncate' : 'text-xl leading-tight break-all',
-            mono ? 'font-mono tabular-nums' : '',
-            {
-              'text-slate-900': color === 'default',
-              'text-emerald-600': color === 'green',
-              'text-amber-600': color === 'amber',
-              'text-rose-600': color === 'red',
-              'text-sky-600': color === 'blue',
-            },
-          ]"
-        >
-          {{ value }}
-        </div>
-        <span
-          v-if="subValue"
-          class="text-[11px] text-slate-400 font-medium font-mono tabular-nums whitespace-nowrap"
-        >{{ subValue }}</span>
-      </div>
-
-      <div v-if="$slots.footer">
-        <slot name="footer" />
-      </div>
-    </div>
+  <div class="surface-card flex flex-col gap-2.5 p-3.5 sm:p-5">
+    <dt class="flex items-center gap-2 text-xs font-medium text-slate-600 sm:text-[13px]">
+      <component
+        :is="icon"
+        aria-hidden="true"
+        class="size-7 shrink-0 rounded-lg p-1.5 sm:size-8 sm:p-2"
+        :class="iconTone[tone]"
+      />
+      {{ label }}
+    </dt>
+    <dd class="flex flex-1 flex-col gap-2 tabular-nums">
+      <span
+        class="leading-tight font-semibold tracking-tight text-slate-950 wrap-anywhere"
+        :class="value.length > 10 ? 'text-lg sm:text-2xl' : 'text-xl sm:text-[28px]'"
+      >{{ value }}</span>
+      <span class="mt-auto flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs leading-relaxed text-slate-500">
+        <slot />
+      </span>
+    </dd>
   </div>
 </template>

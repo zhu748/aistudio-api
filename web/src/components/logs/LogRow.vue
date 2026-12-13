@@ -35,106 +35,73 @@ const rowAccentClass: Record<string, string> = {
   WARNING: 'border-l-2 border-l-amber-400 bg-amber-950/15',
 }
 
-/** 纯文本级别配色（历史归档行使用，非 ERROR/WARNING 一律蓝色） */
-const levelTextClass: Record<string, string> = {
-  ERROR: 'text-rose-400',
-  WARNING: 'text-amber-400',
-}
 </script>
 
 <template>
   <p
     v-if="compact"
-    class="py-2 border-b border-slate-800"
+    class="border-b border-slate-800 py-2 [overflow-wrap:anywhere]"
   >
-    <span class="text-slate-500">{{ entry.ts }}</span><span :class="entry.level === 'ERROR' ? 'text-rose-400' : 'text-sky-400'">[{{ entry.level }}]</span> {{ entry.message }}
+    <span class="text-slate-400">{{ entry.ts }}</span>
+    <span
+      class="mx-1 inline-flex rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+      :class="levelBadgeClass[entry.level] || levelBadgeClass.DEBUG"
+    >{{ entry.level }}</span>
+    {{ entry.message }}
   </p>
   <div
-    v-else-if="variant === 'archive'"
-    class="py-2.5 border-b border-slate-800 break-words"
+    v-else
+    class="min-w-0 border-l-2 px-2.5 py-2.5 transition-colors [overflow-wrap:anywhere] hover:bg-white/[0.04]"
+    :class="rowAccentClass[entry.level] || 'border-l-transparent'"
   >
-    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-      <span class="text-slate-500">{{ entry.ts }}</span>
-      <span :class="levelTextClass[entry.level] || 'text-sky-400'">[{{ entry.level }}]</span>
+    <div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+      <span class="text-[11px] text-slate-400 tabular-nums">{{ entry.ts }}</span>
+      <span
+        class="inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+        :class="levelBadgeClass[entry.level] || levelBadgeClass.DEBUG"
+      >{{ entry.level }}</span>
+      <span
+        v-if="variant === 'inline' && entry.category !== 'model'"
+        class="max-w-full text-[11px] text-brand-300"
+      >{{ entry.name }}</span>
       <span
         v-if="entry.model"
-        class="text-brand-300"
+        class="max-w-full text-xs text-brand-300"
       >{{ entry.model }}</span>
       <span
         v-if="entry.account_id"
-        class="text-slate-500"
+        class="max-w-full text-xs text-slate-400"
       >{{ entry.account_id }}</span>
+      <span
+        v-if="variant === 'inline' && entry.stage"
+        class="text-xs text-slate-400"
+      >
+        {{ stageLabels[entry.stage] || entry.stage }}
+      </span>
+      <router-link
+        v-if="variant === 'inline' && linkToRequest && entry.request_id && entry.category === 'model'"
+        :to="requestLogRoute(entry)"
+        class="max-w-full text-xs text-sky-300 hover:underline"
+        :title="entry.request_id"
+        :aria-label="`查看请求 ${entry.request_id}`"
+      >
+        {{ entry.request_id.length > SHORT_REQUEST_ID ? `${entry.request_id.slice(0, SHORT_REQUEST_ID)}…` : entry.request_id }} ↗
+      </router-link>
     </div>
     <ThoughtSignatureBadges
       v-if="entry.sig_meta"
       :meta="entry.sig_meta"
       @filter-fp="emit('filterFp', $event)"
     />
-    <p class="mt-1 leading-6 text-[13px] whitespace-pre-wrap break-words">
+    <p class="mt-1 text-[13px] leading-relaxed whitespace-pre-wrap text-slate-200">
       {{ entry.message }}
     </p>
-    <p
-      v-if="entry.request_id"
-      class="text-slate-500 mt-1"
+    <router-link
+      v-if="variant === 'archive' && entry.request_id"
+      :to="requestLogRoute(entry)"
+      class="mt-1 inline-block max-w-full text-xs text-sky-300 hover:underline"
     >
-      <router-link
-        :to="requestLogRoute(entry)"
-        class="text-sky-400 hover:underline"
-      >
-        {{ entry.request_id }} ↗
-      </router-link>
-    </p>
-  </div>
-  <div
-    v-else
-    class="py-1.5 px-2.5 rounded hover:bg-white/[0.04] transition-colors"
-    :class="rowAccentClass[entry.level]"
-  >
-    <div class="flex items-baseline gap-2 flex-wrap">
-      <span class="text-slate-500 shrink-0 tabular-nums text-[11px]">{{ entry.ts }}</span>
-      <span
-        class="shrink-0 inline-flex items-center px-1.5 py-px rounded border text-[10px] font-semibold"
-        :class="levelBadgeClass[entry.level] || levelBadgeClass.DEBUG"
-      >
-        {{ entry.level }}
-      </span>
-      <span
-        v-if="entry.category !== 'model'"
-        class="text-brand-400/90 shrink-0 max-w-[240px] truncate text-[11px]"
-        :title="entry.name"
-      >{{ entry.name }}</span>
-      <span
-        v-if="entry.model"
-        class="text-brand-300 text-xs break-all"
-      >{{ entry.model }}</span>
-      <span
-        v-if="entry.account_id"
-        class="text-slate-400 text-xs"
-      >{{ entry.account_id }}</span>
-      <span
-        v-if="entry.stage"
-        class="text-slate-500 text-xs"
-      >{{ stageLabels[entry.stage] || entry.stage }}</span>
-      <router-link
-        v-if="linkToRequest && entry.request_id && entry.category === 'model'"
-        :to="requestLogRoute(entry)"
-        class="text-sky-400 hover:underline text-xs font-mono"
-        :title="entry.request_id"
-      >
-        {{ entry.request_id.slice(0, SHORT_REQUEST_ID) }}… ↗
-      </router-link>
-      <div
-        v-if="entry.sig_meta"
-        class="w-full"
-      >
-        <ThoughtSignatureBadges
-          :meta="entry.sig_meta"
-          @filter-fp="emit('filterFp', $event)"
-        />
-      </div>
-      <span class="text-slate-200 whitespace-pre-wrap break-words w-full leading-6 text-[13px]">
-        {{ entry.message }}
-      </span>
-    </div>
+      {{ entry.request_id }} ↗
+    </router-link>
   </div>
 </template>

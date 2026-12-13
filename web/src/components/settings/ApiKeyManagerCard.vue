@@ -4,6 +4,7 @@ import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import type { ApiKeyItem } from '@/types'
+import SettingsCardHeader from './SettingsCardHeader.vue'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 import { useClipboard } from '@/composables/useClipboard.ts'
@@ -160,29 +161,21 @@ async function handleDeleteKey(item: ApiKeyItem) {
 </script>
 
 <template>
-  <div class="bg-white border border-slate-200/90 rounded-xl p-5 shadow-2xs space-y-4">
+  <div class="surface-card rounded-2xl p-4 sm:p-5 space-y-4">
     <!-- Header -->
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-      <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-slate-900 text-brand-400 flex items-center justify-center shrink-0">
-          <Key class="w-4 h-4" />
-        </div>
-        <div>
-          <div class="flex items-center gap-2">
-            <h3 class="font-semibold text-slate-900 text-sm">
-              客户端调用密钥 (Client API Keys)
-            </h3>
-            <span class="px-2 py-0.5 text-[11px] font-mono tabular-nums bg-slate-100 text-slate-600 rounded">
-              {{ apiKeys.length }} 个密钥
-            </span>
-          </div>
-          <p class="text-[11px] text-slate-400 mt-0.5">
-            同时适用于 Gemini (<code class="font-mono">x-goog-api-key</code>)、OpenAI (<code class="font-mono">Bearer</code>) 与 Claude (<code class="font-mono">x-api-key</code>) 协议鉴权
-          </p>
-        </div>
-      </div>
-
-      <div>
+    <SettingsCardHeader
+      title="客户端调用密钥 (Client API Keys)"
+      :icon="Key"
+    >
+      <template #badge>
+        <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 tabular-nums">
+          {{ apiKeys.length }} 个密钥
+        </span>
+      </template>
+      <template #description>
+        同时适用于 Gemini (<code class="break-all font-mono">x-goog-api-key</code>)、OpenAI (<code class="font-mono">Bearer</code>) 与 Claude (<code class="font-mono">x-api-key</code>) 协议鉴权
+      </template>
+      <template #actions>
         <Button
           variant="primary"
           size="sm"
@@ -191,8 +184,8 @@ async function handleDeleteKey(item: ApiKeyItem) {
           <Plus class="w-3.5 h-3.5" />
           <span>创建 API Key</span>
         </Button>
-      </div>
-    </div>
+      </template>
+    </SettingsCardHeader>
 
     <!-- Status Banner -->
     <div

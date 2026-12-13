@@ -4,6 +4,7 @@ import { systemApi } from '@/api/system.ts'
 import type { ThinkingLevelModel, ThinkingLevelsConfig } from '@/types/system.ts'
 import { chipLabel, useThinkingLevelDrafts } from './useThinkingLevelDrafts.ts'
 import { useToastStore } from '@/stores/toast.ts'
+import SettingsCardHeader from './SettingsCardHeader.vue'
 import Button from '@/components/ui/Button.vue'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import { THINKING_LEVEL_LABELS } from '@/components/config/schema.ts'
@@ -141,24 +142,14 @@ usePageRefresh(() => loadConfig())
 </script>
 
 <template>
-  <div class="bg-white border border-slate-200/90 rounded-xl p-5 shadow-2xs space-y-5">
+  <div class="surface-card rounded-2xl p-4 sm:p-5 space-y-5">
     <!-- Card Header -->
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-      <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-slate-900 text-brand-400 flex items-center justify-center shrink-0">
-          <BrainCircuit class="w-4 h-4" />
-        </div>
-        <div>
-          <h3 class="font-semibold text-slate-900 text-sm">
-            思考强度设置 (Thinking Levels)
-          </h3>
-          <p class="text-[11px] text-slate-400 mt-0.5">
-            按模型单独设置思考强度；开启锁定后忽略客户端传入的档位，始终按此处设置下发
-          </p>
-        </div>
-      </div>
-
-      <div class="flex items-center gap-2">
+    <SettingsCardHeader
+      title="思考强度设置 (Thinking Levels)"
+      description="按模型单独设置思考强度；开启锁定后忽略客户端传入的档位，始终按此处设置下发"
+      :icon="BrainCircuit"
+    >
+      <template #actions>
         <Button
           v-if="dirtyCount > 0"
           variant="ghost"
@@ -190,8 +181,8 @@ usePageRefresh(() => loadConfig())
           <Save class="w-3.5 h-3.5" />
           <span>{{ dirtyCount > 0 ? `保存更改 (${dirtyCount})` : '保存' }}</span>
         </Button>
-      </div>
-    </div>
+      </template>
+    </SettingsCardHeader>
 
     <!-- 说明 -->
     <div

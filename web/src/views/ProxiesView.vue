@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Network, RefreshCw, Save, Users } from 'lucide-vue-next'
+import { ArrowUpRight, Cable, Network, RefreshCw, Save, Users } from 'lucide-vue-next'
 import { operationsApi, type ProxyStatus, type ProxyCheck, type ProxyAccount } from '@/api/operations.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
+import SettingsCardHeader from '@/components/settings/SettingsCardHeader.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
@@ -159,74 +160,111 @@ usePageRefresh(load)
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-      <div class="flex justify-between gap-3">
-        <div>
-          <h2 class="font-semibold flex gap-2 items-center">
-            <Network class="w-4 h-4 text-brand-600" />全局代理
-          </h2>
-          <p class="text-xs text-slate-500 mt-1">
-            当前出口：<code>{{ status.global_proxy || '直连' }}</code>
-          </p>
+  <div class="min-w-0 space-y-5">
+    <section class="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+      <header class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+        <div class="flex min-w-0 items-start gap-3">
+          <span class="grid size-9 shrink-0 place-items-center rounded-xl bg-brand-50 text-brand-600">
+            <Network
+              class="size-4.5"
+              aria-hidden="true"
+            />
+          </span>
+          <div class="min-w-0">
+            <h2 class="text-base font-semibold tracking-tight text-slate-900">
+              全局代理
+            </h2>
+            <p class="mt-0.5 text-sm text-slate-600">
+              当前出口：<code class="break-all font-mono font-medium text-slate-900">{{ status.global_proxy || '直连' }}</code>
+            </p>
+          </div>
         </div>
         <Button
           :loading="loading"
           @click="load"
         >
-          <RefreshCw class="w-3.5 h-3.5" />刷新
+          <RefreshCw
+            class="size-3.5"
+            aria-hidden="true"
+          />
+          刷新
         </Button>
-      </div>
+      </header>
+
       <form
-        class="space-y-2"
+        class="space-y-3"
         @input="onDraftEdit"
         @change="onDraftEdit"
         @submit.prevent="save"
       >
-        <div class="flex flex-wrap gap-2 items-start">
-          <div class="flex-1 min-w-64">
-            <ProxyInputField
-              v-model="proxy"
-              placeholder="输入完整新地址；留空保存为直连。粘贴自动识别类型"
-            />
-          </div>
-          <Button
-            :disabled="!!testing"
-            @click="test('', true)"
-          >
-            测试输入
-          </Button>
-          <Button
-            type="submit"
-            variant="primary"
-            :loading="saving"
-          >
-            <Save class="w-3.5 h-3.5" />保存
-          </Button>
-        </div>
-      </form>
-      <p class="text-xs text-slate-500">
-        支持 HTTP、HTTPS、SOCKS5 与 TURN / TURNS / SSTP（后三者由桥接器转换为本地 SOCKS5，修改立即生效，账号独立代理优先；重启时环境变量配置优先）。
-      </p>
-      <div class="text-xs bg-slate-50 rounded-lg p-3 flex flex-wrap justify-between gap-2">
-        <span class="flex flex-wrap gap-4">
-          <span>签名节点：<code>{{ status.signer }}</code></span>
-          <span>
-            TURN/SSTP 桥接器：
-            <span
-              v-if="status.bridge?.available"
-              class="text-emerald-600"
+        <fieldset class="min-w-0 space-y-2">
+          <legend class="text-sm font-semibold text-slate-900">
+            修改全局代理
+          </legend>
+          <div class="flex flex-wrap items-start gap-2">
+            <div class="w-full min-w-0 sm:w-auto sm:flex-[1_1_17rem]">
+              <ProxyInputField
+                v-model="proxy"
+                placeholder="输入完整新地址；留空保存为直连。粘贴自动识别类型"
+              />
+            </div>
+            <Button
+              :loading="testing === 'draft'"
+              :disabled="!!testing"
+              @click="test('', true)"
             >
-              可用<template v-if="status.bridge.instances.length">（{{ status.bridge.instances.length }} 个运行中）</template>
-            </span>
-            <span
+              测试输入
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              :loading="saving"
+            >
+              <Save
+                class="size-3.5"
+                aria-hidden="true"
+              />
+              保存
+            </Button>
+          </div>
+        </fieldset>
+        <p class="text-xs leading-relaxed text-slate-600">
+          支持 HTTP、HTTPS、SOCKS5 与 TURN / TURNS / SSTP（后三者由桥接器转换为本地 SOCKS5，修改立即生效，账号独立代理优先；重启时环境变量配置优先）。
+        </p>
+      </form>
+
+      <div class="flex flex-col gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3.5 sm:flex-row sm:items-start sm:justify-between">
+        <dl class="grid min-w-0 flex-1 gap-3 text-xs sm:flex sm:flex-wrap sm:gap-x-6">
+          <div class="min-w-0">
+            <dt class="font-medium text-slate-500">
+              签名节点
+            </dt>
+            <dd class="mt-1 break-all font-mono text-slate-800">
+              {{ status.signer || '—' }}
+            </dd>
+          </div>
+          <div class="min-w-0">
+            <dt class="font-medium text-slate-500">
+              TURN/SSTP 桥接器
+            </dt>
+            <dd
+              v-if="status.bridge?.available"
+              class="mt-1 leading-relaxed text-emerald-800"
+            >
+              可用<template v-if="status.bridge.instances.length">
+                （{{ status.bridge.instances.length }} 个运行中）
+              </template>
+            </dd>
+            <dd
               v-else
-              class="text-amber-600"
-            >未安装 aistudio-proxy-bridge（使用 turn/sstp 前需构建或改用 Docker 镜像）</span>
-          </span>
-        </span>
+              class="mt-1 leading-relaxed text-amber-800"
+            >
+              未安装 aistudio-proxy-bridge（使用 turn/sstp 前需构建或改用 Docker 镜像）
+            </dd>
+          </div>
+        </dl>
         <Button
-          size="xs"
+          class="self-start"
           :loading="testing === 'global'"
           :disabled="!!testing"
           @click="test()"
@@ -234,54 +272,96 @@ usePageRefresh(load)
           诊断当前全局出口
         </Button>
       </div>
-    </div>
+    </section>
+
     <div
       v-if="error"
       role="alert"
-      class="bg-rose-50 text-rose-700 p-3 rounded-lg text-sm"
+      class="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700"
     >
       {{ error }}
     </div>
-    <div
+
+    <section
       v-if="testing || checks.length"
-      class="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+      class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
+      role="status"
     >
-      <h3 class="text-sm font-semibold">
-        {{ testing ? '正在检测 Google 连通性与出口 IP…' : `诊断结果 · ${checkedProxy}` }}
-      </h3>
-      <p class="text-xs text-slate-500">
-        测试不携带账号 Cookie。网络连通性通过后，仍需有效账号和可用签名服务才能完成模型调用。
+      <SettingsCardHeader
+        level="h2"
+        :icon="Cable"
+        :title="testing ? '正在检测 Google 连通性与出口 IP…' : '诊断结果'"
+        description="测试不携带账号 Cookie。网络连通性通过后，仍需有效账号和可用签名服务才能完成模型调用。"
+      />
+      <p
+        v-if="!testing"
+        class="break-all font-mono text-xs text-slate-700"
+      >
+        {{ checkedProxy }}
       </p>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <ProxyCheckRows
           :checks="checks"
           roomy
         />
       </div>
-    </div>
-    <div class="bg-white border border-slate-200 rounded-xl overflow-hidden">
-      <div class="p-4 border-b border-slate-100 flex justify-between text-sm font-semibold">
-        <span>账号出口路由 <span class="text-xs font-normal text-slate-400">按出口聚合</span></span><router-link
-          to="/accounts"
-          class="text-brand-600 text-xs"
+    </section>
+
+    <section class="surface-card overflow-hidden rounded-2xl">
+      <div class="px-4 pt-4 sm:px-5 sm:pt-5">
+        <SettingsCardHeader
+          level="h2"
+          title="账号出口路由"
+          description="按有效出口聚合"
+          :icon="Users"
         >
-          编辑账号代理 →
-        </router-link>
+          <template #actions>
+            <router-link
+              to="/accounts"
+              class="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-sm font-medium text-brand-700 hover:bg-brand-50"
+            >
+              编辑账号代理
+              <ArrowUpRight
+                class="size-3.5"
+                aria-hidden="true"
+              />
+            </router-link>
+          </template>
+        </SettingsCardHeader>
       </div>
-      <div class="overflow-x-auto">
-        <table class="w-full text-xs text-left">
-          <thead class="bg-slate-50 text-slate-500">
+
+      <div
+        v-if="exitGroups.length"
+        class="overflow-x-auto"
+        role="region"
+        aria-label="账号出口路由表"
+        tabindex="0"
+      >
+        <table class="w-full min-w-112 text-left text-xs">
+          <thead class="bg-slate-50 text-slate-600">
             <tr>
-              <th class="p-3">
+              <th
+                scope="col"
+                class="p-3 pl-4 sm:pl-5"
+              >
                 有效出口
               </th>
-              <th class="p-3">
+              <th
+                scope="col"
+                class="whitespace-nowrap p-3"
+              >
                 来源
               </th>
-              <th class="p-3">
+              <th
+                scope="col"
+                class="whitespace-nowrap p-3"
+              >
                 共用账号
               </th>
-              <th class="p-3">
+              <th
+                scope="col"
+                class="whitespace-nowrap p-3 pr-4 sm:pr-5"
+              >
                 诊断
               </th>
             </tr>
@@ -290,8 +370,9 @@ usePageRefresh(load)
             <tr
               v-for="group in exitGroups"
               :key="group.key"
+              class="hover:bg-slate-50/70"
             >
-              <td class="p-3 font-mono break-all max-w-md">
+              <td class="max-w-md break-all p-3 pl-4 font-mono sm:pl-5">
                 {{ group.proxy || '直连' }}
               </td>
               <td class="p-3">
@@ -299,17 +380,20 @@ usePageRefresh(load)
               </td>
               <td class="p-3">
                 <span
-                  class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium tabular-nums"
+                  class="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium tabular-nums"
                   :class="group.accounts.length > 1 ? 'bg-brand-50 text-brand-700' : 'bg-slate-100 text-slate-600'"
                   :title="group.accounts.map(a => `${a.name}（${a.enabled ? '启用' : '停用'}）`).join('、')"
                 >
-                  <Users class="w-3 h-3 opacity-70" />
+                  <Users
+                    class="size-3 opacity-70"
+                    aria-hidden="true"
+                  />
                   {{ group.enabledCount }}/{{ group.accounts.length }}
                 </span>
               </td>
-              <td class="p-3">
+              <td class="whitespace-nowrap p-3 pr-4 sm:pr-5">
                 <Button
-                  size="xs"
+                  size="sm"
                   :loading="testing === group.key"
                   :disabled="!!testing && testing !== group.key"
                   @click="testGroup(group)"
@@ -318,31 +402,27 @@ usePageRefresh(load)
                 </Button>
               </td>
             </tr>
-            <tr v-if="!status.accounts.length">
-              <td
-                colspan="4"
-                class="text-center text-slate-400 p-10"
-              >
-                导入账号后，可在这里查看每个账号的有效出口。
-              </td>
-            </tr>
-            <tr v-else-if="!exitGroups.length">
-              <td
-                colspan="4"
-                class="text-center text-slate-400 p-10"
-              >
-                暂无账号出口记录。
-              </td>
-            </tr>
           </tbody>
         </table>
       </div>
+      <div
+        v-else
+        class="grid place-items-center gap-3 px-4 py-9 text-center text-sm text-slate-600"
+      >
+        <span class="grid size-10 place-items-center rounded-xl border border-slate-100 bg-slate-50 text-slate-500">
+          <Cable
+            class="size-4.5"
+            aria-hidden="true"
+          />
+        </span>
+        <p>{{ loading ? '正在读取账号出口…' : error ? '暂时无法读取账号出口。' : '导入账号后，可在这里查看每个账号的有效出口。' }}</p>
+      </div>
       <p
         v-if="totalAccounts"
-        class="px-4 py-2.5 border-t border-slate-100 text-[11px] text-slate-400"
+        class="border-t border-slate-100 px-4 py-3 text-xs leading-relaxed text-slate-600 sm:px-5"
       >
         共 {{ totalAccounts }} 个账号聚合为 {{ exitGroups.length }} 个出口；「x/y」表示该出口下启用/总账号数。同一出口测试一次即覆盖全部共用账号。
       </p>
-    </div>
+    </section>
   </div>
 </template>

@@ -4,6 +4,7 @@ import { systemApi } from '@/api/system.ts'
 import { ApiError } from '@/api/client.ts'
 import type { KeepaliveConfig } from '@/types/keepalive.ts'
 import { useToastStore } from '@/stores/toast.ts'
+import SettingsCardHeader from './SettingsCardHeader.vue'
 import Button from '@/components/ui/Button.vue'
 import ConfigSwitch from '@/components/config/ConfigSwitch.vue'
 import {
@@ -117,24 +118,14 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="bg-white border border-slate-200/90 rounded-xl p-5 shadow-2xs space-y-5">
+  <div class="surface-card rounded-2xl p-4 sm:p-5 space-y-5">
     <!-- Card Header -->
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-      <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-slate-900 text-brand-400 flex items-center justify-center shrink-0">
-          <HeartPulse class="w-4 h-4" />
-        </div>
-        <div>
-          <h3 class="font-semibold text-slate-900 text-sm">
-            出站保活 (Outbound Keepalive)
-          </h3>
-          <p class="text-[11px] text-slate-400 mt-0.5">
-            定期 GET 目标 URL 防免费托管平台冻结闲置实例；URL 留空则不启动
-          </p>
-        </div>
-      </div>
-
-      <div class="flex items-center gap-2">
+    <SettingsCardHeader
+      title="出站保活 (Outbound Keepalive)"
+      description="定期 GET 目标 URL 防免费托管平台冻结闲置实例；URL 留空则不启动"
+      :icon="HeartPulse"
+    >
+      <template #actions>
         <span
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border"
           :class="running
@@ -154,8 +145,8 @@ onMounted(() => {
           <Save class="w-3.5 h-3.5" />
           <span>保存并生效</span>
         </Button>
-      </div>
-    </div>
+      </template>
+    </SettingsCardHeader>
 
     <div
       v-if="!loading && (!baseRevision || comparing)"
