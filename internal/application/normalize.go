@@ -274,32 +274,7 @@ func BuildWireRequest(req *GeminiRequest) (*wire.Request, []any, []any, error) {
 	if len(req.Contents) == 0 {
 		return nil, nil, nil, domain.RequestError(400, "contents is required")
 	}
-	var contents []*wire.Content
-	for _, c := range req.Contents {
-		role := c.Role
-		if role == "" {
-			role = "user"
-		}
-		content := &wire.Content{Role: role}
-		for _, part := range c.Parts {
-			content.Parts = append(content.Parts, convertPart(part))
-		}
-		contents = append(contents, content)
-	}
-	contents = dropHollowAndMergeSameRole(contents)
-	var system *wire.Content
-	if req.SystemInstruction != nil {
-		role := req.SystemInstruction.Role
-		if role == "" {
-			role = "user"
-		}
-		system = &wire.Content{Role: role}
-		for _, part := range req.SystemInstruction.Parts {
-			system.Parts = append(system.Parts, convertPart(part))
-		}
-	}
-	contents, system, err := rewriteModelTailForContinuation(contents, system,
-		!modeldefs.ModelSupportsNativePrefill(req.Model), continuationPrompt)
+	contents, system, err := normalizeTurns(req.Model, req)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -318,6 +293,44 @@ func BuildWireRequest(req *GeminiRequest) (*wire.Request, []any, []any, error) {
 		return nil, nil, nil, err
 	}
 	return wireReq, tools, toolConfig, nil
+}
+
+// Generation and countTokens must agree on turn boundaries. Each content
+// and its parts slice are new, so adjacent turns can grow in place without
+// copying the entire prefix on every merge or modifying the parsed history.
+func normalizeTurns(model string, req *GeminiRequest) ([]*wire.Content, *wire.Content, error) {
+	turns := make([]*wire.Content, 0, len(req.Contents))
+	for _, c := range req.Contents {
+		turn := convertContent(c)
+		if isHollowContent(turn) {
+			continue
+		}
+		if n := len(turns); n > 0 && turns[n-1].Role == turn.Role {
+			last := turns[n-1]
+			last.Parts = append(last.Parts, turn.Parts...)
+		} else {
+			turns = append(turns, turn)
+		}
+	}
+	var system *wire.Content
+	if req.SystemInstruction != nil {
+		system = convertContent(*req.SystemInstruction)
+	}
+	return rewriteModelTailForContinuation(turns, system, !modeldefs.ModelSupportsNativePrefill(model), continuationPrompt)
+}
+
+func convertContent(c GeminiContent) *wire.Content {
+	content := &wire.Content{Role: c.Role}
+	if content.Role == "" {
+		content.Role = "user"
+	}
+	if len(c.Parts) > 0 {
+		content.Parts = make([]*wire.Part, len(c.Parts))
+		for i, part := range c.Parts {
+			content.Parts[i] = convertPart(part)
+		}
+	}
+	return content
 }
 
 func convertPart(part map[string]any) *wire.Part {

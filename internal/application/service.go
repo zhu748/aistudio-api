@@ -521,15 +521,7 @@ func partSignatureCarrier(part map[string]any) (string, string, string) {
 func generationScope(ctx context.Context, sess gateway.SessionContext, req *GeminiRequest, tools, toolConfig []any) string {
 	var systemInstruction any
 	if req.SystemInstruction != nil {
-		role := req.SystemInstruction.Role
-		if role == "" {
-			role = "user"
-		}
-		content := &wire.Content{Role: role}
-		for _, part := range req.SystemInstruction.Parts {
-			content.Parts = append(content.Parts, convertPart(part))
-		}
-		systemInstruction = content.ToWire()
+		systemInstruction = convertContent(*req.SystemInstruction).ToWire()
 	}
 	return gateway.ComputeTurnScope(requestctx.KeyID(ctx), sess.AuthFile, sess.AuthUser, req.Model, systemInstruction, tools, toolConfig)
 }

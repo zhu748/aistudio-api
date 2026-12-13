@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"aistudioapi/internal/domain"
-	"aistudioapi/internal/modeldefs"
 	"aistudioapi/internal/wire"
 )
 
@@ -244,28 +243,7 @@ func hasNamedCountDeclaration(tools []map[string]any) bool {
 }
 
 func countContents(model string, req *GeminiRequest) ([]*wire.Content, error) {
-	convert := func(c GeminiContent) *wire.Content {
-		role := c.Role
-		if role == "" {
-			role = "user"
-		}
-		wc := &wire.Content{Role: role}
-		for _, part := range c.Parts {
-			wc.Parts = append(wc.Parts, convertPart(part))
-		}
-		return wc
-	}
-	var turns []*wire.Content
-	for _, c := range req.Contents {
-		turns = append(turns, convert(c))
-	}
-	turns = dropHollowAndMergeSameRole(turns)
-	var system *wire.Content
-	if req.SystemInstruction != nil {
-		system = convert(*req.SystemInstruction)
-	}
-	var err error
-	turns, system, err = rewriteModelTailForContinuation(turns, system, !modeldefs.ModelSupportsNativePrefill(model), continuationPrompt)
+	turns, system, err := normalizeTurns(model, req)
 	if err != nil {
 		return nil, err
 	}

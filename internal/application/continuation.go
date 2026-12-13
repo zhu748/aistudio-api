@@ -42,30 +42,6 @@ func isHollowContent(c *wire.Content) bool {
 	return true
 }
 
-// dropHollowAndMergeSameRole drops payload-free turns and merges adjacent
-// turns of the same role. Upstream rejects both shapes (WAA 403 on empty
-// turns, RPC 400 on hollow trailing model turns) while the AI Studio
-// frontend never produces them. Merging keeps the flat part order, so
-// model-turn proofs are unaffected. Input contents are not mutated.
-func dropHollowAndMergeSameRole(contents []*wire.Content) []*wire.Content {
-	cleaned := make([]*wire.Content, 0, len(contents))
-	for _, c := range contents {
-		if isHollowContent(c) {
-			continue
-		}
-		if n := len(cleaned); n > 0 && cleaned[n-1].Role == c.Role {
-			last := cleaned[n-1]
-			merged := &wire.Content{Role: last.Role, Parts: make([]*wire.Part, 0, len(last.Parts)+len(c.Parts))}
-			merged.Parts = append(merged.Parts, last.Parts...)
-			merged.Parts = append(merged.Parts, c.Parts...)
-			cleaned[n-1] = merged
-			continue
-		}
-		cleaned = append(cleaned, c)
-	}
-	return cleaned
-}
-
 func executableLanguageName(lang any) string {
 	switch v := lang.(type) {
 	case string:

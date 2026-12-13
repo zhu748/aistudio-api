@@ -1,6 +1,7 @@
 package application
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -142,5 +143,65 @@ func TestNativeModelGenerationLimitsNotAppliedToCount(t *testing.T) {
 		if _, err := ParseGeminiCountRequest("models/gemini-4-local", []byte(`{"generateContentRequest":`+body+`}`)); err != nil {
 			t.Fatalf("count validated unused settings %s: %v", tt.cfg, err)
 		}
+	}
+}
+
+func TestNativeHistoryRunsForGenerationAndCount(t *testing.T) {
+	const body = `{
+		"systemInstruction":{"parts":[{"text":"system"}]},
+		"contents":[
+			{"parts":[{"text":"one"}]},
+			{"role":"model","parts":[{"text":""}]},
+			{"role":"user","parts":[{"text":""},{"text":"two"}]},
+			{"parts":[{"text":"three"}]},
+			{"role":"model","parts":[{"text":"look up"}]},
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{},"id":"a"}}]},
+			{"parts":[{"functionResponse":{"name":"lookup","response":{"ok":true},"id":"a"}}]},
+			{"parts":[{"text":"continue"}]},
+			{"role":"model","parts":[{"text":"start "}]},
+			{"role":"model","parts":[{"text":"here"}]}
+		]}`
+	for _, model := range []string{"gemini-3.1-pro-preview", "gemini-2.5-flash"} {
+		t.Run(model, func(t *testing.T) {
+			req, err := ParseGeminiRequest(model, []byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := wire.CompactJSON(req)
+			generated, _, _, err := BuildWireRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			countReq, err := ParseGeminiCountRequest(model, []byte(`{"generateContentRequest":`+body+`}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeCount := wire.CompactJSON(countReq)
+			counted, err := countContents(model, countReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(counted, append([]*wire.Content{generated.SystemInstruction}, generated.Contents...)) {
+				t.Fatal("counted turns differ from the system instruction and generation history")
+			}
+			if before != wire.CompactJSON(req) || beforeCount != wire.CompactJSON(countReq) {
+				t.Fatal("conversion changed the input history")
+			}
+			txt := func(text string) *wire.Part { return &wire.Part{Text: &text} }
+			want := []*wire.Content{
+				{Role: "user", Parts: []*wire.Part{txt("system")}},
+				{Role: "user", Parts: []*wire.Part{txt("one"), txt(""), txt("two"), txt("three")}},
+				{Role: "model", Parts: []*wire.Part{txt("look up"), {FunctionCall: []any{"lookup", map[string]any{}, "a"}}}},
+				{Role: "user", Parts: []*wire.Part{{FunctionResponse: []any{"lookup", map[string]any{"ok": true}, "a"}}, txt("continue")}},
+			}
+			if model == "gemini-3.1-pro-preview" {
+				want = append(want, &wire.Content{Role: "model", Parts: []*wire.Part{txt("start "), txt("here")}})
+			} else {
+				want[0].Parts = append(want[0].Parts, txt("\n"+continuationPrompt+"\nstart here"))
+			}
+			if !reflect.DeepEqual(counted, want) {
+				t.Fatalf("history order or boundaries changed: %s", wire.CompactJSON(counted))
+			}
+		})
 	}
 }
