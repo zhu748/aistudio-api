@@ -45,7 +45,7 @@ func TestActiveSummaryMatchesLiveDetail(t *testing.T) {
 	s, _ := newTestServer(t, "dashboard")
 	for i := range 3 {
 		r := history.Record{RequestID: fmt.Sprintf("req_%d", i), StartedAt: float64(1 + i), Model: "initial",
-			Stage: "received", Result: "running", KeyID: "key", IsStream: i == 1, ElapsedMs: 12,
+			Stage: "received", Result: "running", KeyID: "key", IsStream: i == 1, ElapsedMs: new(12.0),
 			Attempts: []history.Attempt{{}}, Usage: map[string]any{"total_tokens": 17}}
 		s.History.Begin(r)
 		if i == 0 {

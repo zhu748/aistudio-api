@@ -4,7 +4,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { routeLocationKey, routerKey } from 'vue-router'
+import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
 import { setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
@@ -32,11 +32,11 @@ let stop: (() => void) | undefined
 afterEach(() => { stop?.(); stop = undefined; mock.restore() })
 
 function staged<T>() {
-  const calls: { signal?: AbortSignal; reply: (value: T) => void; fail: (error: Error) => void }[] = []
+  const calls: { signal?: AbortSignal; reply: (value: T | { detail: string }, status?: number) => void; fail: (error: Error) => void }[] = []
   return {
     calls,
     read: (signal?: AbortSignal) => new Promise<Response>((resolve, fail) => {
-      calls.push({ signal, fail, reply: value => resolve(Response.json(value)) })
+      calls.push({ signal, fail, reply: (value, status = 200) => resolve(Response.json(value, { status })) })
       signal?.addEventListener('abort', () => fail(signal.reason), { once: true })
     }),
   }
@@ -46,22 +46,26 @@ const empty = { items: [], total: 0 }
 const page = (number: number, total: number) => ({ ...empty, total, page: number, page_size: 50 })
 const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
-function setup(query: Record<string, string> = {}, pinia = createPinia()) {
+function setup(query: LocationQuery = {}, pinia = createPinia()) {
   const history = staged<Page<RequestSummary>>()
   const active = staged<{ items: RequestSummary[]; total: number }>()
   const options = staged<Awaited<ReturnType<typeof operationsApi.options>>>()
   const deletions = staged<{ removed: number }>()
+  const historyParams: URLSearchParams[] = []
   spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = new URL(String(input), 'http://localhost')
     const signal = init?.signal ?? undefined
     switch (url.pathname) {
-      case '/api/requests': return init?.method === 'DELETE' ? deletions.read(signal) : history.read(signal)
+      case '/api/requests':
+        if (init?.method === 'DELETE') return deletions.read(signal)
+        historyParams.push(url.searchParams)
+        return history.read(signal)
       case '/api/requests/active': return active.read(signal)
       case '/api/requests/options': return options.read(signal)
       default: throw new Error(`unexpected fetch ${url}`)
     }
   })
-  const route = reactive({ query, get fullPath() { return new URLSearchParams(this.query).toString() } })
+  const route = reactive({ query, get fullPath() { return stringifyQuery(this.query) } })
   const router = { replace: async ({ query }: { query: typeof route.query }) => { route.query = query } }
   let state!: ReturnType<typeof View.setup>
   const app = renderer.createApp({ setup() {
@@ -72,7 +76,7 @@ function setup(query: Record<string, string> = {}, pinia = createPinia()) {
   app.provide(routerKey, router as never)
   app.mount({})
   stop = () => app.unmount()
-  return { deletions: deletions.calls, history: history.calls, active: active.calls, options: options.calls, queries: () => route.query,
+  return { deletions: deletions.calls, history: history.calls, historyParams, active: active.calls, options: options.calls, queries: () => route.query,
     state, navigate: async (query: typeof route.query) => { await router.replace({ query }); await nextTick() } }
 }
 
@@ -375,4 +379,85 @@ test('slow requests use the same decimal threshold for the checkbox and active r
   expect(ui.state.filters.value.min_elapsed_ms).toBe('')
   await ui.navigate({ min_elapsed_ms: '0' })
   expect(ui.state.visibleActive.value).toEqual(items)
+})
+
+const activeAttempts = [0, 1, 2, 3].map(attempt_count =>
+  ({ request_id: String(attempt_count), attempt_count } as RequestSummary))
+
+test('truthy retry deep links filter active rows and survive an unrelated query unchanged', async () => {
+  const ui = setup({ retried: 'True' })
+  ui.active[0].reply({ items: activeAttempts, total: activeAttempts.length })
+  await flush()
+  for (const raw of ['True', '1', 'ON', 'yEs', 'T', 'Y', 'true']) {
+    await ui.navigate({ retried: raw })
+    expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2))
+    expect(ui.state.retryOnly.value).toBe(true)
+    expect(ui.historyParams.at(-1)?.get('retried')).toBe(raw)
+    ui.state.filters.value.search = 'fixture'
+    await ui.state.apply()
+    expect(ui.queries()).toEqual({ retried: raw, search: 'fixture' })
+  }
+})
+
+test('retry false aliases leave all attempts visible and follow the last repeated query value', async () => {
+  const ui = setup({ retried: ['true', 'No'] })
+  ui.active[0].reply({ items: activeAttempts, total: activeAttempts.length })
+  await flush()
+  for (const raw of ['0', 'fAlSe', 'No', 'OFF', 'n', 'F']) {
+    await ui.navigate({ retried: ['true', raw] })
+    expect(ui.state.visibleActive.value).toEqual(activeAttempts)
+    expect(ui.historyParams.at(-1)?.getAll('retried')).toEqual([raw])
+    expect(ui.state.retryOnly.value).toBe(false)
+  }
+  await ui.navigate({ retried: ['bogus', 'T'] })
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2))
+  expect(ui.state.retryOnly.value).toBe(true)
+  expect(ui.historyParams.at(-1)?.getAll('retried')).toEqual(['T'])
+})
+
+test('retry checkbox changes stay in the draft until submitted and use a canonical value when rechecked', async () => {
+  const ui = setup({ retried: 'yes' })
+  ui.active[0].reply({ items: activeAttempts, total: activeAttempts.length })
+  await flush()
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2))
+  ui.state.retryOnly.value = false
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2))
+  expect(ui.queries()).toEqual({ retried: 'yes' })
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({})
+  expect(ui.historyParams.at(-1)?.has('retried')).toBe(false)
+  expect(ui.history[0].signal?.aborted).toBe(true)
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts)
+  ui.state.retryOnly.value = true
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts)
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({ retried: 'true' })
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2))
+})
+
+test('invalid retry deep links are neither normalized nor silently turned into a broader query', async () => {
+  const ui = setup({ retried: 'bogus' })
+  ui.active[0].reply({ items: activeAttempts, total: activeAttempts.length })
+  await flush()
+  for (const raw of ['bogus', ' yes ', '', null, ['true', null]] as LocationQuery['retried'][]) {
+    const invalid = Array.isArray(raw) ? raw[raw.length - 1] : raw
+    await ui.navigate({ retried: raw })
+    expect(ui.historyParams.at(-1)?.getAll('retried')).toEqual([invalid ?? ''])
+    expect(ui.state.visibleActive.value).toEqual([])
+    expect(ui.state.retryOnly.value).toBe(false)
+    ui.state.filters.value.search = 'fixture'
+    await ui.state.apply()
+    expect(ui.historyParams.at(-1)?.getAll('retried')).toEqual([invalid ?? ''])
+    ui.history.at(-1)?.reply({ detail: 'expected a boolean' }, 400)
+    await flush()
+    expect(ui.state.error.value).toContain('expected a boolean')
+  }
+  await ui.state.reset()
+  expect(ui.queries()).toEqual({})
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts)
+  await ui.navigate({ retried: 'bogus', search: '2' })
+  ui.state.retryOnly.value = true
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({ retried: 'true', search: '2' })
+  expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2, 3))
 })

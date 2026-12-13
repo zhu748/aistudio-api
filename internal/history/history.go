@@ -61,7 +61,7 @@ type Record struct {
 	Stage               string          `json:"stage,omitempty"`
 	StatusCode          int             `json:"status_code"`
 	Protocol            string          `json:"protocol"`
-	ElapsedMs           float64         `json:"elapsed_ms"`
+	ElapsedMs           *float64        `json:"elapsed_ms"`
 	Payload             json.RawMessage `json:"payload,omitempty"`
 	ClientBody          string          `json:"client_body,omitempty"`
 	ClientHeaders       [][2]string     `json:"client_headers,omitempty"`
@@ -122,10 +122,9 @@ func summaryText(value string) *string {
 }
 
 func (r Record) Summary() RequestSummary {
-	var elapsed *float64
-	if r.Result != "running" || r.ElapsedMs != 0 {
-		ms := r.ElapsedMs
-		elapsed = &ms
+	elapsed := r.ElapsedMs
+	if r.Result == "running" && elapsed != nil && *elapsed == 0 {
+		elapsed = nil
 	}
 	total, _ := requestctx.UsageTotal(r.Usage)
 	return RequestSummary{
@@ -783,11 +782,39 @@ func (f QueryFilters) conditions() (string, []any) {
 	return " WHERE " + strings.Join(clauses, " AND "), params
 }
 
+// A journal can contain optional timings of the wrong type. Skip only those
+// values, without decoding a legacy array/object into an interface tree or
+// turning an unknown sample into a measured zero. JSON already validated raw.
+type storedMillis struct{ value *float64 }
+
+func (m *storedMillis) UnmarshalJSON(raw []byte) error {
+	m.value = nil
+	if raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9' {
+		if n, err := strconv.ParseFloat(string(raw), 64); err == nil {
+			m.value = &n
+		}
+	}
+	return nil
+}
+
 func decodeRecord(payload []byte) (Record, bool) {
-	var record Record
-	if json.Unmarshal(payload, &record) != nil {
+	// Shadow just the top-level timings on read. Keep the rest of Record
+	// strict, and leave the persisted document and raw export alone.
+	var row struct {
+		Record
+		ElapsedMs      storedMillis `json:"elapsed_ms"`
+		FirstByteMs    storedMillis `json:"first_byte_ms"`
+		FirstThoughtMs storedMillis `json:"first_thought_ms"`
+		FirstContentMs storedMillis `json:"first_content_ms"`
+		GenerationMs   storedMillis `json:"generation_ms"`
+	}
+	if json.Unmarshal(payload, &row) != nil {
 		return Record{}, false
 	}
+	record := row.Record
+	record.ElapsedMs, record.FirstByteMs = row.ElapsedMs.value, row.FirstByteMs.value
+	record.FirstThoughtMs, record.FirstContentMs = row.FirstThoughtMs.value, row.FirstContentMs.value
+	record.GenerationMs = row.GenerationMs.value
 	if record.Attempts == nil {
 		record.Attempts = []Attempt{}
 	}
@@ -841,20 +868,12 @@ type summaryData struct {
 	Stage          string         `json:"stage"`
 	DeliveryState  string         `json:"delivery_state"`
 	IsStream       float64        `json:"is_stream"`
-	ElapsedMs      any            `json:"elapsed_ms"`
-	FirstByteMs    any            `json:"first_byte_ms"`
+	ElapsedMs      storedMillis   `json:"elapsed_ms"`
+	FirstByteMs    storedMillis   `json:"first_byte_ms"`
 	AttemptCount   int            `json:"attempt_count"`
 	Prompt         summaryCounter `json:"prompt_tokens"`
 	Completion     summaryCounter `json:"completion_tokens"`
 	Total          summaryCounter `json:"total_tokens"`
-}
-
-func summaryMillis(value any) *float64 {
-	// An absent or non-numeric legacy sample isn't a zero-duration event.
-	if ms, ok := value.(float64); ok {
-		return &ms
-	}
-	return nil
 }
 
 // Avoid rounding SQLite integers through float64. Keep null distinct from
@@ -905,8 +924,8 @@ func (s *Store) QuerySummaryPage(ctx context.Context, page, pageSize int, filter
 		row.Stage = summaryText(data.Stage)
 		row.DeliveryState = summaryText(data.DeliveryState)
 		row.IsStream = data.IsStream == 1
-		row.ElapsedMs = summaryMillis(data.ElapsedMs)
-		row.FirstByteMs = summaryMillis(data.FirstByteMs)
+		row.ElapsedMs = data.ElapsedMs.value
+		row.FirstByteMs = data.FirstByteMs.value
 		row.AttemptCount = data.AttemptCount
 		row.TotalTokens, _ = requestctx.UsageTotal(map[string]any{
 			"total_tokens":      data.Total.value,

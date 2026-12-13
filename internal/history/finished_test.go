@@ -24,7 +24,7 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 	record := Record{
 		RequestID: "previous", StartedAt: now, Model: "models/gemini", AccountID: "__unknown__",
 		Result: "success", StatusCode: 200, Protocol: "openai", IsStream: true, ClientBody: body,
-		AccountName: "Legacy account", ElapsedMs: 200, Attempts: []Attempt{{StatusCode: 429}, {StatusCode: 200}},
+		AccountName: "Legacy account", ElapsedMs: new(200.0), Attempts: []Attempt{{StatusCode: 429}, {StatusCode: 200}},
 		Usage: map[string]any{"total_tokens": 25},
 	}
 	if _, err := legacy.Exec("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

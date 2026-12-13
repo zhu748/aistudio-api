@@ -17,7 +17,7 @@ func TestHistoryManagementContractFromPython(t *testing.T) {
 	h := srv.Handler()
 	now := float64(time.Now().Unix())
 	srv.History.Begin(history.Record{RequestID: "req_live", Result: "running", Path: "/example", Method: "POST", StartedAt: now, Events: []history.Event{{Stage: "received"}}})
-	for _, row := range []history.Record{{RequestID: "req_short", Result: "success", ElapsedMs: 10, StartedAt: now}, {RequestID: "req_long", Result: "success", ElapsedMs: 10.75, StartedAt: now, Attempts: []history.Attempt{{}, {}}}} {
+	for _, row := range []history.Record{{RequestID: "req_short", Result: "success", ElapsedMs: new(10.0), StartedAt: now}, {RequestID: "req_long", Result: "success", ElapsedMs: new(10.75), StartedAt: now, Attempts: []history.Attempt{{}, {}}}} {
 		srv.History.Finish(row)
 	}
 	get := func(path string) (map[string]any, http.Header, int) {

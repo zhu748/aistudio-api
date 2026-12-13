@@ -25,7 +25,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 	}
 	defer tx.Rollback()
 	raw := store.payload(Record{
-		Model: "gemini", Protocol: "openai", ElapsedMs: 200,
+		Model: "gemini", Protocol: "openai", ElapsedMs: new(200.0),
 		AccountName: "fixture account", Attempts: []Attempt{{StatusCode: 200}},
 		Usage: map[string]any{"total_tokens": 25}, ClientBody: strings.Repeat("x", 32<<10),
 	})

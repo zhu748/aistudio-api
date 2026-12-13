@@ -66,8 +66,8 @@ func applyRequestProgress(rec *history.Record, snap requestctx.TrackerSnapshot) 
 }
 
 func (s *Server) liveObservation(rec *history.Record, nowMs int64) requestObservation {
-	if rec.ElapsedMs == 0 && rec.StartedAt > 0 {
-		rec.ElapsedMs = float64(max(0, nowMs-int64(rec.StartedAt*1000)))
+	if (rec.ElapsedMs == nil || *rec.ElapsedMs == 0) && rec.StartedAt > 0 {
+		rec.ElapsedMs = new(float64(max(0, nowMs-int64(rec.StartedAt*1000))))
 	}
 	s.mu.Lock()
 	observation := s.activeTrackers[rec.RequestID]

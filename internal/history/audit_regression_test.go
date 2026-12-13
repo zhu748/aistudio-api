@@ -49,7 +49,7 @@ func TestDashboardMetricsConcurrentAccessNoMapRace(t *testing.T) {
 		AccountID:  "acc-1",
 		StatusCode: 200,
 		Result:     "success",
-		ElapsedMs:  120,
+		ElapsedMs:  new(120.0),
 		Usage:      map[string]any{"totalTokenCount": 42},
 	})
 

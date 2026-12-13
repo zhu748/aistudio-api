@@ -79,7 +79,7 @@ func TestWholeWindowGroupsKeepIndependentFields(t *testing.T) {
 	}
 	s.Finish(Record{
 		RequestID: "done", StartedAt: now, Model: "model", AccountID: "a", KeyID: "k",
-		Result: "success", ElapsedMs: 12, FinishReason: "stop",
+		Result: "success", ElapsedMs: new(12.0), FinishReason: "stop",
 	})
 	m, err := s.Metrics(now-1, now, "", "")
 	if err != nil {
@@ -128,5 +128,17 @@ func BenchmarkMetricsSingleCohort(b *testing.B) {
 		if err != nil || m["totals"].(map[string]any)["requests"] != n {
 			b.Fatalf("report: %v", err)
 		}
+	}
+}
+
+// Both old samples are finite even though the span between them overflows.
+func TestMetricInterpolationKeepsFiniteExtremesEncodable(t *testing.T) {
+	samples := []float64{-1e308, 1e308}
+	if p50 := sortedPercentile(samples, 0.5); p50 != 0.0 {
+		t.Errorf("p50 = %v, want 0", p50)
+	}
+	p95 := sortedPercentile(samples, 0.95).(float64)
+	if !(p95 > 8.999e307 && p95 < 9.001e307) {
+		t.Errorf("p95 = %v, want about 9e307", p95)
 	}
 }

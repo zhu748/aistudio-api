@@ -553,7 +553,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 						IsStream:            isStream,
 						Result:              result,
 						StatusCode:          statusCode,
-						ElapsedMs:           float64(time.Since(start).Microseconds()) / 1000,
+						ElapsedMs:           new(float64(time.Since(start).Microseconds()) / 1000),
 						Payload:             storedRaw,
 						ClientBody:          clientBody,
 						ClientHeaders:       clientHeaders,
@@ -564,7 +564,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					applyRequestProgress(&rec, snap)
 					rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
 					if rec.FirstContentMs != nil {
-						ms := max(0, float64(rec.ElapsedMs)-*rec.FirstContentMs)
+						ms := max(0, *rec.ElapsedMs-*rec.FirstContentMs)
 						rec.GenerationMs = &ms
 					}
 					if resumeW == nil && recorder.deliveryErr != nil {

@@ -79,22 +79,27 @@ type metricsSample struct {
 	hasElapsed, hasFirstByte      bool
 }
 
-func number(v any) float64 {
+func metricNumber(v any) (float64, bool) {
 	switch x := v.(type) {
 	case float64:
 		if !math.IsInf(x, 0) && !math.IsNaN(x) {
-			return x
+			return x, true
 		}
 	case int:
-		return float64(x)
+		return float64(x), true
 	case int64:
-		return float64(x)
+		return float64(x), true
 	case json.Number:
 		if f, err := x.Float64(); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
-			return f
+			return f, true
 		}
 	}
-	return 0
+	return 0, false
+}
+
+func number(v any) float64 {
+	n, _ := metricNumber(v)
+	return n
 }
 
 // roundMetric rounds the underlying float to two decimal places, as Python
@@ -113,8 +118,15 @@ func sortedPercentile(values []float64, fraction float64) any {
 	index := float64(len(values)-1) * fraction
 	lower := int(math.Floor(index))
 	upper := int(math.Ceil(index))
-	value := values[lower] + (values[upper]-values[lower])*(index-float64(lower))
-	return roundMetric(value)
+	lo, hi := values[lower], values[upper]
+	weight := index - float64(lower)
+	span := hi - lo
+	if math.IsInf(span, 0) {
+		// Opposite-sign legacy samples can be finite while their difference
+		// isn't. Avoid producing an unencodable infinity in the whole report.
+		return roundMetric(lo*(1-weight) + hi*weight)
+	}
+	return roundMetric(lo + span*weight)
 }
 
 // The model/account pairs partition each model, each account and the total.
@@ -175,9 +187,10 @@ func (row metricsRow) sample() metricsSample {
 		result: row.result, finish: finish, startedAt: row.startedAt,
 		attempts: int(number(row.attempts)), prompt: int(prompt), completion: int(completion),
 		total: int(number(row.total)), reasoning: int(number(row.reasoning)), cached: int(number(row.cached)),
-		elapsed: number(row.elapsed), firstByte: number(row.firstByte),
-		hasElapsed: row.elapsed != nil, hasFirstByte: row.firstByte != nil,
 	}
+	// Invalid legacy samples still count as requests, not zero-ms events.
+	sample.elapsed, sample.hasElapsed = metricNumber(row.elapsed)
+	sample.firstByte, sample.hasFirstByte = metricNumber(row.firstByte)
 	if sample.result == "" {
 		sample.result = "error"
 	}

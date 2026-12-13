@@ -32,7 +32,7 @@ func TestPythonJournalSurvivesUpgrade(t *testing.T) {
 	s := New(path, true, 7, 100)
 	defer s.Close()
 	rec, found, err := s.GetContext(t.Context(), "req_legacy")
-	if err != nil || !found || float64(rec.ElapsedMs) != 102.93 || len(rec.Attempts) != 1 || float64(rec.Attempts[0].ElapsedMs) != 10.72 || len(rec.Events) != 1 || float64(rec.Events[0].ElapsedMs) != 102.88 {
+	if err != nil || !found || rec.ElapsedMs == nil || *rec.ElapsedMs != 102.93 || len(rec.Attempts) != 1 || float64(rec.Attempts[0].ElapsedMs) != 10.72 || len(rec.Events) != 1 || float64(rec.Events[0].ElapsedMs) != 102.88 {
 		t.Fatalf("Python detail not preserved: %+v, %v, %v", rec, found, err)
 	}
 	items, total, err := s.QueryPage(t.Context(), 1, 50, QueryFilters{Result: "success"})

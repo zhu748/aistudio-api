@@ -151,3 +151,97 @@ func TestSummaryProjectionPreservesOptionalFieldsAndIntegerCounts(t *testing.T) 
 		}
 	}
 }
+
+func TestArchivedDurationsAreOptionalNotCoerced(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
+	t.Cleanup(s.Close)
+	now := time.Now().Unix()
+	values := []string{`"30000"`, `"unknown"`, `{"v":4}`, `[7]`, `true`, `false`, `1e999`, `null`, `0`, `102.93`}
+	for i, value := range values {
+		id := fmt.Sprintf("req_%d", i)
+		doc := fmt.Sprintf(`{"request_id":%q,"elapsed_ms":%s,"first_byte_ms":%[2]s,"first_content_ms":%[2]s,"first_thought_ms":%[2]s,"generation_ms":%[2]s,
+			"client_headers":[["Authorization","old-private"]],"payload":{"elapsed_ms":"original","id":9007199254740993},
+			"attempts":[{"elapsed_ms":8.5}],"events":[{"stage":"finished","elapsed_ms":9}],"model":"示例"}`, id, value)
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, 'm', '', '', 'success', 200, ?)", id, now-int64(i), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, total, err := s.QueryPage(t.Context(), 1, 50, QueryFilters{})
+	if err != nil || total != len(values) || len(items) != total {
+		t.Fatalf("details: %d/%d, err=%v", len(items), total, err)
+	}
+	for i, entry := range items {
+		id := fmt.Sprintf("req_%d", i)
+		one, found, err := s.GetContext(t.Context(), id)
+		if err != nil || !found {
+			t.Fatalf("read %s: found=%v err=%v", id, found, err)
+		}
+		for _, item := range []Record{entry, one} {
+			if item.RequestID != id || item.Model != "示例" || len(item.ClientHeaders) != 1 || item.ClientHeaders[0][1] != "[REDACTED]" ||
+				string(item.Payload) != `{"elapsed_ms":"original","id":9007199254740993}` || len(item.Attempts) != 1 || item.Attempts[0].ElapsedMs != 8.5 ||
+				len(item.Events) != 1 || item.Events[0].Stage != "finished" || item.Events[0].ElapsedMs != 9 {
+				t.Fatalf("%s: lost metadata or capture", id)
+			}
+			check := func(key string, n *float64) {
+				t.Helper()
+				switch values[i] {
+				case "0", "102.93":
+					if n == nil || fmt.Sprint(*n) != values[i] {
+						t.Errorf("%s: %s lost %s", id, key, values[i])
+					}
+				default:
+					if n != nil {
+						t.Errorf("%s: %s became %g", id, key, *n)
+					}
+				}
+			}
+			check("elapsed", item.Summary().ElapsedMs)
+			check("byte", item.FirstByteMs)
+			check("thought", item.FirstThoughtMs)
+			check("content", item.FirstContentMs)
+			check("generation", item.GenerationMs)
+		}
+	}
+}
+
+func TestArchivedDurationsDoNotMaskOtherErrors(t *testing.T) {
+	for _, doc := range []string{
+		`{"elapsed_ms":"bad","status_code":"200"}`,
+		`{"client_headers":42,"first_byte_ms":false}`,
+		`{"elapsed_ms":1.5,"generation_ms":[}`,
+	} {
+		if _, ok := decodeRecord([]byte(doc)); ok {
+			t.Errorf("accepted %s", doc)
+		}
+	}
+}
+
+func TestUnknownDurationsDoNotLowerPercentiles(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
+	t.Cleanup(s.Close)
+	now := time.Now().Unix()
+	values := []string{`"1000"`, `[]`, `{}`, `1e999`, `null`, `0`, `100`}
+	for i, v := range values {
+		doc := fmt.Sprintf(`{"elapsed_ms":%s,"first_byte_ms":%[1]s}`, v)
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, 'm', '', '', 'success', 200, ?)", fmt.Sprint(i), now-int64(i), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, n, err := s.QuerySummaryPage(t.Context(), 1, 50, QueryFilters{})
+	if err != nil || n != len(values) || len(rows) != n {
+		t.Fatalf("summary rows: %d/%d %v", len(rows), n, err)
+	}
+	for i, row := range rows[:5] {
+		if row.ElapsedMs != nil || row.FirstByteMs != nil {
+			t.Errorf("sample %s should be unknown", values[i])
+		}
+	}
+	stats, err := s.Metrics(float64(now-10), float64(now), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	totals := stats["totals"].(map[string]any)
+	if totals["requests"] != len(values) || totals["latency_p50_ms"] != 50.0 || totals["first_byte_p95_ms"] != 95.0 {
+		t.Fatalf("wrong counts or percentiles: %v", totals)
+	}
+}

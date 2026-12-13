@@ -165,7 +165,7 @@ func BenchmarkRequestSummaryPage(b *testing.B) {
 				row := history.Record{
 					RequestID: fmt.Sprintf("req_%032d", i), StartedAt: now - float64(i),
 					Result: "error", StatusCode: 400, Protocol: "openai",
-					Stage: "finished", ElapsedMs: 88.25, KeyID: "client",
+					Stage: "finished", ElapsedMs: new(88.25), KeyID: "client",
 				}
 				if kind != "unassigned" {
 					row.AccountID, row.AccountName, row.Model = "fixture", email, "fixture"

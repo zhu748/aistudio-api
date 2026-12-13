@@ -19,7 +19,7 @@ func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
 	history := Record{
 		RequestID: "r1", StartedAt: now, Result: "success", Protocol: "openai",
 		Model: "gemini", RequestedModel: "fixture-model", AccountName: "Fixture account",
-		StatusCode: 200, FirstByteMs: &firstByte, IsStream: true, ElapsedMs: 51,
+		StatusCode: 200, FirstByteMs: &firstByte, IsStream: true, ElapsedMs: new(51.0),
 		Usage: map[string]any{"total_tokens": 12}, Attempts: []Attempt{{StatusCode: 429}, {StatusCode: 200}},
 		ClientBody: strings.Repeat("large payload ", 10000),
 	}
@@ -50,8 +50,8 @@ func TestSQLiteHistoryRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.sqlite3")
 	s := New(path, true, 7, 1000)
 	defer s.Close()
-	s.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()) - 100, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "success", StatusCode: 200, Protocol: "gemini", ElapsedMs: 120})
-	s.Finish(Record{RequestID: "r2", StartedAt: float64(time.Now().Unix()) - 50, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "error", StatusCode: 500, Protocol: "openai", ElapsedMs: 900})
+	s.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()) - 100, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "success", StatusCode: 200, Protocol: "gemini", ElapsedMs: new(120.0)})
+	s.Finish(Record{RequestID: "r2", StartedAt: float64(time.Now().Unix()) - 50, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "error", StatusCode: 500, Protocol: "openai", ElapsedMs: new(900.0)})
 
 	items, total := s.Query(1, 10, "", "", "", "", "", "", nil, 0)
 	if total != 2 || len(items) != 2 {
@@ -104,7 +104,7 @@ func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
 		store.Finish(Record{
 			RequestID: name, StartedAt: now + []float64{-2, -3, -1}[i],
 			AccountID: "fixture", AccountName: name, Result: "success",
-			Model: "fixture-model", ElapsedMs: 10,
+			Model: "fixture-model", ElapsedMs: new(10.0),
 		})
 	}
 	metrics, err := store.Metrics(now-10, now, "", "fixture")

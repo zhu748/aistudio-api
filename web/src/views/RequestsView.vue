@@ -51,10 +51,23 @@ const filters = ref({
   protocol: '',
   since: '',
   until: '',
-  retried: '',
+  retried: undefined as string | undefined,
   min_elapsed_ms: '',
 })
 // Display equivalent deep links as checked without rewriting them on unrelated edits.
+const retryOnly = computed({
+  get: () => historyBoolean(filters.value.retried) === true,
+  set: (enabled: boolean) => { filters.value.retried = enabled ? 'true' : undefined },
+})
+// Match parameterBool in the gateway: no trimming, and invalid is not false.
+function historyBoolean(raw?: string): boolean | null {
+  switch (raw?.toLowerCase()) {
+    case '1': case 'true': case 'yes': case 'on': case 'y': case 't': return true
+    case undefined:
+    case '0': case 'false': case 'no': case 'off': case 'n': case 'f': return false
+    default: return null
+  }
+}
 const slowThreshold = 30_000
 const slowOnly = computed({
   get: () => historyNumber(filters.value.min_elapsed_ms) === slowThreshold,
@@ -65,7 +78,13 @@ const appliedFilters = computed(() => {
   const result: Record<string, string> = {}
   for (const key of filterKeys) {
     const value = route.query[key]
-    if (typeof value === 'string' && value) result[key] = value
+    if (key === 'retried') {
+      // The gateway uses the last value, and a bare parameter is invalid (not missing).
+      const last = Array.isArray(value) ? value[value.length - 1] : value
+      if (last !== undefined) result[key] = last ?? ''
+    } else if (typeof value === 'string' && value) {
+      result[key] = value
+    }
   }
   return result
 })
@@ -193,6 +212,11 @@ async function readHistory(feedback?: AbortSignal) {
 async function apply() {
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
+    if (key === 'retried') {
+      const raw = filters.value.retried
+      if (raw !== undefined) query[key] = raw
+      continue
+    }
     const draft = filters.value[key].trim()
     const value = key === 'since' || key === 'until' ? historyTimeBound(draft, route.query[key], shownMinutes[key]) : draft
     if (value === null) {
@@ -212,7 +236,10 @@ async function apply() {
   if (route.fullPath === previous) await load()
 }
 async function reset() {
-  for (const key of filterKeys) filters.value[key] = ''
+  for (const key of filterKeys) {
+    if (key !== 'retried') filters.value[key] = ''
+  }
+  retryOnly.value = false
   const previous = route.fullPath
   await router.replace({ path: '/requests', query: {} })
   if (route.fullPath === previous) await load()
@@ -268,6 +295,7 @@ watch(() => systemStore.historyGeneration, () => {
 })
 const activeMinElapsed = computed(() => historyNumber(appliedFilters.value.min_elapsed_ms) || 0)
 const activeWindow = computed(() => historyWindow(appliedFilters.value))
+const activeRetried = computed(() => historyBoolean(appliedFilters.value.retried))
 const visibleActive = computed(() =>
   active.value.filter((row) => {
     if (route.query.result) return false
@@ -288,7 +316,7 @@ const visibleActive = computed(() =>
     ) return false
     if (route.query.protocol && row.protocol !== route.query.protocol) return false
     if (row.started_at < activeWindow.value.since || row.started_at > activeWindow.value.until) return false
-    if (route.query.retried === 'true' && row.attempt_count < 2) return false
+    if (activeRetried.value === null || (activeRetried.value && row.attempt_count < 2)) return false
     if (activeMinElapsed.value > 0 && (row.elapsed_ms ?? 0) < activeMinElapsed.value) return false
     return (
       !route.query.search ||
@@ -303,7 +331,8 @@ watch(
   ([scope], [previousScope]) => {
     if (scope !== previousScope) {
       for (const key of filterKeys) {
-        if (key !== 'since' && key !== 'until') filters.value[key] = appliedFilters.value[key] ?? ''
+        if (key === 'retried') filters.value[key] = appliedFilters.value[key]
+        else if (key !== 'since' && key !== 'until') filters.value[key] = appliedFilters.value[key] ?? ''
       }
       syncTimeFields(true)
       if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
@@ -570,10 +599,8 @@ usePageRefresh(refresh)
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
         <div class="flex flex-wrap gap-4 items-center text-xs text-slate-600">
           <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"><input
-            v-model="filters.retried"
+            v-model="retryOnly"
             type="checkbox"
-            true-value="true"
-            false-value=""
             class="accent-brand-600"
           >有重试</label><label class="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"><input
             v-model="slowOnly"

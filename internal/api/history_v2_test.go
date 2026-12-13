@@ -324,10 +324,10 @@ func TestRequestStatsPercentilesAcrossModelsAndAccounts(t *testing.T) {
 	s, _ := newTestServer(t, "admin-fixture")
 	now := float64(time.Now().Unix()) - 1
 	for _, row := range []history.Record{
-		{RequestID: "r1", Model: "models/x", AccountID: "a", ElapsedMs: 10, FirstByteMs: new(1.0)},
-		{RequestID: "r2", Model: "x", AccountID: "a", ElapsedMs: 20},
-		{RequestID: "r3", Model: "x", AccountID: "b", ElapsedMs: 110, FirstByteMs: new(11.0)},
-		{RequestID: "r4", Model: "y", AccountID: "a", ElapsedMs: 80, FirstByteMs: new(8.0)},
+		{RequestID: "r1", Model: "models/x", AccountID: "a", ElapsedMs: new(10.0), FirstByteMs: new(1.0)},
+		{RequestID: "r2", Model: "x", AccountID: "a", ElapsedMs: new(20.0)},
+		{RequestID: "r3", Model: "x", AccountID: "b", ElapsedMs: new(110.0), FirstByteMs: new(11.0)},
+		{RequestID: "r4", Model: "y", AccountID: "a", ElapsedMs: new(80.0), FirstByteMs: new(8.0)},
 	} {
 		row.StartedAt, row.Result = now, "success"
 		s.History.Finish(row)

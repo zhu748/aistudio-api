@@ -22,7 +22,7 @@ func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
 		Protocol:   "openai",
 		Result:     "error",
 		StatusCode: 413,
-		ElapsedMs:  50,
+		ElapsedMs:  new(50.0),
 		Error:      "Request body exceeds configured limit",
 		Attempts:   []Attempt{},
 	}
