@@ -213,10 +213,10 @@ export const operationsApi = {
   metrics(params: URLSearchParams, signal?: AbortSignal) {
     return request<RequestMetricsResponse>(`/api/requests/stats?${params}`, { signal })
   },
-  active() {
-    return request<{ items: RequestSummary[]; total: number }>('/api/requests/active?summary=true')
+  active(signal?: AbortSignal) {
+    return request<{ items: RequestSummary[]; total: number }>('/api/requests/active?summary=true', { signal })
   },
-  options() {
+  options(signal?: AbortSignal) {
     return request<{
       models: string[]
       keys: string[]
@@ -224,10 +224,10 @@ export const operationsApi = {
       accounts: { id: string; name: string }[]
       history_days: number
       enabled: boolean
-    }>('/api/requests/options')
+    }>('/api/requests/options', { signal })
   },
-  detail(id: string) {
-    return request<RequestRecord>(`/api/requests/${encodeURIComponent(id)}`)
+  detail(id: string, signal?: AbortSignal) {
+    return request<RequestRecord>(`/api/requests/${encodeURIComponent(id)}`, { signal })
   },
   payload(id: string) {
     return request<RequestPayload>(

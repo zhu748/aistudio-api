@@ -225,7 +225,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	defer ping.Stop()
 	for {
 		select {
-		case <-s.closing:
+		case <-s.lifetime.Done():
 			return
 		case <-r.Context().Done():
 			return

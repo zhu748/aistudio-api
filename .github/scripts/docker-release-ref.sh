@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run inside the publication concurrency group, before building/pushing.
+# Run inside the publication concurrency group, before staging bytes and again before assigning tags.
 set -euo pipefail
 export LC_ALL=C
 

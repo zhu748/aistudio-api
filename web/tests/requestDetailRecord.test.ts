@@ -9,13 +9,14 @@ function fixture() {
   const scope = effectScope()
   const pending: {
     id: string
+    signal: AbortSignal
     ok: (result: string) => void
     fail: (err: Error) => void
   }[] = []
-  const detail = scope.run(() => useRequestDetailRecord(() => id.value, (id) =>
+  const detail = scope.run(() => useRequestDetailRecord(() => id.value, (id, signal) =>
     new Promise<RequestRecord>((resolve, fail) => {
       pending.push({
-        id, fail,
+        id, signal, fail,
         ok: (result) => resolve({
           request_id: id, result, started_at: 1, method: 'POST', path: '/test',
           model: '', account_id: '', key_id: '', proxy: '', signer: '', error: '',
@@ -30,7 +31,7 @@ function fixture() {
     expect(call?.id).toBe(id)
     return call!
   }
-  return { id, scope, detail, take }
+  return { id, scope, detail, take, pending }
 }
 
 const gone = () => new ApiError(404, 'not found')
@@ -89,6 +90,8 @@ test('same-id refresh and A → B → A reject obsolete successes, 404s and load
     const first = take('A')
     const retry = detail.load()
     const last = take('A')
+    expect([oldA, oldB, first].map(call => call.signal?.aborted)).toEqual([true, true, true])
+    expect(last.signal?.aborted).toBe(false)
     oldB.ok('success')
     first.fail(gone())
     await nextTick()
@@ -111,6 +114,7 @@ test('close invalidates outstanding loads even when the same id reopens', async 
     id.value = 'A'
     const first = take('A')
     id.value = ''
+    expect(first.signal?.aborted).toBe(true)
     expect(detail.loading.value).toBe(false)
     first.ok('running')
     await nextTick()
@@ -129,15 +133,18 @@ test('close invalidates outstanding loads even when the same id reopens', async 
   } finally { scope.stop() }
 })
 
-test('unmounting leaves a late response unable to write detail state', async () => {
-  const { id, scope, detail, take } = fixture()
+test('unmounting cancels pending detail and rejects detached reads', async () => {
+  const { id, scope, detail, take, pending } = fixture()
   id.value = 'A'
   const inFlight = take('A')
   scope.stop()
+  expect(inFlight.signal?.aborted).toBe(true)
   const loading = detail.loading.value
   inFlight.fail(gone())
   await nextTick()
   expect(detail.record.value).toBeNull()
   expect(detail.error.value).toBe('')
   expect(detail.loading.value).toBe(loading)
+  await detail.load()
+  expect(pending).toEqual([])
 })

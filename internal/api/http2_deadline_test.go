@@ -1,0 +1,82 @@
+package api
+
+import (
+	"bufio"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// A per-write timeout must not run while waiting for the next event. An
+// expired HTTP/2 stream deadline resets the stream even with no pending write.
+func TestHTTP2SendDeadlineEndsAfterFlush(t *testing.T) {
+	for _, mode := range []string{"direct", "original", "replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			app, _ := newTestServer(t, "")
+			defer app.StartShutdown()
+			app.Settings.StreamSendTimeout = .1
+			release := make(chan struct{})
+			producer := app.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				sw := &sseWriter{w: w, sendTimeout: app.streamSendTimeout()}
+				if err := sw.write("data: first\n\n"); err != nil {
+					return
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-release:
+				}
+				_ = sw.write("data: [DONE]\n\n")
+			}))
+			mux := http.NewServeMux()
+			mux.Handle("/v1/chat/completions", producer)
+			mux.Handle("/v1/request-resume", app.Handler())
+			srv := httptest.NewUnstartedServer(mux)
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+			trigger := sync.OnceFunc(func() { close(release) })
+			defer trigger()
+			client := srv.Client()
+			client.Timeout = 3 * time.Second
+			open := func(method, path string, body io.Reader) *bufio.Reader {
+				t.Helper()
+				req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer sk-test-key")
+				if mode != "direct" {
+					req.Header.Set("X-AIStudio-Run-Key", "31000000-0000-4000-8000-000000000055")
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { resp.Body.Close() })
+				if resp.ProtoMajor != 2 || resp.StatusCode != 200 {
+					t.Fatalf("%s %s", resp.Proto, resp.Status)
+				}
+				rd := bufio.NewReader(resp.Body)
+				if line, err := rd.ReadString('\n'); err != nil || line != "data: first\n" {
+					t.Fatalf("first=%q err=%v", line, err)
+				}
+				return rd
+			}
+			rd := open("POST", "/v1/chat/completions", strings.NewReader(`{"model":"fixture","stream":true}`))
+			if mode == "replacement" {
+				rd = open("GET", "/v1/request-resume?replace=1", nil)
+			}
+			time.Sleep(2 * app.streamSendTimeout())
+			trigger()
+			if tail, err := io.ReadAll(rd); err != nil || string(tail) != "\ndata: [DONE]\n\n" {
+				t.Fatalf("tail=%q err=%v", tail, err)
+			}
+		})
+	}
+}

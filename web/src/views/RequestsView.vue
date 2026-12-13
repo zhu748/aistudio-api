@@ -19,7 +19,7 @@ import {
 } from '@/utils/requests.ts'
 import { historyTimeBound, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
 
 const route = useRoute()
@@ -69,8 +69,32 @@ const rows = computed(() => displayed.value?.items ?? [])
 const total = computed(() => displayed.value?.total ?? 0)
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
 const selectedTab = computed(() => (typeof route.query.tab === 'string' ? route.query.tab : ''))
-const latestLoad = useLatest()
-const latestOptions = useLatest()
+const historyReads = useReadOwner()
+const optionReads = useReadOwner()
+const activeReads = useReadOwner()
+let pendingActive: Promise<boolean> | undefined
+
+// Active rows are filtered locally, so changing the history URL does not require another GET.
+async function readActive(): Promise<boolean> {
+  if (pendingActive) return pendingActive
+  const signal = activeReads.begin()
+  if (!signal) return false
+  pendingActive = operationsApi.active(signal)
+    .then(response => {
+      if (!activeReads.owns(signal)) return false
+      active.value = response.items
+      activeError.value = ''
+      return true
+    }, err => {
+      if (activeReads.owns(signal)) activeError.value = errorMessage(err, '执行状态加载失败')
+      return false
+    })
+    .finally(() => {
+      activeReads.finish(signal)
+      pendingActive = undefined
+    })
+  return pendingActive
+}
 
 function params() {
   return new URLSearchParams({
@@ -87,41 +111,35 @@ function abandonRefresh() {
 async function load(feedback?: AbortSignal): Promise<boolean> {
   if (feedback?.aborted) return false
   if (feedback !== currentRefresh?.signal) abandonRefresh()
-  const isLatest = latestLoad.begin()
+  const signal = historyReads.begin()
+  if (!signal) return false
+  const isLatest = () => historyReads.owns(signal)
   const { scope } = submitted.value
   loading.value = true
-  const outcomes = await Promise.allSettled([
-    operationsApi
-      .requests(params())
-      .then(async (response) => {
-        if (!isLatest()) return false
-        const ok = await accept(response, scope, feedback)
-        if (ok && isLatest()) {
-          error.value = ''
-          updatedAt.value = new Date().toLocaleTimeString()
-        }
-        return ok
-      })
-      .catch((err) => {
-        if (isLatest()) error.value = errorMessage(err, '请求历史加载失败')
-        throw err
-      }),
-    operationsApi
-      .active()
-      .then((response) => {
-        if (isLatest()) {
-          active.value = response.items
-          activeError.value = ''
-        }
-      })
-      .catch((err) => {
-        if (isLatest()) activeError.value = errorMessage(err, '执行状态加载失败')
-        throw err
-      }),
-  ])
-  if (isLatest()) loading.value = false
-  return outcomes.every((item) => item.status === 'fulfilled' && item.value !== false)
+  const [historyOk, activeOk] = await Promise.all([readHistory(), readActive()])
+  if (isLatest()) {
+    historyReads.finish(signal)
+    loading.value = false
+  }
+  return historyOk && activeOk
+
+  async function readHistory() {
+    try {
+      const response = await operationsApi.requests(params(), signal)
+      if (!isLatest()) return false
+      const ok = await accept(response, scope, feedback)
+      if (ok && isLatest()) {
+        error.value = ''
+        updatedAt.value = new Date().toLocaleTimeString()
+      }
+      return ok
+    } catch (err) {
+      if (isLatest()) error.value = errorMessage(err, '请求历史加载失败')
+      return false
+    }
+  }
 }
+
 async function apply() {
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
@@ -222,14 +240,18 @@ watch(
   { immediate: true },
 )
 async function loadOptions(feedback?: AbortSignal): Promise<boolean> {
-  const isLatest = latestOptions.begin()
+  const signal = optionReads.begin()
+  if (!signal) return false
   try {
-    const response = await operationsApi.options()
-    if (isLatest()) options.value = response
+    const response = await operationsApi.options(signal)
+    if (!optionReads.owns(signal)) return false
+    options.value = response
     return true
   } catch {
-    if (isLatest() && !feedback?.aborted) toast.error('筛选选项加载失败，可继续输入 ID 查询')
+    if (optionReads.owns(signal) && !feedback?.aborted) toast.error('筛选选项加载失败，可继续输入 ID 查询')
     return false
+  } finally {
+    optionReads.finish(signal)
   }
 }
 
@@ -254,8 +276,6 @@ async function refresh(): Promise<boolean | typeof refreshSuperseded> {
 onMounted(() => {
   void loadOptions()
 })
-onUnmounted(latestOptions.invalidate)
-onUnmounted(latestLoad.invalidate)
 onUnmounted(abandonRefresh)
 usePolling(
   () => {

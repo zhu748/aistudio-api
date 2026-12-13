@@ -1,6 +1,7 @@
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { Page } from '@/api/operations.ts'
 import type { LogEntry } from '@/types'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 const pageSize = 100
@@ -16,17 +17,11 @@ export function useRequestDetailLogs(
   const pages = computed(() => lastPage(displayed.value.total))
   const error = ref('')
   const loading = ref(false)
-  let pending: AbortController | undefined
-  let attached = true
+  const reads = useReadOwner()
   let submittedPage = 1
 
-  function abortPending() {
-    pending?.abort()
-    pending = undefined
-  }
-
   watch([requestId, isActive], ([id], [previousId]) => {
-    abortPending()
+    reads.cancel()
     loading.value = false
     if (id !== previousId) {
       displayed.value = emptyPage()
@@ -34,18 +29,12 @@ export function useRequestDetailLogs(
       error.value = ''
     }
   }, { flush: 'sync' })
-  onScopeDispose(() => {
-    attached = false
-    abortPending()
-  })
 
   async function load(page = submittedPage) {
     const id = requestId()
-    if (!attached || !id || !isActive()) return
-    abortPending()
-    const controller = new AbortController()
-    pending = controller
-    const isLatest = () => pending === controller
+    if (!id || !isActive()) return
+    const signal = reads.begin()
+    if (!signal) return
     loading.value = true
     try {
       for (;;) {
@@ -53,8 +42,8 @@ export function useRequestDetailLogs(
         const result = await readLogs(new URLSearchParams({
           request_id: id, category: 'model', level: 'DEBUG', order: 'asc',
           page: String(page), page_size: String(pageSize),
-        }), controller.signal)
-        if (!isLatest()) return
+        }), signal)
+        if (!reads.owns(signal)) return
         // 归档可能已轮转。重读有效的末页，不把空的越界响应标作该页的内容。
         const last = lastPage(result.total)
         if (result.total && page > last) {
@@ -67,10 +56,10 @@ export function useRequestDetailLogs(
         return
       }
     } catch (err) {
-      if (isLatest()) error.value = errorMessage(err, '关联日志加载失败')
+      if (reads.owns(signal)) error.value = errorMessage(err, '关联日志加载失败')
     } finally {
-      if (isLatest()) {
-        pending = undefined
+      if (reads.owns(signal)) {
+        reads.finish(signal)
         loading.value = false
       }
     }

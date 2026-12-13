@@ -74,11 +74,10 @@ type Server struct {
 	readingLegacyCapture atomic.Bool
 	exporting            atomic.Bool
 	resumes              *resumeRegistry
-	closing              chan struct{}
 	shutdownOnce         sync.Once
 	probeMu              sync.Mutex
-	probeCtx             context.Context
-	stopProbes           context.CancelFunc
+	lifetime             context.Context
+	stopLifetime         context.CancelFunc
 	probes               sync.WaitGroup
 	signerID             string
 	signerStarting       atomic.Bool
@@ -101,10 +100,9 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 		startedAt:      time.Now(),
 		sessionPath:    filepath.Join(settings.DataDir, "web_sessions.json"),
 		resumes:        newResumeRegistry(),
-		closing:        make(chan struct{}),
 		signerID:       config.ActiveWAAServer().ID,
 	}
-	s.probeCtx, s.stopProbes = context.WithCancel(context.Background())
+	s.lifetime, s.stopLifetime = context.WithCancel(context.Background())
 	s.resumes.history = hist
 	if client != nil && client.Session != nil && store != nil {
 		client.Session.BindStore(store)
@@ -117,17 +115,16 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 func (s *Server) startProbe(run func(context.Context)) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
-	if s.probeCtx.Err() == nil {
-		s.probes.Go(func() { run(s.probeCtx) })
+	if s.lifetime.Err() == nil {
+		s.probes.Go(func() { run(s.lifetime) })
 	}
 }
 
 // StartShutdown closes long-lived streams before the HTTP server drains requests.
 func (s *Server) StartShutdown() {
 	s.shutdownOnce.Do(func() {
-		close(s.closing)
 		s.probeMu.Lock()
-		s.stopProbes()
+		s.stopLifetime()
 		s.probeMu.Unlock()
 		s.resumes.close()
 		if s.Client != nil {
@@ -253,6 +250,34 @@ func classifyHistoryResult(statusCode int, snap requestctx.Outcome, ctxErr error
 	return "success"
 }
 
+// net/http.Shutdown waits for a body Read even when the client has stopped
+// uploading. Watch only until EOF: after that, a socket read deadline would
+// cancel the HTTP/1 background reader and interrupt an already running handler.
+type pendingUpload struct {
+	io.ReadCloser
+	stop        func() bool
+	interrupted chan struct{}
+}
+
+func (body *pendingUpload) Read(p []byte) (int, error) {
+	n, err := body.ReadCloser.Read(p)
+	if err != nil {
+		body.detach()
+	}
+	return n, err
+}
+
+func (body *pendingUpload) detach() {
+	if body.stop == nil {
+		return
+	}
+	// ResponseController must not be used after ServeHTTP returns.
+	if !body.stop() {
+		<-body.interrupted
+	}
+	body.stop = nil
+}
+
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -274,11 +299,19 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		if deadline, ok := r.Context().Deadline(); ok && r.ContentLength != 0 {
-			// Include early rejections and management uploads. Do not clear
-			// this on failure: net/http may drain the remaining HTTP/1 body
-			// before flushing our reply. It resets the deadline on reuse.
-			_ = http.NewResponseController(w).SetReadDeadline(deadline)
+		if r.ContentLength != 0 {
+			controller := http.NewResponseController(w)
+			if deadline, ok := r.Context().Deadline(); ok {
+				// Leave it armed on rejection: HTTP/1 may drain before flushing.
+				_ = controller.SetReadDeadline(deadline)
+			}
+			body := &pendingUpload{ReadCloser: r.Body, interrupted: make(chan struct{})}
+			body.stop = context.AfterFunc(s.lifetime, func() {
+				defer close(body.interrupted)
+				_ = controller.SetReadDeadline(time.Now())
+			})
+			defer body.detach()
+			r.Body = body
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/") {
 			w.Header().Add("Vary", "Origin")
@@ -574,6 +607,13 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			var err error
 			payload, err = readBody(r)
 			switch {
+			case err != nil && s.lifetime.Err() != nil:
+				const msg = "Service shutting down"
+				if tracker != nil {
+					tracker.SetError(msg)
+				}
+				s.writeModelError(w, r, http.StatusServiceUnavailable, msg, "UNAVAILABLE")
+				return
 			case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
 				msg := "Request exceeded total timeout"
 				if tracker != nil {

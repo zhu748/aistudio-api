@@ -159,6 +159,21 @@ func (a *resumeAttachment) write(deadline time.Time, send func() error) error {
 	return send()
 }
 
+// Only a successful flush ends the timed write. Keep the physical
+// deadline through a buffered Write, and never undo a takeover interrupt.
+func (a *resumeAttachment) flush(deadline time.Time, send func() error) error {
+	err := a.write(deadline, send)
+	if err == nil && !deadline.IsZero() {
+		a.mu.Lock()
+		if a.controller != nil && a.Err() == nil {
+			_ = a.controller.SetWriteDeadline(time.Time{})
+			a.deadline = time.Time{}
+		}
+		a.mu.Unlock()
+	}
+	return err
+}
+
 // resumeRegistry keeps bounded journals of streamed responses for reconnects.
 type resumeRegistry struct {
 	mu          sync.Mutex
@@ -851,7 +866,7 @@ func (w *resumeWriter) FlushError() error {
 	if !w.headersSet {
 		w.WriteHeader(http.StatusOK)
 	}
-	err := w.attachment.write(w.deadline, func() error {
+	err := w.attachment.flush(w.deadline, func() error {
 		err := http.NewResponseController(w.ResponseWriter).Flush()
 		if err == nil || errors.Is(err, http.ErrNotSupported) {
 			w.run.recordPhysicalStatus(w.attachment, w.run.status)
@@ -1089,7 +1104,7 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 		return time.Time{}
 	}
 	write := func(data []byte, terminal bool) error {
-		return attachment.write(writeDeadline(), func() error {
+		return attachment.flush(writeDeadline(), func() error {
 			err := sw.writeBytes(data)
 			if err == nil && len(data) > 0 {
 				run.recordAcceptedData(attachment, terminal)
@@ -1098,7 +1113,7 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 		})
 	}
 	start := func(status int, data []byte) error {
-		return attachment.write(writeDeadline(), func() error {
+		return attachment.flush(writeDeadline(), func() error {
 			w.WriteHeader(status)
 			err := sw.writeBytes(data)
 			if err == nil {
@@ -1348,7 +1363,7 @@ func (s *Server) beginResumeRun(w http.ResponseWriter, r *http.Request, clientCt
 			return nil, nil, http.StatusConflict
 		}
 		select {
-		case <-s.closing:
+		case <-s.lifetime.Done():
 			return nil, nil, http.StatusServiceUnavailable
 		default:
 		}

@@ -40,7 +40,63 @@ check refs/tags/v2.0.0-rc.1 v2.0.0-rc.1 false
 hash=$(printf '%s' refs/heads/feature/one | sha256sum)
 check refs/heads/feature/one "ref-${hash%% *}" false
 
-git -C "$tmp/origin" -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm B
+# Exercise the actual publisher with local refs and recorded registry commands.
+export RUNNER_TEMP=$tmp DOCKERHUB_REPO=fixture/hub GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main
+publish=$(dirname "$script")/docker-publish.sh
+for arch in amd64 arm64; do
+  dir="$tmp/images/oci-$GITHUB_SHA-$arch"
+  mkdir -p "$dir"
+  printf '{"manifests":[{"digest":"sha256:%s"}]}' "$(printf %s "$arch" | sha256sum | cut -d' ' -f1)" > "$dir/index.json"
+done
+cat > "$tmp/bin/skopeo" <<'SH'
+#!/usr/bin/env bash
+set -eu
+if [[ $1 == --override-arch ]]; then
+  [[ $5 == "oci:$RUNNER_TEMP/images/oci-$GITHUB_SHA-$2" ]]
+  jq -n --arg a "$2" --arg rev "${BAD_REV:-$GITHUB_SHA}" \
+    '{os:"linux",architecture:$a,config:{Labels:{"org.opencontainers.image.revision":$rev}}}'
+  exit
+fi
+[[ $1 == copy && $2 == --all && $3 == --preserve-digests && $5 == docker://*@sha256:* ]]
+echo "$5" >> "$RUNNER_TEMP/uploads"
+if [[ ${DENY:-} == true ]]; then exit 1; fi
+if [[ ${MOVE_REF:-} == true && $4 == *-arm64 ]]; then
+  git -C "$RUNNER_TEMP/origin" -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm B
+fi
+SH
+cat > "$tmp/bin/docker" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == buildx && $2 == imagetools && $3 == create ]]
+echo "$*" >> "$RUNNER_TEMP/promotions"
+SH
+chmod +x "$tmp/bin/skopeo" "$tmp/bin/docker"
+
+HUB_ENABLED=true bash "$publish"
+[[ $(wc -l < "$tmp/uploads") == 4 && $(wc -l < "$tmp/promotions") == 2 ]]
+for image in ghcr.io/fixture/repo docker.io/fixture/hub; do
+  grep -Fq -- "-t $image:main -t $image:sha-${GITHUB_SHA:0:7} -t $image:latest $image@sha256:" "$tmp/promotions"
+done
+: > "$tmp/promotions"
+GITHUB_REF=refs/tags/v1.0.0 GITHUB_REF_NAME=v1.0.0 bash "$publish"
+[[ $(wc -l < "$tmp/promotions") == 1 ]]
+grep -Fq -- '-t ghcr.io/fixture/repo:v1.0.0' "$tmp/promotions"
+if grep -q ':latest' "$tmp/promotions"; then exit 1; fi
+
+reject_publish() {
+  : > "$tmp/promotions"
+  : > "$tmp/uploads"
+  if bash "$publish" > "$tmp/rejected.log" 2>&1; then exit 1; fi
+  [[ ! -s $tmp/promotions ]]
+}
+BAD_REV=other reject_publish
+[[ ! -s $tmp/uploads ]]
+DENY=true reject_publish
+grep -q 'write_package' "$tmp/rejected.log"
+MOVE_REF=true reject_publish
+[[ $(wc -l < "$tmp/uploads") == 2 ]]
+reject_publish
+[[ ! -s $tmp/uploads ]]
 : > "$GITHUB_OUTPUT"
 if GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main bash "$script" > "$tmp/rejected.log" 2>&1; then exit 1; fi
 [[ ! -s $GITHUB_OUTPUT ]]

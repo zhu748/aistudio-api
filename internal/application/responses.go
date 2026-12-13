@@ -650,6 +650,14 @@ func responsesUsageFromGemini(um map[string]any) map[string]any {
 	}
 }
 
+// Use the same public part shape in buffered responses, SSE events, and the
+// final streamed snapshot. Token scores and annotations are unavailable.
+func responsesTextPart(text string) map[string]any {
+	return map[string]any{
+		"type": "output_text", "text": text, "annotations": []any{}, "logprobs": []any{},
+	}
+}
+
 // ResponsesResponse builds an OpenAI Responses API object.
 func ResponsesResponse(gemini map[string]any, requestedModel string) map[string]any {
 	return ResponsesResponseWithContext(context.Background(), gemini, requestedModel)
@@ -666,11 +674,6 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	output := []any{}
 	status := "incomplete"
 	incompleteReason := "max_output_tokens"
-	usage := map[string]any{
-		"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-		"input_tokens_details":  map[string]any{"cached_tokens": 0, "cache_write_tokens": 0},
-		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-	}
 	if len(candidates) > 0 {
 		cm := asMap(candidates[0])
 		rawFinish := pickString(cm, "finishReason")
@@ -699,7 +702,7 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 			if len(messageTexts) > 0 {
 				output = append(output, map[string]any{
 					"type": "message", "id": "msg_" + randomHex(12), "status": itemStatus, "role": "assistant",
-					"content": []any{map[string]any{"type": "output_text", "text": strings.Join(messageTexts, ""), "annotations": []any{}}},
+					"content": []any{responsesTextPart(strings.Join(messageTexts, ""))},
 				})
 				messageTexts = messageTexts[:0]
 			}
@@ -769,9 +772,7 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 		flushReasoning(status)
 		flushMessage(status)
 	}
-	if um := pickMap(gemini, "usageMetadata"); um != nil {
-		usage = responsesUsageFromGemini(um)
-	}
+	usage := responsesUsageFromGemini(pickMap(gemini, "usageMetadata"))
 	resp := map[string]any{
 		"id": "resp_" + randomHex(24), "object": "response", "created_at": time.Now().Unix(),
 		"status": status, "model": requestedModel, "output": output,
@@ -932,7 +933,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				return true
 			}
 			fullText := msgText.String()
-			part := map[string]any{"type": "output_text", "text": fullText, "annotations": []any{}}
+			part := responsesTextPart(fullText)
 			if !emit("response.output_text.done", map[string]any{
 				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0, "text": fullText, "logprobs": []any{},
 			}) {
@@ -978,7 +979,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				}
 				if !emit("response.content_part.added", map[string]any{
 					"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
-					"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+					"part": responsesTextPart(""),
 				}) {
 					return false
 				}
@@ -1145,11 +1146,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			return
 		}
 		if usage == nil {
-			usage = map[string]any{
-				"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-				"input_tokens_details":  map[string]any{"cached_tokens": 0, "cache_write_tokens": 0},
-				"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-			}
+			usage = responsesUsageFromGemini(nil)
 		}
 		final := maps.Clone(base)
 		final["status"] = status

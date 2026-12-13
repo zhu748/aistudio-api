@@ -139,6 +139,13 @@ func (r Record) Summary() map[string]any {
 	}
 }
 
+// Reserve half the pool for history writes and short reads when different
+// dashboard filters miss the cache at the same time.
+const (
+	historyOpenConns = 4
+	metricsWorkers   = 2
+)
+
 const requestsSchema = `CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, started_at REAL NOT NULL,
 	model TEXT NOT NULL, account_id TEXT NOT NULL, key_id TEXT NOT NULL, result TEXT NOT NULL,
 	status_code INTEGER NOT NULL, payload TEXT NOT NULL)`
@@ -163,6 +170,7 @@ type Store struct {
 	metricsRev     int
 	metricsCache   map[metricsCacheKey]metricsCacheEntry
 	metricsPending map[metricsFlight]chan struct{}
+	metricsGate    chan struct{}
 }
 
 type metricsFlight struct {
@@ -203,7 +211,8 @@ func sqliteDSN(path string) string {
 func New(path string, enabled bool, days, maxRows int) *Store {
 	s := &Store{
 		path: path, active: map[string]Record{}, maxRows: maxRows, days: days,
-		enabled: enabled, metricsPending: make(map[metricsFlight]chan struct{}), metricsCache: map[metricsCacheKey]metricsCacheEntry{},
+		enabled: enabled, metricsPending: make(map[metricsFlight]chan struct{}),
+		metricsCache: map[metricsCacheKey]metricsCacheEntry{},
 	}
 	if !enabled {
 		return s
@@ -224,7 +233,7 @@ func New(path string, enabled bool, days, maxRows int) *Store {
 		s.enabled = false
 		return s
 	}
-	db.SetMaxOpenConns(4)
+	db.SetMaxOpenConns(historyOpenConns)
 	if err := s.initSchema(db); err != nil {
 		logging.Warning("history", "初始化历史记录表结构失败，已降级禁用持久化: %v", err)
 		_ = db.Close()
@@ -232,6 +241,7 @@ func New(path string, enabled bool, days, maxRows int) *Store {
 		return s
 	}
 	s.db = db
+	s.metricsGate = make(chan struct{}, metricsWorkers)
 	if err := s.RecoverInterrupted(); err != nil {
 		logging.Warning("history", "恢复上次未完成的请求记录失败: %v", err)
 	}

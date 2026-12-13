@@ -194,6 +194,17 @@ func (s *Store) Metrics(since, until float64, model, accountID string) (map[stri
 }
 
 func (s *Store) metrics(ctx context.Context, since, until float64, model, accountID string) (map[string]any, error) {
+	if s.metricsGate != nil {
+		select {
+		case s.metricsGate <- struct{}{}:
+			defer func() { <-s.metricsGate }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	db := s.db
 	days := s.days
@@ -322,6 +333,9 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	for key, value := range models {
 		accountsOut := make([]any, 0, len(modelAccounts[key]))
 		for _, account := range accountOrder[key] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			entry := modelAccounts[key][account].export()
 			entry["account_id"] = account
 			entry["name"] = nameFor(account)
@@ -333,22 +347,38 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	}
 	accountsOut2 := map[string]any{}
 	for key, value := range accounts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry := value.export()
 		entry["name"] = nameFor(key)
 		accountsOut2[key] = entry
 	}
 	keysOut := map[string]any{}
 	for key, value := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		keysOut[key] = value.export()
 	}
 	seriesList := make([]any, 0, len(series))
 	for _, bucket := range sortedBuckets(series) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry := series[bucket].export()
 		entry["timestamp"] = bucket
 		seriesList = append(seriesList, entry)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	totalsOut := totals.export()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return map[string]any{
-		"totals":           totals.export(),
+		"totals":           totalsOut,
 		"models":           modelsOut,
 		"accounts":         accountsOut2,
 		"keys":             keysOut,

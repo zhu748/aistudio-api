@@ -95,7 +95,7 @@ jobs:
         run: test -z "$(gofmt -l cmd internal)"
       - name: Run go vet
         run: go vet ./...
-      - name: Test release-ref rules in a local repository
+      - name: Test release guards and manifest promotion offline
         run: bash .github/scripts/test-docker-release-ref.sh
       - name: Run Go Test Suite
         run: go test -race ./...

@@ -17,29 +17,6 @@ env:
   DOCKERHUB_REPO: bedrockblock/aistudio-api
 
 jobs:
-  docker:
-    # Keep the existing PR check name. This job can only build, never publish.
-    name: Build and Push Docker Image
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: docker-pr-${{ github.ref }}
-      cancel-in-progress: true
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          push: false
-          platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
   quality:
     name: Release Quality
     if: github.event_name != 'pull_request' && !github.event.deleted
@@ -48,18 +25,74 @@ jobs:
       contents: read
       pull-requests: read
 
+  build:
+    name: Build Linux ${{ matrix.arch }}
+    if: ${{ !github.event.deleted }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    concurrency:
+      group: docker-build-${{ matrix.arch }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: false
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/image
+          provenance: mode=min
+          cache-from: type=gha,scope=linux-${{ matrix.arch }}
+          cache-to: type=gha,scope=linux-${{ matrix.arch }},mode=max
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: oci-${{ github.sha }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+
+  docker:
+    # Preserve the required PR check name; both native builds must pass.
+    name: Build and Push Docker Image
+    needs: build
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: test "${{ needs.build.result }}" = success
+
   publish:
     name: Publish Verified Docker Image
-    needs: quality
+    needs: [quality, build]
     if: >-
       github.event_name != 'pull_request' && !github.event.deleted &&
+      needs.build.result == 'success' &&
       needs.quality.result == 'success' && needs.quality.outputs.verified-sha == github.sha
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
-    # Only the writer is serialized; checks and PR builds remain independent.
-    # A queued or re-run old SHA must still pass the live ref check below.
+    # Serialize registry writes, never compilation. Do not drop distinct release tags.
     concurrency:
       group: docker-image-publish
       queue: max
@@ -67,54 +100,31 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Select image registries
-        id: images
+      - name: Reject a superseded ref before login
         env:
-          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          echo "ghcr=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-          if [[ -n $HUB_USER && -n $HUB_TOKEN ]]; then
-            echo 'hub=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'hub=false' >> "$GITHUB_OUTPUT"
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/docker-release-ref.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: oci-${{ github.sha }}-*
+          path: ${{ runner.temp }}/images
+          digest-mismatch: error
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: steps.images.outputs.hub == 'true'
+      - id: hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: env.HUB_USER != '' && env.HUB_TOKEN != ''
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Require current ref and choose release aliases
-        id: ref
+      - name: Publish verified manifests
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/docker-release-ref.sh
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: |
-            ${{ steps.images.outputs.ghcr }}
-            name=${{ env.DOCKERHUB_REPO }},enable=${{ steps.images.outputs.hub }}
-          flavor: latest=false
-          tags: |
-            type=raw,value=${{ steps.ref.outputs.alias }}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ steps.ref.outputs.latest }}
-      - name: Build and push the verified checkout
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          HUB_ENABLED: ${{ steps.hub.outcome == 'success' }}
+        run: bash .github/scripts/docker-publish.sh

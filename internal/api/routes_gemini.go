@@ -453,10 +453,16 @@ func (sw *sseWriter) writeFrame(data []byte, kind sseFrameKind) error {
 }
 
 func (sw *sseWriter) flushLocked() error {
-	err := http.NewResponseController(sw.w).Flush()
+	controller := http.NewResponseController(sw.w)
+	err := controller.Flush()
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		sw.closed = true
 		return err
+	}
+	// An armed deadline also fires during an idle HTTP/2 stream. Only
+	// the write and its flush are timed, not the wait for the next frame.
+	if sw.sendTimeout > 0 {
+		_ = controller.SetWriteDeadline(time.Time{})
 	}
 	return nil
 }
@@ -669,8 +675,8 @@ func (s *Server) serveUnary(
 		} else {
 			body = formatOK(result)
 		}
-		sw.applyDeadlineLocked()
 		if !committed {
+			sw.applyDeadlineLocked()
 			s.writeJSON(w, status, body)
 			return
 		}

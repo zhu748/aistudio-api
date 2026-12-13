@@ -1,40 +1,44 @@
 import { ref, watch } from 'vue'
 import { ApiError } from '@/api/client.ts'
 import type { RequestRecord } from '@/api/operations.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 export function useRequestDetailRecord(
   requestId: () => string,
-  readDetail: (id: string) => Promise<RequestRecord>,
+  readDetail: (id: string, signal: AbortSignal) => Promise<RequestRecord>,
 ) {
   const record = ref<RequestRecord | null>(null)
   const loading = ref(false)
   const error = ref('')
-  const latest = useLatest()
+  const reads = useReadOwner()
 
   async function load() {
     const id = requestId()
     if (!id) return
-    const isLatest = latest.begin()
+    const signal = reads.begin()
+    if (!signal) return
     loading.value = true
     try {
-      const next = await readDetail(id)
-      if (!isLatest()) return
+      const next = await readDetail(id, signal)
+      if (!reads.owns(signal)) return
       record.value = next
       error.value = ''
     } catch (err) {
-      if (!isLatest()) return
+      if (!reads.owns(signal)) return
       // 只有详情接口的 404 表示当前快照已不存在；临时错误保留上次读到的记录。
       if (err instanceof ApiError && err.status === 404) record.value = null
       error.value = errorMessage(err, '详情加载失败')
     } finally {
-      if (isLatest()) loading.value = false
+      if (reads.owns(signal)) {
+        reads.finish(signal)
+        loading.value = false
+      }
     }
   }
 
-  watch(requestId, (id, _, onCleanup) => {
-    onCleanup(latest.invalidate)
+  watch(requestId, id => {
+    reads.cancel()
     record.value = null
     error.value = ''
     if (id) void load()
