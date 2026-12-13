@@ -2,6 +2,7 @@ package history
 
 import (
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,4 +86,40 @@ func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
 		t.Fatalf("clear: count=%d err=%v", deleted, err)
 	}
 	check("", 0)
+}
+
+func TestHistorySummariesExposeDeliveryState(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
+	t.Cleanup(s.Close)
+	now := float64(time.Now().Unix())
+	rec := Record{RequestID: "req_delivery", StartedAt: now, Result: "success", StatusCode: 200}
+	check := func(want any) {
+		t.Helper()
+		fromRecord, has := rec.Summary()["delivery_state"]
+		if !has || fromRecord != want {
+			t.Fatalf("Record.Summary delivery state = %v (present %v), want %v", fromRecord, has, want)
+		}
+		items, count, err := s.QuerySummaries(t.Context(), 1, 10, QueryFilters{})
+		if err != nil || count != 1 || len(items) != 1 {
+			t.Fatalf("summary: len=%d count=%d err=%v", len(items), count, err)
+		}
+		var summary map[string]any
+		if err := json.Unmarshal(items[0], &summary); err != nil {
+			t.Fatal(err)
+		}
+		got, has := summary["delivery_state"]
+		if !has || got != want || summary["result"] != "success" {
+			t.Fatalf("delivery summary = %+v, want delivery_state %v and success", summary, want)
+		}
+	}
+	s.Finish(rec)
+	check(nil)
+	rec.DeliveryState = "awaiting_delivery"
+	s.Finish(rec)
+	check("awaiting_delivery")
+	if err := s.SyncResumeReceipt(rec.RequestID, 200, nil, "delivered"); err != nil {
+		t.Fatal(err)
+	}
+	rec.DeliveryState = "delivered"
+	check("delivered")
 }

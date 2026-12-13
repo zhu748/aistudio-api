@@ -166,7 +166,7 @@ export const systemApi = {
    * EventSource 无法带请求头，且不应把管理密码放进 URL，
    * 因此先用正常鉴权换取短时一次性票据，再附加到 SSE 的 URL 上。
    */
-  createLogStreamTicket(): Promise<{ ok: boolean; ticket: string }> {
-    return request('/api/logs/stream-ticket', { method: 'POST' })
+  createLogStreamTicket(signal?: AbortSignal): Promise<{ ok: boolean; ticket: string }> {
+    return request('/api/logs/stream-ticket', { method: 'POST', signal })
   },
 }

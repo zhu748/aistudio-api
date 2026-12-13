@@ -2,7 +2,7 @@
 import { ChevronRight, ListChecks } from 'lucide-vue-next'
 import type { RequestSummary } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
-import { duration, protocolLabels, resultClass, resultLabels } from '@/utils/requests.ts'
+import { duration, protocolLabels, requestResultClass, requestResultLabel } from '@/utils/requests.ts'
 
 defineProps<{
   rows: RequestSummary[]
@@ -119,8 +119,8 @@ function shortId(id: string) {
           <td class="p-3">
             <span
               class="status-pill"
-              :class="resultClass(row.result)"
-            >{{ resultLabels[row.result] || row.result }}</span><span
+              :class="requestResultClass(row)"
+            >{{ requestResultLabel(row) }}</span><span
               class="text-xs text-slate-500 ml-2"
             >{{ row.status_code || '—' }}</span>
           </td>
@@ -163,8 +163,8 @@ function shortId(id: string) {
       <div class="flex justify-between items-start gap-3">
         <span class="line-clamp-2 min-w-0 text-sm font-semibold font-mono [overflow-wrap:anywhere]">{{ row.model || '未解析模型' }}</span><span
           class="status-pill shrink-0"
-          :class="resultClass(row.result)"
-        >{{ resultLabels[row.result] || row.result }}</span>
+          :class="requestResultClass(row)"
+        >{{ requestResultLabel(row) }}</span>
       </div>
       <p class="text-xs text-slate-500 truncate">
         {{ protocolLabels[row.protocol || ''] || row.protocol || '—' }} · {{ row.is_stream ? '流式' : '非流式' }} · {{ row.account_name || row.account_id || '未调度' }}

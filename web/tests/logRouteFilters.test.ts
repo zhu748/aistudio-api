@@ -544,3 +544,30 @@ if (Bun.env.AISTUDIO_BENCH_LOGS) {
     console.info('100 batches of 100 frames, process CPU ms:', samples.map(x => x.toFixed(1)).join(', '))
   })
 }
+
+test('replacing or leaving a protected stream aborts its unfinished ticket request', async () => {
+  const signals: AbortSignal[] = []
+  const fakeFetch = spyOn(globalThis, 'fetch').mockImplementation((url, options) => {
+    expect(url).toBe('/api/logs/stream-ticket')
+    const signal = options?.signal
+    if (!signal) throw new Error('request must be cancelable')
+    signals.push(signal)
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+  })
+  const ui = liveRows(true)
+  expect(signals).toHaveLength(1)
+  await ui.navigate({ model: 'another' })
+  expect(signals.map(signal => signal.aborted)).toEqual([true])
+  jest.advanceTimersByTime(300)
+  expect(signals.map(signal => signal.aborted)).toEqual([true, false])
+  ui.d.historical.value = true
+  await nextTick()
+  expect(signals.map(signal => signal.aborted)).toEqual([true, true])
+  jest.advanceTimersByTime(30000)
+  await flushRefreshFeedback()
+  expect(fakeFetch).toHaveBeenCalledTimes(2)
+  expect(ui.d.loadError.value).toBe('')
+  expect(ui.source()).toBeUndefined()
+})

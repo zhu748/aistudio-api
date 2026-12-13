@@ -112,31 +112,34 @@ function abandonRefresh() {
 async function load(feedback?: AbortSignal): Promise<boolean> {
   if (feedback?.aborted) return false
   if (feedback !== currentRefresh?.signal) abandonRefresh()
+  const [historyOk, activeOk] = await Promise.all([readHistory(feedback), readActive()])
+  return historyOk && activeOk
+}
+
+async function readHistory(feedback?: AbortSignal) {
   const signal = historyReads.begin()
   if (!signal) return false
   const isLatest = () => historyReads.owns(signal)
   const { scope } = submitted.value
   loading.value = true
-  const [historyOk, activeOk] = await Promise.all([readHistory(), readActive()])
-  if (isLatest()) {
-    historyReads.finish(signal)
-    loading.value = false
-  }
-  return historyOk && activeOk
-
-  async function readHistory() {
-    try {
-      const response = await operationsApi.requests(params(), signal)
-      if (!isLatest()) return false
-      const ok = await accept(response, scope, feedback)
-      if (ok && isLatest()) {
-        error.value = ''
-        updatedAt.value = new Date().toLocaleTimeString()
-      }
-      return ok
-    } catch (err) {
-      if (isLatest()) error.value = errorMessage(err, '请求历史加载失败')
-      return false
+  try {
+    const response = await operationsApi.requests(params(), signal)
+    if (!isLatest()) return false
+    const ok = await accept(response, scope, feedback)
+    if (ok && isLatest()) {
+      error.value = ''
+      updatedAt.value = new Date().toLocaleTimeString()
+    }
+    return ok
+  } catch (err) {
+    if (isLatest()) error.value = errorMessage(err, '请求历史加载失败')
+    return false
+  } finally {
+    // The separate active read still contributes to refresh feedback, but
+    // shouldn't prevent a page turn after the history response is usable.
+    if (isLatest()) {
+      historyReads.finish(signal)
+      loading.value = false
     }
   }
 }
@@ -229,14 +232,16 @@ const visibleActive = computed(() =>
   }),
 )
 watch(
-  () => JSON.stringify([...filterKeys, 'page'].map((key) => route.query[key] || '')),
-  () => {
-    for (const key of filterKeys) {
-      const value = typeof route.query[key] === 'string' ? String(route.query[key]) : ''
-      filters.value[key] = (key === 'since' || key === 'until') && value ? localHistoryMinute(value) : value
+  [() => submitted.value.scope, () => JSON.stringify(route.query.page ?? '')],
+  ([scope], [previousScope]) => {
+    if (scope !== previousScope) {
+      for (const key of filterKeys) {
+        const value = appliedFilters.value[key] ?? ''
+        filters.value[key] = (key === 'since' || key === 'until') && value ? localHistoryMinute(value) : value
+      }
+      if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
+        advanced.value = true
     }
-    if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
-      advanced.value = true
     void loadRoute()
   },
   { immediate: true },

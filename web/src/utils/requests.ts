@@ -115,7 +115,7 @@ export const stageLabels: Record<string, string> = {
 export function duration(value?: number | null) {
   return value == null ? '—' : value < 1000 ? `${Math.round(value)}ms` : `${(value / 1000).toFixed(2)}s`
 }
-export function resultClass(result: string) {
+function resultClass(result: string) {
   return result === 'success'
     ? 'bg-emerald-50 text-emerald-700'
     : result === 'running'
@@ -125,6 +125,32 @@ export function resultClass(result: string) {
         : result === 'cancelled'
           ? 'bg-slate-100 text-slate-600'
           : 'bg-rose-50 text-rose-700'
+}
+type RequestOutcome = { result: string; delivery_state?: string | null }
+
+export function requestDeliveryPending({ result, delivery_state }: RequestOutcome) {
+  return delivery_state === 'awaiting_delivery' || result === 'awaiting_delivery'
+}
+
+export function requestResultLabel(outcome: RequestOutcome, showFinalDelivery = false) {
+  const { result, delivery_state } = outcome
+  if (result === 'awaiting_delivery') return '等待交付'
+  const label = resultLabels[result] || result
+  const producerLabel = result === 'success' ? '生成成功' : label
+  if (requestDeliveryPending(outcome)) return `${producerLabel} · 等待交付`
+  if (delivery_state === 'broken') return `${producerLabel} · 交付中断`
+  if (showFinalDelivery && delivery_state === 'delivered') return `${label} · 已交付`
+  if (showFinalDelivery && delivery_state === 'expired') return `${label} · 交付已过期`
+  return label
+}
+
+export function requestResultClass(outcome: RequestOutcome) {
+  const { result, delivery_state } = outcome
+  if (result === 'awaiting_delivery' || (result === 'success' && requestDeliveryPending(outcome))) {
+    return resultClass('running')
+  }
+  if (result === 'success' && delivery_state === 'broken') return resultClass('error')
+  return resultClass(result)
 }
 export function downloadJson(value: unknown, filename: string) {
   downloadBlob(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }), filename)

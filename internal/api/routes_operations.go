@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,7 +241,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			for i := range items {
 				items[i] = s.labelRequestSummary(items[i])
 			}
-			s.writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
+			s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 			return
 		}
 		items, total, err := s.History.QueryPage(r.Context(), page, pageSize, filters)
@@ -251,7 +252,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		for i := range items {
 			items[i].AccountName = s.requestAccountLabel(items[i].AccountID, items[i].AccountName)
 		}
-		s.writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
+		s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 	case path == "/active":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -270,14 +271,14 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		if !summaryOnly {
-			s.writeJSON(w, 200, map[string]any{"items": active, "total": len(active)})
+			s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
 			return
 		}
 		out := make([]map[string]any, 0, len(active))
 		for _, record := range active {
 			out = append(out, record.Summary())
 		}
-		s.writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
+		s.writeReportJSON(w, r, map[string]any{"items": out, "total": len(out)})
 	case path == "/stats":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -299,7 +300,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeHistoryError(w, r.Context(), err, "无法读取请求统计")
 			return
 		}
-		s.writeJSON(w, 200, result)
+		s.writeReportJSON(w, r, result)
 	case path == "/options":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -326,7 +327,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		options["key_names"] = keyNames
-		s.writeJSON(w, 200, options)
+		s.writeReportJSON(w, r, options)
 	case path == "/export":
 		s.handleHistoryExport(w, r)
 	case path == "/upstream-snapshots":
@@ -395,7 +396,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 						w.Header().Set("Content-Type", "application/json")
 						w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(file.Name())+"\"")
 						w.Header().Set("Cache-Control", "no-store")
-						http.ServeContent(w, r, file.Name(), info.ModTime(), file)
+						s.writeDownload(w, r, func(out http.ResponseWriter) {
+							http.ServeContent(out, r, file.Name(), info.ModTime(), file)
+						})
 						return
 					}
 					snapshot, ok := upstreamdump.ReadPreview(id)
@@ -406,7 +409,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 						})
 						return
 					}
-					s.writeJSON(w, 200, snapshot)
+					s.writeReportJSON(w, r, snapshot)
 				default:
 					s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
 				}
@@ -417,7 +420,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			}
 			rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
 			w.Header().Set("Cache-Control", "no-store")
-			s.writeJSON(w, 200, rec)
+			s.writeReportJSON(w, r, rec)
 			return
 		}
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
@@ -520,16 +523,32 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	if result.Truncated {
 		w.Header().Set("X-AIStudio-Export-Truncated", "true")
 	}
-	sendTimeout := s.streamSendTimeout()
-	if sendTimeout <= 0 {
-		sendTimeout = 30 * time.Second
-	}
-	writeHistoryExport(ctx, w, file, sendTimeout)
+	s.writeDownloadContext(ctx, w, func(out http.ResponseWriter) { _, _ = io.Copy(out, file) })
 }
 
-type historyExportWriter func([]byte) (int, error)
+// Large log pages, request details and snapshot downloads can block on the
+// same client backpressure as an export. Do not arm a timer during a DB read.
+func (s *Server) writeReportJSON(w http.ResponseWriter, r *http.Request, v any) {
+	s.writeDownload(w, r, func(out http.ResponseWriter) { s.writeJSON(out, http.StatusOK, v) })
+}
 
-func (w historyExportWriter) Write(p []byte) (int, error) { return w(p) }
+func (s *Server) writeDownload(w http.ResponseWriter, r *http.Request, send func(http.ResponseWriter)) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(s.lifetime, cancel)
+	defer stop()
+	if s.lifetime.Err() != nil {
+		w.Header().Del("Content-Disposition")
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "服务正在关闭"})
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		w.Header().Del("Content-Disposition")
+		s.writeHistoryError(w, ctx, err, "无法发送记录")
+		return
+	}
+	s.writeDownloadContext(ctx, w, send)
+}
 
 // watchWriteDeadline bounds each management stream write and interrupts a
 // stalled socket on cancellation. Stop the watcher before ServeHTTP returns.
@@ -581,22 +600,36 @@ func watchWriteDeadline(ctx context.Context, w http.ResponseWriter, sendTimeout 
 	return set, cleanup
 }
 
-func writeHistoryExport(ctx context.Context, w http.ResponseWriter, file io.Reader, sendTimeout time.Duration) {
+type downloadWriter struct {
+	http.ResponseWriter
+	setDeadline func(bool) error
+}
+
+// json.Encoder sends the entire page with one Write. Renew the stall
+// timeout in the same sized chunks as a file copy, retaining the total limit.
+func (w downloadWriter) Write(p []byte) (int, error) {
+	for part := range slices.Chunk(p, 32<<10) {
+		// Cancellation between chunks doesn't interrupt a socket write. An
+		// ordinary return would finish the truncated response with a clean EOF.
+		if err := w.setDeadline(true); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if n, err := w.ResponseWriter.Write(part); err != nil || n != len(part) {
+			panic(http.ErrAbortHandler)
+		}
+		_ = w.setDeadline(false)
+	}
+	return len(p), nil
+}
+
+func (s *Server) writeDownloadContext(ctx context.Context, w http.ResponseWriter, send func(http.ResponseWriter)) {
+	sendTimeout := s.streamSendTimeout()
+	if sendTimeout <= 0 {
+		sendTimeout = 30 * time.Second
+	}
 	setDeadline, stop := watchWriteDeadline(ctx, w, sendTimeout)
 	defer stop()
-	if _, err := io.Copy(historyExportWriter(func(p []byte) (int, error) {
-		if err := setDeadline(true); err != nil {
-			return 0, err
-		}
-		n, err := w.Write(p)
-		if err == nil {
-			// An HTTP/2 deadline can reset a stream while the file is read.
-			_ = setDeadline(false)
-		}
-		return n, err
-	}), file); err != nil {
-		return
-	}
+	send(downloadWriter{w, setDeadline})
 	if err := setDeadline(true); err == nil {
 		if err := http.NewResponseController(w).Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
 			_ = setDeadline(false)
@@ -679,7 +712,7 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	}
 	if isDownload {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(rec.RequestID)+`.client.json"`)
-		s.writeJSON(w, 200, clientReq)
+		s.writeReportJSON(w, r, clientReq)
 		return
 	}
 	var parsedBody json.RawMessage
@@ -690,7 +723,7 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	if legacy {
 		note = "只读旧版请求副本（已脱敏并重新序列化，不是客户端原文）。"
 	}
-	s.writeJSON(w, 200, map[string]any{
+	s.writeReportJSON(w, r, map[string]any{
 		"available": true,
 		"note":      note,
 		"payload": map[string]any{

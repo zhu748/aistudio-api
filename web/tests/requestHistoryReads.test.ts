@@ -122,3 +122,38 @@ test('reset clears unsubmitted filter controls even on the unfiltered route', as
   ui.active[0].reply(empty)
   await reset
 })
+
+test('a slow active read does not block paging a completed history response', async () => {
+  const ui = setup()
+  ui.history[0].reply(page(1, 64))
+  await flush()
+  expect(ui.state.displayed.value.page).toBe(1)
+  expect(ui.state.loading.value).toBe(false)
+  await ui.state.turn(1)
+  await nextTick()
+  expect(ui.history).toHaveLength(2)
+  expect(ui.active).toHaveLength(1)
+  ui.history[1].reply(page(2, 64))
+  ui.active[0].reply(empty)
+  await flush()
+  expect(ui.state.displayed.value.page).toBe(2)
+})
+
+test('a page turn and automatic correction preserve the filter draft until filters change', async () => {
+  const ui = setup({ model: 'saved' })
+  ui.history[0].reply(page(1, 64))
+  ui.active[0].reply(empty)
+  await flush()
+  expect(ui.state.filters.value.model).toBe('saved')
+  ui.state.filters.value.model = 'draft'
+  ui.state.filters.value.search = 'unsubmitted'
+  await ui.state.turn(1)
+  await nextTick()
+  expect(ui.state.filters.value).toMatchObject({ model: 'draft', search: 'unsubmitted' })
+  ui.history[1].reply(page(2, 30))
+  await flush()
+  expect(ui.queries()).toEqual({ page: '1', model: 'saved' })
+  expect(ui.state.filters.value).toMatchObject({ model: 'draft', search: 'unsubmitted' })
+  await ui.navigate({ model: 'linked' })
+  expect(ui.state.filters.value).toMatchObject({ model: 'linked', search: '' })
+})

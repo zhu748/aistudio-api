@@ -1,10 +1,19 @@
-import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 
 plugin({ name: 'request-detail-preview-test', setup(build) {
+  // This fixture installs its own document and clock. Keep the real scheduler,
+  // but don't transfer its singleton visibility listener to other test files.
+  build.onResolve({ filter: /usePolling\.ts$/ }, ({ importer }) =>
+    importer.endsWith('/RequestDetail.vue')
+      ? { path: `${import.meta.dir}/../src/composables/usePolling.ts`, namespace: 'request-detail-preview-polling' }
+      : undefined)
+  build.onLoad({ filter: /.*/, namespace: 'request-detail-preview-polling' }, async ({ path }) => ({
+    contents: await Bun.file(path).text(), loader: 'ts',
+  }))
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     importer.endsWith('/RequestDetail.vue') ? { path, namespace: 'request-detail-preview-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'request-detail-preview-child' }, ({ path }) => ({
@@ -56,14 +65,16 @@ afterEach(async () => {
   mock.restore()
 })
 
-function fixture() {
+function fixture(record: { result: string; status_code: number; delivery_state: string } = { result: 'success', status_code: 200, delivery_state: '' }) {
   const props = reactive({ requestId: 'A +/汉字', initialTab: 'payload' })
   const calls: { url: URL; signal?: AbortSignal; reply: (note?: string, status?: number) => void }[] = []
+  let recordReads = 0
   spyOn(globalThis, 'fetch').mockImplementation((input, request) => {
     const url = new URL(String(input), 'http://localhost')
     if (!/\/(payload|upstream)$/.test(url.pathname)) {
+      recordReads++
       return Promise.resolve(Response.json({
-        request_id: props.requestId, result: 'success', started_at: 0, usage: {}, attempts: [], events: [],
+        request_id: props.requestId, ...record, started_at: 0, usage: {}, attempts: [], events: [],
       }))
     }
     // Not all intermediaries honor moving away. Resolve manually after observing abort
@@ -83,7 +94,7 @@ function fixture() {
   dispose = async () => { unmount(); for (const call of calls) call.reply(); await flush() }
 
   return {
-    calls, props, root, unmount,
+    calls, props, root, unmount, recordReads: () => recordReads,
     async click(label: string) {
       const button = root.descendants.find(node => ['button', 'test-button'].includes(node.tag) && node.label.trim() === label)
       if (typeof button?.props.onClick !== 'function') throw new Error(`Missing control: ${label}`)
@@ -167,3 +178,50 @@ test('one failed preview shows its error immediately; a later explicit refresh r
   expect(ui.root.label).toContain('更新归档预览')
   expect(ui.root.label).not.toContain('客户端预览读取失败')
 })
+
+for (const outcome of ['delivered', 'expired'] as const) {
+  test(`receipt-only polling updates a finished record after ${outcome} and then stops reading`, async () => {
+    const saved = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+    const install = (key: string, value: unknown) => Object.defineProperty(globalThis, key, { configurable: true, value })
+    install('document', Object.assign(new EventTarget(), { hidden: false }))
+    jest.useFakeTimers()
+    install('window', { location: { protocol: 'http:' }, setTimeout })
+    const tick = async (ms: number) => {
+      jest.advanceTimersByTime(ms)
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+      await nextTick()
+    }
+    const record = { result: 'success', status_code: 0, delivery_state: 'awaiting_delivery' }
+    try {
+      const ui = fixture(record)
+      await tick(0)
+      expect(ui.recordReads()).toBe(1)
+      expect(ui.root.label).toContain('等待交付')
+      expect(ui.calls).toHaveLength(2)
+      for (const call of ui.calls) call.reply()
+      Object.assign(record, {
+        result: outcome === 'delivered' ? 'success' : 'cancelled',
+        status_code: outcome === 'delivered' ? 200 : 0,
+        delivery_state: outcome,
+      })
+      await tick(5000)
+      expect(ui.recordReads()).toBe(2)
+      expect(ui.root.label).toContain(outcome === 'delivered' ? '已交付' : '交付已过期')
+      expect(ui.root.label).not.toContain('等待交付')
+      await tick(15000)
+      expect(ui.recordReads()).toBe(2)
+      expect(ui.calls).toHaveLength(2)
+    } finally {
+      // Unmount before restoring the clocks, including on assertion failures.
+      const cleanup = dispose?.()
+      dispose = undefined
+      await tick(0)
+      await cleanup
+      jest.useRealTimers()
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+        else Reflect.deleteProperty(globalThis, key)
+      }
+    }
+  })
+}

@@ -10,8 +10,9 @@ import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import {
   duration,
-  resultClass,
-  resultLabels,
+  requestDeliveryPending,
+  requestResultClass,
+  requestResultLabel,
   protocolLabels,
   stageLabels,
   downloadBlob,
@@ -154,7 +155,11 @@ watch(
 watch(() => [props.requestId, tab.value], loadCurrentTab, { immediate: true })
 usePolling(
   async () => {
-    if (props.requestId && record.value?.result === 'running' && !loading.value) await refresh()
+    if (!props.requestId || loading.value) return
+    if (record.value?.result === 'running') await refresh()
+    // A finished producer can still be waiting for client delivery. Reload
+    // the record without repeating the independent preview and log queries.
+    else if (record.value && requestDeliveryPending(record.value)) await load()
   },
   5000,
   { immediate: false },
@@ -233,8 +238,8 @@ async function downloadClientCapture() {
       <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/65 p-3">
         <span
           class="status-pill"
-          :class="resultClass(record.result)"
-        >{{ resultLabels[record.result] || record.result
+          :class="requestResultClass(record)"
+        >{{ requestResultLabel(record, true)
         }}<span
           v-if="record.result === 'running'"
           class="ml-2"

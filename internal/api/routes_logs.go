@@ -74,7 +74,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			resp["ring_id"] = cursor.ID
 			resp["ring_seq"] = cursor.Seq
 		}
-		s.writeJSON(w, 200, resp)
+		s.writeReportJSON(w, r, resp)
 	case path == "/stream-ticket":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -94,6 +94,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		page := query.intRange("page", 1, 1, math.MaxInt)
 		pageSize := query.intRange("page_size", 100, 1, 500)
 		search := query.text("search", 256)
+		itemsOnly := query.boolean("items_only")
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
@@ -124,10 +125,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if slice == nil {
 			slice = []logging.Entry{}
 		}
-		s.writeJSON(w, 200, map[string]any{
+		resp := map[string]any{
 			"ok":              true,
 			"items":           slice,
-			"logs":            slice,
 			"count":           len(slice),
 			"total":           total,
 			"capacity":        capacity,
@@ -135,7 +135,11 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"page_size":       pageSize,
 			"total_truncated": false,
 			"dropped":         logging.ArchiveDropped(),
-		})
+		}
+		if !itemsOnly {
+			resp["logs"] = slice // Legacy alias; the console already reads items.
+		}
+		s.writeReportJSON(w, r, resp)
 	case path == "/stream":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})

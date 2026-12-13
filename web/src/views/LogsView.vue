@@ -15,6 +15,7 @@ import Button from '@/components/ui/Button.vue'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 const route = useRoute()
 function linkedValue(key: string) {
@@ -64,6 +65,7 @@ const SNAPSHOT_WAIT_MS = 15000
 const logContainer = ref<HTMLElement | null>(null)
 const authStore = useAuthStore()
 const toast = useToastStore()
+const ticketReads = useReadOwner()
 let es: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 type RefreshResult = boolean | typeof refreshSuperseded
@@ -233,6 +235,7 @@ function queueLogEntry(entry: LiveEntry) {
 }
 
 function closeStream() {
+  ticketReads.cancel()
   finishRefresh?.(refreshSuperseded)
   // 先冲刷缓冲余量：重连 snapshot 会整体替换 entries，未提交的旧流日志
   // 必须先落地，否则会在 snapshot 之后被追加造成乱序。
@@ -261,8 +264,10 @@ async function openStream(seq: number) {
 
   const authRequired = authStore.authEnabled
   if (authRequired) {
+    const signal = ticketReads.begin()
+    if (!signal) return
     try {
-      const res = await systemApi.createLogStreamTicket()
+      const res = await systemApi.createLogStreamTicket(signal)
       if (!isCurrent(seq)) return
       if (!res.ticket) {
         loadError.value = '无法获取日志流访问票据'
@@ -277,6 +282,8 @@ async function openStream(seq: number) {
       loadError.value = '无法获取日志流访问票据，5 秒后自动重试'
       scheduleReconnect(seq)
       return
+    } finally {
+      ticketReads.finish(signal)
     }
   }
 

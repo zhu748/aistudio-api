@@ -127,6 +127,7 @@ export interface RequestRecord {
   first_thought_ms?: number | null
   generation_ms?: number | null
   finished_at?: number
+  delivery_state?: string | null
   protocol?: string
   requested_model?: string
   account_name?: string
@@ -156,7 +157,7 @@ export interface RequestRecord {
 export type RequestSummary = Pick<RequestRecord,
   'request_id' | 'started_at' | 'model' | 'account_id' |
   'key_id' | 'result' | 'status_code' | 'is_stream' |
-  'elapsed_ms' | 'first_byte_ms'
+  'elapsed_ms' | 'first_byte_ms' | 'delivery_state'
 > & {
   requested_model: string | null
   protocol: string | null
@@ -308,7 +309,9 @@ export const operationsApi = {
     return request<{ removed: number }>('/api/requests', { method: 'DELETE' })
   },
   logs(params: URLSearchParams, signal?: AbortSignal) {
-    return request<Page<LogEntry>>(`/api/logs/history?${params}`, { signal })
+    const query = new URLSearchParams(params)
+    query.set('items_only', 'true')
+    return request<Page<LogEntry>>(`/api/logs/history?${query}`, { signal })
   },
   proxies() {
     return request<ProxyStatus>('/api/proxies')

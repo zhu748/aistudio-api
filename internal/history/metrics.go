@@ -265,7 +265,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		json_extract(payload, '$.reasoning_tokens'),
 		json_extract(payload, '$.cached_tokens'),
 		json_extract(payload, '$.finish_reason'),
-		json_extract(payload, '$.attempt_count')` + finishedSource + strings.Join(clauses, " AND ")
+		json_extract(payload, '$.attempt_count')` + finishedSource + " WHERE " + strings.Join(clauses, " AND ")
 	rows, err := db.QueryContext(ctx, query, params...)
 	if err != nil {
 		return nil, err

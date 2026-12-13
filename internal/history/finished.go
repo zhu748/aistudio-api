@@ -5,9 +5,9 @@ import (
 	"database/sql"
 )
 
-const finishedSource = " FROM finished_requests WHERE "
+const finishedSource = " FROM finished_requests"
 const finishedWithDetail = ` FROM finished_requests LEFT JOIN
-	(SELECT request_id, payload AS detail FROM requests) USING (request_id) WHERE `
+	(SELECT request_id, payload AS detail FROM requests) USING (request_id)`
 
 // initFinishedIndex keeps frequently queried fields on small SQLite pages.
 // The original table remains the source of truth for full records. Triggers

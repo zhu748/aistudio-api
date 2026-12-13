@@ -24,3 +24,18 @@ test.each([
     globalThis.fetch = originalFetch
   }
 })
+
+test('log pages request only items without mutating the caller’s filters', async () => {
+  const filters = new URLSearchParams({ page: '2', search: 'a&b' })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
+    expect(String(url)).toBe('/api/logs/history?page=2&search=a%26b&items_only=true')
+    return Response.json({ page: 2, items: [{ message: 'fixture' }] })
+  }, { preconnect: originalFetch.preconnect })
+  try {
+    expect((await operationsApi.logs(filters)).items[0]?.message).toBe('fixture')
+    expect(filters.toString()).toBe('page=2&search=a%26b')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

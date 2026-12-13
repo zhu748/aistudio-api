@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -88,6 +89,14 @@ func TestLogRoutesReportRingOccupancyAndDefaultCategory(t *testing.T) {
 	result = get("/api/logs/history?search=chronology")
 	if result["total"] != 1.0 || result["dropped"] != 0.0 || result["total_truncated"] != false {
 		t.Fatalf("archive default: %+v", result)
+	}
+	if !reflect.DeepEqual(result["logs"], result["items"]) || result["logs"] == nil {
+		t.Fatal("missing legacy logs alias")
+	}
+	delete(result, "logs")
+	slim := get("/api/logs/history?search=chronology&items_only=true")
+	if !reflect.DeepEqual(slim, result) {
+		t.Fatalf("items_only must omit only the logs alias: %+v", slim)
 	}
 	result = get("/api/logs/history?category=all&search=chronology")
 	if result["total"] != 2.0 {

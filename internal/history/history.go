@@ -115,6 +115,10 @@ func (r Record) Summary() map[string]any {
 	if r.Stage != "" {
 		stage = r.Stage
 	}
+	var delivery any
+	if r.DeliveryState != "" {
+		delivery = r.DeliveryState
+	}
 	var elapsed any = r.ElapsedMs
 	if r.Result == "running" && r.ElapsedMs == 0 {
 		elapsed = nil
@@ -129,6 +133,7 @@ func (r Record) Summary() map[string]any {
 		"account_name":    accName,
 		"key_id":          r.KeyID,
 		"result":          r.Result,
+		"delivery_state":  delivery,
 		"stage":           stage,
 		"status_code":     r.StatusCode,
 		"is_stream":       r.IsStream,
@@ -395,10 +400,12 @@ func (s *Store) cleanupLocked() error {
 	if s.maxRows <= 0 {
 		return nil
 	}
-	_, err := s.db.Exec(
-		"DELETE FROM requests WHERE request_id IN (SELECT request_id FROM requests WHERE result != 'running' ORDER BY started_at DESC, request_id DESC LIMIT -1 OFFSET ?)",
-		s.maxRows,
-	)
+	// Count the finished projection and visit only the entries to evict.
+	// Skipping the entire retained window costs more when few rows overflow.
+	_, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+		SELECT request_id FROM finished_requests ORDER BY started_at, request_id
+		LIMIT (SELECT max(0, count(*) - ?) FROM finished_requests)
+	)`, s.maxRows)
 	return err
 }
 
@@ -634,7 +641,7 @@ func exportSuffix(itemsOnly bool, result ExportResult) string {
 }
 
 func (f QueryFilters) conditions() (string, []any) {
-	clauses := []string{"result != 'running'"}
+	var clauses []string
 	var params []any
 	for _, column := range []struct {
 		name, value, emptyValue string
@@ -706,7 +713,12 @@ func (f QueryFilters) conditions() (string, []any) {
 		clauses = append(clauses, "json_extract(payload, '$.elapsed_ms') >= ?")
 		params = append(params, f.MinElapsed)
 	}
-	return strings.Join(clauses, " AND "), params
+	// Running requests never enter the finished projection. Without a filter,
+	// SQLite can count its index pages rather than test every row.
+	if len(clauses) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(clauses, " AND "), params
 }
 
 func decodeRecord(payload string) (Record, bool) {
@@ -757,6 +769,7 @@ func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters 
 		'protocol', NULLIF(json_extract(payload, '$.protocol'), ''),
 		'account_id', account_id, 'account_name', NULLIF(json_extract(payload, '$.account_name'), ''),
 		'key_id', key_id, 'result', result, 'stage', NULLIF(json_extract(payload, '$.stage'), ''),
+		'delivery_state', NULLIF(json_extract(payload, '$.delivery_state'), ''),
 		'status_code', status_code,
 		'is_stream', json(CASE WHEN json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
 		'elapsed_ms', json_extract(payload, '$.elapsed_ms'),

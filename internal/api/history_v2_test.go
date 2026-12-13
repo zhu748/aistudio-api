@@ -49,7 +49,7 @@ func TestPythonPortInvalidHistoryFiltersNeverBroadenRead(t *testing.T) {
 		"/api/requests/active?summary=never", "/api/requests/stats?lookback_hours=337",
 		"/api/requests/stats?since=1&since=bad",
 		"/api/requests/req_single/payload?download=never",
-		"/api/logs/history?page_size=501",
+		"/api/logs/history?page_size=501", "/api/logs/history?items_only=not-a-bool",
 	} {
 		t.Run(path, func(t *testing.T) {
 			w := historyV2Request(h, path, "admin-fixture")
