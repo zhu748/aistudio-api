@@ -4,6 +4,7 @@
 package signatures
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -172,81 +174,100 @@ func readTurnProof(value any) *TurnSignatureProof {
 	return proof
 }
 
-func writeJSONNoEscape(sb *strings.Builder, v any) {
-	var tmp strings.Builder
-	enc := json.NewEncoder(&tmp)
+// Scan only short ASCII keys and values such as call IDs and hex digests.
+// Bound the extra pass when an escape appears at the end of a long string.
+func writeCanonicalString(dst *bytes.Buffer, value string) {
+	if len(value) > 128 {
+		writeJSONNoEscape(dst, value)
+		return
+	}
+	for i := range len(value) {
+		c := value[i]
+		if c < ' ' || c >= 0x80 || c == '"' || c == '\\' {
+			writeJSONNoEscape(dst, value)
+			return
+		}
+	}
+	dst.WriteByte('"')
+	dst.WriteString(value)
+	dst.WriteByte('"')
+}
+
+func writeJSONNoEscape(dst *bytes.Buffer, v any) {
+	enc := json.NewEncoder(dst)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-	s := tmp.String()
-	sb.WriteString(strings.TrimSuffix(s, "\n"))
+	if enc.Encode(v) == nil {
+		dst.Truncate(dst.Len() - 1) // Remove the encoder's trailing newline.
+	}
 }
 
-// CanonicalJSON serializes with sorted map keys and no HTML escaping, matching
-// the Python json.dumps(sort_keys=True, separators=(",", ":")) shape closely
-// enough for stable in-process hashing.
+// CanonicalJSON serializes history with sorted map keys and no HTML escaping.
+// Hash uses the same bytes for persisted cache keys as well as in-memory lookups.
 func CanonicalJSON(value any) string {
-	var sb strings.Builder
-	encodeCanonical(&sb, value)
-	return sb.String()
+	return string(canonicalBytes(value))
 }
 
-func encodeCanonical(sb *strings.Builder, value any) {
+func canonicalBytes(value any) []byte {
+	var dst bytes.Buffer
+	encodeCanonical(&dst, value)
+	return dst.Bytes()
+}
+
+func encodeCanonical(dst *bytes.Buffer, value any) {
 	switch v := value.(type) {
 	case nil:
-		sb.WriteString("null")
+		dst.WriteString("null")
 	case bool:
 		if v {
-			sb.WriteString("true")
+			dst.WriteString("true")
 		} else {
-			sb.WriteString("false")
+			dst.WriteString("false")
 		}
 	case string:
-		writeJSONNoEscape(sb, v)
+		writeCanonicalString(dst, v)
 	case json.Number:
-		sb.WriteString(v.String())
+		dst.WriteString(v.String())
 	case int:
-		b, _ := json.Marshal(v)
-		sb.Write(b)
+		dst.Write(strconv.AppendInt(dst.AvailableBuffer(), int64(v), 10))
 	case int64:
-		b, _ := json.Marshal(v)
-		sb.Write(b)
+		dst.Write(strconv.AppendInt(dst.AvailableBuffer(), v, 10))
 	case float64:
 		b, _ := json.Marshal(v)
-		sb.Write(b)
+		dst.Write(b)
 	case []any:
-		sb.WriteByte('[')
+		dst.WriteByte('[')
 		for i, item := range v {
 			if i > 0 {
-				sb.WriteByte(',')
+				dst.WriteByte(',')
 			}
-			encodeCanonical(sb, item)
+			encodeCanonical(dst, item)
 		}
-		sb.WriteByte(']')
+		dst.WriteByte(']')
 	case map[string]any:
 		keys := make([]string, 0, len(v))
 		for k := range v {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		sb.WriteByte('{')
+		dst.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
-				sb.WriteByte(',')
+				dst.WriteByte(',')
 			}
-			writeJSONNoEscape(sb, k)
-			sb.WriteByte(':')
-			encodeCanonical(sb, v[k])
+			writeCanonicalString(dst, k)
+			dst.WriteByte(':')
+			encodeCanonical(dst, v[k])
 		}
-		sb.WriteByte('}')
+		dst.WriteByte('}')
 	default:
 		// Fall back to the standard marshaller without HTML escaping.
-		writeJSONNoEscape(sb, v)
+		writeJSONNoEscape(dst, v)
 	}
 }
 
 // Hash canonicalizes then digests a value.
 func Hash(value any) string {
-	sum := sha256.Sum256([]byte(CanonicalJSON(value)))
+	sum := sha256.Sum256(canonicalBytes(value))
 	return hex.EncodeToString(sum[:])
 }
 
