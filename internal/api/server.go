@@ -57,6 +57,7 @@ type Server struct {
 	mu                   sync.Mutex
 	updateOnce           sync.Once
 	updates              *updateManager
+	updateGuard          updateGuard // shares mu with model request admission
 	configApplyMu        sync.Mutex
 	sessionSaveMu        sync.Mutex
 	sessionLoadFailed    bool // protected by sessionSaveMu; never overwrite an unreadable store
@@ -359,6 +360,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		// Concurrency limiter for model calls.
 		if isModelRequest {
 			s.mu.Lock()
+			if s.updateGuard.submitting {
+				s.mu.Unlock()
+				w.Header().Set("Retry-After", "1")
+				s.writeModelError(w, r, http.StatusServiceUnavailable, "Deployment submission in progress", "UNAVAILABLE")
+				return
+			}
 			if s.active >= s.Settings.MaxConcurrentRequests {
 				s.mu.Unlock()
 				s.writeModelError(w, r, 429, "Concurrent request limit reached", "RESOURCE_EXHAUSTED")

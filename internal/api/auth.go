@@ -170,7 +170,7 @@ func (s *Server) requireWebAuth(next http.HandlerFunc) http.HandlerFunc {
 		if s.Settings.WebPassword != "" {
 			if constantEqual(token, s.Settings.WebPassword) || s.validSession(token) {
 				s.clearAuthFailures(r)
-				next(w, r)
+				s.serveAdminWithUpdateGuard(w, r, next)
 				return
 			}
 		} else if validAPIKey(token, keys) {

@@ -2,7 +2,7 @@ export class ApiError extends Error {
   status: number
   detail: string
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, readonly code?: string) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
@@ -143,8 +143,10 @@ async function readResponse<T>(
       }
 
       let errorDetail = `请求失败 (${response.status})`
+      let errorCode: string | undefined
       try {
         const errJson = await response.json()
+        if (typeof errJson?.code === 'string') errorCode = errJson.code
         if (errJson && typeof errJson.detail === 'string') {
           errorDetail = errJson.detail
         } else if (errJson && typeof errJson.detail?.message === 'string') {
@@ -158,7 +160,7 @@ async function readResponse<T>(
       } catch {
         // ignore json parse error
       }
-      throw new ApiError(response.status, errorDetail)
+      throw new ApiError(response.status, errorDetail, errorCode)
     }
 
     // 读取响应体也必须在超时窗口内：否则慢速滴流的响应体可以无限挂起

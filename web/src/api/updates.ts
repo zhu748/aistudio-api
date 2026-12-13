@@ -38,10 +38,13 @@ interface LiveDeployment {
   busy: boolean
   deployment?: Deployment
 }
+function isDeployID(id: unknown): id is string {
+  return typeof id === 'string' && /^dep-[a-z0-9]{8,64}$/.test(id)
+}
 
-function post<T>(path: string, data: object = {}) {
+function post<T>(path: string, data: object = {}, expectedStatus?: number) {
   return request<T>(`/api/updates/${path}`, {
-    method: 'POST', body: JSON.stringify(data), redirect: 'error', cache: 'no-store',
+    method: 'POST', body: JSON.stringify(data), redirect: 'error', cache: 'no-store', expectedStatus,
   })
 }
 
@@ -51,16 +54,23 @@ export const updatesApi = {
   token: (token: string, revision: string) => post<UpdateInfo>('token', { token, revision }),
   async apply(check: VersionCheck): Promise<Deployment> {
     if (!check.confirmation || !/^[a-f0-9]{40}$/.test(check.head)) throw new Error('请重新检查版本。')
-    return post<Deployment>('apply', {
+    const receipt = await post<Deployment>('apply', {
       target: check.head, confirmation: check.confirmation, accept_ephemeral: true,
-    })
+    }, 202)
+    if (receipt?.target !== check.head || !isDeployID(receipt.previous)
+      || (receipt.state === 'submitted'
+        ? !isDeployID(receipt.id) || receipt.id === receipt.previous
+        : (receipt.state !== 'queued' && receipt.state !== 'uncertain') || receipt.id !== undefined)) {
+      throw new Error('invalid deployment receipt')
+    }
+    return receipt
   },
   async verify(receipt: Deployment) {
     const status = await post<LiveDeployment>('status')
     if (status.deployment?.state === 'failed' && status.deployment.target === receipt.target
       && status.deployment.id === receipt.id) return 'failed'
     if (status.current !== receipt.target || status.live !== receipt.target || status.busy !== false
-      || !/^dep-[a-z0-9]+$/.test(status.live_id) || status.live_id === receipt.previous
+      || !isDeployID(status.live_id) || status.live_id === receipt.previous
       || (receipt.id && receipt.id !== status.live_id)) return 'pending'
     const opts = { cache: 'no-store', redirect: 'error', timeoutMs: 6000 } as const
     const health = await request<{ status: string }>('/healthz', opts)

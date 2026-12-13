@@ -103,6 +103,7 @@ type updateManager struct {
 	mu                             sync.Mutex
 	client                         http.Client
 	info                           updateInfo
+	lastFailure                    *deployReceipt
 	token                          githubCredential
 	branch, release                metadataCache
 	githubRetry                    time.Time
@@ -196,6 +197,11 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(s.lifetime, cancel)
 	defer stop()
+	// A slow upload may have finished after the administrator signed out.
+	if path != "" && (!s.isAdminPasswordSession(r) || ctx.Err() != nil || s.lifetime.Err() != nil) {
+		fail(403, "会话已失效或请求已取消。")
+		return
+	}
 	switch path {
 	case "":
 		if c := m.info.Check; c != nil && time.Since(c.CheckedAt) > time.Minute {
@@ -220,11 +226,20 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 			m.info.Check = m.check(ctx, s, r, false)
 		}
 	case "/apply":
+		if m.info.Pending != nil {
+			fail(409, "已有待核实的部署，请检查状态。")
+			return
+		}
+		// A network intermediary can return its own 4xx even after acceptance.
+		// Only a definitive rejection should clear the UI's provisional receipt.
+		reject := func(detail string) {
+			s.writeJSON(w, 409, map[string]string{"code": "update_not_submitted", "detail": detail})
+		}
 		c := m.info.Check
 		if !input.AcceptEphemeral || c == nil || c.Confirmation == "" ||
 			input.Confirmation != c.Confirmation || input.Target != c.Head ||
-			m.info.Pending != nil || time.Since(c.CheckedAt) > 2*time.Minute {
-			fail(409, "确认已失效或目标不匹配，请重新检查版本。")
+			time.Since(c.CheckedAt) > 2*time.Minute {
+			reject("确认已失效或目标不匹配，请重新检查版本。")
 			return
 		}
 		// Consume once, even on an ambiguous network error. Re-read both
@@ -232,24 +247,16 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		m.info.Check = nil
 		proof := m.check(ctx, s, r, true)
 		if proof.Confirmation == "" || proof.Head != c.Head || proof.RunID != c.RunID ||
-			proof.runAttempt != c.runAttempt || proof.liveID != c.liveID ||
-			!s.isAdminPasswordSession(r) || ctx.Err() != nil {
-			fail(409, "部署条件已变化或无法复核，未提交。请重新检查版本。")
+			proof.runAttempt != c.runAttempt || proof.liveID != c.liveID {
+			reject("部署条件已变化或无法复核，未提交。请重新检查版本。")
 			return
 		}
-		s.mu.Lock()
-		inFlight := s.active != 0 || len(s.activeTrackers) != 0
-		s.mu.Unlock()
-		if inFlight {
-			fail(409, "仍有生成请求，请在空闲时重新检查。")
+		result, reason := m.submitIfIdle(ctx, s, r, proof)
+		if reason != "" {
+			reject(reason)
 			return
 		}
-		result, ok := m.deploy(ctx, proof)
-		if !ok {
-			fail(409, "Render 拒绝部署，请检查权限、限额及服务状态。")
-			return
-		}
-		m.info.Pending = result
+		m.info.Pending, m.lastFailure = result, nil
 		s.writeJSON(w, 202, result)
 		return
 	case "/status":
@@ -310,9 +317,6 @@ func (m *updateManager) check(ctx context.Context, s *Server, r *http.Request, a
 		if c.Reason == "" && apply {
 			if head, err := m.mainHead(ctx); err != "" || head != c.Head {
 				c.Reason = "主分支已变化，请重新检查。"
-			}
-			if c.Reason == "" {
-				c.Reason = m.renderEligibility(s, r)
 			}
 		}
 		if c.Reason == "" {

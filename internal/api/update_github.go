@@ -68,6 +68,7 @@ func (m *updateManager) github(ctx context.Context, path string, out any, cache 
 		if cache != nil && cache.value != "" && cache.etag != "" {
 			return 304, ""
 		}
+		return 0, githubUnavailable
 	case 401:
 		return 401, "GitHub 令牌无效或已过期。"
 	case 403, 429:

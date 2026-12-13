@@ -58,7 +58,7 @@ async function run(action: string, task: () => Promise<void>) {
   try {
     await task()
   } catch (err) {
-    problem.value = err instanceof ApiError && err.status > 0 ? err.message : '请求未确认，请检查网络和服务状态。'
+    problem.value = err instanceof ApiError && err.status >= 400 ? err.message : '请求未确认，请检查网络和服务状态。'
     if (info.value) info.value.check = undefined
   } finally {
     busy.value = ''
@@ -93,11 +93,10 @@ function apply() {
     remember({ target: candidate.head, previous: '', state: 'uncertain' })
     if (info.value) info.value.check = undefined
     try {
-      const receipt = await updatesApi.apply(candidate)
-      if (receipt?.target !== candidate.head) throw new Error('invalid receipt')
-      remember(receipt)
+      remember(await updatesApi.apply(candidate))
     } catch (err) {
-      if (err instanceof ApiError && err.status >= 400 && err.status < 500) remember()
+      // A proxy's error status alone cannot tell us whether the POST arrived.
+      if (err instanceof ApiError && err.status === 409 && err.code === 'update_not_submitted') remember()
       throw err
     }
   })
@@ -138,15 +137,25 @@ onMounted(() => { void load() })
             zhu748/aistudio-api · 手动检查，结果缓存 1 分钟
           </p>
         </div>
-        <Button
-          size="sm"
-          variant="primary"
-          :disabled="!!busy"
-          :loading="busy === 'check' || busy === 'load'"
-          @click="load(!!info)"
-        >
-          {{ info ? '检查更新' : '读取版本' }}
-        </Button>
+        <div class="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            :disabled="!!busy"
+            :loading="busy === 'load'"
+            @click="load()"
+          >
+            读取本机信息
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            :disabled="!!busy || !info"
+            :loading="busy === 'check'"
+            @click="load(true)"
+          >
+            检查更新
+          </Button>
+        </div>
       </div>
       <template v-if="info">
         <div class="grid gap-3 sm:grid-cols-2">
@@ -233,6 +242,9 @@ onMounted(() => { void load() })
             上次活动部署：{{ pending.previous }}。如需回滚请在 Render 操作。
           </p>
           <p>切换后可能需要重新登录，再回到此处核验。</p>
+          <p v-if="!info.pending">
+            先在 Render 核实结果再清除记录。清除记录不会取消部署。
+          </p>
           <Button
             size="sm"
             :disabled="!!busy"

@@ -52,12 +52,23 @@ func (m *updateManager) renderEligibility(s *Server, r *http.Request) string {
 		s.Settings.PersistRotator || s.Settings.AuthFile != "" || !config.UsesShippedConfig() {
 		return "未确认无状态运行或存在本地配置、历史等持久数据，已禁止在线替换。"
 	}
+	s.mu.Lock()
+	edited := s.updateGuard.accountsEdited
+	s.mu.Unlock()
+	if edited {
+		return "本进程有本地账号或预设操作，无法确认可从环境重建。请先备份并手动更新。"
+	}
 	if s.Store == nil {
 		return "无法核实本地账号状态。"
 	}
 	for _, a := range s.Store.List() {
 		if a.Source != "environment" {
 			return "检测到本地导入账号，不能在线替换。"
+		}
+	}
+	for _, p := range s.Store.Presets() {
+		if !p.IsSystem {
+			return "检测到本地账号预设，不能在线替换。"
 		}
 	}
 	if m.hostname == "" || !strings.HasSuffix(m.hostname, ".onrender.com") || r.Host != m.hostname || r.Header.Get("Origin") != "https://"+m.hostname {
@@ -136,6 +147,9 @@ func (m *updateManager) deploymentStatus(ctx context.Context) (renderStatus, str
 	if status.LiveID == "" {
 		return status, renderUnavailable
 	}
+	// Another tab (or a lost response) must not consume the only record
+	// of failure. Keep at most one terminal receipt until the next submit.
+	status.Deployment = m.lastFailure
 	if p := m.info.Pending; p != nil {
 		status.Deployment = p
 		if p.ID != "" {
@@ -146,6 +160,7 @@ func (m *updateManager) deploymentStatus(ctx context.Context) (renderStatus, str
 			switch dep.Status {
 			case "canceled", "build_failed", "pre_deploy_failed", "update_failed", "deactivated":
 				p.State = "failed"
+				m.lastFailure = p
 				m.info.Pending = nil
 				m.info.Check = nil
 			case "created", "queued", "build_in_progress", "pre_deploy_in_progress", "update_in_progress", "live":
@@ -187,4 +202,68 @@ func (m *updateManager) deploy(ctx context.Context, c *updateCheck) (*deployRece
 		return nil, false
 	}
 	return p, true
+}
+
+// updateGuard is protected by Server.mu. Keep the lock out of handlers and
+// network calls; only the final recheck and POST need exclusive admission.
+type updateGuard struct {
+	edits          int
+	accountsEdited bool
+	submitting     bool
+}
+
+func (s *Server) serveAdminWithUpdateGuard(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || os.Getenv("RENDER") != "true" || os.Getenv("AISTUDIO_UPDATE_STATELESS") != "1" {
+		next(w, r)
+		return
+	}
+	path := r.URL.Path
+	account := inAPIFamily(path, "/api/accounts") || inAPIFamily(path, "/accounts") || path == "/rotation/next"
+	if !account && !inAPIFamily(path, "/config") && !inAPIFamily(path, "/api-keys") && path != "/api/proxies/global" {
+		next(w, r)
+		return
+	}
+	s.mu.Lock()
+	if s.updateGuard.submitting {
+		s.mu.Unlock()
+		s.writeJSON(w, 409, map[string]string{"detail": "正在提交部署，未写入本地设置。"})
+		return
+	}
+	s.updateGuard.edits++
+	s.mu.Unlock()
+	defer func() {
+		// YAML is compared to the installed template. Account changes (even
+		// deleting an environment account) cannot be inferred from Source.
+		rec, ok := w.(*statusRecorder)
+		s.mu.Lock()
+		s.updateGuard.edits--
+		if account && (!ok || rec.status < 300 || rec.status >= 500) {
+			s.updateGuard.accountsEdited = true
+		}
+		s.mu.Unlock()
+	}()
+	next(w, r)
+}
+
+func (m *updateManager) submitIfIdle(ctx context.Context, s *Server, r *http.Request, proof *updateCheck) (*deployReceipt, string) {
+	s.mu.Lock()
+	if s.active != 0 || len(s.activeTrackers) != 0 || s.updateGuard.edits != 0 {
+		s.mu.Unlock()
+		return nil, "仍有模型请求或设置写入，请在空闲时重新检查。"
+	}
+	s.updateGuard.submitting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.updateGuard.submitting = false
+		s.mu.Unlock()
+	}()
+	if m.renderEligibility(s, r) != "" || !s.isAdminPasswordSession(r) || ctx.Err() != nil || s.lifetime.Err() != nil {
+		return nil, "部署条件已变化或无法复核，未提交。请重新检查版本。"
+	}
+	receipt, ok := m.deploy(ctx, proof)
+	if !ok {
+		return nil, "Render 拒绝部署，请检查权限、限额及服务状态。"
+	}
+	return receipt, ""
 }

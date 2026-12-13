@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
 )
 
@@ -79,7 +80,11 @@ func (f *mockUpdate) request(path, body, origin, token string) *httptest.Respons
 	if path == "" {
 		method = "GET"
 	}
-	req := httptest.NewRequest(method, updateOrigin+"/api/updates"+path, strings.NewReader(body))
+	return f.admin(method, "/api/updates"+path, strings.NewReader(body), origin, token)
+}
+
+func (f *mockUpdate) admin(method, path string, body io.Reader, origin, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, updateOrigin+path, body)
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -159,8 +164,11 @@ func (f *mockUpdate) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, errors.New(testGH)
 		}
 	case strings.HasSuffix(u.Path, "/releases/latest"):
-		if f.fault == "no-release" {
+		switch f.fault {
+		case "no-release":
 			status = 404
+		case "uncached-release":
+			status = 304
 		}
 		body = `{"tag_name":"v1.0.0","assets":[{"browser_download_url":"https://elsewhere.invalid/"}]}`
 	case strings.HasSuffix(u.Path, "/compare/"+updateOld+"..."+updateNew):
@@ -285,18 +293,48 @@ func TestUpdateEntryAndCutover(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no POST")
 	}
-	f.do("/apply", body, 409)
+	if strings.Contains(f.do("/apply", body, 409), "update_not_submitted") {
+		t.Error("a concurrent submission may be in progress")
+	}
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"GET", "/healthz", "", 200},
+		{"GET", "/api/accounts/presets/list", "", 200},
+		{"PUT", "/config/logging", `{"level":"WARN"}`, 409},
+		{"POST", "/api/accounts/presets", `{"name":"local"}`, 409},
+		{"POST", "/v1/chat/completions", "{}", 503},
+		{"POST", "/v1/messages/count_tokens", "{}", 503},
+	} {
+		token := f.session
+		if strings.HasPrefix(tc.path, "/v1/") {
+			token = "admin-test"
+		}
+		res := f.admin(tc.method, tc.path, strings.NewReader(tc.body), updateOrigin, token)
+		if res.Code != tc.want {
+			t.Errorf("during deployment %s: status %d, want %d", tc.path, res.Code, tc.want)
+		}
+	}
 	close(f.release)
 	if !strings.Contains(<-done, `"state":"submitted"`) {
 		t.Fatal("missing receipt")
 	}
-	f.do("/apply", body, 409)
+	if strings.Contains(f.do("/apply", body, 409), "update_not_submitted") {
+		t.Error("the deployment is already pending")
+	}
+	if f.admin("POST", "/v1/chat/completions", strings.NewReader("{}"), updateOrigin, "admin-test").Code != 400 {
+		t.Error("model admission remained paused after the POST")
+	}
 	if f.writes.Load() != 1 {
 		t.Fatal("duplicate deployment")
 	}
-	if !strings.Contains(f.do("/status", "{}", 200), `"state":"failed"`) || f.server.updates.info.Pending != nil {
-		t.Fatal("failure not observed")
+	for range 2 {
+		if !strings.Contains(f.do("/status", "{}", 200), `"state":"failed"`) || f.server.updates.info.Pending != nil {
+			t.Fatal("failure not observed on repeated status poll")
+		}
 	}
+	f.prepare() // A failed attempt must not block a new, explicitly confirmed check.
 	f.fault = "switched"
 	f.server.updates.info.Commit = updateNew
 	t.Setenv("RENDER_GIT_COMMIT", updateNew)
@@ -307,7 +345,7 @@ func TestUpdateEntryAndCutover(t *testing.T) {
 }
 
 func TestUpdateRejectsUnsafeApply(t *testing.T) {
-	for _, fault := range []string{"offline", "changed", "bad-sha", "diverged", "fork", "wrong-path", "missing", "skipped", "disk", "scaled", "repo", "health", "service", "auto", "busy", "expired", "stateful", "local-config", "platform", "credential", "active"} {
+	for _, fault := range []string{"offline", "changed", "bad-sha", "diverged", "fork", "wrong-path", "missing", "skipped", "disk", "scaled", "repo", "health", "service", "auto", "busy", "expired", "stateful", "local-config", "stored-preset", "platform", "credential", "active"} {
 		t.Run(fault, func(t *testing.T) {
 			f := updateFixture(t)
 			body := f.prepare()
@@ -323,12 +361,18 @@ func TestUpdateRejectsUnsafeApply(t *testing.T) {
 				f.server.updates.renderKey = ""
 			case "active":
 				f.server.active = 1
+			case "stored-preset":
+				if err := f.server.Store.SavePreset(accounts.Preset{Name: "Local preset"}); err != nil {
+					t.Fatal(err)
+				}
 			case "local-config":
 				if err := os.WriteFile(config.ConfigFileResolution(), []byte("local: true"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			f.do("/apply", body, 409)
+			if !strings.Contains(f.do("/apply", body, 409), `"code":"update_not_submitted"`) {
+				t.Error("missing definitive rejection")
+			}
 			if f.writes.Load() != 0 {
 				t.Fatal("unsafe apply")
 			}
@@ -496,4 +540,76 @@ func TestUpdateBuildIdentity(t *testing.T) {
 	check(nil, updateOld, "conflict", "")
 	t.Setenv("RENDER_GIT_COMMIT", "main")
 	check(nil, updateNew, "conflict", "")
+}
+
+func TestUpdateLocalEditsPreventReplacement(t *testing.T) {
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/api/accounts/presets", `{"name":"local"}`},
+		{"PUT", "/accounts/env_user", `{"name":"renamed"}`},
+		{"POST", "/api/accounts/env_user/toggle", `{"enabled":false}`},
+	} {
+		t.Run(strings.TrimPrefix(tc.path, "/"), func(t *testing.T) {
+			f := updateFixture(t)
+			if err := f.server.Store.Create(accounts.Meta{ID: "env_user", Name: "Env Account 1", Source: "environment", Enabled: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			body := f.prepare()
+			if res := f.admin(tc.method, tc.path, strings.NewReader(tc.body), updateOrigin, f.session); res.Code != 200 {
+				t.Fatal("local edit failed", res.Code)
+			}
+			f.do("/apply", body, 409)
+			f.do("/check", "{}", 200)
+			if f.writes.Load() != 0 || f.server.updates.info.Check.Confirmation != "" {
+				t.Error("did not preserve local edits")
+			}
+		})
+	}
+}
+
+// Simulate an overlapping, authorized UI action after the handler has
+// accepted headers but before the body finishes uploading.
+type onUpdateRead struct {
+	io.Reader
+	onRead func()
+}
+
+func (b *onUpdateRead) Read(p []byte) (int, error) {
+	if b.onRead != nil {
+		b.onRead()
+		b.onRead = nil
+	}
+	return b.Reader.Read(p)
+}
+
+func TestUpdateConcurrentEdit(t *testing.T) {
+	f := updateFixture(t)
+	body := f.prepare()
+	delayed := &onUpdateRead{Reader: strings.NewReader("{}"), onRead: func() {
+		f.do("/apply", body, 409)
+	}}
+	if f.admin("POST", "/accounts/presets", delayed, updateOrigin, f.session).Code != 400 || f.writes.Load() != 0 {
+		t.Fatal("deployment overlapped a pending edit")
+	}
+	f.prepare() // A rejected edit alone does not permanently block deployment.
+}
+
+func TestUpdateTokenSaveAfterLogout(t *testing.T) {
+	f := updateFixture(t)
+	pendingToken := &onUpdateRead{Reader: strings.NewReader(fmt.Sprintf(`{"revision":"%s","token":"%s"}`, f.server.updates.info.Revision, testGH)), onRead: func() {
+		if f.admin("DELETE", "/auth/session", nil, updateOrigin, f.session).Code != 204 {
+			t.Fatal("logout failed")
+		}
+	}}
+	if f.admin("POST", "/api/updates/token", pendingToken, updateOrigin, f.session).Code != 403 || f.server.updates.info.TokenSet {
+		t.Fatal("credential accepted after logout")
+	}
+}
+
+func TestUpdateReleaseNeedsCachedValue(t *testing.T) {
+	f := updateFixture(t)
+	f.fault = "uncached-release"
+	f.do("/check", "{}", 200)
+	if c := f.server.updates.info.Check; c.ReleaseError == "" || c.Release != "" {
+		t.Fatal("uncached 304 was not reported as a release metadata error")
+	}
 }
