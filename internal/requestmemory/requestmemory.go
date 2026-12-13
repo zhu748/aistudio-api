@@ -203,7 +203,23 @@ func ReadAllSized(reader io.Reader, size int, reserve func(int) error) ([]byte, 
 			return data, err
 		}
 	}
-	tail, err := io.ReadAll(&accountedReader{Reader: reader, read: size, reserve: reserve})
+	// Most sized bodies end here. Probe for EOF without allocating io.ReadAll's
+	// scratch buffer, but account and preserve any extra bytes or read error.
+	var probe [1]byte
+	n, err := reader.Read(probe[:])
+	if n > 0 {
+		if reserveErr := reserve(size + n); reserveErr != nil {
+			return data, reserveErr
+		}
+		data = append(data, probe[0])
+	}
+	if err == io.EOF {
+		return data, nil
+	}
+	if err != nil {
+		return data, err
+	}
+	tail, err := io.ReadAll(&accountedReader{Reader: reader, read: len(data), reserve: reserve})
 	return append(data, tail...), err
 }
 

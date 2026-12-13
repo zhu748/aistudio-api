@@ -28,6 +28,7 @@ var (
 	infoMu       sync.RWMutex
 	infoProvider InfoProvider
 	staticModels []ModelInfo
+	staticByName map[string]ModelInfo
 	staticOnce   sync.Once
 )
 
@@ -38,59 +39,47 @@ func SetInfoProvider(p InfoProvider) {
 	infoMu.Unlock()
 }
 
-// StaticModels returns the embedded fallback catalog.
+// StaticModels returns the read-only embedded fallback catalog.
 func StaticModels() []ModelInfo {
 	staticOnce.Do(func() {
 		var raw []ModelInfo
-		if err := json.Unmarshal(staticModelsJSON, &raw); err == nil {
-			staticModels = raw
+		if err := json.Unmarshal(staticModelsJSON, &raw); err != nil {
+			return
+		}
+		staticModels = raw
+		staticByName = make(map[string]ModelInfo, len(raw))
+		// Catalog IDs can repeat. Retain the original ordered lookup's
+		// first match, including when an alias precedes another row's ID.
+		for _, m := range raw {
+			id, _ := m["id"].(string)
+			for _, name := range append(stringSlice(m["aliases"]), id) {
+				key := NormalizeModelName(name)
+				if key != "" && staticByName[key] == nil {
+					staticByName[key] = m
+				}
+			}
 		}
 	})
 	return staticModels
 }
 
-// CachedInfo returns cached model metadata from live discovery or embedded static catalog.
-func CachedInfo(model string) ModelInfo {
-	return cachedInfo(model)
-}
-
-func aliasesOf(m ModelInfo) []string {
-	switch raw := m["aliases"].(type) {
-	case []string:
-		return raw
-	case []any:
-		out := make([]string, 0, len(raw))
-		for _, a := range raw {
-			if s, ok := a.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return nil
-}
-
-func cachedInfo(model string) ModelInfo {
+func liveInfo(model string) ModelInfo {
 	infoMu.RLock()
 	p := infoProvider
 	infoMu.RUnlock()
-	if p != nil {
-		if info := p.GetCachedModelInfo(model); info != nil {
-			return info
-		}
+	if p == nil {
+		return nil
 	}
-	name := NormalizeModelName(model)
-	for _, m := range StaticModels() {
-		if id, _ := m["id"].(string); strings.TrimPrefix(strings.ToLower(id), "models/") == name {
-			return m
-		}
-		for _, a := range aliasesOf(m) {
-			if strings.TrimPrefix(strings.ToLower(a), "models/") == name {
-				return m
-			}
-		}
+	return p.GetCachedModelInfo(model)
+}
+
+// CachedInfo returns cached model metadata from live discovery or embedded static catalog.
+func CachedInfo(model string) ModelInfo {
+	if info := liveInfo(model); info != nil {
+		return info
 	}
-	return nil
+	StaticModels()
+	return staticByName[NormalizeModelName(model)]
 }
 
 // NormalizeModelName strips and lowercases a model id.
@@ -104,19 +93,12 @@ func CanonicalizeModelAlias(model string) string {
 	if name == "" {
 		return name
 	}
-	if info := cachedInfo(model); info != nil {
-		if id, _ := info["id"].(string); strings.TrimSpace(id) != "" {
-			return NormalizeModelName(id)
-		}
+	if id, _ := liveInfo(model)["id"].(string); strings.TrimSpace(id) != "" {
+		return NormalizeModelName(id)
 	}
-	for _, m := range StaticModels() {
-		id, _ := m["id"].(string)
-		id = strings.TrimPrefix(strings.ToLower(id), "models/")
-		for _, a := range aliasesOf(m) {
-			if strings.TrimPrefix(strings.ToLower(a), "models/") == name {
-				return id
-			}
-		}
+	StaticModels()
+	if id, _ := staticByName[name]["id"].(string); id != "" {
+		return NormalizeModelName(id)
 	}
 	return name
 }
@@ -351,7 +333,7 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 				p.prefixes = lowerStringSlice(match["prefixes"])
 				p.contains = lowerStringSlice(match["contains"])
 			}
-			p.defaults = defaultsFromMapping(m, true)
+			p.defaults = defaultsFromMapping(m)
 			profiles = append(profiles, p)
 		}
 	}
@@ -359,7 +341,7 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 	if models, ok := md["models"].(map[string]any); ok {
 		for k, v := range models {
 			if mm, ok := v.(map[string]any); ok {
-				overrides[NormalizeModelName(k)] = defaultsFromMapping(mm, false)
+				overrides[NormalizeModelName(k)] = defaultsFromMapping(mm)
 			}
 		}
 	}
@@ -424,7 +406,7 @@ func boolField(v any) bool {
 	return b
 }
 
-func defaultsFromMapping(m map[string]any, profileMode bool) Defaults {
+func defaultsFromMapping(m map[string]any) Defaults {
 	d := Defaults{SpecifiedFields: map[string]bool{}}
 	if v, ok := m["is_image_model"]; ok {
 		d.IsImageModel = boolField(v)
@@ -460,7 +442,6 @@ func defaultsFromMapping(m map[string]any, profileMode bool) Defaults {
 		d.DropUnsupportedParams = boolField(v)
 		d.SpecifiedFields["drop_unsupported_params"] = true
 	}
-	_ = profileMode
 	return d
 }
 
@@ -758,7 +739,7 @@ func thinkingLevelsFromInfo(info ModelInfo) ([]int, bool) {
 
 // SnapThinkingLevelToSupported snaps a level to the catalog's supported levels.
 func SnapThinkingLevelToSupported(model string, level int) (int, bool) {
-	info := cachedInfo(model)
+	info := CachedInfo(model)
 	if info == nil {
 		return level, true
 	}
@@ -836,7 +817,7 @@ func SnapThinkingWireToModel(model string, wire []any) []any {
 	if m, ok := asInt(wire[0]); ok && m == 0 {
 		explicitOff = true
 	}
-	info := cachedInfo(model)
+	info := CachedInfo(model)
 	if info != nil {
 		if levels, ok := thinkingLevelsFromInfo(info); ok && len(levels) == 0 {
 			if hasExplicitBudget || explicitOff {
@@ -853,7 +834,7 @@ func SnapThinkingWireToModel(model string, wire []any) []any {
 // BrowserDefaultThinkingWire returns the browser-shaped default thinking wire.
 func BrowserDefaultThinkingWire(model string) []any {
 	level := 2
-	if info := cachedInfo(model); info != nil {
+	if info := CachedInfo(model); info != nil {
 		if n, ok := asInt(info["defaultThinkingLevel"]); ok && n > 0 {
 			level = n
 		}
@@ -863,7 +844,7 @@ func BrowserDefaultThinkingWire(model string) []any {
 
 // ModelUnknownFlag13 reads catalog slot 83.
 func ModelUnknownFlag13(model string) (int, bool) {
-	info := cachedInfo(model)
+	info := CachedInfo(model)
 	if info == nil {
 		return 0, false
 	}
@@ -875,7 +856,7 @@ func ModelUnknownFlag13(model string) (int, bool) {
 
 // ModelUnknownFlag45 reads catalog slot 85.
 func ModelUnknownFlag45(model string) (int, bool) {
-	info := cachedInfo(model)
+	info := CachedInfo(model)
 	if info == nil {
 		return 0, false
 	}
@@ -887,7 +868,7 @@ func ModelUnknownFlag45(model string) (int, bool) {
 
 // ModelOutputTokenLimit reads the catalog output token limit.
 func ModelOutputTokenLimit(model string) (int, bool) {
-	info := cachedInfo(model)
+	info := CachedInfo(model)
 	if info == nil {
 		return 0, false
 	}

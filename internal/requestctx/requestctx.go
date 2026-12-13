@@ -41,18 +41,24 @@ type Event struct {
 	AccountID string  `json:"account_id,omitempty"`
 }
 
+// Outcome contains the status needed to classify a request before the final
+// timeline event. Reading it does not clone the tracker's diagnostic payload.
+type Outcome struct {
+	FinishReason string
+	Error        string
+	ErrorCode    int
+}
+
 // TrackerSnapshot is an immutable snapshot of request execution telemetry.
 type TrackerSnapshot struct {
-	KeyID               string
-	Model               string
-	RequestedModel      string
-	AccountID           string
-	AccountName         string
-	Proxy               string
-	Signer              string
-	FinishReason        string
-	Error               string
-	ErrorCode           int
+	KeyID          string
+	Model          string
+	RequestedModel string
+	AccountID      string
+	AccountName    string
+	Proxy          string
+	Signer         string
+	Outcome
 	Stage               string
 	Usage               map[string]any
 	FirstByteMs         *float64
@@ -75,9 +81,7 @@ type Tracker struct {
 	accountName         string
 	proxy               string
 	signer              string
-	finishReason        string
-	errMsg              string
-	errorCode           int
+	outcome             Outcome
 	stage               string
 	usage               map[string]any
 	firstByteMs         *float64
@@ -238,10 +242,7 @@ func (t *Tracker) SetUsage(usage map[string]any) {
 	if t == nil || len(usage) == 0 {
 		return
 	}
-	copied := make(map[string]any, len(usage))
-	for k, v := range usage {
-		copied[k] = v
-	}
+	copied := maps.Clone(usage)
 	t.mu.Lock()
 	t.usage = copied
 	t.mu.Unlock()
@@ -252,7 +253,7 @@ func (t *Tracker) SetFinishReason(reason string) {
 		return
 	}
 	t.mu.Lock()
-	t.finishReason = reason
+	t.outcome.FinishReason = reason
 	t.mu.Unlock()
 }
 
@@ -261,7 +262,7 @@ func (t *Tracker) SetError(msg string) {
 		return
 	}
 	t.mu.Lock()
-	t.errMsg = msg
+	t.outcome.Error = msg
 	t.mu.Unlock()
 }
 
@@ -272,7 +273,7 @@ func (t *Tracker) SetFailure(status int, msg string) {
 	}
 	t.mu.Lock()
 	if !t.sealed {
-		t.errMsg, t.errorCode = msg, status
+		t.outcome.Error, t.outcome.ErrorCode = msg, status
 	}
 	t.mu.Unlock()
 }
@@ -366,19 +367,21 @@ func (t *Tracker) KeyIDValue() string {
 	return id
 }
 
+func (t *Tracker) Outcome() Outcome {
+	if t == nil {
+		return Outcome{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.outcome
+}
+
 func (t *Tracker) Snapshot() TrackerSnapshot {
 	if t == nil {
 		return TrackerSnapshot{}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	var usageCopy map[string]any
-	if len(t.usage) > 0 {
-		usageCopy = make(map[string]any, len(t.usage))
-		for k, v := range t.usage {
-			usageCopy[k] = v
-		}
-	}
 	attempts := slices.Clone(t.attempts)
 	if !t.upstreamStart.IsZero() {
 		attempts[len(attempts)-1].ElapsedMs = float64(time.Since(t.upstreamStart).Microseconds()) / 1000
@@ -391,11 +394,9 @@ func (t *Tracker) Snapshot() TrackerSnapshot {
 		AccountName:         t.accountName,
 		Proxy:               t.proxy,
 		Signer:              t.signer,
-		FinishReason:        t.finishReason,
-		Error:               t.errMsg,
-		ErrorCode:           t.errorCode,
+		Outcome:             t.outcome,
 		Stage:               t.stage,
-		Usage:               usageCopy,
+		Usage:               maps.Clone(t.usage),
 		FirstByteMs:         copyTiming(t.firstByteMs),
 		FirstThoughtMs:      copyTiming(t.firstThoughtMs),
 		FirstContentMs:      copyTiming(t.firstContentMs),

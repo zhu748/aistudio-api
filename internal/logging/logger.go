@@ -141,11 +141,6 @@ func Level() string {
 	return std.level
 }
 
-func enabled(level string) bool {
-	rank := levelRank[normalizeLevel(level)]
-	return rank >= int(std.minRank.Load())
-}
-
 func classifyCategory(name, requestID, model string, sigMeta map[string]any) string {
 	if requestID != "" || model != "" || sigMeta != nil {
 		return "model"
@@ -204,7 +199,7 @@ func (l *Logger) snapshotSinceLocked(afterSeq int64) []Entry {
 
 func emit(level, name, requestID, model, accountID, stage string, sigMeta map[string]any, message string, args ...any) {
 	normLevel := normalizeLevel(level)
-	if !enabled(normLevel) {
+	if levelRank[normLevel] < int(std.minRank.Load()) {
 		return
 	}
 	if len(args) > 0 {
@@ -586,6 +581,7 @@ func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
 
 func scanArchiveLines(ctx context.Context, r io.Reader, fn func([]byte, int64)) error {
 	br := bufio.NewReaderSize(r, 64*1024)
+	var longLine []byte
 	var offset int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -593,12 +589,20 @@ func scanArchiveLines(ctx context.Context, r io.Reader, fn func([]byte, int64)) 
 		}
 		line, err := br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			prefix := bytes.Clone(line)
-			line, err = br.ReadBytes('\n')
-			line = append(prefix, line...)
+			// Reuse one scratch buffer across legacy rows that span blocks.
+			longLine = append(longLine, line...)
+			continue
+		}
+		if len(longLine) != 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			longLine = append(longLine, line...)
+			line = longLine
 		}
 		fn(line, offset)
 		offset += int64(len(line))
+		longLine = longLine[:0]
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil

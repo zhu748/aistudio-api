@@ -3,6 +3,7 @@ package memorybudget
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -68,5 +69,17 @@ func TestDetectCgroupV1HierarchicalAndSubMiBFloor(t *testing.T) {
 	}
 	if !got.HasCur || got.CurrentMB != 2 {
 		t.Fatalf("expected current 2 MiB, got %+v", got)
+	}
+}
+
+func TestAncestorDirsDistinguishesDotPrefixFromTraversal(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cgroup")
+	got := ancestorDirs(root, "/..slice/nested")
+	want := []string{filepath.Join(root, "..slice", "nested"), filepath.Join(root, "..slice"), root}
+	if !slices.Equal(got, want) {
+		t.Fatalf("valid cgroup: got %v, want %v", got, want)
+	}
+	if got := ancestorDirs(root, "/../other/nested"); !slices.Equal(got, []string{root}) {
+		t.Fatalf("outside root: got %v, want [%v]", got, root)
 	}
 }

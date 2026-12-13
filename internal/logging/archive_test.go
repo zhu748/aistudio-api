@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -131,5 +132,48 @@ func TestLogCursorAfterRingWrap(t *testing.T) {
 				t.Fatalf("after %d: row %d has sequence %d, want %d", cursor, i, rows[i].RingSeq, seq)
 			}
 		}
+	}
+}
+
+func TestScanArchiveLinesRetainsOffsetsAcrossLongRows(t *testing.T) {
+	rows := []string{
+		"{\"message\":\"old\"}\n",
+		"{\"message\":\"" + strings.Repeat("x", 1<<17) + "\"}\r\n",
+		"{\"message\":\"" + strings.Repeat("y", 1<<17) + "\"}",
+	}
+	var offset int64
+	var index int
+	err := scanArchiveLines(t.Context(), strings.NewReader(strings.Join(rows, "")), func(line []byte, at int64) {
+		if index >= len(rows) || at != offset || string(line) != rows[index] {
+			t.Fatalf("row %d: offset %d (want %d), length %d", index, at, offset, len(line))
+		}
+		offset += int64(len(line))
+		index++
+	})
+	if err != nil || index != len(rows) {
+		t.Fatalf("scan returned %d rows: %v", index, err)
+	}
+}
+
+type cancelArchiveReader struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelArchiveReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.cancel()
+	return n, err
+}
+
+func TestScanArchiveLinesCancelsDuringLongRow(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reader := strings.NewReader(strings.Repeat("x", 1<<20))
+	err := scanArchiveLines(ctx, cancelArchiveReader{Reader: reader, cancel: cancel}, func([]byte, int64) {
+		t.Fatal("called handler after cancellation during a long row")
+	})
+	if !errors.Is(err, context.Canceled) || reader.Len() != (1<<20)-(64<<10) {
+		t.Fatalf("scan error=%v, %d bytes remained", err, reader.Len())
 	}
 }

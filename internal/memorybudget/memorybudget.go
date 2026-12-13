@@ -131,7 +131,7 @@ func ancestorDirs(root, rel string) []string {
 	}
 	cur := filepath.Join(cleanRoot, filepath.FromSlash(trimmed))
 	// Reject path traversal outside root.
-	if r, err := filepath.Rel(cleanRoot, cur); err != nil || strings.HasPrefix(r, "..") {
+	if r, err := filepath.Rel(cleanRoot, cur); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 		return []string{cleanRoot}
 	}
 	var dirs []string

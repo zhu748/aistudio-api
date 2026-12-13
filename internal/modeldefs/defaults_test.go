@@ -3,6 +3,7 @@ package modeldefs
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"aistudioapi/internal/config"
@@ -76,5 +77,41 @@ model_defaults:
 	}
 	if d.GenerationConfigDefaults["temperature"] != 0.7 {
 		t.Fatalf("expected case-insensitive prefix match, got %#v", d.GenerationConfigDefaults)
+	}
+}
+
+func TestStaticLookupRetainsFirstMatchAndLivePriority(t *testing.T) {
+	seen := make(map[string]bool)
+	for _, entry := range StaticModels() {
+		id := entry["id"].(string)
+		for _, name := range append([]string{id}, stringSlice(entry["aliases"])...) {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			got := CachedInfo("models/" + name)
+			if !reflect.DeepEqual(got, entry) || CanonicalizeModelAlias(name) != id {
+				t.Fatalf("first match changed for %q: got %v, want %v", name, got["id"], id)
+			}
+		}
+	}
+	SetInfoProvider(stubProvider{"omni-featured": {"id": "models/live-id"}})
+	defer SetInfoProvider(nil)
+	if got := CanonicalizeModelAlias("omni-featured"); got != "live-id" {
+		t.Fatalf("live alias = %q", got)
+	}
+	if got := CanonicalizeModelAlias("models/Unknown-Fixture"); got != "unknown-fixture" {
+		t.Fatalf("unknown name = %q", got)
+	}
+}
+
+func BenchmarkStaticCanonicalName(b *testing.B) {
+	for _, model := range []string{"omni-featured", "unknown-fixture"} {
+		b.Run(model, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				CanonicalizeModelAlias(model)
+			}
+		})
 	}
 }

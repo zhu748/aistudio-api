@@ -402,12 +402,6 @@ func (s *Store) Finish(r Record) {
 		s.mu.Unlock()
 		return
 	}
-	if r.Attempts == nil {
-		r.Attempts = []Attempt{}
-	}
-	if r.Usage == nil {
-		r.Usage = map[string]any{}
-	}
 	insertErr := s.insert(r)
 	cleanupErr := s.cleanupLocked()
 	s.metricsRev++
@@ -475,11 +469,11 @@ func firstByteJSON(v *float64) string {
 // Active returns running requests.
 func (s *Store) Active() []Record {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	out := make([]Record, 0, len(s.active))
 	for _, r := range s.active {
 		out = append(out, r)
 	}
+	s.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
 	return out
 }

@@ -53,6 +53,8 @@ func TestReadAllSizedPreservesReadErrorsAndAccountsForExtraBytes(t *testing.T) {
 		{"short valid reader", bytes.NewReader(prefix[:900]), 1024, 900, nil},
 		{"short interrupted reader", io.MultiReader(bytes.NewReader(prefix[:900]), iotest.ErrReader(io.ErrUnexpectedEOF)), 1024, 900, io.ErrUnexpectedEOF},
 		{"extra byte", io.MultiReader(bytes.NewReader(prefix), bytes.NewBufferString("y")), 1025, 1025, nil},
+		{"error after exact body", io.MultiReader(bytes.NewReader(prefix), iotest.ErrReader(io.ErrUnexpectedEOF)), 1024, 1024, io.ErrUnexpectedEOF},
+		{"extra data before EOF", iotest.DataErrReader(io.MultiReader(bytes.NewReader(prefix), bytes.NewBufferString("yz"))), 1026, 1026, nil},
 		{"reject extra byte", io.MultiReader(bytes.NewReader(prefix), bytes.NewBufferString("y")), 1024, 1024, reject},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,5 +86,17 @@ func TestReadAllAndContextRoundTrip(t *testing.T) {
 	big := bytes.Repeat([]byte("x"), 200) // 200 * 4 = 800 > 400
 	if _, err := ReadAll(bytes.NewReader(big), req.ReserveBody); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("expected ErrLimitExceeded on oversized ReadAll, got %v", err)
+	}
+}
+
+func BenchmarkReadAllSizedExact(b *testing.B) {
+	payload := bytes.Repeat([]byte("x"), 64<<10)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		data, err := ReadAllSized(bytes.NewReader(payload), len(payload), func(int) error { return nil })
+		if err != nil || len(data) != len(payload) {
+			b.Fatalf("body returned %d bytes: %v", len(data), err)
+		}
 	}
 }

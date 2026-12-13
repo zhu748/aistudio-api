@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,6 +26,23 @@ func BenchmarkArchiveDescendingFirstPage(b *testing.B) {
 		rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", "", "desc", "", "", "", "", 1, 100)
 		if err != nil || len(rows) != 100 || total != count {
 			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
+		}
+	}
+}
+
+func BenchmarkScanLongArchiveLines(b *testing.B) {
+	const count = 20
+	line := "{\"message\":\"" + strings.Repeat("x", 256<<10) + "\"}\n"
+	data := strings.Repeat(line, count)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		var scanned int
+		err := scanArchiveLines(b.Context(), strings.NewReader(data), func(line []byte, _ int64) {
+			scanned += len(line)
+		})
+		if err != nil || scanned != len(data) {
+			b.Fatalf("scanned %d bytes: %v", scanned, err)
 		}
 	}
 }

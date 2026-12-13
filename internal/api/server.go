@@ -231,7 +231,7 @@ func truncateUTF8(b []byte, limit int) string {
 	return string(b[:cut])
 }
 
-func classifyHistoryResult(statusCode int, snap requestctx.TrackerSnapshot, ctxErr error, panicked bool) string {
+func classifyHistoryResult(statusCode int, snap requestctx.Outcome, ctxErr error, panicked bool) string {
 	if panicked {
 		return "error"
 	}
@@ -387,7 +387,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}()
 			defer func() {
 				if s.History != nil && tracker != nil {
-					snap := tracker.Snapshot()
+					outcome := tracker.Outcome()
 					statusCode := recorder.status
 					headersWritten := recorder.wroteHeader
 					if resumeW != nil {
@@ -411,7 +411,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 							statusCode = 500
 						}
 					}
-					result := classifyHistoryResult(statusCode, snap, ctxErr, panicked)
+					result := classifyHistoryResult(statusCode, outcome, ctxErr, panicked)
 					producerResult := result
 					if resumeW == nil && recorder.deliveryErr != nil && result == "success" {
 						result = "error"
@@ -437,7 +437,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 							r.Method, r.URL.Path, time.Since(start), result, receipt.state, physical)
 					}
 					requestctx.Finish(r.Context(), message)
-					snap = tracker.Snapshot()
+					snap := tracker.Snapshot()
 					now := float64(time.Now().UnixMilli()) / 1000.0
 					var storedRaw json.RawMessage
 					var clientBody string

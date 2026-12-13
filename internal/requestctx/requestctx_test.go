@@ -40,3 +40,35 @@ func TestContextPropagationAndKeyID(t *testing.T) {
 		t.Fatalf("unexpected context values: id=%q proto=%q trace=%v", RequestID(ctx), Protocol(ctx), Trace(ctx))
 	}
 }
+
+func BenchmarkHistoryClassification(b *testing.B) {
+	tr := NewTracker(time.Now())
+	tr.SetFinishReason("STOP")
+	tr.SetUsage(map[string]any{"totalTokenCount": 10})
+	tr.MarkFirstByte()
+	tr.attempts = make([]AttemptInfo, 2)
+	tr.events = make([]Event, 12)
+	ctx := WithTracker(b.Context(), tr)
+	RecordRequestedParameters(ctx, map[string]any{"temperature": 0.5})
+	SetEffectiveParameters(ctx, map[string]any{"temperature": 0.5})
+	b.ReportAllocs()
+	for b.Loop() {
+		if tr.Outcome().FinishReason != "STOP" {
+			b.Fatal("lost finish reason")
+		}
+	}
+}
+
+func TestOutcomeMatchesSnapshotAndRemainsIndependent(t *testing.T) {
+	tr := NewTracker(time.Now())
+	tr.SetFinishReason("STOP")
+	tr.SetFailure(429, "limited")
+	before := tr.Outcome()
+	if before != tr.Snapshot().Outcome || before != (Outcome{FinishReason: "STOP", ErrorCode: 429, Error: "limited"}) {
+		t.Fatalf("inconsistent outcome: %+v", before)
+	}
+	tr.SetError("delivery failed")
+	if before.Error != "limited" || tr.Snapshot().Error != "delivery failed" {
+		t.Fatal("outcome must be an independent value")
+	}
+}
