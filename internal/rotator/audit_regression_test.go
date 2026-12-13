@@ -116,3 +116,32 @@ func TestRoundRobinRespectsExclusionsAndWraps(t *testing.T) {
 		}
 	}
 }
+
+func TestDailyTokenTotalsWithPartialUsage(t *testing.T) {
+	account := accounts.Meta{ID: "fixture", Enabled: true}
+	path := filepath.Join(t.TempDir(), "rotator.json")
+	r := New(nil, path, true)
+	// A stream may end after only the input or output counters arrived.
+	r.RecordOutcome(account.ID, "input", true, map[string]any{"prompt_tokens": 17, "cached_tokens": 4})
+	r.RecordOutcome(account.ID, "output", true, map[string]any{
+		"completion_tokens": 5, "completion_tokens_details": map[string]any{"reasoning_tokens": 2},
+	})
+	r.RecordOutcome(account.ID, "reported", true, map[string]any{
+		"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 15,
+	})
+	r.RecordUsage(account.ID, "partial", 3, 4, 1, 2, 0)
+
+	if err := r.SaveState(); err != nil {
+		t.Fatal(err)
+	}
+	report := New(nil, path, true).ReportAccounts([]accounts.Meta{account})
+	daily := report.Accounts[account.ID]["today_models"].(map[string]ModelReport)
+	for model, want := range map[string]int{"input": 17, "output": 5, "reported": 15, "partial": 7} {
+		if got := daily[model].TotalTokens; got != want {
+			t.Errorf("%s: total tokens = %d, want %d", model, got, want)
+		}
+	}
+	if got := report.Accounts[account.ID]["today_total_tokens"]; got != 44 {
+		t.Errorf("account: total tokens = %v, want 44", got)
+	}
+}

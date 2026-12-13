@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/application"
 	"aistudioapi/internal/memorybudget"
 	"aistudioapi/internal/rotator"
 	"aistudioapi/internal/transport"
@@ -19,27 +20,30 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 		return
 	}
-	report := map[string]any{"models": map[string]any{}, "totals": map[string]any{}}
-	if s.Stats != nil {
-		report = s.Stats.Report()
-	}
+	stats := s.Stats.Report()
 	var allAccounts []accounts.Meta
 	if s.Store != nil {
 		allAccounts = s.Store.List()
 	}
 	rotation := s.Rotator.ReportAccounts(allAccounts)
-	report["accounts"] = statsRows(allAccounts, rotation, "", false)
-	models, _ := report["models"].(map[string]any)
-	for name, value := range models {
-		if model, ok := value.(map[string]any); ok {
-			model["account_breakdown"] = statsRows(allAccounts, rotation, strings.TrimPrefix(name, "models/"), true)
+	type modelReport struct {
+		AccountBreakdown []statsRow `json:"account_breakdown"`
+		application.ModelStatsItem
+	}
+	models := make(map[string]modelReport, len(stats.Models))
+	for name, value := range stats.Models {
+		key := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "models/")
+		models[name] = modelReport{
+			AccountBreakdown: statsRows(allAccounts, rotation, key, true),
+			ModelStatsItem:   value,
 		}
 	}
-	report["enabled"] = true
-	report["mode"] = rotation.Strategy
-	report["rotation"] = rotation.Accounts
-	report["upstream_keepalive"] = transport.H2PingStatus()
-	s.writeJSON(w, 200, report)
+	s.writeJSON(w, 200, map[string]any{
+		"models": models, "totals": stats.Totals,
+		"accounts": statsRows(allAccounts, rotation, "", false),
+		"enabled":  true, "mode": rotation.Strategy, "rotation": rotation.Accounts,
+		"upstream_keepalive": transport.H2PingStatus(),
+	})
 }
 
 // Both views have the same JSON shape. Keep rows contiguous instead of
@@ -66,33 +70,37 @@ type statsRow struct {
 
 func statsRows(all []accounts.Meta, rotation *rotator.AccountReport, model string, perModel bool) []statsRow {
 	rows := make([]statsRow, len(all))
-	for i, m := range all {
-		quota := rotation.Quota(m.Tier, model)
+	for i := range all {
+		m := &all[i]
 		row := statsRow{
 			AccountID: m.ID, Name: m.Name, AuthUser: m.AuthUser, Email: m.Email, Tier: m.Tier, Group: m.Group,
-			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired, Quota: quota,
+			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
 		}
-		status := rotation.Accounts[m.ID]
-		expired, _ := status["session_expired"].(bool)
 		if perModel {
-			daily := rotation.DailyUsage(m.ID, model)
+			daily := rotation.DailyUsage(m, model)
+			row.Available = daily.Available
+			row.Quota = daily.Quota
 			row.Requests = daily.Requests
 			row.Success = daily.Success
 			row.RateLimited = daily.RateLimited
 			row.Tokens = daily.TotalTokens
 			row.Reasoning = daily.ReasoningTokens
 			row.Cooldown = daily.Cooldown
+			row.UsedPercent = daily.UsedPercent
 		} else {
+			status := rotation.Accounts[m.ID]
+			expired, _ := status["session_expired"].(bool)
+			row.Quota = rotation.Quota(m.Tier, model)
 			row.Requests = intFromAny(status["today_total_requests"])
 			row.Success = intFromAny(status["today_total_success"])
 			row.RateLimited = intFromAny(status["today_total_rate_limited"])
 			row.Tokens = intFromAny(status["today_total_tokens"])
 			row.Reasoning = intFromAny(status["today_total_reasoning_tokens"])
 			row.Cooldown = intFromAny(status["cooldown_remaining"])
-		}
-		row.Available = m.Enabled && !m.VerificationRequired && !expired && row.Cooldown == 0
-		if quota > 0 {
-			row.UsedPercent = math.Min(100, math.Round(float64(row.Requests)*1000/float64(quota))/10)
+			row.Available = m.Enabled && !m.VerificationRequired && !expired && row.Cooldown == 0
+			if row.Quota > 0 {
+				row.UsedPercent = math.Min(100, math.Round(float64(row.Requests)*1000/float64(row.Quota))/10)
+			}
 		}
 		rows[i] = row
 	}

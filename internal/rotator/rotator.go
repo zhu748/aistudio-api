@@ -307,13 +307,17 @@ func cloneStats(s *Stats) *Stats {
 	cp.LastAuthError = cloneStringPtr(s.LastAuthError)
 	cp.LastSessionExpired = cloneStringPtr(s.LastSessionExpired)
 	cp.DailyModels = make(map[string]*ModelDailyStats, len(s.DailyModels))
+	// The snapshot owns all daily counters for the same lifetime. Allocate
+	// them together while holding the scheduling lock.
+	daily := make([]ModelDailyStats, 0, len(s.DailyModels))
 	for mk, dm := range s.DailyModels {
 		if dm == nil {
 			continue
 		}
-		dmcp := *dm
-		dmcp.LastUsed = cloneStringPtr(dm.LastUsed)
-		cp.DailyModels[mk] = &dmcp
+		daily = append(daily, *dm)
+		row := &daily[len(daily)-1]
+		row.LastUsed = cloneStringPtr(dm.LastUsed)
+		cp.DailyModels[mk] = row
 	}
 	return &cp
 }
@@ -861,11 +865,7 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 					reasoning = n
 				}
 			}
-			d.PromptTokens += prompt
-			d.CompletionTokens += completion
-			d.ReasoningTokens += reasoning
-			d.CachedTokens += cached
-			d.TotalTokens += total
+			d.addUsage(prompt, completion, reasoning, cached, total)
 		}
 	} else {
 		d.Errors++
@@ -900,15 +900,24 @@ func (r *Rotator) RecordRequest(accountID, model string, success bool) {
 	r.mu.Unlock()
 }
 
-// RecordUsage adds token counters.
-func (r *Rotator) RecordUsage(accountID, model string, prompt, completion, reasoning, cached, total int) {
-	r.mu.Lock()
-	d := r.daily(accountID, model)
+func (d *ModelDailyStats) addUsage(prompt, completion, reasoning, cached, total int) {
+	// Match the model and history reports for partial usage snapshots.
+	// Cached and reasoning tokens are already part of input and output.
+	if total == 0 {
+		total = prompt + completion
+	}
 	d.PromptTokens += prompt
 	d.CompletionTokens += completion
 	d.ReasoningTokens += reasoning
 	d.CachedTokens += cached
 	d.TotalTokens += total
+}
+
+// RecordUsage adds token counters.
+func (r *Rotator) RecordUsage(accountID, model string, prompt, completion, reasoning, cached, total int) {
+	r.mu.Lock()
+	d := r.daily(accountID, model)
+	d.addUsage(prompt, completion, reasoning, cached, total)
 	r.stateGen++
 	r.mu.Unlock()
 }
@@ -1129,16 +1138,18 @@ func (p *AccountReport) cooldown(s *Stats, model string, until float64) (int, fl
 
 // DailyUsage includes the shared cooldown even when only a sibling model was
 // used today. Never invent requests or add idle models to today_models.
-func (p *AccountReport) DailyUsage(accountID, model string) ModelReport {
-	status := p.Accounts[accountID]
+func (p *AccountReport) DailyUsage(m *accounts.Meta, model string) ModelReport {
+	status := p.Accounts[m.ID]
 	rows, _ := status["today_models"].(map[string]ModelReport)
 	if row, ok := rows[model]; ok {
 		return row
 	}
-	var idle ModelReport
+	idle := ModelReport{Quota: p.Quota(m.Tier, model)}
 	if maxCooldown, _ := status["cooldown_remaining"].(int); maxCooldown > 0 {
-		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[accountID], model, 0)
+		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[m.ID], model, 0)
 	}
+	expired, _ := status["session_expired"].(bool)
+	idle.Available = m.Enabled && !m.VerificationRequired && !expired && idle.Cooldown == 0
 	return idle
 }
 

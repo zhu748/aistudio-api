@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -68,6 +70,60 @@ func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(q)
+	}
+}
+
+// Persisted stats keep their original model keys. Match them against
+// normalized daily counters, even after a quota edit puts usage above 100%.
+func TestStatsRestoredModelAndDailyUsageAgree(t *testing.T) {
+	srv, dir := newTestServer(t, "dashboard")
+	if err := srv.Store.Create(accounts.Meta{ID: "one", Tier: "Free", Enabled: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "stats.json")
+	const saved = `{"models/Fixture":{"requests":3,"success":3,"prompt_tokens":25,"completion_tokens":8,"total_tokens":37,"finish_reasons":{"STOP":3}}}`
+	if err := os.WriteFile(path, []byte(saved), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv.Stats = application.NewStats(path, true, "UTC")
+	srv.Stats.Load()
+	for _, usage := range []map[string]any{
+		{"prompt_tokens": 17}, {"completion_tokens": 5},
+		{"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 15},
+	} {
+		srv.Rotator.RecordOutcome("one", "fixture", true, usage)
+	}
+	if err := config.WriteYAML("tier_quotas: {overrides: {fixture: 2}}\n"); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/stats", nil)
+	req.Header.Set("Authorization", "Bearer dashboard")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	var got struct {
+		Models map[string]struct {
+			application.ModelStatsItem
+			Rows []statsRow `json:"account_breakdown"`
+		}
+		Totals   map[string]int
+		Accounts []statsRow
+		Rotation map[string]struct {
+			Today map[string]rotator.ModelReport `json:"today_models"`
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("dashboard: %d %v", w.Code, err)
+	}
+	model := got.Models["models/Fixture"]
+	day := got.Rotation["one"].Today["fixture"]
+	if model.FinishReasons["STOP"] != 3 || model.TotalTokens != 37 || got.Totals["total_tokens"] != 37 ||
+		len(got.Accounts) != 1 || got.Accounts[0].Tokens != 37 || len(model.Rows) != 1 {
+		t.Fatalf("model and totals disagree: %+v", got)
+	}
+	row := model.Rows[0]
+	if row.Requests != 3 || row.Tokens != 37 || row.Quota != 2 || row.UsedPercent != 150 ||
+		row.UsedPercent != day.UsedPercent || row.Tokens != day.TotalTokens {
+		t.Fatalf("breakdown %+v disagrees with daily usage %+v", row, day)
 	}
 }
 
@@ -217,7 +273,7 @@ func BenchmarkPopulatedAccountReports(b *testing.B) {
 	previousLevel := logging.Level()
 	logging.SetLevel("WARNING")
 	b.Cleanup(func() { logging.SetLevel(previousLevel) })
-	for _, size := range []struct{ accounts, models int }{{1, 1}, {40, 20}} {
+	for _, size := range []struct{ accounts, models int }{{1, 1}, {1, 200}, {40, 20}} {
 		b.Run(fmt.Sprintf("%dx%d", size.accounts, size.models), func(b *testing.B) {
 			b.Setenv("AISTUDIO_CONFIG_FILE", "../config/defaults.yaml")
 			b.Cleanup(config.Invalidate)
