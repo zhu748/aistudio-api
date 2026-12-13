@@ -140,3 +140,33 @@ func TestResponsesUsagePreservesUpstreamTotal(t *testing.T) {
 		t.Fatalf("unexpected usage: %v", usage)
 	}
 }
+
+func TestResponsesToolResultAcceptsInlineFileData(t *testing.T) {
+	body := []byte(`{"model":"gemini-fixture","input":[
+		{"type":"function_call","call_id":"lookup","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"lookup","output":[
+			{"type":"input_file","filename":"fixture.pdf","file_data":"JVBERi0xLjQ"},
+			{"type":"input_file","file_id":"file_fixture"},
+			{"type":"input_image","image_url":"https://fixture.invalid/remote.png"}
+		]}
+	]}`)
+	req, _, err := (&Service{}).ResponsesGeminiRequest(t.Context(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Contents) != 2 || req.Contents[1].Role != "user" {
+		t.Fatalf("expected one call turn and one result turn, got %#v", req.Contents)
+	}
+	parts := req.Contents[1].Parts
+	if len(parts) != 2 {
+		t.Fatalf("expected tool output and one inline attachment, got %#v", parts)
+	}
+	response := pickMap(pickMap(parts[0], "functionResponse"), "response")
+	if got := pickString(response, "result"); got != "[file omitted]\n[image omitted]" {
+		t.Fatalf("references must stay as placeholder text, got %q", got)
+	}
+	file := pickMap(parts[1], "inlineData")
+	if file["filename"] != "fixture.pdf" || file["mimeType"] != "application/pdf" || file["data"] != "JVBERi0xLjQ=" {
+		t.Fatalf("unexpected inline attachment: %#v", file)
+	}
+}

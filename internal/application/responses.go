@@ -574,7 +574,10 @@ func responsesToolOutput(output any) (string, []map[string]any, error) {
 					field, omitted = "image_url", "[image omitted]"
 				}
 				encoded := strings.TrimSpace(pickString(part, field))
-				if !hasDataScheme(encoded) {
+				// Images must be inline data URLs. Files provide their bytes
+				// in file_data (as base64 or a data URL); references use
+				// separate fields and are never fetched from tool history.
+				if encoded == "" || (image && !hasDataScheme(encoded)) {
 					texts = append(texts, omitted)
 					continue
 				}
@@ -601,10 +604,6 @@ func responsesToolOutput(output any) (string, []map[string]any, error) {
 		return string(encoded), nil, nil
 	}
 	return "", nil, nil
-}
-
-func joinTexts(parts []string, sep string) string {
-	return strings.Join(parts, sep)
 }
 
 func responsesIncompleteReason(finishReason string) string {
@@ -700,7 +699,7 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 			if len(messageTexts) > 0 {
 				output = append(output, map[string]any{
 					"type": "message", "id": "msg_" + randomHex(12), "status": itemStatus, "role": "assistant",
-					"content": []any{map[string]any{"type": "output_text", "text": joinTexts(messageTexts, ""), "annotations": []any{}}},
+					"content": []any{map[string]any{"type": "output_text", "text": strings.Join(messageTexts, ""), "annotations": []any{}}},
 				})
 				messageTexts = messageTexts[:0]
 			}

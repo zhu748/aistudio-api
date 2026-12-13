@@ -287,9 +287,6 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 		}
 		resp := map[string]any{}
 		if pageSize > 0 {
-			if offset > len(models) {
-				offset = len(models)
-			}
 			end := offset + min(pageSize, len(models)-offset)
 			resp["models"] = models[offset:end]
 			if end < len(models) {
@@ -300,11 +297,7 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			if offset > 0 && offset < len(models) {
-				resp["models"] = models[offset:]
-			} else {
-				resp["models"] = models
-			}
+			resp["models"] = models[offset:]
 		}
 		s.writeJSON(w, 200, resp)
 		return

@@ -432,15 +432,15 @@ func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 	}
 	models := s.listModelsWithVariants()
 	if isClaudeRequest(r) {
-		data := make([]any, 0, len(models))
+		data := make([]map[string]any, 0, len(models))
 		for _, m := range models {
 			id := strings.TrimPrefix(stringValue(m["name"]), "models/")
 			data = append(data, map[string]any{"type": "model", "id": id, "display_name": m["displayName"], "created_at": "2025-01-01T00:00:00Z"})
 		}
 		var first, last any
 		if len(data) > 0 {
-			first = stringValue(pickMapAt(data, 0)["id"])
-			last = stringValue(pickMapAt(data, len(data)-1)["id"])
+			first = data[0]["id"]
+			last = data[len(data)-1]["id"]
 		}
 		s.writeJSON(w, 200, map[string]any{"data": data, "first_id": first, "has_more": false, "last_id": last})
 		return
@@ -453,14 +453,6 @@ func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	s.writeJSON(w, 200, map[string]any{"object": "list", "data": data})
-}
-
-func pickMapAt(list []any, idx int) map[string]any {
-	if idx < 0 || idx >= len(list) {
-		return map[string]any{}
-	}
-	m, _ := list[idx].(map[string]any)
-	return m
 }
 
 func (s *Server) handleCompatModel(w http.ResponseWriter, r *http.Request) {

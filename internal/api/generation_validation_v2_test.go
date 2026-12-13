@@ -101,3 +101,21 @@ func TestPythonGenerationCoercionsReachAdapter(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesHTTPRejectsMalformedToolResultFileData(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	r := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+		"model":"gemini-fixture","input":[
+			{"type":"function_call","call_id":"lookup","name":"lookup","arguments":"{}"},
+			{"type":"function_call_output","call_id":"lookup","output":[
+				{"type":"input_file","filename":"fixture.pdf","file_data":"not!base64"}]}
+		]
+	}`))
+	r.Header.Set("Authorization", "Bearer sk-test-key")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_request_error") {
+		t.Fatalf("malformed file_data should fail validation before dispatch: HTTP %d: %s", w.Code, w.Body)
+	}
+}
