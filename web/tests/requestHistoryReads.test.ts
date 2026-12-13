@@ -351,3 +351,28 @@ test('active rows and filter submissions use the same inclusive decimal window a
   await ui.state.apply()
   expect(ui.queries()).toEqual({ ...raw, until: '0_0', search: 'fixture' })
 })
+
+test('slow requests use the same decimal threshold for the checkbox and active rows without rewriting deep links', async () => {
+  const ui = setup({ min_elapsed_ms: '3_0_000' })
+  const items = [null, 0, 29999.999, 30000, 30000.25].map((elapsed_ms, i) =>
+    ({ request_id: String(i), elapsed_ms } as RequestSummary))
+  ui.active[0].reply({ items, total: items.length })
+  await flush()
+  for (const raw of ['3_0_000', '3e+4', '30000']) {
+    await ui.navigate({ min_elapsed_ms: raw })
+    expect(ui.state.visibleActive.value).toEqual(items.slice(3))
+    expect(ui.state.slowOnly.value).toBe(true)
+    ui.state.filters.value.search = 'fixture'
+    await ui.state.apply()
+    expect(ui.queries()).toEqual({ min_elapsed_ms: raw, search: 'fixture' })
+  }
+  await ui.navigate({ min_elapsed_ms: '30_000.25' })
+  expect(ui.state.visibleActive.value).toEqual(items.slice(4))
+  expect(ui.state.slowOnly.value).toBe(false)
+  ui.state.slowOnly.value = true
+  expect(ui.state.filters.value.min_elapsed_ms).toBe('30000')
+  ui.state.slowOnly.value = false
+  expect(ui.state.filters.value.min_elapsed_ms).toBe('')
+  await ui.navigate({ min_elapsed_ms: '0' })
+  expect(ui.state.visibleActive.value).toEqual(items)
+})

@@ -19,7 +19,7 @@ import {
   stageLabels,
   downloadBlob,
 } from '@/utils/requests.ts'
-import { historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
+import { historyNumber, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -53,6 +53,12 @@ const filters = ref({
   until: '',
   retried: '',
   min_elapsed_ms: '',
+})
+// Display equivalent deep links as checked without rewriting them on unrelated edits.
+const slowThreshold = 30_000
+const slowOnly = computed({
+  get: () => historyNumber(filters.value.min_elapsed_ms) === slowThreshold,
+  set: (enabled: boolean) => { filters.value.min_elapsed_ms = enabled ? String(slowThreshold) : '' },
 })
 const filterKeys = Object.keys(filters.value) as (keyof typeof filters.value)[]
 const appliedFilters = computed(() => {
@@ -260,6 +266,7 @@ watch(() => systemStore.historyGeneration, () => {
   if (options.value) options.value = { ...options.value, models: [], keys: [] }
   void refresh()
 })
+const activeMinElapsed = computed(() => historyNumber(appliedFilters.value.min_elapsed_ms) || 0)
 const activeWindow = computed(() => historyWindow(appliedFilters.value))
 const visibleActive = computed(() =>
   active.value.filter((row) => {
@@ -282,7 +289,7 @@ const visibleActive = computed(() =>
     if (route.query.protocol && row.protocol !== route.query.protocol) return false
     if (row.started_at < activeWindow.value.since || row.started_at > activeWindow.value.until) return false
     if (route.query.retried === 'true' && row.attempt_count < 2) return false
-    if (route.query.min_elapsed_ms && (row.elapsed_ms || 0) < Number(route.query.min_elapsed_ms)) return false
+    if (activeMinElapsed.value > 0 && (row.elapsed_ms ?? 0) < activeMinElapsed.value) return false
     return (
       !route.query.search ||
       `${row.request_id} ${row.model} ${row.account_id} ${row.account_name || ''} ${row.key_id}`
@@ -569,10 +576,8 @@ usePageRefresh(refresh)
             false-value=""
             class="accent-brand-600"
           >有重试</label><label class="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"><input
-            v-model="filters.min_elapsed_ms"
+            v-model="slowOnly"
             type="checkbox"
-            true-value="30000"
-            false-value=""
             class="accent-brand-600"
           >慢请求 ≥ 30s</label><button
             type="button"

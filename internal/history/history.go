@@ -769,8 +769,11 @@ func (f QueryFilters) conditions() (string, []any) {
 		clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) > 1")
 	}
 	if f.MinElapsed > 0 {
-		clauses = append(clauses, "json_extract(payload, '$.elapsed_ms') >= ?")
-		params = append(params, f.MinElapsed)
+		// SQLite sorts TEXT (including JSON objects and arrays) above every
+		// number. A finite upper bound excludes those and overflow without
+		// coercing legacy strings or extracting the value twice.
+		clauses = append(clauses, "json_extract(payload, '$.elapsed_ms') BETWEEN ? AND ?")
+		params = append(params, f.MinElapsed, math.MaxFloat64)
 	}
 	// Running requests never enter the finished projection. Without a filter,
 	// SQLite can count its index pages rather than test every row.

@@ -7,7 +7,7 @@ function localMinute(date: Date) {
 }
 
 // Match the gateway's decimalNumber, including separators *between* digits only.
-function historySeconds(raw = '') {
+export function historyNumber(raw = '') {
   const decimal = raw.trim().replace(/(\d)_(?=\d)/g, '$1')
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return NaN
   const value = Number(decimal)
@@ -16,12 +16,12 @@ function historySeconds(raw = '') {
 
 // The history query only adds a predicate for positive bounds. Zero means unbounded.
 export function historyWindow({ since, until }: { since?: string; until?: string }) {
-  return { since: historySeconds(since) || 0, until: historySeconds(until) || Infinity }
+  return { since: historyNumber(since) || 0, until: historyNumber(until) || Infinity }
 }
 
 // A datetime-local field shows a local minute, not necessarily the exact route instant.
 export function localHistoryMinute(timestamp: string) {
-  return localMinute(new Date(historySeconds(timestamp) * 1000))
+  return localMinute(new Date(historyNumber(timestamp) * 1000))
 }
 
 export function invalidLocalTime(isStart: boolean) {
@@ -32,7 +32,7 @@ export function historyTimeBound(draft: string, routeValue?: unknown, shownMinut
   // Compare with the minute shown to the user, which may be from a different zone.
   if (
     typeof routeValue === 'string' &&
-    historySeconds(routeValue) >= 0 &&
+    historyNumber(routeValue) >= 0 &&
     (shownMinute ?? localHistoryMinute(routeValue)) === draft
   ) return routeValue
   if (!draft) return ''

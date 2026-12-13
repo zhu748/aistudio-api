@@ -1,7 +1,12 @@
 package history
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -86,6 +91,74 @@ func TestFinishedPageIndexMigration(t *testing.T) {
 	}
 }
 
+func TestMinElapsedRequiresNumericSamplesBeforePagination(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
+	t.Cleanup(s.Close)
+	now := time.Now().Unix()
+	// Exercise the real compact projection, not just the raw JSON. Several
+	// nonnumeric records sort ahead of genuine matches on the same page.
+	samples := [][2]string{
+		{"fastText", `"50"`}, {"slowText", `"40000"`}, {"unknown", `"unknown"`},
+		{"object", "{}"}, {"array", "[40000]"}, {"null", "null"}, {"overflow", "1e999"},
+		{"negative", "-1"}, {"zero", "0"}, {"half", "0.5"}, {"one", "1"}, {"real", "1.0"},
+		{"below", "29999.999"}, {"exact", "3e4"}, {"above", "30000.25"},
+	}
+	for i, sample := range samples {
+		id, raw := sample[0], sample[1]
+		payload := fmt.Sprintf(`{"request_id":%q,"elapsed_ms":%s}`, id, raw)
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, 'm', '', '', 'success', 200, ?)", id, now-int64(i), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, n, err := s.QuerySummaryPage(t.Context(), 1, 50, QueryFilters{}); err != nil || n != len(samples) {
+		t.Fatalf("unfiltered count = %d, err=%v", n, err)
+	}
+	for _, tc := range []struct {
+		min  float64
+		want []string
+	}{
+		{0.5, []string{"half", "one", "real", "below", "exact", "above"}},
+		{1, []string{"one", "real", "below", "exact", "above"}},
+		{30000, []string{"exact", "above"}},
+		{30000.25, []string{"above"}},
+		{math.Nextafter(30000.25, math.Inf(1)), nil},
+	} {
+		f := QueryFilters{MinElapsed: tc.min}
+		var summaries, details, exported []string
+		for page := 1; page <= len(tc.want)/2+1; page++ {
+			short, n, err := s.QuerySummaryPage(t.Context(), page, 2, f)
+			if err != nil || n != len(tc.want) {
+				t.Fatalf("min %g page %d summary count = %d, err=%v", tc.min, page, n, err)
+			}
+			for _, row := range short {
+				summaries = append(summaries, row.RequestID)
+			}
+			full, n, err := s.QueryPage(t.Context(), page, 2, f)
+			if err != nil || n != len(tc.want) {
+				t.Fatalf("min %g page %d detail count = %d, err=%v", tc.min, page, n, err)
+			}
+			for _, row := range full {
+				details = append(details, row.RequestID)
+			}
+		}
+		var buf bytes.Buffer
+		result, err := s.Export(t.Context(), &buf, f, true, 1<<20)
+		if err != nil || result.Total != len(tc.want) || result.Count != result.Total || result.Truncated {
+			t.Fatalf("min %g export = %+v, err=%v", tc.min, result, err)
+		}
+		var rows []Record
+		if err := json.Unmarshal(buf.Bytes(), &rows); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			exported = append(exported, row.RequestID)
+		}
+		if !slices.Equal(summaries, tc.want) || !slices.Equal(details, tc.want) || !slices.Equal(exported, tc.want) {
+			t.Fatalf("min %g: summaries=%v details=%v export=%v want %v", tc.min, summaries, details, exported, tc.want)
+		}
+	}
+}
+
 func BenchmarkFilteredHistoryPages(b *testing.B) {
 	const n = 32768
 	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 14, n)
@@ -106,6 +179,8 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 		filters QueryFilters
 		total   int
 	}{
+		{"slow", QueryFilters{MinElapsed: 30000}, n - 30000},
+		{"submillisecond", QueryFilters{MinElapsed: 0.5}, n - 1},
 		{"key", QueryFilters{KeyID: "k0"}, (n + 4) / 5},
 		{"account", QueryFilters{AccountID: "a0"}, (n + 11) / 12},
 		{"keyRareResult", QueryFilters{KeyID: "k0", Result: "interrupted"}, 20},
