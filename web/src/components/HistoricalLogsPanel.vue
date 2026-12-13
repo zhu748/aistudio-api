@@ -28,7 +28,7 @@ function archiveFilters() {
 }
 const { displayed, loading, error, load, refresh, turn, clear, invalidate } = useArchivePager(
   archiveFilters(),
-  (page, filters) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters })),
+  (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
 )
 function submitDraft() {
   return load(1, archiveFilters())

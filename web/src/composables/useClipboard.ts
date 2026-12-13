@@ -18,8 +18,9 @@ export function useClipboard() {
    * 退化为隐藏 textarea + execCommand('copy')。
    */
   function legacyCopy(text: string): boolean {
+    let ta: HTMLTextAreaElement | undefined
     try {
-      const ta = document.createElement('textarea')
+      ta = document.createElement('textarea')
       ta.value = text
       ta.setAttribute('readonly', '')
       ta.style.position = 'fixed'
@@ -27,11 +28,11 @@ export function useClipboard() {
       document.body.appendChild(ta)
       ta.focus()
       ta.select()
-      const ok = document.execCommand('copy')
-      ta.remove()
-      return ok
+      return document.execCommand('copy')
     } catch {
       return false
+    } finally {
+      ta?.remove()
     }
   }
 
@@ -43,7 +44,7 @@ export function useClipboard() {
         await navigator.clipboard.writeText(text)
         ok = true
       } catch {
-        ok = false
+        // Fall through to the legacy copy path.
       }
     } else {
       unsupportedContext = true

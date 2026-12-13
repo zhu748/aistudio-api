@@ -1,34 +1,42 @@
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import type { Page } from '@/api/operations.ts'
 import type { LogEntry } from '@/types'
 import { refreshSuperseded } from '@/composables/usePageRefresh.ts'
-import { useLatest } from '@/composables/useLatest.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 const emptyPage = () => ({ page: 1, total: 0, items: [] as LogEntry[] })
 
 export function useArchivePager<Filters>(
-  initial: Filters, readPage: (page: number, filters: Filters) => Promise<Page<LogEntry>>,
+  initial: Filters, readPage: (page: number, filters: Filters, signal: AbortSignal) => Promise<Page<LogEntry>>,
 ) {
-  const displayed = ref(emptyPage())
+  const displayed = shallowRef(emptyPage())
   const loading = ref(false)
   const error = ref('')
-  const latest = useLatest()
+  let pending: AbortController | undefined
+
+  function invalidate() {
+    const superseded = pending
+    pending = undefined
+    superseded?.abort()
+  }
   // 刷新属于最近提交的完整目标；前后翻页属于实际显示的结果，即使新查询失败。
   let submitted = { page: 1, filters: initial }
   let displayedFilters = initial
 
   async function read(page: number, filters: Filters) {
-    const isLatest = latest.begin()
+    invalidate()
+    const controller = new AbortController()
+    const { signal } = controller
+    pending = controller
     submitted = { page, filters }
     loading.value = true
     try {
-      let result = await readPage(page, filters)
-      if (!isLatest()) return refreshSuperseded
+      let result = await readPage(page, filters, signal)
+      if (signal.aborted) return refreshSuperseded
       if (result.page > 1 && (result.page - 1) * result.page_size >= result.total) {
         // 轮转后末页可能再次消失。只补读首页；确认零条时无需再读。
-        result = result.total === 0 ? { ...result, page: 1 } : await readPage(1, filters)
-        if (!isLatest()) return refreshSuperseded
+        result = result.total === 0 ? { ...result, page: 1 } : await readPage(1, filters, signal)
+        if (signal.aborted) return refreshSuperseded
         submitted.page = 1
       }
       displayedFilters = filters
@@ -36,11 +44,14 @@ export function useArchivePager<Filters>(
       error.value = ''
       return true
     } catch (err) {
-      if (!isLatest()) return refreshSuperseded
+      if (signal.aborted) return refreshSuperseded
       error.value = errorMessage(err, '历史日志加载失败')
       return false
     } finally {
-      if (isLatest()) loading.value = false
+      if (!signal.aborted) {
+        pending = undefined
+        loading.value = false
+      }
     }
   }
 
@@ -57,7 +68,7 @@ export function useArchivePager<Filters>(
   }
 
   function clear(filters: Filters) {
-    latest.invalidate()
+    invalidate()
     submitted = { page: 1, filters }
     displayedFilters = filters
     displayed.value = emptyPage()
@@ -65,5 +76,5 @@ export function useArchivePager<Filters>(
     error.value = ''
   }
 
-  return { displayed, loading, error, load, refresh, turn, clear, invalidate: latest.invalidate }
+  return { displayed, loading, error, load, refresh, turn, clear, invalidate }
 }

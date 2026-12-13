@@ -1,12 +1,21 @@
-const owners = new Set<string>()
+const owners: string[] = []
 let previousOverflow = ''
 
+export function isTopModal(id: string) {
+  return owners.at(-1) === id
+}
+
 export function setModalScroll(id: string, open: boolean) {
+  const index = owners.indexOf(id)
   if (open) {
-    if (!owners.size) previousOverflow = document.body.style.overflow
-    owners.add(id)
-  } else {
-    owners.delete(id)
+    if (index !== -1) return
+    if (!owners.length) {
+      previousOverflow = document.body.style.overflow
+      document.body.style.overflow = 'hidden'
+    }
+    owners.push(id)
+  } else if (index !== -1) {
+    owners.splice(index, 1)
+    if (!owners.length) document.body.style.overflow = previousOverflow
   }
-  document.body.style.overflow = owners.size ? 'hidden' : previousOverflow
 }

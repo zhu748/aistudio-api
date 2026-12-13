@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { onScopeDispose, ref } from 'vue'
 
 export interface ToastItem {
   id: number
@@ -10,20 +10,23 @@ export interface ToastItem {
 
 export const useToastStore = defineStore('toast', () => {
   const toasts = ref<ToastItem[]>([])
+  const timers = new Map<number, ReturnType<typeof setTimeout>>()
   let counter = 0
+  onScopeDispose(() => {
+    for (const timer of timers.values()) clearTimeout(timer)
+    timers.clear()
+  })
 
   function show(message: string, type: ToastItem['type'] = 'info', duration = 3000) {
     const id = ++counter
     // 堆积上限：批量操作失败 + 轮询错误叠加时避免 toast 无限刷屏
     if (toasts.value.length >= 5) {
-      toasts.value.shift()
+      remove(toasts.value[0]!.id)
     }
     toasts.value.push({ id, message, type, duration })
 
     if (duration > 0) {
-      setTimeout(() => {
-        remove(id)
-      }, duration)
+      timers.set(id, setTimeout(() => remove(id), duration))
     }
   }
 
@@ -44,6 +47,8 @@ export const useToastStore = defineStore('toast', () => {
   }
 
   function remove(id: number) {
+    clearTimeout(timers.get(id))
+    timers.delete(id)
     const idx = toasts.value.findIndex((t) => t.id === id)
     if (idx !== -1) {
       toasts.value.splice(idx, 1)

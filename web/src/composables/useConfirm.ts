@@ -26,22 +26,13 @@ export function useConfirm() {
       resolveFn = null
     }
 
-    if (typeof opts === 'string') {
-      options.value = {
-        title: '操作确认',
-        message: opts,
-        confirmText: '确认执行',
-        cancelText: '取消',
-        variant: 'danger',
-      }
-    } else {
-      options.value = {
-        title: opts.title || '操作确认',
-        message: opts.message,
-        confirmText: opts.confirmText || '确认执行',
-        cancelText: opts.cancelText || '取消',
-        variant: opts.variant || 'danger',
-      }
+    const config = typeof opts === 'string' ? { message: opts } : opts
+    options.value = {
+      title: config.title || '操作确认',
+      message: config.message,
+      confirmText: config.confirmText || '确认执行',
+      cancelText: config.cancelText || '取消',
+      variant: config.variant || 'danger',
     }
 
     isOpen.value = true
@@ -50,29 +41,18 @@ export function useConfirm() {
     })
   }
 
-  function handleConfirm() {
+  function finish(confirmed: boolean) {
     isOpen.value = false
-    if (resolveFn) {
-      const r = resolveFn
-      resolveFn = null
-      r(true)
-    }
-  }
-
-  function handleCancel() {
-    isOpen.value = false
-    if (resolveFn) {
-      const r = resolveFn
-      resolveFn = null
-      r(false)
-    }
+    const resolve = resolveFn
+    resolveFn = null
+    resolve?.(confirmed)
   }
 
   return {
     isOpen,
     options,
     confirm,
-    handleConfirm,
-    handleCancel,
+    handleConfirm: () => finish(true),
+    handleCancel: () => finish(false),
   }
 }

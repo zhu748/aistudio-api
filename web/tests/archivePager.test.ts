@@ -6,10 +6,10 @@ import { useArchivePager } from '../src/components/logs/useArchivePager.ts'
 
 const initial = { search: '', level: 'INFO', model: 'model-A' }
 function fixture() {
-  const calls: { page: number; filters: typeof initial; ok: (total?: number, size?: number) => void; fail: () => void }[] = []
-  const pager = useArchivePager(initial, (page, filters) => new Promise<Page<LogEntry>>((resolve, reject) => {
+  const calls: { page: number; filters: typeof initial; signal: AbortSignal; ok: (total?: number, size?: number) => void; fail: () => void }[] = []
+  const pager = useArchivePager(initial, (page, filters, signal) => new Promise<Page<LogEntry>>((resolve, reject) => {
     calls.push({
-      page, filters,
+      page, filters, signal,
       ok(total = 237, size = 100) {
         const offset = (page - 1) * size
         const items = Array.from({ length: Math.max(0, Math.min(size, total - offset)) }, (_, i) => {
@@ -63,6 +63,8 @@ test('Refresh retries a pending turn or failed Query without relabeling the disp
   const old = request(2)
   const refresh = pager.load()
   const current = request(2)
+  expect(old.signal.aborted).toBe(true)
+  expect(current.signal.aborted).toBe(false)
   old.ok()
   expect(await turn).toBe(false)
   expect(pager.loading.value).toBe(true)
@@ -91,6 +93,7 @@ test('replacing a filter clears its page metadata and prevents late rows or erro
   const stale = request(3)
   const nextScope = { ...initial, model: 'model-B' }
   pager.clear(nextScope)
+  expect(stale.signal.aborted).toBe(true)
   expect(pager.displayed.value).toEqual({ page: 1, total: 0, items: [] })
   expect([pager.error.value, pager.loading.value]).toEqual(['', false])
   const retry = pager.load()
@@ -103,6 +106,7 @@ test('replacing a filter clears its page metadata and prevents late rows or erro
   const abandoned = pager.load()
   const late = request(1, nextScope)
   pager.invalidate()
+  expect(late.signal.aborted).toBe(true)
   late.ok(237)
   expect(await abandoned).toBe(false)
   expect(pager.displayed.value).toBe(current)
@@ -236,6 +240,7 @@ test.each(['first', 'follow-up'] as const)('unmount during the %s read suppresse
     stale = request(1)
   }
   pager.invalidate()
+  expect(stale.signal.aborted).toBe(true)
   stale.ok(11)
   expect(await abandoned).toBe(refreshSuperseded)
   expect(pager.displayed.value).toBe(previous)
