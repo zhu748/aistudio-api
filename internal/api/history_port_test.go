@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -167,4 +168,67 @@ func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("archive", 1, 0)
+}
+
+func TestLogArchivePartialReadFollowsAvailableFiles(t *testing.T) {
+	srv, _ := newTestServer(t, "log-fixture")
+	h := srv.Handler()
+	dir := t.TempDir()
+	if err := logging.StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logging.StopArchive)
+	t.Cleanup(logging.Clear)
+	logging.WithContext("INFO", "requests", "read-test", "", "", "active")
+	check := func(id string, rows, dropped float64, partial bool) {
+		t.Helper()
+		for _, query := range []string{"", "&items_only=true"} {
+			w := historyV2Request(h, "/api/logs/history?request_id="+id+query, "log-fixture")
+			var page map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 || bytes.Contains(w.Body.Bytes(), []byte("logs.jsonl")) {
+				t.Fatalf("unexpected archive response: %d %s", w.Code, w.Body)
+			}
+			flag, present := page["partial"]
+			if page["source"] != "archive" || page["dropped"] != dropped || page["total"] != rows ||
+				page["count"] != rows || present != partial || (present && flag != true) {
+				t.Fatalf("want rows=%v dropped=%v partial=%v, got %s", rows, dropped, partial, w.Body)
+			}
+			if query == "" && !reflect.DeepEqual(page["logs"], page["items"]) || query != "" && page["logs"] != nil {
+				t.Fatalf("unexpected logs alias for %q: %s", query, w.Body)
+			}
+		}
+	}
+	check("read-test", 1, 0, false)
+	// A directory works even in test environments that bypass file permissions.
+	backup := filepath.Join(dir, "logs.jsonl.1")
+	if err := os.Mkdir(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check("read-test", 1, 0, true)
+	check("no-match", 0, 0, true)
+	logging.WithMeta("INFO", "requests", "other", "", "", "", map[string]any{"bad": make(chan int)}, "bad")
+	logging.Clear()
+	check("read-test", 1, 1, true)
+	if err := os.Remove(backup); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"level":"INFO","category":"model","request_id":"read-test","message":"backup"}`
+	if err := os.WriteFile(backup, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("read-test", 2, 1, false)
+
+	// Reuse a warm index only when the file can still be opened.
+	if err := os.Chmod(backup, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(backup); err == nil {
+		_ = f.Close() // Some systems and privileged users can still read the file.
+	} else {
+		check("read-test", 1, 1, true)
+	}
+	if err := os.Chmod(backup, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("read-test", 2, 1, false)
 }

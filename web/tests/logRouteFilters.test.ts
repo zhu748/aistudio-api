@@ -224,6 +224,31 @@ test('archive notice follows the displayed rows through failed reads, empty page
   expect(read).toHaveBeenCalledTimes(5)
 })
 
+test('partial archive reads warn independently of write failures until the displayed page recovers', async () => {
+  jest.useFakeTimers()
+  const page = { page: 1, total: 0, page_size: 100, items: [], source: 'archive' as const, dropped: 0 }
+  spyOn(operationsApi, 'logs')
+    .mockResolvedValueOnce({ ...page, partial: true })
+    .mockRejectedValueOnce(new Error('read failed'))
+    .mockResolvedValueOnce({ ...page, partial: true, dropped: 3 })
+    .mockResolvedValueOnce(page)
+  const { text } = await renderArchive()
+  const refresh = async () => { await refreshCurrentPage(); await nextTick() }
+  expect(text()).toContain('结果可能不完整')
+  expect(text()).toContain('可读的归档中没有匹配日志')
+  expect(text()).not.toMatch(/内存|写入失败|轮转清理|暂无历史日志|更换关键词/)
+  await refresh()
+  expect(text()).toContain('read failed')
+  expect(text()).toContain('结果可能不完整')
+  await refresh()
+  expect(text()).toContain('结果可能不完整')
+  expect(text()).toContain('3 条日志写入失败')
+  await refresh()
+  expect(text()).toContain('轮转清理')
+  expect(text()).toContain('暂无历史日志')
+  expect(text()).not.toMatch(/结果可能不完整|写入失败/)
+})
+
 async function flushRefreshFeedback() {
   for (let i = 0; i < 12; i++) await Promise.resolve()
 }

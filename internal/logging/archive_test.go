@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -190,5 +191,43 @@ func TestScanArchiveLinesCancelsDuringLongRow(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || reader.Len() != (1<<20)-(64<<10) {
 		t.Fatalf("scan error=%v, %d bytes remained", err, reader.Len())
+	}
+}
+
+func TestArchiveReadTracksOpenWriterAcrossRenames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("renaming an open file is not portable to Windows")
+	}
+	dir := t.TempDir()
+	if err := StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer StopArchive()
+	std.appendArchive(Entry{Message: "first"})
+	check := func(total int, partial bool) {
+		t.Helper()
+		page, err := QueryArchivePage(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10)
+		if err != nil || page.Total != total || len(page.Entries) != total || page.Partial != partial || page.Dropped != 0 {
+			t.Fatalf("want total=%d partial=%v; got %+v err=%v", total, partial, page, err)
+		}
+	}
+	active := filepath.Join(dir, archiveFileName)
+	other := active + ".saved"
+	if err := os.Rename(active, other); err != nil {
+		t.Fatal(err)
+	}
+	check(0, true)
+	if err := os.WriteFile(active, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	std.appendArchive(Entry{Message: "second"})
+	check(0, true) // Same name but not the file receiving writes.
+	if err := os.Rename(other, active+".1"); err != nil {
+		t.Fatal(err)
+	}
+	check(2, false)
+	// Simulate seeing the writer in two slots during a rename.
+	if err := os.Link(active+".1", active+".2"); err == nil {
+		check(2, false)
 	}
 }

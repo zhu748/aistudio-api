@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -500,14 +501,16 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 
 // ArchivePage identifies the store used for this page, including empty results.
 // Dropped counts failed writes for that archive session, before any filters.
+// Partial means a file was unavailable when pinning this particular snapshot.
 type ArchivePage struct {
 	Entries         []Entry
 	Total, Capacity int
 	Source          string
 	Dropped         int64
+	Partial         bool
 }
 
-// QueryArchivePage reports source and write failures from the same snapshot as the rows.
+// QueryArchivePage reports the source and read/write status of the returned snapshot.
 func QueryArchivePage(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) (ArchivePage, error) {
 	select {
 	case archiveScans <- struct{}{}:
@@ -535,31 +538,63 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 	dir := std.archiveDir
 	// A restart or failed write during the scan belongs to a later snapshot.
 	dropped := std.archiveDropped.Load()
-	var files []archiveSnapshot
+	names := [...]string{pythonArchiveName, archiveFileName}
+	files := make([]archiveSnapshot, 0, len(names)*(archiveMaxBackups+1))
+	partial := false
 	if dir != "" {
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			std.archiveMu.RUnlock()
 			return ArchivePage{}, err
 		}
-		for _, name := range []string{pythonArchiveName, archiveFileName} {
+		// Backup slots are optional, but the writer must be among the files
+		// we actually read. A new file at the old path is not the writer.
+		var writer os.FileInfo
+		writerSeen := false
+		if std.archiveFile != nil {
+			writer, err = std.archiveFile.Stat()
+			partial = err != nil
+		}
+		for _, name := range names {
 			for i := archiveMaxBackups; i >= 0; i-- {
 				rel := name
 				if i > 0 {
-					rel = fmt.Sprintf("%s.%d", name, i)
+					rel = name + "." + strconv.Itoa(i)
 				}
-				if st, err := root.Lstat(rel); err != nil || !st.Mode().IsRegular() {
+				st, err := root.Lstat(rel)
+				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				if f, err := root.Open(rel); err == nil {
-					if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
-						files = append(files, archiveSnapshot{f, info, i == 0})
-					} else {
-						_ = f.Close()
-					}
+				if err != nil || !st.Mode().IsRegular() {
+					partial = true
+					continue
 				}
+				f, err := root.Open(rel)
+				if err != nil {
+					// A slot can disappear between Lstat and Open.
+					if !errors.Is(err, os.ErrNotExist) {
+						partial = true
+					}
+					continue
+				}
+				info, err := f.Stat()
+				if err != nil || !info.Mode().IsRegular() {
+					_ = f.Close()
+					partial = true
+					continue
+				}
+				if writer != nil && os.SameFile(info, writer) {
+					// An external rename can expose the writer in two slots.
+					if writerSeen {
+						_ = f.Close()
+						continue
+					}
+					writerSeen = true
+				}
+				files = append(files, archiveSnapshot{f, info, i == 0})
 			}
 		}
+		partial = partial || (writer != nil && !writerSeen)
 		_ = root.Close()
 	}
 	std.archiveMu.RUnlock()
@@ -619,7 +654,7 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 	_, _, _, capacity := RingState()
 	return ArchivePage{
 		Entries: out, Total: total, Capacity: capacity,
-		Source: "archive", Dropped: dropped,
+		Source: "archive", Dropped: dropped, Partial: partial,
 	}, nil
 }
 

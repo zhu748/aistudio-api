@@ -139,6 +139,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"source":          result.Source,
 			"dropped":         result.Dropped,
 		}
+		if result.Partial {
+			resp["partial"] = true
+		}
 		if !itemsOnly {
 			resp["logs"] = slice // Legacy alias; the console already reads items.
 		}

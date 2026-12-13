@@ -780,7 +780,7 @@ async function downloadClientCapture() {
             v-if="!logPage.items.length"
             class="text-slate-400 py-8 text-center"
           >
-            {{ logsLoading ? '加载中…' : '暂无关联日志。' }}
+            {{ logsLoading ? '加载中…' : logPage.partial ? '可读的归档中没有关联日志。' : '暂无关联日志。' }}
           </p>
         </div>
         <div class="flex justify-between items-center text-xs text-slate-500">

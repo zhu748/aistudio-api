@@ -184,10 +184,18 @@ onUnmounted(() => {
             />
           </span>
           <p class="text-sm font-semibold text-slate-200">
-            {{ loading ? '正在查询归档…' : error ? '暂时无法读取归档' : '暂无历史日志' }}
+            <template v-if="loading">
+              正在查询归档…
+            </template>
+            <template v-else-if="error">
+              暂时无法读取归档
+            </template>
+            <template v-else>
+              {{ displayed.partial ? '可读的归档中没有匹配日志' : '暂无历史日志' }}
+            </template>
           </p>
           <p
-            v-if="!loading && !error"
+            v-if="!loading && !error && !displayed.partial"
             class="max-w-md text-xs leading-relaxed text-slate-400"
           >
             尝试更换关键词或降低日志级别。
