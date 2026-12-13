@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, watch, type Ref } from 'vue'
+import { ref, reactive, shallowRef, computed, watch, type Ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
@@ -13,8 +13,13 @@ import { useReadOwner } from '@/composables/useReadOwner.ts'
 type StatsPreset = 'today' | '24h' | '7d' | '14d'
 type AppliedStatsRange = StatsPreset | { since: string; until: string }
 
+const emptyModelTable = () => ({ search: '', sort: 'requests', expanded: '' })
+
 export const useSystemStore = defineStore('system', () => {
-  const stats = ref<RequestMetricsResponse | null>(null)
+  // Statistics are replaced as a complete response, never edited in place.
+  const stats = shallowRef<RequestMetricsResponse | null>(null)
+  // Keep the model drill-down in memory across navigation, just like the selected time range.
+  const modelTable = reactive(emptyModelTable())
   const clearingHistory = ref(false)
   const historyGeneration = ref(0)
   const statsRange = ref<StatsPreset | 'custom'>('24h')
@@ -46,6 +51,15 @@ export const useSystemStore = defineStore('system', () => {
   const promptTokens = computed(() => stats.value?.totals?.prompt_tokens ?? 0)
   const completionTokens = computed(() => stats.value?.totals?.completion_tokens ?? 0)
 
+  function resetMetrics() {
+    pendingStats?.controller.abort()
+    pendingStats = undefined
+    stats.value = null
+    statsError.value = null
+    loading.value = false
+    Object.assign(modelTable, emptyModelTable())
+  }
+
   // DELETE may finish after navigation. Invalidate shared metrics, then let
   // the currently mounted history or dashboard view reload its own data.
   async function clearRequestHistory() {
@@ -53,11 +67,7 @@ export const useSystemStore = defineStore('system', () => {
     clearingHistory.value = true
     try {
       await operationsApi.clearRequests()
-      pendingStats?.controller.abort()
-      pendingStats = undefined
-      stats.value = null
-      statsError.value = null
-      loading.value = false
+      resetMetrics()
       historyGeneration.value++
       return true
     } finally {
@@ -181,11 +191,7 @@ export const useSystemStore = defineStore('system', () => {
   }
 
   function resetSessionSnapshots() {
-    pendingStats?.controller.abort()
-    pendingStats = undefined
-    stats.value = null
-    statsError.value = null
-    loading.value = false
+    resetMetrics()
     healthLatest.invalidate()
     detailsReads.cancel()
     summaryReads.cancel()
@@ -236,6 +242,7 @@ export const useSystemStore = defineStore('system', () => {
 
   return {
     stats,
+    modelTable,
     clearingHistory,
     historyGeneration,
     clearRequestHistory,

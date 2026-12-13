@@ -1,0 +1,219 @@
+<script setup lang="ts">
+import { ArrowUpRight, ChevronDown } from 'lucide-vue-next'
+import type { ModelStatItem } from '@/types/stats.ts'
+import { formatMsAsSeconds, formatPercent } from './metricFormat.ts'
+
+const props = defineProps<{ row: ModelStatItem; name: string; expanded: boolean; since?: number; until?: number }>()
+const emit = defineEmits<{ toggle: [name: string] }>()
+
+function requestLink(failed = false) {
+  const model = props.name
+  return {
+    path: '/requests',
+    query: {
+      model: model === '未识别模型' ? '__unknown__' : model,
+      ...(props.since != null ? { since: String(props.since) } : {}),
+      ...(props.until != null ? { until: String(props.until) } : {}),
+      ...(failed ? { result: 'failed' } : {}),
+    },
+  }
+}
+</script>
+
+<template>
+  <tr
+    class="model-summary hover:bg-slate-50/70"
+    :class="{ 'bg-brand-50': expanded }"
+  >
+    <td class="p-4">
+      <button
+        class="inline-flex max-w-full items-center gap-2 text-left font-medium text-slate-900 hover:text-brand-700"
+        :aria-expanded="expanded"
+        @click="emit('toggle', name)"
+      >
+        <ChevronDown
+          class="w-4 h-4 shrink-0 text-slate-500 transition-transform"
+          :class="expanded ? '' : '-rotate-90'"
+        /><span class="font-mono text-[13px] whitespace-normal wrap-anywhere">{{ name }}</span>
+      </button>
+    </td>
+    <td class="p-3 text-right tabular-nums">
+      <span
+        class="metric-label"
+        aria-hidden="true"
+      >调用 / 成功率</span>
+      <router-link
+        :to="requestLink()"
+        class="text-brand-700 font-semibold hover:underline"
+        :aria-label="`查看 ${name} 的 ${row.requests} 次调用`"
+      >
+        {{ row.requests.toLocaleString() }}
+      </router-link>
+      <div class="text-xs text-slate-500 mt-1">
+        {{ formatPercent(row.success_rate) }}
+      </div>
+    </td>
+    <td class="p-3 text-right">
+      <span
+        class="metric-label"
+        aria-hidden="true"
+      >未成功</span>
+      <router-link
+        :to="requestLink(true)"
+        :aria-label="`查看 ${name} 的 ${row.requests - row.success} 次未成功调用`"
+        :class="
+          row.requests > row.success
+            ? 'text-rose-600 hover:underline font-semibold'
+            : 'text-slate-400'
+        "
+      >
+        {{ row.requests - row.success }}
+      </router-link>
+    </td>
+    <td class="p-3 text-right tabular-nums">
+      <span
+        class="metric-label"
+        aria-hidden="true"
+      >尝试 / 重试率</span>
+      {{ row.attempts || 0 }}
+      <div class="text-xs text-slate-500 mt-1">
+        {{ formatPercent(row.retry_rate) }}
+      </div>
+    </td>
+    <td class="p-3 text-right tabular-nums">
+      <span
+        class="metric-label"
+        aria-hidden="true"
+      >首包 P50</span>
+      {{ formatMsAsSeconds(row.first_byte_p50_ms) }}
+    </td>
+    <td class="p-3 text-right tabular-nums">
+      <span
+        class="metric-label"
+        aria-hidden="true"
+      >耗时 P95</span>
+      {{ formatMsAsSeconds(row.latency_p95_ms) }}
+    </td>
+    <td class="p-4 text-right tabular-nums">
+      <span
+        class="metric-label"
+        aria-hidden="true"
+      >Token</span>
+      {{ row.total_tokens.toLocaleString() }}
+    </td>
+  </tr>
+  <tr
+    v-if="expanded"
+    class="model-details"
+  >
+    <td
+      colspan="7"
+      class="bg-slate-50 px-4 sm:px-6 py-4 whitespace-normal wrap-anywhere"
+    >
+      <div class="flex flex-wrap gap-x-6 gap-y-3 text-xs text-slate-600">
+        <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ formatMsAsSeconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ formatMsAsSeconds(row.first_byte_p95_ms) }}</span><router-link
+          :to="requestLink()"
+          class="inline-flex items-center gap-1 text-brand-700"
+        >
+          查看调用记录<ArrowUpRight class="w-3.5 h-3.5" />
+        </router-link>
+      </div>
+      <div class="flex flex-wrap gap-2 mt-3">
+        <span
+          v-for="(count, reason) in row.finish_reasons"
+          :key="reason"
+          class="px-2 py-1 rounded bg-white border border-slate-200 text-xs"
+        >{{ reason }} · {{ count }}</span>
+      </div>
+      <div
+        v-if="row.accounts?.length"
+        class="mt-4 overflow-x-auto rounded-lg border border-slate-200 bg-white"
+      >
+        <table class="w-full text-xs whitespace-nowrap">
+          <thead class="bg-slate-50 text-slate-500">
+            <tr>
+              <th class="p-3">
+                最终服务账号
+              </th>
+              <th class="p-3 text-right">
+                调用
+              </th>
+              <th class="p-3 text-right">
+                成功率
+              </th>
+              <th class="p-3 text-right">
+                耗时 P95
+              </th>
+              <th class="p-3 text-right">
+                Token
+              </th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr
+              v-for="account in row.accounts"
+              :key="account.account_id"
+            >
+              <td class="p-3">
+                <router-link
+                  :to="{
+                    path: '/requests',
+                    query: {
+                      ...requestLink().query,
+                      account_id:
+                        account.account_id === '未调度' ? '__unassigned__' : account.account_id,
+                    },
+                  }"
+                  class="text-brand-700 hover:underline"
+                >
+                  {{ account.name }}
+                </router-link>
+              </td>
+              <td class="p-3 text-right">
+                {{ account.requests }}
+              </td>
+              <td class="p-3 text-right">
+                {{ formatPercent(account.success_rate) }}
+              </td>
+              <td class="p-3 text-right">
+                {{ formatMsAsSeconds(account.latency_p95_ms) }}
+              </td>
+              <td class="p-3 text-right">
+                {{ account.total_tokens.toLocaleString() }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </td>
+  </tr>
+</template>
+
+<style scoped>
+.metric-label { display: none; }
+
+@media (max-width: 47.999rem) {
+  .model-details, .model-details > td, .model-summary > td { display: block; }
+  .model-summary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px 8px;
+    padding: 16px;
+  }
+  .model-summary > td {
+    padding: 0;
+    font-size: 13px;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .model-summary > td:first-child { grid-column: 1 / -1; }
+  .metric-label {
+    display: block;
+    margin-bottom: 4px;
+    color: var(--color-slate-500);
+    font-size: 11px;
+  }
+}
+</style>
