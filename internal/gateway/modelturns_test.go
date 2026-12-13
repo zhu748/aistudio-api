@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -204,5 +205,99 @@ func BenchmarkModelTurnFragmentedThoughtReplay(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestModelTurnResultDigestOrder(t *testing.T) {
+	owners := buildResultOwners([]*wire.Part{
+		{FunctionCall: []any{"lookup", nil, "a"}},
+		{FunctionCall: []any{"lookup", nil, "b"}},
+		{FunctionCall: []any{"lookup", nil, "c"}},
+	})
+	result := func(name, id string) digestInput {
+		return newDigestInput(&wire.Part{FunctionResponse: []any{name, map[string]any{"value": id}, id}})
+	}
+	a, b, c := result("lookup", "a"), result("lookup", "b"), result("lookup", "c")
+	item := func(id string, index int) []any {
+		return []any{"result", "lookup", map[string]any{"value": id}, []any{"call", index}}
+	}
+	first, second, third := item("a", 0), item("b", 1), item("c", 2)
+	text := "more"
+	for _, tc := range []struct {
+		name  string
+		parts []digestInput
+		want  []any
+	}{
+		{"complete", []digestInput{c, a, b}, []any{first, second, third}},
+		{"partial", []digestInput{c, a}, []any{third, first}},
+		{"duplicate", []digestInput{c, a, c}, []any{third, first, third}},
+		{"mixed", []digestInput{c, a, newDigestInput(&wire.Part{Text: &text}), b},
+			[]any{third, first, []any{"text", text}, second}},
+		{"wrong name", []digestInput{c, a, result("other", "b")},
+			[]any{third, first, []any{"result", "other", map[string]any{"value": "b"}, []any{"unbound", "b"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := "previous"
+			current, old := digestVisible("current", false, tc.parts, owners, &legacy)
+			if current != signatures.Hash([]any{"current", false, tc.want}) ||
+				old == nil || *old != signatures.Hash([]any{legacy, false, tc.want}) {
+				t.Fatal("unexpected result order or binding in history digest")
+			}
+		})
+	}
+}
+
+// Completing a tool batch in a different order should hit the same cache
+// entry without reordering the user turn sent to the model.
+func TestModelTurnResultReplayOrder(t *testing.T) {
+	h := NewModelTurnHistory()
+	calls := &wire.Content{Role: "model", Parts: []*wire.Part{
+		{FunctionCall: []any{"lookup", nil, "a"}},
+		{FunctionCall: []any{"lookup", nil, "b"}},
+	}}
+	a := &wire.Part{FunctionResponse: []any{"lookup", map[string]any{"value": "first"}, "a"}}
+	b := &wire.Part{FunctionResponse: []any{"lookup", map[string]any{"value": "second"}, "b"}}
+	inOrder := &wire.Content{Role: "user", Parts: []*wire.Part{a, b}}
+	_, _, ctx := h.Prepare(t.Name(), []*wire.Content{calls, inOrder}, nil, nil)
+	answer, next := "answer", "next"
+	echo := &wire.Content{Role: "model", Parts: []*wire.Part{{Text: &answer}}}
+	follow := &wire.Content{Role: "user", Parts: []*wire.Part{{Text: &next}}}
+	const token = "v1_abcdefghijklmnop"
+	h.Store(ctx, partsToWires(echo.Parts), token)
+
+	reversed := &wire.Content{Role: "user", Parts: []*wire.Part{b, a}}
+	out, got, _ := h.Prepare(t.Name(), []*wire.Content{calls, reversed, echo, follow}, nil, nil)
+	if got != token || len(out) != 4 || out[2].Parts[0].RawWire == nil {
+		t.Fatal("expected the same cached answer and continuation")
+	}
+	for _, turn := range []*wire.Content{reversed, out[1]} {
+		if len(turn.Parts) != 2 || turn.Parts[0].FunctionResponse[2] != "b" || turn.Parts[1].FunctionResponse[2] != "a" {
+			t.Fatal("digest sorting changed the input or outgoing result order")
+		}
+	}
+}
+
+// Measure the visible history digest, excluding parsing and owner lookup setup.
+func BenchmarkModelTurnResultDigest(b *testing.B) {
+	for _, n := range []int{1, 8, 64, 512, 2048} {
+		calls := make([]*wire.Part, n)
+		results := make([]digestInput, n)
+		for i := range n {
+			id := fmt.Sprintf("id-%d", i)
+			calls[i] = &wire.Part{FunctionCall: []any{"lookup", nil, id}}
+			results[i] = newDigestInput(&wire.Part{FunctionResponse: []any{"lookup", map[string]any{"value": i}, id}})
+		}
+		owners := buildResultOwners(calls)
+		for _, order := range []string{"ordered", "reversed"} {
+			if order == "reversed" {
+				slices.Reverse(results)
+			}
+			b.Run(fmt.Sprintf("%s/%d", order, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					digestVisible("", false, results, owners, nil)
+				}
+			})
+		}
 	}
 }

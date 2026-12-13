@@ -203,16 +203,48 @@ func partArgsValue(payload map[string]any) any {
 	return map[string]any{}
 }
 
+// resultIdentity retains an unknown or ambiguous ID as-is. Only an exact
+// ID and name match identifies a position in the preceding call batch.
+func resultIdentity(response map[string]any, owners *resultOwners) ([]any, int) {
+	name, args := response["name"], partArgsValue(response)
+	id := str(response["call_id"])
+	if id == "" {
+		id = str(response["id"])
+	}
+	if id == "" {
+		return []any{"result", name, args}, -1
+	}
+	if owners != nil {
+		if owner, ok := owners.byID[id]; ok && owner.name == str(name) {
+			return []any{"result", name, args, []any{"call", owner.index}}, owner.index
+		}
+	}
+	return []any{"result", name, args, []any{"unbound", id}}, -1
+}
+
+// Only a complete, result-only batch with one result per call can ignore
+// completion order. Keep the original digest items intact until every slot
+// is filled; these items never determine the order sent upstream.
+func orderResultBatch(items []any, indexes []int, owners *resultOwners) []any {
+	if owners == nil || len(items) <= 1 || len(items) != len(indexes) || len(items) != owners.count {
+		return items
+	}
+	ordered := make([]any, len(items))
+	for i, index := range indexes {
+		if index < 0 || index >= len(ordered) || ordered[index] != nil {
+			return items
+		}
+		ordered[index] = items[i]
+	}
+	return ordered
+}
+
 // digestVisible chains the visible content of one role run. Returns the new
 // digest and the updated legacy chain digest (nil when the legacy chain is
 // inactive).
 func digestVisible(previous string, model bool, parts []digestInput, owners *resultOwners, legacyPrefix *string) (string, *string) {
 	var items []any
-	type explicitResult struct {
-		index int
-		item  []any
-	}
-	var explicitResults []explicitResult
+	var resultIndexes []int
 	var legacyMedia []int
 	var text []string
 
@@ -241,27 +273,9 @@ func digestVisible(previous string, model bool, parts []digestInput, owners *res
 		}
 		if parsed.FunctionResponse != nil {
 			flushText()
-			name := parsed.FunctionResponse["name"]
-			item := []any{"result", name, partArgsValue(parsed.FunctionResponse)}
-			callID := ""
-			if v, ok := parsed.FunctionResponse["call_id"].(string); ok && v != "" {
-				callID = v
-			} else if v, ok := parsed.FunctionResponse["id"].(string); ok && v != "" {
-				callID = v
-			}
-			if callID != "" {
-				if owners != nil {
-					if owner, ok := owners.byID[callID]; ok && owner.name == str(name) {
-						item = append(item, []any{"call", owner.index})
-						explicitResults = append(explicitResults, explicitResult{index: owner.index, item: item})
-					} else {
-						// Unknown or ambiguous IDs must not be dropped from
-						// identity or mapped by their name alone.
-						item = append(item, []any{"unbound", callID})
-					}
-				} else {
-					item = append(item, []any{"unbound", callID})
-				}
+			item, index := resultIdentity(parsed.FunctionResponse, owners)
+			if index >= 0 {
+				resultIndexes = append(resultIndexes, index)
 			}
 			items = append(items, item)
 		}
@@ -299,28 +313,7 @@ func digestVisible(previous string, model bool, parts []digestInput, owners *res
 	}
 	flushText()
 
-	if owners != nil && len(items) > 1 && len(items) == len(explicitResults) && len(explicitResults) == owners.count {
-		indexes := map[int]bool{}
-		for _, er := range explicitResults {
-			indexes[er.index] = true
-		}
-		if len(indexes) == owners.count {
-			// Completion order is immaterial only for a whole result-only
-			// batch with a verified one-to-one ID mapping.
-			sorted := make([]explicitResult, len(explicitResults))
-			copy(sorted, explicitResults)
-			for i := 1; i < len(sorted); i++ {
-				for j := i; j > 0 && sorted[j].index < sorted[j-1].index; j-- {
-					sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
-				}
-			}
-			items = items[:0]
-			for _, er := range sorted {
-				items = append(items, er.item)
-			}
-		}
-	}
-
+	items = orderResultBatch(items, resultIndexes, owners)
 	current := signatures.Hash([]any{previous, model, items})
 	if legacyPrefix == nil {
 		return current, nil
