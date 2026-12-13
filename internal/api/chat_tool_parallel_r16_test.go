@@ -20,11 +20,24 @@ import (
 	"aistudioapi/internal/wire"
 )
 
-func TestChatParallelToolCallsHTTP(t *testing.T) {
+type toolCallReply struct {
+	data []byte
+	wait <-chan struct{}
+}
+
+type toolCallFixture struct {
+	normal, late                                   *httptest.Server
+	reply                                          atomic.Pointer[toolCallReply]
+	zero, one, split, together, truncated, stopped []byte
+}
+
+func newToolCallFixture(t *testing.T) *toolCallFixture {
+	t.Helper()
+	f := new(toolCallFixture)
 	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"ok":true,"proof":"fixture"}`)
 	}))
-	defer signer.Close()
+	t.Cleanup(signer.Close)
 	newLocalGateway := func(heartbeat bool) *httptest.Server {
 		t.Helper()
 		srv, _ := newTestServer(t, "")
@@ -70,21 +83,16 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 		return data
 	}
 	prefix := row(wire.FinishContinuing, text("Visible. "))
-	noCalls := reply(prefix, row(wire.FinishStop))
-	single := reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishStop))
-	split := reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, second), row(wire.FinishStop))
-	together := reply(prefix, row(wire.FinishStop, first, second))
-	truncated := reply(prefix, row(wire.FinishContinuing, first, second), row(2))
-	stopped := reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, text("<EN")),
+	f.zero = reply(prefix, row(wire.FinishStop))
+	f.one = reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishStop))
+	f.split = reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, second), row(wire.FinishStop))
+	f.together = reply(prefix, row(wire.FinishStop, first, second))
+	f.truncated = reply(prefix, row(wire.FinishContinuing, first, second), row(2))
+	f.stopped = reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, text("<EN")),
 		row(wire.FinishContinuing, text("D> discard me")), row(wire.FinishStop, second))
 
-	type responseFixture struct {
-		data []byte
-		wait <-chan struct{}
-	}
-	var upstreamReply atomic.Pointer[responseFixture]
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fixture := upstreamReply.Load()
+		fixture := f.reply.Load()
 		if fixture.wait != nil {
 			select {
 			case <-fixture.wait:
@@ -95,39 +103,43 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(fixture.data)
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 	original := transport.GenerateContentURL
 	transport.GenerateContentURL = upstream.URL
-	defer func() { transport.GenerateContentURL = original }()
-	httpServer := newLocalGateway(false)
-	defer httpServer.Close()
-	lateServer := newLocalGateway(true)
-	defer lateServer.Close()
-	client := httpServer.Client()
-	client.Timeout = 4 * time.Second
+	t.Cleanup(func() { transport.GenerateContentURL = original })
+	f.normal, f.late = newLocalGateway(false), newLocalGateway(true)
+	t.Cleanup(f.normal.Close)
+	t.Cleanup(f.late.Close)
+	f.normal.Client().Timeout = 4 * time.Second
+	return f
+}
 
+func TestChatParallelToolCallsHTTP(t *testing.T) {
+	f := newToolCallFixture(t)
+	httpServer, lateServer := f.normal, f.late
+	client := httpServer.Client()
 	for _, tc := range []struct {
 		name, flags, finish string
 		upstream            []byte
 		calls               int
 		conflict, late      bool
 	}{
-		{name: "default", finish: "tool_calls", upstream: split, calls: 2},
-		{name: "enabled", flags: `,"parallel_tool_calls":true`, finish: "tool_calls", upstream: split, calls: 2},
-		{name: "zero", flags: `,"parallel_tool_calls":false`, finish: "stop", upstream: noCalls},
-		{name: "one", flags: `,"parallel_tool_calls":false`, finish: "tool_calls", upstream: single, calls: 1},
-		{name: "conflict-split", flags: `,"parallel_tool_calls":false`, upstream: split, conflict: true},
-		{name: "conflict-same-frame", flags: `,"parallel_tool_calls":false`, upstream: together, conflict: true},
-		{name: "conflict-late", flags: `,"parallel_tool_calls":false`, upstream: split, conflict: true, late: true},
-		{name: "truncated", flags: `,"parallel_tool_calls":false`, finish: "length", upstream: truncated},
-		{name: "stopped", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "tool_calls", upstream: stopped, calls: 1},
+		{name: "default", finish: "tool_calls", upstream: f.split, calls: 2},
+		{name: "enabled", flags: `,"parallel_tool_calls":true`, finish: "tool_calls", upstream: f.split, calls: 2},
+		{name: "zero", flags: `,"parallel_tool_calls":false`, finish: "stop", upstream: f.zero},
+		{name: "one", flags: `,"parallel_tool_calls":false`, finish: "tool_calls", upstream: f.one, calls: 1},
+		{name: "conflict-split", flags: `,"parallel_tool_calls":false`, upstream: f.split, conflict: true},
+		{name: "conflict-same-frame", flags: `,"parallel_tool_calls":false`, upstream: f.together, conflict: true},
+		{name: "conflict-late", flags: `,"parallel_tool_calls":false`, upstream: f.split, conflict: true, late: true},
+		{name: "truncated", flags: `,"parallel_tool_calls":false`, finish: "length", upstream: f.truncated},
+		{name: "stopped", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "tool_calls", upstream: f.stopped, calls: 1},
 	} {
 		for _, stream := range []bool{false, true} {
 			if tc.late && stream {
 				continue
 			}
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-				fixture := &responseFixture{data: tc.upstream}
+				fixture := &toolCallReply{data: tc.upstream}
 				var heartbeat chan struct{}
 				target := httpServer
 				if tc.late {
@@ -135,7 +147,7 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 					fixture.wait = heartbeat
 					target = lateServer
 				}
-				upstreamReply.Store(fixture)
+				f.reply.Store(fixture)
 				body := fmt.Sprintf(`{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"Look up the selected records."}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"stream":%t%s}`, stream, tc.flags)
 				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target.URL+"/v1/chat/completions", strings.NewReader(body))
 				if err != nil {
@@ -241,28 +253,33 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 						calls, finish, errors, done, visible.String(), payload)
 				}
 				if tc.conflict {
-					requestID := res.Header.Get("X-Request-ID")
-					detail, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target.URL+"/api/requests/"+requestID, nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					detail.Header.Set("Authorization", "Bearer sk-test-key")
-					record, err := client.Do(detail)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer record.Body.Close()
-					var outcome history.Record
-					if err := json.NewDecoder(record.Body).Decode(&outcome); err != nil {
-						t.Fatal(err)
-					}
-					// Record the real HTTP status and the separate outcome.
-					if record.StatusCode != http.StatusOK || outcome.Result != "error" || outcome.StatusCode != wantHTTP ||
-						!strings.Contains(outcome.Error, "parallel_tool_calls=false") {
-						t.Fatalf("request history did not record the conflict: %d %+v", record.StatusCode, outcome)
-					}
+					checkToolFailureReceipt(t, client, target, res, "parallel_tool_calls=false")
 				}
 			})
 		}
+	}
+}
+
+func checkToolFailureReceipt(t *testing.T, client *http.Client, target *httptest.Server, res *http.Response, flag string) {
+	t.Helper()
+	requestID := res.Header.Get("X-Request-ID")
+	detail, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target.URL+"/api/requests/"+requestID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail.Header.Set("Authorization", "Bearer sk-test-key")
+	record, err := client.Do(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.Body.Close()
+	var outcome history.Record
+	if err := json.NewDecoder(record.Body).Decode(&outcome); err != nil {
+		t.Fatal(err)
+	}
+	// Record the real HTTP status and the separate outcome.
+	if record.StatusCode != http.StatusOK || outcome.Result != "error" || outcome.StatusCode != res.StatusCode ||
+		!strings.Contains(outcome.Error, flag) {
+		t.Fatalf("request history did not record the conflict: %d %+v", record.StatusCode, outcome)
 	}
 }

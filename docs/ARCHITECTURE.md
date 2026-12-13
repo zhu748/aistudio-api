@@ -224,6 +224,7 @@ sequenceDiagram
 - Responses 采用无状态模式：请在 `input` 中按顺序传入完整的对话项，完整消息本身可以带 `id`。网关不查找 `previous_response_id`、`conversation`（字符串 ID 或含 ID 的对象）或显式 `item_reference` 指向的历史。此类引用在媒体转换和生成保活前即被拒绝，返回 HTTP 400。
 - Responses 的 system/developer 消息进入 `systemInstruction`。Chat Completions 拒绝 `n != 1`。
 - Chat Completions 和 Responses 在 `parallel_tool_calls=false` 时每轮最多交付一个函数调用。若确认后仍有多个应交付的调用，网关拒绝整批，不截取、不代执行。Chat 返回 HTTP 502；若已发送保活或开始 SSE，则保留 HTTP 200，在错误正文中报告 502，不发 `[DONE]`。Responses 返回 `status: "failed"`（流式为 `response.failed`）。
+- Claude Messages 在 `tool_choice.disable_parallel_tool_use=true` 时，`auto` 最多交付一次工具调用，`any` 要求一次，`tool` 要求一次指定名称的调用。仅在正常完成时核对停止词前可交付的调用，不改写截断和拒绝。冲突时整批拒绝，返回 HTTP 502；若已发送保活或开始 SSE，则保留 HTTP 200，返回 `api_error`，不发 `message_stop`。
 - Responses 客户端应监听 `response.completed`、`response.incomplete` 和 `response.failed`。OpenAI Python SDK 3.68.0 的 `get_final_response()` 仅接受 completed；截断与失败需从相应事件读取状态，网关不会为此伪造成功事件。
 - JSON Schema 支持本地 `$ref`、`$defs` 和 JSON Pointer 转义；外部引用、循环引用及过于复杂的展开返回 400。wire Schema 的能力子集仍不等同于完整 JSON Schema/strict 验证。
 - 媒体下载在单次请求内复用连接，最多 4 路并发、64 次远程下载；保持输入顺序，逐项限制 20 MiB，总体积受 `AISTUDIO_MAX_REQUEST_BYTES` 约束。取消或失败时关闭全部下载连接。

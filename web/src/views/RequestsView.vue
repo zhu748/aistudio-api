@@ -30,7 +30,7 @@ const router = useRouter()
 const toast = useToastStore()
 const systemStore = useSystemStore()
 const { confirm } = useConfirm()
-const active = ref<RequestSummary[]>([])
+const active = shallowRef<RequestSummary[]>([])
 const loading = ref(false)
 const exporting = ref(false)
 const error = ref('')
@@ -86,17 +86,27 @@ const selectedTab = computed(() => (typeof route.query.tab === 'string' ? route.
 const historyReads = useReadOwner()
 const optionReads = useReadOwner()
 const activeReads = useReadOwner()
-let pendingActive: Promise<boolean> | undefined
+let pendingActive: { result: Promise<boolean>; finished: Set<string> } | undefined
+
+// 两份快照可能跨过同一请求的完成点。已完成的 ID 不再显示为执行中；
+// 慢查询跨页复用时，只保留这次读取期间见过的 ID，读取结束即释放。
+watch(rows, items => {
+  if (!items.length || (!pendingActive && !active.value.length)) return
+  const finished = pendingActive?.finished ?? new Set<string>()
+  for (const row of items) finished.add(row.request_id)
+  if (active.value.length) active.value = active.value.filter(row => !finished.has(row.request_id))
+}, { flush: 'sync' })
 
 // Active rows are filtered locally, so changing the history URL does not require another GET.
 async function readActive(): Promise<boolean> {
-  if (pendingActive) return pendingActive
+  if (pendingActive) return pendingActive.result
   const signal = activeReads.begin()
   if (!signal) return false
-  pendingActive = operationsApi.active(signal)
+  const finished = new Set(rows.value.map(row => row.request_id))
+  const result = operationsApi.active(signal)
     .then(response => {
       if (!activeReads.owns(signal)) return false
-      active.value = response.items
+      active.value = response.items.filter(row => !finished.has(row.request_id))
       activeError.value = ''
       return true
     }, err => {
@@ -104,10 +114,11 @@ async function readActive(): Promise<boolean> {
       return false
     })
     .finally(() => {
+      if (activeReads.owns(signal)) pendingActive = undefined
       activeReads.finish(signal)
-      pendingActive = undefined
     })
-  return pendingActive
+  pendingActive = { result, finished }
+  return result
 }
 
 function params() {
@@ -221,6 +232,10 @@ async function clear() {
 }
 
 watch(() => systemStore.historyGeneration, () => {
+  // A call listed by the outstanding active GET may have finished
+  // before the DELETE. Only a fresh read can tell which ones survived.
+  activeReads.cancel()
+  pendingActive = undefined
   // Don't fall back to deleted data if the next GET fails.
   displayed.value = null
   showingSnapshot.value = false

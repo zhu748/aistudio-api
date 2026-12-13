@@ -160,15 +160,21 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	activateResume(r.Context())
+	r = r.WithContext(application.WithClaudeToolChoice(r.Context(), raw))
 	anti := parseAntiTruncationHeader(r)
 	if streamRequested(raw) {
 		s.serveModelStream(w, r, req, anti, model, false)
 		return
 	}
+	stops := application.ExtractStopSequences(req)
 	s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
-		return s.Service.GenerateContent(ctx, req.Model, req, anti)
+		resp, err := s.Service.GenerateContent(ctx, req.Model, req, anti)
+		if err == nil {
+			err = application.ValidateClaudeToolBatch(ctx, resp, stops)
+		}
+		return resp, err
 	}, func(resp map[string]any) any {
-		return application.ClaudeResponseWithContext(r.Context(), resp, model, application.ExtractStopSequences(req)...)
+		return application.ClaudeResponseWithContext(r.Context(), resp, model, stops...)
 	})
 }
 

@@ -1128,21 +1128,20 @@ func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) it
 // The compatibility protocols expose exactly one candidate. A clean EOF for
 // that candidate is an incomplete model turn, not an upstream transport error.
 func confirmedCompatStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
-	var countCalls compatCallCounter
+	var check compatBatchCheck
 	if responsesOptionsFromContext(ctx).singleToolCall() {
-		countCalls = countCompatBatchCalls
+		check = singleOpenAICallCheck(ctx, countCompatBatchCalls)
 	}
-	return streamFramesWithConfirmedCalls(ctx, frames, true, countCalls)
+	return streamFramesWithConfirmedCalls(ctx, frames, true, check)
 }
 
-func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[string]any, compat bool, countCalls compatCallCounter) iter.Seq[map[string]any] {
+func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[string]any, compat bool, check compatBatchCheck) iter.Seq[map[string]any] {
 	return func(yield func(map[string]any) bool) {
 		// A complete JSON object can still be an unfinished tool call in a
 		// truncated generation. Preserve order while waiting for an explicit STOP.
 		mem := requestmemory.FromContext(ctx)
 		trace := traceFromContext(ctx)
 		var pending []map[string]any
-		confirmedCalls := 0
 		publishPending := func(confirmed bool) bool {
 			for _, frame := range pending {
 				if !confirmed {
@@ -1189,10 +1188,9 @@ func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[strin
 					confirmed := finish == "STOP"
 					// Check the entire confirmed batch before releasing its first
 					// call. The ordinary incomplete/error path still owns drafts.
-					if confirmed && countCalls != nil {
-						confirmedCalls += countCalls(pending, frame, 1-confirmedCalls)
-						if confirmedCalls > 1 {
-							failed := StreamFailureFrame(parallelToolCallError(ctx))
+					if confirmed && check != nil {
+						if err := check(pending, frame); err != nil {
+							failed := StreamFailureFrame(err)
 							failed["usageMetadata"] = frame["usageMetadata"]
 							yield(failed)
 							return
@@ -1277,13 +1275,13 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 			needsMediaBreak = !strings.HasSuffix(text, "\n")
 			return emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": text}, nil)})
 		}
-		var countCalls compatCallCounter
+		var check compatBatchCheck
 		if chatSingleToolCallRequested(ctx) {
-			countCalls = func(pending []map[string]any, terminal map[string]any, limit int) int {
-				return countChatBatchCalls(pending, terminal, limit, stopBuf, true)
-			}
+			check = singleOpenAICallCheck(ctx, func(pending []map[string]any, terminal map[string]any, limit int) int {
+				return countChatBatchCalls(pending, terminal, limit, stopBuf)
+			})
 		}
-		for frame := range streamFramesWithConfirmedCalls(ctx, frames, true, countCalls) {
+		for frame := range streamFramesWithConfirmedCalls(ctx, frames, true, check) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
 				if frame[streamInterrupted] != true && !emitContent(stopBuf.Flush()) {
 					return

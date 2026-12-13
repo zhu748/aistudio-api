@@ -148,6 +148,23 @@ func claudePreflight(raw map[string]any) error {
 		}
 	}
 	choice := pickMap(raw, "tool_choice")
+	if value, supplied := choice["disable_parallel_tool_use"]; supplied {
+		disabled, ok := value.(bool)
+		if !ok {
+			return rejectCompat("tool_choice.disable_parallel_tool_use", "must be a boolean")
+		}
+		if disabled {
+			switch choice["type"] {
+			case "auto", "any":
+			case "tool":
+				if !nonblank(choice["name"]) {
+					return rejectCompat("tool_choice.name", "must name the required tool")
+				}
+			default:
+				return rejectCompat("tool_choice.disable_parallel_tool_use", "requires auto, any, or tool")
+			}
+		}
+	}
 	if choice["type"] != "none" {
 		selected := ""
 		if choice["type"] == "tool" {

@@ -194,7 +194,8 @@ test('a successful clear invalidates deleted rows and suggestions even after rem
   expect(ui.options[1].signal?.aborted).toBe(true)
   ui.history[2].fail(new Error('unavailable'))
   ui.options[2].fail(new Error('unavailable'))
-  ui.active[1].reply(empty)
+  expect(ui.active[1].signal?.aborted).toBe(true)
+  ui.active[2].reply(empty)
   await flush()
   expect(ui.state.error.value).toContain('unavailable')
   expect(ui.state.displayed.value).toBeNull()
@@ -215,4 +216,77 @@ test.each([true, false])('a previous session cannot announce a late clear result
   await pending
   expect(useToastStore(pinia).toasts).toHaveLength(0)
   expect(ui.history).toHaveLength(ok ? 2 : 1)
+})
+
+test.each(['active', 'history'])('a request finishing between snapshots is shown only once (%s replies first)', async first => {
+  const ui = setup()
+  const finished = { request_id: 'finished', result: 'success', started_at: 1 } as RequestSummary
+  const pending = { request_id: 'pending', result: 'running', started_at: 1 } as RequestSummary
+  const history = () => ui.history[0].reply({ ...page(1, 64), items: [finished] })
+  const active = () => ui.active[0].reply({
+    total: 2, items: [{ ...finished, result: 'running' }, pending],
+  })
+  if (first === 'active') {
+    active()
+    await flush()
+    expect(ui.state.visibleActive.value).toHaveLength(2)
+    history()
+  } else {
+    history()
+    await flush()
+    active()
+  }
+  await flush()
+  expect(ui.state.rows.value).toEqual([finished])
+  expect(ui.state.visibleActive.value).toEqual([pending])
+  // Leaving the first page must not restore the old running copy, even if
+  // the replacement active read fails and we retain the last good snapshot.
+  await ui.state.turn(1)
+  ui.history[1].reply(page(2, 64))
+  ui.active[1].fail(new Error('unavailable'))
+  await flush()
+  expect(ui.state.displayed.value.page).toBe(2)
+  expect(ui.state.visibleActive.value).toEqual([pending])
+  expect(ui.state.activeError.value).toContain('unavailable')
+  expect(ui.active).toHaveLength(2)
+})
+
+test('a slow shared active read cannot revive a completed request after leaving its page', async () => {
+  const ui = setup()
+  const finished = { request_id: 'done', result: 'success' } as RequestSummary
+  ui.history[0].reply({ ...page(1, 64), items: [finished] })
+  await flush()
+  await ui.state.turn(1)
+  ui.history[1].reply(page(2, 64))
+  await flush()
+  ui.active[0].reply({ total: 1, items: [{ ...finished, result: 'running' }] })
+  await flush()
+  expect(ui.state.displayed.value.page).toBe(2)
+  expect(ui.state.visibleActive.value).toEqual([])
+  expect(ui.active).toHaveLength(1)
+})
+
+test('clearing finished rows also supersedes the pre-clear active snapshot', async () => {
+  const ui = setup()
+  ui.history[0].reply(page(1, 4))
+  ui.options[0].reply(opts)
+  await flush()
+  const clearing = ui.state.clear()
+  useConfirm().handleConfirm()
+  await flush()
+  ui.deletions[0].reply({ removed: 5 })
+  await clearing
+  ui.history[1].reply(page(1, 0))
+  ui.options[1].reply(opts)
+  ui.active[0].reply({ total: 1, items: [{ request_id: 'already-cleared', result: 'running' } as RequestSummary] })
+  await flush()
+  expect(ui.state.visibleActive.value).toEqual([])
+  expect(ui.active[0].signal?.aborted).toBe(true)
+  await ui.navigate({ model: 'm' })
+  // A late cleanup from the old read must not discard the shared replacement.
+  expect(ui.active).toHaveLength(2)
+  const current = { request_id: 'still-running', model: 'm', result: 'running' } as RequestSummary
+  ui.active[1].reply({ total: 1, items: [current] })
+  await flush()
+  expect(ui.state.visibleActive.value).toEqual([current])
 })

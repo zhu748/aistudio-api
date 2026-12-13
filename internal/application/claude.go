@@ -828,7 +828,8 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 				"delta": map[string]any{"type": "text_delta", "text": textOut},
 			}})
 		}
-		for frame := range confirmedCompatStreamFrames(ctx, frames) {
+		rule, _ := ctx.Value(claudeToolRuleKey{}).(claudeToolRule)
+		for frame := range streamFramesWithConfirmedCalls(ctx, frames, true, rule.check(ctx, stopBuf)) {
 			// Anthropic clients may read initial input usage only from message_start.
 			// Use the first publishable frame; do not wait for a later meter.
 			if !startMessage(pickMap(frame, "usageMetadata")) {

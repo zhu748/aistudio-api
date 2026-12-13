@@ -158,6 +158,7 @@ type Store struct {
 	mu      sync.RWMutex
 	path    string
 	db      *sql.DB
+	utf8    bool
 	active  map[string]Record
 	maxRows int
 	days    int
@@ -238,6 +239,10 @@ func New(path string, enabled bool, days, maxRows int) *Store {
 		s.enabled = false
 		return s
 	}
+	// A BLOB cast yields the database's own encoding. Use it only
+	// for UTF-8 databases; let SQLite transcode older UTF-16 text.
+	var encoding string
+	s.utf8 = db.QueryRow("PRAGMA encoding").Scan(&encoding) == nil && encoding == "UTF-8"
 	s.db = db
 	s.metricsGate = make(chan struct{}, metricsWorkers)
 	if err := s.RecoverInterrupted(); err != nil {
@@ -740,9 +745,9 @@ func (f QueryFilters) conditions() (string, []any) {
 	return " WHERE " + strings.Join(clauses, " AND "), params
 }
 
-func decodeRecord(payload string) (Record, bool) {
+func decodeRecord(payload []byte) (Record, bool) {
 	var record Record
-	if json.Unmarshal([]byte(payload), &record) != nil {
+	if json.Unmarshal(payload, &record) != nil {
 		return Record{}, false
 	}
 	if record.Attempts == nil {
@@ -776,13 +781,17 @@ func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, 
 
 // QueryPage reads full records and the matching total from the same SQLite snapshot.
 func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]Record, int, error) {
-	return queryPage(ctx, s, page, pageSize, filters, "SELECT detail"+finishedWithDetail, decodeRecord)
+	projection := "SELECT detail" + finishedWithDetail
+	if s.utf8 {
+		projection = "SELECT CAST(detail AS BLOB)" + finishedWithDetail
+	}
+	return queryPage(ctx, s, page, pageSize, filters, projection, decodeRecord)
 }
 
 // QuerySummaries reads a narrow projection from the page selected by SQLite.
 // The pagination count and items come from the same read transaction.
 func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
-	const projection = `SELECT json_object(
+	const summary = `json_object(
 		'request_id', request_id, 'started_at', started_at, 'model', model,
 		'requested_model', NULLIF(json_extract(payload, '$.requested_model'), ''),
 		'protocol', NULLIF(json_extract(payload, '$.protocol'), ''),
@@ -795,21 +804,42 @@ func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters 
 		'first_byte_ms', json_extract(payload, '$.first_byte_ms'),
 		'attempt_count', COALESCE(json_extract(payload, '$.attempt_count'), 0),
 		'total_tokens', json_extract(payload, '$.total_tokens'))`
-	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection+finishedSource, func(payload string) (json.RawMessage, bool) {
-		return json.RawMessage(payload), true
+	// Keep both long queries constant, even for an empty page.
+	projection := "SELECT " + summary + finishedSource
+	if s.utf8 {
+		projection = "SELECT CAST(" + summary + " AS BLOB)" + finishedSource
+	}
+	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection, func(payload []byte) (json.RawMessage, bool) {
+		return bytes.Clone(payload), true
 	})
 }
 
-func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, projection string, decode func(string) (T, bool)) ([]T, int, error) {
+// Decode before Scan returns so the SQLite driver can lend us the bytes.
+// Unlike RawBytes, this still distinguishes a missing joined row (SQL NULL)
+// from an empty or malformed legacy document, which just skips one item.
+type pageJSON func([]byte)
+
+func (read pageJSON) Scan(src any) error {
+	switch v := src.(type) {
+	case []byte:
+		read(v)
+	case string:
+		read([]byte(v))
+	default:
+		return errors.New("missing request history document")
+	}
+	return nil
+}
+
+func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, projection string, decode func([]byte) (T, bool)) ([]T, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	items := []T{}
 	s.mu.RLock()
 	db := s.db
 	s.mu.RUnlock()
 	if db == nil {
-		return items, 0, nil
+		return []T{}, 0, nil
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -824,7 +854,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 	pageSize = max(1, pageSize)
 	pageIndex := max(page, 1) - 1
 	if total == 0 || pageIndex > (total-1)/pageSize {
-		return items, total, nil
+		return []T{}, total, nil
 	}
 	offset := pageIndex * pageSize
 	rows, err := tx.QueryContext(ctx, projection+where+" ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?", append(args, pageSize, offset)...)
@@ -832,13 +862,16 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return nil, 0, err
 	}
 	defer rows.Close()
-	for rows.Next() {
-		var payload string
-		if err := rows.Scan(&payload); err != nil {
-			return nil, 0, err
-		}
+	// Cap preallocation for callers outside the paginated API.
+	items := make([]T, 0, min(total-offset, pageSize, 200))
+	read := pageJSON(func(payload []byte) {
 		if item, ok := decode(payload); ok {
 			items = append(items, item)
+		}
+	})
+	for rows.Next() {
+		if err := rows.Scan(read); err != nil {
+			return nil, 0, err
 		}
 	}
 	return items, total, rows.Err()
@@ -866,8 +899,13 @@ func (s *Store) GetContext(ctx context.Context, requestID string) (Record, bool,
 	if db == nil {
 		return Record{}, false, nil
 	}
-	row := db.QueryRowContext(ctx, "SELECT payload FROM requests WHERE request_id = ?", requestID)
-	var payload string
+	const byID = " FROM requests WHERE request_id = ?"
+	query := "SELECT payload" + byID
+	if s.utf8 {
+		query = "SELECT CAST(payload AS BLOB)" + byID
+	}
+	row := db.QueryRowContext(ctx, query, requestID)
+	var payload []byte
 	if err := row.Scan(&payload); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Record{}, false, nil

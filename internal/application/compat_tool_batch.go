@@ -47,7 +47,66 @@ func compatBatchParts(pending []map[string]any, terminal map[string]any) iter.Se
 	}
 }
 
+type compatBatchCheck func(pending []map[string]any, terminal map[string]any) error
 type compatCallCounter func(pending []map[string]any, terminal map[string]any, limit int) int
+
+func singleOpenAICallCheck(ctx context.Context, count compatCallCounter) compatBatchCheck {
+	confirmed := 0
+	return func(pending []map[string]any, terminal map[string]any) error {
+		confirmed += count(pending, terminal, 1-confirmed)
+		if confirmed > 1 {
+			return parallelToolCallError(ctx)
+		}
+		return nil
+	}
+}
+
+type claudeToolRule struct{ kind, name string }
+type claudeToolRuleKey struct{}
+
+// WithClaudeToolChoice retains only the requested delivery constraint, not the request body.
+func WithClaudeToolChoice(ctx context.Context, raw map[string]any) context.Context {
+	choice := pickMap(raw, "tool_choice")
+	if choice["disable_parallel_tool_use"] != true {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeToolRuleKey{}, claudeToolRule{pickString(choice, "type"), pickString(choice, "name")})
+}
+
+// ValidateClaudeToolBatch runs before committing successful unary headers.
+// Truncation and refusal are not completed tool turns.
+func ValidateClaudeToolBatch(ctx context.Context, result map[string]any, stops []string) error {
+	rule, _ := ctx.Value(claudeToolRuleKey{}).(claudeToolRule)
+	if rule.kind == "" || !upstreamStoppedNormally(pickString(firstCompatCandidate(result), "finishReason")) {
+		return nil
+	}
+	return rule.check(ctx, NewStopSequenceBuffer(stops))(nil, result)
+}
+
+func (rule claudeToolRule) check(ctx context.Context, stops *StopSequenceBuffer) compatBatchCheck {
+	if rule.kind == "" {
+		return nil
+	}
+	confirmed := 0
+	return func(pending []map[string]any, terminal map[string]any) error {
+		n, name := previewToolCalls(pending, terminal, 1-confirmed, stops, claudeMessage)
+		confirmed += n
+		var reason string
+		switch {
+		case confirmed > 1:
+			reason = "multiple tool calls"
+		case rule.kind != "auto" && confirmed == 0:
+			reason = "no required tool call"
+		case rule.kind == "tool" && n == 1 && name != rule.name:
+			reason = "a different tool"
+		default:
+			return nil
+		}
+		err := domain.TransportErrorf("Model returned %s with tool_choice.disable_parallel_tool_use=true; cannot deliver this batch", reason)
+		requestctx.GetTracker(ctx).SetFailure(err.Status, err.Message)
+		return err
+	}
+}
 
 // Count assembled calls from the first candidate, stopping as soon as the
 // limit is exceeded. Draft calls never reach this check.
@@ -74,70 +133,84 @@ func ValidateSingleChatToolCall(ctx context.Context, result map[string]any, stop
 		countCompatBatchCalls(nil, result, 1) <= 1 {
 		return nil
 	}
-	if len(stopSequences) > 0 &&
-		countChatCallsBeforeStop(nil, result, 1, NewStopSequenceBuffer(stopSequences), false) <= 1 {
-		return nil
+	if len(stopSequences) > 0 {
+		if n, _ := previewToolCalls(nil, result, 1, NewStopSequenceBuffer(stopSequences), chatUnary); n <= 1 {
+			return nil
+		}
 	}
 	return parallelToolCallError(ctx)
 }
 
-func countChatBatchCalls(pending []map[string]any, terminal map[string]any, limit int, stops *StopSequenceBuffer, stream bool) int {
+func countChatBatchCalls(pending []map[string]any, terminal map[string]any, limit int, stops *StopSequenceBuffer) int {
 	n := countCompatBatchCalls(pending, terminal, limit)
-	if n <= limit {
+	if n <= limit || !stops.Active() {
 		return n
 	}
-	return countChatCallsBeforeStop(pending, terminal, limit, stops, stream)
+	n, _ = previewToolCalls(pending, terminal, limit, stops, chatStream)
+	return n
 }
 
-// Only replay stop matching for a possible conflict. The snapshot keeps the
-// matcher used for real publication unchanged and avoids rendering tool args,
-// reasoning, or image markdown during the check.
-func countChatCallsBeforeStop(pending []map[string]any, terminal map[string]any, limit int, stops *StopSequenceBuffer, stream bool) int {
-	if !stops.Active() {
-		return limit + 1
-	}
+type previewFormat uint8
+
+const (
+	chatUnary previewFormat = iota
+	chatStream
+	claudeMessage
+)
+
+// Use a snapshot of the live stop matcher; no extra frames or rendered
+// arguments are retained. Each format has different text-block boundaries.
+func previewToolCalls(pending []map[string]any, terminal map[string]any, limit int, stops *StopSequenceBuffer, format previewFormat) (count int, name string) {
 	preview := *stops
-	n := 0
 	for parts := range compatBatchParts(pending, terminal) {
 		for _, entry := range parts {
 			if preview.Matched() {
-				return n
+				return count, name
 			}
 			p := asMap(entry)
-			if p == nil {
-				continue
-			}
 			if p["thought"] == true {
-				// Unary flushes on every thought part. Streaming flushes
-				// only when that part emits visible reasoning.
-				if text, _ := p["text"].(string); !stream || text != "" {
+				// Chat streams separate on visible reasoning only. Claude also
+				// opens a block for signed thoughts with no text.
+				text, _ := p["text"].(string)
+				boundary := format == chatUnary || text != ""
+				if format == claudeMessage {
+					boundary = pickString(p, "text") != "" || ownedThoughtSignature(p) != ""
+				}
+				if boundary {
 					preview.Flush()
 				}
 				continue
 			}
-			if text := pickString(p, "text"); text != "" {
-				preview.Feed(text, false)
+			if preview.Active() {
+				if text := pickString(p, "text"); text != "" {
+					preview.Feed(text, false)
+				}
+				if preview.Matched() {
+					return count, name
+				}
+				if format == claudeMessage {
+					if claudeMediaNotice(p) != "" {
+						preview.Flush()
+					}
+				} else if _, data := inlineImageData(p); data != "" {
+					preview.Flush()
+				}
+				if code := codeText(p); code != "" {
+					preview.Feed(code, false)
+				}
+				if preview.Matched() {
+					return count, name
+				}
 			}
-			if preview.Matched() {
-				return n
-			}
-			if _, data := inlineImageData(p); data != "" {
-				preview.Flush()
-			}
-			if code := codeText(p); code != "" {
-				preview.Feed(code, false)
-			}
-			if preview.Matched() {
-				return n
-			}
-			if pickMap(p, "functionCall") != nil {
-				n++
-				if n > limit {
-					return n
+			if call := pickMap(p, "functionCall"); call != nil {
+				count++
+				name = pickString(call, "name")
+				if count > limit {
+					return count, name
 				}
 				preview.Flush()
 			}
 		}
 	}
-	return n
+	return count, name
 }
