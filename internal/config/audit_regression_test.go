@@ -73,3 +73,60 @@ func TestEmbeddedDefaultsMatchesRepoDefaultsFile(t *testing.T) {
 		t.Fatalf("defaults/config.yaml and internal/config/defaults.yaml have drifted apart; keep them byte-identical")
 	}
 }
+
+func TestLoggingEditPreservesDocumentAndSkipsUnchangedWrites(t *testing.T) {
+	t.Setenv("DEBUG", "")
+	t.Setenv("AISTUDIO_DEBUG", "")
+	t.Setenv("AISTUDIO_DUMP_FILE", "")
+	t.Setenv("AISTUDIO_DUMP_TO_FILE", "")
+	const raw = "# operator note\r\nother: &shared {enabled: true}\r\ncopy: *shared\r\nlogging:\r\n  level: INFO # preserve me\r\n"
+	path := withTempConfig(t, raw)
+	level, dump := "warn", false
+	ls, err := UpdateLogging(&level, nil, &dump, nil, nil)
+	if err != nil || ls.Level != "WARNING" || ls.DumpToFile {
+		t.Fatalf("logging settings = %+v, err=%v", ls, err)
+	}
+	saved := Read()
+	for _, want := range []string{"# operator note", "&shared", "copy: *shared", "level: WARNING # preserve me", "dump_to_file: false"} {
+		if !strings.Contains(saved.Raw, want) {
+			t.Fatalf("missing %q in %q", want, saved.Raw)
+		}
+	}
+	if strings.Contains(strings.ReplaceAll(saved.Raw, "\r\n", ""), "\n") {
+		t.Fatal("mixed line endings")
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdateLogging(&level, nil, &dump, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) || Read().Revision != saved.Revision {
+		t.Fatalf("identical update unnecessarily rewrote configuration: %v", err)
+	}
+}
+
+func TestLoggingEditPreservesJSONAndRejectsSharedValues(t *testing.T) {
+	withTempConfig(t, `{"logging":{"level":"ERROR"},"other":{"enabled":true}}`)
+	level := "INFO"
+	if _, err := UpdateLogging(&level, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if saved := Read(); !json.Valid([]byte(saved.Raw)) || saved.Document["other"].(map[string]any)["enabled"] != true {
+		t.Fatalf("JSON document changed format or lost data: %q", saved.Raw)
+	}
+	for _, raw := range []string{
+		"common: &shared {level: DEBUG}\nlogging: *shared\n",
+		"common: &shared {level: DEBUG}\nlogging: {<<: *shared}\n",
+		"logging: {level: &shared DEBUG}\ncopy: *shared\n",
+	} {
+		if err := WriteYAML(raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := UpdateLogging(&level, nil, nil, nil, nil); err == nil || Read().Raw != raw {
+			t.Fatalf("shared YAML value edited: %q, err=%v", Read().Raw, err)
+		}
+	}
+}

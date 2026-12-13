@@ -842,29 +842,23 @@ func UpdateLogging(level *string, dumpRequests, dumpToFile *bool, dumpDir *strin
 			}
 		}
 	}
-	saved, err := Edit(nil, func(doc map[string]any) error {
-		m, ok := doc["logging"].(map[string]any)
-		if !ok || m == nil {
-			m = map[string]any{}
-		}
-		if level != nil {
-			m["level"] = normalizedLevel
-		}
-		if dumpRequests != nil {
-			m["dump_requests"] = *dumpRequests
-		}
-		if dumpToFile != nil {
-			m["dump_to_file"] = *dumpToFile
-		}
-		if dumpDir != nil {
-			m["dump_dir"] = cleanDumpDir
-		}
-		if keep != nil {
-			m["upstream_snapshot_keep"] = *keep
-		}
-		doc["logging"] = m
-		return nil
-	})
+	updates := map[string]any{}
+	if level != nil {
+		updates["level"] = normalizedLevel
+	}
+	if dumpRequests != nil {
+		updates["dump_requests"] = *dumpRequests
+	}
+	if dumpToFile != nil {
+		updates["dump_to_file"] = *dumpToFile
+	}
+	if dumpDir != nil {
+		updates["dump_dir"] = cleanDumpDir
+	}
+	if keep != nil {
+		updates["upstream_snapshot_keep"] = *keep
+	}
+	saved, err := editSection("logging", nil, updates, false)
 	if err != nil {
 		return LoggingSettings{}, err
 	}

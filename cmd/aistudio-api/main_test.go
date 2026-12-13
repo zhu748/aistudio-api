@@ -73,9 +73,13 @@ func TestKeepaliveSSRFAndURLValidation(t *testing.T) {
 func TestKeepaliveRunnerStopsCleanly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
 	kr := newKeepaliveRunner(ctx)
-	kr.Reconfigure("https://example.com/healthz", 60, false)
-	kr.Reconfigure("https://example.org/healthz", 60, false)
+	kr.Reconfigure(server.URL+"/first", 60, true)
+	kr.Reconfigure(server.URL+"/second", 60, true)
 	kr.Stop()
 }
 

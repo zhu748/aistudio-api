@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,7 +18,7 @@ var ErrNetworkEditUnsupported = errors.New("网络配置引用了 YAML 锚点、
 // EditNetwork preserves YAML comments and unrelated references while updating
 // direct network settings and comparing the optional editor revision.
 func EditNetwork(baseRevision *string, updates map[string]any) (Snapshot, error) {
-	return editNetwork(baseRevision, updates, false)
+	return editSection("network", baseRevision, updates, false)
 }
 
 // EditReconnect checks the same visible field the user read, not unrelated YAML
@@ -26,7 +27,7 @@ func EditReconnect(baseRevision string, seconds int) (Snapshot, error) {
 	if seconds < 0 || seconds > 120 {
 		return Snapshot{}, errors.New("disconnect_grace_seconds must be 0-120")
 	}
-	return editNetwork(&baseRevision, map[string]any{"disconnect_grace_seconds": seconds}, true)
+	return editSection("network", &baseRevision, map[string]any{"disconnect_grace_seconds": seconds}, true)
 }
 
 // ReconnectRevision returns an empty receipt for configurations that need the
@@ -82,7 +83,9 @@ func reconnectFieldRevision(syntax *yaml.Node) string {
 	return yamlRevision([]byte(fmt.Sprintf("disconnect_grace_seconds:%s:%d:%s", value.Tag, value.Style, value.Value)))
 }
 
-func editNetwork(baseRevision *string, updates map[string]any, reconnect bool) (Snapshot, error) {
+// editSection updates direct scalar settings without reserializing the entire
+// document from a map. Shared or inherited values require the raw editor.
+func editSection(section string, baseRevision *string, updates map[string]any, reconnect bool) (Snapshot, error) {
 	writeMu.Lock()
 	defer writeMu.Unlock()
 
@@ -118,36 +121,35 @@ func editNetwork(baseRevision *string, updates map[string]any, reconnect bool) (
 	if standaloneComments {
 		syntax = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
 	}
+	unsupported := ErrNetworkEditUnsupported
+	if section == "logging" {
+		unsupported = errors.New("日志配置引用了 YAML 锚点、合并键或非映射值，请在 YAML 编辑器中修改")
+	}
 	root := syntax.Content[0]
 	if root.Kind != yaml.MappingNode || root.Anchor != "" {
-		return Snapshot{}, ErrNetworkEditUnsupported
+		return Snapshot{}, unsupported
 	}
-	_, network := directYAMLSetting(root, "network")
-	effective, _ := doc["network"].(map[string]any)
-	if network == nil {
-		if _, inherited := doc["network"]; inherited {
-			return Snapshot{}, ErrNetworkEditUnsupported
+	_, block := directYAMLSetting(root, section)
+	effective, _ := doc[section].(map[string]any)
+	if block == nil {
+		if _, inherited := doc[section]; inherited {
+			return Snapshot{}, unsupported
 		}
-		network = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		root.Content = append(root.Content, yamlStringKey("network"), network)
+		block = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content, yamlStringKey(section), block)
 	}
-	if network.Kind != yaml.MappingNode || network.Anchor != "" {
-		return Snapshot{}, ErrNetworkEditUnsupported
+	if block.Kind != yaml.MappingNode || block.Anchor != "" {
+		return Snapshot{}, unsupported
 	}
-	keys := make([]string, 0, len(updates))
-	for key := range updates {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
 	changed := false
-	for _, key := range keys {
-		index, before := directYAMLSetting(network, key)
+	for _, key := range slices.Sorted(maps.Keys(updates)) {
+		index, before := directYAMLSetting(block, key)
 		value, present := effective[key]
 		if before == nil && present {
-			return Snapshot{}, ErrNetworkEditUnsupported
+			return Snapshot{}, unsupported
 		}
 		if before != nil && (before.Kind != yaml.ScalarNode || before.Anchor != "") {
-			return Snapshot{}, ErrNetworkEditUnsupported
+			return Snapshot{}, unsupported
 		}
 		if present && reflect.DeepEqual(value, updates[key]) {
 			continue
@@ -157,10 +159,10 @@ func editNetwork(baseRevision *string, updates map[string]any, reconnect bool) (
 			return Snapshot{}, err
 		}
 		if before == nil {
-			network.Content = append(network.Content, yamlStringKey(key), &next)
+			block.Content = append(block.Content, yamlStringKey(key), &next)
 		} else {
 			next.HeadComment, next.LineComment, next.FootComment = before.HeadComment, before.LineComment, before.FootComment
-			network.Content[index] = &next
+			block.Content[index] = &next
 		}
 		changed = true
 	}
