@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { h, nextTick, shallowRef } from 'vue'
+import { Node, renderer } from './dashboardRenderer.ts'
 import { bucketAt, tickIndices, trendBars, trendTicks } from '../src/components/dashboard/trend.ts'
 
 const bucket = (success: number, errors: number, total_tokens: number) => ({
@@ -31,4 +33,93 @@ test('ticks include both ends and the pointer resolves to the original, unmerged
   expect(tickIndices(4, 5)).toEqual([0, 1, 2, 3])
   expect(tickIndices(5001, 5)).toEqual([0, 1250, 2500, 3750, 5000])
   expect([-0.01, 0, .5, .999, 1, 1.5].map(ratio => bucketAt(ratio, 25))).toEqual([0, 0, 12, 24, 24, 24])
+})
+
+const { default: Trend } = await import('../src/components/dashboard/RequestTrend.vue')
+const first = Date.parse('2026-11-01T01:00:00-04:00') / 1000
+const second = first + 3600
+
+function renderTrend() {
+  const data = (times: number[], interval = 3600) => ({
+    interval_seconds: interval, totals: { requests: times.length },
+    series: times.map((timestamp, i) => ({ ...bucket(1, 0, i + 10), timestamp })),
+  })
+  const stats = shallowRef(data([first, second]))
+  const root = new Node('root')
+  const app = renderer.createApp({ render: () => h(Trend, { stats: stats.value }) })
+  app.mount(root)
+  const slider = () => root.find('div', 'slider')[0]
+  return {
+    slider,
+    async key(key: string) {
+      const move = slider().props.onKeydown as (event: Partial<KeyboardEvent>) => void
+      move({ key, preventDefault() {} })
+      await nextTick()
+    },
+    async refresh(times: number[], interval?: number) {
+      stats.value = data(times, interval)
+      await nextTick()
+    },
+    unmount: () => app.unmount(),
+  }
+}
+
+test('the tooltip and slider distinguish both 01:00 buckets during the New York fall back', async () => {
+  const saved = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  const chart = renderTrend()
+  try {
+    for (const [key, offset] of [['Home', '4'], ['ArrowRight', '5']]) {
+      await chart.key(key)
+      const slider = chart.slider()
+      const date = String(slider.props['aria-valuetext']).split('，')[0]
+      expect(date).toContain('01:00')
+      expect(date).toMatch(new RegExp(`(?:GMT|UTC)[-−]0?${offset}\\b`))
+      expect(slider.label).toContain(date)
+    }
+    await chart.refresh([Date.parse('2026-11-01T00:00:00Z') / 1000], 86400)
+    await chart.key('Home')
+    expect(chart.slider().label).toContain('2026-11-01 UTC')
+    expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
+  } finally {
+    chart.unmount()
+    if (saved === undefined) delete process.env.TZ
+    else process.env.TZ = saved
+  }
+})
+
+test('a rolling refresh keeps the selected timestamp with fresh values until the bucket disappears', async () => {
+  const chart = renderTrend()
+  try {
+    await chart.key('End')
+    expect(chart.slider().props['aria-valuenow']).toBe(2)
+    expect(chart.slider().props['aria-valuetext']).toContain('Token 11')
+    await chart.refresh([second, second + 3600])
+    expect(chart.slider().props['aria-valuenow']).toBe(1)
+    expect(chart.slider().props['aria-valuetext']).toContain('Token 10')
+    expect(chart.slider().label).toContain('总调用')
+    await chart.refresh([second + 3600])
+    expect(chart.slider().label).not.toContain('总调用')
+    await chart.refresh([])
+    expect(chart.slider()).toBeUndefined()
+    await chart.refresh([first, second])
+    expect(chart.slider().props['aria-valuenow']).toBe(1)
+    expect(chart.slider().label).not.toContain('总调用')
+  } finally {
+    chart.unmount()
+  }
+})
+
+test('a new range does not select the previous first bucket before the chart is used', async () => {
+  const chart = renderTrend()
+  try {
+    await chart.refresh([first - 3600, first, second])
+    expect(chart.slider().props['aria-valuenow']).toBe(1)
+    await chart.key('End')
+    await chart.refresh([first, second, second + 3600])
+    expect(chart.slider().props['aria-valuenow']).toBe(2)
+    expect(chart.slider().label).toContain('总调用')
+  } finally {
+    chart.unmount()
+  }
 })

@@ -2,6 +2,7 @@
 import { computed, ref, useId, watch } from 'vue'
 import { ChartNoAxesColumn } from 'lucide-vue-next'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
+import { dashboardTimeFormat } from './metricFormat.ts'
 import { bucketAt, tickIndices, trendBars, type TrendMetric } from './trend.ts'
 
 const props = defineProps<{ stats: RequestMetricsResponse }>()
@@ -12,6 +13,8 @@ const count = computed(() => props.stats.series.length)
 const daily = computed(() => props.stats.interval_seconds === 86400)
 const gradientId = useId()
 const tickFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
+const tickLabels = computed(() => bars.value.ticks.map(tickFormat.format))
+const localTime = dashboardTimeFormat()
 const hour = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 // Daily buckets start at midnight UTC; do not shift them to the preceding local date.
 const day = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'UTC' })
@@ -25,8 +28,8 @@ const visible = ref(false)
 const current = computed(() => props.stats.series[cursor.value])
 const dateLabel = computed(() => {
   if (!current.value) return ''
-  const date = new Date(current.value.timestamp * 1000)
-  return daily.value ? date.toISOString().slice(0, 10) + ' UTC' : date.toLocaleString('zh-CN')
+  const time = current.value.timestamp * 1000
+  return daily.value ? new Date(time).toISOString().slice(0, 10) + ' UTC' : localTime.format(time)
 })
 const cursorText = computed(() => {
   const item = current.value
@@ -34,11 +37,19 @@ const cursorText = computed(() => {
   return `${dateLabel.value}，成功 ${item.success}，未成功 ${item.requests - item.success}，Token ${item.total_tokens}`
 })
 const center = computed(() => (cursor.value + 0.5) / count.value * 100 + '%')
-watch(() => props.stats.series, (series, previous) => {
-  if (series[0]?.timestamp !== previous[0]?.timestamp || series.length !== previous.length) {
-    visible.value = false
-    cursor.value = 0
+// Polling replaces the entire response. A rolling window can move the same bucket.
+watch(() => props.stats, (next, previous) => {
+  if (next.totals.requests && next.interval_seconds === previous.interval_seconds) {
+    const timestamp = previous.series[cursor.value]?.timestamp
+    if (timestamp === next.series[cursor.value]?.timestamp) return
+    const index = visible.value ? next.series.findIndex(item => item.timestamp === timestamp) : -1
+    if (index !== -1) {
+      cursor.value = index
+      return
+    }
   }
+  visible.value = false
+  cursor.value = 0
 })
 
 function inspect(event: PointerEvent) {
@@ -113,9 +124,9 @@ function move(event: KeyboardEvent) {
         class="flex flex-col justify-between text-right -my-2"
       >
         <span
-          v-for="tick in bars.ticks"
+          v-for="tick in tickLabels"
           :key="tick"
-        >{{ tickFormat.format(tick) }}</span>
+        >{{ tick }}</span>
       </div>
       <div
         role="slider"

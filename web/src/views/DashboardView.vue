@@ -5,7 +5,7 @@ import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
-import { formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
+import { dashboardTimeFormat, formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
 import AccountHealth from '@/components/dashboard/AccountHealth.vue'
 import UsageBreakdown from '@/components/dashboard/UsageBreakdown.vue'
 import ModelStatsTable from '@/components/dashboard/ModelStatsTable.vue'
@@ -24,9 +24,7 @@ const ranges = [
   { value: '14d', label: '14 天' },
   { value: 'custom', label: '自定义' },
 ] as const
-const dateFormat = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-})
+const dateFormat = dashboardTimeFormat()
 // Use the response bounds: typing custom dates does not apply them to the page.
 const period = computed(() => {
   if (!stats.value) return ''

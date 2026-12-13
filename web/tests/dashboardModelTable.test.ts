@@ -1,48 +1,11 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
-import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, reactive } from 'vue'
-import { compileScript, parse } from 'vue/compiler-sfc'
+import { h, nextTick, reactive } from 'vue'
+import { Node, renderer } from './dashboardRenderer.ts'
 import { operationsApi } from '../src/api/operations.ts'
 import { useSystemStore } from '../src/stores/system.ts'
 
-plugin({ name: 'dashboard-model-table', setup(build) {
-  build.onLoad({ filter: /\/ModelStats(?:Table|Row)\.vue$/ }, async ({ path }) => {
-    const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
-    return { contents: compileScript(descriptor, { id: 'dashboard-model-table', inlineTemplate: true }).content, loader: 'ts' }
-  })
-} })
 const { default: Table } = await import('../src/components/dashboard/ModelStatsTable.vue')
-
-// Render the actual controls and keyed rows, including v-model and the link targets.
-class Node extends EventTarget {
-  constructor(readonly tag: string, public text = '') { super() }
-  parent: Node | null = null
-  children: Node[] = []
-  props: Record<string, unknown> = {}
-  selected = false
-  selectedIndex = -1
-  value = ''
-  get options() { return this.children.filter(node => node.tag === 'option') }
-  get label(): string { return this.text + this.children.map(node => node.label).join('') }
-  find(tag: string): Node[] { return this.children.flatMap(node => node.tag === tag ? [node] : node.find(tag)) }
-}
-function detach(node: Node) {
-  if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1)
-  node.parent = null
-}
-const renderer = createRenderer<Node, Node>({
-  createElement: tag => new Node(tag), createText: text => new Node('#text', text), createComment: () => new Node('#comment'),
-  insert(node, parent, anchor) {
-    detach(node)
-    node.parent = parent
-    parent.children.splice(anchor ? parent.children.indexOf(anchor) : parent.children.length, 0, node)
-  },
-  remove: detach, setText(node, text) { node.text = text }, setElementText(node, text) { node.text = text },
-  patchProp(node, key, _, value) { node.props[key] = value; if (key === 'value') node.value = value },
-  parentNode: node => node.parent,
-  nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
-})
 
 let unmount: (() => void) | undefined
 function leave() { unmount?.(); unmount = undefined }
