@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -22,9 +23,44 @@ func TestBufferedFramingNeverAcceptsDamagedPrefix(t *testing.T) {
 		}
 	}
 }
+
 func TestBufferedOutputRejectsInvalidUTF8(t *testing.T) {
-	raw := string([]byte{'"', 0xff, '"'})
-	if _, err := ParseTextOutput(raw); err == nil || !strings.Contains(err.Error(), "UTF-8") {
-		t.Fatalf("invalid upstream text accepted: %v", err)
+	// Direct wire callers see invalid UTF-8 first; the gateway gives an
+	// unpaired surrogate precedence when both errors are present.
+	for _, raw := range []string{"\"\xff\"", "\"\xff\\ud800\""} {
+		if _, err := ParseTextOutput(raw); !errors.Is(err, ErrInvalidJSONUTF8) || !strings.Contains(err.Error(), "UTF-8") {
+			t.Fatalf("invalid upstream text %q: %v", raw, err)
+		}
+	}
+}
+
+func TestSurrogateEscapesAfterPlainText(t *testing.T) {
+	type namedString string
+	type namedBytes []byte
+	prefix := strings.Repeat("界", 1024)
+	for _, tc := range []struct {
+		suffix   string
+		eof, bad bool
+	}{
+		{"", false, false},
+		{`\\ud800`, false, false},
+		{`\\\ud800`, false, true},
+		{`\ud800\uDFFF`, false, false},
+		{`\t\uDC00`, false, true},
+		{`\ud800\uDC`, true, false},
+		{`\ud800\uDC`, false, true},
+		{`\ud800\uDB`, true, true},
+	} {
+		raw := prefix + tc.suffix
+		for _, err := range []error{
+			ValidateJSONSurrogates(raw, tc.eof),
+			ValidateJSONSurrogates([]byte(raw), tc.eof),
+			ValidateJSONSurrogates(namedString(raw), tc.eof),
+			ValidateJSONSurrogates(namedBytes(raw), tc.eof),
+		} {
+			if (err != nil) != tc.bad {
+				t.Errorf("suffix=%q eof=%v: %v", tc.suffix, tc.eof, err)
+			}
+		}
 	}
 }

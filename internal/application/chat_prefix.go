@@ -1,7 +1,6 @@
 package application
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -75,9 +74,6 @@ func readVerifiedPrefixOwners(raw string) []UnaryChatOwner {
 	if raw == "" || len(raw) > prefixMaxDocumentBytes {
 		return nil
 	}
-	if !isASCIIString(raw) && len(raw) > prefixMaxDocumentBytes/4 && len(raw) > prefixMaxDocumentBytes {
-		return nil
-	}
 	if err := wire.ValidateJSONSurrogates(raw, false); err != nil {
 		return nil
 	}
@@ -135,7 +131,7 @@ func readVerifiedPrefixOwners(raw string) []UnaryChatOwner {
 					return nil
 				}
 				size += len(text) + len(marker)
-				if size > prefixMaxOwnerBytes || !isOpaquePrefixMarker(marker) {
+				if !isOpaquePrefixMarker(marker) {
 					return nil
 				}
 				owners = append(owners, UnaryChatOwner{Text: text, Signature: marker})
@@ -156,15 +152,6 @@ func readVerifiedPrefixOwners(raw string) []UnaryChatOwner {
 		return nil
 	}
 	return owners
-}
-
-func isASCIIString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] > 127 {
-			return false
-		}
-	}
-	return true
 }
 
 func trimJSONFrame(raw string) string {
@@ -531,7 +518,7 @@ func decodeJSONTextBytes(data []byte) []byte {
 var errInvalidStrictJSON = errors.New("invalid strict json")
 
 func parseStrictPrefixJSON(raw string) (any, error) {
-	dec := json.NewDecoder(bytes.NewBufferString(raw))
+	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	val, err := readStrictJSONValue(dec, 0)
 	if err != nil {

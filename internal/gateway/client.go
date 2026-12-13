@@ -464,11 +464,15 @@ func (c *Client) parseBufferedResponse(resp *transport.Response) (*domain.ModelO
 	if err := classifyHTTP200Sample(body, resp.Header.Get("Content-Type")); err != nil {
 		return nil, err
 	}
-	if err := wire.ValidateJSONSurrogates(body, false); err != nil {
-		return nil, domain.TransportErrorf("%s", err.Error())
-	}
 	output, err := wire.ParseTextOutput(body)
 	if err != nil {
+		// The gateway has historically prioritized surrogate errors when a
+		// buffered payload also contains invalid UTF-8.
+		if errors.Is(err, wire.ErrInvalidJSONUTF8) {
+			if surrogateErr := wire.ValidateJSONSurrogates(body, false); surrogateErr != nil {
+				err = surrogateErr
+			}
+		}
 		return nil, domain.TransportErrorf("%s", err.Error())
 	}
 	return output, nil

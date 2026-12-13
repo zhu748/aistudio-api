@@ -800,11 +800,14 @@ func ExtractOuterJSON(raw string) []any {
 	return results
 }
 
+// ErrInvalidJSONUTF8 means the buffered upstream response contained invalid UTF-8.
+var ErrInvalidJSONUTF8 = errors.New("invalid UTF-8 in upstream JSON response")
+
 // ParseTextOutput parses a buffered upstream response.
 func ParseTextOutput(raw string) (*domain.ModelOutput, error) {
 	// encoding/json silently replaces invalid input bytes with U+FFFD.
 	if !utf8.ValidString(raw) {
-		return nil, errors.New("invalid UTF-8 in upstream JSON response")
+		return nil, ErrInvalidJSONUTF8
 	}
 	if err := ValidateJSONSurrogates(raw, false); err != nil {
 		return nil, err

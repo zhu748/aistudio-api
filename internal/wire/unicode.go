@@ -1,11 +1,25 @@
 package wire
 
-import "fmt"
+import (
+	"bytes"
+	"fmt"
+	"strings"
+)
 
 // ValidateJSONSurrogates rejects unpaired Unicode surrogate escapes in raw JSON.
 // It reads text synchronously without retaining the input.
 func ValidateJSONSurrogates[T ~string | ~[]byte](text T, allowEOF bool) error {
+	// Skip the leading unescaped span. Named types use the scalar loop.
 	i := 0
+	switch raw := any(text).(type) {
+	case string:
+		i = strings.IndexByte(raw, '\\')
+	case []byte:
+		i = bytes.IndexByte(raw, '\\')
+	}
+	if i < 0 {
+		return nil
+	}
 	for i < len(text) {
 		c := text[i]
 		if c != '\\' {

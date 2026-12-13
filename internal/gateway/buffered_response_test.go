@@ -39,6 +39,8 @@ func BenchmarkBufferedResponse(b *testing.B) {
 		{"ascii-64k", strings.Repeat("ABCdefgh", 8192)},
 		{"ascii-1m", strings.Repeat("ABCdefgh", 131072)},
 		{"utf8-1m", strings.Repeat("文字A!", 131072)},
+		{"sparse-escapes", strings.Repeat("\n"+strings.Repeat("a", 1022), 1024)},
+		{"dense-escapes", strings.Repeat("a\\\n\"\t", 1<<17)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			candidate := make([]any, wire.CandFinishReason+1)

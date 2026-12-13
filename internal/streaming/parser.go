@@ -112,13 +112,9 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 				if !utf8.Valid(raw) {
 					return out, fmt.Errorf("invalid UTF-8 in upstream JSON chunk")
 				}
-				// Only escapes can contain surrogates. Start at the first
-				// backslash of this row, before compact can reuse its bytes.
-				if i := bytes.IndexByte(raw, '\\'); i >= 0 {
-					if err := wire.ValidateJSONSurrogates(raw[i:], false); err != nil {
-						p.pos++
-						return out, err
-					}
+				if err := wire.ValidateJSONSurrogates(raw, false); err != nil {
+					p.pos++
+					return out, err
 				}
 				var chunk any
 				dec := json.NewDecoder(bytes.NewReader(raw))
