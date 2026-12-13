@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"aistudioapi/internal/wire"
@@ -144,5 +146,63 @@ func TestTurnProofPersistence(t *testing.T) {
 	reloadedConflict := signatures.NewCache(path)
 	if found, p := reloadedConflict.LookupTurn("scope", "turn"); found && p != nil {
 		t.Fatal("conflict marker lost after reload")
+	}
+}
+
+// Cache one thought and echo it with different boundaries. The digest must
+// cover exactly the same bytes, but a hit restores the original boundaries.
+func warmThoughtHistory(scope string, fragments []string) func() ([]*wire.Content, string, *ModelTurnContext) {
+	h := NewModelTurnHistory()
+	ask, answer, follow := "first", "answer", "more"
+	user := &wire.Content{Role: "user", Parts: []*wire.Part{{Text: &ask}}}
+	_, _, ctx := h.Prepare(scope, []*wire.Content{user}, nil, nil)
+	full := strings.Join(fragments, "")
+	capture := ctx.Capture()
+	capture.Add(partsToWires([]*wire.Part{{Thought: true, Text: &full}, {Text: &answer}}), "")
+	capture.Finish(wire.FinishStop)
+	model := &wire.Content{Role: "model"}
+	for i := range fragments {
+		model.Parts = append(model.Parts, &wire.Part{Thought: true, Text: &fragments[i]})
+	}
+	model.Parts = append(model.Parts, &wire.Part{Text: &answer})
+	history := []*wire.Content{user, model, {Role: "user", Parts: []*wire.Part{{Text: &follow}}}}
+	return func() ([]*wire.Content, string, *ModelTurnContext) {
+		return h.Prepare(scope, history, nil, nil)
+	}
+}
+
+func TestModelTurnFragmentedThoughtReplay(t *testing.T) {
+	fragments := []string{"甲", "\n", "", "e", "\u0301", "乙 "}
+	replay := warmThoughtHistory(t.Name(), fragments)
+	for _, middle := range []string{"e", "E", "e"} {
+		fragments[3] = middle
+		got, _, ctx := replay()
+		parts := got[1].Parts
+		if middle == "E" {
+			if ctx != nil || len(parts) != len(fragments)+1 || parts[0].RawWire != nil || *parts[3].Text != "E" {
+				t.Fatalf("changed thought must not restore cached turn: %#v", parts)
+			}
+		} else if ctx == nil || len(parts) != 2 || parts[0].RawWire == nil || !parts[0].Thought || *parts[0].Text != "甲\ne\u0301乙 " || *parts[1].Text != "answer" {
+			t.Fatalf("original parts not restored: %#v", parts)
+		}
+	}
+}
+
+func BenchmarkModelTurnFragmentedThoughtReplay(b *testing.B) {
+	for _, n := range []int{1, 32, 256, 1024} {
+		b.Run(fmt.Sprintf("%dx256", n), func(b *testing.B) {
+			fragments := make([]string, n)
+			for i := range fragments {
+				fragments[i] = strings.Repeat("x", 256)
+			}
+			replay := warmThoughtHistory(b.Name(), fragments)
+			b.ReportAllocs()
+			for b.Loop() {
+				got, _, ctx := replay()
+				if ctx == nil || len(got[1].Parts) != 2 || got[1].Parts[0].RawWire == nil {
+					b.Fatal("expected warm replay")
+				}
+			}
+		})
 	}
 }

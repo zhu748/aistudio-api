@@ -118,7 +118,6 @@ func openAIReasoningHistory(msg OpenAIMessage, trace *signatures.Trace) ([]map[s
 		}
 	}
 	var details []map[string]any
-	var detailText strings.Builder
 	signedDetail := false
 	toolSigs := map[string]string{}
 	toolSigConflicts := map[string]bool{}
@@ -197,14 +196,13 @@ func openAIReasoningHistory(msg OpenAIMessage, trace *signatures.Trace) ([]map[s
 			signedDetail = true
 		}
 		details = append(details, part)
-		detailText.WriteString(text)
 	}
 	if !hasScalar {
 		return details, toolSigs
 	}
 	// Some clients echo signed, individually owned details with a flattened
 	// display string. Prefer those owners only when they are an exact mirror.
-	if msg.ReasoningSig == "" && signedDetail && detailText.String() == *msg.ReasoningContent {
+	if msg.ReasoningSig == "" && signedDetail && reasoningTextMatches(details, *msg.ReasoningContent) {
 		return details, toolSigs
 	}
 	part := map[string]any{"text": *msg.ReasoningContent, "thought": true}
@@ -212,6 +210,18 @@ func openAIReasoningHistory(msg OpenAIMessage, trace *signatures.Trace) ([]map[s
 		part["thoughtSignature"] = msg.ReasoningSig
 	}
 	return []map[string]any{part}, toolSigs
+}
+
+// Compare only the accepted fragments, without rebuilding their full text.
+func reasoningTextMatches(details []map[string]any, remaining string) bool {
+	for _, part := range details {
+		var ok bool
+		remaining, ok = strings.CutPrefix(remaining, pickString(part, "text"))
+		if !ok {
+			return false
+		}
+	}
+	return remaining == ""
 }
 
 // OpenAIGeminiRequest converts an OpenAI chat request to Gemini.
@@ -296,10 +306,9 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 				clear(legacyNames)
 				newModelGroup = false
 			}
-			content := GeminiContent{Role: "model"}
 			reasoningParts, detailToolSigs := openAIReasoningHistory(msg, fmtTrace)
+			content := GeminiContent{Role: "model", Parts: reasoningParts}
 			for _, part := range reasoningParts {
-				content.Parts = append(content.Parts, part)
 				hasExplicitSig = hasExplicitSig || part["thoughtSignature"] != nil
 			}
 

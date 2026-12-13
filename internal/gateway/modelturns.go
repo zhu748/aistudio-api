@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -349,6 +350,20 @@ func partText(part *wire.Part) string {
 		return *part.Text
 	}
 	return ""
+}
+
+// Migration keys distinguish empty fragments and require a non-nil list.
+// Warm replay only compares the concatenated text.
+func thoughtTexts(parts []*wire.Part, keepEmpty bool) []string {
+	texts := []string{}
+	for _, part := range parts {
+		if part.Thought {
+			if text := partText(part); keepEmpty || text != "" {
+				texts = append(texts, text)
+			}
+		}
+	}
+	return texts
 }
 
 // carrierPayload fingerprints everything besides the structured slots.
@@ -854,12 +869,7 @@ func (h *ModelTurnHistory) Prepare(scope string, contents []*wire.Content, migra
 				start = end
 				continue
 			}
-			echoedThought := ""
-			for _, part := range parts {
-				if part.Thought {
-					echoedThought += partText(part)
-				}
-			}
+			echoedThought := strings.Join(thoughtTexts(parts, false), "")
 			mismatch := ""
 			if echoedThought != "" && signatures.Hash(echoedThought) != thoughtDigest(parseWires(saved)) {
 				mismatch = "thought_digest_mismatch"
@@ -1004,12 +1014,7 @@ func (h *ModelTurnHistory) Prepare(scope string, contents []*wire.Content, migra
 					break
 				}
 			}
-			thoughtList := []string{}
-			for _, part := range parts {
-				if part.Thought {
-					thoughtList = append(thoughtList, partText(part))
-				}
-			}
+			thoughtList := thoughtTexts(parts, true)
 			joinedThoughts := strings.Join(thoughtList, "")
 			if seenOld {
 				// A legacy per-call record can neither authorize a replay
@@ -1172,7 +1177,7 @@ func wireCallsValue(calls [][]any) any {
 }
 
 func decodeWireArray(data []byte, out *[][]any) error {
-	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	return dec.Decode(out)
 }
