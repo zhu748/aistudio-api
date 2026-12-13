@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, setSystemTime, spyOn, test } from 'bun:test'
+import { inTimeZone } from './inTimeZone.ts'
 import { createPinia } from 'pinia'
 import { operationsApi } from '../src/api/operations.ts'
 import { useSystemStore } from '../src/stores/system.ts'
@@ -71,6 +72,28 @@ test('invalid explicit Query neither dispatches nor invalidates an already submi
   expect(await store.fetchStats()).toBe(true)
   expect(queries()).toEqual([custom, custom])
 })
+
+test('a skipped local minute cannot replace the last applied range or enter polling', () =>
+  inTimeZone('America/New_York', async () => {
+    const { store, queries } = setup()
+    const applied = { since: seconds(start), until: seconds(end) }
+    expect(await store.applyStatsRange()).toBe(true)
+    for (const field of ['customSince', 'customUntil'] as const) {
+      const saved = store[field]
+      store[field] = '2026-03-08T02:15'
+      expect(await store.applyStatsRange()).toBe(false)
+      expect(store.statsRangeError).toContain(field === 'customSince' ? '开始时间' : '结束时间')
+      expect(await store.fetchStats()).toBe(true)
+      expect(store[field]).toBe('2026-03-08T02:15')
+      store[field] = saved
+      expect(store.statsRangeError).toBeNull()
+    }
+    expect(queries()).toEqual([applied, applied, applied])
+    store.customSince = '2026-03-08T01:59'
+    store.customUntil = '2026-03-08T03:00'
+    expect(await store.applyStatsRange()).toBe(true)
+    expect(queries().at(-1)).toEqual({ since: seconds('2026-03-08T01:59-05:00'), until: seconds('2026-03-08T03:00-04:00') })
+  }))
 
 test('returning to the custom form keeps refreshing the preset, including a new local midnight', async () => {
   const { store, queries } = setup()

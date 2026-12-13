@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { inTimeZone } from './inTimeZone.ts'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, nextTick, reactive } from 'vue'
@@ -126,6 +127,27 @@ test('reset clears unsubmitted filter controls even on the unfiltered route', as
   ui.active[0].reply(empty)
   await reset
 })
+
+test('a skipped local filter minute neither changes the history URL nor supersedes a pending read', () =>
+  inTimeZone('America/New_York', async () => {
+    const applied = { model: 'saved', page: '2' }
+    const pinia = createPinia()
+    const ui = setup(applied, pinia)
+    for (const field of ['since', 'until']) {
+      ui.state.advanced.value = false
+      ui.state.filters.value[field] = '2026-03-08T02:15'
+      const submitted = ui.state.apply()
+      await nextTick()
+      expect(ui.queries()).toEqual(applied)
+      expect(ui.history).toHaveLength(1)
+      expect(ui.history[0].signal?.aborted).toBe(false)
+      expect(ui.state.advanced.value).toBe(true)
+      expect(ui.state.filters.value[field]).toBe('2026-03-08T02:15')
+      expect(useToastStore(pinia).toasts.at(-1)?.message).toContain(field === 'since' ? '开始时间' : '结束时间')
+      await submitted
+      ui.state.filters.value[field] = ''
+    }
+  }))
 
 test('a slow active read does not block paging a completed history response', async () => {
   const ui = setup()

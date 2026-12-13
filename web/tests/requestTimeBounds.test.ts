@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { inTimeZone } from './inTimeZone.ts'
 import { historyTimeBound, localHistoryMinute } from '../src/utils/requestTimeBounds.ts'
 
 describe('request history time bounds', () => {
@@ -31,10 +32,8 @@ describe('request history time bounds', () => {
     }
   })
 
-  test('the two occurrences of a repeated local minute retain their own instants', () => {
-    const previousTZ = process.env.TZ
-    process.env.TZ = 'America/New_York'
-    try {
+  test('the two occurrences of a repeated local minute retain their own instants', () =>
+    inTimeZone('America/New_York', () => {
       const first = String(Date.parse('2026-11-01T01:24:37.500-04:00') / 1000)
       const second = String(Date.parse('2026-11-01T01:24:37.500-05:00') / 1000)
       const minute = '2026-11-01T01:24'
@@ -42,11 +41,16 @@ describe('request history time bounds', () => {
       expect(localHistoryMinute(second)).toBe(minute)
       expect(historyTimeBound(minute, first)).toBe(first)
       expect(historyTimeBound(minute, second)).toBe(second)
-    } finally {
-      if (previousTZ === undefined) delete process.env.TZ
-      else process.env.TZ = previousTZ
-    }
-  })
+      expect(historyTimeBound(minute)).toBe(String(Date.parse('2026-11-01T01:24:00-04:00') / 1000))
+    }))
+
+  test('a half-hour gap is invalid, not an omitted bound or a shifted query', () =>
+    inTimeZone('Australia/Lord_Howe', () => {
+      expect(historyTimeBound('2026-10-04T01:59')).toBe(String(Date.parse('2026-10-04T01:59:00+10:30') / 1000))
+      expect(historyTimeBound('2026-10-04T02:00')).toBeNull()
+      expect(historyTimeBound('2026-10-04T02:29', '1793514277.5')).toBeNull()
+      expect(historyTimeBound('2026-10-04T02:30')).toBe(String(Date.parse('2026-10-04T02:30:00+11:00') / 1000))
+    }))
 })
 
 test('unrepresentable positive decimal bounds are not erased by an unrelated edit', () => {

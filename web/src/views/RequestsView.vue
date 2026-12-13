@@ -19,7 +19,7 @@ import {
   stageLabels,
   downloadBlob,
 } from '@/utils/requests.ts'
-import { historyTimeBound, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
+import { historyTimeBound, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -178,6 +178,11 @@ async function apply() {
   for (const key of filterKeys) {
     const draft = filters.value[key].trim()
     const value = key === 'since' || key === 'until' ? historyTimeBound(draft, route.query[key]) : draft
+    if (value === null) {
+      advanced.value = true
+      toast.error(invalidLocalTime(key === 'since'))
+      return
+    }
     if (value) query[key] = value
   }
   if (query.since && query.until && Number(query.since) > Number(query.until)) {

@@ -7,6 +7,7 @@ import { operationsApi } from '@/api/operations.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import { historyTimeBound, invalidLocalTime } from '@/utils/requestTimeBounds.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
@@ -77,15 +78,17 @@ export const useSystemStore = defineStore('system', () => {
 
   function applyStatsRange() {
     if (statsRange.value === 'custom') {
-      const since = new Date(customSince.value).getTime() / 1000
-      const until = new Date(customUntil.value).getTime() / 1000
-      if (!Number.isFinite(since) || !Number.isFinite(until) || since > until) {
-        const msg = '请选择有效的开始和结束时间'
+      const since = historyTimeBound(customSince.value)
+      const until = historyTimeBound(customUntil.value)
+      if (!since || !until || Number(since) > Number(until)) {
+        const msg = since === null || until === null
+          ? invalidLocalTime(since === null)
+          : '请选择有效的开始和结束时间'
         if (!statsRangeError.value) useToastStore().error(msg)
         statsRangeError.value = msg
         return false
       }
-      appliedStatsRange.value = { since: String(since), until: String(until) }
+      appliedStatsRange.value = { since, until }
     } else {
       appliedStatsRange.value = statsRange.value
     }
