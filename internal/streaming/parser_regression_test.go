@@ -74,3 +74,44 @@ func TestParserAdvancesPastGarbageAndEnforcesMaxChunk(t *testing.T) {
 		t.Fatalf("expected maxChunk overflow error")
 	}
 }
+
+func TestFeedSurrogateBoundaries(t *testing.T) {
+	const prefix = `[[["plain"],["escaped \\uD800 and paired \uD83D\uDE42",9007199254740993],`
+	for _, tc := range []struct {
+		row, problem string
+	}{
+		{`["last"]`, ""},
+		{`["bad \uD800"]`, "surrogate"},
+		{`["bad \\\uDC00"]`, "surrogate"},
+		{`[{"\uD800\uD800":1}]`, "surrogate"},
+		{"[\"\xff\\uD800\"]", "UTF-8"},
+	} {
+		input := prefix + tc.row + "]]"
+		for split := 0; split <= len(input); split++ {
+			p := New(1024)
+			var rows []any
+			var err error
+			for _, piece := range []string{input[:split], input[split:]} {
+				buf := []byte(piece)
+				got, e := p.Feed(buf)
+				clear(buf) // The caller can reuse its read buffer immediately.
+				rows = append(rows, got...)
+				if e != nil {
+					err = e
+					break
+				}
+			}
+			if tc.problem == "" {
+				if err != nil || len(rows) != 3 || rows[2].([]any)[0] != "last" {
+					t.Fatalf("split %d: %v, %v", split, rows, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.problem) || len(rows) != 2 {
+				t.Fatalf("row %q split %d: %v, %v", tc.row, split, rows, err)
+			}
+			paired := rows[1].([]any)
+			if rows[0].([]any)[0] != "plain" || paired[0] != `escaped \uD800 and paired 🙂` || paired[1] != json.Number("9007199254740993") {
+				t.Fatalf("split %d: preceding rows changed: %v", split, rows)
+			}
+		}
+	}
+}

@@ -3,7 +3,8 @@ package wire
 import "fmt"
 
 // ValidateJSONSurrogates rejects unpaired Unicode surrogate escapes in raw JSON.
-func ValidateJSONSurrogates(text string, allowEOF bool) error {
+// It reads text synchronously without retaining the input.
+func ValidateJSONSurrogates[T ~string | ~[]byte](text T, allowEOF bool) error {
 	i := 0
 	for i < len(text) {
 		c := text[i]
@@ -55,7 +56,7 @@ func ValidateJSONSurrogates(text string, allowEOF bool) error {
 	return nil
 }
 
-func isLowSurrogatePrefix(rest string) bool {
+func isLowSurrogatePrefix[T ~string | ~[]byte](rest T) bool {
 	if len(rest) == 0 || len(rest) >= 6 {
 		return false
 	}
@@ -83,7 +84,7 @@ func isLowSurrogatePrefix(rest string) bool {
 	return true
 }
 
-func isHex4(s string) bool {
+func isHex4[T ~string | ~[]byte](s T) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
