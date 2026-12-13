@@ -8,7 +8,7 @@
 
 非流式生成也默认保活。前 15 秒保留正常响应行为；超过 15 秒后发送 `application/json` 响应和合法 JSON 空白，此后每 15 秒发送空白，最终附加一个完整 JSON 对象。标准 JSON 解析器会忽略这些空白。覆盖 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 和 Gemini `:generateContent`；不改变 countTokens 和管理接口。
 
-**HTTP 协议限制**：非流式一旦发送空白，HTTP 200 已经提交；迟到的 403、502、504 将通过对应协议的 `error` JSON 返回，调用方需要检查错误体。鉴权、校验和在首个保活前完成的错误保留原始 HTTP 错误状态。确实依赖 HTTP 错误状态的特殊客户端可设置 `AISTUDIO_NONSTREAM_KEEPALIVE=0`，但默认保持开启。
+**HTTP 协议限制**：非流式一旦发送空白，HTTP 200 已经提交；迟到的 403、502、504 将通过对应协议的 `error` JSON 返回，调用方需要检查错误体。其中 `/v1/responses` 返回完整的 `status: "failed"` 对象。与流式 `response.failed` 一样，`error.code` 是 Responses 枚举（网关将 400 映射为 `invalid_prompt`，429 映射为 `rate_limit_exceeded`，其余为 `server_error`），`error.type` 保留错误类别。鉴权、校验和在首个保活前完成的错误保留原始 HTTP 错误状态。确实依赖 HTTP 错误状态的特殊客户端可设置 `AISTUDIO_NONSTREAM_KEEPALIVE=0`，但默认保持开启。
 
 ## 网络故障恢复与资源释放
 

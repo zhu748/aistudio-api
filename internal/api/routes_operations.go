@@ -131,6 +131,8 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		s.requireWebAuth(s.handleRequests)(w, r)
 	case inAPIFamily(path, "/api/proxies"):
 		s.requireWebAuth(s.handleProxies)(w, r)
+	case inAPIFamily(path, "/api/updates"):
+		s.requireWebAuth(s.handleUpdates)(w, r)
 	case path == "/api/ready":
 		if readOnly(w, r) {
 			s.requireWebAuth(s.handleReady)(w, r)
@@ -472,6 +474,12 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.exporting.Store(false)
 
+	// Stop preparing the snapshot or writing it when the process shuts down.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopShutdown := context.AfterFunc(s.lifetime, cancel)
+	defer stopShutdown()
+
 	file, err := os.CreateTemp(s.Settings.DataDir, ".history-export-*.json")
 	if err != nil {
 		s.writeJSON(w, 500, map[string]any{"detail": "无法创建历史导出文件"})
@@ -480,9 +488,15 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(file.Name())
 	defer file.Close()
 
-	result, err := s.History.Export(r.Context(), file, filters, itemsOnly, s.Settings.HistoryExportMaxBytes)
+	result, err := s.History.Export(ctx, file, filters, itemsOnly, s.Settings.HistoryExportMaxBytes)
+	// This cancellation came from the server, not a disconnected client.
+	// Before headers commit, don't let shutdown look like an empty HTTP 200.
+	if s.lifetime.Err() != nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "服务正在关闭"})
+		return
+	}
 	if err != nil {
-		s.writeHistoryError(w, r.Context(), err, "无法导出请求历史")
+		s.writeHistoryError(w, ctx, err, "无法导出请求历史")
 		return
 	}
 	size, err := file.Seek(0, io.SeekCurrent)
@@ -493,15 +507,9 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 500, map[string]any{"detail": "无法读取历史导出文件"})
 		return
 	}
-	if err := r.Context().Err(); err != nil {
-		s.writeHistoryError(w, r.Context(), err, "无法导出请求历史")
+	if err := ctx.Err(); err != nil {
+		s.writeHistoryError(w, ctx, err, "无法导出请求历史")
 		return
-	}
-	if deadline, ok := r.Context().Deadline(); ok {
-		controller := http.NewResponseController(w)
-		if err := controller.SetWriteDeadline(deadline); err == nil {
-			defer controller.SetWriteDeadline(time.Time{})
-		}
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
@@ -512,7 +520,75 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	if result.Truncated {
 		w.Header().Set("X-AIStudio-Export-Truncated", "true")
 	}
-	_, _ = io.Copy(w, file)
+	sendTimeout := s.streamSendTimeout()
+	if sendTimeout <= 0 {
+		sendTimeout = 30 * time.Second
+	}
+	writeHistoryExport(ctx, w, file, sendTimeout)
+}
+
+type historyExportWriter func([]byte) (int, error)
+
+func (w historyExportWriter) Write(p []byte) (int, error) { return w(p) }
+
+func writeHistoryExport(ctx context.Context, w http.ResponseWriter, file io.Reader, sendTimeout time.Duration) {
+	controller := http.NewResponseController(w)
+	requestDeadline, _ := ctx.Deadline()
+
+	// A slow but progressing download may take longer than one write. Renew
+	// only the stall timer, never the overall request or shutdown deadline.
+	var deadlineMu sync.Mutex
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
+		_ = controller.SetWriteDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted // Do not touch the response after ServeHTTP returns.
+		}
+	}()
+
+	setDeadline := func(arm bool) error {
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var deadline time.Time
+		if arm {
+			deadline = time.Now().Add(sendTimeout)
+			if !requestDeadline.IsZero() && requestDeadline.Before(deadline) {
+				deadline = requestDeadline
+			}
+		}
+		// Middleware and tests may provide a writer without deadlines.
+		err := controller.SetWriteDeadline(deadline)
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
+	}
+	if _, err := io.Copy(historyExportWriter(func(p []byte) (int, error) {
+		if err := setDeadline(true); err != nil {
+			return 0, err
+		}
+		n, err := w.Write(p)
+		if err == nil {
+			// An HTTP/2 deadline can reset a stream while the file is read.
+			_ = setDeadline(false)
+		}
+		return n, err
+	}), file); err != nil {
+		return
+	}
+	if err := setDeadline(true); err == nil {
+		if err := controller.Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
+			_ = setDeadline(false)
+		}
+	}
 }
 
 func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, rec history.Record) {

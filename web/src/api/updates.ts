@@ -1,0 +1,70 @@
+import { request } from './client.ts'
+
+export interface Deployment {
+  target: string
+  previous: string
+  id?: string
+  state: string
+}
+
+export interface VersionCheck {
+  head: string
+  release: string
+  assets: number
+  release_error?: string
+  reason: string
+  checked_at: string
+  run_id?: number
+  confirmation?: string
+}
+
+export interface UpdateInfo {
+  mode: 'render' | 'docker' | 'standalone'
+  source: 'vcs' | 'render' | 'image' | 'declared' | 'unknown' | 'conflict'
+  platform: string
+  commit: string
+  modified: boolean
+  token_set: boolean
+  token_source: 'memory' | 'sealed' | 'managed' | 'unavailable'
+  revision: string
+  check?: VersionCheck
+  pending?: Deployment
+}
+
+interface LiveDeployment {
+  current: string
+  live: string
+  live_id: string
+  busy: boolean
+  deployment?: Deployment
+}
+
+function post<T>(path: string, data: object = {}) {
+  return request<T>(`/api/updates/${path}`, {
+    method: 'POST', body: JSON.stringify(data), redirect: 'error', cache: 'no-store',
+  })
+}
+
+export const updatesApi = {
+  local: () => request<UpdateInfo>('/api/updates', { cache: 'no-store', redirect: 'error' }),
+  check: () => post<UpdateInfo>('check'),
+  token: (token: string, revision: string) => post<UpdateInfo>('token', { token, revision }),
+  async apply(check: VersionCheck): Promise<Deployment> {
+    if (!check.confirmation || !/^[a-f0-9]{40}$/.test(check.head)) throw new Error('请重新检查版本。')
+    return post<Deployment>('apply', {
+      target: check.head, confirmation: check.confirmation, accept_ephemeral: true,
+    })
+  },
+  async verify(receipt: Deployment) {
+    const status = await post<LiveDeployment>('status')
+    if (status.deployment?.state === 'failed' && status.deployment.target === receipt.target
+      && status.deployment.id === receipt.id) return 'failed'
+    if (status.current !== receipt.target || status.live !== receipt.target || status.busy !== false
+      || !/^dep-[a-z0-9]+$/.test(status.live_id) || status.live_id === receipt.previous
+      || (receipt.id && receipt.id !== status.live_id)) return 'pending'
+    const opts = { cache: 'no-store', redirect: 'error', timeoutMs: 6000 } as const
+    const health = await request<{ status: string }>('/healthz', opts)
+    const ready = await request<{ ready: boolean }>('/api/ready', { ...opts, acceptableStatuses: [503] })
+    return health.status === 'ok' && ready.ready === true ? 'healthy' : 'degraded'
+  },
+}

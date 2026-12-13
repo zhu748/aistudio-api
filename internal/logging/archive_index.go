@@ -3,8 +3,11 @@ package logging
 import (
 	"container/heap"
 	"context"
+	"crypto/sha256"
+	"hash"
 	"io"
 	"os"
+	"slices"
 	"sync"
 )
 
@@ -18,10 +21,12 @@ type archiveFilter struct {
 	asc bool
 }
 type archiveIndex struct {
-	filter archiveFilter
-	info   os.FileInfo
-	total  int
-	items  []archiveLocator
+	filter    archiveFilter
+	info      os.FileInfo
+	total     int
+	items     []archiveLocator
+	digest    [sha256.Size]byte
+	canExtend bool
 }
 
 var archiveIndexes struct {
@@ -30,16 +35,59 @@ var archiveIndexes struct {
 	next  int
 }
 
-func cachedArchiveIndex(info os.FileInfo, filter archiveFilter, end int) (archiveIndex, bool) {
+// Prefer an exact hit; otherwise return the largest cached complete prefix
+// of the same active file. The caller verifies every prefix byte before reuse.
+func cachedArchiveIndex(info os.FileInfo, filter archiveFilter, end int, active bool) (archiveIndex, bool) {
 	archiveIndexes.Lock()
 	defer archiveIndexes.Unlock()
+	var prefix archiveIndex
 	for _, index := range archiveIndexes.slots {
-		if index.info != nil && index.filter == filter && len(index.items) >= min(end, index.total) &&
-			info.Size() == index.info.Size() && info.ModTime().Equal(index.info.ModTime()) && os.SameFile(info, index.info) {
+		if index.info == nil || index.filter != filter || !os.SameFile(info, index.info) {
+			continue
+		}
+		size := index.info.Size()
+		if info.Size() == size && len(index.items) >= min(end, index.total) && info.ModTime().Equal(index.info.ModTime()) {
 			return index, true
 		}
+		if active && index.canExtend && size < info.Size() && (prefix.info == nil || size > prefix.info.Size()) {
+			prefix = index
+		}
 	}
-	return archiveIndex{}, false
+	return prefix, false
+}
+
+func rememberArchiveIndex(index archiveIndex) {
+	archiveIndexes.Lock()
+	defer archiveIndexes.Unlock()
+	for i, prior := range archiveIndexes.slots {
+		if prior.info != nil && prior.filter == index.filter && os.SameFile(prior.info, index.info) {
+			archiveIndexes.slots[i] = index
+			return
+		}
+	}
+	archiveIndexes.slots[archiveIndexes.next] = index
+	archiveIndexes.next = (archiveIndexes.next + 1) % len(archiveIndexes.slots)
+}
+
+// Copy the prefix in chunks so cancellation also interrupts verification.
+func verifyArchivePrefix(ctx context.Context, file *os.File, index archiveIndex, digest hash.Hash) (bool, error) {
+	reader := io.NewSectionReader(file, 0, index.info.Size())
+	var buf [32 << 10]byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := reader.Read(buf[:])
+		_, _ = digest.Write(buf[:n])
+		if err == io.EOF {
+			var sum [sha256.Size]byte
+			digest.Sum(sum[:0])
+			return sum == index.digest, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 }
 
 func (h *archiveLocators) offer(loc archiveLocator, end int) {
@@ -51,23 +99,52 @@ func (h *archiveLocators) offer(loc archiveLocator, end int) {
 	}
 }
 
-func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int) (int, error) {
+func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int, active bool) (int, error) {
 	cacheable := end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.categoryExact)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
 	var index archiveIndex
 	var hit bool
 	if cacheable {
-		index, hit = cachedArchiveIndex(info, filter, end)
+		index, hit = cachedArchiveIndex(info, filter, end, active)
 	}
 	if !hit {
+		prefix := index
 		index = archiveIndex{filter: filter, info: info}
-		// For deep pages stream directly into the global heap.
-		target, limit := h, end
+		// For deep pages stream directly into the global heap. A cached heap
+		// has no file slot because rotation can move it between queries.
+		target, limit, locatorFile := h, end, slot
 		if cacheable {
 			target = &archiveLocators{asc: h.asc}
-			limit = archiveIndexDepth
+			limit, locatorFile = archiveIndexDepth, 0
+		}
+
+		var digest hash.Hash
+		var start int64
+		if cacheable && active {
+			digest = sha256.New()
+			if prefix.info != nil {
+				matched, err := verifyArchivePrefix(ctx, file, prefix, digest)
+				if err != nil {
+					return 0, err
+				}
+				if matched {
+					start = prefix.info.Size()
+					index.total = prefix.total
+					target.items = slices.Clone(prefix.items)
+				} else {
+					digest.Reset()
+				}
+			}
+		}
+
+		var reader io.Reader = io.NewSectionReader(file, start, info.Size()-start)
+		if digest != nil {
+			reader = io.TeeReader(reader, digest)
 		}
 		var entry Entry
-		err := scanArchiveLines(ctx, io.NewSectionReader(file, 0, info.Size()), func(line []byte, offset int64) {
+		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
+			if len(line) > 0 {
+				index.canExtend = line[len(line)-1] == '\n'
+			}
 			// Decode into reusable storage, clearing omitted fields between
 			// records so partial legacy rows cannot inherit metadata.
 			entry = Entry{}
@@ -75,16 +152,18 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 				return
 			}
 			index.total++
-			target.offer(archiveLocator{stamp: entry.TSMs, file: slot, offset: offset, size: len(line)}, limit)
+			target.offer(archiveLocator{stamp: entry.TSMs, file: locatorFile, offset: start + offset, size: len(line)}, limit)
 		})
 		if err != nil || !cacheable {
 			return index.total, err
 		}
+		index.canExtend = digest != nil && index.canExtend
+		if index.canExtend {
+			digest.Sum(index.digest[:0])
+		}
 		index.items = target.items
-		archiveIndexes.Lock()
-		archiveIndexes.slots[archiveIndexes.next] = index
-		archiveIndexes.next = (archiveIndexes.next + 1) % len(archiveIndexes.slots)
-		archiveIndexes.Unlock()
+
+		rememberArchiveIndex(index)
 	}
 	for _, loc := range index.items {
 		loc.file = slot

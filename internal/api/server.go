@@ -2,7 +2,6 @@
 package api
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -56,6 +55,8 @@ type Server struct {
 	OnKeepaliveChange func(url string, interval int, allowPrivate bool)
 
 	mu                   sync.Mutex
+	updateOnce           sync.Once
+	updates              *updateManager
 	configApplyMu        sync.Mutex
 	sessionSaveMu        sync.Mutex
 	sessionLoadFailed    bool // protected by sessionSaveMu; never overwrite an unreadable store
@@ -257,6 +258,7 @@ type pendingUpload struct {
 	io.ReadCloser
 	stop        func() bool
 	interrupted chan struct{}
+	deadline    time.Time
 }
 
 func (body *pendingUpload) Read(p []byte) (int, error) {
@@ -267,15 +269,18 @@ func (body *pendingUpload) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (body *pendingUpload) detach() {
+// detach reports whether this call stopped the shutdown watcher before it fired.
+func (body *pendingUpload) detach() bool {
 	if body.stop == nil {
-		return
+		return false
 	}
 	// ResponseController must not be used after ServeHTTP returns.
-	if !body.stop() {
+	stopped := body.stop()
+	if !stopped {
 		<-body.interrupted
 	}
 	body.stop = nil
+	return stopped
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
@@ -299,20 +304,27 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
+		recorder := &statusRecorder{ResponseWriter: w, status: 200}
 		if r.ContentLength != 0 {
 			controller := http.NewResponseController(w)
-			if deadline, ok := r.Context().Deadline(); ok {
-				// Leave it armed on rejection: HTTP/1 may drain before flushing.
+			deadline, ok := r.Context().Deadline()
+			if ok {
 				_ = controller.SetReadDeadline(deadline)
 			}
-			body := &pendingUpload{ReadCloser: r.Body, interrupted: make(chan struct{})}
+			body := &pendingUpload{ReadCloser: r.Body, interrupted: make(chan struct{}), deadline: deadline}
 			body.stop = context.AfterFunc(s.lifetime, func() {
 				defer close(body.interrupted)
 				_ = controller.SetReadDeadline(time.Now())
 			})
-			defer body.detach()
+			if r.ProtoMajor == 1 {
+				recorder.upload = body
+				defer recorder.finishUpload() // Includes implicit responses (e.g. HEAD).
+			} else {
+				defer body.detach()
+			}
 			r.Body = body
 		}
+		w = recorder
 		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/") {
 			w.Header().Add("Vary", "Origin")
 			s.corsHeaders(w, r)
@@ -364,11 +376,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			defer mem.Close()
 			r = r.WithContext(requestctx.WithKeyID(mem.Context(r.Context()), verifiedKeyID))
 		}
-		recorder := &statusRecorder{ResponseWriter: w, status: 200}
-		w = recorder
 		var resumeW *resumeWriter
 		var tracker *requestctx.Tracker
-		var trace *signatures.Trace
+		var onCompatParsed func(map[string]any)
 		var payload []byte
 		isStream := false
 		initialModel := ""
@@ -378,11 +388,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			captureClientPayload = s.dumpToFileEnabled()
 			// Per-request identity for model-turn scoping and traces.
 			proto := protocolFromPath(r.URL.Path)
-			trace = signatures.NewTrace(proto)
+			trace := signatures.NewTrace(proto)
 			tracker = requestctx.NewTracker(start)
 			recorder.tracker = tracker
 			tracker.SetKeyID(verifiedKeyID)
-			initialModel, isStream = requestHistoryMetadata(r, nil)
+			if proto == "gemini" {
+				model, action := splitGeminiAction(r.URL.Path)
+				initialModel, isStream = strings.TrimPrefix(model, "models/"), action == "streamGenerateContent"
+			}
 			tracker.SetModel(initialModel, initialModel)
 			trace.SetContext(requestID, initialModel, "")
 			ctx := requestctx.WithProtocol(r.Context(), proto)
@@ -400,21 +413,39 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 
 			requestctx.RecordEvent(ctx, "received", "收到模型调用")
 			trace.EmitReceivedLog()
-			if s.History != nil {
-				s.History.Begin(history.Record{
-					RequestID:      requestID,
-					StartedAt:      float64(start.UnixMilli()) / 1000.0,
-					Method:         r.Method,
-					Path:           r.URL.Path,
-					Model:          initialModel,
-					RequestedModel: initialModel,
-					KeyID:          verifiedKeyID,
-					Protocol:       proto,
-					IsStream:       isStream,
-					Result:         "running",
-					Stage:          "received",
-					StatusCode:     0,
-				})
+			method, path := r.Method, r.URL.Path
+			recordArrival := func() {
+				if s.History != nil {
+					s.History.Begin(history.Record{
+						RequestID:      requestID,
+						StartedAt:      float64(start.UnixMilli()) / 1000.0,
+						Method:         method,
+						Path:           path,
+						Protocol:       proto,
+						KeyID:          verifiedKeyID,
+						Model:          initialModel,
+						RequestedModel: initialModel,
+						IsStream:       isStream,
+						Result:         "running",
+						Stage:          "received",
+					})
+				}
+			}
+			recordArrival()
+			if proto != "gemini" {
+				// Observe the adapter's case-sensitive JSON object before validation.
+				// Do not parse the entire prompt a second time just for history.
+				onCompatParsed = func(raw map[string]any) {
+					model, _ := raw["model"].(string)
+					stream, _ := application.CompatStreamFlag(raw["stream"])
+					initialModel, isStream = strings.TrimPrefix(model, "models/"), stream
+					if initialModel == "" && !isStream {
+						return
+					}
+					tracker.SetModel(initialModel, initialModel)
+					trace.SetContext(requestID, initialModel, "")
+					recordArrival()
+				}
 			}
 			defer func() {
 				if resumeW != nil {
@@ -643,33 +674,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				s.writeModelError(w, r, 400, msg, "INVALID_ARGUMENT")
 				return
 			}
-			r = withRequestBody(r, payload)
-			if tracker != nil {
-				parsedModel, parsedStream := requestHistoryMetadata(r, payload)
-				if parsedModel != initialModel || parsedStream != isStream {
-					initialModel, isStream = parsedModel, parsedStream
-					tracker.SetModel(initialModel, initialModel)
-					if trace != nil {
-						trace.SetContext(requestID, initialModel, "")
-					}
-					if s.History != nil {
-						s.History.Begin(history.Record{
-							RequestID:      requestID,
-							StartedAt:      float64(start.UnixMilli()) / 1000.0,
-							Method:         r.Method,
-							Path:           r.URL.Path,
-							Model:          initialModel,
-							RequestedModel: initialModel,
-							KeyID:          verifiedKeyID,
-							Protocol:       protocolFromPath(r.URL.Path),
-							IsStream:       isStream,
-							Result:         "running",
-							Stage:          "received",
-							StatusCode:     0,
-						})
-					}
-				}
-			}
+			r = withRequestBody(r, payload, onCompatParsed)
 		}
 		if isModel {
 			rw, prodCtx, status := s.beginResumeRun(w, r, clientCtx, requestID, start)
@@ -987,29 +992,8 @@ func modelErrorBody(r *http.Request, status int, message, statusStr string) map[
 	}
 	return map[string]any{
 		"error": map[string]any{
-			"message": message, "type": openAIErrorType(status), "param": nil, "code": status,
+			"message": message, "type": domain.OpenAIErrorType(status), "param": nil, "code": status,
 		},
-	}
-}
-
-func openAIErrorType(status int) string {
-	switch status {
-	case 400, 413:
-		return "invalid_request_error"
-	case 401:
-		return "authentication_error"
-	case 403:
-		return "permission_error"
-	case 404:
-		return "not_found_error"
-	case 429:
-		return "rate_limit_error"
-	case 500:
-		return "internal_error"
-	case 502, 503, 529:
-		return "api_error"
-	default:
-		return "api_error"
 	}
 }
 
@@ -1303,6 +1287,7 @@ func (s *Server) validSession(token string) bool {
 
 type statusRecorder struct {
 	http.ResponseWriter
+	upload      *pendingUpload
 	status      int
 	wroteHeader bool
 	deliveryErr error
@@ -1313,8 +1298,22 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
 }
 
+// net/http may drain an unread HTTP/1 body before flushing even a rejection.
+// Let bytes already in transit arrive so normal clients can reuse the socket,
+// but don't wait indefinitely, extend a shorter timeout, or undo shutdown.
+func (r *statusRecorder) finishUpload() {
+	if r.upload == nil || !r.upload.detach() {
+		return
+	}
+	drain := time.Now().Add(100 * time.Millisecond)
+	if deadline := r.upload.deadline; deadline.IsZero() || drain.Before(deadline) {
+		_ = http.NewResponseController(r.ResponseWriter).SetReadDeadline(drain)
+	}
+}
+
 func (r *statusRecorder) WriteHeader(code int) {
 	if !r.wroteHeader && code >= 200 {
+		r.finishUpload()
 		r.status = code
 		r.wroteHeader = true
 	}
@@ -1351,32 +1350,6 @@ func (r *statusRecorder) FlushError() error {
 		r.deliveryErr = err
 	}
 	return err
-}
-
-func requestHistoryMetadata(r *http.Request, payload []byte) (model string, stream bool) {
-	if strings.HasPrefix(r.URL.Path, "/v1beta/") {
-		model, action := splitGeminiAction(r.URL.Path)
-		return strings.TrimPrefix(model, "models/"), action == "streamGenerateContent"
-	}
-	if len(payload) == 0 {
-		return "", false
-	}
-	var body struct {
-		Model  string          `json:"model"`
-		Stream json.RawMessage `json:"stream"`
-	}
-	// Decode only the metadata fields; prompts and attachments remain opaque.
-	// Use the same stream coercion as the generation compatibility adapters.
-	_ = json.Unmarshal(payload, &body)
-	if len(body.Stream) != 0 {
-		var raw any
-		decoder := json.NewDecoder(bytes.NewReader(body.Stream))
-		decoder.UseNumber()
-		if decoder.Decode(&raw) == nil {
-			stream, _ = application.CompatStreamFlag(raw)
-		}
-	}
-	return strings.TrimPrefix(body.Model, "models/"), stream
 }
 
 func protocolFromPath(path string) string {

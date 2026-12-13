@@ -1133,6 +1133,8 @@ func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[strin
 		mem := requestmemory.FromContext(ctx)
 		trace := traceFromContext(ctx)
 		var pending []map[string]any
+		singleCall := compat && responsesOptionsFromContext(ctx).singleToolCall()
+		confirmedCalls := 0
 		publishPending := func(confirmed bool) bool {
 			for _, frame := range pending {
 				if !confirmed {
@@ -1177,6 +1179,23 @@ func streamFramesWithConfirmedCalls(ctx context.Context, frames <-chan map[strin
 				}
 				if finish != "" {
 					confirmed := finish == "STOP"
+					// Check the entire confirmed batch before releasing its first
+					// call. The ordinary incomplete/error path still owns drafts.
+					if confirmed && singleCall {
+						confirmedCalls += responsesCallCount(frame)
+						for _, held := range pending {
+							confirmedCalls += responsesCallCount(held)
+							if confirmedCalls > 1 {
+								break
+							}
+						}
+						if confirmedCalls > 1 {
+							failed := StreamFailureFrame(parallelResponseError(ctx))
+							failed["usageMetadata"] = frame["usageMetadata"]
+							yield(failed)
+							return
+						}
+					}
 					if !publishPending(confirmed) {
 						return
 					}
@@ -1248,8 +1267,13 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		rawFinish := ""
 		toolIndex := 0
 		stopBuf := NewStopSequenceBuffer(stopSequences)
+		needsMediaBreak := false
 		emitContent := func(text string) bool {
-			return text == "" || emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": text}, nil)})
+			if text == "" {
+				return true
+			}
+			needsMediaBreak = !strings.HasSuffix(text, "\n")
+			return emitStreamEvent(ctx, out, StreamEvent{Data: chunk(map[string]any{"content": text}, nil)})
 		}
 		for frame := range confirmedCompatStreamFrames(ctx, frames) {
 			if errMap := pickMap(frame, "error"); errMap != nil {
@@ -1293,7 +1317,9 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 					}
 					if !stopBuf.Matched() {
 						if md := inlineDataMarkdown(pm); md != "" {
-							if !emitContent(stopBuf.Flush()) || !emitContent(md) {
+							// Match unary visible content. Send the separator on
+							// its own so we don't copy the entire image data URL.
+							if !emitContent(stopBuf.Flush()) || (needsMediaBreak && !emitContent("\n")) || !emitContent(md) {
 								return
 							}
 						}

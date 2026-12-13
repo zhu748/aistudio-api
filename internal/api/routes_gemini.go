@@ -671,7 +671,11 @@ func (s *Server) serveUnary(
 			var message, statusStr string
 			status, message, statusStr = domain.ClassifyPayload(err)
 			requestctx.GetTracker(r.Context()).SetFailure(status, message)
-			body = modelErrorBody(r, status, message, statusStr)
+			if committed && r.URL.Path == "/v1/responses" {
+				body = application.ResponsesUnaryFailure(r.Context(), status, message)
+			} else {
+				body = modelErrorBody(r, status, message, statusStr)
+			}
 		} else {
 			body = formatOK(result)
 		}

@@ -886,6 +886,12 @@ func validateDumpDir(dir string) error {
 //go:embed defaults.yaml
 var defaultYAML []byte
 
+// UsesShippedConfig refuses stale snapshots and any operator edits.
+func UsesShippedConfig() bool {
+	b, err := os.ReadFile(ConfigFileResolution())
+	return err == nil && bytes.Equal(b, defaultYAML)
+}
+
 // EnsureConfigFile seeds config.yaml from the embedded template when missing.
 func EnsureConfigFile() error {
 	writeMu.Lock()

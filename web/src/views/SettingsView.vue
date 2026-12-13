@@ -7,6 +7,7 @@ import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
 import KeepaliveCard from '@/components/settings/KeepaliveCard.vue'
+import OnlineUpdate from '@/components/settings/OnlineUpdate.vue'
 import ReconnectCard from '@/components/settings/ReconnectCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
 import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
@@ -23,6 +24,7 @@ import {
   Key,
   SlidersHorizontal,
   BrainCircuit,
+  CloudDownload,
 } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 
@@ -31,7 +33,7 @@ const toast = useToastStore()
 const config = ref<SystemConfig | null>(null)
 const loading = ref(false)
 
-type SettingsTab = 'general' | 'transport' | 'thinking' | 'apikeys' | 'models'
+type SettingsTab = 'general' | 'transport' | 'thinking' | 'apikeys' | 'models' | 'updates'
 const activeTab = ref<SettingsTab>('general')
 // 懒挂载 + 保活：切回已访问过的 Tab 不再销毁重建组件（原先每个 Tab 用
 // v-if，切走即卸载，未保存的表单草稿丢失且每次回来都重新拉取配置）。
@@ -48,6 +50,7 @@ const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activi
   { key: 'transport', label: '传输与保活', desc: '断线保留、抗截断与出站保活', icon: KeyRound },
   { key: 'thinking', label: '思考强度', desc: '按模型设置并锁定思考档位', icon: BrainCircuit },
   { key: 'apikeys', label: '客户端密钥', desc: '入站 API Keys 鉴权管理', icon: Key },
+  { key: 'updates', label: '版本与更新', desc: '检查版本与部署状态', icon: CloudDownload },
   { key: 'models', label: '模型与协议规则', desc: 'OpenAI/Claude 映射与 YAML', icon: SlidersHorizontal },
 ]
 
@@ -256,6 +259,8 @@ usePageRefresh(loadConfig)
     >
       <ApiKeyManagerCard />
     </div>
+
+    <OnlineUpdate v-if="activeTab === 'updates'" />
 
     <!-- Tab 5: Model Rules, Protocol Compat & YAML -->
     <div

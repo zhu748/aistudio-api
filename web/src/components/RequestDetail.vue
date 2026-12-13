@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
 import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
@@ -18,7 +18,7 @@ import {
   downloadJson,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
@@ -34,9 +34,9 @@ const {
   displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
 } = useRequestDetailLogs(() => props.requestId, () => tab.value === 'logs', operationsApi.logs)
 const payloadError = ref('')
-const payload = ref<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
+const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
 const clientRequest = computed(() => payload.value?.payload?.client_request)
-const upstream = ref<Awaited<ReturnType<typeof operationsApi.upstream>> | null>(null)
+const upstream = shallowRef<Awaited<ReturnType<typeof operationsApi.upstream>> | null>(null)
 const upstreamError = ref('')
 const upstreamDownloading = ref(false)
 const clientDownloading = ref(false)
@@ -87,26 +87,51 @@ const signatureHasRisk = computed(() => {
   // 兄弟 FC 不带签名是上游正常形态，用 fc_unsigned 会误报。
   return signatureRejected.value || bareLeadTurns.value > 0 || t.replay.conflicts > 0 || t.client_in.dropped > 0
 })
-const latestPayload = useLatest()
+const previewReads = useReadOwner()
+let pendingPreviews: Promise<void> | undefined
 
-async function loadCurrentTab() {
+watch([() => props.requestId, () => tab.value === 'payload'], ([id], [previousId]) => {
+  previewReads.cancel()
+  pendingPreviews = undefined
+  if (id !== previousId) {
+    payload.value = null
+    upstream.value = null
+    payloadError.value = ''
+    upstreamError.value = ''
+  }
+}, { flush: 'sync' })
+
+async function updatePreview<T>(
+  signal: AbortSignal, read: Promise<T>, value: Ref<T | null>, error: Ref<string>, fallback: string,
+) {
+  try {
+    const next = await read
+    if (!previewReads.owns(signal)) return
+    value.value = next
+    error.value = ''
+  } catch (err) {
+    if (previewReads.owns(signal)) error.value = errorMessage(err, fallback)
+  }
+}
+
+function loadCurrentTab() {
   const id = props.requestId
   if (!id) return
-  if (tab.value === 'logs') {
-    await loadLogs()
-    return
-  }
+  if (tab.value === 'logs') return loadLogs()
   if (tab.value !== 'payload') return
-  const isLatest = latestPayload.begin()
-  const [captured, wire] = await Promise.allSettled([
-    operationsApi.payload(id),
-    operationsApi.upstream(id),
-  ])
-  if (!isLatest() || props.requestId !== id) return
-  if (captured.status === 'fulfilled') payload.value = captured.value
-  if (wire.status === 'fulfilled') upstream.value = wire.value
-  payloadError.value = captured.status === 'rejected' ? errorMessage(captured.reason, '正文加载失败') : ''
-  upstreamError.value = wire.status === 'rejected' ? errorMessage(wire.reason, '上游快照加载失败') : ''
+  if (pendingPreviews) return pendingPreviews
+  const signal = previewReads.begin()
+  if (!signal) return
+  // Render each preview as it arrives and share reads between polling and refresh.
+  pendingPreviews = Promise.all([
+    updatePreview(signal, operationsApi.payload(id, signal), payload, payloadError, '正文加载失败'),
+    updatePreview(signal, operationsApi.upstream(id, signal), upstream, upstreamError, '上游快照加载失败'),
+  ]).then(() => {
+    if (!previewReads.owns(signal)) return
+    previewReads.finish(signal)
+    pendingPreviews = undefined
+  })
+  return pendingPreviews
 }
 
 async function refresh() {
@@ -118,11 +143,6 @@ watch(
   ([reqId, initTab], prev) => {
     const prevId = prev?.[0]
     if (reqId !== prevId) {
-      latestPayload.invalidate()
-      payload.value = null
-      upstream.value = null
-      payloadError.value = ''
-      upstreamError.value = ''
       tab.value = initTab && validTabIds.has(initTab) ? initTab : 'overview'
     } else if (initTab && validTabIds.has(initTab)) {
       tab.value = initTab
@@ -536,7 +556,10 @@ async function downloadClientCapture() {
           >
             {{ payloadError }}
           </p>
-          <p class="text-slate-500 text-xs">
+          <p
+            v-if="payload || !payloadError"
+            class="text-slate-500 text-xs"
+          >
             {{ payload?.note || '正在查询客户端原始请求…' }}
           </p>
           <template v-if="clientRequest">
@@ -576,7 +599,7 @@ async function downloadClientCapture() {
             <pre class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all">{{ JSON.stringify(payload.payload?.body, null, 2) }}</pre>
           </template>
           <router-link
-            v-else
+            v-else-if="payload && !payload.available"
             to="/settings"
             class="text-brand-700 hover:underline"
           >
@@ -610,7 +633,10 @@ async function downloadClientCapture() {
           >
             {{ upstreamError }}
           </p>
-          <p class="text-slate-500 text-xs">
+          <p
+            v-if="upstream || !upstreamError"
+            class="text-slate-500 text-xs"
+          >
             {{ upstream?.note || (upstream?.upstream ? '快照包含脱敏的请求头、wire 请求体预览和上游响应样本。' : '正在查询上游交换快照…') }}
           </p>
           <template v-if="upstream?.upstream">

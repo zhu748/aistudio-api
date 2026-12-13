@@ -416,6 +416,26 @@ func IsRetryableUpstreamError(err error) bool {
 	return IsTransportError(err) || (e.Kind == KindRequest && (e.Status == 502 || e.Status == 503 || e.Status == 504))
 }
 
+// OpenAIErrorType is shared by HTTP errors and Responses failure details.
+func OpenAIErrorType(status int) string {
+	switch status {
+	case 400, 413:
+		return "invalid_request_error"
+	case 401:
+		return "authentication_error"
+	case 403:
+		return "permission_error"
+	case 404:
+		return "not_found_error"
+	case 429:
+		return "rate_limit_error"
+	case 500:
+		return "internal_error"
+	default:
+		return "api_error"
+	}
+}
+
 // GeminiStatus maps HTTP status to a Gemini status string.
 func GeminiStatus(status int) string {
 	switch status {

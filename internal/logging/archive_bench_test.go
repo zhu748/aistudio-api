@@ -55,3 +55,35 @@ func BenchmarkScanLongArchiveLines(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkArchiveFirstPageWithAppends(b *testing.B) {
+	dir := b.TempDir()
+	const count = 50000
+	line := []byte("{\"ts_ms\":1,\"level\":\"INFO\",\"category\":\"model\",\"message\":\"generation complete\"}\n")
+	if err := os.WriteFile(filepath.Join(dir, archiveFileName), bytes.Repeat(line, count), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := StartArchive(dir); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(StopArchive)
+	query := func() ([]Entry, int) {
+		b.Helper()
+		rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", "", "desc", "model", "", "", "", 1, 100)
+		if err != nil || len(rows) != 100 {
+			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
+		}
+		return rows, total
+	}
+	query() // warm the same page which each append invalidates
+	b.ReportAllocs()
+	n := count
+	for b.Loop() {
+		n++
+		std.appendArchive(Entry{TSMs: int64(n), Level: "INFO", Category: "model", Message: "new entry"})
+		rows, total := query()
+		if total != n || rows[0].TSMs != int64(n) {
+			b.Fatalf("latest append is missing: first timestamp %d, total %d", rows[0].TSMs, total)
+		}
+	}
+}

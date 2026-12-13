@@ -1,23 +1,24 @@
 import { afterEach, expect, test, spyOn } from 'bun:test'
 import { plugin } from 'bun'
-import { createRenderer, markRaw, nextTick, reactive } from 'vue'
+import { createRenderer, h, markRaw, nextTick, reactive, toRaw } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 
 plugin({ name: 'modal-fixture', setup(build) {
-  build.onLoad({ filter: /.*/, namespace: 'modal-fixture' }, async () => {
+  build.onLoad({ filter: /.*/, namespace: 'modal-fixture' }, async ({ path }) => {
     const filename = `${import.meta.dir}/../src/components/ui/Modal.vue`
     const { descriptor } = parse(await Bun.file(filename).text(), { filename })
-    return { contents: compileScript(descriptor, { id: 'modal-fixture' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'modal-fixture', inlineTemplate: path === 'Render' }).content, loader: 'ts' }
   })
 } })
 const { default: Modal } = await import('modal-fixture:Modal')
+const { default: RenderedModal } = await import('modal-fixture:Render')
 const renderer = createRenderer<object, object>({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
   insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
   parentNode: () => null, nextSibling: () => null,
 })
-const globals = ['window', 'document', 'HTMLElement'].map(
+const globals = ['window', 'document', 'HTMLElement', 'requestAnimationFrame'].map(
   name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
 )
 let cleanup: (() => void) | undefined
@@ -129,4 +130,65 @@ test('replacement, cancel and confirm settle exactly the requested confirmation'
   dialog.handleConfirm()
   expect(await third).toBe(true)
   expect(dialog.isOpen.value).toBe(false)
+})
+
+test('a nested confirmation stacks above its opener even if it mounted first', async () => {
+  class Host {
+    props: Record<string, unknown> = {}
+    parent: Host | null = null
+    children: Host[] = []
+    classList = { add() {}, remove() {} }
+    style = { overflow: '' }
+    focus() { doc.activeElement = this }
+  }
+  const doc = { body: new Host(), activeElement: null as Host | null }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: Host })
+  Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: () => 1 })
+  const remove = (node: Host) => {
+    if (!node.parent) return
+    const siblings = node.parent.children
+    const index = siblings.indexOf(node)
+    if (index >= 0) siblings.splice(index, 1)
+    node.parent = null
+  }
+  const rendered = createRenderer<Host, Host>({
+    createElement: () => new Host(), createText: () => new Host(), createComment: () => new Host(),
+    querySelector: () => doc.body,
+    insert(child, parent, anchor = null) {
+      remove(child)
+      const index = anchor ? parent.children.indexOf(anchor) : -1
+      parent.children.splice(index < 0 ? parent.children.length : index, 0, child)
+      child.parent = parent
+    },
+    remove,
+    patchProp(el, key, _, value) { el.props[key] = value },
+    parentNode: node => node.parent,
+    nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
+    setText() {}, setElementText() {},
+  })
+  const open = reactive({ confirmation: false, session: false })
+  const app = rendered.createApp({
+    // ConfirmDialog mounts before AppLayout's TokenSettingsModal, but is opened second.
+    render: () => [
+      h(RenderedModal, { title: 'Confirm', modelValue: open.confirmation }),
+      h(RenderedModal, { title: 'Session', modelValue: open.session }),
+    ],
+  })
+  app.mount(new Host())
+  cleanup = () => app.unmount()
+
+  open.session = true
+  await nextTick()
+  open.confirmation = true
+  await nextTick()
+  const layer = (node: Host) => Number((node.props.style as { zIndex?: number })?.zIndex
+    ?? (String(node.props.class).includes('z-50') ? 50 : 0))
+  const overlays = doc.body.children.filter(node => String(node.props.class).includes('fixed inset-0'))
+  expect(overlays).toHaveLength(2)
+  const [confirmation, session] = overlays
+  await nextTick()
+  expect(toRaw(doc.activeElement)?.parent === confirmation).toBe(true)
+  expect(layer(confirmation!)).toBeGreaterThan(layer(session!))
 })

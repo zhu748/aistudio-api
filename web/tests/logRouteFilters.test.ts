@@ -6,7 +6,7 @@ import { compileScript, parse } from 'vue/compiler-sfc'
 import { routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
-import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
+import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { operationsApi } from '../src/api/operations.ts'
 import { useAuthStore } from '../src/stores/auth.ts'
 
@@ -190,6 +190,10 @@ test('refresh correctly reconciles distinct archive rows with duplicate timestam
   expect(renderedRows(root)).toEqual(['new-1', 'new-2', 'new-3'])
 })
 
+async function flushRefreshFeedback() {
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+}
+
 const eventSourceDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
 afterEach(() => {
   if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
@@ -200,6 +204,7 @@ function liveRows(protectedLogs = false) {
   class Source extends EventTarget {
     static CLOSED = 2
     readyState = 0
+    onopen?: () => void
     onerror?: () => void
     constructor(public url: string) { super(); sources.push(this) }
     closed = false
@@ -225,6 +230,92 @@ function liveRows(protectedLogs = false) {
   const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
   return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
 }
+test('topbar live refresh waits for the new log snapshot, not for a socket open or earlier source', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
+  const old = ui.source()
+  const completed = mock(() => {})
+  const refresh = refreshCurrentPage().then(result => { completed(); return result })
+  expect(old.closed).toBe(true)
+  expect(ui.source()).not.toBe(old)
+  old.frame('snapshot', { logs: [] }); ui.source().onopen!(); ui.ready()
+  // Allow the refresh aggregator and caller to settle if no snapshot is required.
+  jest.advanceTimersByTime(100); await flushRefreshFeedback()
+  expect(completed).not.toHaveBeenCalled()
+  expect(ui.shown()).toEqual(['old'])
+  ui.snapshot(2, [])
+  expect(await refresh).toBe(true)
+  expect(ui.shown()).toEqual([])
+})
+
+test('topbar live refresh reports connection failure and preserves native reconnect', async () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
+  const refresh = refreshCurrentPage()
+  const source = ui.source()
+  source.onerror!()
+  expect(await refresh).toBe(false)
+  expect(source.closed).toBe(false)
+  expect(ui.shown()).toEqual(['old'])
+  ui.ready('B'); ui.snapshot(1, ['after retry'])
+  expect(ui.d.loadError.value).toBe('')
+  expect(ui.shown()).toEqual(['after retry'])
+})
+
+test('topbar live refresh times out when there is no snapshot and leaves the stream alive', async () => {
+  const ui = liveRows()
+  const completed = mock(() => {})
+  const refresh = refreshCurrentPage().then(result => { completed(); return result })
+  ui.source().frame('snapshot', { malformed: true })
+  jest.advanceTimersByTime(14999); await flushRefreshFeedback()
+  expect(completed).not.toHaveBeenCalled()
+  jest.advanceTimersByTime(1)
+  expect(await refresh).toBe(false)
+  expect(ui.source().closed).toBe(false)
+  expect(ui.d.loadError.value).toContain('超时')
+  ui.snapshot(1, ['late but usable'])
+  expect(ui.d.loadError.value).toBe('')
+  expect(ui.shown()).toEqual(['late but usable'])
+})
+
+test('changing scope cancels refresh feedback; paused live refresh does not start another stream', async () => {
+  const ui = liveRows()
+  const refresh = refreshCurrentPage()
+  await ui.navigate({ model: 'new' })
+  expect(await refresh).toBe(refreshSuperseded)
+  ui.d.live.value = false
+  await nextTick()
+  const source = ui.source()
+  expect(await refreshCurrentPage()).toBe(refreshSuperseded)
+  jest.advanceTimersByTime(15000); await nextTick()
+  expect(ui.source()).toBe(source)
+  expect(ui.d.loadError.value).toBe('')
+})
+
+test('topbar live refresh reports a ticket request failure without opening a new source', async () => {
+  spyOn(systemApi, 'createLogStreamTicket')
+    .mockResolvedValueOnce({ ok: true, ticket: 'fixture' })
+    .mockRejectedValueOnce(new Error('local failure'))
+  const ui = liveRows(true)
+  await flushRefreshFeedback()
+  const source = ui.source()
+  expect(await refreshCurrentPage()).toBe(false)
+  expect(ui.source()).toBe(source)
+  expect(source.closed).toBe(true)
+  expect(ui.d.connState.value).toBe('retrying')
+})
+
+test('unmount cancels live refresh while a ticket request is pending', async () => {
+  const ticket = Promise.withResolvers<{ ok: boolean; ticket: string }>()
+  spyOn(systemApi, 'createLogStreamTicket').mockReturnValue(ticket.promise)
+  const ui = liveRows(true)
+  const refresh = refreshCurrentPage()
+  stop?.(); stop = undefined
+  expect(await refresh).toBe(refreshSuperseded)
+  ticket.resolve({ ok: true, ticket: 'late-fixture' })
+  jest.advanceTimersByTime(15000); await flushRefreshFeedback()
+  expect(ui.source()).toBeUndefined()
+  expect(ui.d.loadError.value).toBe('')
+})
+
 test('ticket failures retry once per timeout, and pausing fences a late replacement ticket', async () => {
   const replacement = Promise.withResolvers<{ ok: boolean; ticket: string }>()
   const tickets = spyOn(systemApi, 'createLogStreamTicket')
@@ -370,6 +461,52 @@ test('submitting an archive query cancels the pending automatic read for the sam
   jest.advanceTimersByTime(300); await nextTick()
   expect(read.mock.calls.map(([params]) => [params.get('model'), params.get('search')]))
     .toEqual([['B', 'submitted']])
+})
+
+test('opening the archive starts its initial read without waiting for the typing debounce', async () => {
+  const { read } = panel()
+  expect(read).toHaveBeenCalledTimes(1)
+  jest.advanceTimersByTime(300); await nextTick()
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+test('topbar refresh consumes an unsettled archive scope without a trailing read', async () => {
+  const { props, d, read } = panel()
+  jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  props.model = 'B'; await nextTick()
+  const reply = Promise.withResolvers<Awaited<ReturnType<typeof operationsApi.logs>>>()
+  read.mockReturnValue(reply.promise)
+  jest.advanceTimersByTime(100)
+  const refresh = refreshCurrentPage()
+  d.search.value = 'unsubmitted'
+  jest.advanceTimersByTime(300); await nextTick()
+  reply.resolve({ page: 1, total: 0, page_size: 100, items: [] })
+  const result = await refresh
+  expect(read.mock.calls.map(([params, signal]) => [
+    params.get('model'), params.get('search'), signal?.aborted,
+  ])).toEqual([['B', '', false]])
+  expect(result).toBe(true)
+  expect(d.search.value).toBe('unsubmitted')
+})
+
+test('topbar refresh shares a slow archive page turn and its first-page correction', async () => {
+  const { d, read } = panel()
+  jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  const emptyPage = { page: 2, total: 50, page_size: 100, items: [] }
+  const next = Promise.withResolvers<typeof emptyPage>()
+  const correction = Promise.withResolvers<typeof emptyPage>()
+  read.mockImplementation(params => params.get('page') === '2' ? next.promise : correction.promise)
+  const turn = d.turn(1)
+  const refresh = refreshCurrentPage()
+  next.resolve(emptyPage)
+  await Promise.resolve()
+  const duringCorrection = refreshCurrentPage()
+  correction.resolve({ ...emptyPage, page: 1 })
+  const results = await Promise.all([turn, refresh, duringCorrection])
+  expect(read.mock.calls.map(([params, signal]) => [params.get('page'), signal?.aborted]))
+    .toEqual([['2', false], ['1', false]])
+  expect(results).toEqual([true, true, true])
+  expect(d.displayed.value.page).toBe(1)
 })
 
 test('a high-volume live batch replaces rows and keeps the most recent 1000 in both sort orders', () => {

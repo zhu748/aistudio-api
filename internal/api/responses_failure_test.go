@@ -1,0 +1,103 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"aistudioapi/internal/application"
+	"aistudioapi/internal/domain"
+	"aistudioapi/internal/requestctx"
+)
+
+// After a keepalive, HTTP 200 means the SDK decodes a Response, not an
+// HTTP error body. JSON and SSE must use the same ResponseError schema.
+func TestResponsesLateFailure(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	s.Settings.StreamHeartbeatInterval = .005
+	opts := application.BuildResponsesOptions(map[string]any{
+		"model": "fixture", "parallel_tool_calls": false, "metadata": map[string]any{"case": "late"},
+	}, nil)
+	for _, tc := range []struct {
+		status     int
+		code, kind string
+	}{
+		{400, "invalid_prompt", "invalid_request_error"},
+		{401, "server_error", "authentication_error"},
+		{403, "server_error", "permission_error"},
+		{429, "rate_limit_exceeded", "rate_limit_error"},
+		{502, "server_error", "api_error"},
+		{504, "server_error", "api_error"},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			ctx = application.WithResponsesOptions(ctx, opts)
+			for _, late := range []bool{false, true} {
+				tracker := requestctx.NewTracker(time.Now())
+				r := httptest.NewRequestWithContext(requestctx.WithTracker(ctx, tracker), http.MethodPost, "/v1/responses", nil)
+				s.Settings.NonstreamKeepalive = late
+				w := &flushNotice{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{}, 1)}
+				s.serveUnary(w, r, func(ctx context.Context) (map[string]any, error) {
+					if late {
+						select {
+						case <-w.flushed:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					return nil, domain.RequestError(tc.status, "fixture failure")
+				}, nil)
+				var body struct {
+					ID, Object, Model, Status string
+					CreatedAt                 int64 `json:"created_at"`
+					Parallel                  *bool `json:"parallel_tool_calls"`
+					Metadata                  map[string]string
+					Output, Tools             []any
+					Error                     struct {
+						Code          any
+						Message, Type string
+					}
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if tracker.Outcome().ErrorCode != tc.status || body.Error.Message != "fixture failure" || body.Error.Type != tc.kind {
+					t.Errorf("incorrect failure: %+v, history %+v", body, tracker.Outcome())
+				}
+				if !late {
+					if w.Code != tc.status || body.Error.Code != float64(tc.status) || body.ID != "" {
+						t.Errorf("early HTTP %d: %s", w.Code, w.Body)
+					}
+					continue
+				}
+				if w.Code != 200 || !strings.HasPrefix(body.ID, "resp_") || body.Object != "response" || body.Model != "fixture" ||
+					body.Status != "failed" || body.CreatedAt == 0 || body.Error.Code != tc.code ||
+					body.Parallel == nil || *body.Parallel || body.Metadata["case"] != "late" || body.Output == nil || len(body.Output) != 0 || body.Tools == nil {
+					t.Errorf("late HTTP %d: %s", w.Code, w.Body)
+				}
+			}
+			frames := make(chan map[string]any, 1)
+			frames <- map[string]any{"error": map[string]any{"code": tc.status, "message": "fixture failure"}}
+			close(frames)
+			var terminal string
+			for e := range application.ResponsesStreamWithContext(ctx, frames, "fixture") {
+				terminal = e.Event
+				if e.Event == "response.failed" {
+					detail := e.Data["response"].(map[string]any)["error"].(map[string]any)
+					if detail["code"] != tc.code || detail["type"] != tc.kind || detail["message"] != "fixture failure" {
+						t.Errorf("late SSE: %+v", detail)
+					}
+				}
+			}
+			if terminal != "response.failed" {
+				t.Errorf("terminal %s", terminal)
+			}
+		})
+	}
+}

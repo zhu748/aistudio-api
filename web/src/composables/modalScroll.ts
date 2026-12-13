@@ -1,12 +1,18 @@
-const owners: string[] = []
+import { shallowReactive } from 'vue'
+
+const owners = shallowReactive<string[]>([])
 let previousOverflow = ''
 
 export function isTopModal(id: string) {
   return owners.at(-1) === id
 }
 
+export function modalStackIndex(id: string) {
+  return owners.indexOf(id)
+}
+
 export function setModalScroll(id: string, open: boolean) {
-  const index = owners.indexOf(id)
+  const index = modalStackIndex(id)
   if (open) {
     if (index !== -1) return
     if (!owners.length) {

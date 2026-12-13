@@ -84,8 +84,16 @@ WORKDIR /build/gateway
 RUN go mod download
 COPY cmd /build/gateway/cmd
 COPY internal /build/gateway/internal
+# Only the release builder supplies a revision. Keep .git outside the context.
+ARG AISTUDIO_BUILD_SHA
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/aistudio-api ./cmd/aistudio-api
+    set -eu; \
+    case "${AISTUDIO_BUILD_SHA:-}" in \
+        '') ;; \
+        *[!0-9a-f]*) exit 1 ;; \
+        *) test "${#AISTUDIO_BUILD_SHA}" -eq 40 ;; \
+    esac; \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X aistudioapi/internal/api.imageCommit=${AISTUDIO_BUILD_SHA:-}" -o /out/aistudio-api ./cmd/aistudio-api
 
 # Stage 2: Runtime image (Debian slim for curl-based healthchecks)
 FROM debian:bookworm-slim
@@ -94,7 +102,8 @@ FROM debian:bookworm-slim
 #   GOGC=50 / GOMEMLIMIT —— waa-signer（Go + SpiderMonkey）与主进程共享
 #     同一 cgroup，每次 mint 解析完整 wireContents；Go 默认堆翻倍才 GC，
 #     压低触发点让签名器峰值紧贴真实活跃集，而不是 2 倍。
-ENV AISTUDIO_DATA_DIR=/app/data \
+ENV AISTUDIO_DISTRIBUTION=docker \
+    AISTUDIO_DATA_DIR=/app/data \
     AISTUDIO_CONFIG_FILE=/app/data/config.yaml \
     GOGC=50 \
     GOMEMLIMIT=128MiB

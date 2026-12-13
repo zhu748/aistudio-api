@@ -81,6 +81,9 @@ func (s *Server) readCompatGeneration(w http.ResponseWriter, r *http.Request, sh
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
 		return nil, false
 	}
+	if body, ok := r.Context().Value(requestBodyKey{}).(requestBody); ok && body.onCompatParsed != nil {
+		body.onCompatParsed(raw)
+	}
 	if err := application.NormalizeGenerationShape(raw, shape); err != nil {
 		rejectResume(r.Context())
 		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
@@ -396,21 +399,11 @@ func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 		s.writeCompatError(w, r, 405, "Method not allowed", "")
 		return
 	}
-	models := s.listModelsWithVariants()
 	if isClaudeRequest(r) {
-		data := make([]map[string]any, 0, len(models))
-		for _, m := range models {
-			id := strings.TrimPrefix(stringValue(m["name"]), "models/")
-			data = append(data, map[string]any{"type": "model", "id": id, "display_name": m["displayName"], "created_at": "2025-01-01T00:00:00Z"})
-		}
-		var first, last any
-		if len(data) > 0 {
-			first = data[0]["id"]
-			last = data[len(data)-1]["id"]
-		}
-		s.writeJSON(w, 200, map[string]any{"data": data, "first_id": first, "has_more": false, "last_id": last})
+		s.handleClaudeModels(w, r)
 		return
 	}
+	models := s.listModelsWithVariants()
 	data := make([]any, 0, len(models))
 	for _, m := range models {
 		data = append(data, map[string]any{
@@ -436,9 +429,7 @@ func (s *Server) handleCompatModel(w http.ResponseWriter, r *http.Request) {
 		id = clean
 	}
 	if isClaudeRequest(r) {
-		s.writeJSON(w, 200, map[string]any{
-			"type": "model", "id": id, "display_name": model["displayName"], "created_at": "2025-01-01T00:00:00Z",
-		})
+		s.writeJSON(w, 200, claudeModelInfo(id, stringValue(model["displayName"])))
 		return
 	}
 	s.writeJSON(w, 200, map[string]any{

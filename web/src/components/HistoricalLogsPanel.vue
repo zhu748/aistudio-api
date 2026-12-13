@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onUnmounted } from 'vue'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
 import { operationsApi } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
 import LogRow from '@/components/logs/LogRow.vue'
@@ -46,7 +46,13 @@ function filterByFp(fp: string) {
   search.value = fp
   void submitDraft()
 }
-usePageRefresh(refresh)
+usePageRefresh(() => {
+  // The scope watcher already submitted these filters. Don't start a second read
+  // or pick up later unsubmitted edits when the typing timer expires.
+  cancelScopeQuery()
+  return refresh()
+})
+onMounted(() => { void load() })
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
     () => props.category, () => props.requestId, () => props.model, () => props.accountId],
@@ -61,7 +67,6 @@ watch(
     cancelScopeQuery()
     scopeTimer = setTimeout(submitDraft, 300)
   },
-  { immediate: true },
 )
 onUnmounted(() => {
   cancelScopeQuery()

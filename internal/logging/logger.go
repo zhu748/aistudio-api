@@ -393,11 +393,13 @@ func StartArchive(dir string) error {
 		_ = f.Close()
 		return err
 	}
-	var size int64
-	if st, err := f.Stat(); err == nil {
-		size = st.Size()
-	}
 	std.archiveMu.Lock()
+	size, err := separateArchiveTail(root, name, f)
+	if err != nil {
+		std.archiveMu.Unlock()
+		_ = f.Close()
+		return fmt.Errorf("prepare archive tail: %w", err)
+	}
 	old := std.archiveFile
 	std.archiveDir = dir
 	std.archiveFile = f
@@ -408,6 +410,42 @@ func StartArchive(dir string) error {
 		_ = old.Close()
 	}
 	return nil
+}
+
+// A legacy or interrupted writer can leave a final row without a delimiter.
+// Keep that row intact and ensure it cannot consume the next appended record.
+func separateArchiveTail(root *os.Root, name string, f *os.File) (int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	size := info.Size()
+	if size == 0 {
+		return size, nil
+	}
+	// StartArchive also accepts owner-write-only files and restores mode
+	// 0600. Open for reading only after that, and check the same file.
+	reader, err := root.Open(name)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+	target, err := reader.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !os.SameFile(info, target) {
+		return 0, errors.New("archive changed during open")
+	}
+	var last [1]byte
+	if _, err := reader.ReadAt(last[:], size-1); err != nil {
+		return 0, err
+	}
+	if last[0] == '\n' {
+		return size, nil
+	}
+	n, err := f.WriteString("\n")
+	return size + int64(n), err
 }
 
 // ArchiveDropped counts records the active archive writer could not persist.
@@ -454,8 +492,9 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	// Pin both the files and their lengths under the archive lock so concurrent
 	// appends and rotation cannot change the contents seen by this query.
 	type archiveSnapshot struct {
-		file *os.File
-		info os.FileInfo
+		file   *os.File
+		info   os.FileInfo
+		active bool
 	}
 	std.archiveMu.RLock()
 	dir := std.archiveDir
@@ -477,7 +516,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 				}
 				if f, err := root.Open(rel); err == nil {
 					if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
-						files = append(files, archiveSnapshot{f, info})
+						files = append(files, archiveSnapshot{f, info, i == 0})
 					} else {
 						_ = f.Close()
 					}
@@ -512,7 +551,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 		if err := ctx.Err(); err != nil {
 			return nil, 0, 0, err
 		}
-		n, err := best.addFile(ctx, f.file, f.info, i, filter, end)
+		n, err := best.addFile(ctx, f.file, f.info, i, filter, end, f.active)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -790,16 +829,24 @@ func querySnapshot(filter entryFilter, limit int, order string, countAll bool) (
 	entries := std.snapshotLocked()
 	std.mu.Unlock()
 
-	out := entries[:0]
-	for i := range entries {
-		if filter.matches(&entries[i]) {
-			out = append(out, entries[i])
+	// Text matching can be expensive. Work from newest to oldest outside the
+	// writer lock, and for a bounded live view stop once the page is full.
+	// Compact into the suffix: the destination never precedes an unread row.
+	start, total := len(entries), 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		if !filter.matches(&entries[i]) {
+			continue
+		}
+		total++
+		if limit <= 0 || total <= limit {
+			start--
+			entries[start] = entries[i]
+		}
+		if !countAll && limit > 0 && total == limit {
+			break
 		}
 	}
-	total := len(out)
-	if limit > 0 && total > limit {
-		out = out[total-limit:]
-	}
+	out := entries[start:]
 	if !asc {
 		slices.Reverse(out)
 	}

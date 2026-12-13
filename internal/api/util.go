@@ -42,8 +42,8 @@ func decodeBodyLimit(r *http.Request, v any, limit int) error {
 }
 
 func readBody(r *http.Request) ([]byte, error) {
-	if data, ok := r.Context().Value(requestBodyKey{}).([]byte); ok {
-		return data, nil
+	if body, ok := r.Context().Value(requestBodyKey{}).(requestBody); ok {
+		return body.data, nil
 	}
 	var data []byte
 	var err error
@@ -64,8 +64,13 @@ func readBody(r *http.Request) ([]byte, error) {
 
 type requestBodyKey struct{}
 
-func withRequestBody(r *http.Request, data []byte) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), requestBodyKey{}, data))
+type requestBody struct {
+	data           []byte
+	onCompatParsed func(map[string]any)
+}
+
+func withRequestBody(r *http.Request, data []byte, onCompatParsed func(map[string]any)) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), requestBodyKey{}, requestBody{data, onCompatParsed}))
 }
 
 func marshalJSONNoEscape(v any) ([]byte, error) {

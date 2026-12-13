@@ -229,9 +229,9 @@ export const operationsApi = {
   detail(id: string, signal?: AbortSignal) {
     return request<RequestRecord>(`/api/requests/${encodeURIComponent(id)}`, { signal })
   },
-  payload(id: string) {
+  payload(id: string, signal?: AbortSignal) {
     return request<RequestPayload>(
-      `/api/requests/${encodeURIComponent(id)}/payload?preview=true`,
+      `/api/requests/${encodeURIComponent(id)}/payload?preview=true`, { signal },
     )
   },
   async clientCaptureBlob(id: string) {
@@ -241,7 +241,7 @@ export const operationsApi = {
     )
     return blob
   },
-  upstream(id: string) {
+  upstream(id: string, signal?: AbortSignal) {
     return request<{
       available?: boolean
       note?: string
@@ -262,7 +262,7 @@ export const operationsApi = {
         body_encoding?: string
         body_capture_reason?: string
       }
-    }>(`/api/requests/${encodeURIComponent(id)}/upstream`)
+    }>(`/api/requests/${encodeURIComponent(id)}/upstream`, { signal })
   },
   async upstreamBlob(id: string) {
     const { blob } = await requestBlob(

@@ -2,10 +2,16 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"aistudioapi/internal/config"
+	"aistudioapi/internal/history"
+	"aistudioapi/internal/logging"
 	"aistudioapi/internal/requestmemory"
 )
 
@@ -22,5 +28,45 @@ func BenchmarkReadKnownModelBody(b *testing.B) {
 		if err != nil || len(data) != len(body) {
 			b.Fatalf("read %d bytes: %v", len(data), err)
 		}
+	}
+}
+
+// Keep the upload, history tracking and real adapter preflight, without network
+// or SQLite noise. The invalid final message deliberately stops before generation.
+func BenchmarkCompatGenerationPreflight(b *testing.B) {
+	dir := b.TempDir()
+	cfg := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfg, []byte("api_keys: [sk-test-key]"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv("AISTUDIO_CONFIG_FILE", cfg)
+	config.Invalidate()
+	b.Cleanup(config.Invalidate)
+	level := logging.Level()
+	logging.SetLevel("ERROR")
+	b.Cleanup(func() { logging.SetLevel(level) })
+	hist := history.New("", false, 7, 1000)
+	b.Cleanup(hist.Close)
+	s := NewServer(&config.Settings{
+		DataDir: dir, MaxRequestBytes: 4 << 20,
+		MaxConcurrentRequests: 4, InflightMemoryBytes: 32 << 20,
+	}, nil, nil, nil, nil, nil, nil, nil, nil, hist)
+	b.Cleanup(s.StartShutdown)
+	h := s.Handler()
+	for _, size := range []int{128, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			body := []byte(`{"model":"fixture","stream":true,"messages":[{"role":"user","content":"` + string(bytes.Repeat([]byte("x"), size)) + `"},42]}`)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+				r.Header.Set("Authorization", "Bearer sk-test-key")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				if w.Code != 400 {
+					b.Fatalf("got %d: %s", w.Code, w.Body)
+				}
+			}
+		})
 	}
 }

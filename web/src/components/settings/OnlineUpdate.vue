@@ -1,0 +1,326 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { ApiError } from '@/api/client.ts'
+import { updatesApi, type Deployment, type UpdateInfo } from '@/api/updates.ts'
+import Button from '@/components/ui/Button.vue'
+
+const repository = 'https://github.com/zhu748/aistudio-api'
+const receiptKey = 'aistudio-update-receipt'
+const info = ref<UpdateInfo>()
+const pending = ref<Deployment>()
+const busy = ref('')
+const problem = ref('')
+const notice = ref('')
+const confirmed = ref(false)
+const token = ref('')
+const check = computed(() => info.value?.check)
+const canWrite = window.isSecureContext
+const sources = {
+  image: '镜像构建时写入',
+  render: 'Render 平台提交',
+  vcs: 'Go 构建记录',
+  declared: '由部署者声明，未经独立核实',
+  unknown: '未提供构建信息',
+  conflict: '构建与平台信息无效或不一致',
+}
+const storage = {
+  memory: '仅保留在当前服务内存，重启后清除。持久使用请配置部署密钥。',
+  sealed: '服务端使用独立密钥加密保存。',
+  managed: '由部署密钥管理，不能在面板更改。',
+  unavailable: '部署密钥或密文不可用，请检查服务端配置。',
+}
+const instructions = {
+  standalone: '源码或独立进程：备份数据，另行构建已核实的提交，同时更新静态资源，由原进程管理器切换并保留旧版本。',
+  docker: 'Docker / Compose：备份数据卷，核对目标镜像的完整摘要与提交，在宿主机按摘要重新部署。请保留旧摘要以便回滚。',
+  render: 'Render：也可在控制台选择 Manual Deploy → Deploy a specific commit。挂载磁盘可能短暂停机；无磁盘时本地数据不会保留。',
+}
+
+function remember(receipt?: Deployment) {
+  pending.value = receipt
+  try {
+    if (receipt) sessionStorage.setItem(receiptKey, JSON.stringify(receipt))
+    else sessionStorage.removeItem(receiptKey)
+  } catch { /* 仅用当前页面记住部署回执，不在浏览器保留 GitHub Token。 */ }
+}
+
+function restore() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(receiptKey) || 'null')
+    if (typeof saved?.target === 'string' && /^[a-f0-9]{40}$/.test(saved.target)) pending.value = saved
+  } catch { /* 回执可能不可用，仍可从服务端查询。 */ }
+}
+
+async function run(action: string, task: () => Promise<void>) {
+  if (busy.value) return
+  busy.value = action
+  confirmed.value = false
+  problem.value = notice.value = ''
+  try {
+    await task()
+  } catch (err) {
+    problem.value = err instanceof ApiError && err.status > 0 ? err.message : '请求未确认，请检查网络和服务状态。'
+    if (info.value) info.value.check = undefined
+  } finally {
+    busy.value = ''
+  }
+}
+
+function load(remote = false) {
+  return run(remote ? 'check' : 'load', async () => {
+    const result = await (remote ? updatesApi.check() : updatesApi.local())
+    info.value = result
+    if (result.pending) remember(result.pending)
+    else if (result.mode === 'render' && !pending.value) restore()
+  })
+}
+
+function save(clear: boolean) {
+  const revision = info.value?.revision
+  if (!revision || busy.value || !canWrite) return
+  const value = clear ? '' : token.value.trim()
+  token.value = ''
+  return run('save', async () => {
+    info.value = await updatesApi.token(value, revision)
+    notice.value = clear ? '已清除令牌。' : '已保存，请检查更新以验证令牌。'
+  })
+}
+
+function apply() {
+  const candidate = check.value
+  if (!candidate?.confirmation || !confirmed.value || pending.value || !canWrite) return
+  return run('apply', async () => {
+    // Do not repeat a possibly accepted deployment after a timeout or re-login.
+    remember({ target: candidate.head, previous: '', state: 'uncertain' })
+    if (info.value) info.value.check = undefined
+    try {
+      const receipt = await updatesApi.apply(candidate)
+      if (receipt?.target !== candidate.head) throw new Error('invalid receipt')
+      remember(receipt)
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) remember()
+      throw err
+    }
+  })
+}
+
+function verify() {
+  const receipt = pending.value
+  if (!receipt) return
+  return run('verify', async () => {
+    const result = await updatesApi.verify(receipt)
+    if (result === 'pending') notice.value = '尚未确认目标版本已接管，请稍后核验或查看 Render。'
+    if (result === 'degraded') problem.value = '已切换，但服务尚未就绪。请检查 Render，必要时回滚。'
+    if (result === 'failed') {
+      remember()
+      problem.value = '部署失败、取消或已停用，请到 Render 查看详情。'
+    }
+    if (result === 'healthy') {
+      info.value = await updatesApi.local()
+      if (info.value.commit !== receipt.target) throw new Error('version changed')
+      remember()
+      notice.value = '已核实目标提交、Render 运行版本、健康和就绪状态。请刷新页面加载新版界面。'
+    }
+  })
+}
+
+onMounted(() => { void load() })
+</script>
+
+<template>
+  <section class="space-y-4 text-xs text-slate-600">
+    <div class="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 class="font-semibold text-sm text-slate-900">
+            版本与更新
+          </h3>
+          <p class="mt-1">
+            zhu748/aistudio-api · 手动检查，结果缓存 1 分钟
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="primary"
+          :disabled="!!busy"
+          :loading="busy === 'check' || busy === 'load'"
+          @click="load(!!info)"
+        >
+          {{ info ? '检查更新' : '读取版本' }}
+        </Button>
+      </div>
+      <template v-if="info">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="min-w-0 rounded-lg bg-slate-50 p-3 space-y-1">
+            <div>当前版本 · {{ info.mode }} · {{ info.platform }}</div>
+            <div class="font-mono break-all text-slate-900">
+              {{ info.commit || '未知提交' }}
+            </div>
+            <p>{{ sources[info.source] }}{{ info.modified ? ' · 含本地修改' : '' }}</p>
+          </div>
+          <div class="min-w-0 rounded-lg bg-slate-50 p-3 space-y-1">
+            <div>
+              main 最新提交
+              <span v-if="check?.head && info.commit && check.head !== info.commit"> · 与当前提交不同</span>
+            </div>
+            <a
+              v-if="check?.head"
+              class="font-mono break-all text-brand-700 underline"
+              :href="repository + '/commit/' + check.head"
+              target="_blank"
+              rel="noreferrer"
+            >{{ check.head }}</a>
+            <p v-else>
+              {{ check ? '无法读取' : '尚未检查' }}
+            </p>
+          </div>
+        </div>
+        <div
+          v-if="check"
+          class="space-y-2"
+        >
+          <p>
+            GitHub 正式版：{{ check.release ? check.release + ' · ' + check.assets + ' 个附件' : check.release_error }}
+            · {{ new Date(check.checked_at).toLocaleString() }}
+          </p>
+          <p
+            v-if="check.reason"
+            role="status"
+          >
+            {{ check.reason }}
+          </p>
+          <div
+            v-if="check.confirmation && !pending"
+            class="space-y-3 p-3 border border-amber-200 bg-amber-50 text-amber-900 rounded-lg"
+          >
+            <p>
+              目标提交已通过
+              <a
+                :href="repository + '/actions/runs/' + check.run_id"
+                class="underline"
+                target="_blank"
+                rel="noreferrer"
+              >构建检查</a>。
+              Render 将重新构建该提交，通过健康检查后切换。长连接仍可能中断。
+            </p>
+            <label class="flex items-start gap-2">
+              <input
+                v-model="confirmed"
+                type="checkbox"
+                :disabled="!!busy"
+              >
+              <span>我确认是无状态服务，已备份所需数据，同意替换为上述提交。临时数据和登录会话将丢失。</span>
+            </label>
+            <Button
+              size="sm"
+              variant="primary"
+              :disabled="!!busy || !confirmed || !canWrite"
+              @click="apply"
+            >
+              确认在线更新至 {{ check.head.slice(0, 12) }}
+            </Button>
+          </div>
+        </div>
+        <div
+          v-if="pending"
+          class="space-y-2 bg-slate-50 p-3 rounded-lg"
+          role="status"
+        >
+          <p>
+            {{ pending.state === 'uncertain' ? '部署结果未知，请勿重复提交' : pending.state === 'queued' ? '已排队' : '已提交，等待验证' }}
+            · 目标 {{ pending.target.slice(0, 12) }} {{ pending.id }}
+          </p>
+          <p v-if="pending.previous">
+            上次活动部署：{{ pending.previous }}。如需回滚请在 Render 操作。
+          </p>
+          <p>切换后可能需要重新登录，再回到此处核验。</p>
+          <Button
+            size="sm"
+            :disabled="!!busy"
+            :loading="busy === 'verify'"
+            @click="verify"
+          >
+            核验部署与健康状态
+          </Button>
+          <Button
+            v-if="!info.pending"
+            size="sm"
+            variant="ghost"
+            :disabled="!!busy"
+            @click="remember()"
+          >
+            清除本页待核实记录
+          </Button>
+        </div>
+        <p class="leading-relaxed">
+          {{ instructions[info.mode] }}
+          <a
+            class="text-brand-700 underline"
+            :href="repository + '/blob/main/docs/ONLINE_UPDATE.md'"
+            target="_blank"
+            rel="noreferrer"
+          >启用条件与回滚步骤</a>
+        </p>
+      </template>
+      <p
+        v-if="problem"
+        role="alert"
+        class="text-rose-700"
+      >
+        {{ problem }}
+      </p>
+      <p
+        v-if="notice"
+        role="status"
+        class="text-emerald-700"
+      >
+        {{ notice }}
+      </p>
+    </div>
+    <div
+      v-if="info"
+      class="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-3"
+    >
+      <h3 class="font-semibold text-sm text-slate-900">
+        GitHub Token（可选） · {{ info.token_set ? '已配置' : '未配置' }}
+      </h3>
+      <p>用于提高版本检查限额，仅需 Contents 读取权限，在线部署核验另需 Actions 读取权限。{{ storage[info.token_source] }}</p>
+      <p
+        v-if="!canWrite"
+        class="text-amber-700"
+      >
+        请通过 HTTPS 或本机访问。
+      </p>
+      <div
+        v-else-if="['memory', 'sealed'].includes(info.token_source)"
+        class="flex flex-wrap items-center gap-2"
+      >
+        <input
+          v-model="token"
+          aria-label="GitHub Token"
+          type="password"
+          autocomplete="new-password"
+          placeholder="输入新令牌，不会回显旧值"
+          maxlength="512"
+          class="min-w-0 flex-auto px-3 py-2 border border-slate-200 rounded-lg"
+          :disabled="!!busy"
+        >
+        <Button
+          size="sm"
+          :disabled="!!busy || !token.trim()"
+          @click="save(false)"
+        >
+          {{ info.token_set ? '替换令牌' : '保存令牌' }}
+        </Button>
+        <Button
+          v-if="info.token_set"
+          size="sm"
+          variant="danger"
+          :disabled="!!busy"
+          @click="save(true)"
+        >
+          清除令牌
+        </Button>
+      </div>
+    </div>
+  </section>
+</template>

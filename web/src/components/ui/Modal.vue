@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { watch, onMounted, onUnmounted, ref, nextTick, useId } from 'vue'
 import { X } from 'lucide-vue-next'
-import { isTopModal, setModalScroll } from '@/composables/modalScroll.ts'
+import { isTopModal, modalStackIndex, setModalScroll } from '@/composables/modalScroll.ts'
 
 interface Props {
   modelValue: boolean
@@ -95,6 +95,7 @@ const widthClasses: Record<string, string> = {
 </script>
 
 <template>
+  <!-- Teleport keeps mount order; use opener order for both keyboard and paint order. -->
   <Teleport to="body">
     <Transition
       enter-active-class="transition duration-150 ease-out"
@@ -106,7 +107,8 @@ const widthClasses: Record<string, string> = {
     >
       <div
         v-if="modelValue"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs overflow-y-auto"
+        class="fixed inset-0 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs overflow-y-auto"
+        :style="{ zIndex: 50 + Math.max(0, modalStackIndex(titleId)) }"
         @click.self="closeModal"
       >
         <Transition

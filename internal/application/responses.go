@@ -385,7 +385,9 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 // ResponsesOptions carries per-request receipts, tool catalog, and include
 // gating flags from an HTTP /v1/responses call without altering the Gemini wire model.
 type ResponsesOptions struct {
+	requestedModel            string
 	IncludeEncryptedReasoning bool
+	DisableParallelToolCalls  bool
 	Tools                     []any
 	ToolChoice                any
 	Metadata                  map[string]any
@@ -418,8 +420,10 @@ func responsesOptionsFromContext(ctx context.Context) *ResponsesOptions {
 // and include flags for Responses outputs.
 func BuildResponsesOptions(raw map[string]any, req *GeminiRequest) *ResponsesOptions {
 	opts := &ResponsesOptions{
-		Tools:      []any{},
-		ToolChoice: "auto",
+		requestedModel:           pickString(raw, "model"),
+		Tools:                    []any{},
+		ToolChoice:               "auto",
+		DisableParallelToolCalls: raw["parallel_tool_calls"] == false,
 	}
 	for _, entry := range pickList(raw, "include") {
 		if s, ok := entry.(string); ok && s == "reasoning.encrypted_content" {
@@ -491,29 +495,37 @@ func responsesPublicTools(tools []map[string]any, toolConfig map[string]any) ([]
 	choice := any("auto")
 	if fc := pickMap(toolConfig, "functionCallingConfig"); fc != nil {
 		mode := strings.ToUpper(pickString(fc, "mode"))
-		if mode == "NONE" {
+		allowed := pickList(fc, "allowedFunctionNames")
+		switch {
+		case mode == "NONE":
 			choice = "none"
-		} else {
-			allowed := pickList(fc, "allowedFunctionNames")
-			if len(allowed) > 0 {
-				seen := map[string]bool{}
-				selected := []any{}
-				for _, entry := range allowed {
-					name, _ := entry.(string)
-					if name == "" || seen[name] || !declared[name] {
-						continue
-					}
-					seen[name] = true
-					selected = append(selected, map[string]any{"type": "function", "name": name})
+		case mode == "ANY" && len(allowed) == 0:
+			choice = "required"
+		case len(allowed) > 0:
+			seen := map[string]bool{}
+			selected := []any{}
+			for _, entry := range allowed {
+				name, _ := entry.(string)
+				if name == "" || seen[name] || !declared[name] {
+					continue
 				}
-				if len(selected) > 0 {
-					choice = map[string]any{
-						"type":  "allowed_tools",
-						"mode":  "auto",
-						"tools": selected,
-					}
-				} else if tools != nil {
+				seen[name] = true
+				selected = append(selected, map[string]any{"type": "function", "name": name})
+			}
+			switch {
+			case len(selected) == 0:
+				if tools != nil {
 					choice = "none"
+				}
+			case mode == "ANY" && len(selected) == 1:
+				choice = selected[0]
+			default:
+				restriction := "auto"
+				if mode == "ANY" {
+					restriction = "required"
+				}
+				choice = map[string]any{
+					"type": "allowed_tools", "mode": restriction, "tools": selected,
 				}
 			}
 		}
@@ -521,11 +533,47 @@ func responsesPublicTools(tools []map[string]any, toolConfig map[string]any) ([]
 	return publicTools, choice
 }
 
-func applyResponsesBaseFields(resp map[string]any, opts *ResponsesOptions) {
+func (opts *ResponsesOptions) singleToolCall() bool {
+	return opts != nil && opts.DisableParallelToolCalls
+}
+
+// Count only calls the Responses adapter would actually expose. Inputs here
+// are assembled parts, not argument fragments or previous turns. Two
+// is sufficient to establish a conflict.
+func responsesCallCount(frame map[string]any) int {
+	candidates := pickList(frame, "candidates")
+	if len(candidates) == 0 {
+		return 0
+	}
+	n := 0
+	for _, entry := range pickList(pickMap(asMap(candidates[0]), "content"), "parts") {
+		part := asMap(entry)
+		if part["thought"] != true && pickMap(part, "functionCall") != nil {
+			n++
+			if n > 1 {
+				break
+			}
+		}
+	}
+	return n
+}
+
+func parallelResponseError(ctx context.Context) *domain.Error {
+	err := domain.TransportErrorf("Model returned multiple function calls with parallel_tool_calls=false; cannot deliver this batch")
+	requestctx.GetTracker(ctx).SetFailure(err.Status, err.Message)
+	return err
+}
+
+func responsesBase(requestedModel string, opts *ResponsesOptions) map[string]any {
+	resp := map[string]any{
+		"id": "resp_" + randomHex(24), "object": "response", "created_at": time.Now().Unix(),
+		"status": "in_progress", "model": requestedModel, "output": []any{},
+		"parallel_tool_calls": !opts.singleToolCall(),
+	}
 	if opts == nil {
 		resp["tools"] = []any{}
 		resp["tool_choice"] = "auto"
-		return
+		return resp
 	}
 	tools := opts.Tools
 	if tools == nil {
@@ -546,6 +594,7 @@ func applyResponsesBaseFields(resp map[string]any, opts *ResponsesOptions) {
 	if opts.HasMaxOutputTokens {
 		resp["max_output_tokens"] = opts.MaxOutputTokens
 	}
+	return resp
 }
 
 func unfinishedResponseToolItem(item map[string]any) bool {
@@ -620,17 +669,31 @@ func responsesIncompleteReason(finishReason string) string {
 	}
 }
 
-func responsesErrorCode(status int) string {
+// ResponseError.code is a closed enum, distinct from an HTTP error's
+// numeric code and type. Keep that type alongside the protocol code.
+func setResponsesFailure(resp map[string]any, status int, message string) {
+	code := "server_error"
 	switch status {
 	case 400:
-		return "invalid_request_error"
-	case 401, 403:
-		return "authentication_error"
+		code = "invalid_prompt"
 	case 429:
-		return "rate_limit_exceeded"
-	default:
-		return "server_error"
+		code = "rate_limit_exceeded"
 	}
+	resp["status"] = "failed"
+	resp["error"] = map[string]any{"code": code, "message": message, "type": domain.OpenAIErrorType(status)}
+}
+
+// ResponsesUnaryFailure is only for an error after a JSON heartbeat committed
+// HTTP 200. A client will now decode a Response, including its request receipts.
+func ResponsesUnaryFailure(ctx context.Context, status int, message string) map[string]any {
+	opts := responsesOptionsFromContext(ctx)
+	var model string
+	if opts != nil {
+		model = opts.requestedModel
+	}
+	resp := responsesBase(model, opts)
+	setResponsesFailure(resp, status, message)
+	return resp
 }
 
 func responsesUsageFromGemini(um map[string]any) map[string]any {
@@ -670,6 +733,8 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	}
 	opts := responsesOptionsFromContext(ctx)
 	includeEncrypted := opts == nil || opts.IncludeEncryptedReasoning
+	resp := responsesBase(requestedModel, opts)
+	resp["usage"] = responsesUsageFromGemini(pickMap(gemini, "usageMetadata"))
 	candidates, _ := gemini["candidates"].([]any)
 	output := []any{}
 	status := "incomplete"
@@ -679,6 +744,11 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 		rawFinish := pickString(cm, "finishReason")
 		incompleteReason = responsesIncompleteReason(rawFinish)
 		if incompleteReason == "" {
+			if opts.singleToolCall() && responsesCallCount(gemini) > 1 {
+				err := parallelResponseError(ctx)
+				setResponsesFailure(resp, err.Status, err.Message)
+				return resp
+			}
 			status = "completed"
 		}
 		var reasoningTexts, messageTexts []string
@@ -772,13 +842,8 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 		flushReasoning(status)
 		flushMessage(status)
 	}
-	usage := responsesUsageFromGemini(pickMap(gemini, "usageMetadata"))
-	resp := map[string]any{
-		"id": "resp_" + randomHex(24), "object": "response", "created_at": time.Now().Unix(),
-		"status": status, "model": requestedModel, "output": output,
-		"parallel_tool_calls": true, "usage": usage,
-	}
-	applyResponsesBaseFields(resp, opts)
+	resp["status"] = status
+	resp["output"] = output
 	if status == "incomplete" && incompleteReason != "" {
 		resp["incomplete_details"] = map[string]any{"reason": incompleteReason}
 	}
@@ -821,8 +886,6 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 		if trace != nil {
 			defer trace.EmitInboundLog()
 		}
-		id := "resp_" + randomHex(24)
-		createdAt := time.Now().Unix()
 		seq := 0
 		emit := func(event string, data map[string]any) bool {
 			data["type"] = event
@@ -830,19 +893,13 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			seq++
 			return emitStreamEvent(ctx, out, StreamEvent{Event: event, Data: data})
 		}
-		base := map[string]any{
-			"id": id, "object": "response", "created_at": createdAt,
-			"status": "in_progress", "model": requestedModel, "output": []any{},
-			"parallel_tool_calls": true,
-		}
-		applyResponsesBaseFields(base, opts)
+		base := responsesBase(requestedModel, opts)
 		emittedItems := []any{}
 		var usage map[string]any
-		fail := func(code, message string) {
+		fail := func(status int, message string) {
 			failed := maps.Clone(base)
-			failed["status"] = "failed"
+			setResponsesFailure(failed, status, message)
 			failed["output"] = emittedItems
-			failed["error"] = map[string]any{"code": code, "message": message}
 			if usage != nil {
 				failed["usage"] = usage
 			}
@@ -851,11 +908,11 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 		mem := requestmemory.FromContext(ctx)
 		reserveOutput := func(size int) bool {
 			if err := mem.AddBufferedOutput(size); err != nil {
-				message := domain.MemoryLimitError().Message
+				failure := domain.MemoryLimitError()
 				if tracker := requestctx.GetTracker(ctx); tracker != nil {
-					tracker.SetError(message)
+					tracker.SetError(failure.Message)
 				}
-				fail("server_error", message)
+				fail(failure.Status, failure.Message)
 				return false
 			}
 			return true
@@ -993,16 +1050,16 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 
 		finish := ""
 		for frame := range confirmedCompatStreamFrames(ctx, frames) {
+			if um := pickMap(frame, "usageMetadata"); um != nil {
+				usage = responsesUsageFromGemini(um)
+			}
 			if errMap := pickMap(frame, "error"); errMap != nil {
 				if frame[streamInterrupted] != true && (!closeReasoning("incomplete") || !closeMessage("incomplete")) {
 					return
 				}
 				code, _ := asInt(errMap["code"])
-				fail(responsesErrorCode(code), pickString(errMap, "message"))
+				fail(code, pickString(errMap, "message"))
 				return
-			}
-			if um := pickMap(frame, "usageMetadata"); um != nil {
-				usage = responsesUsageFromGemini(um)
 			}
 			candidates, _ := frame["candidates"].([]any)
 			for _, c := range candidates {

@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
 import { useRoute } from 'vue-router'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import LogRow from '@/components/logs/LogRow.vue'
@@ -57,12 +57,15 @@ const connState = ref<'idle' | 'connecting' | 'open' | 'retrying'>('idle')
 
 const MAX_LOCAL_ENTRIES = 1000
 const SNAPSHOT_LIMIT = 500
+const SNAPSHOT_WAIT_MS = 15000
 
 const logContainer = ref<HTMLElement | null>(null)
 const authStore = useAuthStore()
 const toast = useToastStore()
 let es: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
+type RefreshResult = boolean | typeof refreshSuperseded
+let finishRefresh: ((result: RefreshResult) => void) | undefined
 
 const levelOptions = [
   { value: 'DEBUG', label: 'DEBUG+' },
@@ -228,6 +231,7 @@ function queueLogEntry(entry: LiveEntry) {
 }
 
 function closeStream() {
+  finishRefresh?.(refreshSuperseded)
   // 先冲刷缓冲余量：重连 snapshot 会整体替换 entries，未提交的旧流日志
   // 必须先落地，否则会在 snapshot 之后被追加造成乱序。
   flushPendingEntries()
@@ -296,7 +300,8 @@ async function openStream(seq: number) {
   source.addEventListener('snapshot', (ev) => {
     if (!isCurrent(seq)) return
     const data = parseEventData<{ logs?: LiveEntry[]; ring_seq?: number }>(ev)
-    const logs = Array.isArray(data?.logs) ? data.logs.slice(-MAX_LOCAL_ENTRIES) : []
+    if (!Array.isArray(data?.logs)) return
+    const logs = data.logs.slice(-MAX_LOCAL_ENTRIES)
     // A clear empties the entire ring under the snapshot lock: none of these
     // rows can straddle it. One position is sufficient for the whole snapshot.
     const mark = { ring_id: ring, ring_seq: data?.ring_seq }
@@ -306,6 +311,8 @@ async function openStream(seq: number) {
     } else {
       entries.value = []
     }
+    loadError.value = ''
+    finishRefresh?.(true)
     if (autoScroll.value && order.value === 'asc') scrollToEnd()
   })
   source.addEventListener('log', (ev) => {
@@ -331,6 +338,10 @@ async function openStream(seq: number) {
   })
   source.onerror = () => {
     if (!isCurrent(seq)) return
+    if (finishRefresh) {
+      loadError.value = '获取初始日志快照时连接中断'
+      finishRefresh(false)
+    }
     const closed = source.readyState === EventSource.CLOSED
     if (closed || authRequired) {
       // Authenticated streams need a fresh one-use ticket instead of native retry.
@@ -425,9 +436,33 @@ watch(searchInput, (_, __, onCleanup) => {
   onCleanup(() => clearTimeout(timer))
 })
 
-usePageRefresh(async () => {
-  if (!historical.value) await connectStream()
-  return historical.value || !loadError.value
+usePageRefresh(() => {
+  if (historical.value) return // The archive panel owns refresh feedback.
+  if (!live.value || document.hidden) return refreshSuperseded
+  const attempt = connectStream()
+  if (!attempt) return refreshSuperseded
+  // Opening a socket is not a refresh. Wait for this connection's snapshot
+  // without blocking native recovery or allowing a superseded stream to report.
+  return new Promise<RefreshResult>(resolve => {
+    const finish = (result: RefreshResult) => {
+      if (finishRefresh !== finish) return
+      finishRefresh = undefined
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      loadError.value = '等待初始日志快照超时'
+      finish(false)
+    }, SNAPSHOT_WAIT_MS)
+    finishRefresh = finish
+    void attempt.then(() => {
+      if (loadError.value) finish(false)
+    }, err => {
+      if (finishRefresh !== finish) return
+      loadError.value = errorMessage(err, '日志流连接失败')
+      finish(false)
+    })
+  })
 })
 
 </script>

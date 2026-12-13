@@ -105,18 +105,26 @@ func TestPythonPortReadinessUsesConsoleGate(t *testing.T) {
 }
 
 func TestPythonPortHistoryStreamCoercionFollowsGeneration(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	h := s.Handler()
 	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
-		r := httptest.NewRequest(http.MethodPost, path, nil)
 		for _, tc := range []struct {
 			raw    string
 			stream bool
 		}{
 			{`true`, true}, {`"on"`, true}, {`1.0`, true}, {`"Y"`, true},
 			{`"off"`, false}, {`0.0`, false}, {`"invalid"`, false}, {`null`, false},
+			// The adapters look up case-sensitive JSON keys, not Go struct fields.
+			{`true,"STREAM":false,"MODEL":"other"`, true},
 		} {
-			model, stream := requestHistoryMetadata(r, []byte(`{"model":"models/fixture","stream":`+tc.raw+`}`))
-			if model != "fixture" || stream != tc.stream {
-				t.Errorf("%s stream %s: got %s/%t, want fixture/%t", path, tc.raw, model, stream, tc.stream)
+			// Missing input rejects the request locally after parsing the envelope.
+			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"models/fixture","stream":`+tc.raw+`}`))
+			r.Header.Set("Authorization", "Bearer sk-test-key")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			rec, ok := s.History.Get(w.Header().Get("X-Request-ID"))
+			if w.Code != 400 || !ok || rec.Model != "fixture" || rec.RequestedModel != "fixture" || rec.IsStream != tc.stream {
+				t.Errorf("%s stream %s: HTTP %d got %q / %q stream=%t, want fixture/%t", path, tc.raw, w.Code, rec.Model, rec.RequestedModel, rec.IsStream, tc.stream)
 			}
 		}
 	}

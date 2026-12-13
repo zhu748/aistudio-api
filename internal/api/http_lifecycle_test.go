@@ -30,33 +30,95 @@ func TestPartialUploadDeadline(t *testing.T) {
 		{"PUT", "/config/keepalive", 20, 400},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.path, tc.status), func(t *testing.T) {
-			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			_, err = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture\r\nContent-Length: %d\r\n\r\n{", tc.method, tc.path, tc.size)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-				t.Fatal(err)
-			}
-			if resp.StatusCode != tc.status {
-				t.Fatalf("want %d, got %s", tc.status, resp.Status)
-			}
+			checkPartialUpload(t, srv, tc.method+" "+tc.path, fmt.Sprintf("Content-Length: %d\r\n\r\n{", tc.size), tc.status)
 		})
 	}
 	if s.Memory.Used() != 0 {
 		t.Fatal("in-flight memory retained after upload timeout")
+	}
+}
+
+// A final reply must not wait for data the handler won't use, even if the
+// operator disabled the total timeout. Cover implicit, buffered and flushed replies.
+func TestEarlyReplyStopsUnreadUpload(t *testing.T) {
+	s, _ := newTestServer(t, "fixture")
+	s.Settings.MaxRequestBytes = 1024
+	mux := http.NewServeMux()
+	mux.Handle("/", s.Handler())
+	mux.Handle("/flush", s.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.(http.Flusher).Flush()
+	})))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	const partial = "Content-Length: 2048\r\n\r\n{"
+	checkPartialUpload(t, srv, "POST /v1/chat/completions", partial, 413)
+	checkPartialUpload(t, srv, "OPTIONS /v1/messages", "Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n", 204)
+	checkPartialUpload(t, srv, "GET /flush", partial, 400)
+	checkPartialUpload(t, srv, "HEAD /", partial, 200)
+}
+
+// A complete body larger than net/http's input buffer still needs a socket
+// read when the server replies early. Preserve HTTP/1 connection reuse.
+func TestEarlyReplyAllowsCompleteUploadReuse(t *testing.T) {
+	s, _ := newTestServer(t, "fixture")
+	s.Settings.MaxRequestBytes = 1024
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rd := bufio.NewReader(conn)
+	request := func(raw string, want int) {
+		t.Helper()
+		if _, err := io.WriteString(conn, raw); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(rd, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want || resp.Close {
+			t.Fatalf("got %s, close=%v; want reusable %d", resp.Status, resp.Close, want)
+		}
+	}
+	request("POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture\r\nContent-Length: 16384\r\n\r\n"+strings.Repeat("x", 16384), 413)
+	request("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", 200)
+}
+
+func checkPartialUpload(t *testing.T, srv *httptest.Server, route, partial string, status int) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture\r\n%s", route, partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: strings.Fields(route)[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != status {
+		t.Fatalf("want %d, got %s", status, resp.Status)
 	}
 }
 
