@@ -23,26 +23,21 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.Stats != nil {
 		report = s.Stats.Report()
 	}
-	rotStats := map[string]map[string]any{}
-	mode := "sticky"
-	if s.Rotator != nil {
-		rotStats = s.Rotator.AllStats()
-		mode = s.Rotator.Strategy()
-	}
 	var allAccounts []accounts.Meta
 	if s.Store != nil {
 		allAccounts = s.Store.List()
 	}
-	report["accounts"] = statsRows(allAccounts, rotStats, "", false)
+	rotation := s.Rotator.ReportAccounts(allAccounts)
+	report["accounts"] = statsRows(allAccounts, rotation, "", false)
 	models, _ := report["models"].(map[string]any)
 	for name, value := range models {
 		if model, ok := value.(map[string]any); ok {
-			model["account_breakdown"] = statsRows(allAccounts, rotStats, strings.TrimPrefix(name, "models/"), true)
+			model["account_breakdown"] = statsRows(allAccounts, rotation, strings.TrimPrefix(name, "models/"), true)
 		}
 	}
 	report["enabled"] = true
-	report["mode"] = mode
-	report["rotation"] = rotStats
+	report["mode"] = rotation.Strategy
+	report["rotation"] = rotation.Accounts
 	report["upstream_keepalive"] = transport.H2PingStatus()
 	s.writeJSON(w, 200, report)
 }
@@ -69,32 +64,24 @@ type statsRow struct {
 	VerificationRequired bool    `json:"verification_required"`
 }
 
-func statsRows(all []accounts.Meta, rotation map[string]map[string]any, model string, perModel bool) []statsRow {
+func statsRows(all []accounts.Meta, rotation *rotator.AccountReport, model string, perModel bool) []statsRow {
 	rows := make([]statsRow, len(all))
-	// A displayed limit is shared by all accounts of a tier in this view.
-	// Do not retain it across models or requests (configuration is live).
-	limits := make(map[string]int)
 	for i, m := range all {
-		quota, ok := limits[m.Tier]
-		if !ok {
-			quota = rotator.ResolveTierQuota(m.Tier, model)
-			limits[m.Tier] = quota
-		}
+		quota := rotation.Quota(m.Tier, model)
 		row := statsRow{
 			AccountID: m.ID, Name: m.Name, AuthUser: m.AuthUser, Email: m.Email, Tier: m.Tier, Group: m.Group,
 			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired, Quota: quota,
 		}
-		status := rotation[m.ID]
+		status := rotation.Accounts[m.ID]
 		expired, _ := status["session_expired"].(bool)
 		if perModel {
-			models, _ := status["today_models"].(map[string]any)
-			daily, _ := models[model].(map[string]any)
-			row.Requests = intFromAny(daily["requests"])
-			row.Success = intFromAny(daily["success"])
-			row.RateLimited = intFromAny(daily["rate_limited"])
-			row.Tokens = intFromAny(daily["total_tokens"])
-			row.Reasoning = intFromAny(daily["reasoning_tokens"])
-			row.Cooldown = intFromAny(daily["cooldown_remaining"])
+			daily := rotation.DailyUsage(m.ID, model)
+			row.Requests = daily.Requests
+			row.Success = daily.Success
+			row.RateLimited = daily.RateLimited
+			row.Tokens = daily.TotalTokens
+			row.Reasoning = daily.ReasoningTokens
+			row.Cooldown = daily.Cooldown
 		} else {
 			row.Requests = intFromAny(status["today_total_requests"])
 			row.Success = intFromAny(status["today_total_success"])
@@ -186,13 +173,13 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 503, map[string]any{"enabled": false, "message": "调度器未初始化"})
 		return
 	}
-	mode := s.Rotator.Strategy()
 	if path == "" {
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": mode, "accounts": s.Rotator.AllStats(), "upstream_keepalive": transport.H2PingStatus()})
+		report := s.Rotator.ReportAccounts(nil)
+		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": report.Strategy, "accounts": report.Accounts, "upstream_keepalive": transport.H2PingStatus()})
 		return
 	}
 	switch path {
@@ -201,7 +188,7 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": mode, "accounts": s.Rotator.HealthSummary(), "upstream_keepalive": transport.H2PingStatus()})
+		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": s.Rotator.Strategy(), "accounts": s.Rotator.HealthSummary(), "upstream_keepalive": transport.H2PingStatus()})
 	case "clear-cooldown":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})

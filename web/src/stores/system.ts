@@ -167,6 +167,19 @@ export const useSystemStore = defineStore('system', () => {
     }
   }
 
+  // The list succeeded but the rotation read failed. Keep the last runtime
+  // state, not its stale copies of the enabled and verification flags.
+  function useListedAccountFlags() {
+    if (rotationError.value === null) return
+    rotationHealth.value = Object.fromEntries(Object.entries(rotationHealth.value).map(([id, status]) => [
+      id, {
+        availability: status?.availability,
+        is_available: status?.is_available,
+        session_expired: status?.session_expired,
+      },
+    ]))
+  }
+
   function resetSessionSnapshots() {
     pendingStats?.controller.abort()
     pendingStats = undefined
@@ -249,6 +262,7 @@ export const useSystemStore = defineStore('system', () => {
     fetchStats,
     fetchRotation,
     resetSessionSnapshots,
+    useListedAccountFlags,
     fetchRotationSummary,
     clearCooldown,
     forceNextAccount,

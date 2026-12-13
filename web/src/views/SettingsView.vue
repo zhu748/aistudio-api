@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onScopeDispose, ref } from 'vue'
+import { onMounted, onScopeDispose, ref, watch } from 'vue'
+import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig } from '@/types/system.ts'
@@ -119,6 +120,8 @@ onMounted(() => {
   void loadConfig()
 })
 usePageRefresh(loadConfig)
+const keyWrites = useApiKeyWrites()
+watch(() => keyWrites.revision, loadConfig)
 </script>
 
 <template>
@@ -230,7 +233,6 @@ usePageRefresh(loadConfig)
               v-else-if="tab.key === 'apikeys'"
               :visible="activeTab === 'apikeys'"
               :web-password-set="config?.web_password_set"
-              @saved="loadConfig"
             />
             <OnlineUpdate v-else-if="tab.key === 'updates' && activeTab === 'updates'" />
             <VisualConfigEditor

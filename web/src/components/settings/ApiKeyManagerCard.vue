@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, onMounted, onScopeDispose, watch } from 'vue'
+import { computed, ref, onMounted, onScopeDispose, watch } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { systemApi } from '@/api/system.ts'
+import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import type { ApiKeyItem } from '@/types'
@@ -26,7 +27,6 @@ import {
 import { errorMessage } from '@/utils/errors.ts'
 
 const props = defineProps<{ visible: boolean; webPasswordSet?: boolean }>()
-const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 const { confirm } = useConfirm()
 
@@ -43,7 +43,6 @@ const { copy, copied } = useClipboard()
 
 // Create Key Modal
 const createModalOpen = ref(false)
-const creating = ref(false)
 const newKeyName = ref('')
 const customKeyValue = ref('')
 
@@ -51,6 +50,12 @@ const customKeyValue = ref('')
 const editModalOpen = ref(false)
 const editingKey = ref<ApiKeyItem | null>(null)
 const editKeyNameInput = ref('')
+
+const writes = useApiKeyWrites()
+const saving = computed(() => writes.pending === owner)
+const draft = useLatest()
+watch([createModalOpen, newKeyName, customKeyValue, editModalOpen, editingKey, editKeyNameInput],
+  draft.invalidate, { flush: 'sync' })
 
 async function loadApiKeys() {
   if (!current()) return refreshSuperseded
@@ -76,9 +81,11 @@ async function loadApiKeys() {
 
 onMounted(() => { void loadApiKeys() })
 usePageRefresh(() => props.visible ? loadApiKeys() : undefined)
-watch(() => props.visible, visible => {
-  if (!visible) visibleKeys.value.clear()
-  else void loadApiKeys() // YAML on another tab can also change the key list.
+watch([() => props.visible, () => writes.revision], ([visible]) => {
+  if (!visible) {
+    reads.invalidate()
+    visibleKeys.value.clear()
+  } else void loadApiKeys() // Returning from another tab can also pick up YAML changes.
 })
 
 function keyOf(item: ApiKeyItem): string {
@@ -116,25 +123,40 @@ function openCreateModal() {
   createModalOpen.value = true
 }
 
-async function handleCreateKey() {
-  creating.value = true
+async function save<T>(send: () => Promise<T>, success: (result: T, unchanged: boolean) => void, failure: string) {
+  if (!current() || saving.value) return
+  const unchanged = draft.begin()
+  writes.pending = owner
   try {
-    const created = await systemApi.createApiKey({
+    const result = await send()
+    if (owner !== getTokenGeneration()) return
+    // 由当前挂载的页面对账；仅发起者可提示成功或关闭原草稿。
+    writes.revision++
+    if (active) success(result, unchanged())
+  } catch (err: unknown) {
+    if (current()) toast.error(errorMessage(err, failure))
+  } finally {
+    if (writes.pending === owner) writes.pending = null
+  }
+}
+
+function handleCreateKey() {
+  if (!createModalOpen.value) return
+  return save(
+    () => systemApi.createApiKey({
       name: newKeyName.value.trim() || 'API Key',
       key: customKeyValue.value.trim() || undefined,
-    })
-    if (!current()) return
-    emit('saved')
-    toast.success(`成功创建 API Key: ${created.name}`)
-    createModalOpen.value = false
-    await loadApiKeys()
-  } catch (err: unknown) {
-    if (!current()) return
-    const msg = errorMessage(err, '创建 API Key 失败')
-    toast.error(msg)
-  } finally {
-    creating.value = false
-  }
+    }),
+    (created, unchanged) => {
+      toast.success(`成功创建 API Key: ${created.name}`)
+      if (unchanged) {
+        createModalOpen.value = false
+        newKeyName.value = ''
+        customKeyValue.value = ''
+      }
+    },
+    '创建 API Key 失败',
+  )
 }
 
 function openEditModal(item: ApiKeyItem) {
@@ -147,23 +169,18 @@ function openEditModal(item: ApiKeyItem) {
   editModalOpen.value = true
 }
 
-async function handleSaveEditName() {
-  if (!editingKey.value) return
+function handleSaveEditName() {
+  const item = editingKey.value
   const name = editKeyNameInput.value.trim()
-  if (!name) return
-
-  try {
-    await systemApi.updateApiKeyName(keyOf(editingKey.value), { name })
-    if (!current()) return
-    emit('saved')
-    toast.success('API Key 备注名已更新')
-    editModalOpen.value = false
-    await loadApiKeys()
-  } catch (err: unknown) {
-    if (!current()) return
-    const msg = errorMessage(err, '更新备注失败')
-    toast.error(msg)
-  }
+  if (!editModalOpen.value || !item || !name) return
+  return save(
+    () => systemApi.updateApiKeyName(keyOf(item), { name }),
+    (_, unchanged) => {
+      toast.success('API Key 备注名已更新')
+      if (unchanged) editModalOpen.value = false
+    },
+    '更新备注失败',
+  )
 }
 
 async function handleDeleteKey(item: ApiKeyItem) {
@@ -177,19 +194,11 @@ async function handleDeleteKey(item: ApiKeyItem) {
     confirmText: '确认删除',
     variant: 'danger',
   })
-  if (ok && current()) {
-    try {
-      await systemApi.deleteApiKey(keyOf(item))
-      if (!current()) return
-      emit('saved')
-      toast.success('API Key 已删除')
-      await loadApiKeys()
-    } catch (err: unknown) {
-      if (!current()) return
-      const msg = errorMessage(err, '删除失败')
-      toast.error(msg)
-    }
-  }
+  if (ok) await save(
+    () => systemApi.deleteApiKey(keyOf(item)),
+    () => toast.success('API Key 已删除'),
+    '删除失败',
+  )
 }
 </script>
 
@@ -357,6 +366,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
                 type="button"
                 class="text-slate-400 hover:text-rose-600 p-1 rounded-md hover:bg-rose-50 transition-colors cursor-pointer"
                 title="删除 API Key"
+                :disabled="saving || loading"
                 @click="handleDeleteKey(item)"
               >
                 <Trash2 class="w-3.5 h-3.5" />
@@ -388,6 +398,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
             type="text"
             placeholder="例如: claude-code、cursor-ide、prod-app"
             class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            @compositionstart="draft.invalidate"
           >
         </div>
 
@@ -400,6 +411,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
             type="text"
             placeholder="sk-..."
             class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            @compositionstart="draft.invalidate"
           >
         </div>
       </div>
@@ -408,15 +420,14 @@ async function handleDeleteKey(item: ApiKeyItem) {
         <Button
           variant="ghost"
           size="sm"
-          :disabled="creating"
           @click="createModalOpen = false"
         >
-          取消
+          {{ saving ? '关闭' : '取消' }}
         </Button>
         <Button
           variant="primary"
           size="sm"
-          :loading="creating"
+          :loading="saving"
           @click="handleCreateKey"
         >
           <ShieldCheck class="w-3.5 h-3.5" />
@@ -440,6 +451,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
             v-model="editKeyNameInput"
             type="text"
             class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
+            @compositionstart="draft.invalidate"
           >
         </div>
       </div>
@@ -450,12 +462,13 @@ async function handleDeleteKey(item: ApiKeyItem) {
           size="sm"
           @click="editModalOpen = false"
         >
-          取消
+          {{ saving ? '关闭' : '取消' }}
         </Button>
         <Button
           variant="primary"
           size="sm"
           :disabled="!editKeyNameInput.trim()"
+          :loading="saving"
           @click="handleSaveEditName"
         >
           保存修改

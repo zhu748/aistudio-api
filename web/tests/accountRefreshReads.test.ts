@@ -28,6 +28,7 @@ plugin({ name: 'account-refresh-tests', setup(build) {
 const { default: Dashboard } = await import('account-refresh:views/DashboardView')
 const { default: Accounts } = await import('account-refresh:views/AccountsView')
 const { default: Table } = await import('account-refresh:components/accounts/AccountTable')
+const { default: Row } = await import('account-refresh:components/accounts/AccountRow')
 const renderer = createRenderer<object, object>({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
   insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {},
@@ -36,7 +37,7 @@ const renderer = createRenderer<object, object>({
 const account = (id: string) => ({ id, name: id, email: null, created_at: '', auth_user: '0', enabled: true })
 const rotation = { enabled: true, mode: '', accounts: {} }
 
-async function mount(view: typeof Table, props = { accounts: [account('A'), account('B')], activeId: 'A' }) {
+async function mount(view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' }) {
   let vm!: ReturnType<typeof view.setup>
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/accounts', component: {} }] })
   await router.push('/accounts')
@@ -166,7 +167,7 @@ function poolFixture() {
     gates.set(path, gate)
     return gate
   }
-  return { calls, directory, pool, hold, fail, preset }
+  return { calls, directory, pool, hold, fail, preset, data }
 }
 
 test('account page refresh includes both directories, waits for them, and reports partial failure without clearing data', async () => {
@@ -349,5 +350,99 @@ test('failed pool checks and writes do not extend older snapshot timing', async 
     await vm.handleForceNext()
     expect(store.initialPoolDelay('full', 8000)).toBe(0)
     expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
+  } finally { stop() }
+})
+
+test('a warm account revisit combines current dashboard health and metadata with retained quota details', async () => {
+  const { calls, data, fail } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const store = vm.accountsStore
+    const listed = { ...account('B'), group: 'first', tier: 'Free', last_used: null }
+    const details = { ...listed, last_used: '2026-12-01', availability: 'ready', model_requests: { test: 17 } }
+    data['/api/accounts'] = [listed]
+    data['/rotation'] = { ...rotation, accounts: { B: details } }
+    expect(await store.fetchAll('join')).toBe(true)
+    const original = store.accountRows[0]
+    const changed = { ...listed, enabled: false, group: 'second', tier: 'Pro', email: 'changed@example.test' }
+    data['/api/accounts'] = [changed]
+    data['/rotation/summary'] = { ...rotation, accounts: { B: { enabled: false, availability: 'disabled' } } }
+    expect(await store.fetchDashboard('join')).toBe(true)
+    expect(store.initialPoolDelay('full', 8000)).toBeGreaterThan(0)
+    expect(calls).toHaveLength(6)
+    expect(store.poolHealth.disabled).toBe(1)
+    expect(vm.enabledCount.value).toBe(0)
+    const row = store.accountRows[0]
+    expect(row).toMatchObject({ ...changed, availability: 'disabled', last_used: details.last_used })
+    expect(row.model_requests).toBe(original.model_requests)
+    expect(await store.fetchDashboard('join')).toBe(true)
+    expect(store.accountRows[0]).toBe(row)
+    fail.add('/rotation')
+    expect(await store.fetchAll('join')).toBe(false)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.accountRows[0]).toBe(row)
+    fail.clear()
+    fail.add('/api/accounts')
+    data['/rotation'] = { ...rotation, accounts: { B: { ...listed, model_requests: { test: 20 } } } }
+    expect(await store.fetchAll('join')).toBe(false)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(vm.enabledCount.value).toBe(1)
+    expect(store.accountRows[0].enabled).toBe(true)
+    expect(store.accountRows[0].group).toBe('second')
+    fail.clear()
+    data['/rotation'] = { ...rotation, accounts: { B: { ...changed, model_requests: { test: 20 } } } }
+    expect(await store.fetchAll('join')).toBe(true)
+    expect(store.accountRows[0].model_requests).toEqual({ test: 20 })
+    expect(store.accountRows[0].availability).toBeUndefined()
+  } finally { stop() }
+})
+
+test.each(['/rotation', '/rotation/summary'])('a failed %s cannot undo newer list flags or erase runtime detail', async path => {
+  const { fail, data } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const store = vm.accountsStore
+    const full = { enabled: true, verification_required: false, session_expired: true, model_requests: { test: 1 } }
+    data['/rotation'] = { ...rotation, accounts: { B: full } }
+    expect(await store.fetchAll('join')).toBe(true)
+    fail.add(path)
+    data['/api/accounts'] = [{ ...account('B'), enabled: false, verification_required: true }]
+    const read = path === '/rotation' ? store.fetchAll : store.fetchDashboard
+    expect(await read('join')).toBe(false)
+    expect(vm.systemStore.rotationError).not.toBeNull()
+    expect(store.accountRows[0]).toMatchObject({ ...full, enabled: false, verification_required: true })
+    expect(store.poolHealth.verification).toBe(1)
+    expect(vm.enabledCount.value).toBe(0)
+    expect(vm.systemStore.rotation.accounts.B).toEqual(full)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
+    fail.clear()
+    data['/api/accounts'] = [account('B')]
+    data['/rotation/summary'] = { ...rotation, accounts: { B: full } }
+    expect(await read('join')).toBe(true)
+    expect(vm.systemStore.rotationError).toBeNull()
+    expect(vm.enabledCount.value).toBe(1)
+    expect(store.poolHealth.expired).toBe(1)
+  } finally { stop() }
+})
+
+test.each([true, false])('a row showing enabled=%p sends the intended state instead of inverting unseen changes', async enabled => {
+  const { vm, stop } = await mount(Row, { account: { ...account('B'), enabled }, active: false })
+  const writes: unknown[] = [], reads: string[] = []
+  spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const path = String(url)
+    if (path === '/api/accounts/B/toggle') {
+      writes.push(JSON.parse(String(init?.body)))
+      return Response.json({ ...account('B'), enabled: !enabled })
+    }
+    reads.push(path)
+    if (path === '/api/accounts') return Response.json([account('B')])
+    if (path === '/api/accounts/active') return Response.json(account('B'))
+    return Response.json(rotation)
+  })
+  try {
+    await vm.handleToggleEnabled()
+    expect(writes).toEqual([{ enabled: !enabled }])
+    expect(reads).toEqual(['/api/accounts', '/api/accounts/active', '/rotation'])
   } finally { stop() }
 })

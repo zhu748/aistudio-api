@@ -145,6 +145,7 @@ test('the first complete snapshot can land after a newer summary, without revert
   expect(await reading).toBe(true)
   expect(pool.poolHealth.limited).toBe(1)
   expect(pool.sidebarReady).toBe(0)
+  expect(accountHealth(pool.accountRows[0])).toBe('limited')
   expect(pool.accountRows[0].model_requests).toEqual({ first: 2 })
 })
 
@@ -185,6 +186,7 @@ test('empty pool responses replace stale health; incomplete responses retain the
     getSummary.mockResolvedValueOnce(raw as unknown as RotationSummaryResponse)
     expect(await system.fetchRotationSummary()).toBe(true)
     expect(pool.poolHealth.ready).toBe(1)
+    expect(accountHealth(pool.accountRows[0])).toBe('ready')
     expect(pool.accountRows[0].model_requests).toEqual({ kept: 2 })
     getFull.mockResolvedValueOnce(raw as unknown as RotationStatusResponse)
     expect(await system.fetchRotation()).toBe(true)

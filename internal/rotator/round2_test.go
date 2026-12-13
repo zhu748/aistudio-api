@@ -1,6 +1,7 @@
 package rotator
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -76,19 +77,24 @@ tier_quotas:
 		t.Fatalf("expected model_drip_mode map[string]bool, got %T", st["model_drip_mode"])
 	}
 
-	todayModels, ok := st["today_models"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected today_models map, got %T", st["today_models"])
+	// Check the actual wire representation, not the Go container type.
+	data, err := json.Marshal(st["today_models"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var todayModels map[string]any
+	if err := json.Unmarshal(data, &todayModels); err != nil {
+		t.Fatal(err)
 	}
 	flashEntry, ok := todayModels["gemini-3.8-flash"].(map[string]any)
 	if !ok {
 		t.Fatalf("missing today_models[gemini-3.8-flash]: %#v", todayModels)
 	}
 	// ResolveTierQuota must match the more specific rule (20) deterministically over wildcard (50).
-	if flashEntry["configured_quota"] != 20 {
+	if flashEntry["configured_quota"] != float64(20) {
 		t.Fatalf("expected configured_quota=20 (deterministic exact match), got %v", flashEntry["configured_quota"])
 	}
-	if flashEntry["rate_limited"] != 1 {
+	if flashEntry["rate_limited"] != float64(1) {
 		t.Fatalf("expected today_models rate_limited=1, got %v", flashEntry["rate_limited"])
 	}
 	if _, ok := flashEntry["quota_used_percent"].(float64); !ok {

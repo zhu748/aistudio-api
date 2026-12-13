@@ -73,14 +73,14 @@ func TestSharedQuotaCooldownReportAndReset(t *testing.T) {
 	rot.SetQuotaSiblingsProvider(func(string) []string { return []string{"m", "n"} })
 	rot.RecordOutcome("a", "m", true, nil)
 	rot.RecordRateLimited("a", "n")
-	before := rot.AllStats()["a"]["today_models"].(map[string]any)["m"].(map[string]any)
-	if before["is_available"] != false || before["cooldown_remaining"].(int) <= 0 {
+	before := rot.AllStats()["a"]["today_models"].(map[string]rotator.ModelReport)["m"]
+	if before.Available || before.Cooldown <= 0 {
 		t.Errorf("missing shared cooldown: %v", before)
 	}
 	touched := rot.ClearCooldown("a", "m")
-	row := rot.AllStats()["a"]["today_models"].(map[string]any)["m"].(map[string]any)
-	if !rot.IsAccountAvailable("a", "m") {
-		t.Errorf("touched=%v available=%v remaining=%v", touched, row["is_available"], row["cooldown_remaining"])
+	row := rot.AllStats()["a"]["today_models"].(map[string]rotator.ModelReport)["m"]
+	if !rot.IsAccountAvailable("a", "m") || !row.Available || row.Cooldown != 0 {
+		t.Errorf("touched=%v available=%v remaining=%v", touched, row.Available, row.Cooldown)
 	}
 }
 

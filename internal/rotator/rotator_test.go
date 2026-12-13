@@ -59,7 +59,7 @@ func TestRotatorStaleDayResetsInAllStats(t *testing.T) {
 	rot.mu.Unlock()
 
 	all := rot.AllStats()
-	dm, _ := all["a1"]["today_models"].(map[string]any)
+	dm := all["a1"]["today_models"].(map[string]ModelReport)
 	if len(dm) != 0 {
 		t.Fatalf("expected stale today_models to reset, got %v", dm)
 	}

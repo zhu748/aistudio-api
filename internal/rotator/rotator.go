@@ -88,6 +88,7 @@ type Rotator struct {
 }
 
 // SetQuotaSiblingsProvider registers a lookup returning model IDs sharing an upstream quota bucket.
+// Reports may call this lookup concurrently with scheduler operations.
 func (r *Rotator) SetQuotaSiblingsProvider(fn func(string) []string) {
 	r.mu.Lock()
 	r.quotaSiblingsFn = fn
@@ -236,10 +237,14 @@ func (r *Rotator) Strategy() string {
 	r.refreshConfig()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if strings.TrimSpace(r.cfg.Strategy) == "" {
+	return strategyName(r.cfg.Strategy)
+}
+
+func strategyName(strategy string) string {
+	if strings.TrimSpace(strategy) == "" {
 		return "sticky"
 	}
-	return r.cfg.Strategy
+	return strategy
 }
 
 func (r *Rotator) load() {
@@ -290,23 +295,27 @@ func (r *Rotator) snapshotLocked() map[string]*Stats {
 		if s == nil {
 			continue
 		}
-		cp := *s
-		cp.LastUsed = cloneStringPtr(s.LastUsed)
-		cp.LastRateLimited = cloneStringPtr(s.LastRateLimited)
-		cp.LastAuthError = cloneStringPtr(s.LastAuthError)
-		cp.LastSessionExpired = cloneStringPtr(s.LastSessionExpired)
-		cp.DailyModels = make(map[string]*ModelDailyStats, len(s.DailyModels))
-		for mk, dm := range s.DailyModels {
-			if dm == nil {
-				continue
-			}
-			dmcp := *dm
-			dmcp.LastUsed = cloneStringPtr(dm.LastUsed)
-			cp.DailyModels[mk] = &dmcp
-		}
-		snap[id] = &cp
+		snap[id] = cloneStats(s)
 	}
 	return snap
+}
+
+func cloneStats(s *Stats) *Stats {
+	cp := *s
+	cp.LastUsed = cloneStringPtr(s.LastUsed)
+	cp.LastRateLimited = cloneStringPtr(s.LastRateLimited)
+	cp.LastAuthError = cloneStringPtr(s.LastAuthError)
+	cp.LastSessionExpired = cloneStringPtr(s.LastSessionExpired)
+	cp.DailyModels = make(map[string]*ModelDailyStats, len(s.DailyModels))
+	for mk, dm := range s.DailyModels {
+		if dm == nil {
+			continue
+		}
+		dmcp := *dm
+		dmcp.LastUsed = cloneStringPtr(dm.LastUsed)
+		cp.DailyModels[mk] = &dmcp
+	}
+	return &cp
 }
 
 func (r *Rotator) flushState() {
@@ -392,7 +401,10 @@ func normalizeModelKey(model string) string {
 }
 
 func (r *Rotator) resetIfStaleDayLocked(s *Stats) {
-	today := pacificDateKey(time.Now())
+	resetIfStaleDay(s, pacificDateKey(time.Now()))
+}
+
+func resetIfStaleDay(s *Stats, today string) {
 	if s.DailyDateLA != today {
 		s.DailyDateLA = today
 		s.DailyModels = map[string]*ModelDailyStats{}
@@ -499,12 +511,11 @@ func resolveTierQuota(raw map[string]any, tier, model string) int {
 	return 20
 }
 
-func (r *Rotator) quotaSiblingsLocked(model string) []string {
+func quotaSiblings(fn func(string) []string, model string) []string {
 	norm := normalizeModelKey(model)
 	if model == "" || norm == "general" {
 		return []string{norm}
 	}
-	fn := r.quotaSiblingsFn
 	if fn == nil {
 		return []string{norm}
 	}
@@ -533,7 +544,7 @@ func (r *Rotator) isAvailable(accountID, model string) bool {
 	}
 	r.resetIfStaleDayLocked(s)
 	now := float64(time.Now().Unix())
-	for _, key := range r.quotaSiblingsLocked(model) {
+	for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
 		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
 			return false
 		}
@@ -907,7 +918,7 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 	r.mu.Lock()
 	family := map[string]bool{}
 	if model != "" {
-		for _, key := range r.quotaSiblingsLocked(model) {
+		for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
 			family[key] = true
 		}
 	}
@@ -1042,18 +1053,133 @@ func (r *Rotator) HealthSummary() map[string]map[string]any {
 
 // AllStats returns the full scheduling report.
 func (r *Rotator) AllStats() map[string]map[string]any {
+	return r.ReportAccounts(nil).Accounts
+}
+
+// ModelReport is the stable /rotation and /stats today_models entry.
+// Keep the same JSON field order as the former sorted map.
+type ModelReport struct {
+	CachedTokens     int     `json:"cached_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	Quota            int     `json:"configured_quota"`
+	Cooldown         int     `json:"cooldown_remaining"`
+	CooldownUntil    float64 `json:"cooldown_until"`
+	DripMode         bool    `json:"drip_mode"`
+	Errors           int     `json:"errors"`
+	Available        bool    `json:"is_available"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	UsedPercent      float64 `json:"quota_used_percent"`
+	RateLimited      int     `json:"rate_limited"`
+	ReasoningTokens  int     `json:"reasoning_tokens"`
+	Requests         int     `json:"requests"`
+	SharedFrom       string  `json:"shared_cooldown_from"`
+	Success          int     `json:"success"`
+	TotalTokens      int     `json:"total_tokens"`
+}
+
+// AccountReport shares one config revision and one quota calculation per
+// tier/model pair across the scheduling report and its dashboard projections.
+// It belongs to the caller of ReportAccounts and is not shared across requests.
+type AccountReport struct {
+	Accounts map[string]map[string]any
+	Strategy string
+	rules    map[string]any
+	quotas   map[[2]string]int
+	nowUnix  float64
+	lookup   func(string) []string
+	groups   map[string][]string
+	snapshot map[string]*Stats
+}
+
+// Quota returns the displayed limit from this report's config revision.
+func (p *AccountReport) Quota(tier, model string) int {
+	if p.rules == nil {
+		return resolveTierQuota(nil, tier, model)
+	}
+	key := [2]string{tier, model}
+	quota, ok := p.quotas[key]
+	if !ok {
+		quota = resolveTierQuota(p.rules, tier, model)
+		if p.quotas == nil {
+			p.quotas = make(map[[2]string]int)
+		}
+		p.quotas[key] = quota
+	}
+	return quota
+}
+
+func (p *AccountReport) cooldown(s *Stats, model string, until float64) (int, float64, string) {
+	group, ok := p.groups[model]
+	if !ok {
+		group = quotaSiblings(p.lookup, model)
+		p.groups[model] = group
+	}
+	source := ""
+	for _, sib := range group {
+		if other := s.DailyModels[sib]; other != nil && other.CooldownUntil > until {
+			until, source = other.CooldownUntil, sib
+		}
+	}
+	rem := max(0, int(math.Ceil(until-p.nowUnix)))
+	if rem == 0 {
+		source = ""
+	}
+	return rem, until, source
+}
+
+// DailyUsage includes the shared cooldown even when only a sibling model was
+// used today. Never invent requests or add idle models to today_models.
+func (p *AccountReport) DailyUsage(accountID, model string) ModelReport {
+	status := p.Accounts[accountID]
+	rows, _ := status["today_models"].(map[string]ModelReport)
+	if row, ok := rows[model]; ok {
+		return row
+	}
+	var idle ModelReport
+	if maxCooldown, _ := status["cooldown_remaining"].(int); maxCooldown > 0 {
+		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[accountID], model, 0)
+	}
+	return idle
+}
+
+// ReportAccounts uses one account list for scheduling and its projections.
+// With nil metadata use the scheduler's store. A nil scheduler still supplies
+// the configured limits for the stats-only view.
+func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
+	if all == nil && r != nil {
+		all = r.store.List()
+	}
+	report := &AccountReport{Accounts: make(map[string]map[string]any, len(all)), Strategy: "sticky"}
+	if r == nil {
+		if len(all) > 0 {
+			report.rules, _ = config.Get()["tier_quotas"].(map[string]any)
+		}
+		return report
+	}
 	r.refreshConfig()
-	all := r.store.List()
+	report.groups = make(map[string][]string)
+	report.snapshot = make(map[string]*Stats, len(all))
+	// Capture counters and configuration together. Discovery, rule matching
+	// and building the response must not hold up recording new outcomes.
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	nowUnix := float64(time.Now().Unix())
-	out := map[string]map[string]any{}
+	report.Strategy = strategyName(r.cfg.Strategy)
+	report.rules = r.cfg.tierQuotas
+	report.lookup = r.quotaSiblingsFn
+	now := time.Now()
+	report.nowUnix = float64(now.Unix())
+	todayLA := pacificDateKey(now)
 	for _, m := range all {
 		s := r.ensure(m.ID)
-		r.resetIfStaleDayLocked(s)
-		today := map[string]any{}
+		resetIfStaleDay(s, todayLA)
+		report.snapshot[m.ID] = cloneStats(s)
+	}
+	r.mu.Unlock()
+
+	for _, m := range all {
+		s := report.snapshot[m.ID]
+		today := make(map[string]ModelReport, len(s.DailyModels))
 		modelCooldowns := map[string]int{}
-		modelRequests := map[string]int{}
+		modelRequests := make(map[string]int, len(s.DailyModels))
 		modelRateLimited := map[string]int{}
 		modelDripMode := map[string]bool{}
 		var todayRequests, todayTokens, todayReasoningTokens, todaySuccess, todayRateLimited int
@@ -1063,47 +1189,25 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 			if d == nil {
 				continue
 			}
-			quota := resolveTierQuota(r.cfg.tierQuotas, m.Tier, key)
+			quota := report.Quota(m.Tier, key)
 			quotaPct := 0.0
 			if quota > 0 {
 				quotaPct = math.Round((float64(d.Requests)/float64(quota)*100)*10) / 10
 			}
-			effectiveUntil := d.CooldownUntil
-			source := ""
-			for _, sib := range r.quotaSiblingsLocked(key) {
-				if other := s.DailyModels[sib]; other != nil && other.CooldownUntil > effectiveUntil {
-					effectiveUntil = other.CooldownUntil
-					source = sib
-				}
-			}
-			rem := max(0, int(math.Ceil(effectiveUntil-nowUnix)))
+			rem, effectiveUntil, source := report.cooldown(s, key, d.CooldownUntil)
 			if rem > 0 {
 				modelCooldowns[key] = rem
 				maxCooldown = max(maxCooldown, rem)
-			} else {
-				source = ""
 			}
 			rlCount := d.RateLimitedTotal
 			if rlCount == 0 && d.RateLimited > 0 {
 				rlCount = d.RateLimited
 			}
-			today[key] = map[string]any{
-				"requests":             d.Requests,
-				"success":              d.Success,
-				"rate_limited":         rlCount,
-				"errors":               d.Errors,
-				"prompt_tokens":        d.PromptTokens,
-				"completion_tokens":    d.CompletionTokens,
-				"reasoning_tokens":     d.ReasoningTokens,
-				"cached_tokens":        d.CachedTokens,
-				"total_tokens":         d.TotalTokens,
-				"configured_quota":     quota,
-				"quota_used_percent":   quotaPct,
-				"cooldown_remaining":   rem,
-				"cooldown_until":       effectiveUntil,
-				"shared_cooldown_from": source,
-				"drip_mode":            d.DripMode,
-				"is_available":         accountReady && rem == 0,
+			today[key] = ModelReport{
+				Requests: d.Requests, Success: d.Success, RateLimited: rlCount, Errors: d.Errors,
+				PromptTokens: d.PromptTokens, CompletionTokens: d.CompletionTokens, ReasoningTokens: d.ReasoningTokens,
+				CachedTokens: d.CachedTokens, TotalTokens: d.TotalTokens, Quota: quota, UsedPercent: quotaPct,
+				Cooldown: rem, CooldownUntil: effectiveUntil, SharedFrom: source, DripMode: d.DripMode, Available: accountReady && rem == 0,
 			}
 			modelRequests[key] = d.Requests
 			if rlCount > 0 {
@@ -1119,7 +1223,7 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 			todayReasoningTokens += d.ReasoningTokens
 		}
 		availability, isAvail := accountAvailability(m, s, len(modelCooldowns) > 0)
-		out[m.ID] = map[string]any{
+		report.Accounts[m.ID] = map[string]any{
 			"name": m.Name, "email": m.Email, "auth_user": m.AuthUser, "tier": m.Tier,
 			"enabled": m.Enabled, "verification_required": m.VerificationRequired,
 			"group": m.Group, "notes": m.Notes, "requests": s.TotalRequests,
@@ -1135,7 +1239,7 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 			"model_drip_mode": modelDripMode, "today_models": today,
 		}
 	}
-	return out
+	return report
 }
 
 func stringSliceQuota(v any) []string {

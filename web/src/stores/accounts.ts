@@ -13,7 +13,7 @@ import type {
 } from '@/types'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
-import { summarizeAccountPool, type AccountPoolSummary } from '@/utils/accountHealth.ts'
+import { applyAccountHealth, summarizeAccountPool, type AccountPoolSummary } from '@/utils/accountHealth.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
@@ -145,15 +145,15 @@ export const useAccountsStore = defineStore('accounts', () => {
 
   const accountRows = computed<AccountWithStats[]>((previous) => {
     const nextCache = new Map<string, AccountWithStats>()
+    const details = rotationAccounts.value
+    const health = systemStore.rotationHealth
     const rows = accounts.value.map((a) => {
-      const rot = rotationAccounts.value[a.id] || {}
-      // 比较对象是「合并后的 row」与 prev：原先拿账号响应（12 键）与
-      // 合并产物（约 29 键）比键数恒不等，缓存永不命中，8s 轮询每次
-      // 全量重建几百账号 × 配额网格的整棵组件树。
-      // 名称和备注的权威来源是账号列表；调度报告可能仍带上一次的副本。
-      const row = { ...a, ...rot } as AccountWithStats
-      if (Object.prototype.hasOwnProperty.call(a, 'name')) row.name = a.name
-      if (Object.prototype.hasOwnProperty.call(a, 'notes')) row.notes = a.notes
+      // 面板只更新列表和健康摘要。回访时仍复用完整报告中的配额和调度时间，
+      // 但其中的账号元数据、启停和冷却状态不能覆盖更新的列表和摘要。
+      const rot = details[a.id]
+      const row = { ...rot, ...a }
+      if (rot && Object.prototype.hasOwnProperty.call(rot, 'last_used')) row.last_used = rot.last_used
+      applyAccountHealth(row, a, health[a.id])
       const prev = rowCache.get(a.id)
       if (prev && sameRow(row as unknown as Record<string, unknown>, prev as unknown as Record<string, unknown>)) {
         nextCache.set(a.id, prev)
@@ -236,6 +236,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         for (const [key, receipt] of receipts) {
           if (receipt.version <= receiptsAtStart) receipts.delete(key)
         }
+        if (rotationRes.status !== 'fulfilled' || !rotationRes.value) systemStore.useListedAccountFlags()
         accounts.value = accsRes.value
         // 恢复后清零去重门：下次故障重新提示
         lastFetchError = ''
@@ -305,7 +306,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function toggleAccountEnabled(id: string, enabled?: boolean) {
+  async function toggleAccountEnabled(id: string, enabled: boolean) {
     return withAction(() => accountsApi.toggle(id, enabled), {
       success: (updated) => `账号已${updated.enabled ? '启用' : '停用'}`,
       failure: '切换状态失败',

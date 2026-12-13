@@ -97,7 +97,7 @@ const filteredAccounts = computed(() => {
 })
 
 const enabledCount = computed(() => {
-  return accountsStore.accounts.filter((a) => a.enabled !== false).length
+  return accountsStore.accountRows.filter((a) => a.enabled !== false).length
 })
 
 function handleEditName(acc: AccountWithStats) {
@@ -211,6 +211,13 @@ async function handleDeletePreset(presetId: string, name: string) {
           :enabled="enabledCount"
           :ready="accountsStore.poolHealth.ready"
         />
+        <p
+          v-if="systemStore.rotationError"
+          role="alert"
+          class="mt-3 text-xs text-amber-800 wrap-anywhere"
+        >
+          调度状态刷新失败，账号开关和配额可能已过期，请刷新后再操作。{{ systemStore.rotationError }}
+        </p>
       </div>
     </section>
 

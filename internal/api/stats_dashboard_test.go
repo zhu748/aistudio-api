@@ -6,10 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/application"
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/logging"
+	"aistudioapi/internal/rotator"
 )
 
 func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
@@ -65,6 +68,201 @@ func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(q)
+	}
+}
+
+// A config edit during rotation reporting must not change the limit shown by
+// the account breakdown of the same response.
+func TestStatsDashboardUsesOneQuotaGeneration(t *testing.T) {
+	srv, _ := newTestServer(t, "dashboard")
+	if err := srv.Store.Create(accounts.Meta{ID: "one", Tier: "Free", Enabled: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.Stats.Record("fixture", "success", nil, "")
+	srv.Rotator.RecordOutcome("one", "fixture", true, nil)
+	writeQuota := func(limit int) {
+		t.Helper()
+		if err := config.WriteYAML(fmt.Sprintf("tier_quotas: {overrides: {fixture: %d}}\n", limit)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeQuota(5)
+	srv.Rotator.SetQuotaSiblingsProvider(func(string) []string {
+		writeQuota(10)
+		return nil
+	})
+	for _, want := range []int{5, 10, 0} {
+		if want == 0 {
+			writeQuota(0)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/stats", nil)
+		req.Header.Set("Authorization", "Bearer dashboard")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		srv.Rotator.SetQuotaSiblingsProvider(nil)
+		type quota struct {
+			Limit int     `json:"configured_quota"`
+			Used  float64 `json:"quota_used_percent"`
+		}
+		var got struct {
+			Models map[string]struct {
+				Rows []quota `json:"account_breakdown"`
+			}
+			Rotation map[string]struct {
+				Rows map[string]quota `json:"today_models"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("dashboard: %d %v", w.Code, err)
+		}
+		rows := got.Models["fixture"].Rows
+		rotation := got.Rotation["one"].Rows["fixture"]
+		wantUsed := 0.0
+		if want > 0 {
+			wantUsed = 100 / float64(want)
+		}
+		if len(rows) != 1 || rows[0] != (quota{want, wantUsed}) || rotation != (quota{want, wantUsed}) {
+			t.Errorf("want quota %d and usage %.1f%%; account breakdown %#v and rotation %#v", want, wantUsed, rows, rotation)
+		}
+	}
+}
+
+// Simulate a slow discovery lookup while the account page is loading.
+// The response keeps its original counters; new records must not wait.
+func TestRotationReportDoesNotBlockUpdates(t *testing.T) {
+	srv, _ := newTestServer(t, "dashboard")
+	if err := srv.Store.Create(accounts.Meta{ID: "one", Enabled: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.Rotator.RecordOutcome("one", "fixture", true, nil)
+	started, release := make(chan struct{}), make(chan struct{})
+	srv.Rotator.SetQuotaSiblingsProvider(func(string) []string {
+		close(started)
+		<-release
+		return nil
+	})
+	req := httptest.NewRequest(http.MethodGet, "/rotation", nil)
+	req.Header.Set("Authorization", "Bearer dashboard")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); srv.Handler().ServeHTTP(w, req) }()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("lookup not called: %d", w.Code)
+	}
+	updated := make(chan struct{})
+	go func() { srv.Rotator.RecordOutcome("one", "fixture", true, nil); close(updated) }()
+	select {
+	case <-updated:
+	case <-time.After(time.Second):
+		t.Error("recording blocked by account report")
+	}
+	close(release)
+	<-done
+	<-updated
+	srv.Rotator.SetQuotaSiblingsProvider(nil)
+	var body struct {
+		Accounts map[string]struct{ Requests int }
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 ||
+		body.Accounts["one"].Requests != 1 || srv.Rotator.AllStats()["one"]["requests"] != 2 {
+		t.Fatalf("expected a stable report and an independent update: %d %+v %v", w.Code, body, err)
+	}
+}
+
+func TestStatsUnseenModelInSharedCooldown(t *testing.T) {
+	srv, _ := newTestServer(t, "dashboard")
+	if err := srv.Store.Create(accounts.Meta{ID: "one", Enabled: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.Rotator.SetQuotaSiblingsProvider(func(model string) []string {
+		if model == "a" || model == "b" {
+			return []string{"a", "b"}
+		}
+		return nil
+	})
+	srv.Rotator.RecordRateLimited("one", "a")
+	for _, model := range []string{"b", "c"} {
+		srv.Stats.Record(model, "success", nil, "STOP")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/stats", nil)
+	req.Header.Set("Authorization", "Bearer dashboard")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	var got struct {
+		Models map[string]struct {
+			Rows []statsRow `json:"account_breakdown"`
+		}
+		Rotation map[string]struct {
+			Today map[string]any `json:"today_models"`
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || len(got.Rotation["one"].Today) != 1 {
+		t.Fatalf("original daily records missing or inflated: %d %+v %v", w.Code, got, err)
+	}
+	for _, model := range []string{"b", "c"} {
+		rows := got.Models[model].Rows
+		available := srv.Rotator.IsAccountAvailable("one", model)
+		if len(rows) != 1 || rows[0].Available != available || (rows[0].Cooldown == 0) != available ||
+			rows[0].Requests != 0 || rows[0].RateLimited != 0 {
+			t.Errorf("model %s: expected availability=%v, got %+v", model, available, rows)
+		}
+	}
+}
+
+// Exercise the complete authenticated stats entry point; response bytes stay
+// in memory so network speed doesn't obscure backend CPU or allocations.
+func BenchmarkPopulatedAccountReports(b *testing.B) {
+	previousLevel := logging.Level()
+	logging.SetLevel("WARNING")
+	b.Cleanup(func() { logging.SetLevel(previousLevel) })
+	for _, size := range []struct{ accounts, models int }{{1, 1}, {40, 20}} {
+		b.Run(fmt.Sprintf("%dx%d", size.accounts, size.models), func(b *testing.B) {
+			b.Setenv("AISTUDIO_CONFIG_FILE", "../config/defaults.yaml")
+			b.Cleanup(config.Invalidate)
+			store, err := accounts.NewStore(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			stats := application.NewStats("", false, "UTC")
+			rot := rotator.New(store, "", false)
+			for i := range size.accounts {
+				m := accounts.Meta{ID: fmt.Sprintf("account-%02d", i), Tier: []string{"Free", "Pro"}[i%2], Enabled: true}
+				if err := store.Create(m, nil); err != nil {
+					b.Fatal(err)
+				}
+				for j := range size.models {
+					model := fmt.Sprintf("fixture-flash-image-%02d", j)
+					if i == 0 {
+						stats.Record(model, "success", nil, "STOP")
+					}
+					rot.RecordOutcome(m.ID, model, true, nil)
+				}
+			}
+			groups := make(map[string][]string)
+			for j := 0; j+1 < size.models; j += 2 {
+				a, c := fmt.Sprintf("fixture-flash-image-%02d", j), fmt.Sprintf("fixture-flash-image-%02d", j+1)
+				groups[a], groups[c] = []string{a, c}, []string{a, c}
+			}
+			rot.SetQuotaSiblingsProvider(func(model string) []string { return groups[model] })
+			srv := NewServer(&config.Settings{WebPassword: "dashboard"}, store, rot, nil, nil, nil, nil, nil, stats, nil)
+			handler := srv.Handler()
+			for _, path := range []string{"/rotation", "/stats"} {
+				b.Run(path[1:], func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						req := httptest.NewRequest(http.MethodGet, path, nil)
+						req.Header.Set("Authorization", "Bearer dashboard")
+						w := httptest.NewRecorder()
+						handler.ServeHTTP(w, req)
+						if w.Code != 200 || w.Body.Len() == 0 {
+							b.Fatalf("missing stats: %d", w.Code)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 
