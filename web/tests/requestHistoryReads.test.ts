@@ -4,7 +4,10 @@ import { createPinia } from 'pinia'
 import { createRenderer, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { routeLocationKey, routerKey } from 'vue-router'
-import type { Page, RequestSummary } from '../src/api/operations.ts'
+import { setToken } from '../src/api/client.ts'
+import { useToastStore } from '../src/stores/toast.ts'
+import { useConfirm } from '../src/composables/useConfirm.ts'
+import type { operationsApi, Page, RequestSummary } from '../src/api/operations.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 
 plugin({ name: 'request-history-fixture', setup(build) {
@@ -28,11 +31,11 @@ let stop: (() => void) | undefined
 afterEach(() => { stop?.(); stop = undefined; mock.restore() })
 
 function staged<T>() {
-  const calls: { signal?: AbortSignal; reply: (value: T) => void }[] = []
+  const calls: { signal?: AbortSignal; reply: (value: T) => void; fail: (error: Error) => void }[] = []
   return {
     calls,
     read: (signal?: AbortSignal) => new Promise<Response>((resolve, fail) => {
-      calls.push({ signal, reply: value => resolve(Response.json(value)) })
+      calls.push({ signal, fail, reply: value => resolve(Response.json(value)) })
       signal?.addEventListener('abort', () => fail(signal.reason), { once: true })
     }),
   }
@@ -42,15 +45,16 @@ const empty = { items: [], total: 0 }
 const page = (number: number, total: number) => ({ ...empty, total, page: number, page_size: 50 })
 const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
-function setup(query: Record<string, string> = {}) {
+function setup(query: Record<string, string> = {}, pinia = createPinia()) {
   const history = staged<Page<RequestSummary>>()
   const active = staged<{ items: RequestSummary[]; total: number }>()
-  const options = staged<typeof opts>()
+  const options = staged<Awaited<ReturnType<typeof operationsApi.options>>>()
+  const deletions = staged<{ removed: number }>()
   spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = new URL(String(input), 'http://localhost')
     const signal = init?.signal ?? undefined
     switch (url.pathname) {
-      case '/api/requests': return history.read(signal)
+      case '/api/requests': return init?.method === 'DELETE' ? deletions.read(signal) : history.read(signal)
       case '/api/requests/active': return active.read(signal)
       case '/api/requests/options': return options.read(signal)
       default: throw new Error(`unexpected fetch ${url}`)
@@ -62,12 +66,12 @@ function setup(query: Record<string, string> = {}) {
   const app = renderer.createApp({ setup() {
     state = View.setup({}, { expose() {} })
     return () => null
-  } }).use(createPinia())
+  } }).use(pinia)
   app.provide(routeLocationKey, route as never)
   app.provide(routerKey, router as never)
   app.mount({})
   stop = () => app.unmount()
-  return { history: history.calls, active: active.calls, options: options.calls, queries: () => route.query,
+  return { deletions: deletions.calls, history: history.calls, active: active.calls, options: options.calls, queries: () => route.query,
     state, navigate: async (query: typeof route.query) => { await router.replace({ query }); await nextTick() } }
 }
 
@@ -156,4 +160,59 @@ test('a page turn and automatic correction preserve the filter draft until filte
   expect(ui.state.filters.value).toMatchObject({ model: 'draft', search: 'unsubmitted' })
   await ui.navigate({ model: 'linked' })
   expect(ui.state.filters.value).toMatchObject({ model: 'linked', search: '' })
+})
+
+test('leaving an unconfirmed clear closes the dialog without sending DELETE', async () => {
+  const ui = setup()
+  const pending = ui.state.clear()
+  stop?.(); stop = undefined
+  useConfirm().handleConfirm()
+  await pending
+  expect(ui.deletions).toHaveLength(0)
+})
+
+test('a successful clear invalidates deleted rows and suggestions even after remount and a failed refresh', async () => {
+  const pinia = createPinia()
+  const previous = setup({}, pinia)
+  const clearing = previous.state.clear()
+  useConfirm().handleConfirm()
+  await flush()
+  stop?.(); stop = undefined
+  const ui = setup({}, pinia)
+  const account = { id: 'a', name: 'account' }
+  ui.history[0].reply(page(1, 5))
+  ui.options[0].reply({ ...opts, models: ['old'], keys: ['key'], accounts: [account] })
+  ui.active[0].reply(empty)
+  await flush()
+  expect(ui.state.total.value).toBe(5)
+  ui.state.filters.value.model = 'draft'
+  const oldRefresh = refreshCurrentPage()
+  previous.deletions[0].reply({ removed: 5 })
+  await clearing
+  expect(await oldRefresh).toBe(refreshSuperseded)
+  expect(ui.history[1].signal?.aborted).toBe(true)
+  expect(ui.options[1].signal?.aborted).toBe(true)
+  ui.history[2].fail(new Error('unavailable'))
+  ui.options[2].fail(new Error('unavailable'))
+  ui.active[1].reply(empty)
+  await flush()
+  expect(ui.state.error.value).toContain('unavailable')
+  expect(ui.state.displayed.value).toBeNull()
+  expect(ui.state.updatedAt.value).toBe('')
+  expect(ui.state.options.value).toEqual({ ...opts, accounts: [account] })
+  expect(ui.state.filters.value.model).toBe('draft')
+})
+
+test.each([true, false])('a previous session cannot announce a late clear result (success: %p)', async ok => {
+  const pinia = createPinia()
+  const ui = setup({}, pinia)
+  const pending = ui.state.clear()
+  useConfirm().handleConfirm()
+  await flush()
+  setToken('')
+  if (ok) ui.deletions[0].reply({ removed: 1 })
+  else ui.deletions[0].fail(new Error('not cleared'))
+  await pending
+  expect(useToastStore(pinia).toasts).toHaveLength(0)
+  expect(ui.history).toHaveLength(ok ? 2 : 1)
 })

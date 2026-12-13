@@ -1,6 +1,6 @@
 import { afterEach, expect, test, spyOn } from 'bun:test'
 import { plugin } from 'bun'
-import { createRenderer, h, markRaw, nextTick, reactive, toRaw } from 'vue'
+import { createRenderer, effectScope, h, markRaw, nextTick, reactive, toRaw } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 
@@ -130,6 +130,26 @@ test('replacement, cancel and confirm settle exactly the requested confirmation'
   dialog.handleConfirm()
   expect(await third).toBe(true)
   expect(dialog.isOpen.value).toBe(false)
+})
+
+test('only the originating view can lose its pending confirmation on disposal', async () => {
+  const first = effectScope(), second = effectScope()
+  const old = first.run(useConfirm)!, current = second.run(useConfirm)!
+  const dialog = useConfirm()
+  const replaced = old.confirm('first')
+  const accepted = current.confirm('second')
+  first.stop()
+  expect(await replaced).toBe(false)
+  expect(await old.confirm('late response')).toBe(false)
+  expect(dialog.options.value.message).toBe('second')
+  dialog.handleConfirm()
+  expect(await accepted).toBe(true)
+
+  const pending = current.confirm('delete')
+  second.stop()
+  expect(dialog.isOpen.value).toBe(false)
+  dialog.handleConfirm()
+  expect(await pending).toBe(false)
 })
 
 test('a nested confirmation stacks above its opener even if it mounted first', async () => {

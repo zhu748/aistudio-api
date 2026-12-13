@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,5 +86,35 @@ func BenchmarkArchiveFirstPageWithAppends(b *testing.B) {
 		if total != n || rows[0].TSMs != int64(n) {
 			b.Fatalf("latest append is missing: first timestamp %d, total %d", rows[0].TSMs, total)
 		}
+	}
+}
+
+func BenchmarkArchiveRequestLookup(b *testing.B) {
+	dir := b.TempDir()
+	const requests = 3000
+	var data bytes.Buffer
+	for i := range requests {
+		for j := range 6 {
+			fmt.Fprintf(&data, "{\"ts_ms\":%d,\"level\":\"INFO\",\"category\":\"model\",\"request_id\":\"req_%024x\",\"message\":\"generation stage %d\"}\n", i*6+j, i, j)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), data.Bytes(), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := StartArchive(dir); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(StopArchive)
+	b.SetBytes(int64(data.Len()))
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		// Opening a different request each time exercises a cold filter.
+		id := fmt.Sprintf("req_%024x", i%requests)
+		rows, total, _, err := QueryArchiveContext(b.Context(), "DEBUG", "", "asc", "model", id, "", "", 1, 100)
+		if err != nil || len(rows) != 6 || total != 6 || rows[0].RequestID != id {
+			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
+		}
+		i++
 	}
 }

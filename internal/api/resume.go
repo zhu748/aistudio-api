@@ -513,7 +513,12 @@ func (r *resumeRun) appendRecordLocked(reg *resumeRegistry, data []byte, kind ss
 	if len(r.records) >= maxResumeRecords || !reg.reserve(r.owner, len(data)) {
 		return false
 	}
-	r.records = append(r.records, resumeRecord{data: bytes.Clone(data), kind: kind})
+	// Model encoders transfer an immutable, exact-size frame. Generic
+	// writes (including multi-event batches) may reuse the input buffer.
+	if kind == unknownSSEFrame {
+		data = bytes.Clone(data)
+	}
+	r.records = append(r.records, resumeRecord{data: data, kind: kind})
 	r.bytes += len(data)
 	return true
 }
@@ -833,6 +838,8 @@ func (w *resumeWriter) Write(b []byte) (int, error) {
 	return w.writeFrame(b, unknownSSEFrame)
 }
 
+// A known kind transfers ownership of a complete event to the journal.
+// Ordinary Write callers retain ownership of their buffers.
 func (w *resumeWriter) writeFrame(b []byte, kind sseFrameKind) (int, error) {
 	if !w.headersSet {
 		w.WriteHeader(http.StatusOK)

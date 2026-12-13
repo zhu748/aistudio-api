@@ -54,6 +54,7 @@ async function loadData() {
 usePolling(readPool, 10000)
 usePolling(systemStore.fetchStats, 30000)
 usePageRefresh(loadData)
+watch(() => systemStore.historyGeneration, systemStore.fetchStats)
 watch(
   () => systemStore.statsRange,
   (value) => {

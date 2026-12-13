@@ -136,3 +136,41 @@ func TestArchiveAppendAndRotationWithConcurrentReaders(t *testing.T) {
 		t.Fatalf("final snapshot: items=%v total=%d err=%v", items, total, err)
 	}
 }
+
+func TestArchiveExactFiltersPreserveJSONSemantics(t *testing.T) {
+	dir := t.TempDir()
+	// Legacy archives can use JSON escapes for both keys and values. A
+	// literal in another field (or an overwritten field) isn't a match.
+	data := `{"request_id":"req_1","account_id":"甲","model":"models/one","message":"plain"}
+{"request_\u0069d":"req_\u0031","account_id":"\u7532","model":"o\u006ee","message":"escaped"}
+{"request_id":"other","message":"req_1 甲 one"}
+{"request_id":"req_1","request_id":"second","message":"overwritten"}
+{"request_id":"req_1","message":false}
+` + "{\"request_id\":\"req_\xff\",\"message\":\"repaired\"}\n"
+	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopArchive)
+	for _, tc := range []struct {
+		id, model, account string
+		want               []string
+	}{
+		{"req_1", "", "", []string{"plain", "escaped"}},
+		{"", "models/one", "", []string{"plain", "escaped"}},
+		{"", "", "甲", []string{"plain", "escaped"}},
+		{"req_1", "one", "other", nil},
+		{"req_\ufffd", "", "", []string{"repaired"}},
+	} {
+		rows, total, _, err := QueryArchiveContext(t.Context(), "ALL", "", "asc", "", tc.id, tc.model, tc.account, 1, 100)
+		var got []string
+		for _, row := range rows {
+			got = append(got, row.Message)
+		}
+		if err != nil || total != len(tc.want) || !slices.Equal(got, tc.want) {
+			t.Errorf("filter %+v: got %q total=%d err=%v", tc, got, total, err)
+		}
+	}
+}

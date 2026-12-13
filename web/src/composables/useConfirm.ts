@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { getCurrentScope, onScopeDispose, ref, type EffectScope } from 'vue'
 
 export interface ConfirmOptions {
   title?: string
@@ -17,14 +17,26 @@ const options = ref<ConfirmOptions>({
   variant: 'danger',
 })
 
-let resolveFn: ((value: boolean) => void) | null = null
+let pending: { owner: EffectScope | undefined; resolve: (value: boolean) => void } | undefined
+
+function finish(confirmed: boolean) {
+  const request = pending
+  pending = undefined
+  isOpen.value = false
+  request?.resolve(confirmed)
+}
 
 export function useConfirm() {
+  // The dialog lives above the router. Back navigation can unmount the
+  // requester without unmounting the dialog itself.
+  const owner = getCurrentScope()
+  if (owner) onScopeDispose(() => {
+    if (pending?.owner === owner) finish(false)
+  })
+
   function confirm(opts: ConfirmOptions | string): Promise<boolean> {
-    if (resolveFn) {
-      resolveFn(false)
-      resolveFn = null
-    }
+    if (owner && !owner.active) return Promise.resolve(false)
+    pending?.resolve(false)
 
     const config = typeof opts === 'string' ? { message: opts } : opts
     options.value = {
@@ -35,17 +47,10 @@ export function useConfirm() {
       variant: config.variant || 'danger',
     }
 
-    isOpen.value = true
     return new Promise<boolean>((resolve) => {
-      resolveFn = resolve
+      pending = { owner, resolve }
+      isOpen.value = true
     })
-  }
-
-  function finish(confirmed: boolean) {
-    isOpen.value = false
-    const resolve = resolveFn
-    resolveFn = null
-    resolve?.(confirmed)
   }
 
   return {

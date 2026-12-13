@@ -67,3 +67,47 @@ func BenchmarkModelFrameForwarding(b *testing.B) {
 		})
 	}
 }
+
+// Include event framing and, when enabled, storage of exactly one
+// replay record. The downstream accepts data without buffering it.
+func BenchmarkModelEventEncoding(b *testing.B) {
+	for _, keyed := range []bool{false, true} {
+		for _, size := range []int{512, 65536, 2 << 20} {
+			b.Run(fmt.Sprintf("bytes=%d/keyed=%v", size, keyed), func(b *testing.B) {
+				data := map[string]any{"type": "response.output_text.delta", "delta": strings.Repeat("a", size), "output_index": 0}
+				sink := benchmarkSSEWriter{httptest.NewRecorder()}
+				sw := &sseWriter{w: &statusRecorder{ResponseWriter: sink}}
+				var reg *resumeRegistry
+				var run *resumeRun
+				if keyed {
+					reg = newResumeRegistry()
+					ctx, cancel := context.WithCancel(b.Context())
+					defer cancel()
+					a := &resumeAttachment{Context: ctx, cancel: cancel}
+					run, _ = reg.create(reg.ownerMAC("fixture"), reg.runMAC("fixture"), "req_fixture", func() {}, defaultGrace, a)
+					run.protocol = "responses"
+					rw := &resumeWriter{ResponseWriter: sw.w, run: run, reg: reg, attachment: a}
+					rw.Header().Set("Content-Type", "text/event-stream")
+					rw.WriteHeader(http.StatusOK)
+					sw.w = rw
+				}
+				b.SetBytes(int64(size))
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := sw.eventWithKind("response.output_text.delta", data, contentSSEFrame); err != nil {
+						b.Fatal(err)
+					}
+					if keyed {
+						if len(run.records) != 1 || run.broken || len(run.records[0].data) < size {
+							b.Fatal("expected one complete replay record")
+						}
+						reg.reserve(run.owner, -run.bytes)
+						run.bytes = 0
+						run.records[0] = resumeRecord{}
+						run.records = run.records[:0]
+					}
+				}
+			})
+		}
+	}
+}

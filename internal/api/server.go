@@ -411,6 +411,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			trace := signatures.NewTrace(proto)
 			tracker = requestctx.NewTracker(start)
 			recorder.tracker = tracker
+			recorder.modelDeadline, _ = r.Context().Deadline()
 			tracker.SetKeyID(verifiedKeyID)
 			if proto == "gemini" {
 				model, action := splitGeminiAction(r.URL.Path)
@@ -1324,15 +1325,26 @@ func (s *Server) validSession(token string) bool {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	upload      *pendingUpload
-	status      int
-	wroteHeader bool
-	deliveryErr error
-	tracker     *requestctx.Tracker
+	upload        *pendingUpload
+	status        int
+	wroteHeader   bool
+	deliveryErr   error
+	modelDeadline time.Time
+	tracker       *requestctx.Tracker
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
+}
+
+// Limit an in-progress generation write by both the send timeout and
+// the original request deadline. Do not arm a timer between frames or
+// prevent an already timed-out producer from sending its final error.
+func (r *statusRecorder) SetWriteDeadline(deadline time.Time) error {
+	if total := r.modelDeadline; !total.IsZero() && total.Before(deadline) && time.Now().Before(total) {
+		deadline = total
+	}
+	return http.NewResponseController(r.ResponseWriter).SetWriteDeadline(deadline)
 }
 
 // net/http may drain an unread HTTP/1 body before flushing even a rejection.

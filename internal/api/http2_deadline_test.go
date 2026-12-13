@@ -115,3 +115,52 @@ func TestUnarySendDeadlineEndsBeforeCleanup(t *testing.T) {
 		t.Fatalf("%s HTTP %d: %q, %v", res.Proto, res.StatusCode, body, err)
 	}
 }
+
+type generationDeadlines struct {
+	*httptest.ResponseRecorder
+	armed []time.Time
+}
+
+func (w *generationDeadlines) SetWriteDeadline(deadline time.Time) error {
+	w.armed = append(w.armed, deadline)
+	return nil
+}
+
+// Inspect the physical writer below both wrappers. The per-frame send
+// timeout must not extend a shorter total timeout during a stalled write.
+func TestGenerationWriteUsesEarlierDeadline(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	defer s.StartShutdown()
+	s.Settings.RequestTimeout = 60
+	s.Settings.StreamSendTimeout = 120
+	for _, key := range []string{"", "71000000-0000-4000-8000-000000000018"} {
+		var total time.Time
+		w := &generationDeadlines{ResponseRecorder: httptest.NewRecorder()}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer sk-test-key")
+		req.Header.Set("X-AIStudio-Run-Key", key)
+		s.middleware(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+			total, _ = r.Context().Deadline()
+			s.serveUnary(out, r, func(context.Context) (map[string]any, error) {
+				return map[string]any{"ok": true}, nil
+			}, func(v map[string]any) any { return v })
+		})).ServeHTTP(w, req)
+		if total.IsZero() || len(w.armed) != 2 || !w.armed[0].Equal(total) || !w.armed[1].IsZero() {
+			t.Fatalf("keyed=%v: deadlines %v, want %v then clear", key != "", w.armed, total)
+		}
+	}
+	// Shorter sends, attachment interrupts and post-timeout error replies
+	// must keep their own deadlines.
+	now := time.Now()
+	w := &generationDeadlines{ResponseRecorder: httptest.NewRecorder()}
+	for _, tc := range []struct{ total, send time.Time }{
+		{now.Add(time.Minute), now.Add(time.Second)},
+		{now.Add(time.Minute), now.Add(-time.Second)},
+		{now.Add(-time.Second), now.Add(time.Second)},
+	} {
+		recorder := &statusRecorder{ResponseWriter: w, modelDeadline: tc.total}
+		if err := recorder.SetWriteDeadline(tc.send); err != nil || !w.armed[len(w.armed)-1].Equal(tc.send) {
+			t.Fatalf("changed physical deadline for %+v: %v, %v", tc, w.armed, err)
+		}
+	}
+}

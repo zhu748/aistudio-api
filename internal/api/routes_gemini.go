@@ -402,8 +402,9 @@ func (s *Server) streamSendTimeout() time.Duration {
 type sseWriter struct {
 	// Encoding uses separate scratch space and a lock so a heartbeat can
 	// still write while a large event is being serialized.
-	eventMu sync.Mutex
-	frame   bytes.Buffer
+	eventMu    sync.Mutex
+	frame      bytes.Buffer
+	lineWriter sseJSONLine
 
 	mu              sync.Mutex
 	w               http.ResponseWriter
@@ -424,10 +425,12 @@ func (sw *sseWriter) write(data string) error {
 }
 
 func (sw *sseWriter) writeBytes(data []byte) error {
-	return sw.writeFrame(data, unknownSSEFrame)
+	return sw.writeFrame(unknownSSEFrame, data)
 }
 
-func (sw *sseWriter) writeFrame(data []byte, kind sseFrameKind) error {
+// A resumable event must be a single immutable record. A direct write
+// may use multiple slices without joining them into another copy.
+func (sw *sseWriter) writeFrame(kind sseFrameKind, parts ...[]byte) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	if sw.closed {
@@ -440,7 +443,10 @@ func (sw *sseWriter) writeFrame(data []byte, kind sseFrameKind) error {
 	} else {
 		sw.applyDeadlineLocked()
 	}
-	if len(data) > 0 {
+	for _, data := range parts {
+		if len(data) == 0 {
+			continue
+		}
 		var n int
 		var err error
 		if resume, ok := sw.w.(*resumeWriter); ok && kind != unknownSSEFrame {
@@ -502,13 +508,41 @@ func (sw *sseWriter) eventWithKind(name string, data any, kind sseFrameKind) err
 		frame.WriteByte('\n')
 	}
 	frame.WriteString("data: ")
-	enc := json.NewEncoder(frame)
+	sw.lineWriter = sseJSONLine{sw, kind}
+	enc := json.NewEncoder(&sw.lineWriter)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(data); err != nil {
-		return err
+	return enc.Encode(data)
+}
+
+// json.Encoder supplies an entire JSON line in one Write. Keep one flush
+// and deadline per event, with no heartbeat between the three pieces.
+type sseJSONLine struct {
+	stream *sseWriter
+	kind   sseFrameKind
+}
+
+func (e *sseJSONLine) Write(line []byte) (int, error) {
+	sw := e.stream
+	frame := &sw.frame
+	size := frame.Len() + len(line) + 1
+	var err error
+	if _, replay := sw.w.(*resumeWriter); replay && e.kind != unknownSSEFrame {
+		// The journal owns this exact-size record; never reuse it as scratch.
+		data := make([]byte, 0, size)
+		data = append(data, frame.Bytes()...)
+		data = append(data, line...)
+		err = sw.writeFrame(e.kind, append(data, '\n'))
+	} else if !replay && size > maxRetainedSSEFrame {
+		err = sw.writeFrame(e.kind, frame.Bytes(), line, []byte("\n"))
+	} else {
+		frame.Write(line)
+		frame.WriteByte('\n')
+		err = sw.writeFrame(e.kind, frame.Bytes())
 	}
-	frame.WriteByte('\n')
-	return sw.writeFrame(frame.Bytes(), kind)
+	if err != nil {
+		return 0, err
+	}
+	return len(line), nil
 }
 
 const sseCommentHeartbeat = ": keepalive\n\n"
@@ -922,17 +956,21 @@ func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *a
 
 	hadError := false
 	for event := range events {
+		kind := contentSSEFrame
 		var payload any = event.Data
 		if code, message, statusStr, isErr := extractFrameError(event.Data); protocol == "openai" && isErr {
 			payload = modelErrorBody(r, code, message, statusStr)
 			hadError = true
-			stop()
+			kind = terminalSSEFrame
 		}
 		switch event.Event {
 		case "message_stop", "error", "response.completed", "response.incomplete", "response.failed":
+			kind = terminalSSEFrame
+		}
+		if kind == terminalSSEFrame {
 			stop()
 		}
-		if err := sw.event(event.Event, payload); err != nil {
+		if err := sw.eventWithKind(event.Event, payload, kind); err != nil {
 			return
 		}
 	}

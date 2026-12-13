@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"bytes"
+	"cmp"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -8,7 +10,9 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Keep a bounded set of shallow pages. No open files or decoded log
@@ -140,11 +144,21 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 		if digest != nil {
 			reader = io.TeeReader(reader, digest)
 		}
+		// Exact IDs and normalized model names must occur literally in an
+		// unescaped row. Fall back to JSON decoding for escapes and U+FFFD
+		// (which the decoder can produce from invalid UTF-8).
+		literal := cmp.Or(filter.requestID, filter.accountID, filter.model)
+		if strings.ContainsRune(literal, utf8.RuneError) {
+			literal = ""
+		}
 		matcher := entryMatcher{entryFilter: filter.entryFilter}
 		var entry Entry
 		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
 			if len(line) > 0 {
 				index.canExtend = line[len(line)-1] == '\n'
+			}
+			if literal != "" && bytes.IndexByte(line, '\\') < 0 && !bytes.Contains(line, []byte(literal)) {
+				return
 			}
 			// Decode into reusable storage, clearing omitted fields between
 			// records so partial legacy rows cannot inherit metadata.

@@ -15,6 +15,8 @@ type AppliedStatsRange = StatsPreset | { since: string; until: string }
 
 export const useSystemStore = defineStore('system', () => {
   const stats = ref<RequestMetricsResponse | null>(null)
+  const clearingHistory = ref(false)
+  const historyGeneration = ref(0)
   const statsRange = ref<StatsPreset | 'custom'>('24h')
   const customSince = ref('')
   const customUntil = ref('')
@@ -43,6 +45,25 @@ export const useSystemStore = defineStore('system', () => {
   const totalTokens = computed(() => stats.value?.totals?.total_tokens ?? 0)
   const promptTokens = computed(() => stats.value?.totals?.prompt_tokens ?? 0)
   const completionTokens = computed(() => stats.value?.totals?.completion_tokens ?? 0)
+
+  // DELETE may finish after navigation. Invalidate shared metrics, then let
+  // the currently mounted history or dashboard view reload its own data.
+  async function clearRequestHistory() {
+    if (clearingHistory.value) return false
+    clearingHistory.value = true
+    try {
+      await operationsApi.clearRequests()
+      pendingStats?.controller.abort()
+      pendingStats = undefined
+      stats.value = null
+      statsError.value = null
+      loading.value = false
+      historyGeneration.value++
+      return true
+    } finally {
+      clearingHistory.value = false
+    }
+  }
 
   function applyStatsRange() {
     if (statsRange.value === 'custom') {
@@ -188,6 +209,9 @@ export const useSystemStore = defineStore('system', () => {
 
   return {
     stats,
+    clearingHistory,
+    historyGeneration,
+    clearRequestHistory,
     statsRange,
     customSince,
     customUntil,

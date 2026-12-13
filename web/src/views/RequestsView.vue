@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Activity, ChevronRight, Download, Ellipsis, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
+import { getTokenGeneration } from '@/api/client.ts'
 import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import RequestHistoryResults from '@/components/logs/RequestHistoryResults.vue'
 import RequestDetail from '@/components/RequestDetail.vue'
@@ -10,6 +11,7 @@ import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
+import { useSystemStore } from '@/stores/system.ts'
 import {
   duration,
   resultLabels,
@@ -25,6 +27,7 @@ import { requestListPageSize, useRequestListPager } from './useRequestListPager.
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
+const systemStore = useSystemStore()
 const { confirm } = useConfirm()
 const active = ref<RequestSummary[]>([])
 const loading = ref(false)
@@ -34,7 +37,8 @@ const activeError = ref('')
 const autoRefresh = ref(true)
 const advanced = ref(false)
 const updatedAt = ref('')
-const options = ref<Awaited<ReturnType<typeof operationsApi.options>> | null>(null)
+// Immutable snapshots: only a new response or a clear should rebuild the three datalists.
+const options = shallowRef<Awaited<ReturnType<typeof operationsApi.options>> | null>(null)
 const filters = ref({
   search: '',
   model: '',
@@ -191,15 +195,24 @@ async function exportRows() {
   }
 }
 async function clear() {
+  const session = getTokenGeneration()
   if (!(await confirm('清空全部已完成请求历史和对应统计？执行中的调用会保留。此操作无法恢复。'))) return
+  if (session !== getTokenGeneration()) return
   try {
-    await operationsApi.clearRequests()
-    await load()
-    toast.success('已清空已完成请求历史')
+    const cleared = await systemStore.clearRequestHistory()
+    if (cleared && session === getTokenGeneration()) toast.success('已清空已完成请求历史')
   } catch (err) {
-    toast.error(errorMessage(err, '清空失败'))
+    if (session === getTokenGeneration()) toast.error(errorMessage(err, '清空失败'))
   }
 }
+
+watch(() => systemStore.historyGeneration, () => {
+  // Don't fall back to deleted data if the next GET fails.
+  displayed.value = null
+  updatedAt.value = ''
+  if (options.value) options.value = { ...options.value, models: [], keys: [] }
+  void refresh()
+})
 const visibleActive = computed(() =>
   active.value.filter((row) => {
     if (route.query.result) return false
@@ -364,6 +377,7 @@ usePageRefresh(refresh)
             <div class="absolute right-0 top-full z-10 mt-1 w-max rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
               <Button
                 variant="danger"
+                :loading="systemStore.clearingHistory"
                 @click="clear"
               >
                 <Trash2
@@ -414,7 +428,10 @@ usePageRefresh(refresh)
           list="request-models"
           class="field-input"
           placeholder="全部模型"
-        ><datalist id="request-models">
+        ><datalist
+          id="request-models"
+          v-memo="[options]"
+        >
           <option
             v-for="item in options?.models"
             :key="item"
@@ -425,7 +442,10 @@ usePageRefresh(refresh)
           list="request-accounts"
           class="field-input"
           placeholder="选择账号或输入 ID"
-        ><datalist id="request-accounts">
+        ><datalist
+          id="request-accounts"
+          v-memo="[options]"
+        >
           <option
             v-for="item in options?.accounts"
             :key="item.id"
@@ -480,7 +500,10 @@ usePageRefresh(refresh)
           list="request-keys"
           class="field-input"
           placeholder="选择密钥标识"
-        ><datalist id="request-keys">
+        ><datalist
+          id="request-keys"
+          v-memo="[options]"
+        >
           <option
             v-for="item in options?.keys"
             :key="item"
@@ -609,6 +632,7 @@ usePageRefresh(refresh)
       </div>
     </section>
     <RequestDetail
+      :key="systemStore.historyGeneration"
       :request-id="selectedId"
       :initial-tab="selectedTab"
       :key-names="options?.key_names"
