@@ -134,7 +134,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 	case []any:
 		items = v
 	}
-	callNames := map[string]string{}
+	results := openAIToolResults{names: make(map[string]string)}
 	draftCalls := map[string]bool{}
 	replayableCalls := map[string]bool{}
 	for _, item := range items {
@@ -152,7 +152,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 		}
 		replayableCalls[id] = true
 		if name := pickString(m, "name"); name != "" {
-			indexCompatCall(callNames, id, name)
+			indexCompatCall(results.names, id, name)
 		}
 	}
 	for _, item := range items {
@@ -207,30 +207,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 			if err != nil {
 				return nil, "", err
 			}
-			name, nameRewritten := compatResultName(callNames, callID, pickString(m, "name"))
-			response := map[string]any{"result": text}
-			trimmed := strings.TrimSpace(text)
-			if strings.HasPrefix(trimmed, "{") {
-				if parsed, err := decodeObject([]byte(trimmed)); err == nil {
-					response = parsed
-				}
-			}
-			resp := map[string]any{"name": name, "response": response}
-			if callID != "" {
-				resp["id"] = callID
-			}
-			part := map[string]any{"functionResponse": resp}
-			if ambiguousCompatID(callNames, callID) {
-				part = map[string]any{"text": compatTranscript("tool_result", name, callID, response)}
-			} else if nameRewritten {
-				part["_compat_name_rewritten"] = true
-			}
-			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "user" && isFunctionResponseTurn(req.Contents[n-1]) {
-				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, part)
-				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, media...)
-			} else {
-				req.Contents = append(req.Contents, GeminiContent{Role: "user", Parts: append([]map[string]any{part}, media...)})
-			}
+			results.appendTo(req, callID, pickString(m, "name"), text, media, false)
 		case "reasoning":
 			var texts []string
 			for _, sItem := range pickList(m, "summary") {

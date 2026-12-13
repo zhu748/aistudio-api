@@ -49,7 +49,15 @@ type OpenAIMessage struct {
 }
 
 func parseOpenAIMessages(raw []any) []OpenAIMessage {
-	var out []OpenAIMessage
+	// Direct callers can include non-object entries that must be skipped.
+	// Size the parsed history for messages only, not arbitrary array items.
+	n := 0
+	for _, item := range raw {
+		if asMap(item) != nil {
+			n++
+		}
+	}
+	out := make([]OpenAIMessage, 0, n)
 	for _, item := range raw {
 		m := asMap(item)
 		if m == nil {
@@ -96,8 +104,19 @@ func encryptedDetailSignature(data string, googleFormat bool) string {
 	return ""
 }
 
-func openAIReasoningHistory(msg OpenAIMessage, toolCallCounts map[string]int, trace *signatures.Trace) ([]map[string]any, map[string]string) {
+func openAIReasoningHistory(msg OpenAIMessage, trace *signatures.Trace) ([]map[string]any, map[string]string) {
 	hasScalar := msg.ReasoningContent != nil && (*msg.ReasoningContent != "" || msg.ReasoningSig != "")
+	if len(msg.ReasoningDetails) == 0 && !hasScalar {
+		return nil, nil
+	}
+	toolCallCounts := map[string]int{}
+	if len(msg.ReasoningDetails) > 0 {
+		for _, tc := range msg.ToolCalls {
+			if id := pickString(asMap(tc), "id"); id != "" {
+				toolCallCounts[id]++
+			}
+		}
+	}
 	var details []map[string]any
 	var detailText strings.Builder
 	signedDetail := false
@@ -222,7 +241,7 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 	req := &GeminiRequest{Model: resolvedModel, Raw: raw}
 	proxy := s.activeProxy()
 	var systemParts []map[string]any
-	toolNames := map[string]string{}
+	results := openAIToolResults{names: make(map[string]string)}
 	hasExplicitSig := false
 	fmtTrace := traceFromContext(ctx)
 	for msgIndex, msg := range messages {
@@ -255,7 +274,7 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 					continue
 				}
 				if id := pickString(tcm, "id"); id != "" {
-					indexCompatCall(toolNames, id, pickString(fn, "name"))
+					indexCompatCall(results.names, id, pickString(fn, "name"))
 				}
 			}
 		}
@@ -278,15 +297,7 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 				newModelGroup = false
 			}
 			content := GeminiContent{Role: "model"}
-			toolCallCounts := map[string]int{}
-			for _, tc := range msg.ToolCalls {
-				if tcm := asMap(tc); tcm != nil {
-					if id := pickString(tcm, "id"); id != "" {
-						toolCallCounts[id]++
-					}
-				}
-			}
-			reasoningParts, detailToolSigs := openAIReasoningHistory(msg, toolCallCounts, fmtTrace)
+			reasoningParts, detailToolSigs := openAIReasoningHistory(msg, fmtTrace)
 			for _, part := range reasoningParts {
 				content.Parts = append(content.Parts, part)
 				hasExplicitSig = hasExplicitSig || part["thoughtSignature"] != nil
@@ -368,31 +379,8 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 		case "tool", "function":
 			newModelGroup = true
 			text := strings.Join(textFromContent(msg.Content), "\n")
-			response := map[string]any{"result": text}
-			trimmed := strings.TrimSpace(text)
-			if strings.HasPrefix(trimmed, "{") {
-				if parsed, err := decodeObject([]byte(trimmed)); err == nil {
-					response = parsed
-				}
-			}
-			name, nameRewritten := compatResultName(toolNames, msg.ToolCallID, msg.Name)
-			resp := map[string]any{"name": name, "response": response}
-			if msg.ToolCallID != "" {
-				resp["id"] = msg.ToolCallID
-			}
-			part := map[string]any{"functionResponse": resp}
-			if ambiguousCompatID(toolNames, msg.ToolCallID) || (role == "function" && msg.ToolCallID == "" && legacyNames[msg.Name]) {
-				part = map[string]any{"text": compatTranscript("tool_result", name, msg.ToolCallID, response)}
-			} else if nameRewritten {
-				part["_compat_name_rewritten"] = true
-			}
-			// Merge consecutive tool responses into a single user turn so
-			// multi-tool calls stay paired with their single model turn.
-			if n := len(req.Contents); n > 0 && req.Contents[n-1].Role == "user" && isFunctionResponseTurn(req.Contents[n-1]) {
-				req.Contents[n-1].Parts = append(req.Contents[n-1].Parts, part)
-			} else {
-				req.Contents = append(req.Contents, GeminiContent{Role: "user", Parts: []map[string]any{part}})
-			}
+			legacy := role == "function" && msg.ToolCallID == "" && legacyNames[msg.Name]
+			results.appendTo(req, msg.ToolCallID, msg.Name, text, nil, legacy)
 		default:
 			content := GeminiContent{Role: "user"}
 			parts, err := openAIContentParts(ctx, msg.Content, proxy)
@@ -426,16 +414,48 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 	return req, requestedModel, nil
 }
 
-func isFunctionResponseTurn(c GeminiContent) bool {
-	if len(c.Parts) == 0 || c.Parts[0]["functionResponse"] == nil {
-		return false
-	}
-	for _, p := range c.Parts[1:] {
-		if p["functionResponse"] == nil && p["inlineData"] == nil {
-			return false
+// Chat and Responses build append-only histories. Only appendTo can extend
+// a user turn in place, so a new message invalidates openTurn automatically.
+// Skipped items and system instructions do not break a group of tool results.
+type openAIToolResults struct {
+	names    map[string]string
+	openTurn int // one-based index of the extendable user turn; zero if closed
+}
+
+func (r *openAIToolResults) appendTo(req *GeminiRequest, id, hint, text string, media []map[string]any, legacy bool) {
+	var response map[string]any
+	if trimmed := strings.TrimSpace(text); strings.HasPrefix(trimmed, "{") {
+		if parsed, err := decodeObject([]byte(trimmed)); err == nil {
+			response = parsed
 		}
 	}
-	return true
+	if response == nil {
+		response = map[string]any{"result": text}
+	}
+	if r.openTurn == 0 || r.openTurn != len(req.Contents) {
+		req.Contents = append(req.Contents, GeminiContent{Role: "user"})
+	}
+	name, rewritten := compatResultName(r.names, id, hint)
+	var part map[string]any
+	if legacy || ambiguousCompatID(r.names, id) {
+		// A transcript joins the preceding batch but closes it, even when
+		// followed by inline attachments belonging to this same result.
+		part = map[string]any{"text": compatTranscript("tool_result", name, id, response)}
+		r.openTurn = 0
+	} else {
+		result := map[string]any{"name": name, "response": response}
+		if id != "" {
+			result["id"] = id
+		}
+		part = map[string]any{"functionResponse": result}
+		if rewritten {
+			part["_compat_name_rewritten"] = true
+		}
+		r.openTurn = len(req.Contents)
+	}
+	turn := &req.Contents[len(req.Contents)-1]
+	turn.Parts = append(turn.Parts, part)
+	turn.Parts = append(turn.Parts, media...)
 }
 
 func textFromContent(content any) []string {
