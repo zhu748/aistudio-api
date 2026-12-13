@@ -61,7 +61,7 @@ function setup(query: Record<string, string> = {}, pinia = createPinia()) {
       default: throw new Error(`unexpected fetch ${url}`)
     }
   })
-  const route = reactive({ query })
+  const route = reactive({ query, get fullPath() { return new URLSearchParams(this.query).toString() } })
   const router = { replace: async ({ query }: { query: typeof route.query }) => { route.query = query } }
   let state!: ReturnType<typeof View.setup>
   const app = renderer.createApp({ setup() {
@@ -311,4 +311,43 @@ test('clearing finished rows also supersedes the pre-clear active snapshot', asy
   ui.active[1].reply({ total: 1, items: [current] })
   await flush()
   expect(ui.state.visibleActive.value).toEqual([current])
+})
+
+test('a search after changing time zone keeps both exact instants of a repeated minute', () =>
+  inTimeZone('America/New_York', async () => {
+    const raw = { since: '1793510137.500000', until: '1793513737.500001' }
+    const ui = setup(raw)
+    expect(ui.state.filters.value).toMatchObject({ since: '2026-11-01T01:15', until: '2026-11-01T01:15' })
+    process.env.TZ = 'UTC'
+    ui.state.filters.value.search = 'fixture'
+    await ui.state.apply()
+    expect(ui.queries()).toEqual({ ...raw, search: 'fixture' })
+    expect(ui.state.filters.value).toMatchObject({ since: '2026-11-01T05:15', until: '2026-11-01T06:15' })
+  }))
+
+test('an edit that matches the new zone projection still replaces the old seconds, on that side only', () =>
+  inTimeZone('America/New_York', async () => {
+    const raw = { since: '1793510137.500000', until: '1793513737.500001' }
+    const ui = setup(raw)
+    process.env.TZ = 'UTC'
+    ui.state.filters.value.until = '2026-11-01T06:15'
+    ui.history[0].reply(page(1, 0))
+    await flush()
+    expect(ui.state.filters.value).toMatchObject({ since: '2026-11-01T05:15', until: '2026-11-01T06:15' })
+    await ui.state.apply()
+    expect(ui.queries()).toEqual({ since: raw.since, until: '1793513700' })
+  }))
+
+test('active rows and filter submissions use the same inclusive decimal window as stored history', async () => {
+  const raw = { since: '1_0.5', until: '2_0' }
+  const ui = setup(raw)
+  const items = [10, 10.5, 20, 21].map(started_at => ({ request_id: String(started_at), started_at } as RequestSummary))
+  ui.active[0].reply({ items, total: items.length })
+  await flush()
+  expect(ui.state.visibleActive.value).toEqual(items.slice(1, 3))
+  await ui.navigate({ ...raw, until: '0_0' })
+  expect(ui.state.visibleActive.value).toEqual(items.slice(1))
+  ui.state.filters.value.search = 'fixture'
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({ ...raw, until: '0_0', search: 'fixture' })
 })

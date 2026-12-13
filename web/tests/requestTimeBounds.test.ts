@@ -61,3 +61,27 @@ test('unrepresentable positive decimal bounds are not erased by an unrelated edi
     expect(historyTimeBound('', invalid)).toBe('')
   }
 })
+
+test('decimal digit separators accepted by the gateway retain their original spelling', () =>
+  inTimeZone('UTC', () => {
+    for (const raw of ['1_793_510_137.500_000', '1.793510137500001e0_9']) {
+      expect(localHistoryMinute(raw)).toBe('2026-11-01T05:15')
+      expect(historyTimeBound('2026-11-01T05:15', raw)).toBe(raw)
+    }
+    for (const raw of ['1__2', '1_.2', '_1', '1_', '1e_2', '1e999']) {
+      expect(historyTimeBound('', raw)).toBe('')
+    }
+  }))
+
+test('local minutes include historical offsets that did not align to whole minutes', () =>
+  inTimeZone('Africa/Monrovia', () => {
+    expect(localHistoryMinute('2689215')).toBe('1970-02-01T02:15')
+    expect(historyTimeBound('1970-02-01T02:15', '2689215')).toBe('2689215')
+  }))
+
+test('an extended local calendar year round-trips without a truncated or signed input', () =>
+  inTimeZone('UTC', () => {
+    expect(localHistoryMinute('253402300800')).toBe('10000-01-01T00:00')
+    expect(historyTimeBound('10000-01-01T00:00')).toBe('253402300800')
+    expect(historyTimeBound('10000-02-30T00:00')).toBeNull()
+  }))

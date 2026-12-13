@@ -19,7 +19,7 @@ import {
   stageLabels,
   downloadBlob,
 } from '@/utils/requests.ts'
-import { historyTimeBound, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
+import { historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -63,6 +63,16 @@ const appliedFilters = computed(() => {
   }
   return result
 })
+// A zone change may alter the projection of an instant. Keep edited fields as drafts.
+const shownMinutes = { since: '', until: '' }
+function syncTimeFields(replaceDrafts: boolean) {
+  for (const key of ['since', 'until'] as const) {
+    if (!replaceDrafts && filters.value[key] !== shownMinutes[key]) continue
+    const raw = appliedFilters.value[key]
+    shownMinutes[key] = raw ? localHistoryMinute(raw) : ''
+    filters.value[key] = shownMinutes[key]
+  }
+}
 const appliedFilterCount = computed(() => Object.keys(appliedFilters.value).length)
 const submitted = computed(() => ({
   page: Math.max(1, Math.floor(Number(route.query.page) || 1)),
@@ -155,6 +165,7 @@ async function readHistory(feedback?: AbortSignal) {
     if (ok && isLatest()) {
       error.value = ''
       const readAt = Date.now()
+      syncTimeFields(false)
       updatedAt.value = new Date(readAt).toLocaleTimeString()
       showingSnapshot.value = false
       if (displayed.value) snapshot.remember(displayed.value, generation, readAt)
@@ -177,7 +188,7 @@ async function apply() {
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
     const draft = filters.value[key].trim()
-    const value = key === 'since' || key === 'until' ? historyTimeBound(draft, route.query[key]) : draft
+    const value = key === 'since' || key === 'until' ? historyTimeBound(draft, route.query[key], shownMinutes[key]) : draft
     if (value === null) {
       advanced.value = true
       toast.error(invalidLocalTime(key === 'since'))
@@ -185,7 +196,8 @@ async function apply() {
     }
     if (value) query[key] = value
   }
-  if (query.since && query.until && Number(query.since) > Number(query.until)) {
+  const { since, until } = historyWindow(query)
+  if (since > until) {
     toast.error('开始时间不能晚于结束时间')
     return
   }
@@ -248,6 +260,7 @@ watch(() => systemStore.historyGeneration, () => {
   if (options.value) options.value = { ...options.value, models: [], keys: [] }
   void refresh()
 })
+const activeWindow = computed(() => historyWindow(appliedFilters.value))
 const visibleActive = computed(() =>
   active.value.filter((row) => {
     if (route.query.result) return false
@@ -267,8 +280,7 @@ const visibleActive = computed(() =>
       row.key_id !== (route.query.key_id === '__anonymous__' ? '' : route.query.key_id)
     ) return false
     if (route.query.protocol && row.protocol !== route.query.protocol) return false
-    if (route.query.since && row.started_at < Number(route.query.since)) return false
-    if (route.query.until && row.started_at > Number(route.query.until)) return false
+    if (row.started_at < activeWindow.value.since || row.started_at > activeWindow.value.until) return false
     if (route.query.retried === 'true' && row.attempt_count < 2) return false
     if (route.query.min_elapsed_ms && (row.elapsed_ms || 0) < Number(route.query.min_elapsed_ms)) return false
     return (
@@ -284,9 +296,9 @@ watch(
   ([scope], [previousScope]) => {
     if (scope !== previousScope) {
       for (const key of filterKeys) {
-        const value = appliedFilters.value[key] ?? ''
-        filters.value[key] = (key === 'since' || key === 'until') && value ? localHistoryMinute(value) : value
+        if (key !== 'since' && key !== 'until') filters.value[key] = appliedFilters.value[key] ?? ''
       }
+      syncTimeFields(true)
       if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
         advanced.value = true
     }

@@ -24,10 +24,10 @@ const ranges = [
   { value: '14d', label: '14 天' },
   { value: 'custom', label: '自定义' },
 ] as const
-const dateFormat = dashboardTimeFormat()
 // Use the response bounds: typing custom dates does not apply them to the page.
 const period = computed(() => {
   if (!stats.value) return ''
+  const dateFormat = dashboardTimeFormat()
   return [stats.value.since, stats.value.until].map(time => dateFormat.format(time * 1000)).join(' 至 ')
 })
 const successRate = computed(() => {

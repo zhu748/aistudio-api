@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { inTimeZone } from './inTimeZone.ts'
 import { h, nextTick, shallowRef } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
 import { bucketAt, tickIndices, trendBars, trendTicks } from '../src/components/dashboard/trend.ts'
@@ -51,6 +52,7 @@ function renderTrend() {
   const slider = () => root.find('div', 'slider')[0]
   return {
     slider,
+    labels: () => root.find('span').map(node => node.label).filter(text => /^\d\d:\d\d$/.test(text)),
     async key(key: string) {
       const move = slider().props.onKeydown as (event: Partial<KeyboardEvent>) => void
       move({ key, preventDefault() {} })
@@ -123,3 +125,20 @@ test('a new range does not select the previous first bucket before the chart is 
     chart.unmount()
   }
 })
+
+test('a new response reprojects the same hourly buckets in the current zone without losing selection', () =>
+  inTimeZone('America/New_York', async () => {
+    const chart = renderTrend()
+    try {
+      await chart.key('End')
+      expect(chart.labels()).toEqual(['01:00', '01:00'])
+      process.env.TZ = 'UTC'
+      await chart.refresh([first, second])
+      expect(chart.labels()).toEqual(['05:00', '06:00'])
+      expect(chart.slider().props['aria-valuenow']).toBe(2)
+      expect(chart.slider().props['aria-valuetext']).toContain('06:00')
+      expect(chart.slider().label).toContain('06:00')
+    } finally {
+      chart.unmount()
+    }
+  }))

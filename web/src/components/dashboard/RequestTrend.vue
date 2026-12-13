@@ -10,17 +10,19 @@ const metric = ref<TrendMetric>('requests')
 const tokenMode = computed(() => metric.value === 'total_tokens')
 const bars = computed(() => trendBars(props.stats.series, metric.value))
 const count = computed(() => props.stats.series.length)
-const daily = computed(() => props.stats.interval_seconds === 86400)
 const gradientId = useId()
 const tickFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
 const tickLabels = computed(() => bars.value.ticks.map(tickFormat.format))
-const localTime = dashboardTimeFormat()
-const hour = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+// Intl captures the default zone when constructed. Refresh with each response, not each hover.
+const hourly = computed(() => props.stats.interval_seconds === 86400 ? null : {
+  detail: dashboardTimeFormat(),
+  axis: new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+})
 // Daily buckets start at midnight UTC; do not shift them to the preceding local date.
 const day = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'UTC' })
 const labels = computed(() => tickIndices(count.value, 5).map(index => {
   const timestamp = props.stats.series[index].timestamp * 1000
-  return { index, text: (daily.value ? day : hour).format(timestamp) }
+  return { index, text: (hourly.value?.axis ?? day).format(timestamp) }
 }))
 
 const cursor = ref(0)
@@ -29,7 +31,7 @@ const current = computed(() => props.stats.series[cursor.value])
 const dateLabel = computed(() => {
   if (!current.value) return ''
   const time = current.value.timestamp * 1000
-  return daily.value ? new Date(time).toISOString().slice(0, 10) + ' UTC' : localTime.format(time)
+  return hourly.value ? hourly.value.detail.format(time) : new Date(time).toISOString().slice(0, 10) + ' UTC'
 })
 const cursorText = computed(() => {
   const item = current.value
@@ -113,7 +115,7 @@ function move(event: KeyboardEvent) {
       >
         <span class="size-2.5 rounded-[3px] bg-rose-400" /> 未成功
       </span>
-      <span class="ml-auto text-slate-500">{{ daily ? '按日 · UTC' : '按小时 · 本地时间' }}</span>
+      <span class="ml-auto text-slate-500">{{ hourly ? '按小时 · 本地时间' : '按日 · UTC' }}</span>
     </div>
     <div
       v-if="count && stats.totals.requests"
