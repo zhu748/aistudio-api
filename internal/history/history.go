@@ -320,15 +320,37 @@ func safeHeaders(pairs [][2]string) ([][2]string, bool) {
 	return out, changed
 }
 
+// Scan into reusable storage before the SQLite driver reclaims the row.
+// SQL NULL stops the export. An empty document is not NULL: skip it and
+// keep looking for valid records, including in legacy databases.
+type exportRow struct {
+	bytes.Buffer
+	missing bool
+}
+
+func (row *exportRow) Scan(src any) error {
+	row.Reset()
+	row.missing = false
+	switch v := src.(type) {
+	case []byte:
+		row.Write(v)
+	case string:
+		row.WriteString(v)
+	case nil:
+		row.missing = true
+	default:
+		return fmt.Errorf("invalid request history document type %T", src)
+	}
+	return nil
+}
+
 // Keep unknown legacy fields (including exact JSON numbers) when protecting
 // archived headers. Rows with no captured headers retain their original bytes.
-func exportRecord(payload string, buf *bytes.Buffer) bool {
+func (buf *exportRow) protect() bool {
 	var meta struct {
 		ClientHeaders json.RawMessage `json:"client_headers"`
 	}
-	buf.Reset()
-	buf.WriteString(payload)
-	if err := json.Unmarshal(buf.Bytes(), &meta); err != nil || meta.ClientHeaders == nil && strings.TrimSpace(payload) == "null" {
+	if err := json.Unmarshal(buf.Bytes(), &meta); err != nil || bytes.Equal(bytes.TrimSpace(buf.Bytes()), []byte("null")) {
 		return false
 	}
 	if meta.ClientHeaders == nil {
@@ -605,23 +627,27 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		// SQLite returns a NULL placeholder when one row exceeds the whole
 		// download budget so it never copies that payload into the Go heap.
 		args := append([]any{maxBytes}, params...)
-		rows, err := tx.QueryContext(ctx, "SELECT CASE WHEN length(CAST(detail AS BLOB)) <= ? THEN detail END"+finishedWithDetail+
+		const bounded = "SELECT CASE WHEN length(CAST(detail AS BLOB)) <= ? THEN "
+		projection := bounded + "detail END" + finishedWithDetail
+		if s.utf8 {
+			projection = bounded + "CAST(detail AS BLOB) END" + finishedWithDetail
+		}
+		rows, err := tx.QueryContext(ctx, projection+
 			where+" ORDER BY started_at DESC, request_id DESC LIMIT ?", append(args, maxExportRows)...)
 		if err != nil {
 			return result, err
 		}
 		defer rows.Close()
 		tailSize := len(exportSuffix(itemsOnly, result)) // false occupies the most bytes
-		var payload sql.NullString
-		var record bytes.Buffer
+		var record exportRow
 		for rows.Next() {
-			if err := rows.Scan(&payload); err != nil {
+			if err := rows.Scan(&record); err != nil {
 				return result, err
 			}
-			if !payload.Valid {
+			if record.missing {
 				break
 			}
-			if !exportRecord(payload.String, &record) {
+			if !record.protect() {
 				continue
 			}
 			separatorSize := 0
@@ -905,14 +931,15 @@ func (s *Store) GetContext(ctx context.Context, requestID string) (Record, bool,
 		query = "SELECT CAST(payload AS BLOB)" + byID
 	}
 	row := db.QueryRowContext(ctx, query, requestID)
-	var payload []byte
-	if err := row.Scan(&payload); err != nil {
+	var record Record
+	var ok bool
+	read := pageJSON(func(payload []byte) { record, ok = decodeRecord(payload) })
+	if err := row.Scan(read); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Record{}, false, nil
 		}
 		return Record{}, false, err
 	}
-	record, ok := decodeRecord(payload)
 	if !ok {
 		return Record{}, false, errors.New("invalid request history payload")
 	}

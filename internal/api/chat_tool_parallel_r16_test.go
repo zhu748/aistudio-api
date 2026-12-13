@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,8 +22,9 @@ import (
 )
 
 type toolCallReply struct {
-	data []byte
-	wait <-chan struct{}
+	data      []byte
+	wait      <-chan struct{}
+	shortBody bool
 }
 
 type toolCallFixture struct {
@@ -104,6 +106,9 @@ func newToolCallFixture(t *testing.T) *toolCallFixture {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if fixture.shortBody {
+			w.Header().Set("Content-Length", strconv.Itoa(len(fixture.data)+25))
+		}
 		_, _ = w.Write(fixture.data)
 	}))
 	t.Cleanup(upstream.Close)

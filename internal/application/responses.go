@@ -896,9 +896,13 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				}) {
 					return false
 				}
-				if !emit("response.reasoning_summary_part.done", map[string]any{
+				partDone := map[string]any{
 					"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0, "part": part,
-				}) {
+				}
+				if status == "incomplete" {
+					partDone["status"] = status
+				}
+				if !emit("response.reasoning_summary_part.done", partDone) {
 					return false
 				}
 				summary = append(summary, part)

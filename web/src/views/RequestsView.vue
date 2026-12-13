@@ -663,7 +663,6 @@ usePageRefresh(refresh)
       </div>
     </section>
     <RequestDetail
-      :key="systemStore.historyGeneration"
       :request-id="selectedId"
       :initial-tab="selectedTab"
       :key-names="options?.key_names"

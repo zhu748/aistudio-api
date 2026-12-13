@@ -3,6 +3,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { useSystemStore } from '../src/stores/system.ts'
 
 plugin({ name: 'request-detail-preview-test', setup(build) {
   // This fixture installs its own document and clock. Keep the real scheduler,
@@ -65,17 +66,24 @@ afterEach(async () => {
   mock.restore()
 })
 
-function fixture(record: { result: string; status_code: number; delivery_state: string } = { result: 'success', status_code: 200, delivery_state: '' }) {
+const finished = { result: 'success', status_code: 200, delivery_state: '' }
+function fixture(record = finished, stageHistory = false) {
   const props = reactive({ requestId: 'A +/汉字', initialTab: 'payload' })
   const calls: { url: URL; signal?: AbortSignal; reply: (note?: string, status?: number) => void }[] = []
+  const history: { method: string; signal?: AbortSignal; reply: (response: Response) => void }[] = []
+  const response = (fields = record) => Response.json({
+    request_id: props.requestId, ...fields, started_at: 0, usage: {}, attempts: [], events: [],
+  })
   let recordReads = 0
   spyOn(globalThis, 'fetch').mockImplementation((input, request) => {
     const url = new URL(String(input), 'http://localhost')
     if (!/\/(payload|upstream)$/.test(url.pathname)) {
-      recordReads++
-      return Promise.resolve(Response.json({
-        request_id: props.requestId, ...record, started_at: 0, usage: {}, attempts: [], events: [],
+      const method = request?.method ?? 'GET'
+      if (method === 'GET') recordReads++
+      if (stageHistory) return new Promise(resolve => history.push({
+        method, signal: request?.signal ?? undefined, reply: resolve,
       }))
+      return Promise.resolve(response())
     }
     // Not all intermediaries honor moving away. Resolve manually after observing abort
     // so the fixture checks both cancellation and stale UI updates with real request().
@@ -86,15 +94,22 @@ function fixture(record: { result: string; status_code: number; delivery_state: 
   })
   const root = new Node('root')
   const app = renderer.createApp({ setup: () => () => h(Detail, props) })
-  app.use(createPinia())
+  const pinia = createPinia()
+  app.use(pinia)
   app.component('RouterLink', { render: () => null })
   app.mount(root)
   let mounted = true
   const unmount = () => { if (mounted) app.unmount(); mounted = false }
-  dispose = async () => { unmount(); for (const call of calls) call.reply(); await flush() }
+  dispose = async () => {
+    unmount()
+    for (const call of calls) call.reply()
+    for (const call of history) call.reply(Response.json({ detail: 'disposed' }, { status: 503 }))
+    await flush()
+  }
 
   return {
-    calls, props, root, unmount, recordReads: () => recordReads,
+    calls, props, root, unmount, recordReads: () => recordReads, history, response,
+    clear: () => useSystemStore(pinia).clearRequestHistory(),
     async click(label: string) {
       const button = root.descendants.find(node => ['button', 'test-button'].includes(node.tag) && node.label.trim() === label)
       if (typeof button?.props.onClick !== 'function') throw new Error(`Missing control: ${label}`)
@@ -225,3 +240,72 @@ for (const outcome of ['delivered', 'expired'] as const) {
     }
   })
 }
+
+test.each(['visible snapshot', 'late snapshot'])('successful clear drops a %s and waits for authoritative detail before reading tabs', async (mode) => {
+  const ui = fixture(finished, true)
+  const clearing = ui.clear()
+  if (mode === 'visible snapshot') ui.history[0].reply(ui.response())
+  ui.calls[0].reply('客户端预览会被清除')
+  await flush()
+  if (mode === 'visible snapshot') expect(ui.root.label).toContain('客户端预览会被清除')
+  expect(ui.history.map(call => call.method)).toEqual(['GET', 'DELETE'])
+  ui.history[1].reply(Response.json({ removed: 1 }))
+  expect(await clearing).toBe(true)
+  await flush()
+  expect(ui.history.map(call => call.method)).toEqual(['GET', 'DELETE', 'GET'])
+  expect(ui.root.label).not.toContain('客户端预览会被清除')
+  expect(ui.root.label).toContain('正在加载调用详情')
+  expect(ui.calls[1].signal?.aborted).toBe(true)
+  if (mode === 'late snapshot') {
+    expect(ui.history[0].signal?.aborted).toBe(true)
+    ui.history[0].reply(ui.response())
+  }
+  ui.calls[1].reply('迟到的旧快照')
+  ui.history[2].reply(Response.json({ detail: '请求不存在' }, { status: 404 }))
+  await flush()
+  expect(ui.root.label).toContain('请求不存在')
+  expect(ui.root.label).not.toContain('迟到的旧快照')
+  expect(ui.calls).toHaveLength(2)
+})
+
+test('failed clear preserves the snapshot; successful clear rereads a surviving active request and its current tab', async () => {
+  const ui = fixture(finished, true)
+  const running = { result: 'running', status_code: 0, delivery_state: '' }
+  ui.history[0].reply(ui.response(running))
+  ui.calls[0].reply('旧的在途预览')
+  ui.calls[1].reply('旧的在途归档')
+  await flush()
+  const failed = ui.clear()
+  ui.history[1].reply(Response.json({ detail: '未清空' }, { status: 503 }))
+  await expect(failed).rejects.toThrow('未清空')
+  expect(ui.root.label).toContain('旧的在途预览')
+  expect(ui.history).toHaveLength(2)
+
+  const succeeded = ui.clear()
+  ui.history[2].reply(Response.json({ removed: 1 }))
+  expect(await succeeded).toBe(true)
+  await flush()
+  expect(ui.root.label).not.toContain('旧的在途预览')
+  expect(ui.calls).toHaveLength(2)
+  ui.history[3].reply(ui.response(running))
+  await flush()
+  expect(ui.calls).toHaveLength(4)
+  ui.calls[2].reply('更新后的在途预览')
+  ui.calls[3].reply('更新后的在途归档')
+  await flush()
+  expect(ui.root.label).toContain('更新后的在途预览')
+  expect(ui.root.label).toContain('更新后的在途归档')
+
+  // A regular refresh starts both reads. Finishing the detail last does not
+  // open another pair: this is still the same request and the same tab.
+  await ui.click('刷新')
+  expect(ui.history).toHaveLength(5)
+  expect(ui.calls).toHaveLength(6)
+  ui.calls[4].reply('刷新后的在途预览')
+  ui.calls[5].reply('刷新后的在途归档')
+  await flush()
+  ui.history[4].reply(ui.response(running))
+  await flush()
+  expect(ui.root.label).toContain('刷新后的在途预览')
+  expect(ui.calls).toHaveLength(6)
+})

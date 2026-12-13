@@ -20,20 +20,31 @@ import {
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
+import { useSystemStore } from '@/stores/system.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
 const props = defineProps<{ requestId: string; initialTab?: string; keyNames?: Record<string, string> }>()
 const emit = defineEmits<{ close: [] }>()
 const { copy } = useClipboard()
-const { record, loading, error, load } = useRequestDetailRecord(
+const { record, loading, error, load, resetAndLoad } = useRequestDetailRecord(
   () => props.requestId,
   operationsApi.detail,
 )
 const tab = ref('overview')
+const systemStore = useSystemStore()
+const requireFreshRecord = ref(false)
+watch(() => props.requestId, () => { requireFreshRecord.value = false }, { flush: 'sync' })
+watch(() => systemStore.historyGeneration, () => {
+  if (!props.requestId) return
+  // 已读快照可能已删除；先撤销旧读，确认本次详情仍存在后再取当前标签。
+  requireFreshRecord.value = true
+  resetAndLoad()
+}, { flush: 'sync' })
+const tabRequestId = computed(() => requireFreshRecord.value && !record.value ? '' : props.requestId)
 const {
   displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
-} = useRequestDetailLogs(() => props.requestId, () => tab.value === 'logs', operationsApi.logs)
+} = useRequestDetailLogs(() => tabRequestId.value, () => tab.value === 'logs', operationsApi.logs)
 const payloadError = ref('')
 const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
 const clientRequest = computed(() => payload.value?.payload?.client_request)
@@ -91,7 +102,7 @@ const signatureHasRisk = computed(() => {
 const previewReads = useReadOwner()
 let pendingPreviews: Promise<void> | undefined
 
-watch([() => props.requestId, () => tab.value === 'payload'], ([id], [previousId]) => {
+watch([tabRequestId, () => tab.value === 'payload'], ([id], [previousId]) => {
   previewReads.cancel()
   pendingPreviews = undefined
   if (id !== previousId) {
@@ -116,7 +127,7 @@ async function updatePreview<T>(
 }
 
 function loadCurrentTab() {
-  const id = props.requestId
+  const id = tabRequestId.value
   if (!id) return
   if (tab.value === 'logs') return loadLogs()
   if (tab.value !== 'payload') return
@@ -152,7 +163,7 @@ watch(
   { immediate: true },
 )
 // 同一轮更新中离开日志又切回，也需要接替已经作废的读取。
-watch(() => [props.requestId, tab.value], loadCurrentTab, { immediate: true })
+watch(() => [tabRequestId.value, tab.value], loadCurrentTab, { immediate: true })
 usePolling(
   async () => {
     if (!props.requestId || loading.value) return

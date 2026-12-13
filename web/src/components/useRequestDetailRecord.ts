@@ -37,13 +37,15 @@ export function useRequestDetailRecord(
     }
   }
 
-  watch(requestId, id => {
+  function resetAndLoad() {
     reads.cancel()
     record.value = null
     error.value = ''
-    if (id) void load()
+    if (requestId()) void load()
     else loading.value = false
-  }, { immediate: true, flush: 'sync' })
+  }
 
-  return { record, loading, error, load }
+  watch(requestId, resetAndLoad, { immediate: true, flush: 'sync' })
+
+  return { record, loading, error, load, resetAndLoad }
 }
