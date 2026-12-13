@@ -5,7 +5,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -116,145 +118,64 @@ type Defaults struct {
 	SpecifiedFields              map[string]bool
 }
 
-func (d Defaults) withSpec(field string) Defaults {
+// Apply profiles in order into one request-owned result. Profile lists are
+// additive, while an explicit model entry may replace them with an empty list.
+func (d *Defaults) apply(other Defaults, override bool) {
+	if d.GenerationConfigDefaults == nil {
+		d.GenerationConfigDefaults = make(map[string]any, len(other.GenerationConfigDefaults))
+	}
 	if d.SpecifiedFields == nil {
-		d.SpecifiedFields = map[string]bool{}
+		d.SpecifiedFields = make(map[string]bool, len(other.SpecifiedFields))
 	}
-	d.SpecifiedFields[field] = true
-	return d
-}
-
-func (d Defaults) merged(other Defaults) Defaults {
-	gen := map[string]any{}
-	for k, v := range d.GenerationConfigDefaults {
-		gen[k] = v
-	}
-	for k, v := range other.GenerationConfigDefaults {
-		gen[k] = v
-	}
-	tools := append([]string{}, d.DefaultTools...)
-	for _, t := range other.DefaultTools {
-		found := false
-		for _, x := range tools {
-			if x == t {
-				found = true
-				break
-			}
-		}
-		if !found {
-			tools = append(tools, t)
-		}
-	}
-	clear := append([]int{}, d.ClearGenerationConfigIndexes...)
-	for _, idx := range other.ClearGenerationConfigIndexes {
-		dup := false
-		for _, x := range clear {
-			if x == idx {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			clear = append(clear, idx)
-		}
-	}
-	lock := append([]int{}, d.LockGenerationConfigIndexes...)
-	for _, idx := range other.LockGenerationConfigIndexes {
-		dup := false
-		for _, x := range lock {
-			if x == idx {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			lock = append(lock, idx)
-		}
-	}
-	dropUnsupported := d.DropUnsupportedParams
+	maps.Copy(d.GenerationConfigDefaults, other.GenerationConfigDefaults)
+	maps.Copy(d.SpecifiedFields, other.SpecifiedFields)
 	if other.SpecifiedFields["drop_unsupported_params"] {
-		dropUnsupported = other.DropUnsupportedParams
-	} else if other.DropUnsupportedParams {
-		dropUnsupported = true
+		d.DropUnsupportedParams = other.DropUnsupportedParams
 	}
-	return Defaults{
-		IsImageModel:                 d.IsImageModel || other.IsImageModel,
-		DefaultTools:                 tools,
-		GenerationConfigDefaults:     gen,
-		ClearGenerationConfigIndexes: clear,
-		LockGenerationConfigIndexes:  lock,
-		SafetySettings:               firstNonNil(d.SafetySettings, other.SafetySettings),
-		DisableSafetySettings:        d.DisableSafetySettings || other.DisableSafetySettings,
-		DropUnsupportedParams:        dropUnsupported,
-		SpecifiedFields:              mergeFields(d.SpecifiedFields, other.SpecifiedFields),
-	}
-}
-
-func (d Defaults) overridden(other Defaults) Defaults {
-	gen := map[string]any{}
-	for k, v := range d.GenerationConfigDefaults {
-		gen[k] = v
-	}
-	if other.SpecifiedFields["generation_config_defaults"] {
-		for k, v := range other.GenerationConfigDefaults {
-			gen[k] = v
+	if !override {
+		d.IsImageModel = d.IsImageModel || other.IsImageModel
+		d.DisableSafetySettings = d.DisableSafetySettings || other.DisableSafetySettings
+		if other.SafetySettings != nil {
+			d.SafetySettings = other.SafetySettings
 		}
-	}
-	out := Defaults{
-		IsImageModel:                 d.IsImageModel,
-		DefaultTools:                 d.DefaultTools,
-		GenerationConfigDefaults:     gen,
-		ClearGenerationConfigIndexes: d.ClearGenerationConfigIndexes,
-		LockGenerationConfigIndexes:  d.LockGenerationConfigIndexes,
-		SafetySettings:               d.SafetySettings,
-		DisableSafetySettings:        d.DisableSafetySettings,
-		DropUnsupportedParams:        d.DropUnsupportedParams,
-		SpecifiedFields:              mergeFields(d.SpecifiedFields, other.SpecifiedFields),
+		d.DefaultTools = appendUnique(d.DefaultTools, other.DefaultTools)
+		d.ClearGenerationConfigIndexes = appendUnique(d.ClearGenerationConfigIndexes, other.ClearGenerationConfigIndexes)
+		d.LockGenerationConfigIndexes = appendUnique(d.LockGenerationConfigIndexes, other.LockGenerationConfigIndexes)
+		return
 	}
 	if other.SpecifiedFields["is_image_model"] {
-		out.IsImageModel = other.IsImageModel
+		d.IsImageModel = other.IsImageModel
 	}
 	if other.SpecifiedFields["default_tools"] {
-		out.DefaultTools = other.DefaultTools
+		d.DefaultTools = slices.Clone(other.DefaultTools)
 	}
 	if other.SpecifiedFields["clear_generation_config_indexes"] {
-		out.ClearGenerationConfigIndexes = other.ClearGenerationConfigIndexes
+		d.ClearGenerationConfigIndexes = slices.Clone(other.ClearGenerationConfigIndexes)
 	}
 	if other.SpecifiedFields["lock_generation_config_indexes"] {
-		out.LockGenerationConfigIndexes = other.LockGenerationConfigIndexes
+		d.LockGenerationConfigIndexes = slices.Clone(other.LockGenerationConfigIndexes)
 	}
 	if other.SpecifiedFields["safety_settings"] {
-		out.SafetySettings = other.SafetySettings
+		d.SafetySettings = other.SafetySettings
 	}
 	if other.SpecifiedFields["disable_safety_settings"] {
-		out.DisableSafetySettings = other.DisableSafetySettings
+		d.DisableSafetySettings = other.DisableSafetySettings
 	}
-	if other.SpecifiedFields["drop_unsupported_params"] {
-		out.DropUnsupportedParams = other.DropUnsupportedParams
-	}
-	return out
 }
 
-func firstNonNil(a, b [][]any) [][]any {
-	if b != nil {
-		return b
+func appendUnique[T comparable](dst, src []T) []T {
+	if dst == nil {
+		dst = make([]T, 0, len(src))
 	}
-	return a
-}
-
-func mergeFields(a, b map[string]bool) map[string]bool {
-	out := map[string]bool{}
-	for k := range a {
-		out[k] = true
+	for _, v := range src {
+		if !slices.Contains(dst, v) {
+			dst = append(dst, v)
+		}
 	}
-	for k := range b {
-		out[k] = true
-	}
-	return out
+	return dst
 }
 
 type profile struct {
-	name     string
 	exact    []string
 	prefixes []string
 	contains []string
@@ -262,10 +183,8 @@ type profile struct {
 }
 
 func (p profile) matches(model string) bool {
-	for _, x := range p.exact {
-		if model == x {
-			return true
-		}
+	if slices.Contains(p.exact, model) {
+		return true
 	}
 	for _, x := range p.prefixes {
 		if strings.HasPrefix(model, x) {
@@ -308,18 +227,12 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 	rev := snapshot.Revision
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
-	if cachedProf != nil && cachedRev == rev {
+	if rev != "" && cachedRev == rev {
 		return cachedProf, cachedOver, cachedTopDrop, cachedTopDropSpec
 	}
 	md, _ := snapshot.Document["model_defaults"].(map[string]any)
-	topDrop := false
-	topDropSpec := false
-	if md != nil {
-		if v, ok := md["drop_unsupported_params"]; ok {
-			topDrop = boolField(v)
-			topDropSpec = true
-		}
-	}
+	drop, topDropSpec := md["drop_unsupported_params"]
+	topDrop := boolField(drop)
 	profiles := []profile{}
 	if rawList, ok := md["profiles"].([]any); ok {
 		for _, item := range rawList {
@@ -327,7 +240,7 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 			if !ok {
 				continue
 			}
-			p := profile{name: stringField(m["name"])}
+			var p profile
 			if match, ok := m["match"].(map[string]any); ok {
 				p.exact = lowerStringSlice(match["exact"])
 				p.prefixes = lowerStringSlice(match["prefixes"])
@@ -339,20 +252,42 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 	}
 	overrides := map[string]Defaults{}
 	if models, ok := md["models"].(map[string]any); ok {
-		for k, v := range models {
-			if mm, ok := v.(map[string]any); ok {
-				overrides[NormalizeModelName(k)] = defaultsFromMapping(mm)
+		for key, spelling := range ConfiguredModelKeys(models) {
+			if mm, ok := models[spelling].(map[string]any); ok {
+				overrides[key] = defaultsFromMapping(mm)
 			}
 		}
 	}
-	cachedProf, cachedOver, cachedRev = profiles, overrides, rev
-	cachedTopDrop, cachedTopDropSpec = topDrop, topDropSpec
+	if rev != "" {
+		cachedProf, cachedOver, cachedRev = profiles, overrides, rev
+		cachedTopDrop, cachedTopDropSpec = topDrop, topDropSpec
+	}
 	return profiles, overrides, topDrop, topDropSpec
 }
 
-func stringField(v any) string {
-	s, _ := v.(string)
-	return s
+// ConfiguredModelKeys gives the panel and the runtime the same config entry.
+// Among valid mappings prefer an exact normalized key, then the first legacy
+// spelling in lexical order. A malformed entry must not hide a valid one.
+func ConfiguredModelKeys(models map[string]any) map[string]string {
+	out := make(map[string]string, len(models))
+	for key := range models {
+		norm := NormalizeModelName(key)
+		previous, found := out[norm]
+		if found {
+			_, valid := models[key].(map[string]any)
+			_, oldValid := models[previous].(map[string]any)
+			if valid != oldValid {
+				if valid {
+					out[norm] = key
+				}
+				continue
+			}
+		}
+		if !found || key == norm || (previous != norm && key < previous) {
+			out[norm] = key
+		}
+	}
+	return out
 }
 
 func stringSlice(v any) []string {
@@ -505,24 +440,13 @@ func coerceGenerationDefaults(raw map[string]any) map[string]any {
 		case "safety_settings":
 			out[k] = coerceSafetySettings(v)
 		default:
-			if _, ok := asInt(v); ok || isString(v) || isBool(v) || isNumber(v) {
-				out[k] = v
-			} else if _, ok := v.([]any); ok {
+			switch v.(type) {
+			case int, int64, float64, json.Number, string, bool, []any:
 				out[k] = v
 			}
 		}
 	}
 	return out
-}
-
-func isString(v any) bool { _, ok := v.(string); return ok }
-func isBool(v any) bool   { _, ok := v.(bool); return ok }
-func isNumber(v any) bool {
-	switch v.(type) {
-	case int, int64, float64, json.Number:
-		return true
-	}
-	return false
 }
 
 var thinkingLevelNames = map[string]int{
@@ -638,16 +562,16 @@ func ResolveDefaultsFrom(snapshot config.Snapshot, model string) Defaults {
 	result := Defaults{}
 	if topDropSpec {
 		result.DropUnsupportedParams = topDrop
-		result = result.withSpec("drop_unsupported_params")
+		result.SpecifiedFields = map[string]bool{"drop_unsupported_params": true}
 	}
 	for _, p := range profiles {
-		if p.matches(plain) || p.matches(canonical) {
-			result = result.merged(p.defaults)
+		if p.matches(plain) || (canonical != plain && p.matches(canonical)) {
+			result.apply(p.defaults, false)
 		}
 	}
 	for _, key := range []string{plain, canonical} {
 		if ov, ok := overrides[key]; ok {
-			result = result.overridden(ov)
+			result.apply(ov, true)
 			break
 		}
 	}
@@ -694,14 +618,7 @@ func EffectiveGenerationConfigOverrides(d Defaults) map[string]any {
 func LockedGenerationConfigOverrides(d Defaults) map[string]any {
 	out := map[string]any{}
 	for _, idx := range d.LockGenerationConfigIndexes {
-		cleared := false
-		for _, c := range d.ClearGenerationConfigIndexes {
-			if c == idx {
-				cleared = true
-				break
-			}
-		}
-		if cleared {
+		if slices.Contains(d.ClearGenerationConfigIndexes, idx) {
 			continue
 		}
 		for attr, slot := range GenerationConfigIndexByAttr {
@@ -757,7 +674,7 @@ func SnapThinkingLevelToSupported(model string, level int) (int, bool) {
 	if supported[level] {
 		return level, true
 	}
-	pos := indexOf(thinkingLevelOrder, level)
+	pos := slices.Index(thinkingLevelOrder, level)
 	best, bestPos := 0, -1
 	for i, lv := range thinkingLevelOrder {
 		if !supported[lv] {
@@ -778,15 +695,6 @@ func abs(x int) int {
 		return -x
 	}
 	return x
-}
-
-func indexOf(list []int, v int) int {
-	for i, x := range list {
-		if x == v {
-			return i
-		}
-	}
-	return -1
 }
 
 // SnapThinkingWireToModel coerces a wire thinking array to supported levels.

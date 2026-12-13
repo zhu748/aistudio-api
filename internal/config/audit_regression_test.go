@@ -130,3 +130,62 @@ func TestLoggingEditPreservesJSONAndRejectsSharedValues(t *testing.T) {
 		}
 	}
 }
+
+func TestReconnectReceiptTracksSnapshotAndRejectsUnreadableYAML(t *testing.T) {
+	const initial = "network: {disconnect_grace_seconds: 19}\n"
+	path := withTempConfig(t, initial)
+	first := Read()
+	before := first.ReconnectRevision()
+	if len(before) != 64 {
+		t.Fatal("missing initial field receipt")
+	}
+	for _, raw := range []string{
+		initial + "---\nother: 1\n",
+		"network: [\n",
+		"network: {disconnect_grace_seconds: 19, disconnect_grace_seconds: 20}\n",
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if bad := Read(); bad.Revision != first.Revision || bad.ReconnectRevision() != "" {
+			t.Fatal("rejected YAML reused the last good receipt or lost runtime configuration")
+		}
+		if _, err := EditReconnect(before, 20); !errors.Is(err, ErrNetworkEditUnsupported) {
+			t.Fatalf("edit of rejected configuration: %v", err)
+		}
+	}
+	Invalidate()
+	if Read().ReconnectRevision() != "" {
+		t.Fatal("invalid initial file offered for editing")
+	}
+	if err := WriteYAML("# fresh config\n"); err != nil {
+		t.Fatal(err)
+	}
+	missing := Read().ReconnectRevision()
+	if len(missing) != 64 || missing == before {
+		t.Fatal("missing field requires its own receipt")
+	}
+	saved, err := EditReconnect(missing, 20)
+	if err != nil || saved.ReconnectRevision() != Read().ReconnectRevision() || saved.ReconnectRevision() == missing {
+		t.Fatalf("saved receipt mismatch: %v", err)
+	}
+	if first.ReconnectRevision() != before {
+		t.Fatal("reading a newer generation mutated an older snapshot")
+	}
+}
+
+func BenchmarkReadReconnectRevision(b *testing.B) {
+	b.Setenv("AISTUDIO_CONFIG_FILE", "defaults.yaml")
+	Invalidate()
+	b.Cleanup(Invalidate)
+	want := Read().ReconnectRevision()
+	if len(want) != 64 {
+		b.Fatal("missing field receipt")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if Read().ReconnectRevision() != want {
+			b.Fatal("field receipt changed")
+		}
+	}
+}

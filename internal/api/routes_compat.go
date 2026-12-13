@@ -41,8 +41,8 @@ func (s *Server) handleCompat(w http.ResponseWriter, r *http.Request) {
 }
 
 func streamRequested(raw map[string]any) bool {
-	b, _ := application.CompatStreamFlag(raw["stream"])
-	return b
+	// NormalizeGenerationShape has already converted the stream flag.
+	return raw["stream"] == true
 }
 
 func compatTruthy(v any) bool {
@@ -58,33 +58,43 @@ func compatTruthy(v any) bool {
 	return false
 }
 
-func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
+// Only generation requests use this preflight. Claude token counting has
+// different validation and must not activate a resumable generation.
+func (s *Server) readCompatGeneration(w http.ResponseWriter, r *http.Request, shape application.GenerationShape) (map[string]any, bool) {
 	if r.Method != http.MethodPost {
 		s.writeCompatError(w, r, 405, "Method not allowed", "")
-		return
+		return nil, false
 	}
 	body, err := readBody(r)
 	if err != nil {
 		rejectResume(r.Context())
 		if errors.Is(err, ErrBodyTooLarge) {
 			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
-			return
+			return nil, false
 		}
 		s.writeCompatError(w, r, 400, "Unable to read request body", "invalid_request_error")
-		return
+		return nil, false
 	}
 	raw, err := application.ParseRawMap(body)
 	if err != nil {
 		rejectResume(r.Context())
 		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
-		return
+		return nil, false
 	}
-	if err := application.NormalizeGenerationShape(raw, application.ChatCompletionShape); err != nil {
+	if err := application.NormalizeGenerationShape(raw, shape); err != nil {
 		rejectResume(r.Context())
 		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
-		return
+		return nil, false
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
+	return raw, true
+}
+
+func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
+	raw, ok := s.readCompatGeneration(w, r, application.ChatCompletionShape)
+	if !ok {
+		return
+	}
 	req, model, err := s.Service.OpenAIRequestFromObject(r.Context(), raw)
 	if err != nil {
 		rejectResume(r.Context())
@@ -111,32 +121,10 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		s.writeCompatError(w, r, 405, "Method not allowed", "")
+	raw, ok := s.readCompatGeneration(w, r, application.ClaudeMessageShape)
+	if !ok {
 		return
 	}
-	body, err := readBody(r)
-	if err != nil {
-		rejectResume(r.Context())
-		if errors.Is(err, ErrBodyTooLarge) {
-			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
-			return
-		}
-		s.writeCompatError(w, r, 400, "Unable to read request body", "invalid_request_error")
-		return
-	}
-	raw, err := application.ParseRawMap(body)
-	if err != nil {
-		rejectResume(r.Context())
-		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
-		return
-	}
-	if err := application.NormalizeGenerationShape(raw, application.ClaudeMessageShape); err != nil {
-		rejectResume(r.Context())
-		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
-		return
-	}
-	requestctx.RecordRequestedParameters(r.Context(), raw)
 	if application.HasUnsupportedClaudeThread(raw) {
 		rejectResume(r.Context())
 		s.writeJSON(w, 400, map[string]any{
@@ -173,32 +161,10 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		s.writeCompatError(w, r, 405, "Method not allowed", "")
+	raw, ok := s.readCompatGeneration(w, r, application.ResponseShape)
+	if !ok {
 		return
 	}
-	body, err := readBody(r)
-	if err != nil {
-		rejectResume(r.Context())
-		if errors.Is(err, ErrBodyTooLarge) {
-			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
-			return
-		}
-		s.writeCompatError(w, r, 400, "Unable to read request body", "invalid_request_error")
-		return
-	}
-	raw, err := application.ParseRawMap(body)
-	if err != nil {
-		rejectResume(r.Context())
-		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
-		return
-	}
-	if err := application.NormalizeGenerationShape(raw, application.ResponseShape); err != nil {
-		rejectResume(r.Context())
-		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
-		return
-	}
-	requestctx.RecordRequestedParameters(r.Context(), raw)
 	req, model, err := s.Service.ResponsesRequestFromObject(r.Context(), raw)
 	if err != nil {
 		rejectResume(r.Context())

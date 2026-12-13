@@ -33,18 +33,20 @@ func EditReconnect(baseRevision string, seconds int) (Snapshot, error) {
 // ReconnectRevision returns an empty receipt for configurations that need the
 // raw editor. Absence of the field is itself a valid initial revision.
 func (s Snapshot) ReconnectRevision() string {
-	raw, revision := s.EditorYAML()
-	if revision != s.Revision {
+	if s.source != nil {
+		if s.source.invalidRevision != "" {
+			return ""
+		}
+		if s.Raw == s.source.raw {
+			return s.source.reconnectRevision
+		}
+	}
+	// Direct edit receipts are returned before a new file generation is read.
+	_, syntax, err := decodeYAML([]byte(s.Raw))
+	if err != nil {
 		return ""
 	}
-	if _, err := ParseYAML([]byte(raw)); err != nil {
-		return ""
-	}
-	var syntax yaml.Node
-	if err := yaml.Unmarshal([]byte(raw), &syntax); err != nil {
-		return ""
-	}
-	return reconnectFieldRevision(&syntax)
+	return reconnectFieldRevision(syntax)
 }
 
 func reconnectFieldRevision(syntax *yaml.Node) string {
@@ -97,19 +99,15 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 	if !reconnect && baseRevision != nil && !matchesRevision(*baseRevision, revision) {
 		return Snapshot{}, ErrConfigConflict
 	}
-	doc, err := ParseYAML(raw)
+	doc, syntax, err := decodeYAML(raw)
 	if err != nil {
 		if reconnect {
 			return Snapshot{}, ErrNetworkEditUnsupported
 		}
 		return Snapshot{}, fmt.Errorf("failed to parse config.yaml: %w", err)
 	}
-	var syntax yaml.Node
-	if err := yaml.Unmarshal(raw, &syntax); err != nil {
-		return Snapshot{}, err
-	}
 	if reconnect {
-		field := reconnectFieldRevision(&syntax)
+		field := reconnectFieldRevision(syntax)
 		if field == "" {
 			return Snapshot{}, ErrNetworkEditUnsupported
 		}
@@ -119,7 +117,7 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 	}
 	standaloneComments := len(syntax.Content) == 0
 	if standaloneComments {
-		syntax = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
+		syntax = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
 	}
 	unsupported := ErrNetworkEditUnsupported
 	if section == "logging" {
@@ -172,7 +170,7 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 	var rendered bytes.Buffer
 	enc := yaml.NewEncoder(&rendered)
 	enc.SetIndent(2)
-	if err := enc.Encode(&syntax); err != nil {
+	if err := enc.Encode(syntax); err != nil {
 		return Snapshot{}, err
 	}
 	if err := enc.Close(); err != nil {

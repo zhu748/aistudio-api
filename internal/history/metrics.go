@@ -84,7 +84,8 @@ func number(v any) float64 {
 // round(value, 2) does. Scaling before rounding can create a false halfway
 // case (for example 2.675 -> 267.5).
 func roundMetric(v float64) float64 {
-	out, _ := strconv.ParseFloat(strconv.FormatFloat(v, 'f', 2, 64), 64)
+	var buf [32]byte
+	out, _ := strconv.ParseFloat(string(strconv.AppendFloat(buf[:0], v, 'f', 2, 64)), 64)
 	return out
 }
 
@@ -251,9 +252,11 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	}
 	series := map[int64]*metricsGroup{}
 
+	// Scan overwrites all fields, including NULL scalars. Reuse the destinations
+	// instead of allocating a new escaping row for every SQLite result.
+	var row metricsRow
+	var accountName any
 	for rows.Next() {
-		var row metricsRow
-		var accountName any
 		if err := rows.Scan(&row.model, &row.accountID, &row.keyID, &row.result, &row.startedAt,
 			&row.elapsed, &row.firstByte, &accountName, &row.prompt, &row.completion,
 			&row.total, &row.reasoning, &row.cached, &row.finish, &row.attempts); err != nil {

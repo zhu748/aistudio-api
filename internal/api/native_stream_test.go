@@ -180,9 +180,18 @@ func TestNativeSDKTerminalPreservesReplayableParts(t *testing.T) {
 		get.Header.Set("x-aistudio-run-key", runKey)
 		resumed := httptest.NewRecorder()
 		h.ServeHTTP(resumed, get)
-		if resumed.Code != 200 || strings.Count(resumed.Body.String(), "data: ") != 1 ||
-			!strings.Contains(resumed.Body.String(), `"finishReason":"STOP"`) || !strings.Contains(resumed.Body.String(), signature) {
+		_, originalSuffix, hasFirstFrame := strings.Cut(original.Body.String(), "\n\n")
+		if resumed.Code != 200 || !hasFirstFrame || resumed.Body.String() != originalSuffix ||
+			strings.Count(originalSuffix, "data: ") != 1 || !strings.Contains(originalSuffix, `"finishReason":"STOP"`) || !strings.Contains(originalSuffix, signature) {
 			t.Fatalf("SDK replay did not return the exact terminal suffix: %d %q", resumed.Code, resumed.Body)
+		}
+		get = httptest.NewRequest(http.MethodGet, "/v1/request-resume?after=0", nil)
+		get.Header.Set("Authorization", "Bearer sk-test-key")
+		get.Header.Set("x-aistudio-run-key", runKey)
+		resumed = httptest.NewRecorder()
+		h.ServeHTTP(resumed, get)
+		if resumed.Code != 200 || resumed.Body.String() != original.Body.String() {
+			t.Fatalf("SDK full replay changed the stored content or terminal frame: %d %q", resumed.Code, resumed.Body)
 		}
 	})
 

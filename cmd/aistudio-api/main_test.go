@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,23 +49,21 @@ func TestKeepaliveSSRFAndURLValidation(t *testing.T) {
 		"fe80::1",
 	}
 	for _, h := range blockedHosts {
-		if !isDisallowedKeepaliveHost(h) {
-			t.Errorf("isDisallowedKeepaliveHost(%q) = false, want true", h)
+		if !config.IsDisallowedKeepaliveHost(h) {
+			t.Errorf("config.IsDisallowedKeepaliveHost(%q) = false, want true", h)
 		}
 	}
-	if isDisallowedKeepaliveAddr(netip.MustParseAddr("8.8.8.8")) {
+	if config.IsDisallowedKeepaliveAddr(netip.MustParseAddr("8.8.8.8")) {
 		t.Errorf("8.8.8.8 should be allowed")
 	}
-	if !isDisallowedKeepaliveAddr(netip.MustParseAddr("198.18.0.1")) {
+	if !config.IsDisallowedKeepaliveAddr(netip.MustParseAddr("198.18.0.1")) {
 		t.Errorf("benchmarking prefix 198.18.0.1 should be blocked")
 	}
 
-	uWithUser, _ := url.Parse("https://user:pass@example.com/healthz")
-	if validateKeepaliveURL(uWithUser) {
+	if _, ok := config.ValidateKeepaliveURL("https://user:pass@example.com/healthz", false); ok {
 		t.Errorf("keepalive URL with userinfo should be rejected")
 	}
-	uValid, _ := url.Parse("https://example.com/healthz")
-	if !validateKeepaliveURL(uValid) {
+	if _, ok := config.ValidateKeepaliveURL("https://example.com/healthz", false); !ok {
 		t.Errorf("normal https keepalive URL should be accepted")
 	}
 }
@@ -178,5 +176,41 @@ func TestEnsureAuthConfiguredGeneratesEphemeralPassword(t *testing.T) {
 	ensureAuthConfigured(sOpen)
 	if sOpen.WebPassword != "" {
 		t.Fatalf("expected open mode with AllowNoAuth=true not to generate WebPassword, got %q", sOpen.WebPassword)
+	}
+}
+
+func TestStartupDoesNotAccumulateSystemPresetsWithoutIDs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	const raw = `account_presets:
+  - name: no id
+  - id: 42
+    name: not a string
+  - id: fixture
+    name: Stable
+    account_ids: [a, null, b]
+    target_groups: [first, second]
+    target_tiers: [tier]
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", path)
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+	var presets []accounts.Preset
+	for range 2 {
+		store, err := accounts.NewStore(filepath.Join(dir, "accounts"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		loadConfigPresets(store)
+		presets = store.Presets()
+	}
+	if len(presets) != 1 || presets[0].ID != "fixture" || !presets[0].IsSystem ||
+		!slices.Equal(presets[0].AccountIDs, []string{"a", "b"}) ||
+		!slices.Equal(presets[0].TargetGroups, []string{"first", "second"}) ||
+		!slices.Equal(presets[0].TargetTiers, []string{"tier"}) {
+		t.Fatalf("after two starts, expected only the stable template: %+v", presets)
 	}
 }

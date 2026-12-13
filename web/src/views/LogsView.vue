@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from 'vue'
+import { ref, shallowRef, computed, watch, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, ArrowDownToLine, Radio, Pause } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { authApi } from '@/api/auth.ts'
@@ -42,7 +42,8 @@ const accountFilter = linkedFilter('account_id')
 const historical = ref(false)
 // Position only exists on the opt-in live stream, never on disk or in search text.
 type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number }
-const entries = ref<LiveEntry[]>([])
+// A received row is immutable once displayed. Only whole batches need reactivity.
+const entries = shallowRef<LiveEntry[]>([])
 const total = ref(0)
 const capacity = ref(0)
 const loadError = ref('')
@@ -87,11 +88,11 @@ const connLabel: Record<string, string> = {
 
 const visibleLogs = computed(() => {
   const needle = search.value.trim().toLowerCase()
-  let list = entries.value
-  if (needle) {
-    list = list.filter((e) => searchTextOf(e).includes(needle))
-  }
-  return order.value === 'desc' ? [...list].reverse() : list
+  const list = entries.value
+  const descending = order.value === 'desc'
+  if (!needle) return descending ? list.slice().reverse() : list
+  const matches = list.filter((e) => searchTextOf(e).includes(needle))
+  return descending ? matches.reverse() : matches
 })
 
 function applyFingerprintFilter(fp: string) {
@@ -215,7 +216,9 @@ function flushPendingEntries() {
     flushTimer = null
   }
   if (!pendingEntries.length) return
-  appendEntries(pendingEntries.splice(0, pendingEntries.length))
+  const batch = pendingEntries
+  pendingEntries = []
+  appendEntries(batch)
 }
 
 function queueLogEntry(entry: LiveEntry) {

@@ -117,6 +117,27 @@ func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
 	}
 }
 
+func TestMetricsDoesNotReuseOptionalFieldsFromPreviousRow(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
+	defer store.Close()
+	now := float64(time.Now().Unix())
+	firstByte := 120.0
+	store.Finish(Record{
+		RequestID: "rich", StartedAt: now - 1, AccountID: "fixture", Result: "success",
+		FirstByteMs: &firstByte, FinishReason: "STOP", Usage: map[string]any{"total_tokens": 7},
+	})
+	store.Finish(Record{RequestID: "sparse", StartedAt: now - 2, AccountID: "fixture", Result: "success"})
+	metrics, err := store.Metrics(now-10, now, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	totals := metrics["totals"].(map[string]any)
+	if totals["requests"] != 2 || totals["total_tokens"] != 7 || totals["first_byte_p50_ms"] != 120.0 ||
+		totals["finish_reasons"].(map[string]int)["STOP"] != 1 {
+		t.Fatalf("unexpected aggregate: %+v", totals)
+	}
+}
+
 func TestClearContextCountsDeletedRowsAndPreservesRunning(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
 	defer s.Close()

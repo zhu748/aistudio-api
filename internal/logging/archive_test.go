@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestLogArchiveReverseScanAcrossBlocks(t *testing.T) {
+func TestLogArchiveDescendingQueryAcrossBlocks(t *testing.T) {
 	// Exercise both a block split inside a long JSON line and a final line
 	// from a legacy file with no newline terminator.
 	long := strings.Repeat("Xc", 1<<17)
@@ -21,29 +21,41 @@ func TestLogArchiveReverseScanAcrossBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pad := range []string{"", "\n", strings.Repeat("\n", 1<<16)} {
+		dir := t.TempDir()
+		if err := StartArchive(dir); err != nil {
+			t.Fatal(err)
+		}
 		input := "{\"message\":\"old\"}\ninvalid\n" + string(middle) + "\r\n" +
 			"{\"message\":\"new\"}" + pad
+		if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(input), 0600); err != nil {
+			StopArchive()
+			t.Fatal(err)
+		}
+		rows, total, _, err := QueryArchiveContext(t.Context(), "ALL", "", "desc", "", "", "", "", 1, 3)
+		StopArchive()
 		var messages []string
-		err := scanJSONLReverse(t.Context(), strings.NewReader(input), int64(len(input)), func(row Entry) {
+		for _, row := range rows {
 			messages = append(messages, row.Message)
-		})
-		if err != nil || !slices.Equal(messages, []string{"new", long, "old"}) {
-			t.Fatalf("reverse scan with %d padding bytes read %d rows: %v", len(pad), len(messages), err)
+		}
+		if err != nil || total != 3 || !slices.Equal(messages, []string{"new", long, "old"}) {
+			t.Fatalf("archive query with %d padding bytes read %d of %d rows: %v", len(pad), len(messages), total, err)
 		}
 	}
 }
 
-func TestLogArchiveReverseScanStopsOnCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	input := "{\"message\":\"old\"}\n{\"message\":\"new\"}\n"
-	var messages []string
-	err := scanJSONLReverse(ctx, strings.NewReader(input), int64(len(input)), func(row Entry) {
-		messages = append(messages, row.Message)
-		cancel()
-	})
-	if !errors.Is(err, context.Canceled) || !slices.Equal(messages, []string{"new"}) {
-		t.Fatalf("cancelled reverse scan: messages=%v err=%v", messages, err)
+func TestLogArchiveScanClearsOmittedFields(t *testing.T) {
+	dir := t.TempDir()
+	if err := StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopArchive)
+	input := "{\"level\":\"ERROR\",\"request_id\":\"fixture\",\"message\":\"first\"}\n{\"message\":\"second\"}\n"
+	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rows, total, _, err := QueryArchiveContext(t.Context(), "ERROR", "", "desc", "", "fixture", "", "", 1, 10)
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].Message != "first" {
+		t.Fatalf("archive filter returned %+v, total=%d, err=%v", rows, total, err)
 	}
 }
 
@@ -52,9 +64,12 @@ func TestLogArchiveScanStopsOnCancellation(t *testing.T) {
 	defer cancel()
 	rows := strings.NewReader("{\"message\":\"first\"}\n{\"message\":\"second\"}\n")
 	var messages []string
-	err := scanJSONLFile(ctx, rows, func(row Entry) {
-		messages = append(messages, row.Message)
-		cancel()
+	err := scanArchiveLines(ctx, rows, func(line []byte, _ int64) {
+		var row Entry
+		if decodeArchiveLine(line, &row) {
+			messages = append(messages, row.Message)
+			cancel()
+		}
 	})
 	if !errors.Is(err, context.Canceled) || len(messages) != 1 || messages[0] != "first" {
 		t.Fatalf("cancelled archive scan: messages=%v err=%v", messages, err)

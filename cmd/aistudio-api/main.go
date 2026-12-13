@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -371,14 +370,6 @@ func configureAuthWithConsole(settings *config.Settings, console io.Writer) erro
 	return nil
 }
 
-func isDisallowedKeepaliveHost(host string) bool {
-	return config.IsDisallowedKeepaliveHost(host)
-}
-
-func isDisallowedKeepaliveAddr(addr netip.Addr) bool {
-	return config.IsDisallowedKeepaliveAddr(addr)
-}
-
 func keepaliveDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -390,10 +381,10 @@ func keepaliveDialContext(allowPrivate bool) func(ctx context.Context, network, 
 			return nil, fmt.Errorf("keepalive target resolved to disallowed address")
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(ips) == 0 {
-			if err != nil {
-				return nil, err
-			}
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
 			return nil, fmt.Errorf("keepalive dial failed for %s", host)
 		}
 		addrs := make([]netip.Addr, 0, len(ips))
@@ -412,19 +403,9 @@ func keepaliveDialContext(allowPrivate bool) func(ctx context.Context, network, 
 			}
 			lastErr = err
 		}
-		if lastErr != nil {
-			return nil, lastErr
-		}
-		return nil, fmt.Errorf("keepalive dial failed for %s", host)
+		// len(ips) > 0 and every address was validated before dialing.
+		return nil, lastErr
 	}
-}
-
-func validateKeepaliveURL(u *url.URL) bool {
-	if u == nil {
-		return false
-	}
-	_, ok := config.ValidateKeepaliveURL(u.String(), false)
-	return ok
 }
 
 func keepaliveLoop(ctx context.Context, rawURL string, interval time.Duration, allowPrivate bool) {
@@ -556,20 +537,24 @@ func presetUnchanged(existing, desired accounts.Preset) bool {
 func loadConfigPresets(store *accounts.Store) {
 	doc := config.Get()
 	list, _ := doc["account_presets"].([]any)
-	for _, item := range list {
-		m, ok := item.(map[string]any)
-		if !ok {
+	for index, item := range list {
+		m, _ := item.(map[string]any)
+		id := stringField(m["id"])
+		// Only interactive creation can assign a random ID. System presets
+		// cannot be deleted in the UI and must identify the same row on restart.
+		if id == "" {
+			logging.Warning("presets", "account_presets[%d] 缺少字符串 id，已跳过", index)
 			continue
 		}
 		p := accounts.Preset{
-			ID:           stringField(m["id"]),
+			ID:           id,
 			Name:         stringField(m["name"]),
 			Description:  stringField(m["description"]),
 			Action:       stringField(m["action"]),
 			IsSystem:     true,
-			AccountIDs:   []string{},
-			TargetTiers:  []string{},
-			TargetGroups: []string{},
+			AccountIDs:   stringListField(m["account_ids"]),
+			TargetTiers:  stringListField(m["target_tiers"]),
+			TargetGroups: stringListField(m["target_groups"]),
 		}
 		if p.Name == "" {
 			p.Name = "未命名预设"
@@ -577,33 +562,9 @@ func loadConfigPresets(store *accounts.Store) {
 		if p.Action == "" {
 			p.Action = "snapshot"
 		}
-		if list, ok := m["account_ids"].([]any); ok {
-			for _, x := range list {
-				if s, ok := x.(string); ok {
-					p.AccountIDs = append(p.AccountIDs, s)
-				}
-			}
-		}
-		if list, ok := m["target_tiers"].([]any); ok {
-			for _, x := range list {
-				if s, ok := x.(string); ok {
-					p.TargetTiers = append(p.TargetTiers, s)
-				}
-			}
-		}
-		if list, ok := m["target_groups"].([]any); ok {
-			for _, x := range list {
-				if s, ok := x.(string); ok {
-					p.TargetGroups = append(p.TargetGroups, s)
-				}
-			}
-		}
-		if p.ID != "" {
-			// Python startup keeps a user-owned preset when a configuration
-			// template introduces the same ID. Do not silently rewrite user data.
-			if existing, ok := store.GetPreset(p.ID); ok && (!existing.IsSystem || presetUnchanged(existing, p)) {
-				continue
-			}
+		// A config template must not overwrite a user-owned preset.
+		if existing, ok := store.GetPreset(p.ID); ok && (!existing.IsSystem || presetUnchanged(existing, p)) {
+			continue
 		}
 		if err := store.SavePreset(p); err != nil {
 			logging.Warning("presets", "store.SavePreset failed: %v", err)
@@ -614,4 +575,15 @@ func loadConfigPresets(store *accounts.Store) {
 func stringField(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func stringListField(v any) []string {
+	values, _ := v.([]any)
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if s, ok := value.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }

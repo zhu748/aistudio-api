@@ -14,9 +14,8 @@ import (
 const archiveIndexDepth = 500
 
 type archiveFilter struct {
-	minRank                                       int
-	search, category, requestID, model, accountID string
-	asc                                           bool
+	entryFilter
+	asc bool
 }
 type archiveIndex struct {
 	filter archiveFilter
@@ -53,7 +52,7 @@ func (h *archiveLocators) offer(loc archiveLocator, end int) {
 }
 
 func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int) (int, error) {
-	cacheable := end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
+	cacheable := end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.categoryExact)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
 	var index archiveIndex
 	var hit bool
 	if cacheable {
@@ -67,9 +66,12 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 			target = &archiveLocators{asc: h.asc}
 			limit = archiveIndexDepth
 		}
+		var entry Entry
 		err := scanArchiveLines(ctx, io.NewSectionReader(file, 0, info.Size()), func(line []byte, offset int64) {
-			var entry Entry
-			if !decodeArchiveLine(line, &entry) || !matchesEntry(entry, filter.minRank, filter.search, filter.category, filter.requestID, filter.model, filter.accountID) {
+			// Decode into reusable storage, clearing omitted fields between
+			// records so partial legacy rows cannot inherit metadata.
+			entry = Entry{}
+			if !decodeArchiveLine(line, &entry) || !filter.matches(&entry) {
 				return
 			}
 			index.total++

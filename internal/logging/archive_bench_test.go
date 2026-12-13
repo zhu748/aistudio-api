@@ -9,6 +9,15 @@ import (
 )
 
 func BenchmarkArchiveDescendingFirstPage(b *testing.B) {
+	benchmarkArchiveDescending(b, 1)
+}
+
+func BenchmarkArchiveDescendingUncached(b *testing.B) {
+	// End of page 6 is beyond the shallow archive index's cache depth.
+	benchmarkArchiveDescending(b, 6)
+}
+
+func benchmarkArchiveDescending(b *testing.B, page int) {
 	dir := b.TempDir()
 	if err := StartArchive(dir); err != nil {
 		b.Fatal(err)
@@ -23,7 +32,7 @@ func BenchmarkArchiveDescendingFirstPage(b *testing.B) {
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
 	for b.Loop() {
-		rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", "", "desc", "", "", "", "", 1, 100)
+		rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", "", "desc", "", "", "", "", page, 100)
 		if err != nil || len(rows) != 100 || total != count {
 			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
 		}

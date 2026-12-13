@@ -647,24 +647,11 @@ func entryThinkingLevelAndLock(entry map[string]any) (string, bool, bool) {
 	return levelName, locked, lockSet
 }
 
-// Reuse the spelling already present in an upgraded Python config, instead of
-// introducing two model entries that normalize to the same runtime key.
-func thinkingModelKeys(raw map[string]any) map[string]string {
-	out := make(map[string]string, len(raw))
-	for _, k := range slices.Sorted(maps.Keys(raw)) {
-		norm := modeldefs.NormalizeModelName(k)
-		if _, exists := out[norm]; !exists || k == norm {
-			out[norm] = k
-		}
-	}
-	return out
-}
-
 func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string]any {
 	doc := snapshot.Document
 	md, _ := doc["model_defaults"].(map[string]any)
 	rawModels, _ := md["models"].(map[string]any)
-	configuredNames := thinkingModelKeys(rawModels)
+	configuredNames := modeldefs.ConfiguredModelKeys(rawModels)
 	known := map[string]bool{}
 	models := make([]map[string]any, 0)
 	if s.Discovery != nil {
@@ -677,10 +664,7 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 			known[normID] = true
 			display, _ := m["displayName"].(string)
 			levels := extractThinkingIntLevels(m["thinkingLevels"])
-			var defaultLevel any
-			if m["defaultThinkingLevel"] != nil {
-				defaultLevel = m["defaultThinkingLevel"]
-			}
+			defaultLevel := m["defaultThinkingLevel"]
 			// Explicit model-level override in config.yaml
 			var modelEntry map[string]any
 			if k, exists := configuredNames[normID]; exists {
@@ -690,17 +674,8 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 
 			// Effective merged config via modeldefs
 			resolved := modeldefs.ResolveDefaultsFrom(snapshot, id)
-			effLevel := ""
-			if resolved.GenerationConfigDefaults != nil {
-				effLevel = extractThinkingConfigLevel(resolved.GenerationConfigDefaults["thinking_config"])
-			}
-			effLocked := false
-			for _, idx := range resolved.LockGenerationConfigIndexes {
-				if idx == wire.GCThinkingConfig {
-					effLocked = true
-					break
-				}
-			}
+			effLevel := extractThinkingConfigLevel(resolved.GenerationConfigDefaults["thinking_config"])
+			effLocked := slices.Contains(resolved.LockGenerationConfigIndexes, wire.GCThinkingConfig)
 			source := "default"
 			if explicitLevel != "" {
 				source = "model"
@@ -853,7 +828,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		if models == nil {
 			models = map[string]any{}
 		}
-		names := thinkingModelKeys(models)
+		names := modeldefs.ConfiguredModelKeys(models)
 		for _, item := range validated {
 			key := item.key
 			if k, exists := names[key]; exists {

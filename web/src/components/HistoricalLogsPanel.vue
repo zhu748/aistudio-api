@@ -30,7 +30,16 @@ const { displayed, loading, error, load, refresh, turn, clear, invalidate } = us
   archiveFilters(),
   (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
 )
+let scopeTimer: ReturnType<typeof setTimeout> | undefined
+function cancelScopeQuery() {
+  if (scopeTimer !== undefined) {
+    clearTimeout(scopeTimer)
+    scopeTimer = undefined
+  }
+}
 function submitDraft() {
+  // Submitting already reads the current scope; never sample the draft again later.
+  cancelScopeQuery()
   return load(1, archiveFilters())
 }
 function filterByFp(fp: string) {
@@ -38,28 +47,26 @@ function filterByFp(fp: string) {
   void submitDraft()
 }
 usePageRefresh(refresh)
-let scopePending = false
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
     () => props.category, () => props.requestId, () => props.model, () => props.accountId],
-  ([text, linked, ...scope], [oldText, oldLinked, ...previous], onCleanup) => {
+  ([text, linked, ...scope], [oldText, oldLinked, ...previous]) => {
     // Archive search can be an unsubmitted local draft. Unrelated URL fields don't own it.
     if (text !== oldText || linked !== oldLinked) search.value = text ?? ''
     clear(archiveFilters())
-    if (!scopePending && scope.every((value, i) => value === previous[i])) {
+    if (scopeTimer === undefined && scope.every((value, i) => value === previous[i])) {
       void load(1)
       return
     }
-    scopePending = true
-    const timer = setTimeout(() => {
-      scopePending = false
-      void submitDraft()
-    }, 300)
-    onCleanup(() => clearTimeout(timer))
+    cancelScopeQuery()
+    scopeTimer = setTimeout(submitDraft, 300)
   },
   { immediate: true },
 )
-onUnmounted(invalidate)
+onUnmounted(() => {
+  cancelScopeQuery()
+  invalidate()
+})
 </script>
 
 <template>

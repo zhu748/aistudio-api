@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"aistudioapi/internal/config"
@@ -113,5 +114,97 @@ func BenchmarkStaticCanonicalName(b *testing.B) {
 				CanonicalizeModelAlias(model)
 			}
 		})
+	}
+}
+
+func TestResolveDefaultsMatchesPanelOnDuplicateModelNames(t *testing.T) {
+	doc, err := config.ParseYAML([]byte(`model_defaults:
+  models:
+    custom: {generation_config_defaults: {max_tokens: 9}}
+    models/Custom: {generation_config_defaults: {max_tokens: 10}}
+    models/Other: {generation_config_defaults: {max_tokens: 22}}
+    Other: {generation_config_defaults: {max_tokens: 23}}
+    fallback: null
+    models/Fallback: {generation_config_defaults: {max_tokens: 24}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 64 {
+		// Rebuild for distinct revisions rather than reusing the first map iteration.
+		snapshot := config.Snapshot{Document: doc, Revision: strconv.Itoa(i)}
+		for name, want := range map[string]int{"models/Custom": 9, "other": 23, "fallback": 24} {
+			got := ResolveDefaultsFrom(snapshot, name).GenerationConfigDefaults["max_tokens"]
+			if got != want {
+				t.Fatalf("model %s: used %v, want the panel's %d", name, got, want)
+			}
+		}
+	}
+}
+
+func TestResolveDefaultsMergeOrderAndResultIsolation(t *testing.T) {
+	doc, err := config.ParseYAML([]byte(`model_defaults:
+  drop_unsupported_params: true
+  profiles:
+    - match: {prefixes: [sample-]}
+      default_tools: [a, b, a]
+      generation_config_defaults: {max_tokens: 10, top_k: 2}
+      clear_generation_config_indexes: [3, 6, 3]
+      lock_generation_config_indexes: [4, 5]
+    - match: {contains: [test]}
+      default_tools: [c, a]
+      generation_config_defaults: {max_tokens: 20}
+      clear_generation_config_indexes: [6, 9]
+      lock_generation_config_indexes: [5, 8]
+      drop_unsupported_params: false
+  models:
+    sample-test:
+      generation_config_defaults: {top_k: 8}
+      lock_generation_config_indexes: []
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := config.Snapshot{Document: doc, Revision: "merge"}
+	for range 2 {
+		d := ResolveDefaultsFrom(snapshot, "sample-test")
+		if d.DropUnsupportedParams || !d.SpecifiedFields["drop_unsupported_params"] ||
+			!reflect.DeepEqual(d.DefaultTools, []string{"a", "b", "c"}) ||
+			!reflect.DeepEqual(d.ClearGenerationConfigIndexes, []int{3, 6, 9}) ||
+			!reflect.DeepEqual(d.LockGenerationConfigIndexes, []int{}) ||
+			!reflect.DeepEqual(d.GenerationConfigDefaults, map[string]any{"max_tokens": 20, "top_k": 8}) {
+			t.Fatalf("merged defaults = %+v", d)
+		}
+		d.DefaultTools[0] = "edited"
+		d.ClearGenerationConfigIndexes[0] = 99
+		delete(d.SpecifiedFields, "drop_unsupported_params")
+		d.GenerationConfigDefaults["max_tokens"] = 0
+	}
+}
+
+func BenchmarkResolveDefaultsFrom(b *testing.B) {
+	b.Setenv("AISTUDIO_CONFIG_FILE", "../config/defaults.yaml")
+	config.Invalidate()
+	b.Cleanup(config.Invalidate)
+	snapshot := config.Read()
+	for _, name := range []string{"gemini-fixture", "gemini-fixture-image"} {
+		b.Run(name, func(b *testing.B) {
+			if ResolveDefaultsFrom(snapshot, name).GenerationConfigDefaults["max_tokens"] != 65536 {
+				b.Fatal("profile not matched")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ResolveDefaultsFrom(snapshot, name)
+			}
+		})
+	}
+}
+
+func TestUnversionedSnapshotsDoNotShareResolvedProfiles(t *testing.T) {
+	for _, value := range []bool{true, false} {
+		s := config.Snapshot{Document: map[string]any{"model_defaults": map[string]any{"drop_unsupported_params": value}}}
+		if d := ResolveDefaultsFrom(s, "sample"); d.DropUnsupportedParams != value {
+			t.Fatalf("used another snapshot's setting, expected %t", value)
+		}
 	}
 }

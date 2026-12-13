@@ -400,6 +400,11 @@ func (s *Server) streamSendTimeout() time.Duration {
 }
 
 type sseWriter struct {
+	// Encoding uses separate scratch space and a lock so a heartbeat can
+	// still write while a large event is being serialized.
+	eventMu sync.Mutex
+	frame   bytes.Buffer
+
 	mu          sync.Mutex
 	w           http.ResponseWriter
 	sendTimeout time.Duration
@@ -460,23 +465,31 @@ func (sw *sseWriter) event(name string, data any) error {
 	return sw.eventWithKind(name, data, unknownSSEFrame)
 }
 
+// Reuse ordinary event buffers, but don't pin a large single event for the
+// lifetime of a stream (or long-lived dashboard log connection).
+const maxRetainedSSEFrame = 16 << 10
+
 func (sw *sseWriter) eventWithKind(name string, data any, kind sseFrameKind) error {
-	var frame bytes.Buffer
+	sw.eventMu.Lock()
+	defer sw.eventMu.Unlock()
+
+	frame := &sw.frame
+	frame.Reset()
+	defer func() {
+		if frame.Cap() > maxRetainedSSEFrame {
+			*frame = bytes.Buffer{}
+		}
+	}()
 	if name != "" {
 		frame.WriteString("event: ")
 		frame.WriteString(name)
 		frame.WriteByte('\n')
 	}
 	frame.WriteString("data: ")
-	if s, ok := data.(string); ok {
-		frame.WriteString(s)
-		frame.WriteByte('\n')
-	} else {
-		enc := json.NewEncoder(&frame)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(data); err != nil {
-			return err
-		}
+	enc := json.NewEncoder(frame)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(data); err != nil {
+		return err
 	}
 	frame.WriteByte('\n')
 	return sw.writeFrame(frame.Bytes(), kind)

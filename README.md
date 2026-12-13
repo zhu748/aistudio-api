@@ -175,6 +175,9 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
 
 运行时配置默认读取工作目录下的 `config.yaml`（可通过 `AISTUDIO_CONFIG_FILE` 指定路径），支持面板编辑与热重载（原子写入 + 乐观锁修订校验）。配置使用单份 YAML 映射。运行中遇到外部写入的无效配置时，服务继续使用上一次读取成功的版本。完整环境变量示例请参见 [`.env.example`](.env.example)。
 
+- `account_presets` 中的系统预设需要稳定且唯一的字符串 `id`。启动时会跳过缺失或非字符串的 ID 并记录警告，不再为同一模板反复生成新预设。已有预设不会被自动删除；面板新建的自定义预设仍可自动生成 ID。
+- `model_defaults.models` 中若多个键指向同一个规范化模型名，控制台和运行时会从有效配置映射中优先选择规范名（如 `gemini-4-argon`），否则按原始键的字典序选择第一项。建议只保留一种拼写。
+
 常用环境变量速查：
 
 | 变量 | 默认值 | 说明 |
@@ -266,6 +269,7 @@ bun scripts/verify_static_assets.mjs static static
 
 ## 延伸文档
 
+- [代码审查与修复报告](docs/CODE_REVIEW_2026-11.md)（后续审查统一追加到此文件）
 - [系统架构说明](docs/ARCHITECTURE.md)
 - [Wire 协议规格](docs/WIRE_SPECIFICATION.md)
 - [WAA 证明签名架构](docs/WAA_VM_ARCHITECTURE.md)

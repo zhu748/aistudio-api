@@ -249,3 +249,52 @@ test('cursorless backend keeps the original clear semantics', async () => {
   spyOn(systemApi, 'clearLogs').mockResolvedValue({ ok: true, removed: 2, total: 0, capacity: 100 })
   await ui.d.handleClear(); ui.flush(); expect(ui.shown()).toEqual([])
 })
+
+test('submitting an archive query cancels the pending automatic read for the same scope', async () => {
+  const { props, d, read } = panel()
+  jest.advanceTimersByTime(300); await nextTick(); read.mockClear()
+  props.model = 'B'; await nextTick()
+  jest.advanceTimersByTime(100)
+  d.search.value = 'submitted'
+  await d.submitDraft()
+  d.search.value = 'unsubmitted'
+  jest.advanceTimersByTime(300); await nextTick()
+  expect(read.mock.calls.map(([params]) => [params.get('model'), params.get('search')]))
+    .toEqual([['B', 'submitted']])
+})
+
+test('a high-volume live batch replaces rows and keeps the most recent 1000 in both sort orders', () => {
+  const ui = liveRows(); ui.ready()
+  ui.snapshot(1, ['old'])
+  for (let i = 2; i <= 2050; i++) ui.row(i, `row ${i}`)
+  ui.flush()
+  const expected = Array.from({ length: 1000 }, (_, i) => `row ${i + 1051}`)
+  expect(ui.shown()).toEqual(expected)
+  expect(ui.d.visibleLogs.value.map((x: { message: string }) => x.message)).toEqual([...expected].reverse())
+  ui.d.order.value = 'asc'
+  expect(ui.d.visibleLogs.value.map((x: { message: string }) => x.message)).toEqual(expected)
+})
+
+// Opt-in benchmark: AISTUDIO_BENCH_LOGS=1 bun test tests/logRouteFilters.test.ts -t "live log benchmark".
+if (Bun.env.AISTUDIO_BENCH_LOGS) {
+  test('live log benchmark: flush and search a 1,000-row view', () => {
+    const ui = liveRows(); ui.ready()
+    ui.d.search.value = 'row'
+    let cursor = 0
+    function batch(count: number) {
+      for (let i = 0; i < count; i++) ui.row(++cursor, `row ${cursor}`)
+      ui.flush()
+      return ui.d.visibleLogs.value.length
+    }
+    batch(1000)
+    for (let i = 0; i < 30; i++) batch(100)
+    const samples = Array.from({ length: 7 }, () => {
+      const start = process.cpuUsage()
+      for (let i = 0; i < 100; i++) batch(100)
+      const cpu = process.cpuUsage(start)
+      return (cpu.user + cpu.system) / 1000
+    })
+    expect(ui.d.visibleLogs.value).toHaveLength(1000)
+    console.info('100 batches of 100 frames, process CPU ms:', samples.map(x => x.toFixed(1)).join(', '))
+  })
+}

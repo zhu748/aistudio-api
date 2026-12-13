@@ -498,8 +498,6 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 		}
 	}()
 
-	minRank := queryMinRank(level)
-	searchLower := strings.ToLower(strings.TrimSpace(search))
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 
 	start := archivePageOffset(page, pageSize)
@@ -508,7 +506,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	// Keep only small ranked locators, not all matched messages, and reread the
 	// requested page from the same pinned files and lengths.
 	best := archiveLocators{asc: asc}
-	filter := archiveFilter{minRank, searchLower, category, requestID, model, accountID, asc}
+	filter := archiveFilter{newEntryFilter(level, search, category, requestID, model, accountID), asc}
 	total := 0
 	for i, f := range files {
 		if err := ctx.Err(); err != nil {
@@ -575,10 +573,6 @@ func decodeArchiveLine(line []byte, e *Entry) bool {
 	return len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, e) == nil
 }
 
-func scanJSONLFile(ctx context.Context, r io.Reader, fn func(Entry)) error {
-	return scanArchiveLines(ctx, r, func(line []byte, _ int64) { visitArchiveLine(line, fn) })
-}
-
 func scanArchiveLines(ctx context.Context, r io.Reader, fn func([]byte, int64)) error {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var longLine []byte
@@ -608,55 +602,6 @@ func scanArchiveLines(ctx context.Context, r io.Reader, fn func([]byte, int64)) 
 				return nil
 			}
 			return err
-		}
-	}
-}
-
-// scanJSONLReverse visits newest lines first using one block and space for a
-// line that spans blocks. The carry is kept in reverse order while it grows.
-func scanJSONLReverse(ctx context.Context, r io.ReaderAt, size int64, fn func(Entry)) error {
-	var block [64 << 10]byte
-	var carry []byte
-	for end := size; end > 0; {
-		length := min(int64(len(block)), end)
-		end -= length
-		chunk := block[:length]
-		if _, err := r.ReadAt(chunk, end); err != nil {
-			return err
-		}
-		for len(chunk) > 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			newline := bytes.LastIndexByte(chunk, '\n')
-			line := chunk[newline+1:]
-			if newline < 0 || len(carry) > 0 {
-				slices.Reverse(line)
-				carry = append(carry, line...)
-				if newline < 0 {
-					break
-				}
-				slices.Reverse(carry)
-				line = carry
-			}
-			visitArchiveLine(line, fn)
-			carry = carry[:0]
-			chunk = chunk[:newline]
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	slices.Reverse(carry)
-	visitArchiveLine(carry, fn)
-	return nil
-}
-
-func visitArchiveLine(line []byte, fn func(Entry)) {
-	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-		var e Entry
-		if json.Unmarshal(trimmed, &e) == nil {
-			fn(e)
 		}
 	}
 }
@@ -704,50 +649,68 @@ func WithMeta(level, name, requestID, model, accountID, stage string, sigMeta ma
 	emit(level, name, requestID, model, accountID, stage, sigMeta, message, args...)
 }
 
-func matchesEntry(e Entry, minRank int, searchLower, category, requestID, model, accountID string) bool {
-	if levelRank[e.Level] < minRank {
+type entryFilter struct {
+	minRank                                                      int
+	search, category, categoryExact, requestID, model, accountID string
+	hasModel                                                     bool
+}
+
+func newEntryFilter(level, search, category, requestID, model, accountID string) entryFilter {
+	f := entryFilter{
+		minRank: queryMinRank(level), search: strings.ToLower(strings.TrimSpace(search)),
+		requestID: requestID, model: strings.TrimPrefix(model, "models/"), hasModel: model != "", accountID: accountID,
+	}
+	switch normalized := strings.ToLower(strings.TrimSpace(category)); normalized {
+	case "", "all":
+	case "model", "system", "thought_signature":
+		f.category = normalized
+	default:
+		// Custom categories and names are compared exactly as supplied.
+		f.categoryExact = category
+	}
+	return f
+}
+
+func (f entryFilter) all() bool {
+	return f == (entryFilter{})
+}
+
+func (f entryFilter) matches(e *Entry) bool {
+	if levelRank[e.Level] < f.minRank {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(category)) {
-	case "", "all":
-	case "model":
-		if e.Category != "model" {
-			return false
-		}
-	case "system":
-		if e.Category != "system" {
+	switch f.category {
+	case "model", "system":
+		if e.Category != f.category {
 			return false
 		}
 	case "thought_signature":
 		if e.Name != "thought_signature" && e.Name != "aistudio.thought_signature" && e.SigMeta == nil {
 			return false
 		}
-	default:
-		if e.Category != category && e.Name != category {
-			return false
-		}
 	}
-	if requestID != "" && e.RequestID != requestID {
+	if f.categoryExact != "" && e.Category != f.categoryExact && e.Name != f.categoryExact {
 		return false
 	}
-	if model != "" && strings.TrimPrefix(e.Model, "models/") != strings.TrimPrefix(model, "models/") {
+	if f.requestID != "" && e.RequestID != f.requestID {
 		return false
 	}
-	if accountID != "" && e.AccountID != accountID {
+	if f.hasModel && strings.TrimPrefix(e.Model, "models/") != f.model {
 		return false
 	}
-	if searchLower != "" {
-		if !strings.Contains(strings.ToLower(e.Message), searchLower) &&
-			!strings.Contains(strings.ToLower(e.Name), searchLower) &&
-			!strings.Contains(strings.ToLower(e.Level), searchLower) &&
-			!strings.Contains(strings.ToLower(e.Stage), searchLower) &&
-			!strings.Contains(strings.ToLower(e.TS), searchLower) &&
-			!strings.Contains(strings.ToLower(e.Category), searchLower) &&
-			!strings.Contains(strings.ToLower(e.RequestID), searchLower) &&
-			!strings.Contains(strings.ToLower(e.Model), searchLower) &&
-			!strings.Contains(strings.ToLower(e.AccountID), searchLower) {
-			return false
-		}
+	if f.accountID != "" && e.AccountID != f.accountID {
+		return false
+	}
+	if search := f.search; search != "" {
+		return strings.Contains(strings.ToLower(e.Message), search) ||
+			strings.Contains(strings.ToLower(e.Name), search) ||
+			strings.Contains(strings.ToLower(e.Level), search) ||
+			strings.Contains(strings.ToLower(e.Stage), search) ||
+			strings.Contains(strings.ToLower(e.TS), search) ||
+			strings.Contains(strings.ToLower(e.Category), search) ||
+			strings.Contains(strings.ToLower(e.RequestID), search) ||
+			strings.Contains(strings.ToLower(e.Model), search) ||
+			strings.Contains(strings.ToLower(e.AccountID), search)
 	}
 	return true
 }
@@ -789,32 +752,76 @@ func QueryWithCursor(level string, limit int, search, order, category, requestID
 
 // QuerySnapshot captures rows and their clear watermark under the same lock.
 func QuerySnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, RingCursor) {
+	filter := newEntryFilter(level, search, category, requestID, model, accountID)
+	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 	std.mu.Lock()
-	entries := std.snapshotLocked()
 	cursor := std.cursorLocked()
+	if filter.all() {
+		offset := 0
+		if limit > 0 {
+			offset = max(0, cursor.Size-limit)
+		}
+		out := std.snapshotFromLocked(offset)
+		std.mu.Unlock()
+		if !asc {
+			slices.Reverse(out)
+		}
+		if out == nil {
+			out = []Entry{}
+		}
+		return out, cursor.Size, cursor
+	}
+	if filter.search == "" && limit > 0 && limit < cursor.Size {
+		// A bounded query with cheap filters need not copy the whole ring.
+		// A text search may lower-case thousands of messages; keep it outside mu.
+		out, total := std.recentLocked(filter, limit)
+		std.mu.Unlock()
+		if asc {
+			slices.Reverse(out)
+		}
+		return out, total, cursor
+	}
+	entries := std.snapshotLocked()
 	std.mu.Unlock()
 
-	minRank := queryMinRank(level)
-	searchLower := strings.ToLower(strings.TrimSpace(search))
 	out := entries[:0]
-	if out == nil {
-		out = []Entry{}
-	}
-	for _, e := range entries {
-		if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
-			out = append(out, e)
+	for i := range entries {
+		if filter.matches(&entries[i]) {
+			out = append(out, entries[i])
 		}
 	}
 	total := len(out)
-	// out is already in ascending chronological (ring_seq) order.
-	// Always keep the newest `limit` entries before ordering!
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
+	if limit > 0 && total > limit {
+		out = out[total-limit:]
 	}
-	if strings.ToLower(strings.TrimSpace(order)) != "asc" {
+	if !asc {
 		slices.Reverse(out)
 	}
+	if out == nil {
+		out = []Entry{}
+	}
 	return out, total, cursor
+}
+
+// recentLocked counts all matches while copying at most limit newest entries.
+func (l *Logger) recentLocked(filter entryFilter, limit int) ([]Entry, int) {
+	out := make([]Entry, 0, limit)
+	total := 0
+	index := (l.head + l.count - 1) % l.capacity
+	for range l.count {
+		entry := &l.ring[index]
+		if filter.matches(entry) {
+			total++
+			if len(out) < limit {
+				out = append(out, *entry)
+			}
+		}
+		index--
+		if index < 0 {
+			index = l.capacity - 1
+		}
+	}
+	return out, total
 }
 
 // QuerySinceSeq returns matching entries in ascending order and the cursor of
@@ -825,12 +832,11 @@ func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, ac
 	entries := std.snapshotSinceLocked(afterSeq)
 	std.mu.Unlock()
 
-	minRank := queryMinRank(level)
-	searchLower := strings.ToLower(strings.TrimSpace(search))
+	filter := newEntryFilter(level, search, category, requestID, model, accountID)
 	out := entries[:0]
-	for _, e := range entries {
-		if matchesEntry(e, minRank, searchLower, category, requestID, model, accountID) {
-			out = append(out, e)
+	for i := range entries {
+		if filter.matches(&entries[i]) {
+			out = append(out, entries[i])
 		}
 	}
 	if len(out) == 0 {

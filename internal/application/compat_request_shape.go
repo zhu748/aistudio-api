@@ -85,10 +85,25 @@ type shapeCheck struct {
 	countOnly bool
 }
 
-func (c *shapeCheck) add(path, detail string) {
+// Carry a message field's location without formatting a separate path for
+// every valid item. Only the first three errors need printable locations.
+type shapePath struct {
+	list  string
+	index int
+	field string
+}
+
+func (p shapePath) String() string {
+	if p.list != "" {
+		return fmt.Sprintf("%s.%d.%s", p.list, p.index, p.field)
+	}
+	return p.field
+}
+
+func (c *shapeCheck) add(path shapePath, suffix, detail string) {
 	c.count++
 	if len(c.first) < 3 {
-		c.first = append(c.first, path+": "+detail)
+		c.first = append(c.first, path.String()+suffix+": "+detail)
 	}
 }
 
@@ -119,7 +134,7 @@ func NormalizeGenerationShape(raw map[string]any, shape GenerationShape) error {
 		return fmt.Errorf("unknown generation shape")
 	}
 	c := shapeCheck{}
-	c.fields(raw, fields, "")
+	c.fields(raw, fields, "", 0)
 	return c.err()
 }
 
@@ -127,37 +142,37 @@ func NormalizeGenerationShape(raw map[string]any, shape GenerationShape) error {
 // convert optional integer fields into machine-sized generation options.
 func NormalizeClaudeCountShape(raw map[string]any) error {
 	c := shapeCheck{countOnly: true}
-	c.fields(raw, claudeFields, "")
+	c.fields(raw, claudeFields, "", 0)
 	return c.err()
 }
 
-func (c *shapeCheck) fields(row map[string]any, fields []shapeField, prefix string) {
+func (c *shapeCheck) fields(row map[string]any, fields []shapeField, list string, index int) {
 	for _, f := range fields {
 		v, exists := row[f.name]
+		path := shapePath{list: list, index: index, field: f.name}
 		required := f.kind == requiredString || f.kind == chatMessages || f.kind == claudeMessages || f.kind == requiredTextOrObjects
 		if !exists || v == nil && !required && f.kind != streamField {
 			if !exists && required {
-				c.add(prefix+f.name, "Field required")
+				c.add(path, "", "Field required")
 			}
 			continue
 		}
-		path := prefix + f.name
 		switch f.kind {
 		case requiredString, stringField:
 			if _, ok := v.(string); !ok {
-				c.add(path, "Input should be a valid string")
+				c.add(path, "", "Input should be a valid string")
 			}
 		case integerField:
 			n, err := shapeInt(v, c.countOnly)
 			if err != "" {
-				c.add(path, err)
+				c.add(path, "", err)
 			} else {
 				row[f.name] = n
 			}
 		case floatField:
 			n, err := shapeNumber(v)
 			if err != "" {
-				c.add(path, err)
+				c.add(path, "", err)
 			} else {
 				row[f.name] = n
 			}
@@ -169,29 +184,29 @@ func (c *shapeCheck) fields(row map[string]any, fields []shapeField, prefix stri
 				case string, json.Number:
 					msg += ", unable to interpret input"
 				}
-				c.add(path, msg)
+				c.add(path, "", msg)
 			} else if f.kind != storeField {
 				row[f.name] = b
 			}
 			// Responses refuses only literal JSON true (not 1 or "yes").
 		case objectField:
 			if _, ok := v.(map[string]any); !ok {
-				c.add(path, "Input should be a valid dictionary")
+				c.add(path, "", "Input should be a valid dictionary")
 			}
 		case textOrObject:
 			if _, ok := v.(string); ok {
 				continue
 			}
 			if _, ok := v.(map[string]any); !ok {
-				c.add(path+".str", "Input should be a valid string")
-				c.add(path+".dict[str,any]", "Input should be a valid dictionary")
+				c.add(path, ".str", "Input should be a valid string")
+				c.add(path, ".dict[str,any]", "Input should be a valid dictionary")
 			}
 		case stringsField, objectsField, textOrStrings, textOrObjects, requiredTextOrObjects:
 			c.list(v, path, f.kind)
 		case chatMessages, claudeMessages:
 			items, ok := v.([]any)
 			if !ok {
-				c.add(path, "Input should be a valid list")
+				c.add(path, "", "Input should be a valid list")
 				continue
 			}
 			turn := chatTurnFields
@@ -201,10 +216,10 @@ func (c *shapeCheck) fields(row map[string]any, fields []shapeField, prefix stri
 			for i, item := range items {
 				msg, ok := item.(map[string]any)
 				if !ok {
-					c.add(fmt.Sprintf("%s.%d", path, i), "Input should be a valid dictionary or object to extract fields from")
+					c.add(path, "."+strconv.Itoa(i), "Input should be a valid dictionary or object to extract fields from")
 					continue
 				}
-				c.fields(msg, turn, fmt.Sprintf("%s.%d.", path, i))
+				c.fields(msg, turn, f.name, i)
 			}
 		}
 	}
@@ -212,30 +227,30 @@ func (c *shapeCheck) fields(row map[string]any, fields []shapeField, prefix stri
 
 // A successful list branch of a union erases its speculative string error.
 // Delay creating that error until the first bad list item, without copy work.
-func (c *shapeCheck) list(v any, path string, kind fieldKind) {
+func (c *shapeCheck) list(v any, path shapePath, kind fieldKind) {
 	union := kind == textOrObjects || kind == requiredTextOrObjects || kind == textOrStrings
 	if _, ok := v.(string); union && ok {
 		return
 	}
 	wantStrings := kind == stringsField || kind == textOrStrings
-	listPath := path
+	listSuffix := ""
 	if union {
 		if wantStrings {
-			listPath += ".list[str]"
+			listSuffix = ".list[str]"
 		} else {
-			listPath += ".list[dict[str,any]]"
+			listSuffix = ".list[dict[str,any]]"
 		}
 	}
 	begin := func() {
 		if union {
-			c.add(path+".str", "Input should be a valid string")
+			c.add(path, ".str", "Input should be a valid string")
 			union = false
 		}
 	}
 	items, ok := v.([]any)
 	if !ok {
 		begin()
-		c.add(listPath, "Input should be a valid list")
+		c.add(path, listSuffix, "Input should be a valid list")
 		return
 	}
 	for i, item := range items {
@@ -249,7 +264,7 @@ func (c *shapeCheck) list(v any, path string, kind fieldKind) {
 		}
 		if !ok {
 			begin()
-			c.add(fmt.Sprintf("%s.%d", listPath, i), msg)
+			c.add(path, listSuffix+"."+strconv.Itoa(i), msg)
 		}
 	}
 }

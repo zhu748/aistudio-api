@@ -376,11 +376,6 @@ func asIntOK(v any) (int, bool) {
 	return 0, false
 }
 
-func asInt(v any) int {
-	n, _ := asIntOK(v)
-	return n
-}
-
 func discoverProxyURL() string {
 	for _, n := range []string{"AISTUDIO_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
 		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
@@ -409,13 +404,14 @@ func NetworkSettings() map[string]any {
 var ErrConfigConflict = fmt.Errorf("config revision conflict")
 
 type document struct {
-	path            string
-	doc             map[string]any
-	revision        string
-	fileInfo        os.FileInfo
-	raw             string
-	invalidRaw      string
-	invalidRevision string
+	path              string
+	doc               map[string]any
+	revision          string
+	reconnectRevision string
+	fileInfo          os.FileInfo
+	raw               string
+	invalidRaw        string
+	invalidRevision   string
 }
 
 var (
@@ -433,6 +429,10 @@ func Current() *document {
 	gen := cfgGen
 	cfgMu.RUnlock()
 
+	previous := c
+	if previous != nil && previous.path != path {
+		previous = nil
+	}
 	st, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -443,45 +443,33 @@ func Current() *document {
 			cfgMu.Unlock()
 			return nil
 		}
-		if c != nil && c.path == path {
-			return c
-		}
-		return nil
+		return previous
 	}
-	if c != nil && c.path == path && os.SameFile(c.fileInfo, st) &&
-		c.fileInfo.ModTime().Equal(st.ModTime()) && c.fileInfo.Size() == st.Size() {
-		return c
+	if previous != nil && os.SameFile(previous.fileInfo, st) &&
+		previous.fileInfo.ModTime().Equal(st.ModTime()) && previous.fileInfo.Size() == st.Size() {
+		return previous
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		if c != nil && c.path == path {
-			return c
-		}
-		return nil
+		return previous
 	}
 	defer file.Close()
 	// Stat the opened file so an atomic rename cannot pair a revision with
 	// the metadata of a different file.
 	st, err = file.Stat()
 	if err != nil {
-		if c != nil && c.path == path {
-			return c
-		}
-		return nil
+		return previous
 	}
 	raw, err := io.ReadAll(file)
 	if err != nil {
-		if c != nil && c.path == path {
-			return c
-		}
-		return nil
+		return previous
 	}
-	doc, parseErr := ParseYAML(raw)
+	doc, syntax, parseErr := decodeYAML(raw)
 	var nd *document
-	if parseErr != nil && c != nil && c.path == path {
+	if parseErr != nil && previous != nil {
 		// Keep the last readable configuration and remember the rejected file
 		// generation so readers don't repeatedly parse it until it changes.
-		rejected := *c
+		rejected := *previous
 		rejected.fileInfo = st
 		rejected.invalidRaw = string(raw)
 		rejected.invalidRevision = yamlRevision(raw)
@@ -491,6 +479,10 @@ func Current() *document {
 			doc = map[string]any{}
 		}
 		nd = &document{path: path, doc: doc, revision: yamlRevision(raw), fileInfo: st, raw: string(raw)}
+		// Only retain the field receipt, never the whole YAML syntax tree.
+		if parseErr == nil {
+			nd.reconnectRevision = reconnectFieldRevision(syntax)
+		}
 	}
 	cfgMu.Lock()
 	if cfgGen == gen && cfgCache == c {
@@ -502,22 +494,34 @@ func Current() *document {
 
 // ParseYAML decodes a single configuration mapping. An empty file uses defaults.
 func ParseYAML(raw []byte) (map[string]any, error) {
+	doc, _, err := decodeYAML(raw)
+	return doc, err
+}
+
+// Decode the mapping and the editor's syntax from a single parse. Node.Decode
+// still validates mapping types, duplicate keys and alias expansion.
+func decodeYAML(raw []byte) (map[string]any, *yaml.Node, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var syntax yaml.Node
 	var doc map[string]any
-	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+	if err := dec.Decode(&syntax); err == nil {
+		if err := syntax.Decode(&doc); err != nil {
+			return nil, nil, err
+		}
+	} else if !errors.Is(err, io.EOF) {
+		return nil, nil, err
 	}
 	var extra yaml.Node
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, errors.New("config.yaml must contain a single YAML document")
+		return nil, nil, errors.New("config.yaml must contain a single YAML document")
 	}
 	if doc == nil {
 		doc = map[string]any{}
 	}
-	return doc, nil
+	return doc, &syntax, nil
 }
 
 func yamlRevision(raw []byte) string {
@@ -546,16 +550,15 @@ func matchesRevision(base, current string) bool {
 // Snapshot binds the original YAML text and its parsed document to a revision.
 // The Document map is read-only.
 type Snapshot struct {
-	Document        map[string]any
-	Raw             string
-	Revision        string
-	invalidRaw      string
-	invalidRevision string
+	Document map[string]any
+	Raw      string
+	Revision string
+	source   *document
 }
 
 func Read() Snapshot {
 	if c := Current(); c != nil {
-		return Snapshot{Document: c.doc, Raw: c.raw, Revision: c.revision, invalidRaw: c.invalidRaw, invalidRevision: c.invalidRevision}
+		return Snapshot{Document: c.doc, Raw: c.raw, Revision: c.revision, source: c}
 	}
 	return Snapshot{Document: map[string]any{}}
 }
@@ -563,8 +566,8 @@ func Read() Snapshot {
 // EditorYAML exposes the exact rejected file and its revision for repair,
 // while normal configuration readers continue using the last valid document.
 func (s Snapshot) EditorYAML() (raw, revision string) {
-	if s.invalidRevision != "" {
-		return s.invalidRaw, s.invalidRevision
+	if s.source != nil && s.source.invalidRevision != "" {
+		return s.source.invalidRaw, s.source.invalidRevision
 	}
 	return s.Raw, s.Revision
 }
