@@ -376,7 +376,11 @@ test('slow requests use the same decimal threshold for the checkbox and active r
   ui.state.slowOnly.value = true
   expect(ui.state.filters.value.min_elapsed_ms).toBe('30000')
   ui.state.slowOnly.value = false
-  expect(ui.state.filters.value.min_elapsed_ms).toBe('')
+  expect(ui.state.slowOnly.value).toBe(false)
+  expect(ui.state.visibleActive.value).toEqual(items.slice(4))
+  await ui.state.apply()
+  expect(ui.historyParams.at(-1)?.has('min_elapsed_ms')).toBe(false)
+  expect(ui.state.visibleActive.value).toEqual(items)
   await ui.navigate({ min_elapsed_ms: '0' })
   expect(ui.state.visibleActive.value).toEqual(items)
 })
@@ -460,4 +464,128 @@ test('invalid retry deep links are neither normalized nor silently turned into a
   await ui.state.apply()
   expect(ui.queries()).toEqual({ retried: 'true', search: '2' })
   expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2, 3))
+})
+
+const current: RequestSummary = {
+  request_id: 'req_a', model: 'models/alpha', requested_model: null,
+  account_id: 'a1', account_name: 'Eve Smith', key_id: 'k1', protocol: 'openai',
+  started_at: 100.25, elapsed_ms: 30000, attempt_count: 2, result: 'running',
+  stage: null, status_code: 0, is_stream: false, first_byte_ms: null, total_tokens: null,
+}
+
+test('deep links use one effective value per filter for list, download, drafts and active rows', async () => {
+  const selected = {
+    model: 'alpha', account_id: 'a1', key_id: 'k1', protocol: 'openai', search: 'SMITH',
+    since: '1_00.250000', until: '1.0025e2', min_elapsed_ms: '30_000', retried: 'Y',
+  }
+  const duplicates = Object.fromEntries(Object.entries(selected).map(([key, value]) => [key, ['other', value]]))
+  const ui = setup(duplicates)
+  const others = [
+    { model: 'other' }, { account_id: 'a2' }, { key_id: 'k2' }, { protocol: 'claude' },
+    { account_name: 'Eve' }, { started_at: 100.24 }, { started_at: 100.26 },
+    { elapsed_ms: 29999 }, { attempt_count: 1 },
+  ].map((change, i) => ({ ...current, request_id: String(i), ...change }))
+  ui.active[0].reply({ items: [current, ...others], total: others.length + 1 })
+  await flush()
+  expect(Object.fromEntries(ui.historyParams[0])).toEqual({ ...selected, summary: 'true', page: '1', page_size: '50' })
+  expect(ui.state.visibleActive.value).toEqual([current])
+  expect(ui.state.slowOnly.value).toBe(true)
+  expect(ui.state.filters.value).toMatchObject({ model: 'alpha', search: 'SMITH', protocol: 'openai' })
+  ui.state.filters.value.search = 'Eve'
+  expect(Object.fromEntries(ui.state.params())).toEqual({ ...selected, page: '1', page_size: '50' })
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({ ...selected, search: 'Eve' })
+  await ui.navigate({ result: ['failed', 'success'] })
+  expect(ui.historyParams.at(-1)?.getAll('result')).toEqual(['success'])
+  expect(ui.state.visibleActive.value).toEqual([])
+  await ui.navigate({ model: ['bad', null], search: ['bad', ''], result: ['failed', ''] })
+  expect(ui.state.appliedFilterCount.value).toBe(0)
+  expect(ui.state.visibleActive.value).toHaveLength(others.length + 1)
+})
+
+test('empty, bare or invalid numeric filters cannot become an unfiltered read on load or unrelated edits', async () => {
+  const ui = setup()
+  ui.active[0].reply({ items: [current], total: 1 })
+  await flush()
+  for (const key of ['since', 'until', 'min_elapsed_ms']) {
+    for (const value of [null, '', ' ', '-1', 'wrong', '0x1', '1e999', '\uFEFF10']) {
+      await ui.navigate({ [key]: ['0', value] })
+      expect(ui.historyParams.at(-1)?.getAll(key)).toEqual([value ?? ''])
+      expect(ui.state.params().getAll(key)).toEqual([value ?? ''])
+      expect(ui.state.visibleActive.value).toEqual([])
+      ui.state.filters.value.search = 'req'
+      await ui.state.apply()
+      expect(ui.queries()).toEqual({ [key]: value ?? '', search: 'req' })
+      ui.history.at(-1)?.reply({ detail: 'expected a finite nonnegative number' }, 400)
+      await flush()
+      expect(ui.state.error.value).toContain('expected a finite nonnegative number')
+    }
+  }
+  await ui.navigate({ min_elapsed_ms: null })
+  ui.state.slowOnly.value = true
+  ui.state.slowOnly.value = false
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({})
+  expect(ui.state.visibleActive.value).toEqual([current])
+})
+
+test('keyword links match individual fields, count Unicode code points and retain untouched spaces', async () => {
+  const ui = setup({ search: 'req_a models' })
+  const longName = '🌍'.repeat(257)
+  const items = [current, { ...current, request_id: 'req_b', account_name: longName }]
+  ui.active[0].reply({ items, total: items.length })
+  await flush()
+  expect(ui.state.visibleActive.value).toEqual([])
+  await ui.navigate({ search: longName })
+  expect(ui.state.visibleActive.value).toEqual([])
+  await ui.navigate({ search: longName.slice(2) })
+  expect(ui.state.visibleActive.value).toEqual(items.slice(1))
+  await ui.navigate({ search: ['other', ' Smith'], model: ' alpha ' })
+  ui.state.filters.value.protocol = 'openai'
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({ search: ' Smith', model: ' alpha ', protocol: 'openai' })
+  ui.state.filters.value.model = '  alpha '
+  await ui.state.apply()
+  expect(ui.queries()).toEqual({ search: ' Smith', model: 'alpha', protocol: 'openai' })
+  expect(ui.state.visibleActive.value).toEqual([current])
+})
+
+test('the last page spelling reaches the server unchanged and valid aliases still support correction', async () => {
+  const ui = setup({ page: ['1', '0_2.00'], model: ['other', 'alpha'] })
+  expect(ui.historyParams[0].getAll('page')).toEqual(['0_2.00'])
+  ui.history[0].reply(page(2, 75))
+  await flush()
+  expect(ui.state.displayed.value.page).toBe(2)
+  ui.state.filters.value.model = 'draft'
+  for (const raw of [null, '', '0x2', '2e0', '2.5', '0', '9223372036854775808']) {
+    await ui.navigate({ page: ['2', raw], model: 'alpha' })
+    expect(ui.historyParams.at(-1)?.getAll('page')).toEqual([raw ?? ''])
+    ui.history.at(-1)?.reply({ detail: 'invalid page' }, 400)
+    await flush()
+    expect(ui.state.displayed.value.page).toBe(2)
+    expect(ui.state.error.value).toContain('invalid page')
+  }
+  await ui.navigate({ page: ['1', '1_0'], model: 'alpha' })
+  ui.history.at(-1)?.reply(page(10, 75))
+  await flush()
+  expect(ui.queries()).toEqual({ model: 'alpha', page: '2' })
+  expect(ui.state.filters.value.model).toBe('draft')
+  expect(ui.active).toHaveLength(1)
+})
+
+test('normalizing a repeated link still retries exactly once and shares the outstanding active read', async () => {
+  const ui = setup({ min_elapsed_ms: ['wrong', '\u00853_0_000 '], page: '1' })
+  ui.history[0].fail(new Error('interrupted'))
+  await flush()
+  expect(ui.state.slowOnly.value).toBe(true)
+  const retry = ui.state.apply()
+  await flush()
+  expect(ui.queries()).toEqual({ min_elapsed_ms: '\u00853_0_000 ' })
+  expect(ui.history).toHaveLength(2)
+  expect(ui.active).toHaveLength(1)
+  ui.history[1].reply(page(1, 0))
+  ui.active[0].reply({ items: [current, { ...current, elapsed_ms: 29999 }], total: 2 })
+  await retry
+  expect(ui.state.error.value).toBe('')
+  expect(ui.state.visibleActive.value).toEqual([current])
 })

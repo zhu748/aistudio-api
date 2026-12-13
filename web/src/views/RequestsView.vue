@@ -19,7 +19,7 @@ import {
   stageLabels,
   downloadBlob,
 } from '@/utils/requests.ts'
-import { historyNumber, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
+import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -42,7 +42,7 @@ const showingSnapshot = ref(false)
 const snapshot = useRequestHistorySnapshot()
 // Immutable snapshots: only a new response or a clear should rebuild the three datalists.
 const options = shallowRef<Awaited<ReturnType<typeof operationsApi.options>> | null>(null)
-const filters = ref({
+const emptyFilters = {
   search: '',
   model: '',
   account_id: '',
@@ -52,8 +52,9 @@ const filters = ref({
   since: '',
   until: '',
   retried: undefined as string | undefined,
-  min_elapsed_ms: '',
-})
+  min_elapsed_ms: undefined as string | undefined,
+}
+const filters = ref({ ...emptyFilters })
 // Display equivalent deep links as checked without rewriting them on unrelated edits.
 const retryOnly = computed({
   get: () => historyBoolean(filters.value.retried) === true,
@@ -71,20 +72,24 @@ function historyBoolean(raw?: string): boolean | null {
 const slowThreshold = 30_000
 const slowOnly = computed({
   get: () => historyNumber(filters.value.min_elapsed_ms) === slowThreshold,
-  set: (enabled: boolean) => { filters.value.min_elapsed_ms = enabled ? String(slowThreshold) : '' },
+  set: (enabled: boolean) => { filters.value.min_elapsed_ms = enabled ? String(slowThreshold) : undefined },
 })
 const filterKeys = Object.keys(filters.value) as (keyof typeof filters.value)[]
+// Match the gateway's last-value query parser. Vue uses null for a bare
+// parameter: that is an empty value, not a missing key.
+function queryValue(key: string): string | undefined {
+  const value = route.query[key]
+  const last = Array.isArray(value) ? value[value.length - 1] : value
+  return last === null ? '' : last
+}
 const appliedFilters = computed(() => {
   const result: Record<string, string> = {}
   for (const key of filterKeys) {
-    const value = route.query[key]
-    if (key === 'retried') {
-      // The gateway uses the last value, and a bare parameter is invalid (not missing).
-      const last = Array.isArray(value) ? value[value.length - 1] : value
-      if (last !== undefined) result[key] = last ?? ''
-    } else if (typeof value === 'string' && value) {
+    const value = queryValue(key)
+    if (value === undefined) continue
+    // Empty text is a no-op. Empty numeric and boolean filters must reach validation.
+    if (value || key === 'since' || key === 'until' || key === 'min_elapsed_ms' || key === 'retried')
       result[key] = value
-    }
   }
   return result
 })
@@ -99,8 +104,9 @@ function syncTimeFields(replaceDrafts: boolean) {
   }
 }
 const appliedFilterCount = computed(() => Object.keys(appliedFilters.value).length)
+const rawPage = computed(() => queryValue('page') ?? '1')
 const submitted = computed(() => ({
-  page: Math.max(1, Math.floor(Number(route.query.page) || 1)),
+  page: historyPage(rawPage.value),
   scope: JSON.stringify(appliedFilters.value),
 }))
 const { displayed, pages, sameFilters, accept, target, turn, loadRoute } = useRequestListPager<RequestHistoryRow>(
@@ -158,7 +164,7 @@ async function readActive(): Promise<boolean> {
 
 function params() {
   return new URLSearchParams({
-    page: String(submitted.value.page), page_size: String(requestListPageSize), ...appliedFilters.value,
+    page: rawPage.value, page_size: String(requestListPageSize), ...appliedFilters.value,
   })
 }
 // 这个信号只决定是否反馈本次刷新，不取消共享数据的独立读取。
@@ -212,37 +218,44 @@ async function readHistory(feedback?: AbortSignal) {
 async function apply() {
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
-    if (key === 'retried') {
-      const raw = filters.value.retried
+    if (key === 'retried' || key === 'min_elapsed_ms') {
+      const raw = filters.value[key]
       if (raw !== undefined) query[key] = raw
       continue
     }
-    const draft = filters.value[key].trim()
-    const value = key === 'since' || key === 'until' ? historyTimeBound(draft, route.query[key], shownMinutes[key]) : draft
-    if (value === null) {
-      advanced.value = true
-      toast.error(invalidLocalTime(key === 'since'))
-      return
+    const draft = filters.value[key]
+    const raw = appliedFilters.value[key]
+    if (key === 'since' || key === 'until') {
+      const value = historyTimeBound(draft, raw, shownMinutes[key])
+      if (value === null) {
+        advanced.value = true
+        toast.error(invalidLocalTime(key === 'since'))
+        return
+      }
+      if (value || raw === '') query[key] = value
+    } else {
+      const text = draft === raw ? raw : draft.trim()
+      if (text) query[key] = text
     }
-    if (value) query[key] = value
   }
   const { since, until } = historyWindow(query)
-  if (since > until) {
+  if (until >= 0 && since > until) {
     toast.error('开始时间不能晚于结束时间')
     return
   }
-  const previous = route.fullPath
-  await router.replace({ path: '/requests', query })
-  if (route.fullPath === previous) await load()
+  await submit(query)
 }
-async function reset() {
-  for (const key of filterKeys) {
-    if (key !== 'retried') filters.value[key] = ''
-  }
-  retryOnly.value = false
-  const previous = route.fullPath
-  await router.replace({ path: '/requests', query: {} })
-  if (route.fullPath === previous) await load()
+function reset() {
+  filters.value = { ...emptyFilters }
+  return submit({})
+}
+async function submit(query: Record<string, string>) {
+  // Normalizing duplicate parameters can change the URL without changing
+  // either watched value. A deliberate resubmission still retries the read.
+  const { scope } = submitted.value
+  const page = rawPage.value
+  await router.replace({ path: '/requests', query })
+  if (submitted.value.scope === scope && rawPage.value === page) await load()
 }
 function showDetail(row: Pick<RequestHistoryRow, 'request_id'>) {
   void router.replace({ query: { ...route.query, request_id: row.request_id } })
@@ -293,45 +306,44 @@ watch(() => systemStore.historyGeneration, () => {
   if (options.value) options.value = { ...options.value, models: [], keys: [] }
   void refresh()
 })
-const activeMinElapsed = computed(() => historyNumber(appliedFilters.value.min_elapsed_ms) || 0)
-const activeWindow = computed(() => historyWindow(appliedFilters.value))
-const activeRetried = computed(() => historyBoolean(appliedFilters.value.retried))
-const visibleActive = computed(() =>
-  active.value.filter((row) => {
-    if (route.query.result) return false
-    const model = row.model || row.requested_model || ''
-    if (
-      route.query.model &&
-      model.replace(/^models\//, '') !==
-        (route.query.model === '__unknown__' ? '' : String(route.query.model).replace(/^models\//, ''))
-    )
-      return false
-    if (
-      route.query.account_id &&
-      row.account_id !== (route.query.account_id === '__unassigned__' ? '' : route.query.account_id)
-    ) return false
-    if (
-      route.query.key_id &&
-      row.key_id !== (route.query.key_id === '__anonymous__' ? '' : route.query.key_id)
-    ) return false
-    if (route.query.protocol && row.protocol !== route.query.protocol) return false
-    if (row.started_at < activeWindow.value.since || row.started_at > activeWindow.value.until) return false
-    if (activeRetried.value === null || (activeRetried.value && row.attempt_count < 2)) return false
-    if (activeMinElapsed.value > 0 && (row.elapsed_ms ?? 0) < activeMinElapsed.value) return false
-    return (
-      !route.query.search ||
-      `${row.request_id} ${row.model} ${row.account_id} ${row.account_name || ''} ${row.key_id}`
-        .toLowerCase()
-        .includes(String(route.query.search).toLowerCase())
-    )
-  }),
-)
+const visibleActive = computed(() => {
+  // The active snapshot is immutable. No work (or new array) is needed
+  // for an empty feed or for the common unfiltered view.
+  const items = active.value
+  if (!items.length || !appliedFilterCount.value) return items
+  const f = appliedFilters.value
+  if (f.result) return []
+  const { since, until } = historyWindow(f)
+  const minElapsed = historyNumber(f.min_elapsed_ms ?? '0')
+  const retried = historyBoolean(f.retried)
+  if (!(since >= 0 && until >= 0 && minElapsed >= 0) || retried === null) return []
+  // Like query.text, stop at the 257th Unicode code point (including newlines).
+  if (f.search && /^.{257}/su.test(f.search)) return []
+
+  const model = f.model === '__unknown__' ? '' : f.model?.replace(/^models\//, '')
+  const account = f.account_id === '__unassigned__' ? '' : f.account_id
+  const key = f.key_id === '__anonymous__' ? '' : f.key_id
+  const term = f.search?.toLowerCase()
+  return items.filter(row => {
+    if (model !== undefined && (row.model || row.requested_model || '').replace(/^models\//, '') !== model) return false
+    if (account !== undefined && row.account_id !== account) return false
+    if (key !== undefined && row.key_id !== key) return false
+    if (f.protocol && row.protocol !== f.protocol) return false
+    if (row.started_at < since || row.started_at > until) return false
+    if (retried && row.attempt_count < 2) return false
+    if (minElapsed > 0 && (row.elapsed_ms ?? 0) < minElapsed) return false
+    // History searches individual columns, never across two adjacent fields.
+    return !term || row.request_id.toLowerCase().includes(term) || row.model?.toLowerCase().includes(term)
+      || row.account_id?.toLowerCase().includes(term) || row.account_name?.toLowerCase().includes(term)
+      || row.key_id?.toLowerCase().includes(term)
+  })
+})
 watch(
-  [() => submitted.value.scope, () => JSON.stringify(route.query.page ?? '')],
+  [() => submitted.value.scope, rawPage],
   ([scope], [previousScope]) => {
     if (scope !== previousScope) {
       for (const key of filterKeys) {
-        if (key === 'retried') filters.value[key] = appliedFilters.value[key]
+        if (key === 'retried' || key === 'min_elapsed_ms') filters.value[key] = appliedFilters.value[key]
         else if (key !== 'since' && key !== 'until') filters.value[key] = appliedFilters.value[key] ?? ''
       }
       syncTimeFields(true)
