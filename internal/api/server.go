@@ -291,12 +291,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A reverse proxy can resume traffic after just one successful health
 		// probe. Do not admit it while the launcher can still roll us back.
-		if s.nativeStarting.Load() != nil && r.URL.Path != "/healthz" {
-			w.Header().Set("Retry-After", "1")
-			w.Header().Set("Cache-Control", "no-store")
-			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "正在验证启动状态，请稍后重试。"})
-			return
-		}
+		inProbation := s.nativeStarting.Load() != nil && r.URL.Path != "/healthz"
 		start := time.Now()
 		clientCtx := r.Context()
 		requestID := "req_" + randomHex(16)
@@ -337,6 +332,13 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			r.Body = body
 		}
 		w = recorder
+		// Even this early rejection needs the HTTP/1 unread-body drain limit.
+		if inProbation {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "正在验证启动状态，请稍后重试。"})
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/") {
 			w.Header().Add("Vary", "Origin")
 			s.corsHeaders(w, r)

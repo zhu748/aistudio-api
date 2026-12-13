@@ -271,6 +271,49 @@ func TestSignedNativeLifecycle(t *testing.T) {
 			t.Fatal("modified legacy installation")
 		}
 	})
+	t.Run("activation-journal-unwritable", func(t *testing.T) {
+		l := installFixture(t, priv, old, next)
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		p := &process{conn: conn, dec: json.NewDecoder(conn), enc: json.NewEncoder(conn)}
+		done := make(chan string, 1)
+		go func() {
+			defer conn.Close()
+			done <- l.handle(ctx, p)
+		}()
+		enc, dec := json.NewEncoder(peer), json.NewDecoder(peer)
+		call := func(q nativeupdate.Request) nativeupdate.Reply {
+			t.Helper()
+			must(t, enc.Encode(q))
+			var reply nativeupdate.Reply
+			must(t, dec.Decode(&reply))
+			return reply
+		}
+		q := next.prepare()
+		if r := call(q); r.Tag != next.Tag || r.Error != "" {
+			t.Fatal("prepare failed")
+		}
+		// Refuse the atomic journal write, including the cleanup marker.
+		must(t, durable(filepath.Join(l.base, ".state.tmp"), []byte("busy")))
+		q.Action = "activate"
+		if r := call(q); r.Error != nativeupdate.Storage.Error() || r.Commit != old.Commit {
+			t.Fatal("failed journal write not reported")
+		}
+		if r := call(nativeupdate.Request{Action: "status"}); r.Commit != old.Commit || !r.CleanupPending || r.Error != "" {
+			t.Fatal("prior gateway lost launcher status or cleanup warning")
+		}
+		must(t, peer.Close())
+		if target := <-done; target != "" || l.state.Switching || !l.matches(old.release) {
+			t.Fatal("switched despite journal failure")
+		}
+		must(t, l.load(false))
+		absent(t, filepath.Join(l.base, next.Tag))
+		if l.state.Active != old.Tag || l.state.Cleanup != nil {
+			t.Fatal("could not recover the previous installation on restart")
+		}
+	})
 	t.Run("lost-private-ack", func(t *testing.T) {
 		l := installFixture(t, priv, old, next)
 		// The old gateway times out while the launcher is saving its journal.

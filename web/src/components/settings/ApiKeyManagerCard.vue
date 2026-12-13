@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onScopeDispose, watch } from 'vue'
+import { getTokenGeneration } from '@/api/client.ts'
+import { useLatest } from '@/composables/useLatest.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
@@ -22,11 +25,19 @@ import {
 } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 
+const props = defineProps<{ visible: boolean; webPasswordSet?: boolean }>()
+const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 const { confirm } = useConfirm()
 
 const apiKeys = ref<ApiKeyItem[]>([])
-const loading = ref(false)
+const loading = ref(true)
+const readError = ref(false)
+const reads = useLatest()
+const owner = getTokenGeneration()
+let active = true
+const current = () => active && owner === getTokenGeneration()
+onScopeDispose(() => { active = false })
 const visibleKeys = ref<Set<string>>(new Set())
 const { copy, copied } = useClipboard()
 
@@ -42,19 +53,32 @@ const editingKey = ref<ApiKeyItem | null>(null)
 const editKeyNameInput = ref('')
 
 async function loadApiKeys() {
+  if (!current()) return refreshSuperseded
+  const latest = reads.begin()
   loading.value = true
+  readError.value = false
   try {
-    apiKeys.value = await systemApi.listApiKeys()
+    const keys = await systemApi.listApiKeys()
+    if (!current() || !latest()) return refreshSuperseded
+    if (!Array.isArray(keys)) throw new Error('客户端密钥列表格式无效')
+    apiKeys.value = keys
+    return true
   } catch (err: unknown) {
-    const msg = errorMessage(err, '获取 API Key 列表失败')
-    toast.error(msg)
+    if (!current() || !latest()) return refreshSuperseded
+    apiKeys.value = []
+    readError.value = true
+    toast.error(errorMessage(err, '获取 API Key 列表失败'))
+    return false
   } finally {
-    loading.value = false
+    if (latest()) loading.value = false
   }
 }
 
-onMounted(() => {
-  void loadApiKeys()
+onMounted(() => { void loadApiKeys() })
+usePageRefresh(() => props.visible ? loadApiKeys() : undefined)
+watch(() => props.visible, visible => {
+  if (!visible) visibleKeys.value.clear()
+  else void loadApiKeys() // YAML on another tab can also change the key list.
 })
 
 function keyOf(item: ApiKeyItem): string {
@@ -99,10 +123,13 @@ async function handleCreateKey() {
       name: newKeyName.value.trim() || 'API Key',
       key: customKeyValue.value.trim() || undefined,
     })
+    if (!current()) return
+    emit('saved')
     toast.success(`成功创建 API Key: ${created.name}`)
     createModalOpen.value = false
     await loadApiKeys()
   } catch (err: unknown) {
+    if (!current()) return
     const msg = errorMessage(err, '创建 API Key 失败')
     toast.error(msg)
   } finally {
@@ -127,10 +154,13 @@ async function handleSaveEditName() {
 
   try {
     await systemApi.updateApiKeyName(keyOf(editingKey.value), { name })
+    if (!current()) return
+    emit('saved')
     toast.success('API Key 备注名已更新')
     editModalOpen.value = false
     await loadApiKeys()
   } catch (err: unknown) {
+    if (!current()) return
     const msg = errorMessage(err, '更新备注失败')
     toast.error(msg)
   }
@@ -147,12 +177,15 @@ async function handleDeleteKey(item: ApiKeyItem) {
     confirmText: '确认删除',
     variant: 'danger',
   })
-  if (ok) {
+  if (ok && current()) {
     try {
       await systemApi.deleteApiKey(keyOf(item))
+      if (!current()) return
+      emit('saved')
       toast.success('API Key 已删除')
       await loadApiKeys()
     } catch (err: unknown) {
+      if (!current()) return
       const msg = errorMessage(err, '删除失败')
       toast.error(msg)
     }
@@ -168,7 +201,10 @@ async function handleDeleteKey(item: ApiKeyItem) {
       :icon="Key"
     >
       <template #badge>
-        <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 tabular-nums">
+        <span
+          v-if="!loading && !readError"
+          class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 tabular-nums"
+        >
           {{ apiKeys.length }} 个密钥
         </span>
       </template>
@@ -188,13 +224,28 @@ async function handleDeleteKey(item: ApiKeyItem) {
     </SettingsCardHeader>
 
     <!-- Status Banner -->
+    <p
+      v-if="loading"
+      role="status"
+      class="text-sm text-slate-600"
+    >
+      正在读取客户端密钥…
+    </p>
+    <p
+      v-else-if="readError"
+      role="alert"
+      class="text-sm text-rose-700"
+    >
+      客户端密钥列表读取失败，请用顶部刷新按钮重试。
+    </p>
     <div
-      v-if="!apiKeys.length"
+      v-else-if="!apiKeys.length"
       class="p-3.5 bg-amber-50/70 border border-amber-200/80 rounded-lg text-xs text-amber-900 flex items-start gap-2.5"
     >
       <AlertTriangle class="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
       <div>
-        当前未配置任何客户端 API Key，代理端点处于开放访问状态。添加首个密钥后将立即对所有入站调用强制鉴权。
+        尚未配置客户端 API Key。
+        {{ webPasswordSet ? '已设置管理密码，模型接口仍需鉴权。建议为客户端创建独立密钥。' : '请核对鉴权设置，建议先设置管理密码，再为客户端创建独立密钥。' }}
       </div>
     </div>
 

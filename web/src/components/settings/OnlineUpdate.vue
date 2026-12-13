@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { ApiError } from '@/api/client.ts'
+import { computed, onMounted, onScopeDispose, ref } from 'vue'
+import { ApiError, getTokenGeneration } from '@/api/client.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { updatesApi, type Deployment, type UpdateInfo } from '@/api/updates.ts'
 import Button from '@/components/ui/Button.vue'
 
@@ -35,7 +36,15 @@ const instructions = {
   render: 'Render：也可在控制台选择 Manual Deploy → Deploy a specific commit。挂载磁盘可能短暂停机；无磁盘时本地数据不会保留。',
 }
 
+// Leaving the tab cancels reads, not an already submitted deployment. Its
+// provisional receipt stays until the current panel can resolve the outcome.
+const reads = new AbortController()
+const owner = getTokenGeneration()
+const current = () => !reads.signal.aborted && owner === getTokenGeneration()
+onScopeDispose(() => reads.abort())
+
 function remember(receipt?: Deployment) {
+  if (!current()) return
   pending.value = receipt
   try {
     if (receipt) sessionStorage.setItem(receiptKey, JSON.stringify(receipt))
@@ -51,26 +60,33 @@ function restore() {
 }
 
 async function run(action: string, task: () => Promise<void>) {
-  if (busy.value) return
+  if (!current() || busy.value) return refreshSuperseded
   busy.value = action
   confirmed.value = false
   problem.value = notice.value = ''
   try {
     await task()
+    return current() ? true : refreshSuperseded
   } catch (err) {
+    if (!current()) return refreshSuperseded
     problem.value = err instanceof ApiError && err.status >= 400 ? err.message : '请求未确认，请检查网络和服务状态。'
     if (info.value) info.value.check = undefined
+    return false
   } finally {
     busy.value = ''
   }
 }
 
+function receive(result: UpdateInfo) {
+  if (!current()) return
+  info.value = result
+  if (result.pending) remember(result.pending)
+  else if (result.mode === 'render' && !pending.value) restore()
+}
+
 function load(remote = false) {
   return run(remote ? 'check' : 'load', async () => {
-    const result = await (remote ? updatesApi.check() : updatesApi.local())
-    info.value = result
-    if (result.pending) remember(result.pending)
-    else if (result.mode === 'render' && !pending.value) restore()
+    receive(await (remote ? updatesApi.check(reads.signal) : updatesApi.local(reads.signal)))
   })
 }
 
@@ -80,7 +96,7 @@ function save(clear: boolean) {
   const value = clear ? '' : token.value.trim()
   token.value = ''
   return run('save', async () => {
-    info.value = await updatesApi.token(value, revision)
+    receive(await updatesApi.token(value, revision))
     notice.value = clear ? '已清除令牌。' : '已保存，请检查更新以验证令牌。'
   })
 }
@@ -116,7 +132,7 @@ function verify() {
   const receipt = pending.value
   if (!receipt) return
   return run('verify', async () => {
-    const result = await updatesApi.verify(receipt)
+    const result = await updatesApi.verify(receipt, reads.signal)
     if (result === 'pending') notice.value = '尚未确认目标版本已接管，请稍后核验或查看 Render。'
     if (result === 'degraded') problem.value = '已切换，但服务尚未就绪。请检查 Render，必要时回滚。'
     if (result === 'failed') {
@@ -124,8 +140,13 @@ function verify() {
       problem.value = '部署失败、取消或已停用，请到 Render 查看详情。'
     }
     if (result === 'healthy') {
-      info.value = await updatesApi.local()
-      if (info.value.commit !== receipt.target) throw new Error('version changed')
+      const latest = await updatesApi.local(reads.signal)
+      receive(latest)
+      if (latest.pending) {
+        notice.value = '服务端还有待核实的部署，请以当前回执为准。'
+        return
+      }
+      if (latest.commit !== receipt.target) throw new Error('version changed')
       remember()
       notice.value = '已核实目标提交、Render 运行版本、健康和就绪状态。请刷新页面加载新版界面。'
     }
@@ -133,6 +154,7 @@ function verify() {
 }
 
 onMounted(() => { void load() })
+usePageRefresh(() => load())
 </script>
 
 <template>

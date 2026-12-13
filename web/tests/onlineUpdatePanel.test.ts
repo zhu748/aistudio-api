@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createRenderer } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 
 plugin({ name: 'update-panel-fixture', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'update-panel-fixture' }, async () => {
@@ -70,8 +71,7 @@ const info = {
   mode: 'render', source: 'render', platform: 'linux/amd64', commit: 'a'.repeat(40), modified: false,
   token_set: false, token_source: 'memory', revision: 'one',
 }
-async function mount(answer: (path: string) => Response) {
-  const storage = new Map<string, string>()
+async function mount(answer: (path: string) => Response | Promise<Response>, storage = new Map<string, string>()) {
   const root = new Host()
   const requests: string[] = []
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { isSecureContext: true } })
@@ -92,7 +92,16 @@ async function mount(answer: (path: string) => Response) {
     ;(button?.props.onClick as () => unknown)()
     await tick()
   }
-  return { root, storage, requests, click }
+  return { root, storage, requests, click, unmount: cleanup }
+}
+
+async function confirmApply(panel: Awaited<ReturnType<typeof mount>>) {
+  await panel.click('检查更新')
+  const input = panel.root.find('input')!
+  input.checked = true
+  input.handlers.change?.({ target: input })
+  await tick()
+  await panel.click('确认在线更新')
 }
 
 test.each([
@@ -106,17 +115,13 @@ test.each([
   [202, { target, previous: 'dep-original123', id: 'dep-updated1234', state: 'submitted' }, 'submitted'],
   [202, { target, previous: 'dep-original123', state: 'queued' }, 'queued'],
 ] as const)('deployment response %i keeps a receipt until explicitly resolved %#', async (status, body, state) => {
-  const { root, storage, click } = await mount(path => path === '/api/updates/apply'
+  const panel = await mount(path => path === '/api/updates/apply'
     ? Response.json(body, { status })
     : Response.json(path === '/api/updates/check'
       ? { ...info, check: { head: target, confirmation: 'fresh', checked_at: '2026-12-13' } }
       : info))
-  await click('检查更新')
-  const input = root.find('input')!
-  input.checked = true
-  input.handlers.change?.({ target: input })
-  await tick()
-  await click('确认在线更新')
+  await confirmApply(panel)
+  const { root, storage } = panel
   const receipt = JSON.parse(storage.get('aistudio-update-receipt') || 'null')
   if (state === null) expect(receipt).toBeNull()
   else expect(receipt).toMatchObject({ target, state })
@@ -133,4 +138,87 @@ test('can reload changed local token metadata without checking GitHub', async ()
   await click('读取本机信息')
   expect(requests).toEqual(['/api/updates', '/api/updates'])
   expect(root.content).toContain('GitHub Token（可选） · 已配置')
+})
+
+const oldReceipt = { target, id: 'dep-original123', previous: 'dep-initial1234', state: 'submitted' }
+const newReceipt = { target: 'c'.repeat(40), id: 'dep-newbuild123', previous: oldReceipt.id, state: 'submitted' }
+
+test.each(['load', 'failed', 'healthy'] as const)('a closed panel cannot replace or clear a newer receipt after delayed %s', async stage => {
+  const delayed = Promise.withResolvers<Response>()
+  const old = await mount(path => stage === 'load' || path === '/api/updates/status'
+    ? delayed.promise
+    : Response.json({ ...info, pending: oldReceipt }))
+  if (stage !== 'load') await old.click('核验部署')
+  old.unmount()
+  const current = await mount(() => Response.json({ ...info, pending: newReceipt }), old.storage)
+  delayed.resolve(Response.json(stage === 'load'
+    ? { ...info, pending: oldReceipt }
+    : stage === 'failed'
+      ? { deployment: { ...oldReceipt, state: 'failed' } }
+      : { current: target, live: target, live_id: oldReceipt.id, busy: false }))
+  await tick()
+  expect(JSON.parse(current.storage.get('aistudio-update-receipt') ?? 'null')).toEqual(newReceipt)
+  expect(current.requests).toEqual(['/api/updates'])
+})
+
+test('refreshing the current page observes local update state and reports read failure', async () => {
+  let response: typeof info | null = info
+  const { root, requests } = await mount(() => response ? Response.json(response) : new Response(null, { status: 503 }))
+  response = { ...info, token_set: true }
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(root.content).toContain('GitHub Token（可选） · 已配置')
+  response = null
+  expect(await refreshCurrentPage()).toBe(false)
+  expect(requests).toEqual(['/api/updates', '/api/updates', '/api/updates'])
+})
+
+test('leaving the update tab supersedes an outstanding toolbar refresh', async () => {
+  const delayed = Promise.withResolvers<Response>()
+  let initial = true
+  const panel = await mount(() => initial ? Response.json(info) : delayed.promise)
+  initial = false
+  const refreshing = refreshCurrentPage()
+  panel.unmount()
+  cleanup = undefined
+  delayed.resolve(Response.json(info))
+  expect(await refreshing).toBe(refreshSuperseded)
+})
+
+test.each([202, 409])('a late apply response (%i) cannot clobber a newer deployment', async status => {
+  const delayed = Promise.withResolvers<Response>()
+  const old = await mount(path => path === '/api/updates/apply'
+    ? delayed.promise
+    : Response.json({ ...info, check: { head: target, confirmation: 'fresh' } }))
+  await confirmApply(old)
+  const busyRefresh = await refreshCurrentPage()
+  old.unmount()
+  expect(JSON.parse(old.storage.get('aistudio-update-receipt')!)).toMatchObject({ target, state: 'uncertain' })
+  const current = await mount(() => Response.json({ ...info, pending: newReceipt }), old.storage)
+  delayed.resolve(Response.json(status === 202 ? oldReceipt : { code: 'update_not_submitted' }, { status }))
+  await tick()
+  expect(JSON.parse(current.storage.get('aistudio-update-receipt') ?? 'null')).toEqual(newReceipt)
+  expect(busyRefresh).toBe(refreshSuperseded)
+})
+
+test('a token write can observe another tab’s pending deployment', async () => {
+  const { root, click, storage } = await mount(path => Response.json(path === '/api/updates/token'
+    ? { ...info, pending: newReceipt }
+    : { ...info, token_set: true }))
+  await click('清除令牌')
+  expect(root.content).toContain(newReceipt.id)
+  expect(JSON.parse(storage.get('aistudio-update-receipt') ?? 'null')).toEqual(newReceipt)
+})
+
+test('a second deployment reported after the health checks remains pending', async () => {
+  let visits = 0
+  const { root, click, storage } = await mount(path => {
+    if (path === '/api/updates/status') return Response.json({ current: target, live: target, live_id: oldReceipt.id, busy: false })
+    if (path === '/healthz') return Response.json({ status: 'ok' })
+    if (path === '/api/ready') return Response.json({ ready: true })
+    return Response.json({ ...info, commit: target, pending: visits++ ? newReceipt : oldReceipt })
+  })
+  await click('核验部署')
+  expect(root.content).toContain(newReceipt.id)
+  expect(root.content).not.toContain('已核实目标提交')
+  expect(JSON.parse(storage.get('aistudio-update-receipt') ?? 'null')).toEqual(newReceipt)
 })

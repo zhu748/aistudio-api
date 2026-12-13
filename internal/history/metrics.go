@@ -29,6 +29,7 @@ type metricsGroup struct {
 	finishReasons map[string]int
 	latency       []float64
 	firstByte     []float64
+	parts         []*metricsGroup
 	lastUsed      float64
 }
 
@@ -101,8 +102,31 @@ func sortedPercentile(values []float64, fraction float64) any {
 }
 
 func (g *metricsGroup) export() map[string]any {
-	sort.Float64s(g.latency)
-	sort.Float64s(g.firstByte)
+	return g.exportWithScratch(nil)
+}
+
+// The model/account pairs partition each model, each account and the total.
+// Sort their actual samples (not their percentiles) in a shared workspace.
+// Only scalar results escape; latency and first byte can reuse the same space.
+func (g *metricsGroup) exportWithScratch(scratch []float64) map[string]any {
+	percentiles := func(values func(*metricsGroup) []float64) (any, any) {
+		var samples []float64
+		switch len(g.parts) {
+		case 0:
+			samples = values(g)
+		case 1:
+			samples = values(g.parts[0])
+		default:
+			samples = scratch[:0]
+			for _, part := range g.parts {
+				samples = append(samples, values(part)...)
+			}
+		}
+		sort.Float64s(samples)
+		return sortedPercentile(samples, 0.5), sortedPercentile(samples, 0.95)
+	}
+	p50, p95 := percentiles(func(part *metricsGroup) []float64 { return part.latency })
+	first50, first95 := percentiles(func(part *metricsGroup) []float64 { return part.firstByte })
 	var successRate, retryRate any
 	if g.requests > 0 {
 		successRate = roundMetric(float64(g.success) / float64(g.requests) * 100)
@@ -122,10 +146,10 @@ func (g *metricsGroup) export() map[string]any {
 		"requests": g.requests, "success": g.success, "rate_limited": g.rateLimited,
 		"errors": g.errors, "attempts": g.attempts, "retried": g.retried,
 		"success_rate": successRate, "retry_rate": retryRate,
-		"latency_p50_ms":    sortedPercentile(g.latency, 0.5),
-		"latency_p95_ms":    sortedPercentile(g.latency, 0.95),
-		"first_byte_p50_ms": sortedPercentile(g.firstByte, 0.5),
-		"first_byte_p95_ms": sortedPercentile(g.firstByte, 0.95),
+		"latency_p50_ms":    p50,
+		"latency_p95_ms":    p95,
+		"first_byte_p50_ms": first50,
+		"first_byte_p95_ms": first95,
 		"prompt_tokens":     g.promptTokens, "completion_tokens": g.completionTok,
 		"total_tokens": g.totalTokens, "reasoning_tokens": g.reasoningTok,
 		"cached_tokens": g.cachedTokens, "results": g.results,
@@ -176,11 +200,13 @@ func (g *metricsGroup) add(sample metricsSample) {
 	g.totalTokens += sample.total
 	g.reasoningTok += sample.reasoning
 	g.cachedTokens += sample.cached
-	if sample.hasElapsed {
-		g.latency = append(g.latency, sample.elapsed)
-	}
-	if sample.hasFirstByte {
-		g.firstByte = append(g.firstByte, sample.firstByte)
+	if len(g.parts) == 0 {
+		if sample.hasElapsed {
+			g.latency = append(g.latency, sample.elapsed)
+		}
+		if sample.hasFirstByte {
+			g.firstByte = append(g.firstByte, sample.firstByte)
+		}
 	}
 	if sample.startedAt > g.lastUsed {
 		g.lastUsed = sample.startedAt
@@ -298,10 +324,15 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 			perAccount = map[string]*metricsGroup{}
 			modelAccounts[modelKey] = perAccount
 		}
-		if perAccount[accountKey] == nil {
+		modelGroup, accountGroup := groupAt(models, modelKey), groupAt(accounts, accountKey)
+		pair := groupAt(perAccount, accountKey)
+		if pair.requests == 0 {
 			accountOrder[modelKey] = append(accountOrder[modelKey], accountKey)
+			modelGroup.parts = append(modelGroup.parts, pair)
+			accountGroup.parts = append(accountGroup.parts, pair)
+			totals.parts = append(totals.parts, pair)
 		}
-		groups := [...]*metricsGroup{totals, groupAt(models, modelKey), groupAt(accounts, accountKey), groupAt(keys, keyKey), groupAt(series, bucket), groupAt(perAccount, accountKey)}
+		groups := [...]*metricsGroup{totals, modelGroup, accountGroup, groupAt(keys, keyKey), groupAt(series, bucket), pair}
 		sample := row.sample()
 		for _, g := range groups {
 			g.add(sample)
@@ -329,6 +360,15 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		}
 		return account
 	}
+	var scratch []float64
+	if len(totals.parts) > 1 {
+		var latency, firstByte int
+		for _, part := range totals.parts {
+			latency += len(part.latency)
+			firstByte += len(part.firstByte)
+		}
+		scratch = make([]float64, max(latency, firstByte))
+	}
 	modelsOut := map[string]any{}
 	for key, value := range models {
 		accountsOut := make([]any, 0, len(modelAccounts[key]))
@@ -341,7 +381,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 			entry["name"] = nameFor(account)
 			accountsOut = append(accountsOut, entry)
 		}
-		entry := value.export()
+		entry := value.exportWithScratch(scratch)
 		entry["accounts"] = accountsOut
 		modelsOut[key] = entry
 	}
@@ -350,7 +390,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entry := value.export()
+		entry := value.exportWithScratch(scratch)
 		entry["name"] = nameFor(key)
 		accountsOut2[key] = entry
 	}
@@ -373,7 +413,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	totalsOut := totals.export()
+	totalsOut := totals.exportWithScratch(scratch)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

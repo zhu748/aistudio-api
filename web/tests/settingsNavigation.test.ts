@@ -4,16 +4,19 @@ import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { systemApi } from '../src/api/system.ts'
+import { useConfirm } from '../src/composables/useConfirm.ts'
+import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
 
-// Compile the real settings view, but use inert child cards to avoid any external reads.
+// Compile the settings view and key manager; stub unrelated cards and dialogs.
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
-    importer.endsWith('/SettingsView.vue') ? { path, namespace: 'settings-nav-card' } : undefined)
+    (importer.endsWith('/SettingsView.vue') && !path.endsWith('/ApiKeyManagerCard.vue')) || importer.endsWith('/ApiKeyManagerCard.vue')
+      ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
     exports: { default: { render: () => h('section', { 'data-card': path.split('/').at(-1) }) } },
   }))
-  build.onLoad({ filter: /\/SettingsView\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -26,6 +29,8 @@ class Host {
   children: Host[] = []
   props: Record<string, unknown> = {}
   style = { display: '' }
+  text = ''
+  get content(): string { return this.text + this.children.map(child => child.content).join('') }
   constructor(readonly tag: string, private focused: (el: Host) => void) {}
   top = 0
   getBoundingClientRect() { return { top: this.top } }
@@ -75,7 +80,7 @@ async function mount() {
   const root = node('root')
   const renderer = createRenderer<Host, Host>({
     createElement: node,
-    createText: () => node(),
+    createText: text => Object.assign(node(), { text }),
     createComment: () => node(),
     insert(child, parent, before) {
       remove(child)
@@ -84,13 +89,13 @@ async function mount() {
     },
     remove,
     patchProp(el, key, _prev, value) { el.props[key] = value },
-    setText() {},
-    setElementText() {},
+    setText(el, text) { el.text = text },
+    setElementText(el, text) { el.text = text; el.children = [] },
     parentNode: el => el.parent,
     nextSibling: el => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null,
   })
   const read = spyOn(systemApi, 'getConfig').mockResolvedValue({
-    port: 8080, auth_enabled: true, proxy_configured: false, yaml_content: '', yaml_revision: null,
+    port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_content: '', yaml_revision: null,
   })
   restore = () => read.mockRestore()
   const app = renderer.createApp(Page)
@@ -160,4 +165,52 @@ test('visited settings cards remain mounted across switches except the online up
   await nextTick()
   expect(findCard('KeepaliveCard') === transport).toBeTrue()
   expect(findCard('OnlineUpdate')).toBeUndefined()
+})
+
+test('an unread key list and an empty password-protected list do not imply public access', async () => {
+  const delayed = Promise.withResolvers<never[]>()
+  const keys = spyOn(systemApi, 'listApiKeys').mockReturnValueOnce(delayed.promise).mockResolvedValue([])
+  try {
+    const { tab, panel } = await mount()
+    tab('apikeys').fire('onClick')
+    await nextTick()
+    const card = panel('apikeys')
+    expect(card.content).not.toContain('开放访问状态')
+    expect(card.content).toContain('正在读取')
+    delayed.reject(new Error('offline'))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(card.content).toContain('读取失败')
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(card.content).toContain('模型接口仍需鉴权')
+    expect(card.content).not.toContain('开放访问状态')
+    tab('general').fire('onClick')
+    await nextTick()
+    await refreshCurrentPage()
+    expect(keys).toHaveBeenCalledTimes(2)
+  } finally { keys.mockRestore() }
+})
+
+test('a key deletion reloads the shared YAML revision and supersedes a pre-delete key list', async () => {
+  const first = [{ name: 'fixture', id: 'mockid', key: 'mock-value', masked: true }]
+  const delayed = Promise.withResolvers<typeof first>()
+  const keys = spyOn(systemApi, 'listApiKeys').mockResolvedValueOnce(first)
+    .mockReturnValueOnce(delayed.promise).mockResolvedValue([])
+  const del = spyOn(systemApi, 'deleteApiKey').mockResolvedValue({ ok: true })
+  try {
+    const { tab, panel, read } = await mount()
+    tab('apikeys').fire('onClick')
+    await new Promise(resolve => setImmediate(resolve))
+    const card = panel('apikeys')
+    const refresh = refreshCurrentPage()
+    const deleted = card.find(n => n.props.title === '删除 API Key')!.fire('onClick')
+    useConfirm().handleConfirm()
+    await new Promise(resolve => setImmediate(resolve))
+    delayed.resolve(first)
+    await Promise.all([deleted, refresh])
+    await nextTick()
+    expect(del).toHaveBeenCalledWith('mockid')
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(card.content).toContain('模型接口仍需鉴权')
+    expect(card.content).not.toContain('fixture')
+  } finally { keys.mockRestore(); del.mockRestore() }
 })

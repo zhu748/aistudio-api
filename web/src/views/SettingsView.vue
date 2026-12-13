@@ -11,7 +11,7 @@ import OnlineUpdate from '@/components/settings/OnlineUpdate.vue'
 import ReconnectCard from '@/components/settings/ReconnectCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
 import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import {
   AlertCircle,
   Activity,
@@ -103,10 +103,12 @@ async function loadConfig() {
   try {
     const latest = await systemApi.getConfig()
     // A refresh begun before Save must not undo the newer post-save reload.
-    if (version === readVersion) config.value = latest
+    if (version !== readVersion) return refreshSuperseded
+    config.value = latest
     return true
   } catch (err: unknown) {
-    if (version === readVersion) toast.error(errorMessage(err, '获取系统配置失败'))
+    if (version !== readVersion) return refreshSuperseded
+    toast.error(errorMessage(err, '获取系统配置失败'))
     return false
   } finally {
     if (version === readVersion) loading.value = false
@@ -214,7 +216,12 @@ usePageRefresh(loadConfig)
             </template>
 
             <ThinkingLevelsCard v-else-if="tab.key === 'thinking'" />
-            <ApiKeyManagerCard v-else-if="tab.key === 'apikeys'" />
+            <ApiKeyManagerCard
+              v-else-if="tab.key === 'apikeys'"
+              :visible="activeTab === 'apikeys'"
+              :web-password-set="config?.web_password_set"
+              @saved="loadConfig"
+            />
             <OnlineUpdate v-else-if="tab.key === 'updates' && activeTab === 'updates'" />
             <VisualConfigEditor
               v-else-if="tab.key === 'models' && config"

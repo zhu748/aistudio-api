@@ -76,13 +76,19 @@ func (m *updateManager) nativeBuild(ctx context.Context, head string) (nativeupd
 	return nativeupdate.Current(head, func(path string, out any) string { _, reason := m.github(ctx, path, out, nil); return reason })
 }
 
-func (m *updateManager) nativeCheck(ctx context.Context, s *Server, c *updateCheck) string {
-	status := m.nativeStatus(s)
-	if status.Error != "" {
-		return status.Error
+func nativeBlockReason(status *nativeupdate.Reply) string {
+	if status == nil {
+		return "当前版本或启动器状态无法核实。"
 	}
 	if status.CleanupPending {
 		return "启动器将在下次启动重试清理，请先检查文件权限。"
+	}
+	return status.Error
+}
+
+func (m *updateManager) nativeCheck(ctx context.Context, s *Server, c *updateCheck) string {
+	if reason := nativeBlockReason(m.nativeStatus(s)); reason != "" {
+		return reason
 	}
 	if reason := m.verifyForward(ctx, c.Head); reason != "" {
 		return reason
@@ -118,8 +124,9 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 	}
 	m.info.Check = nil
 	n := c.Native
-	if status := m.nativeStatus(s); status.Error != "" || status.CleanupPending {
-		reject("当前版本或启动器状态无法核实。")
+	status := m.nativeStatus(s)
+	if reason := nativeBlockReason(status); reason != "" {
+		reject(reason)
 		return
 	}
 	q := nativeupdate.Request{Action: "prepare", Tag: n.Tag, Commit: n.Commit, RunID: n.build.ID, Attempt: n.build.Attempt, Digest: n.digest}
@@ -177,6 +184,13 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 	// for this handler. This acknowledges a request, never successful cutover.
 	q.Action = "activate"
 	ack := s.native.Call(q)
+	// Only a known refusal from the same running slot is definitive. A
+	// missing or malformed reply may still mean the handoff was accepted.
+	if ack.Commit == status.Commit && ack.Tag == status.Tag &&
+		(ack.Error == nativeupdate.Storage.Error() || ack.Error == nativeupdate.Verification.Error()) {
+		reject("未切换。" + ack.Error)
+		return
+	}
 	if ack.Error != "" || ack.Tag != n.Tag || ack.Commit != target {
 		s.writeJSON(w, 502, map[string]string{"detail": "切换状态未知，请重新登录核实本机版本，勿重复提交。"})
 		return

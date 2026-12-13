@@ -12,6 +12,7 @@ export interface SystemConfig extends ConfigYamlSource {
   proof_server_url?: string
   proxy_configured: boolean
   auth_enabled: boolean
+  web_password_set?: boolean
   log_level?: string
   dump_requests?: boolean
   debug_env_active?: boolean

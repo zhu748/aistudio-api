@@ -299,3 +299,43 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestStatsPercentilesAcrossModelsAndAccounts(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	now := float64(time.Now().Unix()) - 1
+	for _, row := range []history.Record{
+		{RequestID: "r1", Model: "models/x", AccountID: "a", ElapsedMs: 10, FirstByteMs: new(1.0)},
+		{RequestID: "r2", Model: "x", AccountID: "a", ElapsedMs: 20},
+		{RequestID: "r3", Model: "x", AccountID: "b", ElapsedMs: 110, FirstByteMs: new(11.0)},
+		{RequestID: "r4", Model: "y", AccountID: "a", ElapsedMs: 80, FirstByteMs: new(8.0)},
+	} {
+		row.StartedAt, row.Result = now, "success"
+		s.History.Finish(row)
+	}
+	// Interrupted requests count towards totals but have neither timing.
+	s.History.Begin(history.Record{RequestID: "r5", StartedAt: now, Model: "z", AccountID: "c", Result: "running"})
+	if err := s.History.RecoverInterrupted(); err != nil {
+		t.Fatal(err)
+	}
+
+	w := historyV2Request(s.Handler(), "/api/requests/stats", "admin-fixture")
+	var response struct {
+		Totals           map[string]any
+		Models, Accounts map[string]map[string]any
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != 200 {
+		t.Fatalf("stats: HTTP %d, %v", w.Code, err)
+	}
+	check := func(name string, group map[string]any, count float64, p50, p95, first50, first95 any) {
+		t.Helper()
+		if group["requests"] != count || group["latency_p50_ms"] != p50 || group["latency_p95_ms"] != p95 ||
+			group["first_byte_p50_ms"] != first50 || group["first_byte_p95_ms"] != first95 {
+			t.Errorf("unexpected %s stats: %+v", name, group)
+		}
+	}
+	check("total", response.Totals, 5, 50.0, 105.5, 8.0, 10.7)
+	check("model x", response.Models["x"], 3, 20.0, 101.0, 6.0, 10.5)
+	check("account a", response.Accounts["a"], 3, 20.0, 74.0, 4.5, 7.65)
+	check("model y", response.Models["y"], 1, 80.0, 80.0, 8.0, 8.0)
+	check("model z", response.Models["z"], 1, nil, nil, nil, nil)
+}

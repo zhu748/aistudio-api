@@ -16,6 +16,7 @@ import (
 type mockLauncher struct {
 	called           []string
 	corrupt          string
+	cleanup          bool
 	started, proceed chan struct{}
 }
 
@@ -24,8 +25,11 @@ func (c *mockLauncher) Call(q nativeupdate.Request) nativeupdate.Reply {
 	if q.Action == c.corrupt {
 		return nativeupdate.Reply{Error: "invalid"}
 	}
+	if q.Action == "activate" && c.corrupt == "storage" {
+		return nativeupdate.Reply{Tag: "build-1", Commit: updateOld, Error: nativeupdate.Storage.Error()}
+	}
 	if q.Action == "status" || q.Action == "ready" {
-		return nativeupdate.Reply{Tag: "build-1", Commit: updateOld, Outcome: "installed"}
+		return nativeupdate.Reply{Tag: "build-1", Commit: updateOld, Outcome: "installed", CleanupPending: c.cleanup}
 	}
 	if q.Action == "prepare" && c.started != nil {
 		close(c.started)
@@ -127,6 +131,41 @@ func TestNativeUpdateWithoutBranchMetadata(t *testing.T) {
 	if strings.Contains(res, "confirmation") || f.server.updates.info.Check.Head != "" || f.writes.Load() != 0 {
 		t.Fatal("unexpected branch or deployment")
 	}
+}
+
+func TestNativeOfferRequiresCurrentStatus(t *testing.T) {
+	for _, path := range []string{"", "/check"} {
+		for _, cleanup := range []bool{false, true} {
+			f, link := nativeFixture(t)
+			proof := f.nativeProof()
+			remote := f.calls.Load()
+			link.cleanup = cleanup
+			if !cleanup {
+				link.corrupt = "status"
+			}
+			var info updateInfo
+			data := f.do(path, "{}", 200)
+			if json.Unmarshal([]byte(data), &info) != nil || info.Native == nil || info.Check == nil ||
+				info.Check.Native != nil || info.Check.Reason == "" || info.Check.Head != updateNew || f.calls.Load() != remote {
+				t.Errorf("cached offer inconsistent with current launcher status: %s", data)
+			}
+			link.corrupt, link.cleanup = "", false
+			f.do("/native-apply", proof, 409)
+			if strings.Contains(strings.Join(link.called, ","), "prepare") {
+				t.Error("revoked offer used after launcher recovery")
+			}
+		}
+	}
+}
+
+func TestNativeActivationStorageFailure(t *testing.T) {
+	f, link := nativeFixture(t)
+	proof := f.nativeProof()
+	link.corrupt = "storage"
+	if res := f.do("/native-apply", proof, 409); !strings.Contains(res, nativeupdate.Storage.Error()) || f.server.updateGuard.submitting {
+		t.Fatal("storage failure reported as ambiguous or admission remained blocked")
+	}
+	f.do("", "", 200)
 }
 
 func TestNativeUpdateAdmission(t *testing.T) {

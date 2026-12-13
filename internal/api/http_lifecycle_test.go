@@ -58,6 +58,15 @@ func TestEarlyReplyStopsUnreadUpload(t *testing.T) {
 	checkPartialUpload(t, srv, "HEAD /", partial, 200)
 }
 
+func TestNativeProbationStopsUnreadUpload(t *testing.T) {
+	s, _ := newTestServer(t, "fixture")
+	expected := "candidate"
+	s.nativeStarting.Store(&expected)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	checkPartialUpload(t, srv, "POST /auth/session", "Content-Length: 20\r\n\r\n{", http.StatusServiceUnavailable)
+}
+
 // A complete body larger than net/http's input buffer still needs a socket
 // read when the server replies early. Preserve HTTP/1 connection reuse.
 func TestEarlyReplyAllowsCompleteUploadReuse(t *testing.T) {

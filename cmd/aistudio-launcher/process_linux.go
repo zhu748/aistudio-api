@@ -235,17 +235,20 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 			}
 			// The administrator's final admission checks run after staging. Verify
 			// the candidate and rollback slot again before stopping anything.
-			if !l.matches(l.current) || !l.matches(prepared) {
-				_ = l.discard(false)
-				prepared = release{}
-				reply.Error = "本机程序已变化，未切换。"
-				break
-			}
 			// Keep Active pointing to the prior signed slot until probation passes.
 			s := l.state
 			s.Switching, s.High = true, serial(prepared.Tag)
-			if err := l.save(s); err != nil {
-				return ""
+			if !l.matches(l.current) || !l.matches(prepared) {
+				reply.Error = nativeupdate.Verification.Error()
+			} else if err := l.save(s); err != nil {
+				reply.Error = nativeupdate.Storage.Error()
+			}
+			if reply.Error != "" {
+				// A failed directory sync can leave the renamed journal visible.
+				// Recover as on restart, but keep the prior gateway's link alive.
+				_ = l.discard(l.state.Switching)
+				prepared = release{}
+				break
 			}
 			// If the current gateway gave up waiting it can admit work again.
 			// Never stop it after a failed handoff.

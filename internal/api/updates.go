@@ -304,6 +304,13 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.info.Native = m.nativeStatus(s)
+	// A cached remote head is still useful, but an offer must not outlive
+	// confirmation that the launcher can switch this installation.
+	if c := m.info.Check; c != nil && c.Native != nil {
+		if reason := nativeBlockReason(m.info.Native); reason != "" {
+			c.Native, c.Reason = nil, reason
+		}
+	}
 	s.writeJSON(w, 200, m.info)
 }
 
