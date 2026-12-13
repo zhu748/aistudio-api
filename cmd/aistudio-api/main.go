@@ -204,6 +204,9 @@ func run(portOverride int) error {
 
 	server := api.NewServer(settings, store, rot, client, discovery, service, signer, manager, stats, hist)
 	defer server.StartShutdown()
+	if err := server.AttachNative(); err != nil {
+		return err
+	}
 
 	ka := newKeepaliveRunner(ctx)
 	defer ka.Stop()
@@ -263,6 +266,10 @@ func run(portOverride int) error {
 		logging.Info("server", "listening on %s", addr)
 		errCh <- srv.Serve(listener)
 	}()
+	if err := server.AwaitNative(); err != nil {
+		_ = srv.Close()
+		return err
+	}
 	select {
 	case err := <-errCh:
 		stop()

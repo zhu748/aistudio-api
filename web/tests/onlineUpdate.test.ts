@@ -60,3 +60,19 @@ test('switch verification requires the installed SHA, live deployment ID, livene
     expect(paths).toEqual(['/api/updates/status', '/healthz', '/api/ready'])
   }
 })
+
+test('native restart uses the confirmed signed SHA, never accepts a success claim or a different commit', async () => {
+  const candidate = { tag: 'v2', commit: sha, confirmation: 'one-use' }
+  const paths = installMock((path, init) => {
+    expect(path).toBe('/api/updates/native-apply')
+    expect(JSON.parse(String(init.body))).toEqual({ target: sha, confirmation: 'one-use', accept_restart: true })
+    return Response.json({ target: sha, state: 'restarting' }, { status: 202 })
+  })
+  await expect(updatesApi.applyNative({ ...candidate, confirmation: '' })).rejects.toThrow()
+  await updatesApi.applyNative(candidate)
+  expect(paths).toHaveLength(1)
+  for (const [target, state, status] of [[sha, 'healthy', 202], ['a'.repeat(40), 'restarting', 202], [sha, 'restarting', 200]] as const) {
+    installMock(() => Response.json({ target, state }, { status }))
+    await expect(updatesApi.applyNative(candidate)).rejects.toThrow()
+  }
+})

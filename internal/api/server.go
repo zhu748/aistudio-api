@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,6 +56,8 @@ type Server struct {
 	OnKeepaliveChange func(url string, interval int, allowPrivate bool)
 
 	mu                   sync.Mutex
+	native               nativeControl
+	nativeStarting       atomic.Pointer[string]
 	updateOnce           sync.Once
 	updates              *updateManager
 	updateGuard          updateGuard // shares mu with model request admission
@@ -286,6 +289,14 @@ func (body *pendingUpload) detach() bool {
 
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A reverse proxy can resume traffic after just one successful health
+		// probe. Do not admit it while the launcher can still roll us back.
+		if s.nativeStarting.Load() != nil && r.URL.Path != "/healthz" {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "正在验证启动状态，请稍后重试。"})
+			return
+		}
 		start := time.Now()
 		clientCtx := r.Context()
 		requestID := "req_" + randomHex(16)
@@ -861,12 +872,18 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 // serveSPA returns false without modifying the response if no index exists.
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, name string) bool {
-	root, err := os.OpenRoot(s.staticDir())
-	if err != nil {
-		return false
+	var data []byte
+	var err error
+	if s.native != nil {
+		data, err = fs.ReadFile(nativeUI, "static/"+name)
+	} else {
+		root, errOpen := os.OpenRoot(s.staticDir())
+		if errOpen != nil {
+			return false
+		}
+		defer root.Close()
+		data, err = root.ReadFile(name)
 	}
-	defer root.Close()
-	data, err := root.ReadFile(name)
 	if err != nil {
 		return false
 	}
@@ -899,20 +916,27 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	root, err := os.OpenRoot(s.staticDir())
-	if err != nil {
-		http.NotFound(w, r)
-		return
+	var f fs.File
+	var err error
+	if s.native != nil {
+		f, err = nativeUI.Open("static/" + rel)
+	} else {
+		root, errOpen := os.OpenRoot(s.staticDir())
+		if errOpen != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer root.Close()
+		f, err = root.Open(rel)
 	}
-	defer root.Close()
-	f, err := root.Open(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil || fi.IsDir() {
+	reader, ok := f.(io.ReadSeeker)
+	if err != nil || fi.IsDir() || !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -922,7 +946,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), reader)
 }
 
 func contentType(path string) string {

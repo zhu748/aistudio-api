@@ -213,7 +213,7 @@ type updateGuard struct {
 }
 
 func (s *Server) serveAdminWithUpdateGuard(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	if r.Method == http.MethodGet || r.Method == http.MethodHead || os.Getenv("RENDER") != "true" || os.Getenv("AISTUDIO_UPDATE_STATELESS") != "1" {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || (s.native == nil && (os.Getenv("RENDER") != "true" || os.Getenv("AISTUDIO_UPDATE_STATELESS") != "1")) {
 		next(w, r)
 		return
 	}

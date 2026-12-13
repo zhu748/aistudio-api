@@ -30,7 +30,7 @@ const storage = {
   unavailable: '部署密钥或密文不可用，请检查服务端配置。',
 }
 const instructions = {
-  standalone: '源码或独立进程：备份数据，另行构建已核实的提交，同时更新静态资源，由原进程管理器切换并保留旧版本。',
+  standalone: '普通 Go 构建、go run、Windows 等未托管程序需备份数据、重新构建并手动切换。仅 Linux amd64 / arm64 专用启动器可安装官方签名版。',
   docker: 'Docker / Compose：备份数据卷，核对目标镜像的完整摘要与提交，在宿主机按摘要重新部署。请保留旧摘要以便回滚。',
   render: 'Render：也可在控制台选择 Manual Deploy → Deploy a specific commit。挂载磁盘可能短暂停机；无磁盘时本地数据不会保留。',
 }
@@ -82,6 +82,16 @@ function save(clear: boolean) {
   return run('save', async () => {
     info.value = await updatesApi.token(value, revision)
     notice.value = clear ? '已清除令牌。' : '已保存，请检查更新以验证令牌。'
+  })
+}
+
+function applyNative() {
+  const candidate = check.value?.native
+  if (!candidate?.confirmation || !confirmed.value || !canWrite) return
+  return run('restart', async () => {
+    if (info.value) info.value.check = undefined
+    await updatesApi.applyNative(candidate)
+    notice.value = '已请求切换至 ' + candidate.tag + '，尚未确认成功。稍后重新登录并读取本机信息，核实版本与启动器结果。'
   })
 }
 
@@ -184,6 +194,30 @@ onMounted(() => { void load() })
           </div>
         </div>
         <div
+          v-if="info.native"
+          class="space-y-1 rounded-lg bg-slate-50 p-3"
+          role="status"
+        >
+          <p v-if="info.native.error">
+            {{ info.native.error }}
+          </p>
+          <template v-else>
+            <p>Linux 启动器 · 当前签名版 {{ info.native.tag }}</p>
+            <p v-if="info.native.outcome === 'updated'">
+              最近一次更新已通过版本与进程健康检查。刷新页面加载新版界面。
+            </p>
+            <p v-if="info.native.outcome === 'rolled_back'">
+              最近一次切换失败或中断，已恢复旧版。
+            </p>
+            <p
+              v-if="info.native.cleanup_pending"
+              class="text-amber-700"
+            >
+              有未清理的程序文件，请核实目录权限。启动器下次启动时会重试。
+            </p>
+          </template>
+        </div>
+        <div
           v-if="check"
           class="space-y-2"
         >
@@ -197,6 +231,31 @@ onMounted(() => { void load() })
           >
             {{ check.reason }}
           </p>
+          <div
+            v-if="check.native"
+            class="space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900"
+          >
+            <p class="break-all">
+              已验证签名清单 · {{ check.native.tag }} · {{ check.native.commit }}
+            </p>
+            <p>下载并验证程序后将短暂重启，可能中断流式请求。启动检查失败自动恢复旧版；成功后清理旧程序，不删除配置、账号和数据。</p>
+            <label class="flex items-start gap-2">
+              <input
+                v-model="confirmed"
+                type="checkbox"
+                :disabled="!!busy"
+              >
+              <span>已备份数据并暂停流量，同意立即下载、验证并重启。</span>
+            </label>
+            <Button
+              size="sm"
+              variant="primary"
+              :disabled="!!busy || !confirmed || !canWrite"
+              @click="applyNative"
+            >
+              确认更新至 {{ check.native.tag }}
+            </Button>
+          </div>
           <div
             v-if="check.confirmation && !pending"
             class="space-y-3 p-3 border border-amber-200 bg-amber-50 text-amber-900 rounded-lg"
@@ -263,11 +322,17 @@ onMounted(() => { void load() })
             清除本页待核实记录
           </Button>
         </div>
+        <p
+          v-if="busy === 'restart'"
+          role="status"
+        >
+          正在下载和验证。如连接中断，请重新登录核实，勿重复提交。
+        </p>
         <p class="leading-relaxed">
-          {{ instructions[info.mode] }}
+          {{ info.native ? '仅接受维护者签名的更高正式版，不直接安装 main。' : instructions[info.mode] }}
           <a
             class="text-brand-700 underline"
-            :href="repository + '/blob/main/docs/ONLINE_UPDATE.md'"
+            :href="repository + '/blob/main/docs/' + (info.mode === 'standalone' ? 'NATIVE_UPDATE.md' : 'ONLINE_UPDATE.md')"
             target="_blank"
             rel="noreferrer"
           >启用条件与回滚步骤</a>
@@ -295,7 +360,7 @@ onMounted(() => { void load() })
       <h3 class="font-semibold text-sm text-slate-900">
         GitHub Token（可选） · {{ info.token_set ? '已配置' : '未配置' }}
       </h3>
-      <p>用于提高版本检查限额，仅需 Contents 读取权限，在线部署核验另需 Actions 读取权限。{{ storage[info.token_source] }}</p>
+      <p>用于提高版本检查限额，仅需 Contents 读取权限，Render 部署核验另需 Actions 读取权限。{{ storage[info.token_source] }}</p>
       <p
         v-if="!canWrite"
         class="text-amber-700"

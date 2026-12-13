@@ -15,9 +15,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"aistudioapi/internal/nativeupdate"
 )
 
-const upstreamRepo = "zhu748/aistudio-api"
+const upstreamRepo = nativeupdate.Repo
 
 var fullSHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
@@ -79,22 +81,24 @@ func identifyBuild(info *debug.BuildInfo, baked string) installedBuild {
 
 type updateInfo struct {
 	installedBuild
-	TokenSource string         `json:"token_source"`
-	TokenSet    bool           `json:"token_set"`
-	Revision    string         `json:"revision"`
-	Check       *updateCheck   `json:"check,omitempty"`
-	Pending     *deployReceipt `json:"pending,omitempty"`
+	Native      *nativeupdate.Reply `json:"native,omitempty"`
+	TokenSource string              `json:"token_source"`
+	TokenSet    bool                `json:"token_set"`
+	Revision    string              `json:"revision"`
+	Check       *updateCheck        `json:"check,omitempty"`
+	Pending     *deployReceipt      `json:"pending,omitempty"`
 }
 
 type updateCheck struct {
-	Head         string    `json:"head"`
-	Release      string    `json:"release"`
-	Assets       int       `json:"assets"`
-	ReleaseError string    `json:"release_error,omitempty"`
-	CheckedAt    time.Time `json:"checked_at"`
-	Reason       string    `json:"reason"`
-	RunID        int64     `json:"run_id,omitempty"`
-	Confirmation string    `json:"confirmation,omitempty"`
+	Native       *nativeCandidate `json:"native,omitempty"`
+	Head         string           `json:"head"`
+	Release      string           `json:"release"`
+	Assets       int              `json:"assets"`
+	ReleaseError string           `json:"release_error,omitempty"`
+	CheckedAt    time.Time        `json:"checked_at"`
+	Reason       string           `json:"reason"`
+	RunID        int64            `json:"run_id,omitempty"`
+	Confirmation string           `json:"confirmation,omitempty"`
 	liveID       string
 	runAttempt   int64
 }
@@ -182,6 +186,7 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		Token           *string `json:"token"`
 		Target          string  `json:"target"`
 		Confirmation    string  `json:"confirmation"`
+		AcceptRestart   bool    `json:"accept_restart"`
 		AcceptEphemeral bool    `json:"accept_ephemeral"`
 	}
 	if path != "" && !decodeUpdateBody(w, r, &input) {
@@ -193,7 +198,20 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer m.mu.Unlock()
-	ctx, cancel := context.WithTimeout(r.Context(), 24*time.Second)
+	if s.native != nil {
+		s.mu.Lock()
+		switching := s.updateGuard.submitting
+		s.mu.Unlock()
+		if switching {
+			fail(409, "正在切换版本，请稍后重新登录核实。")
+			return
+		}
+	}
+	timeout := 24 * time.Second
+	if path == "/native-apply" {
+		timeout = 105 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	stop := context.AfterFunc(s.lifetime, cancel)
 	defer stop()
@@ -225,6 +243,9 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		if c := m.info.Check; c == nil || time.Since(c.CheckedAt) >= time.Minute {
 			m.info.Check = m.check(ctx, s, r, false)
 		}
+	case "/native-apply":
+		m.applyNative(ctx, s, w, r, input.Target, input.Confirmation, input.AcceptRestart)
+		return
 	case "/apply":
 		if m.info.Pending != nil {
 			fail(409, "已有待核实的部署，请检查状态。")
@@ -275,12 +296,16 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 		fail(404, "Not found")
 		return
 	}
+	m.info.Native = m.nativeStatus(s)
 	s.writeJSON(w, 200, m.info)
 }
 
 func (m *updateManager) check(ctx context.Context, s *Server, r *http.Request, apply bool) *updateCheck {
 	c := &updateCheck{CheckedAt: time.Now().UTC()}
-	c.Head, c.Reason = m.mainHead(ctx)
+	managed := !apply && s.native != nil
+	if !managed {
+		c.Head, c.Reason = m.mainHead(ctx)
+	}
 	if !apply {
 		m.latestRelease(ctx, c)
 	}
@@ -296,6 +321,11 @@ func (m *updateManager) check(ctx context.Context, s *Server, r *http.Request, a
 		c.Reason = "当前构建包含本地修改，不能直接替换。"
 	case m.info.Commit == "":
 		c.Reason = "当前构建没有可识别的提交信息，无法比较。"
+	case managed:
+		c.Reason = m.nativeCheck(ctx, s, c)
+		// Main is only displayed for signed releases. Spend the check budget
+		// on the immutable release and ancestry before reading branch metadata.
+		c.Head, _ = m.mainHead(ctx)
 	case c.Head == m.info.Commit:
 		c.Reason = "当前提交与 main 相同。"
 	default:

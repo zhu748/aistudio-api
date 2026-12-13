@@ -7,7 +7,14 @@ export interface Deployment {
   state: string
 }
 
+interface SignedCandidate {
+  tag: string
+  commit: string
+  confirmation: string
+}
+
 export interface VersionCheck {
+  native?: SignedCandidate
   head: string
   release: string
   assets: number
@@ -19,6 +26,13 @@ export interface VersionCheck {
 }
 
 export interface UpdateInfo {
+  native?: {
+    tag?: string
+    commit?: string
+    outcome?: string
+    cleanup_pending?: boolean
+    error?: string
+  }
   mode: 'render' | 'docker' | 'standalone'
   source: 'vcs' | 'render' | 'image' | 'declared' | 'unknown' | 'conflict'
   platform: string
@@ -52,6 +66,14 @@ export const updatesApi = {
   local: () => request<UpdateInfo>('/api/updates', { cache: 'no-store', redirect: 'error' }),
   check: () => post<UpdateInfo>('check'),
   token: (token: string, revision: string) => post<UpdateInfo>('token', { token, revision }),
+  async applyNative(candidate: SignedCandidate) {
+    if (!candidate.confirmation || !/^[a-f0-9]{40}$/.test(candidate.commit)) throw new Error('请重新检查版本。')
+    const receipt = await request<{ target: string; state: string }>('/api/updates/native-apply', {
+      method: 'POST', redirect: 'error', cache: 'no-store', expectedStatus: 202, timeoutMs: 120000,
+      body: JSON.stringify({ target: candidate.commit, confirmation: candidate.confirmation, accept_restart: true }),
+    })
+    if (receipt?.target !== candidate.commit || receipt.state !== 'restarting') throw new Error('invalid restart receipt')
+  },
   async apply(check: VersionCheck): Promise<Deployment> {
     if (!check.confirmation || !/^[a-f0-9]{40}$/.test(check.head)) throw new Error('请重新检查版本。')
     const receipt = await post<Deployment>('apply', {

@@ -3,10 +3,14 @@
 用管理密码登录，在 **系统与协议配置 → 版本与更新** 检查。打开页面或点击「读取本机信息」只刷新本地版本和令牌状态，点击「检查更新」才会访问 GitHub。代理须保留原始 Host，通过同源 HTTPS 或本机回环访问。结果缓存 1 分钟；主分支和正式版支持 ETag。请求失败、受限或凭据失效时不会用旧结果提交部署。
 
 - **当前版本**：新版官方 amd64 / arm64 镜像在构建时将实际检出的完整提交写入二进制，不依赖 Docker socket。普通 Git 工作区的 Go 构建读取 VCS 记录，Render Git 服务读取平台提交。多种记录须一致，否则标为冲突并禁止更新；一致时优先显示平台、镜像、VCS。仅无构建信息的非 Render 容器可用 `AISTUDIO_IMAGE_REVISION` 声明核实过的 OCI `org.opencontainers.image.revision`（换镜像时同步更新）。缺失时显示未知，不根据 `latest` 猜测。
-- **main 最新提交**和 **GitHub 最新正式版**是两回事。正式版附件数量不表示可安装；不下载附件、脚本或可执行文件。短 SHA 镜像标签和 CI 成功都不是签名。
-- **GitHub Token 可选**。只给本仓库 Contents 读取，部署核验另需 Actions 读取。只通过 HTTPS 请求头发往 `api.github.com`，不跟随重定向。面板只写，不回显；默认仅存于服务进程，重启清除。优先使用平台 Secret File `/etc/secrets/aistudio-github-token`，不可通过面板修改。非 Render 部署也可单独挂载 `/etc/secrets/aistudio-update-key`（32 个随机字节的 64 位十六进制表示，限服务读取），面板设置将以 AES-256-GCM 写入数据目录下的 `github-update-token.enc`。密钥不可放在数据卷、配置、静态目录或仓库里。密钥丢失或密文损坏时需由操作者恢复，面板不会覆盖。
+- **main 最新提交**和 **GitHub 最新正式版**是两回事。正式版附件数量不表示可安装；只有专用 Linux 启动器会获取签名清单，手动确认后才下载程序。短 SHA 镜像标签和 CI 成功都不是签名。
+- **GitHub Token 可选**。只给本仓库 Contents 读取，Render 部署核验另需 Actions 读取。只通过 HTTPS 请求头发往 `api.github.com`，不跟随重定向。面板只写，不回显；默认仅存于服务进程，重启清除。优先使用平台 Secret File `/etc/secrets/aistudio-github-token`，不可通过面板修改。非 Render 部署也可单独挂载 `/etc/secrets/aistudio-update-key`（32 个随机字节的 64 位十六进制表示，限服务读取），面板设置将以 AES-256-GCM 写入数据目录下的 `github-update-token.enc`。密钥不可放在数据卷、配置、静态目录或仓库里。密钥丢失或密文损坏时需由操作者恢复，面板不会覆盖。
 
-## 允许面板触发部署的唯一模式
+## Linux 原生签名版（可选）
+
+[独立安装说明](NATIVE_UPDATE.md)：仅已配置专用启动器、独立可信发布公钥和官方签名程序的 Linux amd64 / arm64 主机支持。维护者尚需提供相应公钥和不可变发行版。短暂重启，失败恢复旧版，健康及提交通过后清理旧程序，保留运行数据。普通自编译程序和 Windows 不会被覆盖。
+
+## Render Git 部署（可选）
 
 仅面向**完全无状态**、直接信任 `zhu748/aistudio-api` 主分支的 [Render Git 服务](https://render.com/docs/deploys)。默认未启用。若需要本地数据，请勿为启用此功能关闭持久化。**无磁盘重新部署会清除登录会话、缓存、日志、临时令牌和所有本地改动**；长请求和续传仍可能中断。
 
@@ -21,5 +25,5 @@
 先备份配置、账号和数据，确认有可恢复的旧版本。切换前排空流量并妥善停止写入，避免多个版本共写同一 SQLite 数据目录。更新后都应检查实际提交、`/healthz` 与管理面板就绪状态。
 
 - **预构建 Compose**：在宿主机记录当前镜像摘要与旧配置。核实目标 GHCR 平台、完整提交和不可变摘要后，将部署文件的 `image` 改为 `ghcr.io/zhu748/aistudio-api@sha256:<完整摘要>`。依次执行 `docker compose -f docker-compose.deploy.yml pull`、`docker compose -f docker-compose.deploy.yml up -d --wait`；失败则改回旧摘要和相应配置后重新部署。切勿给应用挂载 Docker socket。
-- **源码 Compose / 独立进程**：用单独工作目录检出核实过的完整提交，执行 `docker compose build` 或 `make build`，连同匹配的静态资源与相关运行组件交给原管理器切换。保留上个镜像或完整运行目录以便回切。
+- **源码 Compose / 独立进程**：用单独工作目录检出核实过的完整提交，执行 `docker compose build` 或 `make build`，连同匹配的静态资源与相关运行组件交给原管理器切换。验证成功前保留上个镜像或完整运行目录以便回切，确认成功后可清理旧程序，勿删除运行数据。
 - **其他 Render**：从平台控制台指定提交或已核实的镜像摘要；有磁盘会停机，无磁盘会丢失本地状态。任何方式涉及存储格式变化都须先验证备份可恢复；回切代码本身不会还原数据。

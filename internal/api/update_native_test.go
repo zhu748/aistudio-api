@@ -1,0 +1,194 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"aistudioapi/internal/nativeupdate"
+)
+
+type mockLauncher struct {
+	called           []string
+	corrupt          string
+	started, proceed chan struct{}
+}
+
+func (c *mockLauncher) Call(q nativeupdate.Request) nativeupdate.Reply {
+	c.called = append(c.called, q.Action)
+	if q.Action == c.corrupt {
+		return nativeupdate.Reply{Error: "invalid"}
+	}
+	if q.Action == "status" || q.Action == "ready" {
+		return nativeupdate.Reply{Tag: "v1", Commit: updateOld, Outcome: "installed"}
+	}
+	if q.Action == "prepare" && c.started != nil {
+		close(c.started)
+		<-c.proceed
+	}
+	if q.Action != "cancel" && (q.Tag != "v2" || q.Action != "check" && q.Commit != updateNew) {
+		panic("client controls the target")
+	}
+	return nativeupdate.Reply{Tag: "v2", Commit: updateNew}
+}
+
+func nativeFixture(t *testing.T) (*mockUpdate, *mockLauncher) {
+	t.Helper()
+	f := updateFixture(t)
+	t.Setenv("RENDER", "")
+	f.fault = "native"
+	f.server.updates.info.installedBuild = installedBuild{Mode: "standalone", Source: "vcs", Commit: updateOld, Platform: "linux/amd64"}
+	link := &mockLauncher{}
+	f.server.native = link
+	return f, link
+}
+
+func (f *mockUpdate) nativeProof() string {
+	f.t.Helper()
+	var info updateInfo
+	raw := f.do("/check", "{}", 200)
+	if json.Unmarshal([]byte(raw), &info) != nil || info.Native == nil || info.Native.Commit != updateOld || info.Check == nil ||
+		info.Check.Native == nil || info.Check.Native.Commit != updateNew || info.Check.Native.Tag != "v2" || info.Check.Native.Confirmation == "" || info.Check.Confirmation != "" {
+		f.t.Fatalf("bad native offer: %s", raw)
+	}
+	return fmt.Sprintf(`{"confirmation":"%s","target":"%s","accept_restart":true}`, info.Check.Native.Confirmation, updateNew)
+}
+
+func TestNativeProbation(t *testing.T) {
+	f, link := nativeFixture(t)
+	s := f.server
+	expected := updateNew
+	s.nativeStarting.Store(&expected)
+	get := func(path string, code int) {
+		t.Helper()
+		if rec := f.admin("GET", path, nil, updateOrigin, f.session); rec.Code != code {
+			t.Fatalf("%s returned %d, want %d", path, rec.Code, code)
+		}
+	}
+	get("/healthz", 200)
+	get("/api/updates", 503)
+	get("/api/ready", 503)
+	if rec := f.admin("POST", "/auth/session", strings.NewReader(`{"password":"admin-test"}`), updateOrigin, ""); rec.Code != 503 {
+		t.Fatal("issued session during probation")
+	}
+	if s.AwaitNative() == nil {
+		t.Fatal("accepted another commit")
+	}
+	get("/api/updates", 503)
+	current := updateOld
+	s.nativeStarting.Store(&current)
+	link.corrupt = "ready"
+	if s.AwaitNative() == nil {
+		t.Fatal("accepted failed readiness reply")
+	}
+	get("/api/updates", 503)
+	link.corrupt = ""
+	if err := s.AwaitNative(); err != nil {
+		t.Fatal(err)
+	}
+	get("/api/updates", 200)
+}
+
+func TestNativeUpdateWithoutBranchMetadata(t *testing.T) {
+	f, _ := nativeFixture(t)
+	f.fault = "native-no-main"
+	f.nativeProof()
+	if f.server.updates.info.Check.Head != "" || f.writes.Load() != 0 {
+		t.Fatal("unexpected branch or deployment")
+	}
+}
+
+func TestNativeUpdateAdmission(t *testing.T) {
+	f, link := nativeFixture(t)
+	proof := f.nativeProof()
+	link.started, link.proceed = make(chan struct{}), make(chan struct{})
+	const path = "/native-apply"
+	if f.request(path, proof, "https://elsewhere.invalid", f.session).Code != 403 || f.request(path, proof, updateOrigin, "").Code != 401 {
+		t.Fatal("missing admin/origin check")
+	}
+	f.do(path, strings.ReplaceAll(proof, updateNew, updateOld), 409)
+	f.do(path, strings.ReplaceAll(proof, "true", "false"), 409)
+	f.do("/apply", proof, 409)
+	f.fault = "native304"
+	done := make(chan string, 1)
+	go func() { done <- f.do(path, proof, 202) }()
+	select {
+	case <-link.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("not staged")
+	}
+	f.do(path, proof, 409)
+	close(link.proceed)
+	if res := <-done; !strings.Contains(res, `"state":"restarting"`) || !strings.Contains(res, updateNew) {
+		t.Fatal("premature success or wrong receipt", res)
+	}
+	f.do(path, proof, 409)
+	if strings.Count(strings.Join(link.called, ","), "activate") != 1 || f.writes.Load() != 0 {
+		t.Fatal(link.called)
+	}
+}
+
+func TestNativeUpdateUnavailable(t *testing.T) {
+	for _, mode := range []string{"unmanaged", "dirty", "unknown", "docker", "no-release", "mutable", "bad-signature", "broken-launcher", "expired", "busy", "changed", "delay", "corrupt", "no-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			f, link := nativeFixture(t)
+			m := f.server.updates
+			offerMustFail := true
+			switch mode {
+			case "unmanaged":
+				f.server.native = nil
+			case "dirty":
+				m.info.Modified = true
+			case "unknown":
+				m.info.Source = "unknown"
+				m.info.Commit = ""
+			case "docker":
+				m.info.Mode = "docker"
+			case "no-release", "mutable":
+				f.fault = mode
+			case "bad-signature":
+				link.corrupt = "check"
+			case "broken-launcher":
+				link.corrupt = "status"
+			default:
+				offerMustFail = false
+				proof := f.nativeProof()
+				code := 409
+				switch mode {
+				case "expired":
+					m.info.Check.CheckedAt = time.Now().Add(-3 * time.Minute)
+				case "busy":
+					f.server.active = 1
+				case "delay":
+					f.server.updateGuard.edits = 1
+				case "changed":
+					f.fault = "no-release"
+				case "corrupt":
+					link.corrupt = "prepare"
+				case "no-ack":
+					link.corrupt = "activate"
+					code = 502
+				}
+				f.do("/native-apply", proof, code)
+				f.do("/native-apply", proof, 409)
+				if (mode == "busy" || mode == "delay" || mode == "changed") && !strings.Contains(strings.Join(link.called, " "), "cancel") {
+					t.Fatal("candidate left on disk")
+				}
+				if f.server.updateGuard.submitting {
+					t.Fatal("admission blocked after rejection")
+				}
+				if mode == "no-ack" {
+					return
+				}
+			}
+			if offerMustFail && strings.Contains(f.do("/check", "{}", 200), "confirmation") {
+				t.Fatal("unsafe update offer")
+			}
+			if strings.Contains(strings.Join(link.called, " "), "activate") || f.writes.Load() != 0 {
+				t.Fatal(link.called)
+			}
+		})
+	}
+}

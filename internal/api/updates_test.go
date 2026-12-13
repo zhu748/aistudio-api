@@ -149,6 +149,8 @@ func (f *mockUpdate) RoundTrip(r *http.Request) (*http.Response, error) {
 			status = 304
 		case "changed":
 			body = strings.ReplaceAll(body, updateNew, updateOld)
+		case "native-no-main":
+			status = 503
 		case "bad-sha":
 			body = strings.ReplaceAll(body, updateNew, "invalid")
 		case "redirect":
@@ -171,6 +173,13 @@ func (f *mockUpdate) RoundTrip(r *http.Request) (*http.Response, error) {
 			status = 304
 		}
 		body = `{"tag_name":"v1.0.0","assets":[{"browser_download_url":"https://elsewhere.invalid/"}]}`
+		if f.fault == "native" || f.fault == "native-no-main" {
+			body = `{"tag_name":"v2","immutable":true,"assets":[{},{},{}]}`
+			headers.Set("ETag", `"native"`)
+		}
+		if f.fault == "native304" && r.Header.Get("If-None-Match") == `"native"` {
+			status = 304
+		}
 	case strings.HasSuffix(u.Path, "/compare/"+updateOld+"..."+updateNew):
 		body = `{"status":"ahead","ahead_by":3,"behind_by":0,"merge_base_commit":{"sha":"` + updateOld + `"}}`
 		if f.fault == "diverged" {
