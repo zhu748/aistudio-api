@@ -7,11 +7,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/domain"
+	"aistudioapi/internal/requestctx"
+	"aistudioapi/internal/requestmemory"
 )
 
 func TestStatsSnapshotOwnsItsValuesAcrossSaveAndReload(t *testing.T) {
@@ -402,5 +406,72 @@ func TestMediaSSRFAndDataURLAndResponseEnumsAndStats(t *testing.T) {
 	modelsMap, ok := decoded["models"].(map[string]any)
 	if !ok || modelsMap["gemini-3.7-flash"] == nil {
 		t.Fatalf("expected models as map keyed by model id, got %T: %#v", decoded["models"], decoded["models"])
+	}
+}
+
+func TestResponsesBudgetKeepsOnlyAdmittedStreamOutput(t *testing.T) {
+	const prior, visible = "prior", "accepted"
+	for _, tc := range []struct {
+		name    string
+		thought bool
+		next    map[string]any
+	}{
+		{"text", false, map[string]any{"text": "rejected"}},
+		{"summary", true, map[string]any{"thought": true, "text": "rejected"}},
+		{"new summary", false, map[string]any{"thought": true, "text": "rejected"}},
+		{"tool", false, map[string]any{"functionCall": map[string]any{"name": "rejected"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := requestmemory.NewBudget(3 * (len(prior) + len(visible)))
+			mem := requestmemory.NewRequest(budget)
+			defer mem.Close()
+			tracker := requestctx.NewTracker(time.Now())
+			ctx := requestctx.WithTracker(mem.Context(t.Context()), tracker)
+			frames := make(chan map[string]any, 1)
+			frames <- map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP", "content": map[string]any{"parts": []any{
+					map[string]any{"text": prior, "thought": !tc.thought},
+					map[string]any{"text": visible, "thought": tc.thought}, tc.next,
+				}},
+			}}}
+			close(frames)
+			var added, failed int
+			var done []any
+			var response map[string]any
+			for e := range ResponsesStreamWithContext(ctx, frames, "fixture") {
+				if failed != 0 {
+					t.Fatalf("event after terminal failure: %s", e.Event)
+				}
+				data, err := json.Marshal(e.Data)
+				if err != nil || strings.Contains(string(data), "rejected") {
+					t.Fatalf("rejected delta or invalid event: %s (%v)", data, err)
+				}
+				switch e.Event {
+				case "response.output_item.added":
+					added++
+				case "response.output_item.done":
+					done = append(done, pickMap(e.Data, "item"))
+				case "response.failed":
+					failed++
+					response = pickMap(e.Data, "response")
+				}
+			}
+			if added != 2 || len(done) != 2 || failed != 1 || response["status"] != "failed" || tracker.Outcome().ErrorCode != 503 || budget.Rejections() != 1 {
+				t.Fatalf("unbalanced output: added=%d done=%d failed=%d history=%+v", added, len(done), failed, tracker.Outcome())
+			}
+			output := pickList(response, "output")
+			item := asMap(done[1])
+			if !reflect.DeepEqual(output, done) || asMap(done[0])["status"] != "completed" || item["status"] != "incomplete" {
+				t.Fatalf("failure snapshot does not match accepted items: done=%v output=%v", done, output)
+			}
+			field := "content"
+			if tc.thought {
+				field = "summary"
+			}
+			parts := pickList(item, field)
+			if len(parts) != 1 || asMap(parts[0])["text"] != visible {
+				t.Fatalf("partial item differs from the accepted output: item=%v output=%v", item, output)
+			}
+		})
 	}
 }

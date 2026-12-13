@@ -4,6 +4,8 @@ import { createPinia } from 'pinia'
 import { createRenderer, defineComponent, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
+import { getToken, setToken } from '../src/api/client.ts'
 
 plugin({ name: 'account-refresh-tests', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'account-refresh' }, async ({ path }) => {
@@ -131,4 +133,133 @@ test('an A → B → A detail transition cancels old recent-request reads and ig
   calls[3]!.respond('after-unmount')
   await Bun.sleep(0)
   expect(vm.recentRequests.value).toEqual([])
+})
+
+function poolFixture() {
+  const calls: string[] = []
+  const gates = new Map<string, { signal?: AbortSignal | null; promise: Promise<Response> }>()
+  const fail = new Set<string>()
+  const preset = { id: 'fixture', name: 'latest', action: 'snapshot', is_system: false }
+  const directory = ['/api/accounts/presets/list', '/api/accounts/groups/list'] as const
+  const pool = ['/api/accounts', '/api/accounts/active', '/rotation'] as const
+  const data: Record<string, unknown> = {
+    [pool[0]]: [account('B')], [pool[1]]: account('B'), '/rotation': rotation, '/rotation/summary': rotation,
+    [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot': preset,
+    '/api/accounts/A/group': account('A'), '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
+  }
+  spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname
+    calls.push(path)
+    const gate = gates.get(path)
+    if (gate) {
+      gate.signal = init?.signal
+      gates.delete(path)
+      return gate.promise
+    }
+    if (fail.has(path)) return Response.json({}, { status: 503 })
+    if (!(path in data)) throw new Error('Unexpected read: ' + path)
+    return Response.json(data[path])
+  })
+  function hold(path: string) {
+    const deferred = Promise.withResolvers<Response>()
+    const gate = { ...deferred, release: () => deferred.resolve(Response.json(data[path])), signal: null as AbortSignal | null | undefined }
+    gates.set(path, gate)
+    return gate
+  }
+  return { calls, directory, pool, hold, fail, preset }
+}
+
+test('account page refresh includes both directories, waits for them, and reports partial failure without clearing data', async () => {
+  const { calls, directory, pool, hold, fail, preset } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const groups = hold(directory[1])
+    let finished = false
+    const refreshing = refreshCurrentPage().finally(() => { finished = true })
+    await Bun.sleep(0)
+    groups.resolve(Response.json(['latest']))
+    expect(finished).toBe(false)
+    expect(await refreshing).toBe(true)
+    expect(calls.sort()).toEqual([...pool, ...directory].sort())
+    const store = vm.accountsStore
+    for (const path of directory) {
+      fail.add(path)
+      expect(await refreshCurrentPage()).toBe(false)
+      expect([store.presets, store.groups]).toEqual([[preset], ['latest']])
+      expect([store.presetState, store.groupState]).toEqual(path === directory[0] ? ['error', 'ready'] : ['ready', 'error'])
+      fail.clear()
+    }
+    expect(await refreshCurrentPage()).toBe(true)
+    expect([store.presetState, store.groupState]).toEqual(['ready', 'ready'])
+  } finally { stop() }
+})
+
+test.each(['presets', 'groups'])('late %s poll cannot undo the authoritative read after a write', async kind => {
+  const { directory, hold, preset } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const store = vm.accountsStore
+    const old = hold(directory[kind === 'presets' ? 0 : 1])
+    const poll = kind === 'presets' ? store.fetchPresets() : store.fetchGroups()
+    if (kind === 'presets') await store.createSnapshotPreset('latest')
+    else await store.updateAccountGroup('A', 'latest')
+    old.resolve(Response.json([]))
+    await poll
+    expect(store[kind]).toEqual(kind === 'presets' ? [preset] : ['latest'])
+    expect(old.signal?.aborted).toBe(true)
+  } finally { stop() }
+})
+
+test('overlapping account refreshes share all five GETs; a write supersedes just its affected read', async () => {
+  const { calls, directory, pool, hold, preset } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const held = [...pool, ...directory].map(hold)
+    const a = refreshCurrentPage()
+    const b = refreshCurrentPage()
+    const reads = calls.slice()
+    const saved = vm.accountsStore.createSnapshotPreset('latest')
+    await Bun.sleep(0)
+    held.forEach(gate => gate.release())
+    await saved
+    expect(await Promise.all([a, b])).toEqual([refreshSuperseded, refreshSuperseded])
+    expect(reads.sort()).toEqual([...pool, ...directory].sort())
+    expect(held.map(gate => gate.signal?.aborted)).toEqual([false, false, false, true, false])
+    expect(vm.accountsStore.presets).toEqual([preset])
+  } finally { stop() }
+})
+
+test('new login cannot join or accept directory results from an earlier session', async () => {
+  const { directory, hold, preset } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const store = vm.accountsStore
+    const old = hold(directory[0])
+    const first = store.fetchPresets()
+    setToken(getToken())
+    const second = store.fetchPresets()
+    old.resolve(Response.json([]))
+    await Promise.all([first, second])
+    expect(old.signal?.aborted).toBe(true)
+    expect(store.presets).toEqual([preset])
+  } finally { stop() }
+})
+
+test('overlapping dashboard refreshes share a read, but the post-switch refresh replaces all three old account GETs', async () => {
+  const { calls, pool, hold } = poolFixture()
+  const { vm, stop } = await mount(Dashboard)
+  try {
+    const dashboard = [pool[0], pool[1], '/rotation/summary', '/api/requests/stats']
+    const held = dashboard.map(hold)
+    const a = refreshCurrentPage()
+    const b = refreshCurrentPage()
+    const reads = calls.slice()
+    await vm.handleQuickSwitch()
+    held.forEach(gate => gate.release())
+    expect(await Promise.all([a, b])).toEqual([refreshSuperseded, refreshSuperseded])
+    expect(reads.sort()).toEqual(dashboard.slice().sort())
+    expect(held.map(gate => gate.signal?.aborted)).toEqual([true, true, true, false])
+    expect(vm.accountsStore.accounts).toEqual([account('B')])
+    expect(calls.slice(reads.length)).toEqual(['/rotation/next', ...dashboard.slice(0, 3)])
+  } finally { stop() }
 })

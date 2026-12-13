@@ -196,7 +196,9 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if sendTimeout <= 0 {
 		sendTimeout = 15 * time.Second
 	}
-	sw := &sseWriter{w: w, sendTimeout: sendTimeout}
+	deadline, stop := watchWriteDeadline(s.lifetime, w, sendTimeout)
+	defer stop()
+	sw := &sseWriter{w: w, managedDeadline: deadline}
 
 	// Frontend LogsView expects snapshot logs in ascending chronological order.
 	entries, cursor := logging.RecentSnapshot(level, limit, search, "asc", category, reqID, model, accountID)

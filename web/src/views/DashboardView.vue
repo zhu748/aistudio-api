@@ -4,7 +4,7 @@ import { Activity, ArrowRight, CalendarDays, ChartNoAxesCombined, CheckCheck, Cp
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
 import AccountHealth from '@/components/dashboard/AccountHealth.vue'
 import UsageBreakdown from '@/components/dashboard/UsageBreakdown.vue'
@@ -45,12 +45,13 @@ async function handleQuickResetCooldown() {
   await systemStore.clearCooldown({}, accountsStore.fetchDashboard)
 }
 
+const readPool = () => accountsStore.fetchDashboard('join')
 async function loadData() {
-  const results = await Promise.all([accountsStore.fetchDashboard(), systemStore.fetchStats()])
-  return results.every(Boolean)
+  const [accounts, metrics] = await Promise.all([readPool(), systemStore.fetchStats()])
+  return accounts === undefined ? refreshSuperseded : accounts && metrics
 }
 
-usePolling(accountsStore.fetchDashboard, 10000)
+usePolling(readPool, 10000)
 usePolling(systemStore.fetchStats, 30000)
 usePageRefresh(loadData)
 watch(

@@ -76,3 +76,20 @@ func BenchmarkRecentTextSearch(b *testing.B) {
 		})
 	}
 }
+
+// Scans reuse a single buffer across fields and rows. Search semantics must
+// still match strings.ToLower, including width changes and invalid UTF-8.
+func TestLogSearchUsesLowercaseSubstring(t *testing.T) {
+	for _, query := range []string{"INFO", "key", "σ", "ς", "中K", "a�", "ⱥ", "x", "İ"} {
+		matcher := entryMatcher{entryFilter: newEntryFilter("ALL", query, "", "", "", "")}
+		for _, text := range []string{
+			strings.Repeat("lowercase", 300) + "INFO", "i", "", "info", "eKEY", "前中Key", "a\xff",
+			"Σ", "ς", "Ⱥ", "中文", "X", "aİ", "中K", "no MATCH",
+		} {
+			want := strings.Contains(strings.ToLower(text), strings.ToLower(query))
+			if got := matcher.contains(text); got != want {
+				t.Fatalf("query %q text %q: got %t, want %t", query, text, got, want)
+			}
+		}
+	}
+}

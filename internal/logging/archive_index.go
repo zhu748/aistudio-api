@@ -140,6 +140,7 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 		if digest != nil {
 			reader = io.TeeReader(reader, digest)
 		}
+		matcher := entryMatcher{entryFilter: filter.entryFilter}
 		var entry Entry
 		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
 			if len(line) > 0 {
@@ -148,7 +149,7 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 			// Decode into reusable storage, clearing omitted fields between
 			// records so partial legacy rows cannot inherit metadata.
 			entry = Entry{}
-			if !decodeArchiveLine(line, &entry) || !filter.matches(&entry) {
+			if !decodeArchiveLine(line, &entry) || !matcher.matches(&entry) {
 				return
 			}
 			index.total++

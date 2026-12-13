@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, reactive } from 'vue'
+import { ref, computed, reactive, type Ref } from 'vue'
 import { accountsApi } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
@@ -14,10 +14,54 @@ import type {
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { summarizeAccountPool, type AccountPoolSummary } from '@/utils/accountHealth.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { getTokenGeneration } from '@/api/client.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 type EditField = 'name' | 'notes' | 'proxy_url'
 export type AccountEdits = Partial<Pick<Account, EditField>>
+
+type ReadMode = 'join' | 'fresh'
+type PoolRead = (signal: AbortSignal, current: () => boolean) => Promise<boolean | undefined>
+
+// 同一会话、同一种读取才共享在途结果。写后对账必须另起一代，不能复用写前的快照。
+function usePoolRead() {
+  const owner = useReadOwner()
+  let pending: { session: number; read: PoolRead; result: Promise<boolean | undefined> } | undefined
+
+  return (read: PoolRead, mode: ReadMode) => {
+    const session = getTokenGeneration()
+    if (mode === 'join' && pending?.session === session && pending.read === read) return pending.result
+    const signal = owner.begin()
+    if (!signal) return Promise.resolve(undefined)
+    const result = read(signal, () => owner.owns(signal) && session === getTokenGeneration()).finally(() => {
+      if (owner.owns(signal)) {
+        pending = undefined
+        owner.finish(signal)
+      }
+    })
+    pending = { session, read, result }
+    return result
+  }
+}
+
+function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise<T[]>) {
+  const state = ref<'loading' | 'ready' | 'error'>('loading')
+  const run = usePoolRead()
+  const read: PoolRead = async (signal, current) => {
+    try {
+      const data = await list(signal)
+      if (!current()) return
+      items.value = data
+      state.value = 'ready'
+      return true
+    } catch {
+      if (!current()) return
+      state.value = 'error'
+      return false
+    }
+  }
+  return { state, refresh: (mode: ReadMode = 'join') => run(read, mode) }
+}
 
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
@@ -110,8 +154,9 @@ export const useAccountsStore = defineStore('accounts', () => {
   const poolHealth = computed(() => summary.value.counts)
   const sidebarReady = computed(() => summary.value.sidebarReady)
 
-  // 请求代次：轮询与操作后的 fetchAll 可能乱序返回，只让最新一次写状态。
-  const fetchLatest = useLatest()
+  const runPool = usePoolRead()
+  const { state: presetState, refresh: fetchPresets } = useDirectory(presets, signal => accountsApi.listPresets(signal))
+  const { state: groupState, refresh: fetchGroups } = useDirectory(groups, signal => accountsApi.listGroups(signal))
   // fetchAll 错误去重：同一错误文本只弹一次 toast，恢复后重新武装
   let lastFetchError = ''
 
@@ -126,22 +171,18 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  function fetchAll() {
-    return fetchAccounts(systemStore.fetchRotation)
-  }
+  const full: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotation, signal, current)
+  const summaryOnly: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotationSummary, signal, current)
+  const fetchAll = (mode: ReadMode = 'fresh') => runPool(full, mode)
+  const fetchDashboard = (mode: ReadMode = 'fresh') => runPool(summaryOnly, mode)
 
-  function fetchDashboard() {
-    return fetchAccounts(systemStore.fetchRotationSummary)
-  }
-
-  async function fetchAccounts(readRotation: () => Promise<boolean>) {
-    const isLatest = fetchLatest.begin()
+  async function fetchAccounts(readRotation: () => Promise<boolean>, signal: AbortSignal, isLatest: () => boolean) {
     const receiptsAtStart = receiptVersion
     loading.value = true
     try {
       const [accsRes, activeRes, rotationRes] = await Promise.allSettled([
-        accountsApi.list(),
-        accountsApi.getActive(),
+        accountsApi.list(signal),
+        accountsApi.getActive(signal),
         readRotation(),
       ])
       if (!isLatest()) return
@@ -178,23 +219,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         rotationRes.value
       )
     } finally {
-      if (isLatest()) loading.value = false
-    }
-  }
-
-  async function fetchPresets() {
-    try {
-      presets.value = await accountsApi.listPresets()
-    } catch {
-      // ignore
-    }
-  }
-
-  async function fetchGroups() {
-    try {
-      groups.value = await accountsApi.listGroups()
-    } catch {
-      // ignore
+      if (!signal.aborted) loading.value = false
     }
   }
 
@@ -244,10 +269,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     return withAction(() => accountsApi.updateGroup(id, group), {
       success: '分组已更新',
       failure: '更新分组失败',
-      refresh: async () => {
-        await fetchAll()
-        await fetchGroups()
-      },
+      refresh: () => Promise.all([fetchAll(), fetchGroups('fresh')]),
     })
   }
 
@@ -268,7 +290,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     return withAction(() => accountsApi.createSnapshotPreset({ name, description }), {
       success: (created) => `方案「${created.name}」已保存`,
       failure: '保存方案失败',
-      refresh: fetchPresets,
+      refresh: () => fetchPresets('fresh'),
     })
   }
 
@@ -276,7 +298,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     const res = await withAction(() => accountsApi.deletePreset(presetId), {
       success: '方案已删除',
       failure: '删除方案失败',
-      refresh: fetchPresets,
+      refresh: () => fetchPresets('fresh'),
     })
     return res !== null
   }
@@ -462,7 +484,9 @@ export const useAccountsStore = defineStore('accounts', () => {
     detectAccountEmail,
     detectAccountTier,
     presets,
+    presetState,
     groups,
+    groupState,
     applyingPresetId,
     fetchPresets,
     fetchGroups,

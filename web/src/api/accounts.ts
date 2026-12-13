@@ -21,13 +21,13 @@ export interface CookieGroupPreview {
 const groupMembersPath = (cookieId: string) => `/api/accounts/group/${encodeURIComponent(cookieId)}/members`
 
 export const accountsApi = {
-  list(): Promise<Account[]> {
-    return request<Account[]>('/api/accounts')
+  list(signal?: AbortSignal): Promise<Account[]> {
+    return request<Account[]>('/api/accounts', { signal })
   },
 
-  async getActive(): Promise<Account | null> {
+  async getActive(signal?: AbortSignal): Promise<Account | null> {
     try {
-      return await request<Account>('/api/accounts/active')
+      return await request<Account>('/api/accounts/active', { signal })
     } catch (err) {
       // An empty/disabled pool is authoritative; a transient or unrelated 404 is not.
       if (err instanceof ApiError && err.status === 404 && err.detail === '没有活跃账号') return null
@@ -120,8 +120,8 @@ export const accountsApi = {
     })
   },
 
-  listGroups(): Promise<string[]> {
-    return request<string[]>('/api/accounts/groups/list')
+  listGroups(signal?: AbortSignal): Promise<string[]> {
+    return request<string[]>('/api/accounts/groups/list', { signal })
   },
 
   batchToggleGroup(group: string, enabled: boolean): Promise<{ ok: boolean; count: number; group: string; enabled: boolean }> {
@@ -131,8 +131,8 @@ export const accountsApi = {
     })
   },
 
-  listPresets(): Promise<AccountPreset[]> {
-    return request<AccountPreset[]>('/api/accounts/presets/list')
+  listPresets(signal?: AbortSignal): Promise<AccountPreset[]> {
+    return request<AccountPreset[]>('/api/accounts/presets/list', { signal })
   },
 
   createPreset(req: CreatePresetRequest): Promise<AccountPreset> {

@@ -186,10 +186,15 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 	ack := s.native.Call(q)
 	// Only a known refusal from the same running slot is definitive. A
 	// missing or malformed reply may still mean the handoff was accepted.
-	if ack.Commit == status.Commit && ack.Tag == status.Tag &&
-		(ack.Error == nativeupdate.Storage.Error() || ack.Error == nativeupdate.Verification.Error()) {
-		reject("未切换。" + ack.Error)
-		return
+	if ack.Commit == status.Commit && ack.Tag == status.Tag {
+		switch ack.Error {
+		case nativeupdate.Storage.Error(), nativeupdate.Verification.Error():
+			reject("未切换。" + ack.Error)
+			return
+		case "本机程序已变化，未切换。": // Earlier v2 launchers are upgraded separately.
+			reject(ack.Error)
+			return
+		}
 	}
 	if ack.Error != "" || ack.Tag != n.Tag || ack.Commit != target {
 		s.writeJSON(w, 502, map[string]string{"detail": "切换状态未知，请重新登录核实本机版本，勿重复提交。"})

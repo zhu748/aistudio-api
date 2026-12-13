@@ -15,6 +15,7 @@ import (
 
 type mockLauncher struct {
 	called           []string
+	activation       *nativeupdate.Reply
 	corrupt          string
 	cleanup          bool
 	started, proceed chan struct{}
@@ -25,8 +26,8 @@ func (c *mockLauncher) Call(q nativeupdate.Request) nativeupdate.Reply {
 	if q.Action == c.corrupt {
 		return nativeupdate.Reply{Error: "invalid"}
 	}
-	if q.Action == "activate" && c.corrupt == "storage" {
-		return nativeupdate.Reply{Tag: "build-1", Commit: updateOld, Error: nativeupdate.Storage.Error()}
+	if q.Action == "activate" && c.activation != nil {
+		return *c.activation
 	}
 	if q.Action == "status" || q.Action == "ready" {
 		return nativeupdate.Reply{Tag: "build-1", Commit: updateOld, Outcome: "installed", CleanupPending: c.cleanup}
@@ -158,14 +159,32 @@ func TestNativeOfferRequiresCurrentStatus(t *testing.T) {
 	}
 }
 
-func TestNativeActivationStorageFailure(t *testing.T) {
-	f, link := nativeFixture(t)
-	proof := f.nativeProof()
-	link.corrupt = "storage"
-	if res := f.do("/native-apply", proof, 409); !strings.Contains(res, nativeupdate.Storage.Error()) || f.server.updateGuard.submitting {
-		t.Fatal("storage failure reported as ambiguous or admission remained blocked")
+func TestNativeActivationRefusals(t *testing.T) {
+	const legacy = "本机程序已变化，未切换。"
+	for _, tc := range []struct {
+		name, tag, commit, message string
+		want                       int
+	}{
+		{"storage", "build-1", updateOld, nativeupdate.Storage.Error(), 409},
+		{"verification", "build-1", updateOld, nativeupdate.Verification.Error(), 409},
+		{"legacy", "build-1", updateOld, legacy, 409},
+		{"other-tag", "build-2", updateOld, legacy, 502},
+		{"other-commit", "build-1", updateNew, legacy, 502},
+		{"unknown", "build-1", updateOld, legacy + "unknown", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, link := nativeFixture(t)
+			proof := f.nativeProof()
+			link.activation = &nativeupdate.Reply{Tag: tc.tag, Commit: tc.commit, Error: tc.message}
+			res := f.do("/native-apply", proof, tc.want)
+			if (tc.want == 409 && !strings.Contains(res, tc.message)) ||
+				(tc.want == 502 && (!strings.Contains(res, "状态未知") || strings.Contains(res, tc.message))) ||
+				f.server.updateGuard.submitting {
+				t.Fatal("incorrect refusal or admission remained blocked", res)
+			}
+			f.do("", "", 200)
+		})
 	}
-	f.do("", "", 200)
 }
 
 func TestNativeUpdateAdmission(t *testing.T) {

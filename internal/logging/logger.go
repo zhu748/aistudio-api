@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -714,7 +715,58 @@ func (f entryFilter) all() bool {
 	return f == (entryFilter{})
 }
 
-func (f entryFilter) matches(e *Entry) bool {
+// The archive index keys remain comparable and immutable. Keep one scratch
+// buffer per scan, never attached to the cached filter or shared by readers.
+type entryMatcher struct {
+	entryFilter
+	lower []byte
+}
+
+// Match strings.ToLower(text) without allocating a copy of every field.
+// EqualFold is not equivalent (e.g. Greek final sigma vs. regular sigma).
+func (f *entryMatcher) contains(text string) bool {
+	if text == "" {
+		return false
+	}
+	if strings.Contains(text, f.search) {
+		return true
+	}
+	// Skip the unchanged prefix and leave all-lowercase fields alone.
+	i := 0
+	for ; i < len(text); i++ {
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			n := strings.IndexFunc(text[i:], func(r rune) bool { return r == utf8.RuneError || unicode.ToLower(r) != r })
+			if n == -1 {
+				return false
+			}
+			i += n
+			break
+		}
+		if 'A' <= c && c <= 'Z' {
+			break
+		}
+	}
+	if i == len(text) {
+		return false
+	}
+	buf := slices.Grow(f.lower[:0], len(text))
+	buf = append(buf, text[:i]...)
+	for _, r := range text[i:] {
+		if r < utf8.RuneSelf {
+			if 'A' <= r && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			buf = append(buf, byte(r))
+		} else {
+			buf = utf8.AppendRune(buf, unicode.ToLower(r))
+		}
+	}
+	f.lower = buf
+	return bytes.Contains(buf, []byte(f.search))
+}
+
+func (f *entryMatcher) matches(e *Entry) bool {
 	if levelRank[e.Level] < f.minRank {
 		return false
 	}
@@ -740,16 +792,16 @@ func (f entryFilter) matches(e *Entry) bool {
 	if f.accountID != "" && e.AccountID != f.accountID {
 		return false
 	}
-	if search := f.search; search != "" {
-		return strings.Contains(strings.ToLower(e.Message), search) ||
-			strings.Contains(strings.ToLower(e.Name), search) ||
-			strings.Contains(strings.ToLower(e.Level), search) ||
-			strings.Contains(strings.ToLower(e.Stage), search) ||
-			strings.Contains(strings.ToLower(e.TS), search) ||
-			strings.Contains(strings.ToLower(e.Category), search) ||
-			strings.Contains(strings.ToLower(e.RequestID), search) ||
-			strings.Contains(strings.ToLower(e.Model), search) ||
-			strings.Contains(strings.ToLower(e.AccountID), search)
+	if f.search != "" {
+		return f.contains(e.Message) ||
+			f.contains(e.Name) ||
+			f.contains(e.Level) ||
+			f.contains(e.Stage) ||
+			f.contains(e.TS) ||
+			f.contains(e.Category) ||
+			f.contains(e.RequestID) ||
+			f.contains(e.Model) ||
+			f.contains(e.AccountID)
 	}
 	return true
 }
@@ -832,9 +884,10 @@ func querySnapshot(filter entryFilter, limit int, order string, countAll bool) (
 	// Text matching can be expensive. Work from newest to oldest outside the
 	// writer lock, and for a bounded live view stop once the page is full.
 	// Compact into the suffix: the destination never precedes an unread row.
+	matcher := entryMatcher{entryFilter: filter}
 	start, total := len(entries), 0
 	for i := len(entries) - 1; i >= 0; i-- {
-		if !filter.matches(&entries[i]) {
+		if !matcher.matches(&entries[i]) {
 			continue
 		}
 		total++
@@ -858,12 +911,13 @@ func querySnapshot(filter entryFilter, limit int, order string, countAll bool) (
 
 // recentLocked copies at most limit newest entries.
 func (l *Logger) recentLocked(filter entryFilter, limit int, countAll bool) ([]Entry, int) {
+	matcher := entryMatcher{entryFilter: filter}
 	out := make([]Entry, 0, limit)
 	total := 0
 	index := (l.head + l.count - 1) % l.capacity
 	for range l.count {
 		entry := &l.ring[index]
-		if filter.matches(entry) {
+		if matcher.matches(entry) {
 			total++
 			if len(out) < limit {
 				out = append(out, *entry)
@@ -889,9 +943,10 @@ func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, ac
 	std.mu.Unlock()
 
 	filter := newEntryFilter(level, search, category, requestID, model, accountID)
+	matcher := entryMatcher{entryFilter: filter}
 	out := entries[:0]
 	for i := range entries {
-		if filter.matches(&entries[i]) {
+		if matcher.matches(&entries[i]) {
 			out = append(out, entries[i])
 		}
 	}

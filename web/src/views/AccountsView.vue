@@ -3,7 +3,7 @@ import { ref, computed, watch } from 'vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
@@ -52,11 +52,15 @@ const selectedGroupKey = ref(ALL_GROUPS_KEY)
 // 轮询降频拆分（P8）：账号列表/活跃账号/调度统计是离频变化数据，8s 轮询；
 // 预设方案与分组只在用户操作后变化（各 mutation 已自行刷新），降到 60s
 // 即可，把周期请求数从 5 个/8s 降到 3 个/8s + 2 个/60s。
-usePolling(accountsStore.fetchAll, 8000)
-usePageRefresh(accountsStore.fetchAll)
-usePolling(async () => {
-  await Promise.all([accountsStore.fetchPresets(), accountsStore.fetchGroups()])
-}, 60000)
+const readPool = () => accountsStore.fetchAll('join')
+async function readDirectory() {
+  const results = await Promise.all([accountsStore.fetchPresets(), accountsStore.fetchGroups()])
+  return results.includes(undefined) ? refreshSuperseded : results.every(Boolean)
+}
+usePolling(readPool, 8000)
+usePolling(readDirectory, 60000)
+usePageRefresh(async () => (await readPool()) ?? refreshSuperseded)
+usePageRefresh(readDirectory)
 
 const allGroups = computed(() => {
   const set = new Set<string>()
@@ -239,6 +243,13 @@ async function handleDeletePreset(presetId: string, name: string) {
           <span>保存当前方案</span>
         </Button>
       </div>
+      <p
+        v-if="accountsStore.presetState === 'error'"
+        role="alert"
+        class="text-xs text-amber-800"
+      >
+        预设方案加载失败，请刷新重试。{{ accountsStore.presets.length ? '当前显示上次读取的方案。' : '' }}
+      </p>
       <div
         v-if="accountsStore.presets.length"
         class="flex flex-wrap gap-2 border-t border-slate-100 pt-3"
@@ -273,10 +284,10 @@ async function handleDeletePreset(presetId: string, name: string) {
         </div>
       </div>
       <p
-        v-else
+        v-else-if="accountsStore.presetState !== 'error'"
         class="border-t border-slate-100 pt-3 text-xs text-slate-600"
       >
-        暂无可用方案。
+        {{ accountsStore.presetState === 'loading' ? '正在加载预设方案…' : '暂无可用方案。' }}
       </p>
     </section>
 
@@ -289,6 +300,13 @@ async function handleDeletePreset(presetId: string, name: string) {
       @clear-group-filter="selectedGroupKey = ALL_GROUPS_KEY"
     >
       <template #groups>
+        <p
+          v-if="accountsStore.groupState === 'error'"
+          role="alert"
+          class="text-xs text-amber-800"
+        >
+          账号分组加载失败，分组列表可能不是最新的，请刷新重试。
+        </p>
         <div class="flex min-w-0 flex-wrap items-start gap-2.5">
           <span class="inline-flex min-h-8 shrink-0 items-center gap-1.5 text-xs font-medium text-slate-600">
             <Folder class="size-3.5 text-slate-500" />

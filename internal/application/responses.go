@@ -896,27 +896,6 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 		base := responsesBase(requestedModel, opts)
 		emittedItems := []any{}
 		var usage map[string]any
-		fail := func(status int, message string) {
-			failed := maps.Clone(base)
-			setResponsesFailure(failed, status, message)
-			failed["output"] = emittedItems
-			if usage != nil {
-				failed["usage"] = usage
-			}
-			emit("response.failed", map[string]any{"response": failed})
-		}
-		mem := requestmemory.FromContext(ctx)
-		reserveOutput := func(size int) bool {
-			if err := mem.AddBufferedOutput(size); err != nil {
-				failure := domain.MemoryLimitError()
-				if tracker := requestctx.GetTracker(ctx); tracker != nil {
-					tracker.SetError(failure.Message)
-				}
-				fail(failure.Status, failure.Message)
-				return false
-			}
-			return true
-		}
 		if !emit("response.created", map[string]any{"response": base}) {
 			return
 		}
@@ -1016,6 +995,30 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			msgText.Reset()
 			return true
 		}
+		fail := func(status int, message string, interrupted bool) {
+			if !interrupted && (!closeReasoning("incomplete") || !closeMessage("incomplete")) {
+				return
+			}
+			failed := maps.Clone(base)
+			setResponsesFailure(failed, status, message)
+			failed["output"] = emittedItems
+			if usage != nil {
+				failed["usage"] = usage
+			}
+			emit("response.failed", map[string]any{"response": failed})
+		}
+		mem := requestmemory.FromContext(ctx)
+		// Reserve each delta before publishing it or opening its item. On
+		// rejection, the failure snapshot can still close the admitted prefix.
+		reserveOutput := func(size int) bool {
+			if err := mem.AddBufferedOutput(size); err != nil {
+				failure := domain.MemoryLimitError()
+				requestctx.GetTracker(ctx).SetFailure(failure.Status, failure.Message)
+				fail(failure.Status, failure.Message, false)
+				return false
+			}
+			return true
+		}
 		appendMessageText := func(textOut string) bool {
 			if textOut == "" {
 				return true
@@ -1054,11 +1057,8 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				usage = responsesUsageFromGemini(um)
 			}
 			if errMap := pickMap(frame, "error"); errMap != nil {
-				if frame[streamInterrupted] != true && (!closeReasoning("incomplete") || !closeMessage("incomplete")) {
-					return
-				}
 				code, _ := asInt(errMap["code"])
-				fail(code, pickString(errMap, "message"))
+				fail(code, pickString(errMap, "message"), frame[streamInterrupted] == true)
 				return
 			}
 			candidates, _ := frame["candidates"].([]any)
@@ -1081,7 +1081,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 						if text == "" && sig == "" {
 							continue
 						}
-						if !closeMessage("completed") {
+						if !reserveOutput(len(text)+len(sig)) || !closeMessage("completed") {
 							return
 						}
 						if (rsSig != "" || sig != "") && !closeReasoning("completed") {
@@ -1099,12 +1099,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 								return
 							}
 						}
-						if sig != "" {
-							if !reserveOutput(len(sig)) {
-								return
-							}
-							rsSig = sig
-						}
+						rsSig = sig
 						if !rsPartAdded {
 							rsPartAdded = true
 							if !emit("response.reasoning_summary_part.added", map[string]any{
@@ -1115,9 +1110,6 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 							}
 						}
 						if text != "" {
-							if !reserveOutput(len(text)) {
-								return
-							}
 							rsText.WriteString(text)
 							if !emit("response.reasoning_summary_text.delta", map[string]any{
 								"item_id": rsID, "output_index": rsOutputIndex, "summary_index": 0, "delta": text,
@@ -1141,12 +1133,9 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 						return
 					}
 					if call != nil {
-						if !closeReasoning("completed") || !closeMessage("completed") {
-							return
-						}
 						argsJSON := marshalToolArgs(call["args"])
 						sig := pickString(pm, "thoughtSignature")
-						if !reserveOutput(len(argsJSON) + len(sig)) {
+						if !reserveOutput(len(argsJSON)+len(sig)) || !closeReasoning("completed") || !closeMessage("completed") {
 							return
 						}
 						callID := pickString(call, "id")

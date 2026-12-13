@@ -8,6 +8,7 @@ import { getTokenGeneration } from '@/api/client.ts'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useLatest } from '@/composables/useLatest.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 type StatsPreset = 'today' | '24h' | '7d' | '14d'
 type AppliedStatsRange = StatsPreset | { since: string; until: string }
@@ -25,7 +26,8 @@ export const useSystemStore = defineStore('system', () => {
   let pendingStats: { key: string; controller: AbortController; result: Promise<boolean> } | undefined
   // 两类读取共享健康展示的代次；完整详情只与另一次完整读取竞争。
   const healthLatest = useLatest()
-  const detailsLatest = useLatest()
+  const detailsReads = useReadOwner()
+  const summaryReads = useReadOwner()
   const rotation = ref<RotationStatusResponse | null>(null)
   const rotationHealth = ref<RotationSummaryResponse['accounts']>({})
   const loading = ref(false)
@@ -109,30 +111,38 @@ export const useSystemStore = defineStore('system', () => {
   }
 
   async function readRotation(scope: 'full' | 'summary') {
-    const isLatest = healthLatest.begin()
-    const ownsDetails = scope === 'full' ? detailsLatest.begin() : undefined
+    const session = getTokenGeneration()
+    const owner = scope === 'full' ? detailsReads : summaryReads
+    const signal = owner.begin()
+    if (!signal) return false
+    if (scope === 'full') summaryReads.cancel()
+    const latestHealth = healthLatest.begin()
+    const current = () => owner.owns(signal) && session === getTokenGeneration()
     try {
       let response: RotationSummaryResponse
-      if (ownsDetails) {
-        const full = await systemApi.getRotation()
-        if (!ownsDetails()) return false
+      if (scope === 'full') {
+        const full = await systemApi.getRotation(signal)
+        if (!current()) return false
         rotation.value = full
+        // 新摘要只接管健康展示，不取消仍有效的详情读取。
+        if (!latestHealth()) return true
         response = full
       } else {
-        response = await systemApi.getRotationSummary()
+        response = await systemApi.getRotationSummary(signal)
+        if (!current()) return false
       }
-      // 新摘要不会令仍有效的完整读取失败，但它的健康展示不能被旧完整响应覆盖。
-      if (!isLatest()) return ownsDetails !== undefined
       rotationHealth.value = response?.accounts || {}
       rotationError.value = null
       return true
     } catch (err: unknown) {
       const msg = errorMessage(err, '获取轮换状态失败')
-      if (isLatest()) {
+      if (current() && latestHealth()) {
         if (rotationError.value === null) useToastStore().error(msg)
         rotationError.value = msg
       }
       return false
+    } finally {
+      owner.finish(signal)
     }
   }
 

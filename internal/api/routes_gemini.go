@@ -405,10 +405,11 @@ type sseWriter struct {
 	eventMu sync.Mutex
 	frame   bytes.Buffer
 
-	mu          sync.Mutex
-	w           http.ResponseWriter
-	sendTimeout time.Duration
-	closed      bool
+	mu              sync.Mutex
+	w               http.ResponseWriter
+	sendTimeout     time.Duration
+	managedDeadline func(bool) error // Replaces sendTimeout for shutdown-aware log streams.
+	closed          bool
 }
 
 func (sw *sseWriter) applyDeadlineLocked() {
@@ -432,7 +433,13 @@ func (sw *sseWriter) writeFrame(data []byte, kind sseFrameKind) error {
 	if sw.closed {
 		return errors.New("stream closed")
 	}
-	sw.applyDeadlineLocked()
+	if sw.managedDeadline != nil {
+		if err := sw.managedDeadline(true); err != nil {
+			return err
+		}
+	} else {
+		sw.applyDeadlineLocked()
+	}
 	if len(data) > 0 {
 		var n int
 		var err error
@@ -461,6 +468,9 @@ func (sw *sseWriter) flushLocked() error {
 	}
 	// An armed deadline also fires during an idle HTTP/2 stream. Only
 	// the write and its flush are timed, not the wait for the next frame.
+	if sw.managedDeadline != nil {
+		return sw.managedDeadline(false)
+	}
 	if sw.sendTimeout > 0 {
 		_ = controller.SetWriteDeadline(time.Time{})
 	}

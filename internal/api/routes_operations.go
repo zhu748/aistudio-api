@@ -531,32 +531,39 @@ type historyExportWriter func([]byte) (int, error)
 
 func (w historyExportWriter) Write(p []byte) (int, error) { return w(p) }
 
-func writeHistoryExport(ctx context.Context, w http.ResponseWriter, file io.Reader, sendTimeout time.Duration) {
+// watchWriteDeadline bounds each management stream write and interrupts a
+// stalled socket on cancellation. Stop the watcher before ServeHTTP returns.
+// An idle HTTP/2 stream must not be reset when shutdown begins.
+func watchWriteDeadline(ctx context.Context, w http.ResponseWriter, sendTimeout time.Duration) (set func(bool) error, cleanup func()) {
 	controller := http.NewResponseController(w)
 	requestDeadline, _ := ctx.Deadline()
 
 	// A slow but progressing download may take longer than one write. Renew
 	// only the stall timer, never the overall request or shutdown deadline.
 	var deadlineMu sync.Mutex
+	var writing bool
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(interrupted)
 		deadlineMu.Lock()
 		defer deadlineMu.Unlock()
-		_ = controller.SetWriteDeadline(time.Now())
-	})
-	defer func() {
-		if !stop() {
-			<-interrupted // Do not touch the response after ServeHTTP returns.
+		if writing {
+			_ = controller.SetWriteDeadline(time.Now())
 		}
-	}()
+	})
+	cleanup = func() {
+		if !stop() {
+			<-interrupted
+		}
+	}
 
-	setDeadline := func(arm bool) error {
+	set = func(arm bool) error {
 		deadlineMu.Lock()
 		defer deadlineMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		writing = arm
 		var deadline time.Time
 		if arm {
 			deadline = time.Now().Add(sendTimeout)
@@ -571,6 +578,12 @@ func writeHistoryExport(ctx context.Context, w http.ResponseWriter, file io.Read
 		}
 		return err
 	}
+	return set, cleanup
+}
+
+func writeHistoryExport(ctx context.Context, w http.ResponseWriter, file io.Reader, sendTimeout time.Duration) {
+	setDeadline, stop := watchWriteDeadline(ctx, w, sendTimeout)
+	defer stop()
 	if _, err := io.Copy(historyExportWriter(func(p []byte) (int, error) {
 		if err := setDeadline(true); err != nil {
 			return 0, err
@@ -585,7 +598,7 @@ func writeHistoryExport(ctx context.Context, w http.ResponseWriter, file io.Read
 		return
 	}
 	if err := setDeadline(true); err == nil {
-		if err := controller.Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
+		if err := http.NewResponseController(w).Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
 			_ = setDeadline(false)
 		}
 	}
