@@ -145,6 +145,12 @@ const requestsSchema = `CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRI
 
 // Store is the SQLite-backed request history.
 type Store struct {
+	// writeGate serializes database mutations and Close. mu protects the
+	// published active requests, database pointer and metrics cache; never
+	// hold it while performing SQLite I/O or waiting to become a writer.
+	writeOnce sync.Once
+	writeGate chan struct{}
+
 	mu      sync.RWMutex
 	path    string
 	db      *sql.DB
@@ -260,13 +266,26 @@ func (s *Store) initSchema(db *sql.DB) error {
 	return initFinishedIndex(db)
 }
 
+func (s *Store) writers() chan struct{} {
+	s.writeOnce.Do(func() { s.writeGate = make(chan struct{}, 1) })
+	return s.writeGate
+}
+
+func (s *Store) lockWrite() { s.writers() <- struct{}{} }
+
+func (s *Store) unlockWrite() { <-s.writeGate }
+
 // Close releases the database handles.
 func (s *Store) Close() {
+	s.lockWrite()
+	defer s.unlockWrite()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db != nil {
-		_ = s.db.Close()
-		s.db = nil
+	db := s.db
+	s.db = nil
+	s.mu.Unlock()
+	if db != nil {
+		_ = db.Close()
 	}
 }
 
@@ -375,7 +394,6 @@ func (s *Store) cleanupLocked() error {
 
 // Begin records a running request.
 func (s *Store) Begin(r Record) {
-	s.mu.Lock()
 	if r.Attempts == nil {
 		r.Attempts = []Attempt{}
 	}
@@ -383,11 +401,14 @@ func (s *Store) Begin(r Record) {
 		r.Usage = map[string]any{}
 	}
 	r.ClientHeaders, _ = safeHeaders(r.ClientHeaders)
-	s.active[r.RequestID] = r
+	s.lockWrite()
+	defer s.unlockWrite()
 	var err error
 	if s.enabled {
 		err = s.insert(r)
 	}
+	s.mu.Lock()
+	s.active[r.RequestID] = r
 	s.mu.Unlock()
 	if err != nil {
 		logging.Warning("history", "保存进行中的请求历史失败: %v", err)
@@ -396,15 +417,18 @@ func (s *Store) Begin(r Record) {
 
 // Finish records the final result.
 func (s *Store) Finish(r Record) {
+	s.lockWrite()
+	defer s.unlockWrite()
+	var insertErr, cleanupErr error
+	if s.enabled {
+		insertErr = s.insert(r)
+		cleanupErr = s.cleanupLocked()
+	}
 	s.mu.Lock()
 	delete(s.active, r.RequestID)
-	if !s.enabled {
-		s.mu.Unlock()
-		return
+	if s.enabled {
+		s.metricsRev++
 	}
-	insertErr := s.insert(r)
-	cleanupErr := s.cleanupLocked()
-	s.metricsRev++
 	s.mu.Unlock()
 	if insertErr != nil {
 		logging.Warning("history", "保存已完成的请求历史失败: %v", insertErr)
@@ -416,10 +440,9 @@ func (s *Store) Finish(r Record) {
 
 // UpdateDelivery refreshes an existing logical run's delivery receipt.
 func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs *float64, state string) {
-	s.mu.Lock()
-
+	s.lockWrite()
+	defer s.unlockWrite()
 	if s.db == nil {
-		s.mu.Unlock()
 		return
 	}
 	_, err := s.db.Exec(
@@ -427,9 +450,8 @@ func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs
 		result, status, result, status, firstByteJSON(firstByteMs), state, requestID,
 	)
 	if err == nil {
-		s.metricsRev++
+		s.invalidateMetrics()
 	}
-	s.mu.Unlock()
 	if err != nil {
 		logging.Warning("history", "更新请求交付状态失败: %v", err)
 	}
@@ -438,8 +460,8 @@ func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs
 // SyncResumeReceipt records downstream status and delivery without re-inserting
 // a request deleted by retention or by the administrator.
 func (s *Store) SyncResumeReceipt(requestID string, status int, firstByteMs *float64, state string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.lockWrite()
+	defer s.unlockWrite()
 	if s.db == nil {
 		return nil
 	}
@@ -454,9 +476,15 @@ func (s *Store) SyncResumeReceipt(requestID string, status int, firstByteMs *flo
 			'$.first_byte_ms', COALESCE(json_extract(payload, '$.first_byte_ms'), json(?3)), '$.delivery_state', ?1)
 		FROM receipt WHERE request_id = ?4`, state, status, firstByteJSON(firstByteMs), requestID)
 	if err == nil {
-		s.metricsRev++
+		s.invalidateMetrics()
 	}
 	return err
+}
+
+func (s *Store) invalidateMetrics() {
+	s.mu.Lock()
+	s.metricsRev++
+	s.mu.Unlock()
 }
 
 func firstByteJSON(v *float64) string {
@@ -816,8 +844,15 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.writers() <- struct{}{}:
+		defer s.unlockWrite()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if s.db == nil {
 		return 0, nil
 	}
@@ -825,7 +860,7 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.metricsRev++
+	s.invalidateMetrics()
 	count, err := result.RowsAffected()
 	return int(count), err
 }
@@ -884,8 +919,8 @@ func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
 // RecoverInterrupted marks stale running rows as interrupted and expires
 // un-delivered replay rows whose in-memory journal was lost on restart.
 func (s *Store) RecoverInterrupted() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.lockWrite()
+	defer s.unlockWrite()
 	if s.db == nil {
 		return nil
 	}
@@ -914,7 +949,9 @@ func (s *Store) RecoverInterrupted() error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.active = map[string]Record{}
 	s.metricsRev++
+	s.mu.Unlock()
 	return nil
 }

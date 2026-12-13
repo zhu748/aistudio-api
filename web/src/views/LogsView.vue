@@ -13,7 +13,6 @@ import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
-import { useDebouncedWatch } from '@/composables/useDebouncedWatch.ts'
 
 const route = useRoute()
 function linkedValue(key: string) {
@@ -261,7 +260,7 @@ async function openStream(seq: number) {
       if (!isCurrent(seq)) return
       if (!res.ticket) {
         loadError.value = '无法获取日志流访问票据'
-        scheduleTicketRetry(seq)
+        scheduleReconnect(seq)
         return
       }
       params.set('ticket', res.ticket)
@@ -270,7 +269,7 @@ async function openStream(seq: number) {
       // 后端重启窗口内票据端点不可达：与 SSE 断开同款退避重连，
       // 原先直接放弃会让「实时」开关显示已暂停且不再自愈。
       loadError.value = '无法获取日志流访问票据，5 秒后自动重试'
-      scheduleTicketRetry(seq)
+      scheduleReconnect(seq)
       return
     }
   }
@@ -289,7 +288,7 @@ async function openStream(seq: number) {
     connState.value = 'open'
     // Native EventSource can reopen without closeStream(); finish the old
     // connection's batch before the new connection replaces it with a snapshot.
-    if (ring !== undefined) flushPendingEntries()
+    flushPendingEntries()
     const data = parseEventData<StreamStats>(ev)
     ring = data?.ring_id
     applyStats(data, ring)
@@ -322,20 +321,9 @@ async function openStream(seq: number) {
     const data = parseEventData<StreamStats & { cleared_through?: number }>(ev)
     const cutRing = data?.ring_id ?? ring
     const cut = data?.cleared_through
-    if (cutRing !== undefined && cut !== undefined && Number.isSafeInteger(cut) && cut >= 0) {
-      clearedThrough.set(cutRing, Math.max(clearedThrough.get(cutRing) ?? -1, cut))
-      entries.value = entries.value.filter(survivesClear)
-      pendingEntries = pendingEntries.filter(survivesClear)
-      if (statsRing === undefined || statsRing === cutRing) applyStats(data, cutRing)
-    } else {
-      entries.value = []
-      pendingEntries.length = 0
-      total.value = data?.total ?? 0
-    }
-    if (!pendingEntries.length && flushTimer !== null) {
-      clearTimeout(flushTimer)
-      flushTimer = null
-    }
+    applyClear(data, cutRing !== undefined && cut !== undefined && Number.isSafeInteger(cut) && cut >= 0
+      ? { ring: cutRing, cut }
+      : undefined)
   })
   source.addEventListener('ping', (ev) => {
     if (!isCurrent(seq)) return
@@ -343,39 +331,20 @@ async function openStream(seq: number) {
   })
   source.onerror = () => {
     if (!isCurrent(seq)) return
-    if (source.readyState === EventSource.CLOSED) {
-      if (!live.value) {
-        connState.value = 'idle'
-        return
-      }
-      connState.value = 'retrying'
-      if (retryTimer) clearTimeout(retryTimer)
-      retryTimer = setTimeout(() => {
-        retryTimer = null
-        void authApi.probeSession().catch(() => {})
-        void connectStream()
-      }, 5000)
-    } else if (authRequired) {
-      if (!live.value) {
-        connState.value = 'idle'
-        return
-      }
-      connState.value = 'retrying'
-      source.close()
-      if (retryTimer) clearTimeout(retryTimer)
-      retryTimer = setTimeout(() => {
-        retryTimer = null
-        void connectStream()
-      }, 5000)
+    const closed = source.readyState === EventSource.CLOSED
+    if (closed || authRequired) {
+      // Authenticated streams need a fresh one-use ticket instead of native retry.
+      if (live.value && !closed) source.close()
+      scheduleReconnect(seq, closed)
     } else {
       connState.value = 'retrying'
     }
   }
 }
 
-/** 票据获取失败后的退避重连（与 SSE 断开同款 5s 节奏；代次守卫防陈旧重连） */
-function scheduleTicketRetry(seq: number) {
-  if (!isCurrent(seq) || !live.value) {
+function scheduleReconnect(seq: number, probeSession = false) {
+  if (!isCurrent(seq)) return
+  if (!live.value) {
     connState.value = 'idle'
     return
   }
@@ -383,8 +352,29 @@ function scheduleTicketRetry(seq: number) {
   if (retryTimer) clearTimeout(retryTimer)
   retryTimer = setTimeout(() => {
     retryTimer = null
+    if (!isCurrent(seq)) return
+    if (probeSession) void authApi.probeSession().catch(() => {})
     void connectStream()
   }, 5000)
+}
+
+function applyClear(data: StreamStats | null, position?: { ring: string; cut: number }) {
+  if (position) {
+    const { ring, cut } = position
+    // The server cut owns both rendered and queued rows, even for out-of-order receipts.
+    clearedThrough.set(ring, Math.max(clearedThrough.get(ring) ?? -1, cut))
+    entries.value = entries.value.filter(survivesClear)
+    pendingEntries = pendingEntries.filter(survivesClear)
+    if (statsRing === undefined || statsRing === ring) applyStats(data, ring)
+  } else {
+    entries.value = []
+    pendingEntries.length = 0
+    total.value = data?.total ?? 0
+  }
+  if (!pendingEntries.length && flushTimer !== null) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
 }
 
 async function handleClear() {
@@ -400,21 +390,10 @@ async function handleClear() {
         || pos === undefined || !Number.isSafeInteger(pos) || pos < cut) {
         throw new Error('清空日志的服务器回执无效')
       }
-      // Responses to two clears can arrive in either order. The server cut,
-      // not receipt time, owns both already rendered and still queued rows.
-      clearedThrough.set(ring, Math.max(clearedThrough.get(ring) ?? -1, cut))
-      entries.value = entries.value.filter(survivesClear)
-      pendingEntries = pendingEntries.filter(survivesClear)
-      if (statsRing === undefined || statsRing === ring) applyStats(res, ring)
+      applyClear(res, { ring, cut })
     } else if (statsRing === undefined) {
       // A console served alongside an older API keeps its original clear behavior.
-      entries.value = []
-      pendingEntries.length = 0
-      total.value = res.total ?? 0
-    }
-    if (!pendingEntries.length && flushTimer !== null) {
-      clearTimeout(flushTimer)
-      flushTimer = null
+      applyClear(res)
     }
     toast.success('环形日志缓冲区已清空')
   } catch (err: unknown) {
@@ -441,8 +420,9 @@ watchLinked('search', value => {
 watch(order, () => {
   if (autoScroll.value && order.value === 'asc') scrollToEnd()
 })
-useDebouncedWatch(searchInput, () => {
-  search.value = searchInput.value
+watch(searchInput, (_, __, onCleanup) => {
+  const timer = setTimeout(() => { search.value = searchInput.value }, 300)
+  onCleanup(() => clearTimeout(timer))
 })
 
 usePageRefresh(async () => {

@@ -677,7 +677,7 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	flushPending()
 	flushText()
 	stopReason := claudeStopReason(rawFinish, hasToolUse)
-	if stops.Matched() && upstreamStoppedNormally(rawFinish) {
+	if !hasToolUse && stops.Matched() && upstreamStoppedNormally(rawFinish) {
 		stopReason = "stop_sequence"
 		stopSequence = stops.Hit()
 	}
@@ -989,7 +989,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 		}
 		stopReason := claudeStopReason(rawFinish, hasToolUse)
 		var stopSeqVal any
-		if stopBuf.Matched() && upstreamStoppedNormally(rawFinish) {
+		if !hasToolUse && stopBuf.Matched() && upstreamStoppedNormally(rawFinish) {
 			stopReason = "stop_sequence"
 			stopSeqVal = stopBuf.Hit()
 		}

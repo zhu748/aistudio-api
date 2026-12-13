@@ -81,6 +81,7 @@ type resumeRun struct {
 	activated      bool
 	finished       bool
 	broken         bool
+	aborted        bool
 	retired        bool
 	status         int
 	headers        [][2]string
@@ -402,14 +403,12 @@ func (r *resumeRun) detach(reg *resumeRegistry, attachment *resumeAttachment) {
 	}
 	r.attachment = nil
 	attachment.cancel()
-	if !r.retired {
-		if !r.finished {
-			grace := r.grace
-			if r.broken {
-				grace = 0
-			}
-			r.expireAtLocked(reg, time.Now().Add(grace))
+	if !r.retired && !r.finished && !r.aborted {
+		grace := r.grace
+		if r.broken {
+			grace = 0
 		}
+		r.expireAtLocked(reg, time.Now().Add(grace))
 	}
 	r.cond.Broadcast()
 	r.mu.Unlock()
@@ -639,8 +638,6 @@ func (r *resumeRun) finish(reg *resumeRegistry, grace time.Duration) {
 	}
 	if !r.headersSet {
 		reg.discardJournalLocked(r)
-	}
-	if !r.headersSet {
 		if r.status == 0 || r.status == http.StatusOK {
 			r.status = http.StatusInternalServerError
 		}
@@ -881,6 +878,20 @@ func (w *resumeWriter) handleDisconnect(err error) error {
 	}
 	w.cancel()
 	return err
+}
+
+// invalidateJournal wakes attached readers and releases buffered frames after
+// a producer abort. Keep the run so later reattachments get replay_unavailable.
+func (w *resumeWriter) invalidateJournal() {
+	w.reg.mu.Lock()
+	defer w.reg.mu.Unlock()
+	w.run.mu.Lock()
+	defer w.run.mu.Unlock()
+	// The producer is already unwinding. A live subscriber can detach
+	// before finish seals the journal; do not turn this failure into a
+	// zero-grace expiry in that gap.
+	w.run.aborted = true
+	w.reg.discardJournalLocked(w.run)
 }
 
 func (w *resumeWriter) deliveryState() string {

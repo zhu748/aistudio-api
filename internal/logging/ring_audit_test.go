@@ -2,6 +2,7 @@ package logging
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -65,4 +66,42 @@ func BenchmarkQuerySnapshotFullRing(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestRecentSnapshotMatchesCountedRowsAndCursor(t *testing.T) {
+	fillAuditRing(t, 5010)
+	for _, limit := range []int{1, 103, 5000, 0} {
+		for _, order := range []string{"asc", "desc"} {
+			for _, filter := range []struct{ level, search, category string }{
+				{"ALL", "", ""}, {"INFO", "", "model"}, {"INFO", "49", "model"}, {"INFO", "", "system"},
+			} {
+				want, _, cursor := QuerySnapshot(filter.level, limit, filter.search, order, filter.category, "", "", "")
+				got, recent := RecentSnapshot(filter.level, limit, filter.search, order, filter.category, "", "", "")
+				if recent != cursor || !reflect.DeepEqual(got, want) {
+					t.Fatalf("recent rows differ for %+v %s %d: %d vs %d, %+v vs %+v", filter, order, limit, len(got), len(want), recent, cursor)
+				}
+			}
+		}
+	}
+}
+
+// Model the short critical section shared by HTTP and SSE snapshots and
+// concurrent log writers. Excludes formatting, redaction and disk operations.
+func BenchmarkLiveRingMixedWrites(b *testing.B) {
+	fillAuditRing(b, 5010)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			std.mu.Lock()
+			std.seq++
+			seq := std.seq
+			std.pushLocked(Entry{Level: "INFO", Category: "model", RingSeq: seq})
+			std.mu.Unlock()
+			rows, cursor := RecentSnapshot("INFO", 100, "", "desc", "model", "", "", "")
+			if len(rows) != 100 || rows[0].RingSeq != cursor.Seq || cursor.Seq < seq {
+				b.Error("writer watermark missing from live snapshot")
+			}
+		}
+	})
 }

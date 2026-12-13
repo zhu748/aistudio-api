@@ -20,7 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -397,73 +397,105 @@ func round1(v float64) any {
 	return float64(int(v*10)) / 10
 }
 
-func okFiles(dir string) []string { return globJSON(dir, ".upstream.ok.json") }
+const (
+	successSuffix = ".upstream.ok.json"
+	errorSuffix   = ".upstream.json"
+)
 
-func errFiles(dir string) []string { return globJSON(dir, ".upstream.json") }
-
-func globJSON(dir, suffix string) []string {
+// snapshotEntries visits both kinds in one directory pass. Retention orders
+// files by time, so sorting directory entries by name would duplicate work.
+func snapshotEntries(dir string, visit func(os.DirEntry, bool)) {
 	if dir == "" {
-		return nil
+		return
 	}
-	entries, err := os.ReadDir(dir)
+	f, err := os.Open(dir)
 	if err != nil {
-		return nil
+		return
 	}
-	var out []string
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return
+	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, suffix) {
-			continue
+		id, success := strings.CutSuffix(name, successSuffix)
+		if !success {
+			var ok bool
+			if id, ok = strings.CutSuffix(name, errorSuffix); !ok {
+				continue
+			}
 		}
-		id := strings.TrimSuffix(name, suffix)
 		if IsValidRequestID(id) {
-			out = append(out, filepath.Join(dir, name))
+			visit(entry, success)
 		}
 	}
-	return out
+}
+
+// Stat historically followed symlinks for inventory metadata. Preserve that
+// behavior while reusing the directory entry's info for ordinary snapshots.
+func snapshotInfo(dir string, entry os.DirEntry) (os.FileInfo, error) {
+	if entry.Type()&os.ModeSymlink != 0 {
+		return os.Stat(filepath.Join(dir, entry.Name()))
+	}
+	return entry.Info()
+}
+
+type snapshotTier struct {
+	files []os.FileInfo
+	bytes int64
+}
+
+func (t *snapshotTier) add(info os.FileInfo) {
+	t.files = append(t.files, info)
+	t.bytes += info.Size()
+}
+
+func (t snapshotTier) prune(dir string, countLimit int, byteLimit int64) int64 {
+	if len(t.files) <= countLimit && t.bytes <= byteLimit {
+		return byteLimit - t.bytes
+	}
+	slices.SortFunc(t.files, func(a, b os.FileInfo) int {
+		if cmp := b.ModTime().Compare(a.ModTime()); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(b.Name(), a.Name())
+	})
+	kept := 0
+	for _, info := range t.files {
+		if kept < countLimit && info.Size() <= byteLimit {
+			kept++
+			byteLimit -= info.Size()
+		} else {
+			_ = os.Remove(filepath.Join(dir, info.Name()))
+		}
+	}
+	return byteLimit
 }
 
 func pruneSnapshots(dir string, keep, maxErrors, ageDays int, totalLimit int64) {
-	type fileInfo struct {
-		path string
-		os.FileInfo
-	}
+	var successes, failures snapshotTier
 	cutoff := time.Now().AddDate(0, 0, -ageDays)
-	// Evaluate success snapshots first (bounded by keep, which is small) so an
-	// error-storm hitting totalLimit cannot immediately delete newly written success scenes.
-	for _, tier := range []struct {
-		paths    []string
-		maxCount int
-		expire   bool
-	}{
-		{okFiles(dir), keep, false},
-		{errFiles(dir), maxErrors, true},
-	} {
-		files := make([]fileInfo, 0, len(tier.paths))
-		for _, path := range tier.paths {
-			if info, err := os.Stat(path); err == nil {
-				files = append(files, fileInfo{path, info})
-			}
+	snapshotEntries(dir, func(entry os.DirEntry, success bool) {
+		info, err := snapshotInfo(dir, entry)
+		if err != nil {
+			return
 		}
-		sort.Slice(files, func(i, j int) bool {
-			if !files[i].ModTime().Equal(files[j].ModTime()) {
-				return files[i].ModTime().After(files[j].ModTime())
-			}
-			return files[i].path > files[j].path
-		})
-		count := 0
-		for _, file := range files {
-			if count < tier.maxCount && file.Size() <= totalLimit && (!tier.expire || !file.ModTime().Before(cutoff)) {
-				count++
-				totalLimit -= file.Size()
-			} else {
-				_ = os.Remove(file.path)
-			}
+		if success {
+			successes.add(info)
+		} else if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		} else {
+			failures.add(info)
 		}
-	}
+	})
+	// Successes get first claim on the shared byte allowance so an error
+	// storm cannot immediately crowd out a newly saved success.
+	remaining := successes.prune(dir, keep, totalLimit)
+	failures.prune(dir, maxErrors, remaining)
 }
 
 // Prune enforces the current retention cap on already-saved snapshots.
@@ -481,14 +513,18 @@ func Prune(keep int) {
 // Stats reports the current inventory.
 func Stats() map[string]any {
 	dir := Dir()
-	okList, errList := okFiles(dir), errFiles(dir)
-	total := 0
-	for _, path := range append(append([]string{}, okList...), errList...) {
-		if info, err := os.Stat(path); err == nil {
+	var successes, failures, total int
+	snapshotEntries(dir, func(entry os.DirEntry, success bool) {
+		if success {
+			successes++
+		} else {
+			failures++
+		}
+		if info, err := snapshotInfo(dir, entry); err == nil {
 			total += int(info.Size())
 		}
-	}
-	return map[string]any{"success": len(okList), "error": len(errList), "bytes": total}
+	})
+	return map[string]any{"success": successes, "error": failures, "bytes": total}
 }
 
 // Clear removes snapshots; scope=success keeps the error scenes.
@@ -501,18 +537,18 @@ func Clear(scope string) map[string]int {
 	}
 	removed := map[string]int{"success": 0, "error": 0}
 	dir := Dir()
-	for _, path := range okFiles(dir) {
-		if err := os.Remove(path); err == nil {
-			removed["success"]++
+	snapshotEntries(dir, func(entry os.DirEntry, success bool) {
+		if !success && scope == "success" {
+			return
 		}
-	}
-	if scope != "success" {
-		for _, path := range errFiles(dir) {
-			if err := os.Remove(path); err == nil {
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err == nil {
+			if success {
+				removed["success"]++
+			} else {
 				removed["error"]++
 			}
 		}
-	}
+	})
 	return removed
 }
 

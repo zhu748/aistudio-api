@@ -537,6 +537,13 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					} else {
 						s.writeJSON(w, 500, map[string]any{"detail": "Internal server error"})
 					}
+				} else if isModel && strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
+					// Do not terminate a partially produced SSE response with a
+					// clean HTTP EOF, or leave its prefix replayable as a result.
+					if resumeW != nil {
+						resumeW.invalidateJournal()
+					}
+					panic(http.ErrAbortHandler)
 				}
 			}
 		}()

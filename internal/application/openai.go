@@ -1058,9 +1058,6 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	flushContent()
 	content := strings.Join(contentParts, "")
 	finish := openAIFinishReason(rawFinish, len(toolCalls) > 0)
-	if stops.Matched() && upstreamStoppedNormally(rawFinish) {
-		finish = "stop"
-	}
 	if um := pickMap(gemini, "usageMetadata"); um != nil {
 		usage = openAIUsage(um)
 	}
@@ -1344,9 +1341,6 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 			return
 		}
 		finish := openAIFinishReason(rawFinish, toolIndex > 0)
-		if stopBuf.Matched() && upstreamStoppedNormally(rawFinish) {
-			finish = "stop"
-		}
 		finalDelta := map[string]any{}
 		reasoning.writeSignature(finalDelta)
 		if !emitStreamEvent(ctx, out, StreamEvent{Data: chunk(finalDelta, finish)}) {

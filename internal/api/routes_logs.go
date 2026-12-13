@@ -51,7 +51,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(category) == "" {
 			category = "model"
 		}
-		entries, _, cursor := logging.QuerySnapshot(
+		entries, cursor := logging.RecentSnapshot(
 			level, limit,
 			query.text("search", 0),
 			query.text("order", 0),
@@ -199,7 +199,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	sw := &sseWriter{w: w, sendTimeout: sendTimeout}
 
 	// Frontend LogsView expects snapshot logs in ascending chronological order.
-	entries, _, cursor := logging.QuerySnapshot(level, limit, search, "asc", category, reqID, model, accountID)
+	entries, cursor := logging.RecentSnapshot(level, limit, search, "asc", category, reqID, model, accountID)
 	ready := logStreamStats(cursor.Size, cursor.Capacity, cursor.Seq, withCursor)
 	ready["level"] = level
 	if withCursor {

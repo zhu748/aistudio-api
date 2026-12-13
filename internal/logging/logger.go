@@ -727,8 +727,8 @@ func RingState() (ringID string, seq int64, size int, capacity int) {
 // chronological order; when order is "desc" (default), returns the most recent
 // `limit` matching entries newest-first.
 func Query(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, int) {
-	entries, total, capacity, _, _ := QueryWithCursor(level, limit, search, order, category, requestID, model, accountID)
-	return entries, total, capacity
+	entries, total, cursor := QuerySnapshot(level, limit, search, order, category, requestID, model, accountID)
+	return entries, total, cursor.Capacity
 }
 
 // RingCursor describes the ring state at the instant a snapshot was taken.
@@ -744,15 +744,21 @@ func (l *Logger) cursorLocked() RingCursor {
 	return RingCursor{ID: l.ringID, Seq: l.seq, Size: l.count, Capacity: l.capacity, ClearedThrough: l.clearedThrough}
 }
 
-// QueryWithCursor filters the log ring and also returns ring_id and current ring_seq.
-func QueryWithCursor(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, int, string, int64) {
-	entries, total, cursor := QuerySnapshot(level, limit, search, order, category, requestID, model, accountID)
-	return entries, total, cursor.Capacity, cursor.ID, cursor.Seq
+// RecentSnapshot supplies the live view. Its total is the ring size, not a
+// match count, so a limited query may stop at the last row it needs.
+func RecentSnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, RingCursor) {
+	filter := newEntryFilter(level, search, category, requestID, model, accountID)
+	entries, _, cursor := querySnapshot(filter, limit, order, false)
+	return entries, cursor
 }
 
-// QuerySnapshot captures rows and their clear watermark under the same lock.
+// QuerySnapshot additionally counts every match, including those outside limit.
 func QuerySnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, RingCursor) {
 	filter := newEntryFilter(level, search, category, requestID, model, accountID)
+	return querySnapshot(filter, limit, order, true)
+}
+
+func querySnapshot(filter entryFilter, limit int, order string, countAll bool) ([]Entry, int, RingCursor) {
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 	std.mu.Lock()
 	cursor := std.cursorLocked()
@@ -774,7 +780,7 @@ func QuerySnapshot(level string, limit int, search, order, category, requestID, 
 	if filter.search == "" && limit > 0 && limit < cursor.Size {
 		// A bounded query with cheap filters need not copy the whole ring.
 		// A text search may lower-case thousands of messages; keep it outside mu.
-		out, total := std.recentLocked(filter, limit)
+		out, total := std.recentLocked(filter, limit, countAll)
 		std.mu.Unlock()
 		if asc {
 			slices.Reverse(out)
@@ -803,8 +809,8 @@ func QuerySnapshot(level string, limit int, search, order, category, requestID, 
 	return out, total, cursor
 }
 
-// recentLocked counts all matches while copying at most limit newest entries.
-func (l *Logger) recentLocked(filter entryFilter, limit int) ([]Entry, int) {
+// recentLocked copies at most limit newest entries.
+func (l *Logger) recentLocked(filter entryFilter, limit int, countAll bool) ([]Entry, int) {
 	out := make([]Entry, 0, limit)
 	total := 0
 	index := (l.head + l.count - 1) % l.capacity
@@ -814,6 +820,9 @@ func (l *Logger) recentLocked(filter entryFilter, limit int) ([]Entry, int) {
 			total++
 			if len(out) < limit {
 				out = append(out, *entry)
+				if !countAll && len(out) == limit {
+					break
+				}
 			}
 		}
 		index--

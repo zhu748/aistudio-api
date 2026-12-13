@@ -33,116 +33,83 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.Store != nil {
 		allAccounts = s.Store.List()
 	}
-	accountsBreakdown := make([]map[string]any, 0, len(allAccounts))
-	for _, m := range allAccounts {
-		todayReqs, todaySuccess, todayRL, todayTokens, todayReasoning := 0, 0, 0, 0, 0
-		isAvail := m.Enabled && !m.VerificationRequired
-		cooldownRem := 0
-		if rs, ok := rotStats[m.ID]; ok && rs != nil {
-			if expired, _ := rs["session_expired"].(bool); expired {
-				isAvail = false
-			}
-			todayReqs = intFromAny(rs["today_total_requests"])
-			todaySuccess = intFromAny(rs["today_total_success"])
-			todayRL = intFromAny(rs["today_total_rate_limited"])
-			todayTokens = intFromAny(rs["today_total_tokens"])
-			todayReasoning = intFromAny(rs["today_total_reasoning_tokens"])
-			cooldownRem = intFromAny(rs["cooldown_remaining"])
-		}
-		quota := rotator.ResolveTierQuota(m.Tier, "")
-		usedPct := 0.0
-		if quota > 0 {
-			usedPct = math.Min(100.0, math.Round(float64(todayReqs)*1000.0/float64(quota))/10.0)
-		}
-		var email any
-		if m.Email != nil {
-			email = *m.Email
-		}
-		accountsBreakdown = append(accountsBreakdown, map[string]any{
-			"account_id":             m.ID,
-			"name":                   m.Name,
-			"auth_user":              m.AuthUser,
-			"email":                  email,
-			"tier":                   m.Tier,
-			"group":                  m.Group,
-			"enabled":                m.Enabled,
-			"verification_required":  m.VerificationRequired,
-			"today_requests":         todayReqs,
-			"today_success":          todaySuccess,
-			"today_rate_limited":     todayRL,
-			"today_tokens":           todayTokens,
-			"today_reasoning_tokens": todayReasoning,
-			"configured_quota":       quota,
-			"quota_used_percent":     usedPct,
-			"is_available":           isAvail && cooldownRem == 0,
-			"cooldown_remaining":     cooldownRem,
-		})
-	}
-	// Populate per-model account_breakdown inside report["models"][modelName].
-	if modelsRaw, ok := report["models"].(map[string]any); ok {
-		for modelName, mv := range modelsRaw {
-			modelMap, ok := mv.(map[string]any)
-			if !ok {
-				continue
-			}
-			normModel := strings.TrimPrefix(modelName, "models/")
-			breakdown := make([]map[string]any, 0, len(allAccounts))
-			for _, m := range allAccounts {
-				var todayReqs, todaySuccess, todayRL, todayTokens, todayReasoning, cooldownRem int
-				isAvail := m.Enabled && !m.VerificationRequired
-				if rs, ok := rotStats[m.ID]; ok && rs != nil {
-					if expired, _ := rs["session_expired"].(bool); expired {
-						isAvail = false
-					}
-					if tm, ok := rs["today_models"].(map[string]any); ok {
-						if dm, ok := tm[normModel].(map[string]any); ok {
-							todayReqs = intFromAny(dm["requests"])
-							todaySuccess = intFromAny(dm["success"])
-							todayRL = intFromAny(dm["rate_limited"])
-							todayTokens = intFromAny(dm["total_tokens"])
-							todayReasoning = intFromAny(dm["reasoning_tokens"])
-							cooldownRem = intFromAny(dm["cooldown_remaining"])
-						}
-					}
-				}
-				quota := rotator.ResolveTierQuota(m.Tier, normModel)
-				usedPct := 0.0
-				if quota > 0 {
-					usedPct = math.Min(100.0, math.Round(float64(todayReqs)*1000.0/float64(quota))/10.0)
-				}
-				var email any
-				if m.Email != nil {
-					email = *m.Email
-				}
-				breakdown = append(breakdown, map[string]any{
-					"account_id":             m.ID,
-					"name":                   m.Name,
-					"auth_user":              m.AuthUser,
-					"email":                  email,
-					"tier":                   m.Tier,
-					"group":                  m.Group,
-					"enabled":                m.Enabled,
-					"verification_required":  m.VerificationRequired,
-					"today_requests":         todayReqs,
-					"today_success":          todaySuccess,
-					"today_rate_limited":     todayRL,
-					"today_tokens":           todayTokens,
-					"today_reasoning_tokens": todayReasoning,
-					"configured_quota":       quota,
-					"quota_used_percent":     usedPct,
-					"is_available":           isAvail && cooldownRem == 0,
-					"cooldown_remaining":     cooldownRem,
-				})
-			}
-			modelMap["account_breakdown"] = breakdown
+	report["accounts"] = statsRows(allAccounts, rotStats, "", false)
+	models, _ := report["models"].(map[string]any)
+	for name, value := range models {
+		if model, ok := value.(map[string]any); ok {
+			model["account_breakdown"] = statsRows(allAccounts, rotStats, strings.TrimPrefix(name, "models/"), true)
 		}
 	}
-	report["accounts"] = accountsBreakdown
 	report["enabled"] = true
 	report["mode"] = mode
 	report["rotation"] = rotStats
 	report["upstream_keepalive"] = transport.H2PingStatus()
 	s.writeJSON(w, 200, report)
+}
+
+// Both views have the same JSON shape. Keep rows contiguous instead of
+// allocating and sorting a 17-key map for every account × model pair.
+type statsRow struct {
+	AccountID            string  `json:"account_id"`
+	AuthUser             string  `json:"auth_user"`
+	Quota                int     `json:"configured_quota"`
+	Cooldown             int     `json:"cooldown_remaining"`
+	Email                *string `json:"email"`
+	Enabled              bool    `json:"enabled"`
+	Group                string  `json:"group"`
+	Available            bool    `json:"is_available"`
+	Name                 string  `json:"name"`
+	UsedPercent          float64 `json:"quota_used_percent"`
+	Tier                 string  `json:"tier"`
+	RateLimited          int     `json:"today_rate_limited"`
+	Reasoning            int     `json:"today_reasoning_tokens"`
+	Requests             int     `json:"today_requests"`
+	Success              int     `json:"today_success"`
+	Tokens               int     `json:"today_tokens"`
+	VerificationRequired bool    `json:"verification_required"`
+}
+
+func statsRows(all []accounts.Meta, rotation map[string]map[string]any, model string, perModel bool) []statsRow {
+	rows := make([]statsRow, len(all))
+	// A displayed limit is shared by all accounts of a tier in this view.
+	// Do not retain it across models or requests (configuration is live).
+	limits := make(map[string]int)
+	for i, m := range all {
+		quota, ok := limits[m.Tier]
+		if !ok {
+			quota = rotator.ResolveTierQuota(m.Tier, model)
+			limits[m.Tier] = quota
+		}
+		row := statsRow{
+			AccountID: m.ID, Name: m.Name, AuthUser: m.AuthUser, Email: m.Email, Tier: m.Tier, Group: m.Group,
+			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired, Quota: quota,
+		}
+		status := rotation[m.ID]
+		expired, _ := status["session_expired"].(bool)
+		if perModel {
+			models, _ := status["today_models"].(map[string]any)
+			daily, _ := models[model].(map[string]any)
+			row.Requests = intFromAny(daily["requests"])
+			row.Success = intFromAny(daily["success"])
+			row.RateLimited = intFromAny(daily["rate_limited"])
+			row.Tokens = intFromAny(daily["total_tokens"])
+			row.Reasoning = intFromAny(daily["reasoning_tokens"])
+			row.Cooldown = intFromAny(daily["cooldown_remaining"])
+		} else {
+			row.Requests = intFromAny(status["today_total_requests"])
+			row.Success = intFromAny(status["today_total_success"])
+			row.RateLimited = intFromAny(status["today_total_rate_limited"])
+			row.Tokens = intFromAny(status["today_total_tokens"])
+			row.Reasoning = intFromAny(status["today_total_reasoning_tokens"])
+			row.Cooldown = intFromAny(status["cooldown_remaining"])
+		}
+		row.Available = m.Enabled && !m.VerificationRequired && !expired && row.Cooldown == 0
+		if quota > 0 {
+			row.UsedPercent = math.Min(100, math.Round(float64(row.Requests)*1000/float64(quota))/10)
+		}
+		rows[i] = row
+	}
+	return rows
 }
 
 func intFromAny(v any) int {

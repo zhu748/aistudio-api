@@ -1,26 +1,34 @@
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, nextTick, reactive } from 'vue'
+import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
+import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
 import { operationsApi } from '../src/api/operations.ts'
+import { useAuthStore } from '../src/stores/auth.ts'
 
 // Exercise the actual SFC setup; full router and rendered controls are integration concerns.
 plugin({ name: 'log-route-fixture', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'log-scope' }, async ({ path }) => {
-    const file = `${import.meta.dir}/../src/${path}.vue`
+    const file = `${import.meta.dir}/../src/${path.replace('?render', '')}.vue`
     const { descriptor } = parse(await Bun.file(file).text(), { filename: file })
-    return { contents: compileScript(descriptor, { id: 'log-scope' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'log-scope', inlineTemplate: path.endsWith('?render') }).content, loader: 'ts' }
   })
   build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) =>
     importer.startsWith('log-scope:') ? { path, namespace: 'log-route-child' } : undefined)
-  build.onLoad({ filter: /.*/, namespace: 'log-route-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
+  build.onLoad({ filter: /.*/, namespace: 'log-route-child' }, ({ path }) => ({
+    contents: path.endsWith('/LogRow.vue')
+      ? "import { h } from 'vue'; export default { props: ['entry'], render() { return h('row', { id: this.entry.request_id }) } }"
+      : "export default { render() { return null } }",
+    loader: 'js',
+  }))
 } })
 const { default: View } = await import('log-scope:views/LogsView')
 const { default: Archive } = await import('log-scope:components/HistoricalLogsPanel')
+const { default: RenderedArchive } = await import('log-scope:components/HistoricalLogsPanel?render')
 const renderer = createRenderer<object, object>({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
   remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
@@ -35,13 +43,15 @@ afterEach(() => {
 })
 const initial = { category: 'system', request_id: 'req-A', model: 'model-A', account_id: 'acct-A', search: 'term-A' }
 const defaults = { category: 'model', request_id: '', model: '', account_id: '', search: '' }
-function filters(query: Record<string, unknown> = {}) {
+function filters(query: Record<string, unknown> = {}, protectedLogs = false) {
   jest.useFakeTimers()
   spyOn(client, 'getToken').mockReturnValue('')
   Object.defineProperty(globalThis, 'document', { configurable: true, value: Object.assign(new EventTarget(), { hidden: true }) })
+  const pinia = createPinia()
   const route = reactive({ query }), app = renderer.createApp({ setup() {
     d = View.setup({}, { expose() {} }); return () => null
-  } }).use(createPinia())
+  } }).use(pinia)
+  if (protectedLogs) useAuthStore(pinia).state = 'required'
   let d!: ReturnType<typeof View.setup>
   app.provide(routeLocationKey, route as never); app.mount({}); stop = () => app.unmount()
   const state = () => ({ category: d.category.value, request_id: d.requestFilter.value, model: d.modelFilter.value,
@@ -135,14 +145,62 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   expect(sent()).toMatchObject({ page: '1', search: 'linked', level: 'DEBUG' })
 })
 
+test('refresh correctly reconciles distinct archive rows with duplicate timestamp/message keys', async () => {
+  jest.useFakeTimers()
+  const row = (request_id: string, message = 'repeat') => ({
+    ts: 'fixed', ts_ms: 100, level: 'INFO', name: 'fixture', request_id, message,
+  })
+  const page = (items: ReturnType<typeof row>[]) => ({ page: 1, total: items.length, page_size: 100, items })
+  spyOn(operationsApi, 'logs')
+    .mockResolvedValueOnce(page([row('old-1'), row('old-2'), row('old-3', 'old tail')]))
+    .mockResolvedValueOnce(page([row('new-1', 'new head'), row('new-2'), row('new-3')]))
+
+  type Node = { tag: string; id?: string; children: Node[]; parent?: Node }
+  const create = (tag: string): Node => ({ tag, children: [] })
+  function remove(node: Node) {
+    const parent = node.parent
+    if (parent) {
+      parent.children.splice(parent.children.indexOf(node), 1)
+      node.parent = undefined
+    }
+  }
+  const renderer = createRenderer<Node, Node>({
+    createElement: tag => Object.assign(new EventTarget(), create(tag), { options: [] }), createText: () => create('#text'), createComment: () => create('#comment'),
+    patchProp(node, key, _, value) { if (key === 'id') node.id = value },
+    setText() {}, setElementText() {}, remove,
+    insert(node, parent, anchor) {
+      remove(node)
+      node.parent = parent
+      parent.children.splice(anchor ? parent.children.indexOf(anchor) : parent.children.length, 0, node)
+    },
+    parentNode: node => node.parent ?? null,
+    nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
+  })
+  const root = create('root')
+  const renderedRows = (node: Node): string[] =>
+    node.tag === 'row' ? [node.id!] : node.children.flatMap(renderedRows)
+  const app = renderer.createApp({
+    render: () => h(RenderedArchive, { category: 'model', requestId: '', model: '', accountId: '', linkedSearchRevision: 0 }),
+  })
+  app.mount(root); stop = () => app.unmount()
+  jest.advanceTimersByTime(300)
+  await Promise.resolve(); await nextTick()
+  expect(renderedRows(root)).toEqual(['old-1', 'old-2', 'old-3'])
+  await refreshCurrentPage(); await nextTick()
+  expect(renderedRows(root)).toEqual(['new-1', 'new-2', 'new-3'])
+})
+
 const eventSourceDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
 afterEach(() => {
   if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
   else Reflect.deleteProperty(globalThis, 'EventSource')
 })
-function liveRows() {
+function liveRows(protectedLogs = false) {
   const sources: Source[] = []
   class Source extends EventTarget {
+    static CLOSED = 2
+    readyState = 0
+    onerror?: () => void
     constructor(public url: string) { super(); sources.push(this) }
     closed = false
     close() { this.closed = true }
@@ -151,7 +209,7 @@ function liveRows() {
     }
   }
   Object.defineProperty(globalThis, 'EventSource', { value: Source, configurable: true })
-  const ui = filters()
+  const ui = filters({}, protectedLogs)
   Object.assign(document, { hidden: false })
   document.dispatchEvent(new Event('visibilitychange'))
   const source = () => sources.at(-1)!
@@ -167,6 +225,36 @@ function liveRows() {
   const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
   return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
 }
+test('ticket failures retry once per timeout, and pausing fences a late replacement ticket', async () => {
+  const replacement = Promise.withResolvers<{ ok: boolean; ticket: string }>()
+  const tickets = spyOn(systemApi, 'createLogStreamTicket')
+    .mockRejectedValueOnce(new Error('unavailable'))
+    .mockResolvedValueOnce({ ok: true, ticket: 'fixture' })
+    .mockReturnValueOnce(replacement.promise)
+  const ui = liveRows(true)
+  await Promise.resolve()
+  expect(ui.d.connState.value).toBe('retrying')
+  jest.advanceTimersByTime(4999)
+  expect(tickets).toHaveBeenCalledTimes(1)
+  jest.advanceTimersByTime(1)
+  await Promise.resolve()
+  expect(tickets).toHaveBeenCalledTimes(2)
+  const active = ui.source()
+  expect(new URL(active.url, 'http://local').searchParams.get('ticket')).toBe('fixture')
+  active.onerror!()
+  expect(active.closed).toBe(true)
+  jest.advanceTimersByTime(5000)
+  expect(tickets).toHaveBeenCalledTimes(3)
+  ui.d.live.value = false
+  await nextTick()
+  replacement.resolve({ ok: true, ticket: 'late-fixture' })
+  await Promise.resolve()
+  expect(ui.source()).toBe(active)
+  expect(ui.d.connState.value).toBe('idle')
+  jest.advanceTimersByTime(5000)
+  expect(tickets).toHaveBeenCalledTimes(3)
+})
+
 const cleared = (cleared_through: number, ring_id = 'A', ring_seq = cleared_through) => ({
   ok: true, removed: 1, total: 0, capacity: 100, ring_id, cleared_through, ring_seq,
 })
@@ -213,6 +301,15 @@ test('snapshot copied before a clear cannot resurrect old rows; next ring owns i
   await ui.d.handleClear()
   expect(ui.shown()).toEqual(['new process B', 'new on B'])
 })
+test('SSE clear keeps fresh rows and fences both queued logs and delayed older frames', () => {
+  const ui = liveRows(); ui.ready()
+  ui.snapshot(1, ['old snapshot'])
+  ui.row(2, 'old queued'); ui.row(4, 'fresh queued')
+  ui.source().frame('clear', cleared(3))
+  ui.row(3, 'old late'); ui.row(5, 'fresh late'); ui.flush()
+  expect(ui.shown()).toEqual(['fresh queued', 'fresh late'])
+})
+
 test('failed clear does not remove rows already displayed or pending', async () => {
   const ui = liveRows(); ui.ready(); ui.snapshot(2, ['old'])
   spyOn(systemApi, 'clearLogs').mockRejectedValue(new Error('503'))
@@ -242,6 +339,18 @@ test('newer stats survive stale receipts and older elapsed heartbeats', async ()
   ui.source().frame('ping', { ring_seq: 2, total: 2, capacity: 100 })
   expect(ui.d.total.value).toBe(4)
 })
+test('a native reconnect without a ring cursor cannot append old queued rows after the new snapshot', () => {
+  const ui = liveRows()
+  ui.source().frame('ready', { total: 1, capacity: 100 })
+  ui.snapshot(1, ['old snapshot'])
+  ui.row(2, 'old queued')
+  ui.source().frame('ready', { total: 1, capacity: 100 })
+  ui.snapshot(1, ['replacement snapshot'])
+  ui.row(2, 'new queued')
+  ui.flush()
+  expect(ui.shown()).toEqual(['replacement snapshot', 'new queued'])
+})
+
 test('cursorless backend keeps the original clear semantics', async () => {
   const ui = liveRows()
   ui.source().frame('ready', { total: 2, capacity: 100 })

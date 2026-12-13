@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -415,49 +416,48 @@ type document struct {
 }
 
 var (
-	cfgMu    sync.RWMutex
+	reloadMu sync.Mutex
 	writeMu  sync.Mutex
-	cfgCache *document
-	cfgGen   uint64
+	cfgCache atomic.Pointer[document]
 )
+
+func (d *document) matches(path string, st os.FileInfo) bool {
+	return d != nil && d.path == path && os.SameFile(d.fileInfo, st) &&
+		d.fileInfo.ModTime().Equal(st.ModTime()) && d.fileInfo.Size() == st.Size()
+}
 
 // Current loads (or reloads when changed) config.yaml into memory.
 func Current() *document {
 	path := ConfigFileResolution()
-	cfgMu.RLock()
-	c := cfgCache
-	gen := cfgGen
-	cfgMu.RUnlock()
+	st, err := os.Stat(path)
+	if current := cfgCache.Load(); err == nil && current.matches(path, st) {
+		return current
+	}
 
-	previous := c
+	// Serialize misses only. Other requests may have published the same
+	// file generation while we waited; never parse it once per reader.
+	reloadMu.Lock()
+	defer reloadMu.Unlock()
+	previous := cfgCache.Load()
 	if previous != nil && previous.path != path {
 		previous = nil
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			cfgMu.Lock()
-			if cfgGen == gen && cfgCache == c {
-				cfgCache = nil
-			}
-			cfgMu.Unlock()
-			return nil
-		}
-		return previous
-	}
-	if previous != nil && os.SameFile(previous.fileInfo, st) &&
-		previous.fileInfo.ModTime().Equal(st.ModTime()) && previous.fileInfo.Size() == st.Size() {
+	if err == nil && previous.matches(path, st) {
 		return previous
 	}
 	file, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			cfgCache.Store(nil)
+			return nil
+		}
 		return previous
 	}
 	defer file.Close()
 	// Stat the opened file so an atomic rename cannot pair a revision with
 	// the metadata of a different file.
 	st, err = file.Stat()
-	if err != nil {
+	if err != nil || previous.matches(path, st) {
 		return previous
 	}
 	raw, err := io.ReadAll(file)
@@ -484,11 +484,7 @@ func Current() *document {
 			nd.reconnectRevision = reconnectFieldRevision(syntax)
 		}
 	}
-	cfgMu.Lock()
-	if cfgGen == gen && cfgCache == c {
-		cfgCache = nd
-	}
-	cfgMu.Unlock()
+	cfgCache.Store(nd)
 	return nd
 }
 
@@ -584,10 +580,10 @@ func Get() map[string]any { return Read().Document }
 
 // Invalidate drops the config cache.
 func Invalidate() {
-	cfgMu.Lock()
-	cfgGen++
-	cfgCache = nil
-	cfgMu.Unlock()
+	// A pending reload must not republish its old generation after this call.
+	reloadMu.Lock()
+	cfgCache.Store(nil)
+	reloadMu.Unlock()
 }
 
 // Update serializes a read-modify-write cycle against config.yaml on a fresh

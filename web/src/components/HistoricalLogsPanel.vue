@@ -111,9 +111,10 @@ onUnmounted(() => {
     <div
       class="bg-slate-950 text-slate-200 rounded-xl p-4 max-h-[65vh] min-h-80 overflow-auto text-xs font-mono"
     >
+      <!-- Archive rows are stateless slots: the API has no unique row ID. -->
       <LogRow
-        v-for="entry in displayed.items"
-        :key="`${entry.ts_ms}-${entry.message}`"
+        v-for="(entry, index) in displayed.items"
+        :key="index"
         :entry="entry"
         variant="archive"
         @filter-fp="filterByFp"
