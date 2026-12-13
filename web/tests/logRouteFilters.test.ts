@@ -270,29 +270,58 @@ test('clearing while a scroll batch is waiting only drops rows before the cut', 
   expect(ui.shown()).toEqual(['after'])
 })
 
-test('automatic following and full batches still flush on the normal interval', async () => {
+test('following scrolls on enable and search; following and full batches flush on time', async () => {
   const ui = liveRows(); ui.ready()
   const now = spyOn(performance, 'now').mockReturnValue(0)
   const frame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame')
-  const follow = mock(() => 1)
+  const cancel = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame')
+  const follow = mock((_callback: FrameRequestCallback) => 1)
+  const stopFollow = mock(() => {})
+  const viewport = { scrollTop: 0, scrollHeight: 100 }
+  ui.d.logContainer.value = viewport
   Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: follow })
+  Object.defineProperty(globalThis, 'cancelAnimationFrame', { configurable: true, value: stopFollow })
   try {
     ui.d.order.value = 'asc'
     await nextTick()
     ui.d.autoScroll.value = true
+    await nextTick()
+    expect(follow).toHaveBeenCalledTimes(1)
+    follow.mock.calls[0]![0](0)
+    expect(viewport.scrollTop).toBe(100)
+    follow.mockClear()
     ui.row(1, 'following')
     now.mockReturnValue(100); ui.d.onLogGesture(); ui.flush()
     expect(ui.shown()).toEqual(['following'])
+    await nextTick()
     expect(follow).toHaveBeenCalledTimes(1)
+    follow.mockClear()
+    viewport.scrollHeight = 200
+    ui.d.search.value = 'following'
+    await nextTick()
+    expect(follow).toHaveBeenCalledTimes(1)
+    follow.mock.calls[0]![0](100)
+    expect(viewport.scrollTop).toBe(200)
+    ui.d.search.value = ''
+    await nextTick()
+    expect(follow).toHaveBeenCalledTimes(2)
+    follow.mockClear()
+    stopFollow.mockClear()
     ui.d.autoScroll.value = false
+    await nextTick()
+    expect(stopFollow).toHaveBeenCalledTimes(1)
     for (let seq = 2; seq <= 1001; seq++) ui.row(seq, String(seq))
     now.mockReturnValue(200); ui.d.onLogGesture(); ui.flush()
     expect(ui.shown()).toHaveLength(1000)
     expect(ui.shown().at(-1)).toBe('1001')
-    expect(follow).toHaveBeenCalledTimes(1)
+    await nextTick()
+    expect(follow).not.toHaveBeenCalled()
   } finally {
+    stop?.(); stop = undefined
     if (frame) Object.defineProperty(globalThis, 'requestAnimationFrame', frame)
     else Reflect.deleteProperty(globalThis, 'requestAnimationFrame')
+    if (cancel) Object.defineProperty(globalThis, 'cancelAnimationFrame', cancel)
+    else Reflect.deleteProperty(globalThis, 'cancelAnimationFrame')
   }
 })
 
@@ -636,4 +665,40 @@ test('replacing or leaving a protected stream aborts its unfinished ticket reque
   expect(fakeFetch).toHaveBeenCalledTimes(2)
   expect(ui.d.loadError.value).toBe('')
   expect(ui.source()).toBeUndefined()
+})
+
+test('a reconnect reuses only surviving positions in the same ring, including incremental rows', () => {
+  const ui = liveRows(); ui.ready('A', 4)
+  const snapshot = (ring_seq: number, ...positions: number[]) => ui.source().frame('snapshot', {
+    ring_seq, logs: positions.map(seq => ({ ts_ms: 1000, message: 'same', ring_seq: seq })),
+  })
+  snapshot(4, 1, 3)
+  ui.row(5, 'same'); ui.flush()
+  const [dropped, retained, appended] = ui.d.entries.value
+  ui.ready('A', 9); snapshot(9, 3, 5, 8)
+  const rows = ui.d.entries.value
+  expect(rows[0]).toBe(retained)
+  expect(rows[1]).toBe(appended)
+  expect(rows[2]).not.toBe(dropped)
+  expect(rows.map((row: { ring_seq: number }) => row.ring_seq)).toEqual([3, 5, 8])
+  ui.ready('B', 9); snapshot(9, 3, 5, 8)
+  for (let i = 0; i < 3; i++) expect(ui.d.entries.value[i]).not.toBe(rows[i])
+  ui.source().frame('clear', cleared(9, 'A'))
+  expect(ui.shown()).toHaveLength(3)
+  ui.source().frame('clear', cleared(9, 'B'))
+  expect(ui.shown()).toEqual([])
+  snapshot(8, 3, 5, 8)
+  expect(ui.shown()).toEqual([])
+  expect(new URL(ui.source().url, 'http://local').searchParams.get('snapshot_positions')).toBe('1')
+})
+
+test('a legacy snapshot watermark is never used as a row identity', () => {
+  const ui = liveRows(); ui.ready('A', 3)
+  ui.snapshot(3, ['one', 'two'])
+  ui.ready('A', 4)
+  ui.source().frame('snapshot', { ring_seq: 4, logs: [{ ring_seq: 3, message: 'three' }] })
+  expect(ui.shown()).toEqual(['three'])
+  ui.snapshot(5, ['four', 'five'])
+  ui.source().frame('clear', cleared(5))
+  expect(ui.shown()).toEqual([])
 })

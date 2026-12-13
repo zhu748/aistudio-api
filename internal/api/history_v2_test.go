@@ -220,25 +220,39 @@ func TestPythonPortInvalidLogClearDoesNotMutate(t *testing.T) {
 func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 	s, _ := newTestServer(t, "admin-fixture")
 	h := s.Handler()
-	bad := historyV2Request(h, "/api/logs/stream?with_cursor=typo", "admin-fixture")
-	if bad.Code != http.StatusBadRequest || strings.HasPrefix(bad.Header().Get("Content-Type"), "text/event-stream") {
-		t.Fatalf("invalid cursor parameter reached SSE: %d %s", bad.Code, bad.Body)
+	for _, badQuery := range []string{"with_cursor=typo", "with_cursor=1&snapshot_positions=typo"} {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/logs/stream?"+badQuery, nil)
+		req.Header.Set("Authorization", "Bearer admin-fixture")
+		bad := httptest.NewRecorder()
+		h.ServeHTTP(bad, req)
+		cancel()
+		if bad.Code != http.StatusBadRequest || strings.HasPrefix(bad.Header().Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("invalid cursor parameter reached SSE: %d %s", bad.Code, bad.Body)
+		}
 	}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	for _, tc := range []struct {
 		name, query, level string
-		cursor             bool
+		cursor, positions  bool
 	}{
-		{"omitted", "level=%20debug%20", "DEBUG", false},
-		{"opt-out", "level=unknown&with_cursor=off", "INFO", false},
-		{"opt-in", "level=warning&with_cursor=t", "WARNING", true},
+		{"omitted", "level=%20debug%20", "DEBUG", false, false},
+		{"opt-out", "level=unknown&with_cursor=off", "INFO", false, false},
+		{"opt-in", "level=warning&with_cursor=t", "WARNING", true, false},
+		{"positions", "with_cursor=1&snapshot_positions=1", "INFO", true, true},
+		{"no-cursor", "snapshot_positions=1", "INFO", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			marker := "audit-cursor-" + tc.name
 			logging.Warning("model", "%s before", marker)
+			before, _ := logging.RecentSnapshot(tc.level, 1, marker, "asc", "model", "", "", "")
+			if len(before) != 1 {
+				t.Fatal("missing fixture")
+			}
+			logging.Warning("model", "filtered row advances the snapshot watermark")
 			r, err := http.NewRequestWithContext(ctx, http.MethodGet,
 				server.URL+"/api/logs/stream?search="+marker+"&"+tc.query, nil)
 			if err != nil {
@@ -281,8 +295,14 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 			snapshot := read("snapshot")
 			var rows []map[string]json.RawMessage
 			if err := json.Unmarshal(snapshot["logs"], &rows); err != nil || len(rows) != 1 ||
-				rows[0]["ring_seq"] != nil || (snapshot["ring_seq"] != nil) != tc.cursor {
+				(rows[0]["ring_seq"] != nil) != tc.positions || (snapshot["ring_seq"] != nil) != tc.cursor {
 				t.Fatalf("wrong snapshot cursor shape: %s %s", snapshot["ring_seq"], snapshot["logs"])
+			}
+			if tc.positions {
+				var pos, mark int64
+				if json.Unmarshal(rows[0]["ring_seq"], &pos) != nil || json.Unmarshal(snapshot["ring_seq"], &mark) != nil || pos != before[0].RingSeq || mark <= pos {
+					t.Fatalf("expected row %d before watermark; got %d and %d", before[0].RingSeq, pos, mark)
+				}
 			}
 			if !tc.cursor {
 				logging.Clear()

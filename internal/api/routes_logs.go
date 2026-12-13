@@ -178,6 +178,7 @@ func logStreamStats(size, capacity int, seq int64, withCursor bool) map[string]a
 func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	query := parseOperationalQuery(r)
 	withCursor := query.boolean("with_cursor")
+	snapshotPositions := query.boolean("snapshot_positions")
 	limit := min(500, max(1, query.intRange("limit", 300, math.MinInt, math.MaxInt)))
 	if !s.validOperationalQuery(w, query) {
 		return
@@ -215,9 +216,11 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if err := sw.event("ready", ready); err != nil {
 		return
 	}
-	// A single watermark covers the snapshot; only negotiated incremental
-	// events carry per-entry positions.
-	omitLogPositions(entries)
+	// Keep the original watermark-only snapshot unless the client also
+	// requests stable row positions across reconnects.
+	if !withCursor || !snapshotPositions {
+		omitLogPositions(entries)
+	}
 	snapshot := map[string]any{"count": len(entries), "logs": entries}
 	if withCursor {
 		snapshot["ring_seq"] = cursor.Seq

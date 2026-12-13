@@ -42,8 +42,8 @@ const requestFilter = linkedFilter('request_id')
 const modelFilter = linkedFilter('model')
 const accountFilter = linkedFilter('account_id')
 const historical = ref(false)
-// Position only exists on the opt-in live stream, never on disk or in search text.
-type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number }
+// Scope live positions to their ring and keep them out of the search index.
+type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number; snapshot_seq?: number }
 // A received row is immutable once displayed. Only whole batches need reactivity.
 const entries = shallowRef<LiveEntry[]>([])
 const total = ref(0)
@@ -174,9 +174,32 @@ let statsSeq = -1
 let disposed = false
 onUnmounted(() => { disposed = true })
 
-function survivesClear(row: { ring_id?: string; ring_seq?: number }) {
-  return row.ring_id === undefined || row.ring_seq === undefined
-    || row.ring_seq > (clearedThrough.get(row.ring_id) ?? -1)
+function survivesClear(row: LiveEntry) {
+  const position = row.ring_seq ?? row.snapshot_seq
+  return row.ring_id === undefined || position === undefined
+    || position > (clearedThrough.get(row.ring_id) ?? -1)
+}
+
+// The ring is append-only. A position identifies one immutable row only
+// within that process. The snapshot watermark from older servers does not.
+function reconcileSnapshot(logs: LiveEntry[], ring: string | undefined, watermark?: number) {
+  if (!ring) return logs
+  const previous = new Map<number, LiveEntry>()
+  for (const row of entries.value) {
+    if (row.ring_id === ring && row.ring_seq !== undefined && Number.isSafeInteger(row.ring_seq)) {
+      previous.set(row.ring_seq, row)
+    }
+  }
+  const next: LiveEntry[] = []
+  for (const row of logs) {
+    row.ring_id = ring
+    const pos = row.ring_seq
+    if (pos === undefined) row.snapshot_seq = watermark
+    if (!survivesClear(row)) continue
+    next.push(pos === undefined ? row : previous.get(pos) ?? row)
+    if (pos !== undefined) previous.delete(pos)
+  }
+  return next
 }
 
 function applyStats(data: StreamStats | null, ring: string | undefined) {
@@ -194,18 +217,21 @@ function applyStats(data: StreamStats | null, ring: string | undefined) {
   if (typeof data.capacity === 'number') capacity.value = data.capacity
 }
 
-function scrollToEnd() {
-  requestAnimationFrame(() => {
+// Follow the displayed list, even if no more events arrive after a search
+// or after the user checks the box. Don't apply an obsolete scroll later.
+watch([entries, order, autoScroll, search, historical], (_, __, onCleanup) => {
+  if (!autoScroll.value || order.value !== 'asc' || historical.value) return
+  const frame = requestAnimationFrame(() => {
     const el = logContainer.value
     if (el) el.scrollTop = el.scrollHeight
   })
-}
+  onCleanup(() => cancelAnimationFrame(frame))
+})
 
 function appendEntries(incoming: LiveEntry[]) {
   if (!incoming.length) return
   const merged = entries.value.concat(incoming)
   entries.value = merged.length > MAX_LOCAL_ENTRIES ? merged.slice(-MAX_LOCAL_ENTRIES) : merged
-  if (autoScroll.value && order.value === 'asc') scrollToEnd()
 }
 
 // SSE log 事件批量缓冲：逐条 appendEntries 会让 visibleLogs computed 每条都
@@ -277,6 +303,7 @@ async function openStream(seq: number) {
   const params = new URLSearchParams()
   params.set('level', level.value)
   params.set('with_cursor', '1')
+  params.set('snapshot_positions', '1')
   params.set('limit', String(SNAPSHOT_LIMIT))
   params.set('category', category.value)
   if (requestFilter.value.trim()) params.set('request_id', requestFilter.value.trim())
@@ -331,19 +358,10 @@ async function openStream(seq: number) {
     if (!isCurrent(seq)) return
     const data = parseEventData<{ logs?: LiveEntry[]; ring_seq?: number }>(ev)
     if (!Array.isArray(data?.logs)) return
-    const logs = data.logs.slice(-MAX_LOCAL_ENTRIES)
-    // A clear empties the entire ring under the snapshot lock: none of these
-    // rows can straddle it. One position is sufficient for the whole snapshot.
-    const mark = { ring_id: ring, ring_seq: data?.ring_seq }
-    if (survivesClear(mark)) {
-      if (ring !== undefined) for (const row of logs) Object.assign(row, mark)
-      entries.value = logs
-    } else {
-      entries.value = []
-    }
+    const logs = data.logs.length > MAX_LOCAL_ENTRIES ? data.logs.slice(-MAX_LOCAL_ENTRIES) : data.logs
+    entries.value = reconcileSnapshot(logs, ring, data.ring_seq)
     loadError.value = ''
     finishRefresh?.(true)
-    if (autoScroll.value && order.value === 'asc') scrollToEnd()
   })
   source.addEventListener('log', (ev) => {
     if (!isCurrent(seq)) return
@@ -457,9 +475,6 @@ const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
 watchLinked('search', value => {
   searchInput.value = search.value = value ?? ''
   linkedSearchRevision.value++
-})
-watch(order, () => {
-  if (autoScroll.value && order.value === 'asc') scrollToEnd()
 })
 watch(searchInput, (_, __, onCleanup) => {
   const timer = setTimeout(() => { search.value = searchInput.value }, 300)
