@@ -155,7 +155,7 @@ func (s *Server) globalProxyURL() string {
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	available := 0
-	hasEnabled := false
+	enabled, credentialErrors := 0, 0
 	var health map[string]map[string]any
 	if s.Rotator != nil {
 		health = s.Rotator.HealthSummary()
@@ -164,7 +164,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		if !m.Enabled || m.VerificationRequired {
 			continue
 		}
-		hasEnabled = true
+		enabled++
 		if health != nil {
 			if h, ok := health[m.ID]; ok {
 				if expired, _ := h["session_expired"].(bool); expired {
@@ -172,9 +172,13 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if !s.Store.CredentialsReady(m.ID) {
+			credentialErrors++
+			continue
+		}
 		available++
 	}
-	if !hasEnabled && s.Settings.AuthFile != "" {
+	if enabled == 0 && s.Settings.AuthFile != "" {
 		if cookies, err := accounts.LoadCookiesFromAuthFile(s.Settings.AuthFile); err == nil && len(cookies) > 0 {
 			available = 1
 		}
@@ -189,6 +193,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, status, map[string]any{
 		"ready": ready, "available_accounts": available, "signer_ok": signerOK,
+		"enabled_accounts": enabled, "credential_errors": credentialErrors,
 		"signer_starting": starting, "history_enabled": s.Settings.RequestHistory,
 		"history_days": s.Settings.HistoryDays, "max_concurrent_requests": s.Settings.MaxConcurrentRequests,
 		"inflight_memory_bytes": s.Settings.InflightMemoryBytes, "request_timeout": s.Settings.RequestTimeout,

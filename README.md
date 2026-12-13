@@ -18,7 +18,7 @@
 ### 2. 多账号池与智能调度
 - **多种导入方式**：支持 Web 面板批量导入（Cookie 文本 / 5 种 Bundle JSON 结构 / 服务端本地文件白名单）、`AISTUDIO_COOKIES` / `AISTUDIO_COOKIES_N` / `AISTUDIO_COOKIES_FILE` 环境变量幂等注入（适合无磁盘 PaaS 部署）。
 - **多登子账号自动发现**：自动探测并导入同一 Google 登录态下的 `u/1..u/N` 多登子账号，并自动回填邮箱与订阅等级。
-- **黏性轮换与配额治理**：支持 `sticky` / 轮询等调度策略、按账号等级（Free / Plus / Pro / Ultra / Ultra_20X）的付费模型门控与分模型每日配额、429 短/长冷却、太平洋时间午夜自动重置，以及自动后台 Cookie 轮换与同组兄弟账号同步。
+- **黏性轮换与配额治理**：支持 `sticky` 和按账号 ID 循环选择的 `round_robin` 等调度策略、按账号等级（Free / Plus / Pro / Ultra / Ultra_20X）的付费模型门控与分模型每日配额、429 短/长冷却、太平洋时间午夜自动重置，以及自动后台 Cookie 轮换与同组兄弟账号同步。
 
 ### 3. 长会话与流式稳定性工程
 - **内置本地 WAA 签名服务（`waa-signer`）**：基于 SpiderMonkey 152 的独立本地签名守护进程，按需自动拉起，无需无头浏览器；亦支持配置远程签名节点与熔断保护。
@@ -184,7 +184,7 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
 | `AISTUDIO_API_KEYS` / `AISTUDIO_API_KEY` | 空 | API 调用鉴权 Key（支持逗号、换行或 JSON 数组） |
 | `AISTUDIO_ALLOW_NO_AUTH` | `0` | 设为 `1` 时允许无鉴权访问（仅限可信内网） |
 | `AISTUDIO_TRUST_PROXY` | `0` | 部署在可信反向代理后时设为 `1` 以解析 `X-Forwarded-For` |
-| `AISTUDIO_COOKIES` / `AISTUDIO_COOKIES_FILE` | 空 | 启动时幂等注入账号 Cookie（支持绑定独立代理） |
+| `AISTUDIO_COOKIES` / `AISTUDIO_COOKIES_FILE` | 空 | 启动时幂等注入账号 Cookie，支持绑定独立代理。仅自动清理已标记为环境变量管理且配置已移除的账号，同步失败时跳过清理 |
 | `AISTUDIO_PROXY` | 空 | 全局出站代理（支持 HTTP/HTTPS/SOCKS5/TURN/TURNS/SSTP） |
 | `AISTUDIO_WAA_SERVER` / `AISTUDIO_PROOF_SERVER_URL` | `local_spidermonkey` | 覆盖 `config.yaml` 中的 WAA 签名服务节点或地址 |
 | `AISTUDIO_SIGNER_SECRET` | 空 | 连接签名服务时的共享 Bearer 密钥 |

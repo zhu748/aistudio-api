@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -75,6 +76,10 @@ type Server struct {
 	resumes              *resumeRegistry
 	closing              chan struct{}
 	shutdownOnce         sync.Once
+	probeMu              sync.Mutex
+	probeCtx             context.Context
+	stopProbes           context.CancelFunc
+	probes               sync.WaitGroup
 	signerID             string
 	signerStarting       atomic.Bool
 }
@@ -99,6 +104,7 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 		closing:        make(chan struct{}),
 		signerID:       config.ActiveWAAServer().ID,
 	}
+	s.probeCtx, s.stopProbes = context.WithCancel(context.Background())
 	s.resumes.history = hist
 	if client != nil && client.Session != nil && store != nil {
 		client.Session.BindStore(store)
@@ -107,14 +113,27 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 	return s
 }
 
+// Serialize admission with cancellation so shutdown cannot miss a new worker.
+func (s *Server) startProbe(run func(context.Context)) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeCtx.Err() == nil {
+		s.probes.Go(func() { run(s.probeCtx) })
+	}
+}
+
 // StartShutdown closes long-lived streams before the HTTP server drains requests.
 func (s *Server) StartShutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.closing)
+		s.probeMu.Lock()
+		s.stopProbes()
+		s.probeMu.Unlock()
 		s.resumes.close()
 		if s.Client != nil {
 			s.Client.Close()
 		}
+		s.probes.Wait()
 	})
 }
 
@@ -393,6 +412,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 						}
 					}
 					result := classifyHistoryResult(statusCode, snap, ctxErr, panicked)
+					producerResult := result
+					if resumeW == nil && recorder.deliveryErr != nil && result == "success" {
+						result = "error"
+						if errors.Is(clientCtx.Err(), context.Canceled) || errors.Is(recorder.deliveryErr, io.ErrClosedPipe) {
+							result = "cancelled"
+						}
+						tracker.SetError("Response delivery failed")
+					}
 					var receipt resumeReceipt
 					var reason string
 					message := fmt.Sprintf("调用结束 · %s %s %s · HTTP %d · %s", r.Method, r.URL.Path, time.Since(start), statusCode, result)
@@ -450,6 +477,10 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					if rec.FirstContentMs != nil {
 						ms := max(0, float64(rec.ElapsedMs)-*rec.FirstContentMs)
 						rec.GenerationMs = &ms
+					}
+					if resumeW == nil && recorder.deliveryErr != nil {
+						rec.ProducerResult = producerResult
+						rec.DeliveryState = "broken"
 					}
 					if resumeW != nil {
 						rec.ProducerResult = rec.Result
@@ -573,7 +604,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			r = withRequestBody(r, payload)
 			if tracker != nil {
 				parsedModel, parsedStream := requestHistoryMetadata(r, payload)
-				if parsedModel != "" || parsedStream != isStream {
+				if parsedModel != initialModel || parsedStream != isStream {
 					initialModel, isStream = parsedModel, parsedStream
 					tracker.SetModel(initialModel, initialModel)
 					if trace != nil {
@@ -879,7 +910,11 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	if err := enc.Encode(v); err != nil {
+		if recorder, ok := w.(*statusRecorder); ok && recorder.deliveryErr == nil {
+			recorder.deliveryErr = err
+		}
+	}
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, message, statusStr string) {
@@ -1230,6 +1265,7 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	deliveryErr error
 	tracker     *requestctx.Tracker
 }
 
@@ -1250,6 +1286,12 @@ func (r *statusRecorder) Write(data []byte) (int, error) {
 		r.WriteHeader(http.StatusOK)
 	}
 	n, err := r.ResponseWriter.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil && r.deliveryErr == nil {
+		r.deliveryErr = err
+	}
 	if n > 0 {
 		r.tracker.MarkFirstByte()
 	}
@@ -1264,7 +1306,11 @@ func (r *statusRecorder) FlushError() error {
 	if !r.wroteHeader {
 		r.WriteHeader(http.StatusOK)
 	}
-	return http.NewResponseController(r.ResponseWriter).Flush()
+	err := http.NewResponseController(r.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) && r.deliveryErr == nil {
+		r.deliveryErr = err
+	}
+	return err
 }
 
 func requestHistoryMetadata(r *http.Request, payload []byte) (model string, stream bool) {

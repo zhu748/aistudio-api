@@ -247,7 +247,7 @@ func ProbeEnvSubAccounts(ctx context.Context, store *Store, accountIDs []string,
 				cid = strings.TrimSpace(*meta.CookieID)
 			}
 			subMeta := Meta{
-				ID: subID, Name: name, CookieID: &cid, Tier: sub.Tier, AuthUser: sub.AuthUser,
+				ID: subID, Source: envSource, Name: name, CookieID: &cid, Tier: sub.Tier, AuthUser: sub.AuthUser,
 				Enabled: true,
 			}
 			if email != "" {

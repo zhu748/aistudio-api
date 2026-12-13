@@ -220,8 +220,9 @@ func (s *Service) switchToAccountLocked(next accounts.Meta) bool {
 	return true
 }
 
-// selectAccount chooses the next serving account under the rotation lock.
-func (s *Service) selectAccount(model string) (accounts.Meta, error) {
+// selectAccount tries each eligible account at most once, including when
+// the highest ranked candidate cannot be activated.
+func (s *Service) selectAccount(model string, required []string, excluded map[string]bool) (accounts.Meta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	active, ok := s.Store.Active()
@@ -229,46 +230,44 @@ func (s *Service) selectAccount(model string) (accounts.Meta, error) {
 		if s.Settings != nil && s.Settings.AuthFile != "" {
 			return accounts.Meta{}, nil
 		}
-		return accounts.Meta{}, domain.SessionExpiredf("All accounts have expired sessions. Please import fresh cookies.")
-	}
-	required := s.requiredTiers(model)
-	if s.Rotator != nil {
-		// Consult the rotator so strategy (sticky/least_used) and tier_weights
-		// take effect even when the currently active account is still healthy.
-		if next := s.Rotator.GetNextAccount(model, active.ID, "", required, nil, false); next != nil && next.ID != active.ID && s.Rotator.IsAccountAvailable(next.ID, model) {
-			if s.switchToAccountLocked(*next) {
-				active = *next
-			}
-		}
-	}
-	if len(required) > 0 && !tierAllowed(required, active.Tier) {
-		if !s.trySwitchAccountLocked(model, "", required, false, false) {
-			return accounts.Meta{}, domain.AuthErrorf("模型 '%s' 需要 Google AI Studio %s 订阅，当前账号池中无就绪的付费账号。", model, strings.Join(required, " / "))
-		}
-		active, _ = s.Store.Active()
-	}
-	if s.Rotator != nil {
-		if !active.Enabled || active.VerificationRequired || !s.Rotator.IsAccountAvailable(active.ID, model) {
-			if s.trySwitchAccountLocked(model, active.ID, required, false, false) {
-				active, _ = s.Store.Active()
-			}
-		}
-	}
-	if !active.Enabled || active.VerificationRequired {
 		return accounts.Meta{}, domain.SessionExpiredf("No enabled and verified accounts are available.")
 	}
-	if s.Rotator != nil {
-		if s.Rotator.IsSessionExpired(active.ID) {
-			return accounts.Meta{}, domain.SessionExpiredf("All eligible accounts have expired sessions")
+	if s.Rotator == nil {
+		if excluded[active.ID] {
+			return accounts.Meta{}, domain.SessionExpiredf("Account is no longer eligible")
 		}
-		if !s.Rotator.IsAccountAvailable(active.ID, model) {
+		if len(required) > 0 && !tierAllowed(required, active.Tier) {
+			return accounts.Meta{}, domain.AuthErrorf("No eligible account tier for model '%s'.", model)
+		}
+		return active, nil
+	}
+	for {
+		next := s.Rotator.NextAvailable(model, active.ID, required, excluded)
+		if next == nil {
+			break
+		}
+		if next.ID == active.ID || s.switchToAccountLocked(*next) {
+			return *next, nil
+		}
+		excluded[next.ID] = true
+	}
+	if len(excluded) > 0 {
+		return accounts.Meta{}, domain.TransportErrorf("Failed to load eligible account credentials")
+	}
+	hasTier := false
+	for _, m := range s.Store.List() {
+		if !m.Enabled || m.VerificationRequired || len(required) > 0 && !tierAllowed(required, m.Tier) {
+			continue
+		}
+		hasTier = true
+		if !s.Rotator.IsSessionExpired(m.ID) {
 			return accounts.Meta{}, domain.UsageLimitf("All eligible accounts are in cooldown for this model")
 		}
 	}
-	if len(required) > 0 && !tierAllowed(required, active.Tier) {
-		return accounts.Meta{}, domain.AuthErrorf("No eligible account tier for model '%s'.", model)
+	if !hasTier && len(required) > 0 {
+		return accounts.Meta{}, domain.AuthErrorf("模型 '%s' 需要 Google AI Studio %s 订阅，当前账号池中无就绪的付费账号。", model, strings.Join(required, " / "))
 	}
-	return active, nil
+	return accounts.Meta{}, domain.SessionExpiredf("All eligible accounts have expired sessions")
 }
 
 type retryAccount struct {
@@ -297,14 +296,14 @@ func (s *Service) preferredRetryAccount(model string, retry retryAccount, requir
 
 func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
 	required := s.requiredTiers(model)
-	const maxCredentialAttempts = 4
+	excluded := map[string]bool{}
 	var lastErr error
-	for i := 0; i < maxCredentialAttempts; i++ {
+	for {
 		active, preferred := s.preferredRetryAccount(model, retry, required)
 		retry = retryAccount{}
 		var err error
 		if !preferred {
-			active, err = s.selectAccount(model)
+			active, err = s.selectAccount(model, required, excluded)
 		}
 		if err != nil {
 			if lastErr != nil {
@@ -316,6 +315,7 @@ func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Met
 		if active.ID == "" {
 			sess, err = s.Client.Session.AccountContext(s.Settings.AuthFile, nil)
 		} else {
+			excluded[active.ID] = true
 			var fresh accounts.Meta
 			var cookies map[string]string
 			fresh, cookies, err = s.Store.LoadCredentials(active.ID)
@@ -329,24 +329,21 @@ func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Met
 		}
 		if err != nil {
 			lastErr = domain.TransportErrorf("failed to load account credentials: %s", err.Error())
-			if active.ID != "" && s.TrySwitchAccount(model, active.ID, required, false, false) {
+			if active.ID != "" && s.Rotator != nil {
 				continue
 			}
 			return accounts.Meta{}, gateway.SessionContext{}, lastErr
 		}
 		if len(sess.Cookies) == 0 {
 			lastErr = domain.SessionExpiredf("Account has no cookies")
-			if active.ID != "" && s.TrySwitchAccount(model, active.ID, required, true, false) {
+			if active.ID != "" && s.Rotator != nil {
+				s.Rotator.RecordSessionExpired(active.ID, true)
 				continue
 			}
 			return accounts.Meta{}, gateway.SessionContext{}, lastErr
 		}
 		return active, sess, nil
 	}
-	if lastErr == nil {
-		lastErr = domain.SessionExpiredf("No usable account credentials available")
-	}
-	return accounts.Meta{}, gateway.SessionContext{}, lastErr
 }
 
 func tierAllowed(required []string, tier string) bool {
@@ -362,12 +359,12 @@ func tierAllowed(required []string, tier string) bool {
 func (s *Service) TrySwitchAccount(model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.trySwitchAccountLocked(model, failedID, requiredTiers, sessionExpired, verification)
+	return s.trySwitchAccountLocked(model, failedID, requiredTiers, sessionExpired, verification) != ""
 }
 
-func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
+func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool) string {
 	if s.Rotator == nil {
-		return false
+		return ""
 	}
 	if len(requiredTiers) == 0 {
 		requiredTiers = s.requiredTiers(model)
@@ -390,11 +387,25 @@ func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers [
 	if sessionExpired && failedID != "" {
 		s.Rotator.RecordSessionExpired(failedID, true)
 	}
-	next := s.Rotator.GetNextAccount(model, s.Store.ActiveID(), failedID, requiredTiers, nil, sessionExpired)
-	if next == nil || (failedID != "" && next.ID == failedID) || !s.Rotator.IsAccountAvailable(next.ID, model) {
-		return false
+	excluded := map[string]bool{failedID: true}
+	for {
+		next := s.Rotator.NextAvailable(model, s.Store.ActiveID(), requiredTiers, excluded)
+		if next == nil {
+			return ""
+		}
+		if s.switchToAccountLocked(*next) {
+			return next.ID
+		}
+		excluded[next.ID] = true
 	}
-	return s.switchToAccountLocked(*next)
+}
+
+func (s *Service) switchForRetry(next *retryAccount, model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := s.trySwitchAccountLocked(model, failedID, requiredTiers, sessionExpired, verification)
+	*next = retryAccount{id: id}
+	return id != ""
 }
 
 func (s *Service) rotateAccountCookies(ctx context.Context, accountID string) {
@@ -565,8 +576,21 @@ func recordGenerationConfig(ctx context.Context, gc *wire.GenerationConfig) {
 	requestctx.RecordEvent(ctx, "configured", "已解析生成参数")
 }
 
-// GenerateContent performs a unary generation with retries and failover.
-func (s *Service) GenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool) (map[string]any, error) {
+// A generation is local to one request, including all its attempts.
+type generation struct {
+	model             string
+	req               *GeminiRequest
+	wireReq           *wire.Request
+	tools, toolConfig []any
+	nameRestore       map[string]string
+	anti              *AntiTruncationContext
+	buffered          bool
+	migration         *gateway.HistorySignatureMigration
+	trace             *signatures.Trace
+	previousID        string
+}
+
+func newGeneration(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool) (*generation, error) {
 	requestedModel := strings.TrimPrefix(model, "models/")
 	variant, _ := ResolveModelVariant(model)
 	model = variant.ModelPath
@@ -595,11 +619,61 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 	if trace != nil {
 		trace.RecordClientContents(wireReq.Contents)
 	}
+	return &generation{model: model, req: req, wireReq: wireReq, tools: normTools, toolConfig: normToolConfig,
+		nameRestore: nameRestore, anti: atCtx, buffered: variant.Buffered && atCtx.Active, migration: migration, trace: trace}, nil
+}
+
+func (s *Service) prepareAttempt(ctx context.Context, g *generation, retries *generationRetries, attempt int, serving accounts.Meta, sess gateway.SessionContext) (*gateway.Prepared, time.Time, error) {
+	servingID := serving.ID
+	model := g.model
+	if g.previousID != "" && servingID != g.previousID {
+		retries.auth403 = 0
+		retries.prepared = nil
+		if g.req.MigrateHistory {
+			g.migration = gateway.NewHistorySignatureMigration()
+		}
+	}
+	g.previousID = servingID
+
+	s.recordAccountMeta(ctx, serving, sess, model)
+	scope := ""
+	if !g.anti.Active {
+		scope = generationScope(ctx, sess, g.req, g.tools, g.toolConfig)
+	}
+	if g.trace != nil {
+		g.trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
+		g.trace.ResetAttempt()
+	}
+	attemptStart := time.Now()
+	var err error
+	prep := retries.prepared
+	retries.prepared = nil
+	if prep == nil {
+		prep, err = s.Client.Prepare(ctx, g.wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: g.migration, Trace: g.trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
+	}
+	if err == nil {
+		retries.lastPrepared = prep
+	}
+	return prep, attemptStart, err
+}
+
+// GenerateContent performs a unary generation with retries and failover.
+func (s *Service) GenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool) (map[string]any, error) {
+	g, err := newGeneration(ctx, model, req, antiOverride)
+	if err != nil {
+		return nil, err
+	}
+	return s.generateBuffered(ctx, g, false)
+}
+
+// Unary and buffered streaming requests share retries, accounting and output restoration.
+func (s *Service) generateBuffered(ctx context.Context, g *generation, stream bool) (map[string]any, error) {
+	model := g.model
+	tracker := requestctx.GetTracker(ctx)
 	retries := generationRetries{maxAttempts: s.maxRetries()}
 	attempts := retries.maxAttempts + 5
 	var lastErr error
-	var lastServingID string
-	var prevServingID string
+
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -609,48 +683,27 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 			return nil, err
 		}
 		servingID := serving.ID
-		if prevServingID != "" && servingID != prevServingID {
-			retries.auth403 = 0
-			retries.prepared = nil
-			if req.MigrateHistory {
-				migration = gateway.NewHistorySignatureMigration()
-			}
-		}
-		prevServingID = servingID
-		lastServingID = servingID
-		s.recordAccountMeta(ctx, serving, sess, model)
-		scope := ""
-		if !atCtx.Active {
-			scope = generationScope(ctx, sess, req, normTools, normToolConfig)
-		}
-		if trace != nil {
-			trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
-			trace.ResetAttempt()
-		}
-		attemptStart := time.Now()
-		prep := retries.prepared
-		retries.prepared = nil
-		if prep == nil {
-			prep, err = s.Client.Prepare(ctx, wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: migration, Trace: trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
-		}
+		prep, attemptStart, err := s.prepareAttempt(ctx, g, &retries, attempt, serving, sess)
 		var output *domain.ModelOutput
 		if err == nil {
-			retries.lastPrepared = prep
 			output, err = s.Client.ExecutePrepared(ctx, prep)
 		}
 		if err == nil && len(output.Candidates) == 0 {
 			err = domain.TransportErrorf("upstream returned no usable content or finish reason on HTTP 200")
 		}
 		recordAttempt(ctx, attemptStart, err)
+		if stream && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil {
 			waa.Default.RecordProofAccepted(servingID)
-			RestoreAntiTruncationOutput(output, atCtx)
-			RestoreOutputFunctionNames(output, nameRestore)
+			RestoreAntiTruncationOutput(output, g.anti)
+			RestoreOutputFunctionNames(output, g.nameRestore)
 			responseModel := output.Model
 			if responseModel == "" {
 				responseModel = strings.TrimPrefix(model, "models/")
 			}
-			if prefix := unaryChatPrefixFromContext(ctx); prefix != nil {
+			if prefix := unaryChatPrefixFromContext(ctx); !stream && prefix != nil {
 				prefix.Inspect(output)
 			}
 			resp := BuildGeminiResponse(output, responseModel)
@@ -661,6 +714,9 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 			}
 			if !HasBufferedOutput(resp) {
 				resp = appendDiagnostic(resp, fmt.Sprintf(EmptyOutputDiagnostic, finish))
+				if stream {
+					resp[nativeOutputDiagnostic] = true
+				}
 				s.recordStatsAndRotator(servingID, model, attemptStart, false, nil, finish)
 			} else {
 				s.recordStatsAndRotator(servingID, model, attemptStart, true, output.Usage, finish)
@@ -668,10 +724,10 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 			return resp, nil
 		}
 		lastErr = err
-		if domain.IsCorruptedThoughtSignature(err) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
+		if domain.IsCorruptedThoughtSignature(err) && g.migration != nil && !g.migration.Retrying && len(g.migration.Candidates) > 0 {
 			// Upstream rejected an externally-imported history
 			// signature: retry once with SKIP-migrated turns.
-			migration.Retrying = true
+			g.migration.Retrying = true
 			retries.account = retryAccount{id: servingID}
 			continue
 		}
@@ -691,7 +747,7 @@ func (s *Service) GenerateContent(ctx context.Context, model string, req *Gemini
 	if lastErr == nil {
 		lastErr = domain.TransportErrorf("upstream request failed after retries")
 	}
-	s.recordTerminalError(lastServingID, model, lastErr)
+	s.recordTerminalError(g.previousID, model, lastErr)
 	if tracker != nil {
 		_, msg, _ := domain.ClassifyPayload(lastErr)
 		tracker.SetError(msg)
@@ -798,7 +854,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 				return true, nil
 			}
 		}
-		if !yielded && s.TrySwitchAccount(model, servingID, required, true, false) {
+		if !yielded && s.switchForRetry(&retries.account, model, servingID, required, true, false) {
 			return true, nil
 		}
 		if yielded && s.Rotator != nil && servingID != "" {
@@ -806,7 +862,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 		}
 		return false, e
 	case e.Kind == domain.KindVerificationRequired:
-		if !yielded && s.TrySwitchAccount(model, servingID, required, false, true) {
+		if !yielded && s.switchForRetry(&retries.account, model, servingID, required, false, true) {
 			return true, nil
 		}
 		if yielded && servingID != "" {
@@ -830,7 +886,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			if s.Rotator != nil && servingID != "" {
 				s.Rotator.RecordAuthError(servingID, model)
 			}
-			if s.TrySwitchAccount(model, servingID, required, false, false) {
+			if s.switchForRetry(&retries.account, model, servingID, required, false, false) {
 				return true, nil
 			}
 			return false, e
@@ -857,7 +913,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			retries.account = retryAccount{id: servingID}
 			return true, nil
 		case 5:
-			if s.TrySwitchAccount(model, servingID, required, false, false) {
+			if s.switchForRetry(&retries.account, model, servingID, required, false, false) {
 				return true, nil
 			}
 			return false, e
@@ -872,7 +928,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 		if s.Stats != nil {
 			s.Stats.Record(model, "rate_limited", nil, "")
 		}
-		if !yielded && s.TrySwitchAccount(model, servingID, required, false, false) {
+		if !yielded && s.switchForRetry(&retries.account, model, servingID, required, false, false) {
 			return true, nil
 		}
 		return false, e
@@ -917,12 +973,13 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 	}
 	required := s.requiredTiers(model)
 	attempts := s.maxRetries() + 2
+	var next retryAccount
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, domain.AsError(ctx.Err())
 		}
-		serving, sess, err := s.captureAccount(model, retryAccount{})
+		serving, sess, err := s.captureAccount(model, next)
 		if err != nil {
 			return nil, err
 		}
@@ -935,17 +992,17 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 		lastErr = e
 		switch {
 		case e.Kind == domain.KindVerificationRequired:
-			if s.TrySwitchAccount(model, servingID, required, false, true) {
+			if s.switchForRetry(&next, model, servingID, required, false, true) {
 				continue
 			}
 			return nil, e
 		case e.Kind == domain.KindSessionExpired:
-			if s.TrySwitchAccount(model, servingID, required, true, false) {
+			if s.switchForRetry(&next, model, servingID, required, true, false) {
 				continue
 			}
 			return nil, e
 		case e.Kind == domain.KindAuth:
-			if attempt == 0 && s.TrySwitchAccount(model, servingID, required, false, false) {
+			if attempt == 0 && s.switchForRetry(&next, model, servingID, required, false, false) {
 				continue
 			}
 			return nil, e
@@ -971,47 +1028,31 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 
 // StreamGenerateContent performs a streaming generation with retries.
 func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool, includeStartUsage bool) (<-chan map[string]any, error) {
-	requestedModel := strings.TrimPrefix(model, "models/")
-	variant, _ := ResolveModelVariant(model)
-	model = variant.ModelPath
-	responseModel := strings.TrimPrefix(model, "models/")
-	req.Model = model
-	tracker := requestctx.GetTracker(ctx)
-	if tracker != nil {
-		tracker.SetModel(strings.TrimPrefix(model, "models/"), requestedModel)
-	}
-	nameRestore := ExtractFunctionNameRestore(req.Tools)
-	wireReq, normTools, normToolConfig, err := BuildWireRequest(req)
+	g, err := newGeneration(ctx, model, req, antiOverride)
 	if err != nil {
 		return nil, err
 	}
-	recordGenerationConfig(ctx, wireReq.GenerationConfig)
-	override := antiOverride
-	if variant.AntiTruncation && override == nil {
-		v := true
-		override = &v
-	}
-	atCtx := PrepareAntiTruncation(req, wireReq, override)
-	var migration *gateway.HistorySignatureMigration
-	if req.MigrateHistory {
-		migration = gateway.NewHistorySignatureMigration()
-	}
-	trace := traceFromContext(ctx)
-	if trace != nil {
-		trace.RecordClientContents(wireReq.Contents)
-	}
+	model = g.model
+	responseModel := strings.TrimPrefix(model, "models/")
+	tracker := requestctx.GetTracker(ctx)
 	out := make(chan map[string]any, 1)
-	if variant.Buffered && atCtx.Active {
-		go s.streamBufferedAntiTruncation(ctx, model, req, wireReq, normTools, normToolConfig, nameRestore, atCtx, migration, trace, out)
-		return out, nil
-	}
 	go func() {
 		defer close(out)
+		if g.buffered {
+			resp, err := s.generateBuffered(ctx, g, true)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				resp = StreamFailureFrame(err)
+			}
+			sendFrame(ctx, out, resp)
+			return
+		}
 		retries := generationRetries{maxAttempts: s.maxRetries()}
 		attempts := retries.maxAttempts + 5
 		var lastErr error
-		var lastServingID string
-		var prevServingID string
+
 		for attempt := 0; attempt < attempts; attempt++ {
 			if ctx.Err() != nil {
 				return
@@ -1022,34 +1063,10 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				return
 			}
 			servingID := serving.ID
-			if prevServingID != "" && servingID != prevServingID {
-				retries.auth403 = 0
-				retries.prepared = nil
-				if req.MigrateHistory {
-					migration = gateway.NewHistorySignatureMigration()
-				}
-			}
-			prevServingID = servingID
-			lastServingID = servingID
-			s.recordAccountMeta(ctx, serving, sess, model)
-			scope := ""
-			if !atCtx.Active {
-				scope = generationScope(ctx, sess, req, normTools, normToolConfig)
-			}
-			if trace != nil {
-				trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
-				trace.ResetAttempt()
-			}
-			attemptStart := time.Now()
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
-			prep := retries.prepared
-			retries.prepared = nil
-			if prep == nil {
-				prep, err = s.Client.Prepare(attemptCtx, wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: migration, Trace: trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
-			}
+			prep, attemptStart, err := s.prepareAttempt(attemptCtx, g, &retries, attempt, serving, sess)
 			var events <-chan gateway.Event
 			if err == nil {
-				retries.lastPrepared = prep
 				events, err = s.Client.ExecutePreparedStream(attemptCtx, prep)
 			}
 			if err != nil {
@@ -1074,7 +1091,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				sendFrame(ctx, out, StreamFailureFrame(httpErr))
 				return
 			}
-			atStream := NewAntiTruncationStream(atCtx)
+			atStream := NewAntiTruncationStream(g.anti)
 			outAsm := NewOutToolAssembler()
 			yielded := false
 			hasVisibleOutput := false
@@ -1090,7 +1107,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 					if len(outPart.Part) == 0 {
 						continue
 					}
-					RestoreOutPartFunctionNames(outPart.Part, nameRestore)
+					RestoreOutPartFunctionNames(outPart.Part, g.nameRestore)
 					if !yielded {
 						waa.Default.RecordProofAccepted(servingID)
 					}
@@ -1103,6 +1120,9 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 							"content": map[string]any{"role": "model", "parts": []any{outPart.Part}},
 							"index":   0,
 						}},
+					}
+					if includeStartUsage && !yielded && len(lastUsage) > 0 {
+						frame["usageMetadata"] = EncodeUsageMetadata(lastUsage)
 					}
 					if responseID != "" {
 						frame["responseId"] = responseID
@@ -1208,24 +1228,10 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 					if responseID != "" {
 						diagFrame["responseId"] = responseID
 					}
+					if includeStartUsage && len(lastUsage) > 0 {
+						diagFrame["usageMetadata"] = EncodeUsageMetadata(lastUsage)
+					}
 					if !sendFrame(ctx, out, diagFrame) {
-						return
-					}
-				}
-				if includeStartUsage && len(lastUsage) > 0 && !finishSet {
-					// Emit a leading usage-only frame for clients that request it.
-					terminal := map[string]any{
-						"modelVersion":  responseModel,
-						"candidates":    []any{map[string]any{"content": map[string]any{"role": "model", "parts": []any{}}, "index": 0}},
-						"usageMetadata": EncodeUsageMetadata(lastUsage),
-					}
-					if responseID != "" {
-						terminal["responseId"] = responseID
-					}
-					if !sendFrame(ctx, out, terminal) {
-						if hasVisibleOutput {
-							s.recordStatsAndRotator(servingID, model, attemptStart, true, lastUsage, "CANCELLED")
-						}
 						return
 					}
 				}
@@ -1266,8 +1272,8 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				sendFrame(ctx, out, StreamFailureFrame(httpErr))
 				return
 			}
-			if domain.IsCorruptedThoughtSignature(streamErr) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
-				migration.Retrying = true
+			if domain.IsCorruptedThoughtSignature(streamErr) && g.migration != nil && !g.migration.Retrying && len(g.migration.Candidates) > 0 {
+				g.migration.Retrying = true
 				retries.account = retryAccount{id: servingID}
 				continue
 			}
@@ -1288,7 +1294,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 		if lastErr == nil {
 			lastErr = domain.TransportErrorf("upstream request failed after retries")
 		}
-		s.recordTerminalError(lastServingID, model, lastErr)
+		s.recordTerminalError(g.previousID, model, lastErr)
 		if tracker != nil {
 			_, msg, _ := domain.ClassifyPayload(lastErr)
 			tracker.SetError(msg)
@@ -1310,117 +1316,6 @@ func partHasContent(part map[string]any) bool {
 		}
 	}
 	return false
-}
-
-// streamBufferedAntiTruncation serves the buffered (-at) variant on stream
-// endpoints: one complete frame instead of incremental SSE events.
-func (s *Service) streamBufferedAntiTruncation(ctx context.Context, model string, req *GeminiRequest, wireReq *wire.Request, normTools, normToolConfig []any, nameRestore map[string]string, atCtx *AntiTruncationContext, migration *gateway.HistorySignatureMigration, trace *signatures.Trace, out chan map[string]any) {
-	defer close(out)
-	tracker := requestctx.GetTracker(ctx)
-	retries := generationRetries{maxAttempts: s.maxRetries()}
-	attempts := retries.maxAttempts + 5
-	var lastErr error
-	var lastServingID string
-	var prevServingID string
-	for attempt := 0; attempt < attempts; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		serving, sess, err := s.captureAccount(model, retries.takeAccount())
-		if err != nil {
-			sendFrame(ctx, out, StreamFailureFrame(err))
-			return
-		}
-		servingID := serving.ID
-		if prevServingID != "" && servingID != prevServingID {
-			retries.auth403 = 0
-			retries.prepared = nil
-			if req.MigrateHistory {
-				migration = gateway.NewHistorySignatureMigration()
-			}
-		}
-		prevServingID = servingID
-		lastServingID = servingID
-		s.recordAccountMeta(ctx, serving, sess, model)
-		scope := ""
-		if !atCtx.Active {
-			scope = generationScope(ctx, sess, req, normTools, normToolConfig)
-		}
-		if trace != nil {
-			trace.SetContext(requestctx.RequestID(ctx), strings.TrimPrefix(model, "models/"), servingID)
-			trace.ResetAttempt()
-		}
-		attemptStart := time.Now()
-		prep := retries.prepared
-		retries.prepared = nil
-		if prep == nil {
-			prep, err = s.Client.Prepare(ctx, wireReq, &gateway.GenerationOptions{Account: &sess, Scope: scope, Migration: migration, Trace: trace, RequestID: requestctx.RequestID(ctx), Attempt: attempt + 1})
-		}
-		var output *domain.ModelOutput
-		if err == nil {
-			retries.lastPrepared = prep
-			output, err = s.Client.ExecutePrepared(ctx, prep)
-		}
-		if err == nil && len(output.Candidates) == 0 {
-			err = domain.TransportErrorf("upstream returned no usable content or finish reason on HTTP 200")
-		}
-		recordAttempt(ctx, attemptStart, err)
-		if ctx.Err() != nil {
-			return
-		}
-		if err == nil {
-			waa.Default.RecordProofAccepted(servingID)
-			RestoreAntiTruncationOutput(output, atCtx)
-			RestoreOutputFunctionNames(output, nameRestore)
-			responseModel := output.Model
-			if responseModel == "" {
-				responseModel = strings.TrimPrefix(model, "models/")
-			}
-			resp := BuildGeminiResponse(output, responseModel)
-			finish := domain.ToGeminiFinishReason(output.Candidates[0].FinishReason, output.Candidates[0].FinishReasonSet)
-			if tracker != nil {
-				tracker.SetFinishReason(finish)
-				tracker.SetUsage(output.Usage)
-			}
-			if !HasBufferedOutput(resp) {
-				resp = appendDiagnostic(resp, fmt.Sprintf(EmptyOutputDiagnostic, finish))
-				resp[nativeOutputDiagnostic] = true
-				s.recordStatsAndRotator(servingID, model, attemptStart, false, nil, finish)
-			} else {
-				s.recordStatsAndRotator(servingID, model, attemptStart, true, output.Usage, finish)
-			}
-			sendFrame(ctx, out, resp)
-			return
-		}
-		lastErr = err
-		if domain.IsCorruptedThoughtSignature(err) && migration != nil && !migration.Retrying && len(migration.Candidates) > 0 {
-			migration.Retrying = true
-			retries.account = retryAccount{id: servingID}
-			continue
-		}
-		retry, httpErr := s.handleAttemptError(ctx, err, model, servingID, &retries, false)
-		if !retry {
-			s.recordTerminalError(servingID, model, httpErr)
-			if tracker != nil {
-				_, msg, _ := domain.ClassifyPayload(httpErr)
-				tracker.SetError(msg)
-			}
-			sendFrame(ctx, out, StreamFailureFrame(httpErr))
-			return
-		}
-		if httpErr != nil {
-			lastErr = httpErr
-		}
-	}
-	if lastErr == nil {
-		lastErr = domain.TransportErrorf("upstream request failed after retries")
-	}
-	s.recordTerminalError(lastServingID, model, lastErr)
-	if tracker != nil {
-		_, msg, _ := domain.ClassifyPayload(lastErr)
-		tracker.SetError(msg)
-	}
-	sendFrame(ctx, out, StreamFailureFrame(lastErr))
 }
 
 // StreamFailureFrame keeps a local interruption distinct from an upstream failure.

@@ -833,7 +833,7 @@ func hasFinishReason(frame map[string]any) bool {
 func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *application.GeminiRequest, anti *bool, model string, includeUsage bool) {
 	producer, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	original, err := s.Service.StreamGenerateContent(producer, req.Model, req, anti, false)
+	original, err := s.Service.StreamGenerateContent(producer, req.Model, req, anti, protocolFromPath(r.URL.Path) == "claude")
 	if err != nil {
 		status, message, statusStr := domain.ClassifyPayload(err)
 		requestctx.GetTracker(r.Context()).SetFailure(status, message)

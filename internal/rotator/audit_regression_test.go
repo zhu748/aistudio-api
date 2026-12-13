@@ -96,3 +96,23 @@ func TestResolveTierQuotaPrefersSpecializedRuleOverGeneric(t *testing.T) {
 		t.Fatalf("ResolveTierQuota(Pro, gemini-2.5-flash-image-preview) = %d, want 50", got)
 	}
 }
+
+func TestRoundRobinRespectsExclusionsAndWraps(t *testing.T) {
+	store, err := accounts.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"c", "a", "b"} {
+		if err := store.Create(accounts.Meta{ID: id, Enabled: true}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(store, "", false)
+	r.cfg.Strategy = "round_robin"
+	for _, tc := range []struct{ current, skip, want string }{{"a", "", "b"}, {"a", "b", "c"}, {"c", "", "a"}, {"b", "b", "c"}} {
+		got := r.NextAvailable("model", tc.current, nil, map[string]bool{tc.skip: true})
+		if got == nil || got.ID != tc.want {
+			t.Errorf("case %+v: selected %+v", tc, got)
+		}
+	}
+}

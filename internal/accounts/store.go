@@ -65,6 +65,7 @@ func clonePreset(p *Preset) Preset {
 
 // Meta is the account metadata record.
 type Meta struct {
+	Source               string   `json:"source,omitempty"`
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
 	Email                *string  `json:"email"`
@@ -110,7 +111,13 @@ type Preset struct {
 }
 
 // Store is the on-disk account store.
+type credentialHealth struct {
+	info   os.FileInfo
+	usable bool
+}
 type Store struct {
+	healthMu    sync.Mutex
+	health      map[string]credentialHealth
 	mu          sync.RWMutex
 	dir         string
 	accounts    map[string]*Meta
@@ -123,6 +130,7 @@ type Store struct {
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]+$`)
 
 var (
+	ErrPresetNotFound     = errors.New("预设方案不存在")
 	ErrAccountNotFound    = errors.New("账号不存在")
 	ErrAccountUnavailable = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
 	ErrCookiesChanged     = errors.New("账号 Cookie 已变化，请重试")
@@ -146,7 +154,7 @@ func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{}}
+	s := &Store{health: map[string]credentialHealth{}, dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{}}
 	cleanupStaleTempFiles(dir)
 	if err := s.loadRegistry(); err != nil {
 		return nil, err
@@ -356,6 +364,7 @@ func metaFromMap(id string, raw map[string]any) (*Meta, error) {
 	if v, ok := raw["id"].(string); ok && v != "" {
 		m.ID = v
 	}
+	m.Source, _ = raw["source"].(string)
 	m.Name, _ = raw["name"].(string)
 	m.CreatedAt, _ = raw["created_at"].(string)
 	if v, ok := raw["email"].(string); ok {
@@ -491,7 +500,9 @@ func (s *Store) Active() (Meta, bool) {
 	for _, id := range s.order {
 		if m := s.accounts[id]; m != nil && m.Enabled && !m.VerificationRequired {
 			s.activeID = id
-			_ = s.saveRegistryLocked()
+			if err := s.saveRegistryLocked(); err != nil {
+				logging.Warning("accounts", "saving fallback active account: %v", err)
+			}
 			return cloneMeta(m), true
 		}
 	}
@@ -572,6 +583,9 @@ func (s *Store) createLocked(meta Meta, cookies map[string]string) error {
 		return fmt.Errorf("账号已存在")
 	}
 	meta = cloneMeta(&meta)
+	if meta.Source == "" {
+		meta.Source = "manual"
+	}
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = time.Now().UTC().Format("2006-01-02 15:04:05")
 	}
@@ -621,6 +635,7 @@ func (s *Store) Edit(id string, edit func(*Meta)) (Meta, error) {
 	meta := cloneMeta(old)
 	edit(&meta)
 	meta.ID = id
+	meta.Source = old.Source
 	stored := cloneMeta(&meta)
 	if err := s.saveMetaLocked(stored, old); err != nil {
 		return Meta{}, err
@@ -638,8 +653,7 @@ func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
 	s.accounts[meta.ID] = &meta
 	if err := s.saveRegistryLocked(); err != nil {
 		s.accounts[meta.ID] = old
-		_ = s.writeMeta(old)
-		return err
+		return errors.Join(err, s.writeMeta(old))
 	}
 	return nil
 }
@@ -678,6 +692,9 @@ func (s *Store) Delete(id string) error {
 }
 
 func (s *Store) removeAccountFilesLocked(id string) {
+	s.healthMu.Lock()
+	delete(s.health, id)
+	s.healthMu.Unlock()
 	if err := os.RemoveAll(filepath.Join(s.dir, id)); err != nil {
 		logging.Warning("accounts", "failed to clean up deleted account %s: %v", id, err)
 	}
@@ -803,6 +820,31 @@ func (s *Store) LoadCookies(id string) (map[string]string, error) {
 	return s.loadCookiesLocked(id)
 }
 
+// CredentialsReady caches only the result of decoding a particular auth file.
+// Atomic credential replacement invalidates it even at equal size and mtime.
+func (s *Store) CredentialsReady(id string) bool {
+	path := s.AuthPath(id)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	s.healthMu.Lock()
+	cached, ok := s.health[id]
+	s.healthMu.Unlock()
+	if ok && os.SameFile(info, cached.info) && info.ModTime().Equal(cached.info.ModTime()) && info.Size() == cached.info.Size() && info.Mode() == cached.info.Mode() {
+		return cached.usable
+	}
+	cookies, err := LoadCookiesFromAuthFile(path)
+	if err != nil {
+		return false
+	}
+	usable := len(cookies) > 0
+	s.healthMu.Lock()
+	s.health[id] = credentialHealth{info, usable}
+	s.healthMu.Unlock()
+	return usable
+}
+
 // LoadCredentials returns matching metadata and cookies for a network operation.
 func (s *Store) LoadCredentials(id string) (Meta, map[string]string, error) {
 	s.mu.RLock()
@@ -889,7 +931,7 @@ func (s *Store) UpdateAccountCookies(id string, newCookies map[string]string, ov
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.updateAccountCookiesLocked(id, newCookies, overwriteKeys, rotatedAt, SessionAnchor(newCookies))
+	_, err := s.updateAccountCookiesLocked(id, newCookies, overwriteKeys, rotatedAt, SessionAnchor(newCookies), nil)
 	return err
 }
 
@@ -931,11 +973,26 @@ func (s *Store) CommitCookieRotationDetailed(id string, before, updated map[stri
 		return changed, nil, s.saveMetaLocked(edited, meta)
 	}
 	sort.Strings(changed)
-	affected, err := s.updateAccountCookiesLocked(id, updated, overwrite, &now, SessionAnchor(current))
+	affected, err := s.updateAccountCookiesLocked(id, updated, overwrite, &now, SessionAnchor(current), nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return changed, affected, nil
+}
+
+// CurrentCookieChanges accepts a response only for fields still at the
+// version sent with the request. Independently rotated fields are preserved.
+func CurrentCookieChanges(current, before, updated map[string]string) map[string]string {
+	if SessionAnchor(current) != SessionAnchor(before) {
+		return nil
+	}
+	changes := map[string]string{}
+	for key, value := range updated {
+		if transport.RotateCookieWhitelist[key] && value != "" && current[key] == before[key] && current[key] != value {
+			changes[key] = value
+		}
+	}
+	return changes
 }
 
 // PersistSetCookies merges upstream Set-Cookie updates into the matching account
@@ -973,25 +1030,24 @@ func (s *Store) PersistSetCookies(authFile string, before, updated map[string]st
 	if err != nil {
 		return nil, err
 	}
+	updated = CurrentCookieChanges(current, before, updated)
 	overwrite := map[string]bool{}
 	changed := []string{}
-	for k, v := range updated {
-		if transport.RotateCookieWhitelist[k] && v != "" && current[k] != v {
-			overwrite[k] = true
-			changed = append(changed, k)
-		}
+	for k := range updated {
+		overwrite[k] = true
+		changed = append(changed, k)
 	}
 	if len(changed) == 0 {
 		return nil, nil
 	}
 	sort.Strings(changed)
-	if _, err := s.updateAccountCookiesLocked(targetID, updated, overwrite, nil, SessionAnchor(current)); err != nil {
+	if _, err := s.updateAccountCookiesLocked(targetID, updated, overwrite, nil, SessionAnchor(current), before); err != nil {
 		return nil, err
 	}
 	return changed, nil
 }
 
-func (s *Store) updateAccountCookiesLocked(id string, newCookies map[string]string, overwriteKeys map[string]bool, rotatedAt *float64, anchor string) ([]string, error) {
+func (s *Store) updateAccountCookiesLocked(id string, newCookies map[string]string, overwriteKeys map[string]bool, rotatedAt *float64, anchor string, before map[string]string) ([]string, error) {
 	meta, ok := s.accounts[id]
 	if !ok {
 		return nil, ErrAccountNotFound
@@ -1026,7 +1082,14 @@ func (s *Store) updateAccountCookiesLocked(id string, newCookies map[string]stri
 		if overwriteKeys != nil {
 			merged = maps.Clone(original)
 		}
-		for k, v := range newCookies {
+		changes := newCookies
+		if before != nil && target != id {
+			changes = CurrentCookieChanges(original, before, newCookies)
+			if len(changes) == 0 {
+				return nil
+			}
+		}
+		for k, v := range changes {
 			if overwriteKeys == nil || overwriteKeys[k] {
 				merged[k] = v
 			}
@@ -1107,40 +1170,59 @@ func (s *Store) Groups() []string {
 	return out
 }
 
+// setEnabledLocked writes changed metadata in registry order. If any file
+// fails, restore both the in-memory snapshot and previously written files.
+func (s *Store) setEnabledLocked(desired map[string]bool) error {
+	previous := make(map[string]*Meta)
+	active := s.activeID
+	rollback := func(err error) error {
+		s.activeID = active
+		for id, old := range previous {
+			s.accounts[id] = old
+			err = errors.Join(err, s.writeMeta(old))
+		}
+		return err
+	}
+	for _, id := range s.order {
+		enabled, ok := desired[id]
+		m := s.accounts[id]
+		if !ok || m == nil || m.Enabled == enabled {
+			continue
+		}
+		next := *m
+		next.Enabled = enabled
+		if err := s.writeMeta(&next); err != nil {
+			return rollback(err)
+		}
+		previous[id] = m
+		s.accounts[id] = &next
+	}
+	if m := s.accounts[active]; m != nil && !m.Enabled {
+		s.activeID = ""
+	}
+	if len(previous) == 0 && active == s.activeID {
+		return nil
+	}
+	if err := s.saveRegistryLocked(); err != nil {
+		return rollback(err)
+	}
+	return nil
+}
+
 // ToggleGroup enables or disables all accounts in a group.
 func (s *Store) ToggleGroup(group string, enabled bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prevEnabled := map[string]bool{}
-	prevActive := s.activeID
-	count := 0
-	for _, id := range s.order {
-		m := s.accounts[id]
+	desired := map[string]bool{}
+	for id, m := range s.accounts {
 		if m != nil && m.Group == group {
-			prevEnabled[id] = m.Enabled
-			m.Enabled = enabled
-			_ = s.writeMeta(m)
-			count++
+			desired[id] = enabled
 		}
 	}
-	if !enabled {
-		if active, ok := s.accounts[s.activeID]; ok && !active.Enabled {
-			s.activeID = ""
-		}
+	if err := s.setEnabledLocked(desired); err != nil {
+		return 0, err
 	}
-	if count > 0 {
-		if err := s.saveRegistryLocked(); err != nil {
-			for id, oldVal := range prevEnabled {
-				if m := s.accounts[id]; m != nil {
-					m.Enabled = oldVal
-					_ = s.writeMeta(m)
-				}
-			}
-			s.activeID = prevActive
-			return 0, err
-		}
-	}
-	return count, nil
+	return len(desired), nil
 }
 
 // Presets returns deep copies of all presets.
@@ -1259,7 +1341,7 @@ func (s *Store) ApplyPreset(id string) (enabled, disabled []string, err error) {
 	defer s.mu.Unlock()
 	p, ok := s.presets[id]
 	if !ok {
-		return nil, nil, fmt.Errorf("预设方案不存在")
+		return nil, nil, ErrPresetNotFound
 	}
 	enabled = []string{}
 	disabled = []string{}
@@ -1267,8 +1349,7 @@ func (s *Store) ApplyPreset(id string) (enabled, disabled []string, err error) {
 	for _, aid := range p.AccountIDs {
 		accountSet[aid] = true
 	}
-	prevEnabled := map[string]bool{}
-	prevActive := s.activeID
+	desired := map[string]bool{}
 	for _, aid := range s.order {
 		m := s.accounts[aid]
 		if m == nil {
@@ -1296,28 +1377,14 @@ func (s *Store) ApplyPreset(id string) (enabled, disabled []string, err error) {
 			}
 			shouldEnable = matched
 		}
-		if m.Enabled != shouldEnable {
-			prevEnabled[aid] = m.Enabled
-			m.Enabled = shouldEnable
-			_ = s.writeMeta(m)
-		}
+		desired[aid] = shouldEnable
 		if shouldEnable {
 			enabled = append(enabled, m.ID)
 		} else {
 			disabled = append(disabled, m.ID)
 		}
 	}
-	if active, ok := s.accounts[s.activeID]; ok && !active.Enabled {
-		s.activeID = ""
-	}
-	if err := s.saveRegistryLocked(); err != nil {
-		for aid, oldVal := range prevEnabled {
-			if m := s.accounts[aid]; m != nil {
-				m.Enabled = oldVal
-				_ = s.writeMeta(m)
-			}
-		}
-		s.activeID = prevActive
+	if err := s.setEnabledLocked(desired); err != nil {
 		return nil, nil, err
 	}
 	return enabled, disabled, nil

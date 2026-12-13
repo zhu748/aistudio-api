@@ -3,6 +3,7 @@ package accounts
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -16,6 +17,17 @@ import (
 
 // EnvAccountIDPrefix is the id prefix for env-injected accounts.
 const EnvAccountIDPrefix = "env_"
+const envSource = "environment"
+
+// Old registries predate source tracking. Only the generated ID and its
+// matching cookie group together identify an environment-owned entry.
+func envManaged(m Meta) bool {
+	if m.Source != "" {
+		return m.Source == envSource
+	}
+	match := envIDPattern.FindStringSubmatch(m.ID)
+	return match != nil && m.CookieID != nil && *m.CookieID == EnvAccountIDPrefix+match[1]
+}
 
 var envIDPattern = regexp.MustCompile(`^env_([0-9a-f]{10})(?:_u(\d+))?$`)
 
@@ -34,12 +46,18 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	return injectEntries(store, entries)
+}
+
+func injectEntries(store *Store, entries []envEntry) (*EnvInjectionReport, error) {
 	report := &EnvInjectionReport{Entries: len(entries)}
+	var failures []error
 	seen := map[string]bool{}
 	seenBases := map[string]bool{}
 	for idx, entry := range entries {
 		cookies, err := ParseRawCookies(entry.Cookies)
 		if err != nil || !HasCoreCookies(cookies) {
+			failures = append(failures, fmt.Errorf("invalid environment account entry %d", idx+1))
 			continue
 		}
 		authUser := entry.AuthUser
@@ -56,7 +74,7 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 			defaultName = fmt.Sprintf("%s u%s", defaultName, authUser)
 		}
 		meta := Meta{
-			ID: id, Name: defaultName, CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
+			ID: id, Source: envSource, Name: defaultName, CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
 			AuthUser: authUser, CookieID: &cid, Tier: "Free", Enabled: true, Group: "default",
 		}
 		if entry.Proxy != "" {
@@ -64,6 +82,10 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 			meta.ProxyURL = &p
 		}
 		if existing, ok := store.Get(id); ok {
+			if !envManaged(existing) {
+				failures = append(failures, fmt.Errorf("environment account %s conflicts with imported account", id))
+				continue
+			}
 			if existing.Name != "" && !strings.HasPrefix(existing.Name, "Env Account") {
 				meta.Name = existing.Name
 			}
@@ -100,18 +122,26 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 			} else {
 				meta.LastRotatedAt = nil
 			}
-			if err := store.Update(meta); err == nil {
-				_ = store.UpdateAccountCookies(id, mergedCookies, nil, nil)
+			if err := store.syncEnvironmentAccount(meta, mergedCookies); err != nil {
+				failures = append(failures, err)
+			} else {
 				report.UpdatedIDs = append(report.UpdatedIDs, id)
 			}
 			continue
 		}
 		if err := store.Create(meta, cookies); err == nil {
 			report.CreatedIDs = append(report.CreatedIDs, id)
+		} else {
+			failures = append(failures, err)
 		}
 	}
+	// An incomplete import cannot establish which old accounts were removed.
+	if len(failures) > 0 {
+		report.Total = len(store.List())
+		return report, errors.Join(failures...)
+	}
 	for _, m := range store.List() {
-		if !strings.HasPrefix(m.ID, EnvAccountIDPrefix) || seen[m.ID] {
+		if m.Source != envSource || seen[m.ID] {
 			continue
 		}
 		// Keep probed multi-login sub-accounts (env_<digest>_uN) whose base cookie is still configured.
@@ -120,10 +150,33 @@ func InjectEnvAccounts(store *Store) (*EnvInjectionReport, error) {
 		}
 		if err := store.Delete(m.ID); err == nil {
 			report.PrunedIDs = append(report.PrunedIDs, m.ID)
+		} else {
+			failures = append(failures, err)
 		}
 	}
 	report.Total = len(store.List())
-	return report, nil
+	return report, errors.Join(failures...)
+}
+
+// Only a successful environment import may take ownership of a legacy
+// account. Roll back the metadata if its credential file cannot be written.
+func (s *Store) syncEnvironmentAccount(meta Meta, cookies map[string]string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.accounts[meta.ID]
+	if old == nil {
+		return ErrAccountNotFound
+	}
+	if !envManaged(*old) {
+		return fmt.Errorf("environment account %s conflicts with imported account", meta.ID)
+	}
+	if err := s.saveMetaLocked(cloneMeta(&meta), old); err != nil {
+		return err
+	}
+	if _, err := s.updateAccountCookiesLocked(meta.ID, cookies, nil, nil, SessionAnchor(cookies), nil); err != nil {
+		return errors.Join(err, s.saveMetaLocked(*old, s.accounts[meta.ID]))
+	}
+	return nil
 }
 
 type envEntry struct {
@@ -178,7 +231,11 @@ func collectEnvEntries() ([]envEntry, error) {
 	}
 	var entries []envEntry
 	for _, raw := range raws {
-		for _, chunk := range SplitCookieEntries(raw) {
+		chunks := SplitCookieEntries(raw)
+		if len(chunks) == 0 {
+			return nil, errors.New("empty environment cookie entry")
+		}
+		for _, chunk := range chunks {
 			proxy := ""
 			cookieText := chunk
 			if p := ExtractProxyFromText(chunk); p != "" {

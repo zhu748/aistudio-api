@@ -1,6 +1,8 @@
 package history
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,5 +138,51 @@ func TestRecoverInterruptedMarksAwaitingDelivery(t *testing.T) {
 	}
 	if rec2.DeliveryState != "expired" || rec2.Result != "cancelled" {
 		t.Fatalf("req-awaiting-only = (%q, %q), want (expired, cancelled)", rec2.DeliveryState, rec2.Result)
+	}
+}
+
+func TestDashboardMetricsCancellationWhileWaiting(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
+	defer store.Close()
+	if store.db == nil {
+		t.Fatal("missing database")
+	}
+	// Hold the sole connection so a leader stays in flight until cancelled.
+	store.db.SetMaxOpenConns(1)
+	conn, err := store.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	leader, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := store.DashboardMetricsContext(leader, 0, 0, 24, "", ""); result <- err }()
+	deadline := time.Now().Add(3 * time.Second)
+	for store.db.Stats().WaitCount == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("leader did not reach database")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	waiting, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer stop()
+	if _, err := store.DashboardMetricsContext(waiting, 0, 0, 24, "", ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter: %v", err)
+	}
+	if n := store.db.Stats().WaitCount; n != 1 {
+		t.Fatalf("issued %d identical database queries", n)
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	retry, done := context.WithTimeout(t.Context(), 3*time.Second)
+	defer done()
+	if _, err := store.DashboardMetricsContext(retry, 0, 0, 24, "", ""); err != nil {
+		t.Fatal(err)
 	}
 }

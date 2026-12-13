@@ -157,7 +157,11 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		preset, _ := s.Store.GetPreset(id)
 		enabled, disabled, err := s.Store.ApplyPreset(id)
 		if err != nil {
-			s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
+			status := http.StatusInternalServerError
+			if errors.Is(err, accounts.ErrPresetNotFound) {
+				status = http.StatusNotFound
+			}
+			s.writeJSON(w, status, map[string]any{"detail": err.Error()})
 			return
 		}
 		s.syncActiveSession()
@@ -200,7 +204,14 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleImportBundle(w, r)
 	case strings.HasPrefix(path, "/group/"):
-		s.handleGroupMembers(w, r, strings.TrimPrefix(path, "/group/"))
+		// Split escaped segments first so a slash in an imported ID remains data.
+		escaped := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+		_, rest, ok := strings.Cut(escaped, "/group/")
+		if !ok {
+			s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+			return
+		}
+		s.handleGroupMembers(w, r, rest)
 	default:
 		s.handleAccountItem(w, r, strings.TrimPrefix(path, "/"))
 	}
@@ -626,7 +637,11 @@ func canonicalTier(raw string) (string, bool) {
 
 func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, rest string) {
 	parts := strings.SplitN(rest, "/", 2)
-	cookieID := parts[0]
+	cookieID, decodeErr := url.PathUnescape(parts[0])
+	if decodeErr != nil || cookieID == "" {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid cookie group"})
+		return
+	}
 	isMembersPath := len(parts) == 2 && parts[1] == "members"
 	isLegacyGroupDelete := len(parts) == 1 && r.Method == http.MethodDelete && cookieID != ""
 	if !isMembersPath && !isLegacyGroupDelete {
@@ -1166,6 +1181,7 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 		}
 		meta := accounts.Meta{
 			ID:        id,
+			Source:    "bundle",
 			Name:      name,
 			CreatedAt: time.Now().UTC().Format("2006-01-02 15:04:05"),
 			AuthUser:  authUser,
@@ -1207,9 +1223,12 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(toAutoProbe) > 0 {
 		store := s.Store
-		go func() {
+		s.startProbe(func(parent context.Context) {
 			for _, task := range toAutoProbe {
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				if parent.Err() != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 				email := ""
 				if task.meta.Email == nil {
 					email, _ = accounts.ProbeAccountEmail(ctx, task.cookies, task.meta.AuthUser, task.proxy)
@@ -1225,10 +1244,12 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 					if tier != "" {
 						checkedPtr = &checkedAt
 					}
-					_, _ = store.CommitAccountProbe(task.meta, task.cookies, email, tier, checkedPtr)
+					if _, err := store.CommitAccountProbe(task.meta, task.cookies, email, tier, checkedPtr); err != nil && !errors.Is(err, accounts.ErrAccountProbeStale) && !errors.Is(err, accounts.ErrAccountNotFound) {
+						logging.Warning("accounts", "saving probe for %s: %v", task.meta.ID, err)
+					}
 				}
 			}
-		}()
+		})
 	}
 	s.syncActiveSession()
 	s.writeJSON(w, 200, map[string]any{"imported_count": len(imported), "accounts": imported})

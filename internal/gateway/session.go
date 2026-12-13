@@ -2,6 +2,8 @@
 package gateway
 
 import (
+	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -9,6 +11,7 @@ import (
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/logging"
 	"aistudioapi/internal/proxybridge"
 	"aistudioapi/internal/transport"
 	"aistudioapi/internal/waa"
@@ -36,7 +39,7 @@ type Session struct {
 	transport   *transport.Manager
 	signer      *waa.Signer
 	store       *accounts.Store
-	persistWG   sync.WaitGroup
+	persistTail chan struct{}
 	persistSem  chan struct{}
 }
 
@@ -60,7 +63,12 @@ func (s *Session) Close() {
 	if s == nil {
 		return
 	}
-	s.persistWG.Wait()
+	s.mu.RLock()
+	tail := s.persistTail
+	s.mu.RUnlock()
+	if tail != nil {
+		<-tail
+	}
 }
 
 // SetGlobalProxy sets the fallback proxy URL used when an account has no dedicated proxy.
@@ -304,53 +312,47 @@ func (s *Session) ObserveSetCookies(authFile string, before map[string]string, h
 	if len(updated) == 0 {
 		return
 	}
-	var merged map[string]string
 	s.mu.Lock()
 	if authFile != "" && s.ctx.AuthFile == authFile {
-		next := make(map[string]string, len(s.ctx.Cookies)+len(updated))
-		for k, v := range s.ctx.Cookies {
-			next[k] = v
+		if len(before) == 0 {
+			before = s.ctx.Cookies
 		}
-		changedLive := false
-		for k, v := range updated {
-			if next[k] != v {
-				next[k] = v
-				changedLive = true
-			}
-		}
-		if changedLive {
-			s.ctx.Cookies = next
-		}
-		merged = next
-	}
-	store := s.store
-	sem := s.persistSem
-	s.mu.Unlock()
-	if store == nil {
-		return
-	}
-	if sem != nil {
-		select {
-		case sem <- struct{}{}:
-		default:
+		updated = accounts.CurrentCookieChanges(s.ctx.Cookies, before, updated)
+		if len(updated) == 0 {
+			s.mu.Unlock()
 			return
 		}
+		s.ctx.Cookies = accounts.ApplySetCookies(s.ctx.Cookies, updated)
 	}
-	var beforeCopy map[string]string
-	if len(before) > 0 {
-		beforeCopy = make(map[string]string, len(before))
-		for k, v := range before {
-			beforeCopy[k] = v
-		}
-	} else if len(merged) > 0 {
-		beforeCopy = merged
+	store := s.store
+	if store == nil {
+		s.mu.Unlock()
+		return
 	}
-	s.persistWG.Go(func() {
-		if sem != nil {
-			defer func() { <-sem }()
+
+	// Preserve the order in which responses changed the live jar. Bound the
+	// queue and apply backpressure outside the session lock during disk stalls.
+	prev := s.persistTail
+	done := make(chan struct{})
+	s.persistTail = done
+	sem := s.persistSem
+	s.mu.Unlock()
+	snapshot := maps.Clone(before)
+	persist := func() {
+		defer close(done)
+		if prev != nil {
+			<-prev
 		}
-		_, _ = store.PersistSetCookies(authFile, beforeCopy, updated)
-	})
+		if _, err := store.PersistSetCookies(authFile, snapshot, updated); err != nil && !errors.Is(err, accounts.ErrAccountNotFound) {
+			logging.Warning("accounts", "保存响应 Cookie 失败: %v", err)
+		}
+	}
+	select {
+	case sem <- struct{}{}:
+		go func() { defer func() { <-sem }(); persist() }()
+	default:
+		persist()
+	}
 }
 
 // ProxyResolved returns the resolved proxy URL for diagnostics.

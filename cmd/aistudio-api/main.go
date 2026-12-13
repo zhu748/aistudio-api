@@ -94,7 +94,9 @@ func run(portOverride int) error {
 	}
 	logCfg := config.Logging()
 	logging.SetLevel(logCfg.Level)
-	_ = logging.StartArchive(filepath.Join(settings.DataDir, "logs"))
+	if err := logging.StartArchive(filepath.Join(settings.DataDir, "logs")); err != nil {
+		logging.Warning("archive", "logging.StartArchive failed: %v", err)
+	}
 	defer logging.StopArchive()
 	dumpToFile := settings.DumpToFile || logCfg.DumpToFile
 	dumpDir := settings.DumpDir
@@ -102,7 +104,9 @@ func run(portOverride int) error {
 		dumpDir = logCfg.DumpDir
 	}
 	if dumpToFile && dumpDir != "" {
-		_ = logging.StartFileLogging(dumpDir)
+		if err := logging.StartFileLogging(dumpDir); err != nil {
+			logging.Warning("logging", "logging.StartFileLogging failed: %v", err)
+		}
 	}
 	defer logging.StopFileLogging()
 	if err := ensureAuthConfigured(settings); err != nil {
@@ -149,7 +153,11 @@ func run(portOverride int) error {
 	defer bgWG.Wait()
 	defer stop()
 
-	if report, err := accounts.InjectEnvAccounts(store); err == nil && report.Entries > 0 {
+	report, injectErr := accounts.InjectEnvAccounts(store)
+	if injectErr != nil {
+		logging.Warning("accounts", "环境账号同步不完整: %v", injectErr)
+	}
+	if report != nil && (report.Entries > 0 || len(report.PrunedIDs) > 0) {
 		logging.Info("accounts", "env accounts: entries=%d created=%d updated=%d pruned=%d total=%d",
 			report.Entries, len(report.CreatedIDs), len(report.UpdatedIDs), len(report.PrunedIDs), report.Total)
 		if len(report.CreatedIDs) > 0 {
@@ -190,10 +198,13 @@ func run(portOverride int) error {
 			logging.Info("accounts", "active account: %s", active.ID)
 		}
 	} else if settings.AuthFile != "" {
-		_ = session.TransitionToAccount(settings.AuthFile, nil)
+		if err := session.TransitionToAccount(settings.AuthFile, nil); err != nil {
+			logging.Warning("accounts", "session.TransitionToAccount failed: %v", err)
+		}
 	}
 
 	server := api.NewServer(settings, store, rot, client, discovery, service, signer, manager, stats, hist)
+	defer server.StartShutdown()
 
 	ka := newKeepaliveRunner(ctx)
 	defer ka.Stop()
@@ -208,6 +219,14 @@ func run(portOverride int) error {
 		defer bgWG.Done()
 		accountMaintenanceLoop(ctx, store, rot, session)
 	}()
+	saveRuntimeState := func() {
+		if err := stats.Save(); err != nil {
+			logging.Warning("stats", "saving statistics: %v", err)
+		}
+		if err := rot.SaveState(); err != nil {
+			logging.Warning("rotator", "saving scheduler state: %v", err)
+		}
+	}
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
@@ -218,8 +237,7 @@ func run(portOverride int) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = stats.Save()
-				_ = rot.SaveState()
+				saveRuntimeState()
 			}
 		}
 	}()
@@ -257,9 +275,10 @@ func run(portOverride int) error {
 		ka.Stop()
 		discovery.StopBackgroundRefresh()
 		bgWG.Wait()
-		_ = gateway.FlushExchangeSnapshots(shutdownCtx)
-		_ = stats.Save()
-		_ = rot.SaveState()
+		if err := gateway.FlushExchangeSnapshots(shutdownCtx); err != nil {
+			logging.Warning("snapshots", "gateway.FlushExchangeSnapshots failed: %v", err)
+		}
+		saveRuntimeState()
 		signatures.Global.Flush()
 		return nil
 	}
@@ -586,7 +605,9 @@ func loadConfigPresets(store *accounts.Store) {
 				continue
 			}
 		}
-		_ = store.SavePreset(p)
+		if err := store.SavePreset(p); err != nil {
+			logging.Warning("presets", "store.SavePreset failed: %v", err)
+		}
 	}
 }
 

@@ -460,7 +460,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	// appends and rotation cannot change the contents seen by this query.
 	type archiveSnapshot struct {
 		file *os.File
-		size int64
+		info os.FileInfo
 	}
 	std.archiveMu.RLock()
 	dir := std.archiveDir
@@ -482,7 +482,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 				}
 				if f, err := root.Open(rel); err == nil {
 					if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
-						files = append(files, archiveSnapshot{f, info.Size()})
+						files = append(files, archiveSnapshot{f, info})
 					} else {
 						_ = f.Close()
 					}
@@ -513,26 +513,17 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 	// Keep only small ranked locators, not all matched messages, and reread the
 	// requested page from the same pinned files and lengths.
 	best := archiveLocators{asc: asc}
+	filter := archiveFilter{minRank, searchLower, category, requestID, model, accountID, asc}
 	total := 0
 	for i, f := range files {
-		reader := io.NewSectionReader(f.file, 0, f.size)
-		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
-			var entry Entry
-			if !decodeArchiveLine(line, &entry) || !matchesEntry(entry, minRank, searchLower, category, requestID, model, accountID) {
-				return
-			}
-			total++
-			loc := archiveLocator{stamp: entry.TSMs, file: i, offset: offset, size: len(line)}
-			if len(best.items) < end {
-				heap.Push(&best, loc)
-			} else if end > 0 && best.compare(loc, best.items[0]) < 0 {
-				best.items[0] = loc
-				heap.Fix(&best, 0)
-			}
-		})
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		n, err := best.addFile(ctx, f.file, f.info, i, filter, end)
 		if err != nil {
 			return nil, 0, 0, err
 		}
+		total += n
 	}
 	out := make([]Entry, max(0, len(best.items)-start))
 	var line []byte

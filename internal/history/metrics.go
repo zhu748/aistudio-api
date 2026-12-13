@@ -429,24 +429,46 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 	if start < cutoff {
 		start = cutoff
 	}
-	s.mu.RLock()
-	revision := s.metricsRev
-	activeCount := len(s.active)
 	key := metricsCacheKey{since: since, until: until, lookbackHours: lookbackHours, model: model, accountID: accountID}
-	if cached, ok := s.metricsCache[key]; ok && cached.revision == revision && time.Now().Before(cached.expires) {
-		cloned := maps.Clone(cached.value)
-		cloned["active"] = activeCount
-		s.mu.RUnlock()
-		return cloned, nil
+	var flight metricsFlight
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		flight = metricsFlight{key, s.metricsRev}
+		if cached, ok := s.metricsCache[key]; ok && cached.revision == flight.revision && time.Now().Before(cached.expires) {
+			cloned := maps.Clone(cached.value)
+			cloned["active"] = len(s.active)
+			s.mu.Unlock()
+			return cloned, nil
+		}
+		if done := s.metricsPending[flight]; done != nil {
+			s.mu.Unlock()
+			select {
+			case <-done:
+				// The leader may have disconnected or a write may have
+				// invalidated its snapshot. Recheck the cache and revision.
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		s.metricsPending[flight] = make(chan struct{})
+		s.mu.Unlock()
+		break
 	}
-	s.mu.RUnlock()
 
 	result, err := s.metrics(ctx, start, end, model, accountID)
+	s.mu.Lock()
+	close(s.metricsPending[flight])
+	delete(s.metricsPending, flight)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
-	s.mu.Lock()
 	result["active"] = len(s.active)
+	revision := flight.revision
 	if s.metricsRev == revision {
 		s.metricsCache[key] = metricsCacheEntry{revision: revision, expires: time.Now().Add(15 * time.Second), value: result}
 		if len(s.metricsCache) > 16 {

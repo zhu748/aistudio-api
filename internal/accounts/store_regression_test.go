@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -192,6 +193,124 @@ func TestCookieRotationRollsBackCredentialFilesOnRegistryFailure(t *testing.T) {
 		meta, _ := store.Get(id)
 		if err != nil || cookies["__Secure-1PSIDTS"] != "old" || meta.LastRotatedAt != nil {
 			t.Fatalf("%s changed on failed rotation, err=%v", id, err)
+		}
+	}
+}
+
+func TestEnvOwnershipSurvivesRestartAndBadConfig(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"env_manual", "env_0123456789"} {
+		if err := store.Create(Meta{ID: id, CookieID: &id}, map[string]string{"SID": "local"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := injectEntries(store, []envEntry{{Cookies: "SAPISID=fixture"}})
+	if err != nil || len(report.CreatedIDs) != 1 {
+		t.Fatalf("initial sync: %v %v", report, err)
+	}
+	store, err = NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := injectEntries(store, []envEntry{{Cookies: "invalid"}}); err == nil || len(store.List()) != 3 {
+		t.Fatal("invalid config should retain accounts")
+	}
+	report, err = injectEntries(store, nil)
+	if err != nil || len(report.PrunedIDs) != 1 {
+		t.Fatalf("prune: %v %v", report, err)
+	}
+	for _, id := range []string{"env_manual", "env_0123456789"} {
+		if _, ok := store.Get(id); !ok {
+			t.Errorf("manual account %s removed", id)
+		}
+	}
+}
+
+func TestBatchEnableRollbackOnMetadataFailure(t *testing.T) {
+	for _, action := range []string{"group", "preset"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := NewStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"a", "b"} {
+				if err := store.Create(Meta{ID: id, Group: "team", Enabled: true}, map[string]string{"SAPISID": "test"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.SetActive("a"); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SavePreset(Preset{ID: "off", Name: "off", Action: "disable_all"}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "b", "meta.json")
+			if err := os.Rename(path, path+".bak"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if action == "group" {
+				_, err = store.ToggleGroup("team", false)
+			} else {
+				_, _, err = store.ApplyPreset("off")
+			}
+			if err == nil {
+				t.Fatal("metadata failure was ignored")
+			}
+			if store.ActiveID() != "a" {
+				t.Fatal("active account changed")
+			}
+			for _, m := range store.List() {
+				if !m.Enabled {
+					t.Errorf("%s disabled after failed update", m.ID)
+				}
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "a", "meta.json"))
+			var meta Meta
+			if err != nil || json.Unmarshal(data, &meta) != nil || !meta.Enabled {
+				t.Fatalf("metadata not restored: %v %s", err, data)
+			}
+		})
+	}
+}
+
+func TestEnvUpdateRestoresMetadataOnCredentialFailure(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := envEntry{Cookies: "SAPISID=fixture"}
+	report, err := injectEntries(store, []envEntry{entry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := report.CreatedIDs[0]
+	path := store.AuthPath(id)
+	if err := os.Rename(path, path+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	entry.Proxy = "http://localhost:12345"
+	if _, err := injectEntries(store, []envEntry{entry}); err == nil {
+		t.Fatal("credential write failure ignored")
+	}
+	reloaded, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range []*Store{store, reloaded} {
+		if m, ok := current.Get(id); !ok || m.ProxyURL != nil {
+			t.Fatalf("failed import changed proxy: %+v", m.ProxyURL)
 		}
 	}
 }

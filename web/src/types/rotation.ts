@@ -11,6 +11,7 @@ export interface ModelDailyDetail {
   configured_quota: number
   quota_used_percent: number
   cooldown_remaining: number
+  shared_cooldown_from?: string
   drip_mode: boolean
   is_available: boolean
 }

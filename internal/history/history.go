@@ -153,9 +153,15 @@ type Store struct {
 	days    int
 	enabled bool
 
-	lastCleanup  time.Time
-	metricsRev   int
-	metricsCache map[metricsCacheKey]metricsCacheEntry
+	lastCleanup    time.Time
+	metricsRev     int
+	metricsCache   map[metricsCacheKey]metricsCacheEntry
+	metricsPending map[metricsFlight]chan struct{}
+}
+
+type metricsFlight struct {
+	key      metricsCacheKey
+	revision int
 }
 
 type metricsCacheKey struct {
@@ -192,7 +198,7 @@ func sqliteDSN(path string) string {
 func New(path string, enabled bool, days, maxRows int) *Store {
 	s := &Store{
 		path: path, active: map[string]Record{}, maxRows: maxRows, days: days,
-		enabled: enabled, metricsCache: map[metricsCacheKey]metricsCacheEntry{},
+		enabled: enabled, metricsPending: make(map[metricsFlight]chan struct{}), metricsCache: map[metricsCacheKey]metricsCacheEntry{},
 	}
 	if !enabled {
 		return s
@@ -370,7 +376,6 @@ func (s *Store) cleanupLocked() error {
 // Begin records a running request.
 func (s *Store) Begin(r Record) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if r.Attempts == nil {
 		r.Attempts = []Attempt{}
 	}
@@ -379,8 +384,13 @@ func (s *Store) Begin(r Record) {
 	}
 	r.ClientHeaders, _ = safeHeaders(r.ClientHeaders)
 	s.active[r.RequestID] = r
+	var err error
 	if s.enabled {
-		_ = s.insert(r)
+		err = s.insert(r)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		logging.Warning("history", "保存进行中的请求历史失败: %v", err)
 	}
 }
 
@@ -413,15 +423,22 @@ func (s *Store) Finish(r Record) {
 // UpdateDelivery refreshes an existing logical run's delivery receipt.
 func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs *float64, state string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+
 	if s.db == nil {
+		s.mu.Unlock()
 		return
 	}
-	_, _ = s.db.Exec(
+	_, err := s.db.Exec(
 		"UPDATE requests SET result = ?, status_code = ?, payload = json_set(payload, '$.result', ?, '$.status_code', ?, '$.first_byte_ms', json(?), '$.delivery_state', ?) WHERE request_id = ? AND json_valid(payload)",
 		result, status, result, status, firstByteJSON(firstByteMs), state, requestID,
 	)
-	s.metricsRev++
+	if err == nil {
+		s.metricsRev++
+	}
+	s.mu.Unlock()
+	if err != nil {
+		logging.Warning("history", "更新请求交付状态失败: %v", err)
+	}
 }
 
 // SyncResumeReceipt records downstream status and delivery without re-inserting

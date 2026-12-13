@@ -61,11 +61,11 @@ const modelRows = computed(() => {
                 v-else-if="account.model_cooldowns && account.model_cooldowns[modelKey]"
                 type="button"
                 class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 cursor-pointer flex items-center gap-0.5"
-                title="点击重置该模型锁定"
+                :title="detail?.shared_cooldown_from ? '与 ' + detail.shared_cooldown_from + ' 共享冷却，点击重置整组' : '点击重置该模型及共享配额模型的冷却'"
                 @click="emit('clearModel', modelKey)"
               >
                 <RotateCcw class="w-2.5 h-2.5" />
-                <span>429 ({{ account.model_cooldowns[modelKey] }}s)</span>
+                <span>{{ detail?.shared_cooldown_from ? '共享冷却' : '429' }} ({{ account.model_cooldowns[modelKey] }}s)</span>
               </button>
               <span
                 v-else-if="account.model_drip_mode && account.model_drip_mode[modelKey]"

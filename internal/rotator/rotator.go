@@ -14,6 +14,7 @@ import (
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/logging"
 )
 
 // ModelDailyStats holds per-model per-day statistics.
@@ -308,6 +309,12 @@ func (r *Rotator) snapshotLocked() map[string]*Stats {
 	return snap
 }
 
+func (r *Rotator) flushState() {
+	if err := r.SaveState(); err != nil {
+		logging.Warning("rotator", "saving scheduler state: %v", err)
+	}
+}
+
 // SaveState persists dirty state snapshots in capture order.
 func (r *Rotator) SaveState() error {
 	if !r.persist {
@@ -538,7 +545,7 @@ func (r *Rotator) isAvailable(accountID, model string) bool {
 // verification, non-expired, and not in cooldown for the given model.
 func (r *Rotator) IsAccountAvailable(accountID, model string) bool {
 	if r.store != nil {
-		if m, ok := r.store.Get(accountID); ok && (!m.Enabled || m.VerificationRequired) {
+		if m, ok := r.store.Get(accountID); !ok || !m.Enabled || m.VerificationRequired {
 			return false
 		}
 	}
@@ -557,13 +564,22 @@ func (r *Rotator) IsSessionExpired(accountID string) bool {
 
 // GetNextAccount selects the best account for a model.
 func (r *Rotator) GetNextAccount(model, currentID, failedID string, requiredTiers []string, activeGroups []string, sessionExpired bool) *accounts.Meta {
+	return r.getNextAccount(model, currentID, failedID, requiredTiers, activeGroups, sessionExpired, nil)
+}
+
+// NextAvailable excludes failed credential loads for the duration of one selection.
+func (r *Rotator) NextAvailable(model, currentID string, requiredTiers []string, excluded map[string]bool) *accounts.Meta {
+	return r.getNextAccount(model, currentID, "", requiredTiers, nil, true, excluded)
+}
+
+func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTiers, activeGroups []string, skipFallback bool, excluded map[string]bool) *accounts.Meta {
 	r.refreshConfig()
 	all := r.store.List()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var eligible []accounts.Meta
 	for _, m := range all {
-		if !m.Enabled || m.VerificationRequired {
+		if excluded[m.ID] || !m.Enabled || m.VerificationRequired {
 			continue
 		}
 		if len(activeGroups) > 0 && !containsFold(activeGroups, m.Group) {
@@ -585,7 +601,7 @@ func (r *Rotator) GetNextAccount(model, currentID, failedID string, requiredTier
 		candidates = append(candidates, m)
 	}
 	if len(candidates) == 0 {
-		if sessionExpired {
+		if skipFallback {
 			return nil
 		}
 		// Fallback among non-expired eligible accounts (e.g. all cooling down),
@@ -626,6 +642,15 @@ func (r *Rotator) GetNextAccount(model, currentID, failedID string, requiredTier
 			}
 		}
 		return failedFallback
+	}
+	if r.cfg.Strategy == "round_robin" {
+		// Store.List is sorted by ID, including when the current account was excluded.
+		for i := range candidates {
+			if candidates[i].ID > currentID {
+				return &candidates[i]
+			}
+		}
+		return &candidates[0]
 	}
 	best := candidates[0]
 	bestScore := r.score(best, model, currentID)
@@ -786,7 +811,7 @@ func (r *Rotator) RecordSessionExpired(accountID string, expired bool) {
 	}
 	r.stateGen++
 	r.mu.Unlock()
-	_ = r.SaveState()
+	r.flushState()
 }
 
 // RecordOutcome records request counters, success cooldown clearing, and token
@@ -880,6 +905,12 @@ func (r *Rotator) RecordUsage(accountID, model string, prompt, completion, reaso
 // ClearCooldown resets cooldown, auth-error, and (when model == "") session-expired state.
 func (r *Rotator) ClearCooldown(accountID, model string) []string {
 	r.mu.Lock()
+	family := map[string]bool{}
+	if model != "" {
+		for _, key := range r.quotaSiblingsLocked(model) {
+			family[key] = true
+		}
+	}
 	seen := map[string]bool{}
 	var touched []string
 	markTouched := func(id string) {
@@ -911,7 +942,7 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 			if d == nil {
 				continue
 			}
-			if model != "" && key != normalizeModelKey(model) {
+			if model != "" && !family[key] {
 				continue
 			}
 			d.CooldownUntil = 0
@@ -925,7 +956,7 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 		r.stateGen++
 	}
 	r.mu.Unlock()
-	_ = r.SaveState()
+	r.flushState()
 	return touched
 }
 
@@ -942,7 +973,7 @@ func (r *Rotator) RemoveAccount(accountID string) bool {
 	}
 	r.mu.Unlock()
 	if existed {
-		_ = r.SaveState()
+		r.flushState()
 	}
 	return existed
 }
@@ -966,7 +997,7 @@ func (r *Rotator) CleanupGhosts() (int, []string) {
 		r.stateGen++
 	}
 	r.mu.Unlock()
-	_ = r.SaveState()
+	r.flushState()
 	return len(removed), removed
 }
 
@@ -1037,42 +1068,42 @@ func (r *Rotator) AllStats() map[string]map[string]any {
 			if quota > 0 {
 				quotaPct = math.Round((float64(d.Requests)/float64(quota)*100)*10) / 10
 			}
-			rem := 0
-			if d.CooldownUntil > nowUnix {
-				rem = int(math.Ceil(d.CooldownUntil - nowUnix))
-				modelCooldowns[key] = rem
-				if rem > maxCooldown {
-					maxCooldown = rem
+			effectiveUntil := d.CooldownUntil
+			source := ""
+			for _, sib := range r.quotaSiblingsLocked(key) {
+				if other := s.DailyModels[sib]; other != nil && other.CooldownUntil > effectiveUntil {
+					effectiveUntil = other.CooldownUntil
+					source = sib
 				}
 			}
-			siblingRem := rem
-			for _, sib := range r.quotaSiblingsLocked(key) {
-				if sd, ok := s.DailyModels[sib]; ok && sd != nil && sd.CooldownUntil > nowUnix {
-					if sRem := int(math.Ceil(sd.CooldownUntil - nowUnix)); sRem > siblingRem {
-						siblingRem = sRem
-					}
-				}
+			rem := max(0, int(math.Ceil(effectiveUntil-nowUnix)))
+			if rem > 0 {
+				modelCooldowns[key] = rem
+				maxCooldown = max(maxCooldown, rem)
+			} else {
+				source = ""
 			}
 			rlCount := d.RateLimitedTotal
 			if rlCount == 0 && d.RateLimited > 0 {
 				rlCount = d.RateLimited
 			}
 			today[key] = map[string]any{
-				"requests":           d.Requests,
-				"success":            d.Success,
-				"rate_limited":       rlCount,
-				"errors":             d.Errors,
-				"prompt_tokens":      d.PromptTokens,
-				"completion_tokens":  d.CompletionTokens,
-				"reasoning_tokens":   d.ReasoningTokens,
-				"cached_tokens":      d.CachedTokens,
-				"total_tokens":       d.TotalTokens,
-				"configured_quota":   quota,
-				"quota_used_percent": quotaPct,
-				"cooldown_remaining": rem,
-				"cooldown_until":     d.CooldownUntil,
-				"drip_mode":          d.DripMode,
-				"is_available":       accountReady && siblingRem == 0,
+				"requests":             d.Requests,
+				"success":              d.Success,
+				"rate_limited":         rlCount,
+				"errors":               d.Errors,
+				"prompt_tokens":        d.PromptTokens,
+				"completion_tokens":    d.CompletionTokens,
+				"reasoning_tokens":     d.ReasoningTokens,
+				"cached_tokens":        d.CachedTokens,
+				"total_tokens":         d.TotalTokens,
+				"configured_quota":     quota,
+				"quota_used_percent":   quotaPct,
+				"cooldown_remaining":   rem,
+				"cooldown_until":       effectiveUntil,
+				"shared_cooldown_from": source,
+				"drip_mode":            d.DripMode,
+				"is_available":         accountReady && rem == 0,
 			}
 			modelRequests[key] = d.Requests
 			if rlCount > 0 {

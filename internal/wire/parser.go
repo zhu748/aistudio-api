@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -401,34 +402,33 @@ func ParseUsageMetadata(raw any, previous map[string]any) map[string]any {
 	total, totalOK := coerceInt(GetAt(list, UsageTotalTokens))
 	cached, cachedOK := coerceInt(GetAt(list, UsageCachedTokens))
 	reasoning, reasoningOK := coerceInt(GetAt(list, UsageReasoningTokens))
-	completion := 0
-	completionOK := false
-	if visibleOK && reasoningOK {
-		completion = visible + reasoning
-		completionOK = true
-	} else if visibleOK {
-		completion = visible
-		completionOK = true
-	} else if reasoningOK {
-		completion = reasoning
-		completionOK = true
-	}
-	if !promptOK && !completionOK && !totalOK && !cachedOK {
+	if !promptOK && !visibleOK && !reasoningOK && !totalOK && !cachedOK {
 		return map[string]any{}
 	}
-	if !promptOK && previous != nil {
-		if pp, ok := previous["prompt_tokens"].(int); ok && pp >= 0 {
-			prompt = pp
-			promptOK = true
-			if !cachedOK {
-				if pc, ok := previous["cached_tokens"].(int); ok {
-					cached = pc
-					cachedOK = true
-				}
-			}
-		}
+	// Meters can arrive in separate chunks. Preserve omitted counters, but
+	// never replace an explicit zero with a value from an earlier snapshot.
+	if !promptOK {
+		prompt, promptOK = previous["prompt_tokens"].(int)
 	}
-	if !totalOK && promptOK && completionOK {
+	if !cachedOK {
+		cached, cachedOK = previous["cached_tokens"].(int)
+	}
+	previousDetails, _ := previous["completion_tokens_details"].(map[string]any)
+	if _, ok := previous["completion_tokens"]; !ok {
+		previousDetails = nil
+	}
+	if !visibleOK {
+		visible, visibleOK = previousDetails["visible_tokens"].(int)
+	}
+	if !reasoningOK {
+		reasoning, reasoningOK = previousDetails["reasoning_tokens"].(int)
+	}
+	if visible > math.MaxInt-reasoning {
+		return map[string]any{}
+	}
+	completion := visible + reasoning
+	completionOK := visibleOK || reasoningOK
+	if !totalOK && promptOK && completionOK && prompt <= math.MaxInt-completion {
 		total = prompt + completion
 		totalOK = true
 	}
@@ -445,8 +445,10 @@ func ParseUsageMetadata(raw any, previous map[string]any) map[string]any {
 	if cachedOK {
 		out["cached_tokens"] = cached
 	}
-	if len(list) > UsagePromptDetails {
-		out["prompt_tokens_details"] = list[UsagePromptDetails]
+	if details := GetAt(list, UsagePromptDetails); details != nil {
+		out["prompt_tokens_details"] = details
+	} else if details := previous["prompt_tokens_details"]; details != nil {
+		out["prompt_tokens_details"] = details
 	}
 	details := map[string]any{"reasoning_tokens": 0, "visible_tokens": 0}
 	if reasoningOK {
@@ -468,54 +470,37 @@ func ParseChunkUsage(chunk any, previous map[string]any) map[string]any {
 	return ParseUsageMetadata(GetAt(list, ChunkUsage), previous)
 }
 
+// Usage counters must be nonnegative and representable on this platform.
 func coerceInt(v any) (int, bool) {
+	var value int
 	switch n := v.(type) {
-	case bool:
-		return 0, false
 	case int:
-		return n, true
+		value = n
 	case int64:
-		return int(n), true
+		if n > math.MaxInt || n < 0 {
+			return 0, false
+		}
+		value = int(n)
 	case float64:
-		if n == math.Trunc(n) {
-			return int(n), true
+		if n < 0 || n != math.Trunc(n) || n >= float64(uint64(math.MaxInt)+1) {
+			return 0, false
 		}
+		value = int(n)
 	case json.Number:
-		if i, err := n.Int64(); err == nil {
-			return int(i), true
-		}
+		return coerceInt(string(n))
 	case string:
-		s := strings.TrimSpace(n)
-		if s == "" {
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
 			return 0, false
 		}
-		neg := false
-		if s[0] == '+' || s[0] == '-' {
-			neg = s[0] == '-'
-			s = s[1:]
-		}
-		if s == "" || !allDigits(s) {
-			return 0, false
-		}
-		var val int64
-		for _, c := range s {
-			val = val*10 + int64(c-'0')
-		}
-		if neg {
-			val = -val
-		}
-		return int(val), true
+		value = i
+	default:
+		return 0, false
 	}
-	return 0, false
-}
-
-func allDigits(s string) bool {
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return false
-		}
+	if value < 0 {
+		return 0, false
 	}
-	return true
+	return value, true
 }
 
 func isString(v any) bool {

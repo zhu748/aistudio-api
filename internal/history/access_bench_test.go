@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -42,6 +43,25 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 			if err != nil || result["totals"].(map[string]any)["requests"] != count {
 				b.Fatalf("unexpected metrics result: %v", err)
 			}
+		}
+	})
+	// Simulate eight dashboard readers after each history revision.
+	b.Run("dashboard_burst", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			store.mu.Lock()
+			store.metricsRev++
+			store.mu.Unlock()
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					result, err := store.DashboardMetricsContext(b.Context(), now-count, now, 24, "", "")
+					if err != nil || result["totals"].(map[string]any)["requests"] != count {
+						b.Errorf("unexpected metrics result: %v", err)
+					}
+				})
+			}
+			wg.Wait()
 		}
 	})
 	b.Run("filtered_page", func(b *testing.B) {
