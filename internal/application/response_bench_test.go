@@ -29,3 +29,43 @@ func BenchmarkUnaryCompatMultipart(b *testing.B) {
 		}
 	})
 }
+
+// Measure only response assembly, without JSON encoding or network I/O.
+func BenchmarkInlineImageOutput(b *testing.B) {
+	data := strings.Repeat("QUJD", 1<<18)
+	image := map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": data}}
+	text := map[string]any{"text": "caption"}
+	for _, tc := range []struct {
+		name  string
+		parts []any
+	}{
+		{"text", []any{text}},
+		{"image", []any{image}},
+		{"caption", []any{text, image}},
+		{"four", []any{text, image, image, image, image}},
+	} {
+		frame := map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": tc.parts}}}}
+		b.Run(tc.name+"/ResponsesJSON", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ResponsesResponse(frame, "model")
+			}
+		})
+		b.Run(tc.name+"/ChatJSON", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				OpenAIResponse(frame, "model")
+			}
+		})
+		b.Run(tc.name+"/ResponsesSSE", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				frames := make(chan map[string]any, 1)
+				frames <- frame
+				close(frames)
+				for range ResponsesStream(frames, "model") {
+				}
+			}
+		})
+	}
+}

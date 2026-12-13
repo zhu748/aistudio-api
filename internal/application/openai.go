@@ -522,12 +522,23 @@ func openAIContentParts(ctx context.Context, content any, proxy string) ([]map[s
 	return out, nil
 }
 
-func inlineDataMarkdown(pm map[string]any) string {
-	mimeType, data := inlineImageData(pm)
-	if data == "" {
-		return ""
+// Keep the data URL in pieces so it can be copied straight into the final
+// message. Start on a new line: a trailing backslash would escape the '!'.
+func imageMarkdownChunks(previous, mimeType, data string) []string {
+	const start = "![image](data:"
+	prefix := start
+	if previous != "" && !strings.HasSuffix(previous, "\n") {
+		prefix = "\n" + start
 	}
-	return "![image](data:" + mimeType + ";base64," + data + ")"
+	return []string{prefix, mimeType, ";base64,", data, ")"}
+}
+
+func appendImageMarkdown(parts []string, mimeType, data string) []string {
+	var last string
+	if len(parts) != 0 {
+		last = parts[len(parts)-1]
+	}
+	return append(parts, imageMarkdownChunks(last, mimeType, data)...)
 }
 
 func inlineImageData(pm map[string]any) (mimeType, data string) {
@@ -1019,12 +1030,9 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 				}
 			}
 			if !stops.Matched() {
-				if md := inlineDataMarkdown(pm); md != "" {
+				if mimeType, data := inlineImageData(pm); data != "" {
 					flushContent()
-					if n := len(contentParts); n > 0 && !strings.HasSuffix(contentParts[n-1], "\n") {
-						contentParts = append(contentParts, "\n")
-					}
-					contentParts = append(contentParts, md)
+					contentParts = appendImageMarkdown(contentParts, mimeType, data)
 				}
 			}
 			if code := codeText(pm); code != "" && !stops.Matched() {
@@ -1327,10 +1335,10 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 						}
 					}
 					if !stopBuf.Matched() {
-						if md := inlineDataMarkdown(pm); md != "" {
-							// Match unary visible content. Send the separator on
-							// its own so we don't copy the entire image data URL.
-							if !emitContent(stopBuf.Flush()) || (needsMediaBreak && !emitContent("\n")) || !emitContent(md) {
+						if mimeType, data := inlineImageData(pm); data != "" {
+							// Keep Chat's separate separator delta.
+							if !emitContent(stopBuf.Flush()) || (needsMediaBreak && !emitContent("\n")) ||
+								!emitContent(strings.Join(imageMarkdownChunks("", mimeType, data), "")) {
 								return
 							}
 						}

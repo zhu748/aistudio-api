@@ -779,9 +779,9 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 				flushReasoning("completed")
 				messageTexts = append(messageTexts, s)
 			}
-			if md := inlineDataMarkdown(pm); md != "" {
+			if mimeType, data := inlineImageData(pm); data != "" {
 				flushReasoning("completed")
-				messageTexts = append(messageTexts, md)
+				messageTexts = appendImageMarkdown(messageTexts, mimeType, data)
 			}
 			if code := codeText(pm); code != "" {
 				flushReasoning("completed")
@@ -996,11 +996,17 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			}
 			return true
 		}
-		appendMessageText := func(textOut string) bool {
-			if textOut == "" {
+		appendMessageText := func(chunks ...string) bool {
+			// Admit the complete delta before allocating the image or emitting
+			// its separator, so a rejected image leaves no stray newline.
+			size := 0
+			for _, chunk := range chunks {
+				size += len(chunk)
+			}
+			if size == 0 {
 				return true
 			}
-			if !reserveOutput(len(textOut)) || !closeReasoning("completed") {
+			if !reserveOutput(size) || !closeReasoning("completed") {
 				return false
 			}
 			if !msgOpen {
@@ -1021,7 +1027,17 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 					return false
 				}
 			}
-			msgText.WriteString(textOut)
+			textOut := chunks[0]
+			if len(chunks) == 1 {
+				msgText.WriteString(textOut)
+			} else {
+				start := msgText.Len()
+				msgText.Grow(size)
+				for _, chunk := range chunks {
+					msgText.WriteString(chunk)
+				}
+				textOut = msgText.String()[start:]
+			}
 			return emit("response.output_text.delta", map[string]any{
 				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0,
 				"delta": textOut, "logprobs": []any{},
@@ -1103,7 +1119,8 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 					if s, ok := pm["text"].(string); ok && s != "" && !appendMessageText(s) {
 						return
 					}
-					if md := inlineDataMarkdown(pm); md != "" && !appendMessageText(md) {
+					if mimeType, data := inlineImageData(pm); data != "" &&
+						!appendMessageText(imageMarkdownChunks(msgText.String(), mimeType, data)...) {
 						return
 					}
 					if code := codeText(pm); code != "" && !appendMessageText(code) {
