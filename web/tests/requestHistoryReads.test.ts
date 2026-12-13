@@ -589,3 +589,80 @@ test('normalizing a repeated link still retries exactly once and shares the outs
   expect(ui.state.error.value).toBe('')
   expect(ui.state.visibleActive.value).toEqual([current])
 })
+
+function pagingFocus(ui: ReturnType<typeof setup>) {
+  const events: string[] = []
+  let controlsFocused = false
+  ui.state.pageControls.value = {
+    focus() { controlsFocused = true },
+    matches: (selector: string) => selector === ':focus' && controlsFocused,
+  }
+  ui.state.historySection.value = {
+    focus() { controlsFocused = false; events.push('focus') },
+    scrollIntoView({ block }: ScrollIntoViewOptions) { events.push(String(block)) },
+  }
+  return { events, blur() { controlsFocused = false } }
+}
+
+test('only a successful manual turn with focus still in the pager moves to the first row', async () => {
+  const ui = setup()
+  const focus = pagingFocus(ui)
+  ui.history[0].reply(page(1, 125))
+  await flush()
+  await ui.state.turnPage(1)
+  ui.history[1].fail(new Error('unavailable'))
+  await flush()
+  expect(focus.events).toEqual([])
+
+  // Retrying the same URL does not navigate. The active GET is still pending.
+  const retry = ui.state.turnPage(1)
+  ui.history[2].reply(page(2, 125))
+  await flush()
+  expect(focus.events).toEqual(['focus', 'start'])
+  ui.active[0].reply(empty)
+  await retry
+
+  await ui.state.turnPage(1)
+  focus.blur()
+  ui.history[3].reply(page(3, 125))
+  await flush()
+  expect(ui.state.displayed.value.page).toBe(3)
+  expect(focus.events).toHaveLength(2)
+})
+
+test('a turn corrected by retention moves only when the final displayed page changes', async () => {
+  const ui = setup({ page: '3' })
+  const focus = pagingFocus(ui)
+  ui.history[0].reply(page(3, 220))
+  await flush()
+  await ui.state.turnPage(1)
+  ui.history[1].reply(page(4, 100))
+  await flush()
+  expect(ui.queries().page).toBe('2')
+  expect(focus.events).toEqual([])
+  ui.history[2].reply(page(2, 100))
+  await flush()
+  expect(focus.events).toEqual(['focus', 'start'])
+  ui.active[0].reply(empty)
+})
+
+test('detail tabs preserve filters and page without reloading or following an unrelated request', async () => {
+  const list = { page: '2', model: 'saved' }
+  const ui = setup({ ...list, tab: 'logs' })
+  ui.state.showDetail({ request_id: 'first' })
+  await nextTick()
+  expect(ui.queries()).toEqual({ ...list, request_id: 'first' })
+  ui.state.selectedTab.value = 'logs'
+  await nextTick()
+  expect(ui.queries()).toEqual({ ...list, request_id: 'first', tab: 'logs' })
+  ui.state.selectedTab.value = 'overview'
+  await nextTick()
+  expect(ui.queries()).toEqual({ ...list, request_id: 'first' })
+  ui.state.selectedTab.value = 'timeline'
+  await nextTick()
+  ui.state.closeDetail()
+  await nextTick()
+  expect(ui.queries()).toEqual(list)
+  expect(ui.history).toHaveLength(1)
+  expect(ui.active).toHaveLength(1)
+})

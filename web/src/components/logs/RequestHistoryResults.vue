@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nextTick, onScopeDispose, ref, useId } from 'vue'
 import { ChevronRight, ListChecks } from 'lucide-vue-next'
 import type { RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import Button from '@/components/ui/Button.vue'
@@ -12,6 +13,18 @@ defineProps<{
 }>()
 
 const emit = defineEmits<{ show: [row: RequestHistoryRow] }>()
+
+// Match Tailwind xl without mounting a second, hidden set of rows and actions.
+const wide = window.matchMedia('(min-width: 80rem)')
+const desktop = ref(wide.matches)
+const rowPrefix = `${useId()}-request-`
+function changeLayout() {
+  const id = document.activeElement?.id
+  desktop.value = wide.matches
+  if (id?.startsWith(rowPrefix)) void nextTick(() => document.getElementById(id)?.focus())
+}
+wide.addEventListener('change', changeLayout)
+onScopeDispose(() => wide.removeEventListener('change', changeLayout))
 
 function shortId(id: string) {
   return id.length > 16 ? `${id.slice(0, 16)}…` : id
@@ -36,8 +49,8 @@ function shortId(id: string) {
     </p>
   </div>
   <div
-    v-if="rows.length"
-    class="relative hidden overflow-x-auto xl:block"
+    v-if="rows.length && desktop"
+    class="relative overflow-x-auto"
     tabindex="0"
     role="region"
     aria-label="历史请求列表"
@@ -141,6 +154,7 @@ function shortId(id: string) {
           </td>
           <td class="p-4">
             <Button
+              :id="rowPrefix + row.request_id"
               size="xs"
               :aria-label="`查看请求 ${row.request_id}`"
               @click="emit('show', row)"
@@ -156,11 +170,12 @@ function shortId(id: string) {
     </table>
   </div>
   <div
-    v-if="rows.length"
-    class="divide-y divide-slate-100 border-t border-slate-100 xl:hidden"
+    v-else-if="rows.length"
+    class="divide-y divide-slate-100 border-t border-slate-100"
   >
     <button
       v-for="row in rows"
+      :id="rowPrefix + row.request_id"
       :key="row.request_id"
       type="button"
       class="w-full cursor-pointer space-y-2.5 p-4 text-left hover:bg-brand-50/55"

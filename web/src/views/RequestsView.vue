@@ -117,7 +117,15 @@ if (previous) {
 const rows = computed(() => displayed.value?.items ?? [])
 const total = computed(() => displayed.value?.total ?? 0)
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
-const selectedTab = computed(() => (typeof route.query.tab === 'string' ? route.query.tab : ''))
+const selectedTab = computed({
+  get: () => typeof route.query.tab === 'string' ? route.query.tab : '',
+  set: (tab: string) => {
+    const query = { ...route.query }
+    if (tab === 'overview') delete query.tab
+    else query.tab = tab
+    void router.replace({ query })
+  },
+})
 const historyReads = useReadOwner()
 const optionReads = useReadOwner()
 const activeReads = useReadOwner()
@@ -174,6 +182,29 @@ async function load(feedback?: AbortSignal): Promise<boolean> {
   const [historyOk, activeOk] = await Promise.all([readHistory(feedback), readActive()])
   return historyOk && activeOk
 }
+
+const historySection = ref<HTMLElement>()
+const pageControls = ref<HTMLElement>()
+let turningFrom: number | undefined
+function turnPage(delta: -1 | 1) {
+  if (target(delta) === null) return
+  turningFrom = displayed.value?.page
+  // The clicked button becomes disabled during the read. Keep a stable focus
+  // owner so slow responses never move someone back from a filter or dialog.
+  pageControls.value?.focus({ preventScroll: true })
+  return turn(delta)
+}
+
+// A correction can take more than one GET. Wait for the actual page and DOM.
+watch(loading, busy => {
+  if (busy || turningFrom === undefined) return
+  const changed = displayed.value && displayed.value.page !== turningFrom
+  turningFrom = undefined
+  if (changed && !selectedId.value && pageControls.value?.matches(':focus')) {
+    historySection.value?.focus({ preventScroll: true })
+    historySection.value?.scrollIntoView({ block: 'start' })
+  }
+}, { flush: 'post' })
 
 async function readHistory(feedback?: AbortSignal) {
   const signal = historyReads.begin()
@@ -252,7 +283,10 @@ async function submit(query: Record<string, string>) {
   if (submitted.value.scope === scope && rawPage.value === page) await load()
 }
 function showDetail(row: Pick<RequestHistoryRow, 'request_id'>) {
-  void router.replace({ query: { ...route.query, request_id: row.request_id } })
+  const query = { ...route.query }
+  query.request_id = row.request_id
+  delete query.tab
+  void router.replace({ query })
 }
 function closeDetail() {
   const query = { ...route.query }
@@ -409,8 +443,8 @@ usePageRefresh(refresh)
             >{{ total.toLocaleString() }} 条{{ !sameFilters ? '（上次筛选）' : '' }}</span>
           </h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
-            每次调用保留一条最终记录 · {{ options?.history_days || 14 }} 天保留期<span v-if="updatedAt">
-              · {{ showingSnapshot ? '上次读取' : '更新于' }} {{ updatedAt }}</span>
+            每次调用一条最终记录 · 保留 {{ options?.history_days || 14 }} 天<span v-if="updatedAt">
+              · {{ showingSnapshot ? '上次读取' : '本次读取' }} {{ updatedAt }}</span>
           </p>
         </div>
         <div
@@ -687,30 +721,40 @@ usePageRefresh(refresh)
       </button>
     </section>
     <section
+      ref="historySection"
       class="surface-card overflow-hidden rounded-2xl"
+      tabindex="-1"
       aria-labelledby="finished-requests-title"
     >
       <RequestHistoryResults
         :rows="rows"
-        :loading="loading"
+        :loading="loading && (!rows.length || showingSnapshot)"
         :same-filters="sameFilters"
         :showing-snapshot="showingSnapshot"
         @show="showDetail"
       />
       <div
+        ref="pageControls"
+        tabindex="-1"
+        role="group"
+        aria-label="请求记录翻页"
         class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/60 p-4 text-xs text-slate-600"
       >
         <span v-if="displayed">第 {{ displayed.page }} / {{ pages }} 页 · 每页 {{ requestListPageSize }} 条<span v-if="!sameFilters">（上次筛选结果）</span></span>
         <span v-else>每页 {{ requestListPageSize }} 条</span>
+        <span
+          v-if="error && !loading && sameFilters && displayed?.page !== submitted.page"
+          class="text-rose-700"
+        >翻页失败，仍显示原页。请重试。</span>
         <div class="flex gap-2">
           <Button
             :disabled="loading || target(-1) === null"
-            @click="turn(-1)"
+            @click="turnPage(-1)"
           >
             上一页
           </Button><Button
             :disabled="loading || target(1) === null"
-            @click="turn(1)"
+            @click="turnPage(1)"
           >
             下一页
           </Button>
@@ -718,8 +762,8 @@ usePageRefresh(refresh)
       </div>
     </section>
     <RequestDetail
+      v-model:tab="selectedTab"
       :request-id="selectedId"
-      :initial-tab="selectedTab"
       :key-names="options?.key_names"
       @close="closeDetail"
     />

@@ -25,14 +25,13 @@ import { useSystemStore } from '@/stores/system.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
-const props = defineProps<{ requestId: string; initialTab?: string; keyNames?: Record<string, string> }>()
+const props = defineProps<{ requestId: string; keyNames?: Record<string, string> }>()
 const emit = defineEmits<{ close: [] }>()
 const { copy } = useClipboard()
 const { record, loading, error, load, resetAndLoad } = useRequestDetailRecord(
   () => props.requestId,
   operationsApi.detail,
 )
-const tab = ref('overview')
 const systemStore = useSystemStore()
 const requireFreshRecord = ref(false)
 watch(() => props.requestId, () => { requireFreshRecord.value = false }, { flush: 'sync' })
@@ -42,10 +41,26 @@ watch(() => systemStore.historyGeneration, () => {
   requireFreshRecord.value = true
   resetAndLoad()
 }, { flush: 'sync' })
+const tabs = [
+  { id: 'overview', label: '调用概览' },
+  { id: 'signature', label: '思维签名' },
+  { id: 'timeline', label: '执行过程' },
+  { id: 'payload', label: '请求与响应' },
+  { id: 'logs', label: '关联日志' },
+]
+const validTabIds = new Set(tabs.map(item => item.id))
+const tab = defineModel<string>('tab', {
+  required: true,
+  get: value => validTabIds.has(value) ? value : 'overview',
+})
 const tabRequestId = computed(() => requireFreshRecord.value && !record.value ? '' : props.requestId)
 const {
   displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
 } = useRequestDetailLogs(() => tabRequestId.value, () => tab.value === 'logs', operationsApi.logs)
+const logRegion = ref<HTMLElement>()
+watch(() => logPage.value.page, () => {
+  if (logRegion.value) logRegion.value.scrollTop = 0
+}, { flush: 'post' })
 const payloadError = ref('')
 const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
 const clientRequest = computed(() => payload.value?.payload?.client_request)
@@ -53,9 +68,10 @@ const upstream = shallowRef<Awaited<ReturnType<typeof operationsApi.upstream>> |
 const upstreamError = ref('')
 const upstreamDownloading = ref(false)
 const clientDownloading = ref(false)
-const detailUrl = computed(
-  () => `${window.location.origin}/requests?request_id=${encodeURIComponent(props.requestId)}`,
-)
+const detailUrl = computed(() => {
+  const url = `${window.location.origin}/requests?request_id=${encodeURIComponent(props.requestId)}`
+  return tab.value === 'overview' ? url : `${url}&tab=${tab.value}`
+})
 const thinkingRequested = computed(() => {
   const parameters = record.value?.request_parameters
   if (!parameters) return '未记录（旧请求）'
@@ -76,14 +92,6 @@ const effectiveThinking = computed(() => {
     (parameters.thinking_mode != null ? `思考模式 ${parameters.thinking_mode}` : '未注入思考配置')
   )
 })
-const tabs = [
-  { id: 'overview', label: '调用概览' },
-  { id: 'signature', label: '思维签名' },
-  { id: 'timeline', label: '执行过程' },
-  { id: 'payload', label: '请求与响应' },
-  { id: 'logs', label: '关联日志' },
-]
-const validTabIds = new Set(tabs.map((item) => item.id))
 const sigTrace = computed(() => record.value?.thought_signature ?? null)
 const signatureRejected = computed(() =>
   /corrupted thought signature/i.test(record.value?.error ?? ''),
@@ -151,18 +159,6 @@ async function refresh() {
   await Promise.all([load(), loadCurrentTab()])
 }
 
-watch(
-  () => [props.requestId, props.initialTab] as const,
-  ([reqId, initTab], prev) => {
-    const prevId = prev?.[0]
-    if (reqId !== prevId) {
-      tab.value = initTab && validTabIds.has(initTab) ? initTab : 'overview'
-    } else if (initTab && validTabIds.has(initTab)) {
-      tab.value = initTab
-    }
-  },
-  { immediate: true },
-)
 // 同一轮更新中离开日志又切回，也需要接替已经作废的读取。
 watch(() => [tabRequestId.value, tab.value], loadCurrentTab, { immediate: true })
 usePolling(
@@ -765,6 +761,7 @@ async function downloadClientCapture() {
         </p>
         <ArchiveNotice :page="logPage" />
         <div
+          ref="logRegion"
           class="max-h-96 overflow-auto rounded-xl bg-[#11182a] px-4 py-2 font-mono text-xs whitespace-pre-wrap text-slate-200"
           tabindex="0"
           role="region"

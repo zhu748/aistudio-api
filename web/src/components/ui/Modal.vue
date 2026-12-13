@@ -60,7 +60,11 @@ onMounted(() => {
 function releaseModal() {
   const wasTop = isTopModal(titleId)
   setModalScroll(titleId, false)
-  if (wasTop && previousFocus?.isConnected) previousFocus.focus()
+  if (wasTop && previousFocus) {
+    // Responsive views may have replaced the opener with its other layout.
+    if (previousFocus.isConnected) previousFocus.focus()
+    else if (previousFocus.id) document.getElementById(previousFocus.id)?.focus()
+  }
   previousFocus = null
 }
 

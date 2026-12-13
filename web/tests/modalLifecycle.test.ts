@@ -241,3 +241,16 @@ test('a nested confirmation stacks above its opener even if it mounted first', a
   expect(toRaw(doc.activeElement)?.parent === confirmation).toBe(true)
   expect(layer(confirmation!)).toBeGreaterThan(layer(session!))
 })
+
+test('closing a dialog restores the same action if a layout change replaced its element', async () => {
+  const { outer, inner, opener, document } = mountModals()
+  Object.assign(opener, { id: 'request-row-action' })
+  Object.assign(document, { getElementById: (id: string) => id === 'request-row-action' ? inner.first : null })
+  opener.focus()
+  outer.props.modelValue = true
+  await nextTick(); await nextTick()
+  opener.isConnected = false
+  outer.props.modelValue = false
+  await nextTick()
+  expect(document.activeElement).toBe(inner.first)
+})

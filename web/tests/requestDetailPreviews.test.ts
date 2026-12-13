@@ -3,6 +3,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { operationsApi } from '../src/api/operations.ts'
 import { useSystemStore } from '../src/stores/system.ts'
 
 plugin({ name: 'request-detail-preview-test', setup(build) {
@@ -68,7 +69,7 @@ afterEach(async () => {
 
 const finished = { result: 'success', status_code: 200, delivery_state: '' }
 function fixture(record = finished, stageHistory = false) {
-  const props = reactive({ requestId: 'A +/汉字', initialTab: 'payload' })
+  const props = reactive({ requestId: 'A +/汉字', tab: 'payload' })
   const calls: { url: URL; signal?: AbortSignal; reply: (note?: string, status?: number) => void }[] = []
   const history: { method: string; signal?: AbortSignal; reply: (response: Response) => void }[] = []
   const response = (fields = record) => Response.json({
@@ -93,7 +94,9 @@ function fixture(record = finished, stageHistory = false) {
     }))
   })
   const root = new Node('root')
-  const app = renderer.createApp({ setup: () => () => h(Detail, props) })
+  const app = renderer.createApp({ setup: () => () => h(Detail, {
+    ...props, 'onUpdate:tab': (value: string) => { props.tab = value },
+  }) })
   const pinia = createPinia()
   app.use(pinia)
   app.component('RouterLink', { render: () => null })
@@ -308,4 +311,33 @@ test('failed clear preserves the snapshot; successful clear rereads a surviving 
   await flush()
   expect(ui.root.label).toContain('刷新后的在途预览')
   expect(ui.calls).toHaveLength(6)
+})
+
+test('tab clicks update the controlled selection; only a new log page resets its scroll', async () => {
+  const logs = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
+    items: [], page_size: 100, total: 212, page: Number(params.get('page')),
+  }))
+  const ui = fixture()
+  await flush()
+  await ui.click('关联日志')
+  await flush()
+  expect(ui.props.tab).toBe('logs')
+  expect(logs).toHaveBeenCalledTimes(1)
+  const region = ui.root.descendants.find(n => n.props['aria-label'] === '关联日志内容')!
+  const scroller = Object.assign(region, { scrollTop: 500 })
+  await ui.click('刷新')
+  await flush()
+  expect(scroller.scrollTop).toBe(500)
+  logs.mockRejectedValueOnce(new Error('retry'))
+  await ui.click('下一页')
+  await flush()
+  expect(ui.root.label).toContain('retry')
+  expect(scroller.scrollTop).toBe(500)
+  await ui.click('下一页')
+  await flush()
+  expect(ui.root.label).toContain('第 2 / 3 页')
+  expect(scroller.scrollTop).toBe(0)
+  ui.props.tab = 'invalid'
+  await nextTick()
+  expect(ui.root.label).toContain('客户端模型 → 实际模型')
 })

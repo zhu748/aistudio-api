@@ -18,7 +18,7 @@ const emit = defineEmits<{
 }>()
 
 const menuButton = ref<HTMLButtonElement | null>(null)
-defineExpose({ focusMenu: () => menuButton.value?.focus() })
+defineExpose({ focusMenu: () => menuButton.value?.focus({ preventScroll: true }) })
 
 const authStore = useAuthStore()
 const accountsStore = useAccountsStore()
