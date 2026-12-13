@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +13,8 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+
+	"aistudioapi/internal/nativeupdate"
 )
 
 const asset = "aistudio-api-linux-" + runtime.GOARCH
@@ -22,7 +23,8 @@ const maxBinary = 96 << 20
 var tagFormat = regexp.MustCompile(`^build-[1-9][0-9]{0,11}$`)
 
 var digestFormat = regexp.MustCompile(`^[a-f0-9]{64}$`)
-var errRelease = errors.New("invalid signed native release")
+
+const errRelease = nativeupdate.Verification
 
 type manifest struct {
 	RunID      int64  `json:"run_id"`
@@ -129,8 +131,10 @@ func (l *launcher) stage(r release, copyBinary func(io.Writer) error) error {
 	if err = copyBinary(f); err == nil {
 		err = f.Sync()
 	}
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		return errRelease
+	if closeErr := f.Close(); err != nil {
+		return err
+	} else if closeErr != nil {
+		return nativeupdate.Storage
 	}
 	if _, err = l.local(tmp); err != nil {
 		return err

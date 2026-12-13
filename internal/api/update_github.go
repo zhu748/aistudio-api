@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"aistudioapi/internal/nativeupdate"
 )
 
 const (
@@ -31,7 +33,7 @@ func readUpdateJSON(body io.Reader, out any) bool {
 	return err == nil && len(raw) <= maxBytes && json.Unmarshal(raw, out) == nil
 }
 
-// Do not use the gateway transport: no account headers, configured proxy,
+// Do not use the gateway transport: no account headers, model proxy,
 // upstream dumps, redirect following or arbitrary destinations.
 func (m *updateManager) github(ctx context.Context, path string, out any, cache *metadataCache) (int, string) {
 	if time.Now().Before(m.githubRetry) {
@@ -52,13 +54,13 @@ func (m *updateManager) github(ctx context.Context, path string, out any, cache 
 	}
 	res, err := m.client.Do(req)
 	if err != nil {
-		return 0, githubUnavailable
+		return 0, "GitHub API: " + nativeupdate.ConnectionError(err).Error()
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case 200:
 		if !readUpdateJSON(res.Body, out) {
-			return 0, githubUnavailable
+			return 0, "GitHub API: " + nativeupdate.Metadata.Error()
 		}
 		if cache != nil {
 			*cache = metadataCache{etag: res.Header.Get("ETag")}
@@ -101,7 +103,7 @@ func (m *updateManager) mainHead(ctx context.Context) (string, string) {
 	if code == 200 {
 		if b.Name != "main" || !fullSHA.MatchString(b.Commit.SHA) {
 			m.branch = metadataCache{}
-			return "", githubUnavailable
+			return "", "GitHub API: " + nativeupdate.Metadata.Error()
 		}
 		m.branch.value = b.Commit.SHA
 	}

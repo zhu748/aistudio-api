@@ -8,7 +8,7 @@
 
 ## Linux 原生程序：跟随 main（可选）
 
-[独立安装说明](NATIVE_UPDATE.md)：仅已配置专用启动器和固定版本 GitHub CLI 的 Linux amd64 / arm64 主机支持。最新 main 推送通过对应流水线和来源核验后可确认更新，无需自行签名、配置发布公钥或发布 Release。短暂重启，失败恢复旧版，健康及提交通过后清理旧程序，保留运行数据。普通自编译程序和 Windows 不会被覆盖。
+[独立安装说明](NATIVE_UPDATE.md)：仅已配置专用启动器和固定版本 GitHub CLI 的 Linux amd64 / arm64 主机支持。默认直连；需要经批准的出站代理时，初装和运行服务均须设置 `AISTUDIO_NATIVE_HTTPS_PROXY`。最新 main 推送通过对应流水线和来源核验后可确认更新，无需自行签名、配置发布公钥或发布 Release。短暂重启，失败恢复旧版，健康及提交通过后清理旧程序，保留运行数据。普通自编译程序和 Windows 不会被覆盖。
 
 ## Render Git 部署（可选）
 

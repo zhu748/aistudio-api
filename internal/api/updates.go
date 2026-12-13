@@ -114,11 +114,15 @@ type updateManager struct {
 	renderKey, serviceID, hostname string
 }
 
-func newUpdateManager(dir, secrets string) *updateManager {
+func newUpdateManager(dir, secrets string, managedNative bool) *updateManager {
+	tr := &http.Transport{MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 30 * time.Second}
+	if managedNative {
+		nativeupdate.ConfigureNetwork(tr, false)
+	}
 	m := &updateManager{
 		client: http.Client{
 			Timeout:       6 * time.Second,
-			Transport:     &http.Transport{MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 30 * time.Second},
+			Transport:     tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		info: updateInfo{installedBuild: currentBuild(), Revision: randomHex(16)},
@@ -172,7 +176,7 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 	s.updateOnce.Do(func() {
 		if s.updates == nil {
-			s.updates = newUpdateManager(s.Settings.DataDir, "/etc/secrets")
+			s.updates = newUpdateManager(s.Settings.DataDir, "/etc/secrets", s.native != nil)
 		}
 	})
 	m := s.updates

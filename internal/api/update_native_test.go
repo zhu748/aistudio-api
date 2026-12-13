@@ -3,7 +3,10 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,6 +92,32 @@ func TestNativeProbation(t *testing.T) {
 		t.Fatal(err)
 	}
 	get("/api/updates", 200)
+}
+
+func TestNativeNetworkDiagnostics(t *testing.T) {
+	f, _ := nativeFixture(t)
+	var calls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" || r.RequestURI != "api.github.com:443" || r.Header.Get("Authorization") != "" || r.Header.Get("Proxy-Authorization") != "" {
+			t.Error("unexpected proxy request")
+		}
+		calls.Add(1)
+		http.Error(w, "private-failure", 407)
+	}))
+	defer proxy.Close()
+	t.Setenv(nativeupdate.ProxyEnv, proxy.URL)
+	dir, secrets := t.TempDir(), t.TempDir()
+	if newUpdateManager(dir, secrets, false).client.Transport.(*http.Transport).Proxy != nil {
+		t.Fatal("unmanaged client inherited the native proxy")
+	}
+	m := newUpdateManager(dir, secrets, true)
+	m.info.installedBuild = f.server.updates.info.installedBuild
+	m.token.value = testGH
+	f.server.updates = m
+	result := f.do("/check", "{}", 200)
+	if calls.Load() != 1 || !strings.Contains(result, nativeupdate.ProxyDenied.Error()) || strings.Contains(result, "private-failure") || strings.Contains(result, proxy.URL) || strings.Contains(result, testGH) {
+		t.Fatal("unsafe or missing diagnostic")
+	}
 }
 
 func TestNativeUpdateWithoutBranchMetadata(t *testing.T) {

@@ -4,6 +4,19 @@
 
 能显示 Go 提交不等于能安全覆盖程序。普通 `go build`、`go run`、本地修改、缺少 Git 构建记录、Windows EXE、macOS 和容器都不会被自动接管。Windows 需要独立的进程锁定与替换方案。此通道只支持单实例 Linux amd64 / arm64，非 root 专用账号，支持目录锁、原子重命名和 fsync 的本地文件系统。**没有后台自动更新，没有零停机承诺。**
 
+## 网络与代理（可选）
+
+默认直连。若所在网络要求使用经管理员批准的出站代理，在 `launcher install` 前设置以下环境变量，并在运行 `launcher start` 的服务管理器中配置相同的值。示例仅适用于本机已有该代理的情况：
+
+```sh
+export AISTUDIO_NATIVE_HTTPS_PROXY=http://127.0.0.1:3128
+```
+
+- 只接受 `http://主机:端口` 或 `https://主机:端口`，代理须支持 HTTPS CONNECT，不含账号、密码、路径、查询或片段。更新不读取全局 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 或模型代理。配置无效、代理拒绝或连接失败时，停止本次更新，不改走直连。既有安装仍能离线启动。
+- 代理须允许 `api.github.com`、`ghcr.io`、`pkg-containers.githubusercontent.com` 的 443 端口。首次安装还需 `tuf-repo-cdn.sigstore.dev` 和 `tuf-repo.github.com`。配置代理时，启动器仅在 `gh attestation trusted-root` 运行期间临时监听本机 IPv4 回环随机端口，以一次性凭据限制连接，仅为这两个 TUF 域名转发 CONNECT。TLS、TUF 和来源证明仍须验证，不使用解密流量的代理。
+- 初装失败时按提示区分 GitHub API、TUF 与 GHCR 阶段。DNS、连接、代理拒绝或 TLS 错误先检查网络、系统时间及证书；限流请等待恢复。初装匿名读取，面板令牌只在安装后生效。元数据或来源核验失败请检查官方构建、架构和固定版本的 gh，不要跳过验证。
+- 旧版启动器不会自行升级。已使用 main 推送版但需要代理时，启动器和网关均须支持本变量；先停机备份，按下方迁移说明在新的安装目录重新安装，再按需恢复运行数据。
+
 ## 首次安装
 
 1. 先备份并停用旧进程。使用独立的非特权账号、真实且不可被其他用户改写的家目录。不要与无关程序共享账号或可写目录。从已核实的源码按项目 Go 版本构建独立启动器（不会跟随网关自动替换）：
@@ -25,7 +38,7 @@
      "$base/launcher" install
    ```
 
-   arm64 将两处 `amd64` 改为 `arm64`，压缩包 SHA-256 使用 `2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f`。初装使用匿名 GitHub API 查询 main 与本次工作流，通过 [gh attestation trusted-root](https://cli.github.com/manual/gh_attestation_trusted-root) 获取并固定官方 TUF 信任根，下载并验证此平台的最新官方程序。需要能直连 GitHub API、GHCR 及其下载域名、GitHub 和 Sigstore 的 TUF 服务。后续启动离线校验证明，无需登录 gh。若官方根或核验工具需要轮换，请审查并重新安装受信的新版启动器，不要手改信任根或状态文件。
+   arm64 将两处 `amd64` 改为 `arm64`，压缩包 SHA-256 使用 `2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f`。初装使用匿名 GitHub API 查询 main 与本次工作流，通过 [gh attestation trusted-root](https://cli.github.com/manual/gh_attestation_trusted-root) 获取并固定官方 TUF 信任根，下载并验证此平台的最新官方程序。如需出站代理，请在运行安装命令前按上节配置。后续启动离线校验证明，无需登录 gh。若官方根或核验工具需要轮换，请审查并重新安装受信的新版启动器，不要手改信任根或状态文件。
 3. 工作目录固定为 `$base/runtime/`。新安装会使用默认配置；迁移时由管理员停机、备份并恢复所需的 `config.yaml`、`data/` 及其他本地状态，先确认数据库和依赖兼容。不要让多个实例共写同一数据。程序内嵌配套管理页面；其他运行组件仍需单独安装和维护。将可选的签名服务和代理桥接程序安装在稳定的 `$base/runtime/bin/` 或系统路径，不要放在版本目录。此通道不能升级依赖、做不可逆数据迁移或恢复备份。
 4. 在服务管理器中安全注入 `AISTUDIO_WEB_PASSWORD`，可选 `AISTUDIO_PORT`（1024–65535，默认 8080），将唯一启动命令设为 `"$base/launcher" start`，异常退出后允许延时重启该启动器，禁止另行拉起网关。不要手设内部控制标记、镜像/平台标记或配置、数据、认证、账号、状态、静态资源、转储、临时路径覆盖变量。网关默认监听所有网卡，启动前请用防火墙限制为仅允许本机或受信反向代理访问。GitHub 令牌可选，只用于官方 API 读取，不用于附件下载。
 
@@ -46,4 +59,4 @@
 
 [原生工作流](../.github/workflows/native.yml) 仅在官方仓库 main 推送上运行。只读任务从干净检出构建带 `aistudio_native` 标签、内嵌控制台的 linux/amd64 与 linux/arm64 网关。独立发布任务不运行上传程序，通过 [actions/attest](https://github.com/actions/attest) 和 GitHub OIDC 自动为程序和清单生成同一份 SLSA 来源证明，打包为公开 GHCR 的独立原生标签，不改 Docker 镜像别名。发布需要 GitHub 授予工作流 `id-token:write`、`attestations:write`、`packages:write`；不需要个人写令牌。中间构建附件仅保留一天，不作更新来源。过期或部分重跑导致缺少本次尝试的文件时，需重跑整套原生工作流。
 
-启动器通过 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify) 离线核对仓库与所有者 ID、GitHub 托管环境、工作流身份、push 事件、main、完整 SHA、运行 ID、尝试序号以及两份文件的摘要。只有兼容现有数据与回退的构建才能使用清单 `data_schema:1`。签发和分发成功仍需在仓库首次实际运行后验证；没有本项目匹配的证明或公开文件时不会降级为只校验哈希。
+启动器通过 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify) 离线核对仓库与所有者 ID、GitHub 托管环境、工作流身份、push 事件、main、完整 SHA、运行 ID、尝试序号以及两份文件的摘要。只有兼容现有数据与回退的构建才能使用清单 `data_schema:1`。没有本项目匹配的证明或公开文件时不会降级为只校验哈希。

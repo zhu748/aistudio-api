@@ -170,7 +170,10 @@ func (l *launcher) prepare(ctx context.Context, q nativeupdate.Request) (release
 	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	r, err := l.candidate(ctx, q)
-	if err != nil || r.Commit != q.Commit {
+	if err != nil {
+		return release{}, err
+	}
+	if r.Commit != q.Commit {
 		return release{}, errRelease
 	}
 	if l.current.Tag != l.state.Active || !l.matches(l.current) {
@@ -178,6 +181,14 @@ func (l *launcher) prepare(ctx context.Context, q nativeupdate.Request) (release
 	}
 	err = l.stage(r.release, func(w io.Writer) error { return l.downloadBinary(ctx, r, w) })
 	return r.release, err
+}
+
+func launcherError(err error) string {
+	var p nativeupdate.Problem
+	if errors.As(err, &p) {
+		return nativeupdate.LauncherReason(p.Error())
+	}
+	return nativeupdate.Storage.Error()
 }
 
 func (l *launcher) handle(ctx context.Context, p *process) string {
@@ -197,7 +208,7 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 			candidate, err := l.candidate(check, q)
 			cancel()
 			if err != nil {
-				reply.Error = "没有可验证的更高版本，或签名、平台不匹配。"
+				reply.Error = launcherError(err)
 			} else {
 				reply.Tag, reply.Commit, reply.Digest = candidate.Tag, candidate.Commit, candidate.ociDigest
 			}
@@ -208,7 +219,7 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 					_ = l.discard(false)
 				}
 				prepared = release{}
-				reply.Error = "下载或签名、架构、提交、摘要复核失败。"
+				reply.Error = launcherError(err)
 			} else {
 				prepared = r
 				reply.Tag, reply.Commit = r.Tag, r.Commit

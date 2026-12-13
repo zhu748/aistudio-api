@@ -61,7 +61,7 @@ func updateFixture(t *testing.T) *mockUpdate {
 	if err := os.WriteFile(filepath.Join(secrets, "aistudio-render-key"), []byte(testRender), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s.updates = newUpdateManager(dir, secrets)
+	s.updates = newUpdateManager(dir, secrets, false)
 	s.updates.info.installedBuild = installedBuild{Mode: "render", Source: "render", Platform: "linux/amd64", Commit: updateOld}
 	f := &mockUpdate{t: t, server: s}
 	s.updates.client.Transport = f

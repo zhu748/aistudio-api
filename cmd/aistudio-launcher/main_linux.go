@@ -1,7 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
 // The opt-in launcher is installed separately. It is never updated over
-// this channel and exposes no network listener or general process controls.
+// this channel and exposes no process-control or persistent network service.
 package main
 
 import (

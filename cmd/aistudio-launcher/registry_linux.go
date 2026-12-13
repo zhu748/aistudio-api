@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -23,9 +25,11 @@ const nativeMedia = "application/vnd.aistudio.gateway.v2"
 const bundleMedia = "application/vnd.dev.sigstore.bundle.v0.3+json"
 
 func releaseClient() *http.Client {
+	tr := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 15 * time.Second}
+	nativeupdate.ConfigureNetwork(tr, true)
 	return &http.Client{
 		Timeout:   55 * time.Second,
-		Transport: &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 15 * time.Second},
+		Transport: tr,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) != 1 || !strings.HasPrefix(via[0].URL.String(), registry+"blobs/sha256:") || r.URL.Scheme != "https" ||
 				r.URL.Host != "pkg-containers.githubusercontent.com" || r.URL.User != nil {
@@ -49,15 +53,28 @@ func (l *launcher) fetch(ctx context.Context, address, token, accept string, lim
 	req.Header.Set("Accept", accept)
 	res, err := l.client.Do(req)
 	if err != nil {
-		return errRelease
+		return nativeupdate.ConnectionError(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 || res.ContentLength > limit {
-		return errRelease
+	if res.StatusCode == 429 || res.StatusCode == 403 && (res.Header.Get("X-RateLimit-Remaining") == "0" || res.Header.Get("Retry-After") != "") {
+		return nativeupdate.RateLimit
+	}
+	if res.StatusCode != 200 {
+		return fmt.Errorf("%w (HTTP %d)", nativeupdate.HTTP, res.StatusCode)
+	}
+	if res.ContentLength > limit {
+		return nativeupdate.Metadata
 	}
 	n, err := io.Copy(w, io.LimitReader(res.Body, limit+1))
-	if err != nil || n > limit {
-		return errRelease
+	if err != nil {
+		var local *os.PathError
+		if errors.As(err, &local) {
+			return nativeupdate.Storage
+		}
+		return nativeupdate.ConnectionError(err)
+	}
+	if n > limit {
+		return nativeupdate.Metadata
 	}
 	return nil
 }
@@ -70,8 +87,10 @@ type layer struct {
 
 func (l *launcher) blob(ctx context.Context, token string, d layer) ([]byte, error) {
 	var buf bytes.Buffer
-	if l.fetch(ctx, registry+"blobs/"+d.Digest, token, "application/octet-stream", d.Size, &buf) != nil ||
-		int64(buf.Len()) != d.Size || "sha256:"+digest(buf.Bytes()) != d.Digest {
+	if err := l.fetch(ctx, registry+"blobs/"+d.Digest, token, "application/octet-stream", d.Size, &buf); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) != d.Size || "sha256:"+digest(buf.Bytes()) != d.Digest {
 		return nil, errRelease
 	}
 	return buf.Bytes(), nil
@@ -98,12 +117,15 @@ func (l *launcher) candidate(ctx context.Context, q nativeupdate.Request) (artif
 	}
 	var token struct{ Token string }
 	var buf bytes.Buffer
-	if l.fetch(ctx, anonymous, "", "application/json", 16384, &buf) != nil || json.Unmarshal(buf.Bytes(), &token) != nil || token.Token == "" {
-		return artifact{}, errRelease
+	if err := l.fetch(ctx, anonymous, "", "application/json", 16384, &buf); err != nil {
+		return artifact{}, err
+	}
+	if json.Unmarshal(buf.Bytes(), &token) != nil || token.Token == "" {
+		return artifact{}, nativeupdate.Metadata
 	}
 	buf.Reset()
-	if l.fetch(ctx, registry+"manifests/"+ref, token.Token, manifestMedia, 64<<10, &buf) != nil {
-		return artifact{}, errRelease
+	if err := l.fetch(ctx, registry+"manifests/"+ref, token.Token, manifestMedia, 64<<10, &buf); err != nil {
+		return artifact{}, err
 	}
 	ociDigest := digest(buf.Bytes())
 	if q.Action == "prepare" && ociDigest != q.Digest {
@@ -115,7 +137,7 @@ func (l *launcher) candidate(ctx context.Context, q nativeupdate.Request) (artif
 		Layers                  []layer
 	}
 	if json.Unmarshal(buf.Bytes(), &index) != nil || index.SchemaVersion != 2 || index.MediaType != manifestMedia || index.ArtifactType != nativeMedia || len(index.Layers) != 3 {
-		return artifact{}, errRelease
+		return artifact{}, nativeupdate.Metadata
 	}
 	available := map[string]layer{}
 	expected := map[string]struct {
@@ -135,11 +157,11 @@ func (l *launcher) candidate(ctx context.Context, q nativeupdate.Request) (artif
 	}
 	raw, err := l.blob(ctx, token.Token, available[asset+".json"])
 	if err != nil {
-		return artifact{}, errRelease
+		return artifact{}, err
 	}
 	proof, err := l.blob(ctx, token.Token, available[asset+".bundle.json"])
 	if err != nil {
-		return artifact{}, errRelease
+		return artifact{}, err
 	}
 	r, err := l.signed(raw, proof)
 	if err != nil || r.Tag != q.Tag || r.Commit != q.Commit || r.RunID != q.RunID || r.Attempt != q.Attempt ||

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,7 +45,7 @@ func (l *launcher) gh(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, io.LimitReader(f, 128<<20)); err != nil || hex.EncodeToString(h.Sum(nil)) != want {
-		return nil, errRelease
+		return nil, errors.New("GitHub CLI 2.107.0 executable digest mismatch")
 	}
 	// Run the same inode we just hashed. A dedicated private HOME also
 	// prevents gh from consulting the service account's normal credentials.
@@ -59,9 +60,24 @@ func (l *launcher) gh(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.ExtraFiles = []*os.File{f}
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "GH_CONFIG_DIR=" + dir, "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", "GH_NO_EXTENSION_UPDATE_NOTIFIER=1"}
-	data, err := cmd.Output()
-	if err != nil || len(data) == 0 || len(data) > 1<<20 {
-		return nil, errRelease
+	var data []byte
+	if len(args) == 2 && args[0] == "attestation" && args[1] == "trusted-root" {
+		proxy, err := nativeupdate.ProxyURL()
+		if err != nil {
+			return nil, err
+		}
+		data, err = bootstrap(ctx, cmd, proxy)
+		if err != nil {
+			return nil, bootstrapError(err)
+		}
+	} else {
+		data, err = cmd.Output()
+		if err != nil {
+			return nil, errRelease
+		}
+	}
+	if len(data) == 0 || len(data) > 1<<20 {
+		return nil, nativeupdate.Metadata
 	}
 	return data, nil
 }

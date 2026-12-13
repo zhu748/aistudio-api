@@ -92,10 +92,15 @@ func (m *updateManager) nativeCheck(ctx context.Context, s *Server, c *updateChe
 		return reason
 	}
 	r := s.native.Call(nativeupdate.Request{Action: "check", Tag: b.Tag(), Commit: b.Commit, RunID: b.ID, Attempt: b.Attempt})
-	if r.Error != "" || r.Tag != b.Tag() || r.Commit != b.Commit || r.Digest == "" {
-		return "尚无可验证的更新。请检查本平台的 GitHub 构建来源、下载连接和启动器版本。"
+	if r.Error != "" {
+		return nativeupdate.LauncherReason(r.Error)
 	}
-	if head, reason := m.mainHead(ctx); reason != "" || head != b.Commit {
+	if r.Tag != b.Tag() || r.Commit != b.Commit || r.Digest == "" {
+		return nativeupdate.Verification.Error()
+	}
+	if head, reason := m.mainHead(ctx); reason != "" {
+		return reason
+	} else if head != b.Commit {
 		return "主分支已变化或无法核实，请重新检查。"
 	}
 	c.Native = &nativeCandidate{Tag: b.Tag(), Commit: b.Commit, Confirmation: randomHex(24), RunID: b.ID, build: b, digest: r.Digest}
@@ -120,7 +125,7 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 	q := nativeupdate.Request{Action: "prepare", Tag: n.Tag, Commit: n.Commit, RunID: n.build.ID, Attempt: n.build.Attempt, Digest: n.digest}
 	prepared := s.native.Call(q)
 	if prepared.Error != "" {
-		reject("下载或签名、架构、提交、摘要复核失败。")
+		reject(nativeupdate.LauncherReason(prepared.Error))
 		return
 	}
 	activated := false
@@ -130,11 +135,22 @@ func (m *updateManager) applyNative(ctx context.Context, s *Server, w http.Respo
 		}
 	}()
 	latest, why := m.nativeBuild(ctx, target)
-	if prepared.Commit != target || prepared.Tag != n.Tag || why != "" || latest != n.build || m.verifyForward(ctx, target) != "" {
+	if why != "" {
+		reject(why)
+		return
+	}
+	if prepared.Commit != target || prepared.Tag != n.Tag || latest != n.build {
 		reject("构建或提交已变化，未切换。请重新检查版本。")
 		return
 	}
-	if head, reason := m.mainHead(ctx); reason != "" || head != target {
+	if reason := m.verifyForward(ctx, target); reason != "" {
+		reject(reason)
+		return
+	}
+	if head, reason := m.mainHead(ctx); reason != "" {
+		reject(reason)
+		return
+	} else if head != target {
 		reject("main 已变化或无法核实，未切换。请重新检查版本。")
 		return
 	}
