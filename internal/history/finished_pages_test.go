@@ -1,0 +1,124 @@
+package history
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestFinishedPageIndexMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.sqlite3")
+	open := func() *Store {
+		t.Helper()
+		s := New(path, true, 7, 1000)
+		t.Cleanup(s.Close)
+		if s.db == nil {
+			t.Fatal("history unavailable")
+		}
+		return s
+	}
+	now := float64(time.Now().Unix())
+	store := open()
+	for _, r := range []Record{
+		{RequestID: "tie-a", StartedAt: now, KeyID: "k", AccountID: "a"},
+		{RequestID: "tie-z", StartedAt: now, KeyID: "k", AccountID: "a"},
+		{RequestID: "before", StartedAt: now - 1, KeyID: "k", AccountID: "a"},
+		{RequestID: "outside", StartedAt: now - 2, KeyID: "k", AccountID: "a"},
+		{RequestID: "other", StartedAt: now, KeyID: "other", AccountID: "other"},
+	} {
+		r.Result = "success"
+		store.Finish(r)
+	}
+	// Recreate the old single-column indexes. A name conflict makes
+	// the second CREATE fail after the first has already succeeded.
+	if _, err := store.db.Exec(`
+		DROP INDEX finished_requests_key_time;
+		DROP INDEX finished_requests_account_time;
+		CREATE INDEX finished_requests_key ON finished_requests(key_id);
+		CREATE INDEX finished_requests_account ON finished_requests(account_id);
+		CREATE TABLE finished_requests_key_time (id TEXT);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	check := func(s *Store, wantNew int) int {
+		t.Helper()
+		var oldCount, newCount, version int
+		err := s.db.QueryRow(`SELECT
+			count(*) FILTER (WHERE name IN ('finished_requests_key', 'finished_requests_account')),
+			count(*) FILTER (WHERE name IN ('finished_requests_key_time', 'finished_requests_account_time'))
+			FROM sqlite_schema WHERE type='index' AND tbl_name='finished_requests'`).Scan(&oldCount, &newCount)
+		if err != nil || oldCount != 2-wantNew || newCount != wantNew {
+			t.Fatalf("want new=%d, indexes old=%d new=%d: %v", wantNew, oldCount, newCount, err)
+		}
+		for _, f := range []QueryFilters{{KeyID: "k"}, {AccountID: "a"}} {
+			f.Since, f.Until = now-1, now
+			for i, want := range []string{"tie-z", "tie-a", "before"} {
+				rows, n, err := s.QuerySummaryPage(t.Context(), i+1, 1, f)
+				if err != nil || n != 3 || len(rows) != 1 || rows[0].RequestID != want {
+					t.Fatalf("page %d: total=%d rows=%v want %q: %v", i+1, n, rows, want, err)
+				}
+			}
+		}
+		f := QueryFilters{KeyID: "__anonymous__", AccountID: "__unassigned__", Model: "__unknown__", Result: "interrupted"}
+		rows, n, err := s.QueryPage(t.Context(), 1, 10, f)
+		if err != nil || n != 1 || len(rows) != 1 || rows[0].RequestID != "interrupted" {
+			t.Fatalf("exact failure filter: total=%d rows=%v err=%v", n, rows, err)
+		}
+		if err := s.db.QueryRow("PRAGMA schema_version").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+	fallback := open()
+	fallback.Finish(Record{RequestID: "interrupted", StartedAt: now, Result: "interrupted"})
+	check(fallback, 0)
+	if _, err := fallback.db.Exec("DROP TABLE finished_requests_key_time"); err != nil {
+		t.Fatal(err)
+	}
+	fallback.Close()
+	upgraded := open()
+	version := check(upgraded, 2)
+	upgraded.Close()
+	if got := check(open(), 2); got != version {
+		t.Fatalf("reopened journal rebuilt schema: version %d -> %d", version, got)
+	}
+}
+
+func BenchmarkFilteredHistoryPages(b *testing.B) {
+	const n = 32768
+	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 14, n)
+	b.Cleanup(s.Close)
+	if s.db == nil {
+		b.Fatal("history unavailable")
+	}
+	now := float64(time.Now().Unix())
+	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1 < ?)
+		INSERT INTO finished_requests SELECT i, ?-i/2, 'model', 'a' || (i%12), 'k' || (i%5),
+		CASE WHEN i<100 THEN 'interrupted' ELSE 'success' END, 200,
+		json_object('account_name','account','protocol','openai','elapsed_ms',i,'attempt_count',1) FROM ids`, n, now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		filters QueryFilters
+		total   int
+	}{
+		{"key", QueryFilters{KeyID: "k0"}, (n + 4) / 5},
+		{"account", QueryFilters{AccountID: "a0"}, (n + 11) / 12},
+		{"keyRareResult", QueryFilters{KeyID: "k0", Result: "interrupted"}, 20},
+	} {
+		tc.filters.Since, tc.filters.Until = now-n, now
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, total, err := s.QuerySummaryPage(b.Context(), 1, 50, tc.filters)
+				if err != nil || total != tc.total || len(rows) != min(50, tc.total) {
+					b.Fatalf("rows=%d total=%d err=%v", len(rows), total, err)
+				}
+			}
+		})
+	}
+}

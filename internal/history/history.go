@@ -706,17 +706,22 @@ func (f QueryFilters) conditions() (string, []any) {
 			continue
 		}
 		if column.value == column.emptyValue {
-			clauses = append(clauses, column.name+" = ''")
+			column.value = ""
+		} else if column.name == "model" {
+			clean := strings.TrimPrefix(column.value, "models/")
+			clauses = append(clauses, "(model = ? OR model = ?)")
+			params = append(params, clean, "models/"+clean)
 			continue
 		}
-		if column.name == "model" {
-			clean := strings.TrimPrefix(column.value, "models/")
-			clauses = append(clauses, "("+column.name+" = ? OR "+column.name+" = ?)")
-			params = append(params, clean, "models/"+clean)
-		} else {
-			clauses = append(clauses, column.name+" = ?")
-			params = append(params, column.value)
+		term := column.name + " = ?"
+		if column.name != "model" && f.Result != "" && f.Result != "success" && f.Result != "failed" {
+			// An individual failure can be much rarer than the key or account.
+			// Let SQLite prefer the result index over scanning the entire time
+			// range for that identity. likely() does not change the predicate.
+			term = "likely(" + term + ")"
 		}
+		clauses = append(clauses, term)
+		params = append(params, column.value)
 	}
 	if f.Result != "" {
 		if f.Result == "failed" {

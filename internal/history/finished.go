@@ -3,6 +3,8 @@ package history
 import (
 	"context"
 	"database/sql"
+
+	"aistudioapi/internal/logging"
 )
 
 const finishedSource = " FROM finished_requests"
@@ -30,9 +32,39 @@ func initFinishedIndex(db *sql.DB) error {
 	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'finished_requests')").Scan(&exists); err != nil {
 		return err
 	}
-	if exists {
+	if !exists {
+		if err := createFinishedProjection(ctx, conn); err != nil {
+			return err
+		}
+	}
+	// Keep the number of indexes per write unchanged. Key and account
+	// filters count a time range in the index and scan it backwards for
+	// the newest page, including the request ID tie-breaker.
+	// Leave model alone: it also matches the models/ alias and changing its
+	// scan order would reorder the dashboard's per-model account lists.
+	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS finished_requests_account`,
+		`DROP INDEX IF EXISTS finished_requests_key`,
+		`CREATE INDEX IF NOT EXISTS finished_requests_account_time ON finished_requests(account_id, started_at, request_id)`,
+		`CREATE INDEX IF NOT EXISTS finished_requests_key_time ON finished_requests(key_id, started_at, request_id)`,
+	} {
+		if _, err = conn.ExecContext(ctx, stmt); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		_, err = conn.ExecContext(ctx, "COMMIT")
+	}
+	if err != nil && exists {
+		// Roll back the entire optimization. An existing journal works with
+		// its original indexes and can retry the migration on the next open.
+		logging.Warning("history", "升级历史筛选索引失败，保留原索引: %v", err)
 		return nil
 	}
+	return err
+}
+
+func createFinishedProjection(ctx context.Context, conn *sql.Conn) error {
 	for _, stmt := range []string{
 		`CREATE TABLE finished_requests (
 			request_id TEXT PRIMARY KEY NOT NULL, started_at REAL NOT NULL, model TEXT NOT NULL,
@@ -63,8 +95,6 @@ func initFinishedIndex(db *sql.DB) error {
 		`INSERT INTO finished_requests SELECT * FROM finished_request_projection`,
 		`CREATE INDEX finished_requests_order ON finished_requests(started_at DESC, request_id DESC)`,
 		`CREATE INDEX finished_requests_model ON finished_requests(model)`,
-		`CREATE INDEX finished_requests_account ON finished_requests(account_id)`,
-		`CREATE INDEX finished_requests_key ON finished_requests(key_id)`,
 		`CREATE INDEX finished_requests_result ON finished_requests(result)`,
 		`CREATE TRIGGER finished_request_insert AFTER INSERT ON requests BEGIN
 			DELETE FROM finished_requests WHERE request_id = NEW.request_id AND NEW.result = 'running';
@@ -82,6 +112,5 @@ func initFinishedIndex(db *sql.DB) error {
 			return err
 		}
 	}
-	_, err = conn.ExecContext(ctx, "COMMIT")
-	return err
+	return nil
 }
