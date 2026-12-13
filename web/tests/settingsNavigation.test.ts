@@ -45,6 +45,18 @@ class Host extends EventTarget {
   top = 0
   getBoundingClientRect() { return { top: this.top } }
   value = ''
+  selectionStart = 0
+  selectionEnd = 0
+  selectionDirection = 'none'
+  setSelectionRange(start: number, end: number, direction = 'none') {
+    this.selectionStart = start
+    this.selectionEnd = end
+    this.selectionDirection = direction
+  }
+  setRangeText(text: string, start: number, end: number, mode: string) {
+    this.value = this.value.slice(0, start) + text + this.value.slice(end)
+    if (mode === 'end') this.setSelectionRange(start + text.length, start + text.length)
+  }
   getRootNode() { return this }
   type(value: string) {
     this.value = value
@@ -326,14 +338,14 @@ const grace = (n: number, version: string) => ({
   disconnect_grace_seconds: n, source: 'yaml' as const, base_revision: version.repeat(64),
 })
 
-async function mountEditor() {
+async function mountEditor(source?: string) {
   siblings.set('ThinkingLevelsCard.vue', (await import('../src/components/settings/ThinkingLevelsCard.vue')).default)
   siblings.set('ReconnectCard.vue', (await import('../src/components/settings/ReconnectCard.vue')).default)
   const { read, panel, tab, findCard } = await mount()
   const roots = ['Document', 'ShadowRoot'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key] of roots) Object.defineProperty(globalThis, key, { configurable: true, value: class {} })
   const config = { port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false,
-    yaml_revision: 'a'.repeat(64), yaml_content: 'network: {disconnect_grace_seconds: 30}\nmodel_defaults: {models: {demo: {generation_config_defaults: {thinking_config: {level: LOW}}}}}\n' }
+    yaml_revision: 'a'.repeat(64), yaml_content: source ?? 'network: {disconnect_grace_seconds: 30}\nmodel_defaults: {models: {demo: {generation_config_defaults: {thinking_config: {level: LOW}}}}}\n' }
   read.mockResolvedValue(config)
   await refreshCurrentPage()
   const levels = spyOn(systemApi, 'getThinkingLevelsConfig').mockResolvedValue(initialLevels)
@@ -356,19 +368,102 @@ async function mountEditor() {
   const primary = (name: string) => panel(name).find(n => n.props.variant === 'primary')!
   const selection = () => thinking().find(n => n.tag === 'select')!
   const locked = () => thinking().find(n => n.props.role === 'switch')!.props['aria-checked']
-  async function saveYaml() {
+  async function openYaml() {
     await show('models')
     panel('models').find(n => n.props['data-card'] === 'SegmentedControl.vue')!.fire('onUpdate:modelValue', 'yaml')
     await nextTick()
+    return panel('models').find(n => n.tag === 'textarea')!
+  }
+  async function saveYaml() {
+    const editor = await openYaml()
     const updated = config.yaml_content.replace('30', '87').replace('generation_config_defaults:', 'lock_generation_config_indexes: [16], generation_config_defaults:').replace('LOW', 'HIGH')
-    panel('models').find(n => n.tag === 'textarea')!.type(updated)
+    editor.type(updated)
     await nextTick()
     await primary('models').fire('onClick')
     await settingsTick()
     expect(write).toHaveBeenCalledWith(updated, config.yaml_revision)
   }
-  return { show, thinking, selection, locked, primary, panel, saveYaml, levels, reconnect, write }
+  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write }
 }
+
+function indent(editor: Host, options = {}) {
+  let prevented = false
+  editor.fire('onKeydown', { key: 'Tab', target: editor, ...options, preventDefault() { prevented = true } })
+  return prevented
+}
+
+test('YAML Tab uses textarea coordinates without shifting a CRLF edit into the previous value', async () => {
+  const source = '# 📌\r\nname: previous\r\n# note\r\n'
+  const { openYaml, primary, write } = await mountEditor(source)
+  const editor = await openYaml()
+  expect(editor.value).toBe(source.replaceAll('\r\n', '\n'))
+  const index = editor.value.indexOf('# note')
+  editor.setSelectionRange(index, index)
+  expect(indent(editor)).toBeTrue()
+  await nextTick()
+  expect([editor.selectionStart, editor.selectionEnd]).toEqual([index + 2, index + 2])
+  await primary('models').fire('onClick')
+  expect(write.mock.calls).toEqual([[source.replace('# note', '  # note'), 'a'.repeat(64)]])
+})
+
+test('YAML Tab indents the selected lines without deleting text or including the next line', async () => {
+  const source = '# first\n# second\n# third\n'
+  const { openYaml, primary, write } = await mountEditor(source)
+  const editor = await openYaml()
+  editor.setSelectionRange(3, source.indexOf('# third'), 'backward')
+  expect(indent(editor)).toBeTrue()
+  await nextTick()
+  expect(editor.selectionDirection).toBe('backward')
+  expect(editor.value.slice(editor.selectionStart, editor.selectionEnd)).toBe('  # first\n  # second\n')
+  await primary('models').fire('onClick')
+  expect(write.mock.calls).toEqual([['  # first\n  # second\n# third\n', 'a'.repeat(64)]])
+})
+
+test('YAML Shift+Tab can leave the editor and modified or composing Tab cannot mutate a selection', async () => {
+  const source = '# sample\n'
+  const { openYaml, primary, write } = await mountEditor(source)
+  const editor = await openYaml()
+  editor.setSelectionRange(0, source.length)
+  for (const key of ['shiftKey', 'ctrlKey', 'metaKey', 'altKey', 'isComposing']) {
+    expect(indent(editor, { [key]: true })).toBeFalse()
+  }
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('typing and reverting in a CRLF draft does not produce a write just to convert newlines', async () => {
+  const source = '# first\r\n# second\r\n'
+  const { openYaml, primary, write } = await mountEditor(source)
+  const editor = await openYaml()
+  editor.type('# first\n# second!\n')
+  await nextTick()
+  editor.type('# first\n# second\n')
+  await nextTick()
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('clearing and restoring mixed-line YAML does not change the accepted source bytes', async () => {
+  const { openYaml, primary, write } = await mountEditor('# A\r\n# B\n# C\r\n')
+  const editor = await openYaml()
+  editor.type('')
+  await nextTick()
+  editor.type('# A\n# B\n# C\n')
+  await nextTick()
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('ordinary YAML edits keep the line endings around edits in mixed files', async () => {
+  const { openYaml, primary, write } = await mountEditor('# A\r\n# B\n# C\r\n# D\n')
+  const editor = await openYaml()
+  editor.type('# A\n# B\n# extra\n# C\n# D\n')
+  await nextTick()
+  editor.type('# B\n# extra\n# C\n# D\n')
+  await nextTick()
+  await primary('models').fire('onClick')
+  expect(write.mock.calls).toEqual([['# B\n# extra\r\n# C\r\n# D\n', 'a'.repeat(64)]])
+})
 
 test('a YAML save refreshes both visited settings cards, even if their previous refresh finishes last', async () => {
   const { show, selection, locked, panel, saveYaml, levels, reconnect } = await mountEditor()

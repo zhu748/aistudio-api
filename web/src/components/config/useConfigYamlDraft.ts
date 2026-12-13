@@ -8,6 +8,39 @@ type Tab = 'visual' | 'yaml'
 interface Snapshot { text: string; config: ParsedConfigYaml }
 interface Submission extends Snapshot { origin: Snapshot; baseRevision: string }
 
+const textareaValue = (source: string) => source.replace(/\r\n?/g, '\n')
+
+function lineCount(text: string) {
+  let lines = 1
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) lines++
+  return lines
+}
+
+function withSourceEndings(text: string, source: string) {
+  if (!source.includes('\r')) return text
+  const endings = source.match(/\r\n?|\n/g)!
+  if (endings.every(e => e === endings[0])) return text.replace(/\n/g, endings[0])
+
+  // Mixed files: preserve separators by line. Insert/remove breaks at the
+  // first changed line so later lines retain their original endings.
+  const delta = lineCount(text) - 1 - endings.length
+  let first = 0
+  if (delta) {
+    const previous = textareaValue(source)
+    for (let i = 0; i < text.length && text[i] === previous[i]; i++) {
+      if (text[i] === '\n') first++
+    }
+  }
+  let index = 0
+  return text.replace(/\n/g, (_, offset: number) => {
+    const line = index++
+    const original = line < first ? line : Math.max(first, line - delta)
+    const ending = endings[original] ?? endings[endings.length - 1]
+    // A lone CR and an adjacent LF must not collapse two lines into one.
+    return ending === '\r' && text[offset + 1] === '\n' ? '\r\n' : ending
+  })
+}
+
 export function useConfigYamlDraft(initial: () => ConfigYamlSource | undefined, onConflict: () => void) {
   const activeTab = ref<Tab>('visual')
   const accepted = shallowRef<ConfigYamlSource>()
@@ -18,6 +51,19 @@ export function useConfigYamlDraft(initial: () => ConfigYamlSource | undefined, 
   let visualOrigin: Snapshot = { text: '', config: config.value }
   const parseError = ref<string | null>(null)
   const dirty = computed(() => accepted.value !== undefined && rawYaml.value !== accepted.value.yaml_content)
+
+  // Textarea selection offsets refer to LF text. Keep the underlying draft
+  // and the revision comparison byte-exact, including after undo or clear.
+  const original = computed(() => accepted.value?.yaml_content ?? '')
+  const originalText = computed(() => textareaValue(original.value))
+  const editorText = computed({
+    get: () => textareaValue(rawYaml.value),
+    set: (text: string) => {
+      const source = /[\r\n]/.test(rawYaml.value) ? rawYaml.value : original.value
+      rawYaml.value = text === originalText.value ? original.value : withSourceEndings(text, source)
+    },
+  })
+  const yamlLineCount = computed(() => lineCount(editorText.value))
 
   function readConfig(text: string) {
     try {
@@ -98,5 +144,5 @@ export function useConfigYamlDraft(initial: () => ConfigYamlSource | undefined, 
     }
   }
 
-  return { activeTab, external, rawYaml, config, parseError, dirty, selectTab, updateForm, accept, receive, rejectedStaleSave, prepareSave, saved }
+  return { activeTab, external, rawYaml, editorText, yamlLineCount, config, parseError, dirty, selectTab, updateForm, accept, receive, rejectedStaleSave, prepareSave, saved }
 }

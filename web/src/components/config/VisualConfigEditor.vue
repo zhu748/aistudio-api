@@ -50,7 +50,7 @@ const draft = useConfigYamlDraft(
   () => props.initialConfig,
   () => toast.warning('服务器配置已变化，已保留本地修改'),
 )
-const { activeTab, rawYaml, external, config: parsedConfig, parseError: yamlParseError } = draft
+const { activeTab, editorText, yamlLineCount, external, config: parsedConfig, parseError: yamlParseError } = draft
 const saving = ref(false)
 const fetchingExternal = ref(false)
 const dictModalOpen = ref(false)
@@ -288,22 +288,27 @@ async function handleSave() {
 }
 
 function handleYamlKeydown(e: KeyboardEvent) {
-  if (e.key === 'Tab') {
-    e.preventDefault()
-    const target = e.target as HTMLTextAreaElement
-    const start = target.selectionStart
-    const end = target.selectionEnd
-    const val = rawYaml.value
-    rawYaml.value = val.substring(0, start) + '  ' + val.substring(end)
-    requestAnimationFrame(() => {
-      target.selectionStart = target.selectionEnd = start + 2
-    })
-  }
+  if (e.key !== 'Tab' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return
+  e.preventDefault()
+  const target = e.target as HTMLTextAreaElement
+  const { value, selectionStart: start, selectionEnd: end, selectionDirection } = target
+  const from = start === end ? start : value.slice(0, start).lastIndexOf('\n') + 1
+  const replacement = '  ' + value.slice(from, end).replace(/\n(?!$)/g, '\n  ')
+  target.setRangeText(replacement, from, end, 'end')
+  if (start !== end) target.setSelectionRange(from, from + replacement.length, selectionDirection)
+  editorText.value = target.value
 }
 
-const yamlLineCount = computed(() => {
-  if (!rawYaml.value) return 1
-  return rawYaml.value.split('\n').length
+// A single text node makes every newline reflow the entire gutter. Keep most
+// blocks unchanged when editing, without mounting a DOM element per line.
+const lineNumbers = computed(() => {
+  const blocks: string[] = []
+  const size = 128
+  const lines = yamlLineCount.value
+  for (let i = 0; i < lines; i += size) {
+    blocks.push(Array.from({ length: Math.min(size, lines - i) }, (_, n) => i + n + 1).join('\n'))
+  }
+  return blocks
 })
 
 const yamlTextareaRef = ref<HTMLTextAreaElement | null>(null)
@@ -547,7 +552,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
             {{ yamlLineCount }} 行
           </span>
         </div>
-        <span class="hidden sm:inline">支持 Tab 缩进 · 保存后自动热重载</span>
+        <span class="hidden sm:inline">Tab 缩进两格 · Shift+Tab 离开编辑框</span>
       </div>
 
       <div class="flex bg-slate-950 rounded-xl border border-slate-800 overflow-hidden focus-within:ring-2 focus-within:ring-brand-500">
@@ -559,16 +564,18 @@ onBeforeRouteLeave(async (_to, _from, next) => {
           style="height: 492px"
         >
           <div
-            v-for="n in yamlLineCount"
-            :key="n"
+            v-for="(numbers, index) in lineNumbers"
+            :key="index"
+            class="whitespace-pre"
           >
-            {{ n }}
+            {{ numbers }}
           </div>
         </div>
 
         <textarea
           ref="yamlTextareaRef"
-          v-model="rawYaml"
+          v-model="editorText"
+          aria-label="YAML 配置源码，Tab 缩进两格，Shift+Tab 离开编辑框"
           spellcheck="false"
           wrap="off"
           placeholder="正在加载 config.yaml…"
