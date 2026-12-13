@@ -18,6 +18,11 @@ func TestOptionsIncludesDistinctTailAndRunningRequests(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("options: %v, %v; want %v", got, err, want)
 		}
+		want["accounts"] = []string{}
+		got, err = store.ModelKeyOptionsContext(t.Context())
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("dashboard options: %v, %v; want %v", got, err, want)
+		}
 	}
 	check([]string{}, []string{}, []string{})
 	now := float64(time.Now().Unix())

@@ -466,14 +466,31 @@ func (s *Store) savePresetsLocked() error {
 	return AtomicWriteJSON(s.presetsPath(), s.presets, true)
 }
 
-// List returns all accounts ordered by id.
+// List returns all accounts in registry order.
 func (s *Store) List() []Meta {
+	return listAccounts(s, cloneMeta)
+}
+
+// Label is the account identity shown in request filters.
+type Label struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Labels takes the same snapshot as List without copying unrelated metadata.
+func (s *Store) Labels() []Label {
+	return listAccounts(s, func(m *Meta) Label {
+		return Label{ID: m.ID, Name: m.DisplayName()}
+	})
+}
+
+func listAccounts[T any](s *Store, project func(*Meta) T) []T {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]Meta, 0, len(s.order))
+	out := make([]T, 0, len(s.order))
 	for _, id := range s.order {
 		if m, ok := s.accounts[id]; ok {
-			out = append(out, cloneMeta(m))
+			out = append(out, project(m))
 		}
 	}
 	return out

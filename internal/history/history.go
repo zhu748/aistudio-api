@@ -126,13 +126,14 @@ func (r Record) Summary() RequestSummary {
 		ms := r.ElapsedMs
 		elapsed = &ms
 	}
+	total, _ := requestctx.UsageTotal(r.Usage)
 	return RequestSummary{
 		RequestID: r.RequestID, StartedAt: r.StartedAt, Model: r.Model,
 		RequestedModel: summaryText(r.RequestedModel), Protocol: summaryText(r.Protocol),
 		AccountID: r.AccountID, AccountName: summaryText(r.AccountName), KeyID: r.KeyID,
 		Result: r.Result, DeliveryState: summaryText(r.DeliveryState), Stage: summaryText(r.Stage),
 		StatusCode: r.StatusCode, IsStream: r.IsStream, ElapsedMs: elapsed,
-		FirstByteMs: r.FirstByteMs, AttemptCount: len(r.Attempts), TotalTokens: r.Usage["total_tokens"],
+		FirstByteMs: r.FirstByteMs, AttemptCount: len(r.Attempts), TotalTokens: total,
 	}
 }
 
@@ -741,15 +742,17 @@ func (f QueryFilters) conditions() (string, []any) {
 		} else {
 			term = "%" + f.Search + "%"
 		}
-		search := "request_id " + like + " OR model " + like + " OR account_id " + like + " OR json_extract(payload, '$.account_name') " + like + " OR key_id " + like
-		for i := 0; i < 5; i++ {
-			params = append(params, term)
-		}
+		// Let SQLite short-circuit on direct columns or current account
+		// labels before decoding the historical label from JSON.
+		search := "request_id " + like + " OR model " + like + " OR account_id " + like + " OR key_id " + like
+		params = append(params, term, term, term, term)
 		if len(f.SearchAccountIDs) > 0 {
 			ids, _ := json.Marshal(f.SearchAccountIDs)
 			search += " OR account_id IN (SELECT value FROM json_each(?))"
 			params = append(params, string(ids))
 		}
+		search += " OR json_extract(payload, '$.account_name') " + like
+		params = append(params, term)
 		clauses = append(clauses, "("+search+")")
 	}
 	if f.Protocol != "" {
@@ -817,6 +820,8 @@ func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters Query
 // QuerySummaries reads a narrow projection from the page selected by SQLite.
 // The pagination count and items come from the same read transaction.
 func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
+	// Match requestctx.UsageTotal without amending old records. Never let SQLite
+	// coerce legacy strings to counters. Integer addition promotes to REAL on overflow.
 	const summary = `json_object(
 		'request_id', request_id, 'started_at', started_at, 'model', model,
 		'requested_model', NULLIF(json_extract(payload, '$.requested_model'), ''),
@@ -829,7 +834,16 @@ func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters 
 		'elapsed_ms', json_extract(payload, '$.elapsed_ms'),
 		'first_byte_ms', json_extract(payload, '$.first_byte_ms'),
 		'attempt_count', COALESCE(json_extract(payload, '$.attempt_count'), 0),
-		'total_tokens', json_extract(payload, '$.total_tokens'))`
+		'total_tokens', COALESCE(NULLIF(json_extract(payload, '$.total_tokens'), 0),
+			(SELECT CASE WHEN typeof(p + c) != 'real' THEN COALESCE(p + c, p, c) END
+			 FROM (
+				SELECT CASE WHEN typeof(input) IN ('integer', 'real') AND input >= 0 AND input = CAST(input AS INTEGER)
+					THEN CAST(input AS INTEGER) END AS p,
+					CASE WHEN typeof(output) IN ('integer', 'real') AND output >= 0 AND output = CAST(output AS INTEGER)
+					THEN CAST(output AS INTEGER) END AS c
+				FROM (SELECT json_extract(payload, '$.prompt_tokens') AS input, json_extract(payload, '$.completion_tokens') AS output)
+			 )),
+			json_extract(payload, '$.total_tokens')))`
 	// Keep both long queries constant, even for an empty page.
 	projection := "SELECT " + summary + finishedSource
 	if s.utf8 {
@@ -1003,12 +1017,23 @@ const optionValuesSQL = `SELECT '%[1]s', value FROM (
 	SELECT DISTINCT %[2]s FROM requests WHERE %[2]s > (SELECT max(value) FROM first_values)
 )`
 
-var optionsSQL = fmt.Sprintf(optionValuesSQL, "models", "model") + " UNION ALL " +
-	fmt.Sprintf(optionValuesSQL, "keys", "key_id") + " UNION ALL " +
-	fmt.Sprintf(optionValuesSQL, "accounts", "account_id")
+var modelKeyOptionsSQL = fmt.Sprintf(optionValuesSQL, "models", "model") + " UNION ALL " +
+	fmt.Sprintf(optionValuesSQL, "keys", "key_id")
+
+var optionsSQL = modelKeyOptionsSQL + " UNION ALL " + fmt.Sprintf(optionValuesSQL, "accounts", "account_id")
 
 // OptionsContext reads all distinct filter values from the same SQL snapshot.
 func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
+	return s.options(ctx, optionsSQL)
+}
+
+// ModelKeyOptionsContext leaves accounts empty for the dashboard, which
+// uses the live registry instead of the historical account IDs.
+func (s *Store) ModelKeyOptionsContext(ctx context.Context) (map[string]any, error) {
+	return s.options(ctx, modelKeyOptionsSQL)
+}
+
+func (s *Store) options(ctx context.Context, query string) (map[string]any, error) {
 	s.mu.RLock()
 	db := s.db
 	out := map[string]any{
@@ -1019,7 +1044,7 @@ func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
 	if err := ctx.Err(); err != nil || db == nil {
 		return out, err
 	}
-	rows, err := db.QueryContext(ctx, optionsSQL)
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return out, err
 	}

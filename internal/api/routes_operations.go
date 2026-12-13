@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -85,16 +86,29 @@ func (s *Server) applyLiveProgress(rec *history.Record, nowMs int64) {
 }
 
 func (s *Server) liveSummary(rec *history.Record, nowMs int64) history.RequestSummary {
-	attempts, tokens := len(rec.Attempts), rec.Usage["total_tokens"]
-	if tracker := s.liveObservation(rec, nowMs).tracker; tracker != nil {
+	tracker := s.liveObservation(rec, nowMs).tracker
+	var attempts int
+	var tokens any
+	if tracker != nil {
 		var progress requestctx.Progress
 		progress, attempts, tokens = tracker.LiveSummary()
 		applyProgress(rec, progress)
 	}
 	rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
 	summary := rec.Summary()
-	summary.AttemptCount, summary.TotalTokens = attempts, tokens
+	if tracker != nil {
+		summary.AttemptCount, summary.TotalTokens = attempts, tokens
+	}
 	return summary
+}
+
+func (s *Server) prepareRequestDetail(rec *history.Record) {
+	rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
+	if total, inferred := requestctx.UsageTotal(rec.Usage); inferred {
+		// The active row may still be shared with other readers.
+		rec.Usage = maps.Clone(rec.Usage)
+		rec.Usage["total_tokens"] = total
+	}
 }
 
 // requestAccountLabel resolves legacy labels by the actual serving account ID.
@@ -276,7 +290,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		captureBytes := 0
 		for i := range items {
-			items[i].AccountName = s.requestAccountLabel(items[i].AccountID, items[i].AccountName)
+			s.prepareRequestDetail(&items[i])
 			captureBytes += len(items[i].Payload) + len(items[i].ClientBody)
 		}
 		// Keep the ordinary path for pages with at most one capture's worth of data.
@@ -310,7 +324,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range active {
 			s.applyLiveProgress(&active[i], nowMs)
-			active[i].AccountName = s.requestAccountLabel(active[i].AccountID, active[i].AccountName)
+			s.prepareRequestDetail(&active[i])
 		}
 		s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
 	case path == "/stats":
@@ -340,20 +354,14 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		options, err := s.History.OptionsContext(r.Context())
+		options, err := s.History.ModelKeyOptionsContext(r.Context())
 		if err != nil {
 			s.writeHistoryError(w, r.Context(), err, "无法读取请求筛选选项")
 			return
 		}
-		var accs []accounts.Meta
 		if s.Store != nil {
-			accs = s.Store.List()
+			options["accounts"] = s.Store.Labels()
 		}
-		accountList := make([]map[string]any, 0, len(accs))
-		for _, m := range accs {
-			accountList = append(accountList, map[string]any{"id": m.ID, "name": m.DisplayName()})
-		}
-		options["accounts"] = accountList
 		keyNames := map[string]string{"admin": "管理员"}
 		for _, item := range config.APIKeyItems() {
 			if item.Key != "" {
@@ -452,7 +460,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			if rec.Result == "running" {
 				s.applyLiveProgress(&rec, time.Now().UnixMilli())
 			}
-			rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
+			s.prepareRequestDetail(&rec)
 			w.Header().Set("Cache-Control", "no-store")
 			s.writeReportJSON(w, r, rec)
 			return
@@ -515,8 +523,8 @@ func (s *Server) requestHistoryFilters(query *operationalQuery) history.QueryFil
 	}
 	if query.err == nil && s.Store != nil && filters.Search != "" {
 		term := strings.ToLower(filters.Search)
-		for _, account := range s.Store.List() {
-			if strings.Contains(strings.ToLower(account.DisplayName()), term) {
+		for _, account := range s.Store.Labels() {
+			if strings.Contains(strings.ToLower(account.Name), term) {
 				filters.SearchAccountIDs = append(filters.SearchAccountIDs, account.ID)
 			}
 		}

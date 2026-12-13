@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -386,11 +387,47 @@ func (t *Tracker) progressLocked() Progress {
 	}
 }
 
+// UsageTotal reports whether a display total was inferred. Prefer a nonzero
+// meter; otherwise count only prompt and completion, not their subcategories.
+// Keep nil distinct from a known zero when neither counter was reported.
+func UsageTotal(usage map[string]any) (total any, inferred bool) {
+	total = usage["total_tokens"]
+	switch total {
+	case nil, 0, int64(0), float64(0):
+	default:
+		return total, false
+	}
+	count := func(v any) (int, bool) {
+		switch n := v.(type) {
+		case int:
+			if n >= 0 {
+				return n, true
+			}
+		case int64:
+			if n >= 0 && n <= math.MaxInt {
+				return int(n), true
+			}
+		case float64: // JSON history
+			if n >= 0 && float64(int(n)) == n {
+				return int(n), true
+			}
+		}
+		return 0, false
+	}
+	prompt, hasPrompt := count(usage["prompt_tokens"])
+	completion, hasCompletion := count(usage["completion_tokens"])
+	if (!hasPrompt && !hasCompletion) || prompt > math.MaxInt-completion {
+		return total, false
+	}
+	return prompt + completion, true
+}
+
 // LiveSummary reads one consistent view without copying diagnostic details.
 func (t *Tracker) LiveSummary() (progress Progress, attempts int, totalTokens any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.progressLocked(), len(t.attempts), t.usage["total_tokens"]
+	totalTokens, _ = UsageTotal(t.usage)
+	return t.progressLocked(), len(t.attempts), totalTokens
 }
 
 func (t *Tracker) Snapshot() TrackerSnapshot {
