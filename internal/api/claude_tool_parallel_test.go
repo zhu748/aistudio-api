@@ -38,6 +38,7 @@ func TestClaudeSingleToolHTTP(t *testing.T) {
 		{"named", named, f.one, 200, 1, "tool_use"},
 		{"wrong-name", `{"type":"tool","name":"other","disable_parallel_tool_use":true}`, f.one, 502, 0, ""},
 		{"truncated", named, f.truncated, 200, 0, "max_tokens"},
+		{"draft-stop", named, f.draftStop, 200, 0, "max_tokens"},
 		{"stopped", named, f.stopped, 200, 1, "tool_use"},
 		{"late", auto, f.split, 502, 0, ""},
 	} {

@@ -35,7 +35,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  saved: []
+  reconcile: []
 }>()
 
 const toast = useToastStore()
@@ -267,13 +267,21 @@ async function handleSave() {
     }
     saving.value = true
     const result = await systemApi.updateConfigYaml(submitted.text, submitted.baseRevision)
+    if (result?.ok !== true || typeof result.yaml_revision !== 'string' || !/^[0-9a-f]{64}$/.test(result.yaml_revision)) {
+      throw new Error('未收到有效的保存回执')
+    }
     draft.saved(submitted, result.yaml_revision)
     toast.success('配置已保存并完成热重载')
-    emit('saved')
+    emit('reconcile')
   } catch (err: unknown) {
     if (err instanceof ApiError && err.status === 409) draft.rejectedStaleSave()
-    const msg = errorMessage(err, '保存配置失败')
-    toast.error(msg)
+    // A timeout or lost reply may follow a committed PUT. Re-read, never replay.
+    if (saving.value && (!(err instanceof ApiError) || err.status === 0 || err.status === 408 || err.status >= 500)) {
+      toast.warning('未能确认配置保存结果，请核对最新配置')
+      emit('reconcile')
+    } else {
+      toast.error(errorMessage(err, '保存配置失败'))
+    }
   } finally {
     saving.value = false
   }

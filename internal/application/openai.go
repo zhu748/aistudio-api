@@ -1032,11 +1032,12 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 				if stops.Matched() {
 					continue
 				}
-				flushContent()
 				if !upstreamStoppedNormally(rawFinish) {
 					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
 					continue
 				}
+				// A discarded call is not a boundary between visible text fragments.
+				flushContent()
 				argsJSON := marshalToolArgs(call["args"])
 				id := pickString(call, "id")
 				if id == "" {

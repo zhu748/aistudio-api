@@ -30,6 +30,7 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 		{"ring", "/api/logs?request_id=req_shutdown", `"logs":[`},
 		{"archive", "/api/logs/history?request_id=req_shutdown&items_only=true", `"items":[`},
 		{"detail", "/api/requests/req_shutdown", "req_shutdown"},
+		{"page", "/api/requests?page_size=4", `"items":[`},
 	} {
 		for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
 			t.Run(tc.name+"/"+proto, func(t *testing.T) {
@@ -41,6 +42,14 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 						RequestID: "req_shutdown", StartedAt: float64(time.Now().Unix()),
 						Result: "success", ClientBody: strings.Repeat("fixture ", 128<<10),
 					})
+				}
+				if tc.name == "page" {
+					for _, id := range []string{"req_1", "req_2", "req_3", "req_4"} {
+						app.History.Finish(history.Record{
+							RequestID: id, StartedAt: float64(time.Now().Unix()),
+							Result: "success", ClientBody: strings.Repeat("fixture ", 32<<10),
+						})
+					}
 				}
 				done := make(chan struct{})
 				h := app.Handler()

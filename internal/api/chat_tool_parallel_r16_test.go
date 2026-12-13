@@ -29,6 +29,7 @@ type toolCallFixture struct {
 	normal, late                                   *httptest.Server
 	reply                                          atomic.Pointer[toolCallReply]
 	zero, one, split, together, truncated, stopped []byte
+	draftStop                                      []byte
 }
 
 func newToolCallFixture(t *testing.T) *toolCallFixture {
@@ -88,6 +89,8 @@ func newToolCallFixture(t *testing.T) *toolCallFixture {
 	f.split = reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, second), row(wire.FinishStop))
 	f.together = reply(prefix, row(wire.FinishStop, first, second))
 	f.truncated = reply(prefix, row(wire.FinishContinuing, first, second), row(2))
+	f.draftStop = reply(prefix, row(wire.FinishContinuing, text("<EN")),
+		row(wire.FinishContinuing, first), row(2, text("D> discard me")))
 	f.stopped = reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, text("<EN")),
 		row(wire.FinishContinuing, text("D> discard me")), row(wire.FinishStop, second))
 
@@ -132,6 +135,7 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 		{name: "conflict-same-frame", flags: `,"parallel_tool_calls":false`, upstream: f.together, conflict: true},
 		{name: "conflict-late", flags: `,"parallel_tool_calls":false`, upstream: f.split, conflict: true, late: true},
 		{name: "truncated", flags: `,"parallel_tool_calls":false`, finish: "length", upstream: f.truncated},
+		{name: "draft-stop", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "length", upstream: f.draftStop},
 		{name: "stopped", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "tool_calls", upstream: f.stopped, calls: 1},
 	} {
 		for _, stream := range []bool{false, true} {

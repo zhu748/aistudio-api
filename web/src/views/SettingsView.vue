@@ -95,6 +95,14 @@ function restoreTabStop(event: FocusEvent) {
   }
 }
 
+// These cards have their own effective-value endpoints. Invalidate only on
+// an editor write that may have taken effect, never on the cards' own PUTs.
+const yamlWrites = ref(0)
+function onYamlWrite() {
+  yamlWrites.value++
+  void loadConfig()
+}
+
 let readVersion = 0
 onScopeDispose(() => { readVersion++ })
 
@@ -219,6 +227,7 @@ watch(() => keyWrites.revision, loadConfig)
                 @saved="loadConfig"
               />
               <ReconnectCard
+                :yaml-writes="yamlWrites"
                 :visible="activeTab === 'transport'"
                 @saved="loadConfig"
               />
@@ -227,6 +236,7 @@ watch(() => keyWrites.revision, loadConfig)
 
             <ThinkingLevelsCard
               v-else-if="tab.key === 'thinking'"
+              :yaml-writes="yamlWrites"
               @saved="loadConfig"
             />
             <ApiKeyManagerCard
@@ -238,7 +248,7 @@ watch(() => keyWrites.revision, loadConfig)
             <VisualConfigEditor
               v-else-if="tab.key === 'models' && config"
               :initial-config="config"
-              @saved="loadConfig"
+              @reconcile="onYamlWrite"
             />
 
             <div

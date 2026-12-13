@@ -646,12 +646,13 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 				}
 			}
 			if call != nil && !stops.Matched() {
-				flushPending()
-				flushText()
 				if !upstreamStoppedNormally(rawFinish) {
 					recordCompatSignatureDrop(trace, pm, "unconfirmed_tool_call")
 					continue
 				}
+				// Only a delivered tool block separates adjacent text, as in SSE.
+				flushPending()
+				flushText()
 				hasToolUse = true
 				args := call["args"]
 				if args == nil {

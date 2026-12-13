@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -272,8 +274,17 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeHistoryError(w, r.Context(), err, "无法读取请求历史")
 			return
 		}
+		captureBytes := 0
 		for i := range items {
 			items[i].AccountName = s.requestAccountLabel(items[i].AccountID, items[i].AccountName)
+			captureBytes += len(items[i].Payload) + len(items[i].ClientBody)
+		}
+		// Keep the ordinary path for pages with at most one capture's worth of data.
+		if len(items) > 1 && captureBytes > maxStoredPayload {
+			s.writeDownload(w, r, func(out http.ResponseWriter) {
+				writeCapturedPage(out, items, page, pageSize, total)
+			})
+			return
 		}
 		s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 	case path == "/active":
@@ -450,6 +461,38 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Consume this private page after the read transaction closes. Encode one
+// record at a time to avoid a page-sized JSON buffer during a slow download.
+// Match writeReportJSON's envelope, escaping and field order.
+func writeCapturedPage(w http.ResponseWriter, items []history.Record, page, pageSize, total int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	var buf bytes.Buffer
+	flush := func() {
+		if _, err := buf.WriteTo(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	buf.WriteString(`{"items":[`)
+	for i := range items {
+		if i != 0 {
+			buf.WriteByte(',')
+		}
+		if err := enc.Encode(&items[i]); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		items[i] = history.Record{} // Release this row before a potentially blocking write.
+		buf.Truncate(buf.Len() - 1) // Encode appends a newline.
+		if buf.Len() >= downloadChunkBytes && i+1 < len(items) {
+			flush()
+		}
+	}
+	fmt.Fprintf(&buf, `],"page":%d,"page_size":%d,"total":%d}`+"\n", page, pageSize, total)
+	flush()
+}
+
 func (s *Server) writeHistoryError(w http.ResponseWriter, ctx context.Context, err error, detail string) {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -623,15 +666,17 @@ func watchWriteDeadline(ctx context.Context, w http.ResponseWriter, sendTimeout 
 	return set, cleanup
 }
 
+const downloadChunkBytes = 32 << 10
+
 type downloadWriter struct {
 	http.ResponseWriter
 	setDeadline func(bool) error
 }
 
-// json.Encoder sends the entire page with one Write. Renew the stall
+// A JSON write may contain an entire report. Renew the stall
 // timeout in the same sized chunks as a file copy, retaining the total limit.
 func (w downloadWriter) Write(p []byte) (int, error) {
-	for part := range slices.Chunk(p, 32<<10) {
+	for part := range slices.Chunk(p, downloadChunkBytes) {
 		// Cancellation between chunks doesn't interrupt a socket write. An
 		// ordinary return would finish the truncated response with a clean EOF.
 		if err := w.setDeadline(true); err != nil {

@@ -10,7 +10,9 @@ import { disconnectGraceInput } from './disconnectGraceInput.ts'
 type Api = Pick<typeof systemApi, 'getReconnectConfig' | 'updateReconnectConfig'>
 type Receipt = 'observe' | 'keep' | 'replace'
 
-export function useReconnectSettings(visible: () => boolean, api: Api, saved: () => void) {
+export function useReconnectSettings(
+  visible: () => boolean, api: Api, saved: () => void, yamlWrites: () => number = () => 0,
+) {
   const current = shallowRef<ReconnectConfig | null>(null)
   const draft = ref(''), revision = ref<string | null>(null)
   const readError = ref(''), writeError = ref('')
@@ -90,6 +92,12 @@ export function useReconnectSettings(visible: () => boolean, api: Api, saved: ()
   }
 
   onMounted(() => { void read('observe') })
+  watch(yamlWrites, async version => {
+    // A document write can affect the card even while hidden. Keep
+    // its own draft and field revision; only the dedicated GET can rebase it.
+    if (action.value) await action.value
+    if (active && version === yamlWrites()) await run(read('observe'))
+  })
   usePageRefresh(async () => {
     if (!visible()) return
     const owner = visit

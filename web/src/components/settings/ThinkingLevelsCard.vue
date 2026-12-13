@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { ThinkingLevelModel, ThinkingLevelsConfig } from '@/types/system.ts'
 import { chipLabel, useThinkingLevelDrafts } from './useThinkingLevelDrafts.ts'
@@ -13,12 +13,14 @@ import { errorMessage } from '@/utils/errors.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 
+const props = defineProps<{ yamlWrites: number }>()
 const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 
 /** 下拉框「遵循档案 / 默认」的占位值（空串），与 null 档位区分。 */
 const INHERIT = ''
 
+const awaitingYamlRead = ref(false)
 const reading = ref<'load' | 'refresh' | null>(null)
 const pendingSave = shallowRef<Promise<ThinkingLevelsConfig> | null>(null)
 const saving = computed(() => !!pendingSave.value)
@@ -107,6 +109,7 @@ async function loadConfig(force = false) {
     const res = await systemApi.getThinkingLevelsConfig(force)
     if (!current()) return refreshSuperseded
     applyPayload(res)
+    awaitingYamlRead.value = false
     if (force) toast.success(`已刷新模型目录，共 ${res.models.length} 个模型`)
     return true
   } catch (err: unknown) {
@@ -119,7 +122,7 @@ async function loadConfig(force = false) {
 }
 
 async function handleSave() {
-  if (!active || saving.value) return
+  if (!active || saving.value || awaitingYamlRead.value) return
   const payload = drafts.submit(models.value)
   if (!payload.models.length) return
   reads.invalidate()
@@ -146,6 +149,11 @@ onMounted(() => {
   void loadConfig()
 })
 usePageRefresh(() => loadConfig())
+watch(() => props.yamlWrites, () => {
+  // A model PUT has no revision guard. Don't submit from a known stale snapshot.
+  awaitingYamlRead.value = true
+  void loadConfig()
+})
 </script>
 
 <template>
@@ -182,7 +190,7 @@ usePageRefresh(() => loadConfig())
           variant="primary"
           size="sm"
           :loading="saving || reading === 'load'"
-          :disabled="dirtyCount === 0"
+          :disabled="dirtyCount === 0 || awaitingYamlRead"
           @click="handleSave"
         >
           <Save class="w-3.5 h-3.5" />
@@ -190,6 +198,14 @@ usePageRefresh(() => loadConfig())
         </Button>
       </template>
     </SettingsCardHeader>
+
+    <p
+      v-if="awaitingYamlRead"
+      role="status"
+      class="text-xs text-amber-800"
+    >
+      配置文件可能已更新，请核对下方档位和锁定状态。{{ reading || saving ? '正在核对…' : '请用顶部刷新按钮重试。' }}
+    </p>
 
     <!-- 说明 -->
     <div
