@@ -132,7 +132,7 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   props.model = ' B '; await nextTick()
   d.search.value = 'first'; d.level.value = 'WARNING'
   jest.advanceTimersByTime(300); await nextTick()
-  expect(sent()).toEqual({ page: '1', search: 'first', level: 'WARNING', model: 'B', category: 'model', request_id: '', account_id: '' })
+  expect(sent()).toEqual({ page: '1', search: 'first', level: 'WARNING', model: ' B ', category: 'model', request_id: '', account_id: '' })
   d.search.value = 'draft'; d.level.value = 'ERROR'
   await d.turn(1)
   expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
@@ -199,7 +199,7 @@ afterEach(() => {
   if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
   else Reflect.deleteProperty(globalThis, 'EventSource')
 })
-function liveRows(protectedLogs = false) {
+function liveRows(protectedLogs = false, query: Record<string, unknown> = {}) {
   const sources: Source[] = []
   class Source extends EventTarget {
     static CLOSED = 2
@@ -214,7 +214,7 @@ function liveRows(protectedLogs = false) {
     }
   }
   Object.defineProperty(globalThis, 'EventSource', { value: Source, configurable: true })
-  const ui = filters({}, protectedLogs)
+  const ui = filters(query, protectedLogs)
   Object.assign(document, { hidden: false })
   document.dispatchEvent(new Event('visibilitychange'))
   const source = () => sources.at(-1)!
@@ -230,6 +230,92 @@ function liveRows(protectedLogs = false) {
   const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
   return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
 }
+
+test('log links use each final value, not a comma join, from initial render through reconnect', async () => {
+  const ui = liveRows(false, {
+    category: ['model', ' SYSTEM '], model: ['old', 'new,model'], request_id: ['x', 'req+2'],
+    account_id: ['a', '账户'], search: ['before', 'after'],
+  })
+  expect(ui.state()).toEqual({ category: 'system', request_id: 'req+2', model: 'new,model', account_id: '账户', search: 'after' })
+  const params = () => new URL(ui.source().url, 'http://local').searchParams
+  expect(params().getAll('model')).toEqual(['new,model'])
+  expect(params().get('category')).toBe('system')
+  expect(params().get('account_id')).toBe('账户')
+  expect(params().get('request_id')).toBe('req+2')
+  expect(params().has('search')).toBe(false)
+  ui.ready(); ui.snapshot(2, ['before', 'AFTER'])
+  expect(ui.d.visibleLogs.value.map((e: { message: string }) => e.message)).toEqual(['AFTER'])
+  await ui.navigate({ category: ['all', '  '], model: ['new', null], request_id: ['old', ''], account_id: ['a', null], search: ['x', null] })
+  expect(ui.state()).toEqual(defaults)
+  jest.advanceTimersByTime(300)
+  expect(params().get('category')).toBe('model')
+  for (const key of ['account_id', 'model', 'request_id']) expect(params().has(key)).toBe(false)
+})
+
+test('equivalent final log values do not replace edits, reset the archive draft or reconnect', async () => {
+  const ui = liveRows(false, initial)
+  ui.d.requestFilter.value = 'local'
+  ui.d.searchInput.value = 'draft'
+  await nextTick(); jest.advanceTimersByTime(300)
+  const current = ui.source(), revision = ui.d.linkedSearchRevision.value
+  await ui.navigate({ ...initial, request_id: ['old', initial.request_id], search: ['before', initial.search] })
+  jest.advanceTimersByTime(300)
+  expect(ui.state()).toEqual({ ...initial, request_id: 'local', search: 'draft' })
+  expect(ui.d.linkedSearchRevision.value).toBe(revision)
+  expect(current.closed).toBe(false)
+  await ui.navigate({ ...initial, search: ['x', null] })
+  expect(ui.d.search.value).toBe('')
+  expect(ui.d.linkedSearchRevision.value).toBe(revision + 1)
+  await ui.navigate({ ...initial, search: '' })
+  expect(ui.d.linkedSearchRevision.value).toBe(revision + 1)
+  await ui.navigate({ ...initial, search: undefined })
+  expect(ui.d.linkedSearchRevision.value).toBe(revision + 2)
+})
+
+test('linked IDs and custom categories remain exact; manually edited filters still trim padding', async () => {
+  const ui = liveRows(false, { category: ' Custom ', request_id: '  ', model: ' models/m ', account_id: ' a ' })
+  const params = () => Object.fromEntries(new URL(ui.source().url, 'http://local').searchParams)
+  expect(params()).toMatchObject({ category: ' Custom ', request_id: '  ', model: ' models/m ', account_id: ' a ' })
+  ui.d.modelFilter.value = ' B '
+  await nextTick(); jest.advanceTimersByTime(300)
+  expect(params()).toMatchObject({ category: ' Custom ', request_id: '  ', model: 'B', account_id: ' a ' })
+  const source = ui.source()
+  ui.d.modelFilter.value = 'B'
+  await nextTick(); jest.advanceTimersByTime(300)
+  expect(source.closed).toBe(false)
+})
+
+test('switching to archive takes the latest live keyword without a trailing debounce', async () => {
+  const ui = liveRows(false, { search: 'before' })
+  ui.d.searchInput.value = 'new keyword'
+  await nextTick(); jest.advanceTimersByTime(50)
+  expect(ui.d.search.value).toBe('before')
+  ui.d.historical.value = true
+  await nextTick()
+  expect(ui.d.search.value).toBe('new keyword')
+  await ui.navigate({ search: 'updated' })
+  jest.advanceTimersByTime(400)
+  expect(ui.d.search.value).toBe('updated')
+})
+
+test('live keywords match individual fields, including timestamps, stages and fingerprint metadata', () => {
+  const ui = liveRows(); ui.ready()
+  const entry = { ts: '2026-12-13 10:30:00', ts_ms: 100, name: 'logger', category: 'system', stage: 'transport',
+    message: 'response received', level: 'INFO', model: 'models/m', request_id: 'req-X', account_id: 'acct-1',
+    sig_meta: { fingerprints: ['AC12BD34'] } }
+  ui.source().frame('snapshot', { logs: [entry] })
+  const count = (needle: string) => { ui.d.search.value = needle; return ui.d.visibleLogs.value.length }
+  expect(count('response received')).toBe(1)
+  expect(count('received logger')).toBe(0)
+  expect(count('req-X models')).toBe(0)
+  for (const term of ['RESPONSE rec', 'Logger', 'INFO', 'system', '10:30', 'Transport', 'req-x', 'models/m', 'acct-1', 'ac12bd34']) {
+    expect(count(term)).toBe(1)
+  }
+  ui.row(2, 'new entry'); ui.flush()
+  expect(count('ac12bd34')).toBe(1)
+  expect(count('new entry')).toBe(1)
+})
+
 test('a scroll gesture defers an incoming batch only until 100 ms of quiet', () => {
   const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
   const now = spyOn(performance, 'now').mockReturnValue(0)

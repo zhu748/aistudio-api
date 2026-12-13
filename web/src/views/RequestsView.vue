@@ -20,6 +20,7 @@ import {
   downloadBlob,
 } from '@/utils/requests.ts'
 import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
+import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -75,17 +76,10 @@ const slowOnly = computed({
   set: (enabled: boolean) => { filters.value.min_elapsed_ms = enabled ? String(slowThreshold) : undefined },
 })
 const filterKeys = Object.keys(filters.value) as (keyof typeof filters.value)[]
-// Match the gateway's last-value query parser. Vue uses null for a bare
-// parameter: that is an empty value, not a missing key.
-function queryValue(key: string): string | undefined {
-  const value = route.query[key]
-  const last = Array.isArray(value) ? value[value.length - 1] : value
-  return last === null ? '' : last
-}
 const appliedFilters = computed(() => {
   const result: Record<string, string> = {}
   for (const key of filterKeys) {
-    const value = queryValue(key)
+    const value = lastQueryValue(route.query[key])
     if (value === undefined) continue
     // Empty text is a no-op. Empty numeric and boolean filters must reach validation.
     if (value || key === 'since' || key === 'until' || key === 'min_elapsed_ms' || key === 'retried')
@@ -104,7 +98,7 @@ function syncTimeFields(replaceDrafts: boolean) {
   }
 }
 const appliedFilterCount = computed(() => Object.keys(appliedFilters.value).length)
-const rawPage = computed(() => queryValue('page') ?? '1')
+const rawPage = computed(() => lastQueryValue(route.query.page) ?? '1')
 const submitted = computed(() => ({
   page: historyPage(rawPage.value),
   scope: JSON.stringify(appliedFilters.value),

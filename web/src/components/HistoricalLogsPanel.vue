@@ -21,10 +21,10 @@ const level = ref('INFO')
 function archiveFilters() {
   return {
     search: search.value,
-    request_id: props.requestId.trim(),
+    request_id: props.requestId,
     category: props.category,
-    model: props.model.trim(),
-    account_id: props.accountId.trim(),
+    model: props.model,
+    account_id: props.accountId,
     level: level.value,
   }
 }

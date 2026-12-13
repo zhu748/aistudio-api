@@ -9,6 +9,7 @@ import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
 import { useRoute } from 'vue-router'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import Button from '@/components/ui/Button.vue'
@@ -18,29 +19,28 @@ import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 const route = useRoute()
-function linkedValue(key: string) {
-  const raw = route.query[key]
+// Compare the selected value, not the array. Earlier occurrences and
+// unrelated navigation must not reset a local edit or replace a live stream.
+function linkedFilter(key: string) {
+  const linked = computed(() => lastQueryValue(route.query[key]))
+  const draft = ref(linked.value ?? '')
+  watch(linked, value => { draft.value = value ?? '' })
+  // Keep the original padding for a linked value. Trim only a different draft.
+  const sent = computed(() => draft.value === linked.value ? draft.value : draft.value.trim())
+  return [draft, sent] as const
+}
+function linkedCategory() {
+  const raw = lastQueryValue(route.query.category)
   if (raw === undefined) return undefined
-  return key === 'category' && typeof raw !== 'string' ? 'model' : String(raw || '')
+  // Only built-in categories ignore case and whitespace. All other names are exact.
+  const match = /^\p{White_Space}*(?:(model|system|thought_signature|all)\p{White_Space}*)?$/u.exec(raw.toLowerCase())
+  return match ? match[1] ?? 'model' : raw
 }
-function watchLinked(key: string, apply: (value: string | undefined) => void) {
-  watch(() => route.query[key], (next, prev) => {
-    // Vue Router may recreate an equal array on an unrelated navigation.
-    if (Array.isArray(next) && Array.isArray(prev) && next.length === prev.length
-      && next.every((value, i) => value === prev[i])) return
-    apply(linkedValue(key))
-  })
-}
-// Only a change to this URL field replaces its local edit; removal restores its default.
-function linkedFilter(key: string, fallback = '') {
-  const field = ref(linkedValue(key) ?? fallback)
-  watchLinked(key, value => { field.value = value ?? fallback })
-  return field
-}
-const category = linkedFilter('category', 'model')
-const requestFilter = linkedFilter('request_id')
-const modelFilter = linkedFilter('model')
-const accountFilter = linkedFilter('account_id')
+const category = ref(linkedCategory() ?? 'model')
+watch(linkedCategory, value => { category.value = value ?? 'model' })
+const [requestFilter, requestId] = linkedFilter('request_id')
+const [modelFilter, model] = linkedFilter('model')
+const [accountFilter, accountId] = linkedFilter('account_id')
 const historical = ref(false)
 // Scope live positions to their ring and keep them out of the search index.
 type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number; snapshot_seq?: number }
@@ -51,7 +51,8 @@ const capacity = ref(0)
 const loadError = ref('')
 const level = ref<string>('INFO')
 const linkedSearchRevision = ref(0)
-const searchInput = ref(linkedValue('search') ?? '')
+const linkedSearch = computed(() => lastQueryValue(route.query.search))
+const searchInput = ref(linkedSearch.value ?? '')
 const search = ref(searchInput.value)
 const order = ref<'desc' | 'asc'>('desc')
 const live = ref(true)
@@ -92,15 +93,6 @@ const connLabel: Record<string, string> = {
   retrying: '断线重连…',
 }
 
-const visibleLogs = computed(() => {
-  const needle = search.value.trim().toLowerCase()
-  const list = entries.value
-  const descending = order.value === 'desc'
-  if (!needle) return descending ? list.slice().reverse() : list
-  const matches = list.filter((e) => searchTextOf(e).includes(needle))
-  return descending ? matches.reverse() : matches
-})
-
 function applyFingerprintFilter(fp: string) {
   searchInput.value = fp
   search.value = fp
@@ -108,23 +100,21 @@ function applyFingerprintFilter(fp: string) {
 }
 
 const categoryOptions = [
-  { value: 'model', label: '模型请求' },
-  { value: 'thought_signature', label: 'ThoughtSignature' },
-  { value: 'system', label: '系统日志' },
-  { value: 'all', label: '全部日志' },
+  { value: 'model', label: '模型请求', description: '仅展示模型调用及其签名、切号和网络异常' },
+  {
+    value: 'thought_signature', label: 'ThoughtSignature',
+    description: '专项追踪 thoughtSignature 客户端回传、温/冷缓存恢复、SKIP 兜底与上游收发指纹',
+  },
+  { value: 'system', label: '系统日志', description: '系统操作、后台任务与服务诊断' },
+  { value: 'all', label: '全部日志', description: '模型请求、思维签名与系统诊断全量日志' },
 ]
+const categoryDescription = computed(() => categoryOptions.find(option => option.value === category.value)?.description
+  ?? `按分类或日志名称精确匹配：${category.value}`)
 
 const orderOptions = [
   { value: 'desc', label: '最新在前' },
   { value: 'asc', label: '时间正序' },
 ]
-
-const categoryDescriptions: Record<string, string> = {
-  model: '仅展示模型调用及其签名、切号和网络异常',
-  thought_signature: '专项追踪 thoughtSignature 客户端回传、温/冷缓存恢复、SKIP 兜底与上游收发指纹',
-  system: '系统操作、后台任务与服务诊断',
-  all: '模型请求、思维签名与系统诊断全量日志',
-}
 
 const keyMap = new WeakMap<LogEntry, number>()
 let seqCounter = 0
@@ -138,18 +128,38 @@ function keyOf(entry: LogEntry): number {
   return key
 }
 
-// 检索串缓存：关键词过滤每 100ms 随批量追加重算一次，原实现逐条
-// JSON.stringify(sig_meta) + 整串 toLowerCase，1000 条时是每批数千次
-// 字符串分配。条目对象在生命周期内不变，按对象身份缓存一次即可。
-const searchIndexMap = new WeakMap<LogEntry, string>()
-function searchTextOf(entry: LogEntry): string {
-  let text = searchIndexMap.get(entry)
-  if (text === undefined) {
-    text = `${entry.message} ${entry.name} ${entry.level} ${entry.request_id || ''} ${entry.model || ''} ${entry.account_id || ''}${entry.sig_meta ? ` ${JSON.stringify(entry.sig_meta)}` : ''}`.toLowerCase()
-    searchIndexMap.set(entry, text)
+// Entries are immutable. Cache lower-case fields across edits and the latest
+// match across batches; never create matches across adjacent fields.
+type SearchIndex = { message: string; fields?: string[]; needle: string; found: boolean }
+const searchIndex = new WeakMap<LogEntry, SearchIndex>()
+function matchesSearch(entry: LogEntry, needle: string) {
+  let index = searchIndex.get(entry)
+  if (!index) {
+    index = { message: entry.message?.toLowerCase() ?? '', needle: '', found: false }
+    searchIndex.set(entry, index)
   }
-  return text
+  if (needle === index.needle) return index.found
+  index.needle = needle
+  index.found = index.message.includes(needle)
+  if (!index.found) {
+    // A message match doesn't require serializing the optional signature metadata.
+    index.fields ??= [entry.name, entry.level, entry.stage, entry.ts, entry.category,
+      entry.request_id, entry.model, entry.account_id, entry.sig_meta && JSON.stringify(entry.sig_meta)]
+      .map(text => text?.toLowerCase() ?? '')
+    index.found = index.fields.some(field => field.includes(needle))
+  }
+  return index.found
 }
+
+const searchTerm = computed(() => search.value.trim().toLowerCase())
+const visibleLogs = computed(() => {
+  const needle = searchTerm.value
+  const list = entries.value
+  const descending = order.value === 'desc'
+  if (!needle) return descending ? list.slice().reverse() : list
+  const matches = list.filter(entry => matchesSearch(entry, needle))
+  return descending ? matches.reverse() : matches
+})
 
 function parseEventData<T>(ev: Event): T | null {
   try {
@@ -306,9 +316,9 @@ async function openStream(seq: number) {
   params.set('snapshot_positions', '1')
   params.set('limit', String(SNAPSHOT_LIMIT))
   params.set('category', category.value)
-  if (requestFilter.value.trim()) params.set('request_id', requestFilter.value.trim())
-  if (modelFilter.value.trim()) params.set('model', modelFilter.value.trim())
-  if (accountFilter.value.trim()) params.set('account_id', accountFilter.value.trim())
+  if (requestId.value) params.set('request_id', requestId.value)
+  if (model.value) params.set('model', model.value)
+  if (accountId.value) params.set('account_id', accountId.value)
 
   const authRequired = authStore.authEnabled
   if (authRequired) {
@@ -465,19 +475,25 @@ async function handleClear() {
 const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
   enabled: () => live.value && !historical.value,
   level,
-  scope: [category, requestFilter, modelFilter, accountFilter],
+  scope: [category, requestId, model, accountId],
   open: openStream,
   close: closeStream,
   idle: () => { connState.value = 'idle' },
   clearScope: () => { entries.value = []; loadError.value = '' },
 })
 
-watchLinked('search', value => {
+watch(linkedSearch, value => {
   searchInput.value = search.value = value ?? ''
   linkedSearchRevision.value++
 })
-watch(searchInput, (_, __, onCleanup) => {
-  const timer = setTimeout(() => { search.value = searchInput.value }, 300)
+watch([searchInput, historical], ([text, archive], _, onCleanup) => {
+  // Seed the archive before it mounts. A later live timer must not replace an archive draft.
+  if (archive) {
+    search.value = text
+    return
+  }
+  if (text === search.value) return
+  const timer = setTimeout(() => { search.value = text }, 300)
   onCleanup(() => clearTimeout(timer))
 })
 
@@ -580,8 +596,8 @@ usePageRefresh(() => {
             idle-class="text-slate-600 hover:text-slate-900"
             @update:model-value="category = $event"
           />
-          <p class="mt-2 text-xs leading-relaxed text-slate-600">
-            {{ categoryDescriptions[category] || categoryDescriptions.all }}
+          <p class="mt-2 text-xs leading-relaxed text-slate-600 [overflow-wrap:anywhere]">
+            {{ categoryDescription }}
           </p>
         </div>
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -615,9 +631,9 @@ usePageRefresh(() => {
     <HistoricalLogsPanel
       v-if="historical"
       :category="category"
-      :request-id="requestFilter"
-      :model="modelFilter"
-      :account-id="accountFilter"
+      :request-id="requestId"
+      :model="model"
+      :account-id="accountId"
       :initial-search="search"
       :linked-search-revision="linkedSearchRevision"
     />
