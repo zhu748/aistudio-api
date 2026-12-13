@@ -51,7 +51,8 @@ async function loadData() {
   return accounts === undefined ? refreshSuperseded : accounts && metrics
 }
 
-usePolling(readPool, 10000)
+const poolPollInterval = 10000
+usePolling(readPool, poolPollInterval, { initialDelayMs: accountsStore.initialPoolDelay('dashboard', poolPollInterval) })
 usePolling(systemStore.fetchStats, 30000)
 usePageRefresh(loadData)
 watch(() => systemStore.historyGeneration, systemStore.fetchStats)

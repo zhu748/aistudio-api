@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, useId, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, useId, nextTick, watch, onUnmounted } from 'vue'
 import { HelpCircle, CheckCircle2 } from 'lucide-vue-next'
 import { CONFIG_SCHEMA } from './schema.ts'
 
@@ -58,10 +58,6 @@ function closeTip() {
   show.value = false
 }
 
-function handleViewportChange() {
-  if (show.value) updatePosition()
-}
-
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') closeTip()
 }
@@ -107,19 +103,24 @@ function handleDocumentClick(e: MouseEvent) {
   }
 }
 
-onMounted(() => {
+// An expanded form can contain hundreds of closed tips. Only visible
+// tips need global listeners, including scrolls inside nested panels.
+watch(show, (visible, _, onCleanup) => {
+  if (!visible) return
   document.addEventListener('click', handleDocumentClick)
   document.addEventListener('keydown', handleKeydown)
-  window.addEventListener('scroll', handleViewportChange, true)
-  window.addEventListener('resize', handleViewportChange)
+  window.addEventListener('scroll', updatePosition, true)
+  window.addEventListener('resize', updatePosition)
+  onCleanup(() => {
+    document.removeEventListener('click', handleDocumentClick)
+    document.removeEventListener('keydown', handleKeydown)
+    window.removeEventListener('scroll', updatePosition, true)
+    window.removeEventListener('resize', updatePosition)
+  })
 })
 
 onUnmounted(() => {
   if (hideTimer) clearTimeout(hideTimer)
-  document.removeEventListener('click', handleDocumentClick)
-  document.removeEventListener('keydown', handleKeydown)
-  window.removeEventListener('scroll', handleViewportChange, true)
-  window.removeEventListener('resize', handleViewportChange)
 })
 </script>
 

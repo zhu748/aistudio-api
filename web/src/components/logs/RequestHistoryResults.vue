@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { ChevronRight, ListChecks } from 'lucide-vue-next'
-import type { RequestSummary } from '@/api/operations.ts'
+import type { RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import Button from '@/components/ui/Button.vue'
 import { duration, protocolLabels, requestResultClass, requestResultLabel } from '@/utils/requests.ts'
 
 defineProps<{
-  rows: RequestSummary[]
+  rows: RequestHistoryRow[]
   loading: boolean
   sameFilters: boolean
+  showingSnapshot: boolean
 }>()
 
-const emit = defineEmits<{ show: [row: RequestSummary] }>()
+const emit = defineEmits<{ show: [row: RequestHistoryRow] }>()
 
 function shortId(id: string) {
   return id.length > 16 ? `${id.slice(0, 16)}…` : id
@@ -25,8 +26,13 @@ function shortId(id: string) {
     >
       已完成请求
     </h2>
-    <p class="mt-1 text-xs text-slate-600">
-      查看每次调用的模型、结果、耗时和详情。
+    <p
+      class="mt-1 text-xs text-slate-600"
+      aria-live="polite"
+    >
+      {{ showingSnapshot
+        ? (loading ? '已显示上次记录，正在更新…' : '当前显示上次读取的记录')
+        : '查看每次调用的模型、结果、耗时和详情。' }}
     </p>
   </div>
   <div

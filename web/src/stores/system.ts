@@ -167,6 +167,20 @@ export const useSystemStore = defineStore('system', () => {
     }
   }
 
+  function resetSessionSnapshots() {
+    pendingStats?.controller.abort()
+    pendingStats = undefined
+    stats.value = null
+    statsError.value = null
+    loading.value = false
+    healthLatest.invalidate()
+    detailsReads.cancel()
+    summaryReads.cancel()
+    rotation.value = null
+    rotationHealth.value = {}
+    rotationError.value = null
+  }
+
   function fetchRotation() {
     return readRotation('full')
   }
@@ -234,6 +248,7 @@ export const useSystemStore = defineStore('system', () => {
     applyStatsRange,
     fetchStats,
     fetchRotation,
+    resetSessionSnapshots,
     fetchRotationSummary,
     clearCooldown,
     forceNextAccount,

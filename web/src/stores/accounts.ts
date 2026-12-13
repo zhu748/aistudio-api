@@ -24,16 +24,29 @@ type ReadMode = 'join' | 'fresh'
 type PoolRead = (signal: AbortSignal, current: () => boolean) => Promise<boolean | undefined>
 
 // 同一会话、同一种读取才共享在途结果。写后对账必须另起一代，不能复用写前的快照。
-function usePoolRead() {
+function usePoolRead(trackDeadline = false) {
   const owner = useReadOwner()
   let pending: { session: number; read: PoolRead; result: Promise<boolean | undefined> } | undefined
 
-  return (read: PoolRead, mode: ReadMode) => {
+  // Keep timing only; the snapshot remains in the existing store.
+  const succeeded = trackDeadline ? new Map<PoolRead, { session: number; at: number }>() : undefined
+  function run(read: PoolRead, mode: ReadMode) {
     const session = getTokenGeneration()
     if (mode === 'join' && pending?.session === session && pending.read === read) return pending.result
+    if (mode === 'fresh') succeeded?.clear()
+    else succeeded?.delete(read)
     const signal = owner.begin()
     if (!signal) return Promise.resolve(undefined)
-    const result = read(signal, () => owner.owns(signal) && session === getTokenGeneration()).finally(() => {
+    const current = () => owner.owns(signal) && session === getTokenGeneration()
+    const result = read(signal, current).then(ok => {
+      if (succeeded && current()) {
+        if (ok === true) succeeded.set(read, { session, at: performance.now() })
+        // A current partial failure may mix newly read fields with the older
+        // full report. Do not defer revalidation on either view.
+        else if (ok === false) succeeded.clear()
+      }
+      return ok
+    }).finally(() => {
       if (owner.owns(signal)) {
         pending = undefined
         owner.finish(signal)
@@ -42,11 +55,20 @@ function usePoolRead() {
     pending = { session, read, result }
     return result
   }
+  function remaining(read: PoolRead, intervalMs: number) {
+    const session = getTokenGeneration()
+    // Let the current view join, or supersede an unfinished read of the
+    // other view. A pending read could have an incomplete/failed snapshot.
+    if (pending?.session === session) return 0
+    const last = succeeded?.get(read)
+    return last?.session === session ? Math.max(0, last.at + intervalMs - performance.now()) : 0
+  }
+  return { run, remaining }
 }
 
 function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise<T[]>) {
   const state = ref<'loading' | 'ready' | 'error'>('loading')
-  const run = usePoolRead()
+  const { run } = usePoolRead()
   const read: PoolRead = async (signal, current) => {
     try {
       const data = await list(signal)
@@ -154,7 +176,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   const poolHealth = computed(() => summary.value.counts)
   const sidebarReady = computed(() => summary.value.sidebarReady)
 
-  const runPool = usePoolRead()
+  const { run: runPool, remaining: remainingPool } = usePoolRead(true)
   const { state: presetState, refresh: fetchPresets } = useDirectory(presets, signal => accountsApi.listPresets(signal))
   const { state: groupState, refresh: fetchGroups } = useDirectory(groups, signal => accountsApi.listGroups(signal))
   // fetchAll 错误去重：同一错误文本只弹一次 toast，恢复后重新武装
@@ -175,6 +197,28 @@ export const useAccountsStore = defineStore('accounts', () => {
   const summaryOnly: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotationSummary, signal, current)
   const fetchAll = (mode: ReadMode = 'fresh') => runPool(full, mode)
   const fetchDashboard = (mode: ReadMode = 'fresh') => runPool(summaryOnly, mode)
+
+  let accountSession = getTokenGeneration()
+  function syncReadSession() {
+    const session = getTokenGeneration()
+    if (accountSession === session) return
+    accountSession = session
+    accounts.value = []
+    activeAccount.value = null
+    presets.value = []
+    groups.value = []
+    presetState.value = 'loading'
+    groupState.value = 'loading'
+    loading.value = false
+    lastFetchError = ''
+    rowCache.clear()
+    receipts.clear()
+    systemStore.resetSessionSnapshots()
+  }
+
+  function initialPoolDelay(view: 'full' | 'dashboard', intervalMs: number) {
+    return remainingPool(view === 'full' ? full : summaryOnly, intervalMs)
+  }
 
   async function fetchAccounts(readRotation: () => Promise<boolean>, signal: AbortSignal, isLatest: () => boolean) {
     const receiptsAtStart = receiptVersion
@@ -241,8 +285,10 @@ export const useAccountsStore = defineStore('accounts', () => {
     },
   ): Promise<T | null> {
     const toast = useToastStore()
+    const session = getTokenGeneration()
     try {
       const result = await fn()
+      if (session !== getTokenGeneration()) return null
       if (typeof opts.success === 'function') {
         const message = opts.success(result)
         if (message) toast.success(message)
@@ -250,8 +296,9 @@ export const useAccountsStore = defineStore('accounts', () => {
         toast.success(opts.success)
       }
       await (opts.refresh ?? fetchAll)()
-      return result
+      return session === getTokenGeneration() ? result : null
     } catch (err: unknown) {
+      if (session !== getTokenGeneration()) return null
       toast.error(errorMessage(err, opts.failure))
       if (opts.refreshOnError) await (opts.refresh ?? fetchAll)()
       return null
@@ -470,6 +517,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     importing,
     fetchAll,
     fetchDashboard,
+    initialPoolDelay,
+    syncReadSession,
     activateAccount,
     deleteAccount,
     deleteCookieGroup,

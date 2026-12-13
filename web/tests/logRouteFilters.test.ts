@@ -230,6 +230,72 @@ function liveRows(protectedLogs = false) {
   const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
   return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
 }
+test('a scroll gesture defers an incoming batch only until 100 ms of quiet', () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
+  const now = spyOn(performance, 'now').mockReturnValue(0)
+  ui.row(2, 'one')
+  now.mockReturnValue(80); ui.d.onLogGesture()
+  now.mockReturnValue(100); ui.flush()
+  ui.row(3, 'two')
+  expect(ui.shown()).toEqual(['old'])
+  now.mockReturnValue(180); jest.advanceTimersByTime(80)
+  expect(ui.shown()).toEqual(['old', 'one', 'two'])
+})
+
+test('continuous gestures cannot starve a batch or reorder subsequent snapshots', () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
+  const now = spyOn(performance, 'now').mockReturnValue(0)
+  ui.row(2, 'one')
+  for (let ms = 100; ms <= 500; ms += 100) {
+    now.mockReturnValue(ms); ui.d.onLogGesture()
+    ui.flush()
+    expect(ui.shown()).toEqual(ms < 500 ? ['old'] : ['old', 'one'])
+  }
+  ui.row(3, 'two')
+  now.mockReturnValue(600); ui.d.onLogGesture(); ui.flush()
+  expect(ui.shown()).toEqual(['old', 'one'])
+  ui.ready('B'); ui.snapshot(1, ['new'])
+  now.mockReturnValue(1100); jest.advanceTimersByTime(500)
+  expect(ui.shown()).toEqual(['new'])
+})
+
+test('clearing while a scroll batch is waiting only drops rows before the cut', () => {
+  const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
+  const now = spyOn(performance, 'now').mockReturnValue(0)
+  ui.row(2, 'cut'); ui.row(3, 'after')
+  now.mockReturnValue(100); ui.d.onLogGesture(); ui.flush()
+  ui.source().frame('clear', { ring_id: 'A', cleared_through: 2 })
+  expect(ui.shown()).toEqual([])
+  now.mockReturnValue(200); ui.flush()
+  expect(ui.shown()).toEqual(['after'])
+})
+
+test('automatic following and full batches still flush on the normal interval', async () => {
+  const ui = liveRows(); ui.ready()
+  const now = spyOn(performance, 'now').mockReturnValue(0)
+  const frame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame')
+  const follow = mock(() => 1)
+  Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: follow })
+  try {
+    ui.d.order.value = 'asc'
+    await nextTick()
+    ui.d.autoScroll.value = true
+    ui.row(1, 'following')
+    now.mockReturnValue(100); ui.d.onLogGesture(); ui.flush()
+    expect(ui.shown()).toEqual(['following'])
+    expect(follow).toHaveBeenCalledTimes(1)
+    ui.d.autoScroll.value = false
+    for (let seq = 2; seq <= 1001; seq++) ui.row(seq, String(seq))
+    now.mockReturnValue(200); ui.d.onLogGesture(); ui.flush()
+    expect(ui.shown()).toHaveLength(1000)
+    expect(ui.shown().at(-1)).toBe('1001')
+    expect(follow).toHaveBeenCalledTimes(1)
+  } finally {
+    if (frame) Object.defineProperty(globalThis, 'requestAnimationFrame', frame)
+    else Reflect.deleteProperty(globalThis, 'requestAnimationFrame')
+  }
+})
+
 test('topbar live refresh waits for the new log snapshot, not for a socket open or earlier source', async () => {
   const ui = liveRows(); ui.ready(); ui.snapshot(1, ['old'])
   const old = ui.source()

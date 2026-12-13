@@ -57,7 +57,8 @@ async function readDirectory() {
   const results = await Promise.all([accountsStore.fetchPresets(), accountsStore.fetchGroups()])
   return results.includes(undefined) ? refreshSuperseded : results.every(Boolean)
 }
-usePolling(readPool, 8000)
+const poolPollInterval = 8000
+usePolling(readPool, poolPollInterval, { initialDelayMs: accountsStore.initialPoolDelay('full', poolPollInterval) })
 usePolling(readDirectory, 60000)
 usePageRefresh(async () => (await readPool()) ?? refreshSuperseded)
 usePageRefresh(readDirectory)

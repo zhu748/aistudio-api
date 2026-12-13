@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, nextTick, watch, onMounted, onBeforeUnmount, useId } from 'vue'
+import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
+import { useSystemStore } from '@/stores/system.ts'
 import { useRefreshFeedback } from '@/composables/usePageRefresh.ts'
 import { isTopModal, setModalScroll } from '@/composables/modalScroll.ts'
 import { useRoute, useRouter } from 'vue-router'
@@ -18,7 +20,10 @@ const router = useRouter()
 const auth = useAuthStore()
 const { confirm } = useConfirm()
 const accountsStore = useAccountsStore()
+accountsStore.syncReadSession()
 const toast = useToastStore()
+const systemStore = useSystemStore()
+provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 
 const desktopQuery = window.matchMedia('(min-width: 64rem)')
 const mobile = ref(!desktopQuery.matches)

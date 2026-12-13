@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { createRenderer } from 'vue'
-import { usePolling, type PollingHandle } from '../src/composables/usePolling.ts'
+import { usePolling, type PollingHandle, type PollingOptions } from '../src/composables/usePolling.ts'
 
 // Exercise the real component lifecycle without a browser or wall-clock timers.
 const renderer = createRenderer<object, object>({
@@ -9,11 +9,11 @@ const renderer = createRenderer<object, object>({
   parentNode: () => null, nextSibling: () => null,
 })
 
-function mountPoll(fn: () => Promise<unknown>) {
+function mountPoll(fn: () => Promise<unknown>, options: PollingOptions = { immediate: false }) {
   let handle!: PollingHandle
   const app = renderer.createApp({
     setup() {
-      handle = usePolling(fn, 1000, { immediate: false })
+      handle = usePolling(fn, 1000, options)
       return () => null
     },
   })
@@ -58,7 +58,7 @@ test('visibility refresh and queued manual refresh schedule only after they fini
   const install = (key: string, value: unknown) => Object.defineProperty(globalThis, key, {
     configurable: true, writable: true, value,
   })
-  const visibility = Object.assign(new EventTarget(), { hidden: true })
+  const visibility = Object.assign(new EventTarget(), { hidden: false })
   const timers = new Map<number, number>()
   let nextTimer = 0
   const calls: ((result: boolean) => void)[] = []
@@ -72,8 +72,13 @@ test('visibility refresh and queued manual refresh schedule only after they fini
   })
   install('document', visibility)
   install('clearTimeout', (id: number) => timers.delete(id))
-  const poll = mountPoll(() => new Promise(resolve => calls.push(resolve)))
+  const poll = mountPoll(() => new Promise(resolve => calls.push(resolve)), { initialDelayMs: 350 })
   try {
+    expect(calls).toHaveLength(0)
+    expect([...timers.values()]).toEqual([350])
+    visibility.hidden = true
+    visibility.dispatchEvent(new Event('visibilitychange'))
+    expect(timers.size).toBe(0)
     visibility.hidden = false
     visibility.dispatchEvent(new Event('visibilitychange'))
     expect(calls).toHaveLength(1)

@@ -213,6 +213,11 @@ function appendEntries(incoming: LiveEntry[]) {
 // 会被渲染打爆。这里攒批 ~100ms 后一次性 appendEntries；断流/卸载前先冲刷
 // 余量，保证日志不丢且与后续 snapshot 顺序不乱。
 const FLUSH_INTERVAL_MS = 100
+// 手动滚动时合并更多批次，避免每 100ms 都改动长列表。单批从首条开始
+// 最多等 500ms；跟随末尾和满屏突发日志不加等。
+const MAX_SCROLL_BATCH_MS = 500
+let lastGesture = -Infinity
+let batchStarted = 0
 let pendingEntries: LiveEntry[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -227,14 +232,30 @@ function flushPendingEntries() {
   appendEntries(batch)
 }
 
+function onLogGesture() {
+  lastGesture = performance.now()
+}
+
+function commitLogBatch() {
+  const now = performance.now()
+  const wait = Math.min(lastGesture + FLUSH_INTERVAL_MS, batchStarted + MAX_SCROLL_BATCH_MS) - now
+  if (wait > 0 && pendingEntries.length < MAX_LOCAL_ENTRIES && !(autoScroll.value && order.value === 'asc')) {
+    flushTimer = setTimeout(commitLogBatch, Math.ceil(wait))
+    return
+  }
+  flushPendingEntries()
+}
+
 function queueLogEntry(entry: LiveEntry) {
   pendingEntries.push(entry)
   if (flushTimer === null) {
-    flushTimer = setTimeout(flushPendingEntries, FLUSH_INTERVAL_MS)
+    batchStarted = performance.now()
+    flushTimer = setTimeout(commitLogBatch, FLUSH_INTERVAL_MS)
   }
 }
 
 function closeStream() {
+  lastGesture = -Infinity
   ticketReads.cancel()
   finishRefresh?.(refreshSuperseded)
   // 先冲刷缓冲余量：重连 snapshot 会整体替换 entries，未提交的旧流日志
@@ -725,6 +746,8 @@ usePageRefresh(() => {
           tabindex="0"
           role="region"
           aria-label="实时日志内容"
+          @wheel.passive="onLogGesture"
+          @touchmove.passive="onLogGesture"
         >
           <div
             v-if="visibleLogs.length === 0"

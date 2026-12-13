@@ -3,6 +3,8 @@ import { onUnmounted } from 'vue'
 export interface PollingOptions {
   /** 是否在挂载或恢复可见时立即执行一次（默认 true） */
   immediate?: boolean
+  /** 首次挂载时距已排定轮询的剩余时间；恢复可见或手动刷新仍立即执行。 */
+  initialDelayMs?: number
   /** 最大错误退避间隔（毫秒，默认 60000ms） */
   maxBackoffMs?: number
 }
@@ -81,11 +83,11 @@ async function runTask(task: ActiveTask) {
   }
 }
 
-function scheduleNext(task: ActiveTask) {
+function scheduleNext(task: ActiveTask, initialDelay?: number) {
   if (!activeTasks.has(task) || task.timer !== undefined || task.paused || task.running
     || typeof window === 'undefined' || !window.location.protocol.startsWith('http') || document.hidden) return
 
-  let delay = task.intervalMs
+  let delay = initialDelay ?? task.intervalMs
   if (task.failureCount > 1) {
     delay = Math.min(task.intervalMs * Math.pow(1.5, task.failureCount - 1), task.maxBackoffMs)
   }
@@ -130,10 +132,10 @@ export function usePolling(
 
   if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
     if (!document.hidden) {
-      if (immediate) {
+      if (immediate && !options.initialDelayMs) {
         void runTask(task)
       } else {
-        scheduleNext(task)
+        scheduleNext(task, options.initialDelayMs)
       }
     }
   }

@@ -263,3 +263,91 @@ test('overlapping dashboard refreshes share a read, but the post-switch refresh 
     expect(calls.slice(reads.length)).toEqual(['/rotation/next', ...dashboard.slice(0, 3)])
   } finally { stop() }
 })
+
+test('short revisits use the original successful pool check deadline, not a new interval', async () => {
+  const { calls, hold } = poolFixture()
+  const now = spyOn(performance, 'now').mockReturnValue(1000)
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const store = vm.accountsStore
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(await store.fetchAll('join')).toBe(true)
+    now.mockReturnValue(2000)
+    const oldSummary = hold('/rotation/summary')
+    const inFlight = store.fetchDashboard('join')
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    oldSummary.release()
+    expect(await inFlight).toBe(true)
+    expect(store.initialPoolDelay('full', 8000)).toBe(7000)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(10000)
+    now.mockReturnValue(8999)
+    expect(store.initialPoolDelay('full', 8000)).toBe(1)
+    now.mockReturnValue(9000)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(3000)
+    expect(calls).toHaveLength(6)
+    // Explicit refresh issues real requests even when its initial delay would be nonzero.
+    await refreshCurrentPage()
+    expect(calls).toHaveLength(11)
+  } finally { stop() }
+})
+
+test('a new session does not defer polling or render saved account and rotation data', async () => {
+  const { hold, directory } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  const oldToken = getToken()
+  try {
+    const store = vm.accountsStore
+    await refreshCurrentPage()
+    expect(store.initialPoolDelay('full', 8000)).toBeGreaterThan(0)
+    expect(store.accounts).toEqual([account('B')])
+    expect(store.groups).toEqual(['latest'])
+    expect(vm.systemStore.rotation).toEqual(rotation)
+    await vm.systemStore.fetchStats()
+    expect(vm.systemStore.stats).toEqual({})
+    const slow = hold(directory[1])
+    const oldStats = hold('/api/requests/stats')
+    const prior = store.fetchGroups()
+    const statsRead = vm.systemStore.fetchStats()
+    setToken(oldToken) // Reusing the same string still creates a different session generation.
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    store.syncReadSession()
+    expect([store.accounts, store.groups, store.presets, store.activeAccount, vm.systemStore.rotation, vm.systemStore.stats]).toEqual([
+      [], [], [], null, null, null,
+    ])
+    slow.release()
+    oldStats.release()
+    await prior
+    await statsRead
+    expect(oldStats.signal?.aborted).toBe(true)
+    expect(vm.systemStore.stats).toBeNull()
+    expect(store.groups).toEqual([])
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(store.accounts).toEqual([account('B')])
+    expect(store.groups).toEqual(['latest'])
+  } finally { setToken(oldToken); stop() }
+})
+
+test('failed pool checks and writes do not extend older snapshot timing', async () => {
+  const { fail, pool } = poolFixture()
+  const { vm, stop } = await mount(Accounts)
+  try {
+    const store = vm.accountsStore
+    await store.fetchDashboard('join')
+    await store.fetchAll('join')
+    expect(store.initialPoolDelay('full', 8000)).toBeGreaterThan(0)
+    fail.add('/rotation/summary')
+    expect(await store.fetchDashboard('join')).toBe(false)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
+    fail.clear()
+    expect(await store.fetchAll()).toBe(true)
+    expect(store.initialPoolDelay('full', 8000)).toBeGreaterThan(0)
+    fail.add(pool[2])
+    // A write must attempt reconciliation immediately. A failed read after
+    // the write does not renew either success deadline.
+    await vm.handleForceNext()
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
+  } finally { stop() }
+})

@@ -21,6 +21,7 @@ import {
 } from '@/utils/requests.ts'
 import { historyTimeBound, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
 
@@ -37,6 +38,8 @@ const activeError = ref('')
 const autoRefresh = ref(true)
 const advanced = ref(false)
 const updatedAt = ref('')
+const showingSnapshot = ref(false)
+const snapshot = useRequestHistorySnapshot()
 // Immutable snapshots: only a new response or a clear should rebuild the three datalists.
 const options = shallowRef<Awaited<ReturnType<typeof operationsApi.options>> | null>(null)
 const filters = ref({
@@ -65,11 +68,17 @@ const submitted = computed(() => ({
   page: Math.max(1, Math.floor(Number(route.query.page) || 1)),
   scope: JSON.stringify(appliedFilters.value),
 }))
-const { displayed, pages, sameFilters, accept, target, turn, loadRoute } = useRequestListPager<RequestSummary>(
+const { displayed, pages, sameFilters, accept, target, turn, loadRoute } = useRequestListPager<RequestHistoryRow>(
   () => submitted.value,
   (page) => router.replace({ query: { ...route.query, page: String(page) } }),
   load,
 )
+const previous = snapshot.restore(submitted.value, systemStore.historyGeneration)
+if (previous) {
+  displayed.value = previous.page
+  updatedAt.value = new Date(previous.readAt).toLocaleTimeString()
+  showingSnapshot.value = true
+}
 const rows = computed(() => displayed.value?.items ?? [])
 const total = computed(() => displayed.value?.total ?? 0)
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
@@ -123,7 +132,9 @@ async function load(feedback?: AbortSignal): Promise<boolean> {
 async function readHistory(feedback?: AbortSignal) {
   const signal = historyReads.begin()
   if (!signal) return false
-  const isLatest = () => historyReads.owns(signal)
+  const session = getTokenGeneration()
+  const generation = systemStore.historyGeneration
+  const isLatest = () => historyReads.owns(signal) && getTokenGeneration() === session && systemStore.historyGeneration === generation
   const { scope } = submitted.value
   loading.value = true
   try {
@@ -132,7 +143,10 @@ async function readHistory(feedback?: AbortSignal) {
     const ok = await accept(response, scope, feedback)
     if (ok && isLatest()) {
       error.value = ''
-      updatedAt.value = new Date().toLocaleTimeString()
+      const readAt = Date.now()
+      updatedAt.value = new Date(readAt).toLocaleTimeString()
+      showingSnapshot.value = false
+      if (displayed.value) snapshot.remember(displayed.value, generation, readAt)
     }
     return ok
   } catch (err) {
@@ -141,7 +155,7 @@ async function readHistory(feedback?: AbortSignal) {
   } finally {
     // The separate active read still contributes to refresh feedback, but
     // shouldn't prevent a page turn after the history response is usable.
-    if (isLatest()) {
+    if (historyReads.owns(signal)) {
       historyReads.finish(signal)
       loading.value = false
     }
@@ -169,7 +183,7 @@ async function reset() {
   await router.replace({ path: '/requests', query: {} })
   if (route.fullPath === previous) await load()
 }
-function showDetail(row: RequestSummary) {
+function showDetail(row: Pick<RequestHistoryRow, 'request_id'>) {
   void router.replace({ query: { ...route.query, request_id: row.request_id } })
 }
 function closeDetail() {
@@ -209,6 +223,7 @@ async function clear() {
 watch(() => systemStore.historyGeneration, () => {
   // Don't fall back to deleted data if the next GET fails.
   displayed.value = null
+  showingSnapshot.value = false
   updatedAt.value = ''
   if (options.value) options.value = { ...options.value, models: [], keys: [] }
   void refresh()
@@ -321,7 +336,7 @@ usePageRefresh(refresh)
           </h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
             每次调用保留一条最终记录 · {{ options?.history_days || 14 }} 天保留期<span v-if="updatedAt">
-              · 更新于 {{ updatedAt }}</span>
+              · {{ showingSnapshot ? '上次读取' : '更新于' }} {{ updatedAt }}</span>
           </p>
         </div>
         <div
@@ -609,6 +624,7 @@ usePageRefresh(refresh)
         :rows="rows"
         :loading="loading"
         :same-filters="sameFilters"
+        :showing-snapshot="showingSnapshot"
         @show="showDetail"
       />
       <div
