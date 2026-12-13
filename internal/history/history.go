@@ -174,13 +174,14 @@ type Store struct {
 	lastCleanup    time.Time
 	metricsRev     int
 	metricsCache   map[metricsCacheKey]metricsCacheEntry
-	metricsPending map[metricsFlight]chan struct{}
+	metricsPending map[metricsCacheKey]*metricsFlight
 	metricsGate    chan struct{}
 }
 
 type metricsFlight struct {
-	key      metricsCacheKey
 	revision int
+	done     chan struct{}
+	result   map[string]any // immutable once done closes
 }
 
 type metricsCacheKey struct {
@@ -216,7 +217,7 @@ func sqliteDSN(path string) string {
 func New(path string, enabled bool, days, maxRows int) *Store {
 	s := &Store{
 		path: path, active: map[string]Record{}, maxRows: maxRows, days: days,
-		enabled: enabled, metricsPending: make(map[metricsFlight]chan struct{}),
+		enabled: enabled, metricsPending: make(map[metricsCacheKey]*metricsFlight),
 		metricsCache: map[metricsCacheKey]metricsCacheEntry{},
 	}
 	if !enabled {
@@ -297,7 +298,7 @@ func (s *Store) Close() {
 	s.mu.Lock()
 	db := s.db
 	s.db = nil
-	s.invalidateMetricsLocked()
+	s.resetMetricsLocked()
 	s.mu.Unlock()
 	if db != nil {
 		_ = db.Close()
@@ -361,15 +362,20 @@ func (s *Store) payload(r Record) string {
 	if r.Usage == nil {
 		r.Usage = map[string]any{}
 	}
-	// Never allow invalid JSON in RawMessage to break serialization of the whole Record.
-	if len(r.Payload) > 0 && !json.Valid(r.Payload) {
+	// Encode directly into the string passed to SQLite. Marshal followed
+	// by a string conversion would copy the entire captured body again.
+	var data strings.Builder
+	err := json.NewEncoder(&data).Encode(r)
+	if err != nil && len(r.Payload) > 0 && !json.Valid(r.Payload) {
+		// Keep the metadata even if a captured RawMessage was incomplete.
 		r.Payload = nil
+		data.Reset()
+		err = json.NewEncoder(&data).Encode(r)
 	}
-	data, err := json.Marshal(r)
 	if err != nil {
 		return "{}"
 	}
-	return string(data)
+	return strings.TrimSuffix(data.String(), "\n")
 }
 
 func (s *Store) insert(r Record) error {
@@ -502,6 +508,13 @@ func (s *Store) invalidateMetrics() {
 	s.mu.Lock()
 	s.invalidateMetricsLocked()
 	s.mu.Unlock()
+}
+
+// After clear or close, don't join or publish pre-reset reads. Each leader
+// still owns its channel and will release its original waiters.
+func (s *Store) resetMetricsLocked() {
+	s.invalidateMetricsLocked()
+	clear(s.metricsPending)
 }
 
 // invalidateMetricsLocked discards results that can no longer serve a hit.
@@ -889,7 +902,9 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.invalidateMetrics()
+	s.mu.Lock()
+	s.resetMetricsLocked()
+	s.mu.Unlock()
 	count, err := result.RowsAffected()
 	return int(count), err
 }

@@ -1,8 +1,10 @@
 package history
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -91,4 +93,23 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkHistoryPersistPayload(b *testing.B) {
+	for _, n := range []int{0, 32 << 10, 256 << 10} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 7, 1000)
+			b.Cleanup(s.Close)
+			r := Record{RequestID: "fixture", Result: "success", StatusCode: 200,
+				Protocol: "openai", StartedAt: float64(time.Now().Unix()),
+				Model: "gemini", Usage: map[string]any{"prompt_tokens": 200}}
+			if n > 0 {
+				r.Payload = json.RawMessage(`{"contents":[{"parts":[{"text":"` + strings.Repeat("x", n) + `"}]}]}`)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				s.Finish(r)
+			}
+		})
+	}
 }

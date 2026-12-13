@@ -476,73 +476,92 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 	if math.IsNaN(since) || math.IsInf(since, 0) || math.IsNaN(until) || math.IsInf(until, 0) {
 		return nil, ErrBadRange
 	}
-	now := float64(time.Now().UnixMilli()) / 1000
-	start := since
-	if start == 0 {
-		start = now - float64(lookbackHours)*3600
-	}
-	end := until
-	if end == 0 || end > now {
-		end = now
-	}
-	if start > end {
-		return nil, ErrBadRange
-	}
-	cutoff := now - float64(s.days)*86400
-	if end < cutoff {
-		// Valid historical range entirely outside retention window: return empty metrics cleanly.
-		s.mu.RLock()
-		out := emptyMetrics(start, end)
-		out["history_days"] = s.days
-		out["history_enabled"] = s.enabled
-		out["active"] = len(s.active)
-		s.mu.RUnlock()
-		return out, nil
-	}
-	if start < cutoff {
-		start = cutoff
-	}
 	key := metricsCacheKey{since: since, until: until, lookbackHours: lookbackHours, model: model, accountID: accountID}
-	var flight metricsFlight
+	waited := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
-		flight = metricsFlight{key, s.metricsRev}
+		// Resolve moving bounds together with the revision. A reader queued
+		// behind an older scan must not cache its old end time after a write.
+		now := float64(time.Now().UnixMilli()) / 1000
+		start, end := since, until
+		if start == 0 {
+			start = now - float64(lookbackHours)*3600
+		}
+		if end == 0 || end > now {
+			end = now
+		}
+		if start > end {
+			s.mu.Unlock()
+			return nil, ErrBadRange
+		}
+		cutoff := now - float64(s.days)*86400
+		if end < cutoff {
+			active := len(s.active)
+			s.mu.Unlock()
+			out := emptyMetrics(start, end)
+			out["history_days"] = s.days
+			out["history_enabled"] = s.enabled
+			out["active"] = active
+			return out, nil
+		}
 		if cached, ok := s.metricsCache[key]; ok && time.Now().Before(cached.expires) {
 			cloned := maps.Clone(cached.value)
 			cloned["active"] = len(s.active)
 			s.mu.Unlock()
 			return cloned, nil
 		}
-		if done := s.metricsPending[flight]; done != nil {
+		flight := s.metricsPending[key]
+		if flight == nil {
+			flight = &metricsFlight{revision: s.metricsRev, done: make(chan struct{})}
+			s.metricsPending[key] = flight
 			s.mu.Unlock()
-			select {
-			case <-done:
-				// The leader may have disconnected or a write may have
-				// invalidated its snapshot. Recheck the cache and revision.
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+			return s.loadDashboard(ctx, key, flight, max(start, cutoff), end)
 		}
-		s.metricsPending[flight] = make(chan struct{})
+		// One scan per window, even across writes. Only join a snapshot
+		// current on arrival or started later. Subsequent writes invalidate
+		// the cache, not the read already shared by these callers.
+		join := waited || flight.revision == s.metricsRev
 		s.mu.Unlock()
-		break
+		select {
+		case <-flight.done:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if join && flight.result != nil {
+				cloned := maps.Clone(flight.result)
+				s.mu.RLock()
+				cloned["active"] = len(s.active)
+				s.mu.RUnlock()
+				return cloned, nil
+			}
+			// An older scan completed or its leader disconnected. Compete
+			// for the next one; don't reserve a worker for a cancelled caller.
+			waited = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
+}
 
-	result, err := s.metrics(ctx, start, end, model, accountID)
+func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *metricsFlight, start, end float64) (map[string]any, error) {
+	result, err := s.metrics(ctx, start, end, key.model, key.accountID)
 	s.mu.Lock()
-	close(s.metricsPending[flight])
-	delete(s.metricsPending, flight)
+	defer s.mu.Unlock()
+	defer close(flight.done)
+	if s.metricsPending[key] == flight {
+		delete(s.metricsPending, key)
+		if err == nil {
+			flight.result = result
+		}
+	}
 	if err != nil {
-		s.mu.Unlock()
 		return nil, err
 	}
 	result["active"] = len(s.active)
-	revision := flight.revision
-	if s.metricsRev == revision {
+	if s.metricsRev == flight.revision {
 		s.metricsCache[key] = metricsCacheEntry{expires: time.Now().Add(15 * time.Second), value: result}
 		if len(s.metricsCache) > 16 {
 			for k := range s.metricsCache {
@@ -551,7 +570,6 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 			}
 		}
 	}
-	s.mu.Unlock()
 	return maps.Clone(result), nil
 }
 
