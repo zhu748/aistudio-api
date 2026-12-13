@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -103,6 +104,31 @@ func (h *archiveLocators) offer(loc archiveLocator, end int) {
 	}
 }
 
+// Raw keyword checks can only rule out a match. They run before JSON
+// decoding, so a hit in a key, duplicate field or metadata is not enough.
+func (f *entryMatcher) archiveMayMatch(line []byte) bool {
+	// Don't size scratch space to an unusually large legacy record.
+	if len(line) > 64<<10 || bytes.Contains(line, []byte(f.search)) {
+		return true
+	}
+	lower := slices.Grow(f.lower[:0], len(line))
+	for len(line) > 0 {
+		if c := line[0]; c < utf8.RuneSelf {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			lower = append(lower, c)
+			line = line[1:]
+		} else {
+			r, n := utf8.DecodeRune(line)
+			lower = utf8.AppendRune(lower, unicode.ToLower(r))
+			line = line[n:]
+		}
+	}
+	f.lower = lower
+	return bytes.Contains(lower, []byte(f.search))
+}
+
 func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int, active bool) (int, error) {
 	cacheable := end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.categoryExact)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
 	var index archiveIndex
@@ -152,13 +178,29 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 			literal = ""
 		}
 		matcher := entryMatcher{entryFilter: filter.entryFilter}
+		// Stop prefiltering dense searches (e.g. INFO) that would
+		// otherwise pay twice to check almost every line.
+		const denseLimit = 16
+		candidates := 0
 		var entry Entry
 		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
 			if len(line) > 0 {
 				index.canExtend = line[len(line)-1] == '\n'
 			}
-			if literal != "" && bytes.IndexByte(line, '\\') < 0 && !bytes.Contains(line, []byte(literal)) {
-				return
+			checkKeyword := filter.search != "" && candidates < denseLimit
+			if (literal != "" || checkKeyword) && bytes.IndexByte(line, '\\') < 0 {
+				if literal != "" && !bytes.Contains(line, []byte(literal)) {
+					return
+				}
+				// Every searchable field is a decoded string. Without JSON
+				// escapes a hit must also occur in the lowercased raw row.
+				if checkKeyword {
+					if !matcher.archiveMayMatch(line) {
+						candidates = 0
+						return
+					}
+					candidates++
+				}
 			}
 			// Decode into reusable storage, clearing omitted fields between
 			// records so partial legacy rows cannot inherit metadata.

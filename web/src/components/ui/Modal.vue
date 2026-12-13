@@ -35,19 +35,20 @@ function handleKeydown(e: KeyboardEvent) {
     e.stopImmediatePropagation()
     closeModal()
   } else if (e.key === 'Tab' && panel.value) {
+    const dialog = panel.value
+    const active = document.activeElement
     const nodes = [
-      ...panel.value.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
-      ),
-    ].filter((node) => node.getClientRects().length)
+      ...dialog.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]'),
+    ].filter(node => node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length)
     const first = nodes[0]
-    const last = nodes[nodes.length - 1]
-    if (e.shiftKey && (document.activeElement === first || document.activeElement === panel.value)) {
+    const last = nodes.at(-1)
+    // A loading button can become disabled while focused, or send focus back to the body.
+    const lostFocus = !dialog.contains(active) || active?.matches(':disabled')
+    const atEdge = e.shiftKey ? active === first || active === dialog : active === last
+    if (lostFocus || atEdge || !first) {
       e.preventDefault()
-      last?.focus()
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault()
-      first?.focus()
+      const next = (e.shiftKey ? last : first) ?? dialog
+      next.focus()
     }
   }
 }

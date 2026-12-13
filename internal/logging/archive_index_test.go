@@ -174,3 +174,41 @@ func TestArchiveExactFiltersPreserveJSONSemantics(t *testing.T) {
 		}
 	}
 }
+
+func TestArchiveSearchPreservesDecodedFields(t *testing.T) {
+	dir := t.TempDir()
+	// The set of fields searched is smaller than the raw JSON. Include
+	// an escaped value, a duplicate key, non-ASCII case mappings and
+	// an invalid UTF-8 byte repaired by encoding/json.
+	data := `{"ts_ms":1,"message":"timEout"}
+{"ts_ms":2,"name":"time\u004fut"}
+{"ts_ms":3,"stage":"TIMEOUT","stage":"new"}
+{"ts_ms":4,"sig_meta":{"message":"timeout"}}
+{"ts_ms":5,"time":"timeout","message":"中Key Ⱥ Σς"}
+{"ts_ms":6,"request_id":"timeout","message":123}
+{"ts_ms":7,"account_id":"İstanbul"}
+` + "{\"ts_ms\":8,\"message\":\"invalid\xff\"}\n"
+	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopArchive)
+	for _, tc := range []struct {
+		search string
+		want   []int64
+	}{
+		{" TIMEOUT ", []int64{1, 2}}, {"message", nil}, {"中Key ⱥ σς", []int64{5}},
+		{"istanbul", []int64{7}}, {"invalid�", []int64{8}},
+	} {
+		rows, total, _, err := QueryArchiveContext(t.Context(), "ALL", tc.search, "asc", "", "", "", "", 1, 10)
+		var got []int64
+		for _, row := range rows {
+			got = append(got, row.TSMs)
+		}
+		if err != nil || total != len(tc.want) || !slices.Equal(got, tc.want) {
+			t.Errorf("search %q: got %v total=%d err=%v want=%v", tc.search, got, total, err, tc.want)
+		}
+	}
+}

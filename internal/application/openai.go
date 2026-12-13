@@ -1002,9 +1002,13 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 			}
 			if thought, _ := pm["thought"].(bool); thought {
 				s := reasoning.thought(pm)
-				flushContent()
-				if _, ok := pm["text"].(string); ok && (s != "" || ownedThoughtSignature(pm) != "") {
-					reasoningParts = append(reasoningParts, s)
+				// Don't split a pending stop sequence for an empty, unsigned
+				// placeholder. A signed part still carries unary metadata.
+				if s != "" || ownedThoughtSignature(pm) != "" {
+					flushContent()
+					if _, ok := pm["text"].(string); ok {
+						reasoningParts = append(reasoningParts, s)
+					}
 				}
 				continue
 			}

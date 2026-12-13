@@ -308,17 +308,35 @@ func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
 	call := map[string]any{"functionCall": map[string]any{"name": "lookup"}}
 	const visible = "Visible. "
 
-	for _, thoughtText := range []string{"", "thinking"} {
-		t.Run("thought="+thoughtText, func(t *testing.T) {
-			thought := map[string]any{"thought": true, "text": thoughtText, "thoughtSignature": "Zml4dHVyZS1zaWduYXR1cmU="}
-			parts := []any{text(visible + "<EN"), thought, text("D> after thought"), call, call}
+	const signature = "Zml4dHVyZS1zaWduYXR1cmU="
+	for _, tc := range []struct {
+		name                          string
+		thought                       map[string]any
+		unaryBoundary, streamBoundary bool
+	}{
+		{"no-text-field", map[string]any{"thought": true}, false, false},
+		{"empty", map[string]any{"thought": true, "text": ""}, false, false},
+		{"signature-only", map[string]any{"thought": true, "text": "", "thoughtSignature": signature}, true, false},
+		{"visible", map[string]any{"thought": true, "text": "thinking"}, true, true},
+		{"signed-visible", map[string]any{"thought": true, "text": "thinking", "thoughtSignature": signature}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := []any{text(visible + "<EN"), tc.thought, text("D> after thought"), call, call}
 			stops := []string{"<END>"}
-			// A unary thought always separates text parts, even when it
-			// has only a signature and no reasoning text.
+			// Unary preview and projection must agree. An empty thought
+			// separates text only when it carries a signature.
 			tracker := requestctx.NewTracker(time.Now())
 			ctx := requestctx.WithTracker(t.Context(), tracker)
-			if err := ValidateSingleChatToolCall(ctx, frame("STOP", parts...), stops); err == nil || tracker.Outcome().ErrorCode != 502 {
-				t.Fatalf("unary stop preview wrongly crossed a thought part: %v, status %d", err, tracker.Outcome().ErrorCode)
+			result := frame("STOP", parts...)
+			err := ValidateSingleChatToolCall(ctx, result, stops)
+			response := OpenAIResponse(result, "fixture", stops...)
+			message := pickMap(asMap(pickList(response, "choices")[0]), "message")
+			if tc.unaryBoundary {
+				if err == nil || tracker.Outcome().ErrorCode != 502 || message["content"] != visible+"<END> after thought" || len(pickList(message, "tool_calls")) != 2 {
+					t.Fatalf("unary thought boundary lost: %v, status %d, message %v", err, tracker.Outcome().ErrorCode, message)
+				}
+			} else if err != nil || tracker.Outcome().ErrorCode != 0 || message["content"] != visible || message["tool_calls"] != nil || message["reasoning_content"] != nil {
+				t.Fatalf("empty thought split the unary stop: %v, status %d, message %v", err, tracker.Outcome().ErrorCode, message)
 			}
 
 			// Streaming separates text parts only when a thought emitted
@@ -348,9 +366,9 @@ func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
 					gotFinish = finish
 				}
 			}
-			if thoughtText == "" {
+			if !tc.streamBoundary {
 				if errors != 0 || gotText != visible || gotFinish != "stop" || tracker.Outcome().ErrorCode != 0 {
-					t.Fatalf("a signature-only thought changed the stream stop: text=%q finish=%q error count=%d", gotText, gotFinish, errors)
+					t.Fatalf("an invisible thought changed the stream stop: text=%q finish=%q error count=%d", gotText, gotFinish, errors)
 				}
 			} else if errors != 1 || gotText != visible+"<END> after thought" || gotFinish != "" || tracker.Outcome().ErrorCode != 502 {
 				t.Fatalf("displayed reasoning did not separate text: text=%q finish=%q error count=%d", gotText, gotFinish, errors)

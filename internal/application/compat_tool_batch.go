@@ -169,10 +169,10 @@ func previewToolCalls(pending []map[string]any, terminal map[string]any, limit i
 			}
 			p := asMap(entry)
 			if p["thought"] == true {
-				// Chat streams separate on visible reasoning only. Claude also
-				// opens a block for signed thoughts with no text.
+				// Chat streams separate on visible reasoning only. Chat JSON
+				// and Claude also keep signed thoughts without text.
 				text, _ := p["text"].(string)
-				boundary := format == chatUnary || text != ""
+				boundary := text != "" || (format == chatUnary && ownedThoughtSignature(p) != "")
 				if format == claudeMessage {
 					boundary = pickString(p, "text") != "" || ownedThoughtSignature(p) != ""
 				}

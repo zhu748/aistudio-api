@@ -118,3 +118,43 @@ func BenchmarkArchiveRequestLookup(b *testing.B) {
 		i++
 	}
 }
+
+// The sixth page bypasses the shallow index, so even repeated searches
+// for the same keyword pay for scanning the same input.
+func BenchmarkArchiveTextSearch(b *testing.B) {
+	dir := b.TempDir()
+	const count = 18000
+	var data bytes.Buffer
+	for i := range count {
+		message := "Request completed 正常"
+		if i%100 == 0 {
+			message = "Gateway timeOut 超时"
+		}
+		fmt.Fprintf(&data, `{"ts_ms":%d,"level":"INFO","name":"service","category":"model","request_id":"req_%024x","message":"%s"}`+"\n", i, i, message)
+	}
+	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), data.Bytes(), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := StartArchive(dir); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(StopArchive)
+	for _, tc := range []struct {
+		search string
+		total  int
+	}{
+		{"missing", 0}, {"timeout", count / 100}, {"超时", count / 100},
+		{"completed", count - count/100}, {"info", count},
+	} {
+		b.Run(tc.search, func(b *testing.B) {
+			b.SetBytes(int64(data.Len()))
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", tc.search, "desc", "model", "", "", "", 6, 100)
+				if err != nil || total != tc.total || len(rows) != min(100, max(0, total-500)) {
+					b.Fatalf("search %q: got %d rows out of %d: %v", tc.search, len(rows), total, err)
+				}
+			}
+		})
+	}
+}

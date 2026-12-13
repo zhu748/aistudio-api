@@ -28,10 +28,10 @@ type toolCallReply struct {
 }
 
 type toolCallFixture struct {
-	normal, late                                   *httptest.Server
-	reply                                          atomic.Pointer[toolCallReply]
-	zero, one, split, together, truncated, stopped []byte
-	draftStop                                      []byte
+	normal, late                                    *httptest.Server
+	reply                                           atomic.Pointer[toolCallReply]
+	zero, one, split, together, truncated, stopped  []byte
+	draftStop, emptyThoughtStop, visibleThoughtStop []byte
 }
 
 func newToolCallFixture(t *testing.T) *toolCallFixture {
@@ -95,6 +95,12 @@ func newToolCallFixture(t *testing.T) *toolCallFixture {
 		row(wire.FinishContinuing, first), row(2, text("D> discard me")))
 	f.stopped = reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, text("<EN")),
 		row(wire.FinishContinuing, text("D> discard me")), row(wire.FinishStop, second))
+	thoughtBoundary := func(thought string) []byte {
+		return reply(prefix, row(wire.FinishContinuing, first), row(wire.FinishContinuing, text("<EN")),
+			row(wire.FinishContinuing, &wire.Part{Text: &thought, Thought: true}),
+			row(wire.FinishStop, text("D> discard me"), second))
+	}
+	f.emptyThoughtStop, f.visibleThoughtStop = thoughtBoundary(""), thoughtBoundary("Consider records.")
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture := f.reply.Load()
@@ -127,10 +133,11 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 	httpServer, lateServer := f.normal, f.late
 	client := httpServer.Client()
 	for _, tc := range []struct {
-		name, flags, finish string
-		upstream            []byte
-		calls               int
-		conflict, late      bool
+		name, flags, finish   string
+		textSuffix, reasoning string
+		upstream              []byte
+		calls                 int
+		conflict, late        bool
 	}{
 		{name: "default", finish: "tool_calls", upstream: f.split, calls: 2},
 		{name: "enabled", flags: `,"parallel_tool_calls":true`, finish: "tool_calls", upstream: f.split, calls: 2},
@@ -142,6 +149,9 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 		{name: "truncated", flags: `,"parallel_tool_calls":false`, finish: "length", upstream: f.truncated},
 		{name: "draft-stop", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "length", upstream: f.draftStop},
 		{name: "stopped", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "tool_calls", upstream: f.stopped, calls: 1},
+		{name: "empty-thought-stop", flags: `,"stop":["<END>"]`, finish: "tool_calls", upstream: f.emptyThoughtStop, calls: 1},
+		{name: "empty-thought-single-tool", flags: `,"parallel_tool_calls":false,"stop":["<END>"]`, finish: "tool_calls", upstream: f.emptyThoughtStop, calls: 1},
+		{name: "visible-thought-boundary", flags: `,"stop":["<END>"]`, finish: "tool_calls", upstream: f.visibleThoughtStop, calls: 2, textSuffix: "<END> discard me", reasoning: "Consider records."},
 	} {
 		for _, stream := range []bool{false, true} {
 			if tc.late && stream {
@@ -192,11 +202,12 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 				}
 
 				type projection struct {
-					Content string
-					Calls   []struct{ ID string } `json:"tool_calls"`
+					Content   string
+					Reasoning string                `json:"reasoning_content"`
+					Calls     []struct{ ID string } `json:"tool_calls"`
 				}
 				var calls []string
-				var visible strings.Builder
+				var visible, reasoning strings.Builder
 				var finish string
 				var errors, done int
 				read := func(data string) {
@@ -230,6 +241,7 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 							value = choice.Delta
 						}
 						visible.WriteString(value.Content)
+						reasoning.WriteString(value.Reasoning)
 						for _, call := range value.Calls {
 							calls = append(calls, call.ID)
 						}
@@ -247,7 +259,7 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 				} else {
 					read(string(payload))
 				}
-				wantErrors, wantDone, wantText := 0, 0, "Visible. "
+				wantErrors, wantDone, wantText := 0, 0, "Visible. "+tc.textSuffix
 				if tc.conflict {
 					wantErrors = 1
 					if !stream {
@@ -257,9 +269,9 @@ func TestChatParallelToolCallsHTTP(t *testing.T) {
 					wantDone = 1
 				}
 				expectedCalls := []string{"call-alpha", "call-beta"}[:tc.calls]
-				if !slices.Equal(calls, expectedCalls) || finish != tc.finish || errors != wantErrors || done != wantDone || visible.String() != wantText {
-					t.Fatalf("unexpected Chat projection: calls=%v, finish=%q, errors=%d, done=%d, text=%q:\n%s",
-						calls, finish, errors, done, visible.String(), payload)
+				if !slices.Equal(calls, expectedCalls) || finish != tc.finish || errors != wantErrors || done != wantDone || visible.String() != wantText || reasoning.String() != tc.reasoning {
+					t.Fatalf("unexpected Chat projection: calls=%v, finish=%q, errors=%d, done=%d, text=%q, reasoning=%q:\n%s",
+						calls, finish, errors, done, visible.String(), reasoning.String(), payload)
 				}
 				if tc.conflict {
 					checkToolFailureReceipt(t, client, target, res, "parallel_tool_calls=false")

@@ -36,6 +36,9 @@ function mountModals() {
   const document = { body: { style: { overflow: 'clip' } }, activeElement: null as MockElement | null }
   class MockElement {
     isConnected = true
+    disabled = false
+    tabIndex = 0
+    matches(selector: string) { return selector === ':disabled' && this.disabled }
     focus() { document.activeElement = this }
     getClientRects() { return [{}] }
   }
@@ -45,7 +48,10 @@ function mountModals() {
   const mount = () => {
     const props = reactive({ modelValue: false })
     const first = new MockElement(), last = new MockElement()
-    const panel = markRaw(Object.assign(new MockElement(), { querySelectorAll: () => [first, last] }))
+    const panel = markRaw(Object.assign(new MockElement(), {
+      querySelectorAll: (selector: string) => [first, last].filter(el => !selector.includes(':not([disabled])') || !el.disabled),
+      contains(el: MockElement | null) { return el === this || el === first || el === last },
+    }))
     const app = renderer.createApp({ setup() {
       const vm = Modal.setup(props, { expose() {}, emit(name: string, value: boolean) {
         if (name === 'update:modelValue') props.modelValue = value
@@ -81,8 +87,6 @@ test('only the top nested modal handles Escape and Tab; final close restores ori
   expect(document.activeElement).toBe(inner.panel)
   expect(document.body.style.overflow).toBe('hidden')
 
-  outer.last.focus() // An inactive dialog must not intercept keyboard navigation.
-  expect(key('Tab').defaultPrevented).toBe(false)
   inner.last.focus()
   expect(key('Tab').defaultPrevented).toBe(true)
   expect(document.activeElement).toBe(inner.first)
@@ -98,6 +102,31 @@ test('only the top nested modal handles Escape and Tab; final close restores ori
   expect(outer.props.modelValue).toBe(false)
   expect(document.activeElement).toBe(opener)
   expect(document.body.style.overflow).toBe('clip')
+})
+
+test('Tab stays in the top dialog when an async action disables the focused control or drops focus', async () => {
+  const { outer, inner, document, key } = mountModals()
+  outer.props.modelValue = true
+  await nextTick()
+  inner.props.modelValue = true
+  await nextTick()
+  await nextTick()
+
+  // A focused submit button may still be active briefly after becoming disabled.
+  inner.last.focus()
+  inner.last.disabled = true
+  expect(key('Tab').defaultPrevented).toBe(true)
+  expect(document.activeElement).toBe(inner.first)
+
+  // Once the browser resets focus, either direction returns to this dialog.
+  document.activeElement = null
+  expect(key('Tab', true).defaultPrevented).toBe(true)
+  expect(document.activeElement).toBe(inner.first)
+
+  inner.last.disabled = false
+  outer.last.focus()
+  expect(key('Tab', true).defaultPrevented).toBe(true)
+  expect(document.activeElement).toBe(inner.last)
 })
 
 test('closing a lower modal leaves the top dialog focused and body locked', async () => {
