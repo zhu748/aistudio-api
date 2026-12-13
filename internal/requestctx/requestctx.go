@@ -49,19 +49,22 @@ type Outcome struct {
 	ErrorCode    int
 }
 
+// Progress holds the common fields used for both full and compact live rows.
+type Progress struct {
+	Model, RequestedModel  string
+	AccountID, AccountName string
+	Stage                  string
+	FirstByteMs            *float64
+}
+
 // TrackerSnapshot is an immutable snapshot of request execution telemetry.
 type TrackerSnapshot struct {
-	KeyID          string
-	Model          string
-	RequestedModel string
-	AccountID      string
-	AccountName    string
-	Proxy          string
-	Signer         string
+	Progress
+	KeyID  string
+	Proxy  string
+	Signer string
 	Outcome
-	Stage               string
 	Usage               map[string]any
-	FirstByteMs         *float64
 	FirstThoughtMs      *float64
 	FirstContentMs      *float64
 	Attempts            []AttemptInfo
@@ -376,6 +379,20 @@ func (t *Tracker) Outcome() Outcome {
 	return t.outcome
 }
 
+func (t *Tracker) progressLocked() Progress {
+	return Progress{
+		Model: t.model, RequestedModel: t.requestedModel, AccountID: t.accountID,
+		AccountName: t.accountName, Stage: t.stage, FirstByteMs: copyTiming(t.firstByteMs),
+	}
+}
+
+// LiveSummary reads one consistent view without copying diagnostic details.
+func (t *Tracker) LiveSummary() (progress Progress, attempts int, totalTokens any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.progressLocked(), len(t.attempts), t.usage["total_tokens"]
+}
+
 func (t *Tracker) Snapshot() TrackerSnapshot {
 	if t == nil {
 		return TrackerSnapshot{}
@@ -387,17 +404,12 @@ func (t *Tracker) Snapshot() TrackerSnapshot {
 		attempts[len(attempts)-1].ElapsedMs = float64(time.Since(t.upstreamStart).Microseconds()) / 1000
 	}
 	return TrackerSnapshot{
+		Progress:            t.progressLocked(),
 		KeyID:               t.keyID,
-		Model:               t.model,
-		RequestedModel:      t.requestedModel,
-		AccountID:           t.accountID,
-		AccountName:         t.accountName,
 		Proxy:               t.proxy,
 		Signer:              t.signer,
 		Outcome:             t.outcome,
-		Stage:               t.stage,
 		Usage:               maps.Clone(t.usage),
-		FirstByteMs:         copyTiming(t.firstByteMs),
 		FirstThoughtMs:      copyTiming(t.firstThoughtMs),
 		FirstContentMs:      copyTiming(t.firstContentMs),
 		Attempts:            attempts,

@@ -27,8 +27,8 @@ func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
 		Attempts:   []Attempt{},
 	}
 
-	if got := rec.Summary()["attempt_count"]; got != 0 {
-		t.Fatalf("Record.Summary()[attempt_count] = %v, want 0", got)
+	if got := rec.Summary().AttemptCount; got != 0 {
+		t.Fatalf("Record.Summary().AttemptCount = %v, want 0", got)
 	}
 
 	store.Begin(rec)

@@ -136,6 +136,53 @@ test('an A → B → A detail transition cancels old recent-request reads and ig
   expect(vm.recentRequests.value).toEqual([])
 })
 
+test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent calls when history is cleared: %s', async state => {
+  const deletion = Promise.withResolvers<Response>()
+  const old = Promise.withResolvers<Response>()
+  const fresh = Promise.withResolvers<Response>()
+  const reads: (AbortSignal | null | undefined)[] = []
+  const page = (request_id: string) => Response.json({ items: [{ request_id }], total: 1, page: 1, page_size: 5 })
+  const unavailable = Response.json({}, { status: 503 })
+  spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+    if (init?.method === 'DELETE') return deletion.promise
+    reads.push(init?.signal)
+    return reads.length === 1 ? old.promise : fresh.promise
+  })
+  const { vm, stop } = await mount(Table)
+  try {
+    // The user opens account details while the history page's DELETE is in flight.
+    const cleared = vm.systemStore.clearRequestHistory()
+    vm.detailsId.value = 'A'
+    await nextTick()
+    if (state !== 'pending') {
+      old.resolve(page('old'))
+      await Bun.sleep(0)
+      expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
+    }
+    if (state === 'delete failed') {
+      deletion.resolve(unavailable)
+      await expect(cleared).rejects.toMatchObject({ status: 503 })
+      expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
+      expect(reads).toHaveLength(1)
+      return
+    }
+    deletion.resolve(Response.json({ removed: 1 }))
+    expect(await cleared).toBe(true)
+    await nextTick()
+    expect(vm.recentRequests.value).toEqual([])
+    expect(reads).toHaveLength(2)
+    fresh.resolve(state === 'reload failed' ? unavailable : page('new'))
+    await Bun.sleep(0)
+    if (state === 'pending') {
+      expect(reads[0]?.aborted).toBe(true)
+      old.resolve(page('old'))
+      await Bun.sleep(0)
+    }
+    expect(vm.recentRequests.value).toEqual(state === 'reload failed' ? [] : [{ request_id: 'new' }])
+    expect(Boolean(vm.recentError.value)).toBe(state === 'reload failed')
+  } finally { stop() }
+})
+
 function poolFixture() {
   const calls: string[] = []
   const gates = new Map<string, { signal?: AbortSignal | null; promise: Promise<Response> }>()

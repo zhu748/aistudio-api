@@ -31,6 +31,11 @@ const filter = ref<'all' | 'set' | 'locked' | 'unsupported'>('all')
 
 const supportedLevels = (m: ThinkingLevelModel) => m.supportedLevels.length > 0
 
+// 没有具名档位时仍可解除现有锁（含仅锁预算）或撤回本次选择。
+function canToggleLock(m: ThinkingLevelModel) {
+  return !!(level.value(m) || m.effectiveLevel || locked.value(m) || locked.dirty(m))
+}
+
 const filteredModels = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
   return models.value.filter((m) => {
@@ -41,7 +46,7 @@ const filteredModels = computed(() => {
       case 'set':
         return (m.level !== null && m.level !== undefined) || isDirty(m)
       case 'locked':
-        return m.effectiveLocked || locked.value(m)
+        return m.effectiveLocked || locked.dirty(m)
       case 'unsupported':
         return !supportedLevels(m)
       default:
@@ -148,7 +153,7 @@ usePageRefresh(() => loadConfig())
     <!-- Card Header -->
     <SettingsCardHeader
       title="思考强度设置 (Thinking Levels)"
-      description="按模型单独设置思考强度；开启锁定后忽略客户端传入的档位，始终按此处设置下发"
+      description="按模型单独设置思考强度；锁定生效后忽略客户端传入的档位，以「当前生效」栏为准"
       :icon="BrainCircuit"
     >
       <template #actions>
@@ -356,12 +361,10 @@ usePageRefresh(() => loadConfig())
                     type="button"
                     role="switch"
                     :aria-checked="locked.value(m)"
-                    :disabled="!level.value(m) && !m.effectiveLevel"
+                    :disabled="!canToggleLock(m)"
                     class="relative inline-flex h-4.5 w-8 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:cursor-not-allowed disabled:opacity-40"
                     :class="locked.value(m) ? 'bg-brand-600' : 'bg-slate-300'"
-                    :title="level.value(m) || m.effectiveLevel
-                      ? '锁定后忽略客户端传入的档位'
-                      : '请先选择档位'"
+                    :title="locked.value(m) ? '取消锁定' : canToggleLock(m) ? '设置锁定' : '请先选择档位'"
                     @click="locked.set(m, !locked.value(m))"
                   >
                     <span
@@ -396,6 +399,10 @@ usePageRefresh(() => loadConfig())
                     <template v-else-if="m.source === 'profile'">模型档案</template>
                     <template v-else>模型默认</template>
                   </span>
+                  <span
+                    v-if="(m.level && !m.effectiveLevel) || (m.locked && !m.effectiveLocked)"
+                    class="text-[10px] text-amber-700"
+                  >已保存的档位或锁定未生效</span>
                 </div>
               </td>
 

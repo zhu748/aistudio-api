@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -687,12 +686,13 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 			}
 			explicitLevel, explicitLock, explicitLockSet := entryThinkingLevelAndLock(modelEntry)
 
-			// Effective merged config via modeldefs
+			// A cleared slot overrides both the merged default and its lock.
+			// A budget-only value can still be locked without a named level.
 			resolved := modeldefs.ResolveDefaultsFrom(snapshot, id)
-			effLevel := extractThinkingConfigLevel(resolved.GenerationConfigDefaults["thinking_config"])
-			effLocked := slices.Contains(resolved.LockGenerationConfigIndexes, wire.GCThinkingConfig)
+			effLevel := extractThinkingConfigLevel(modeldefs.EffectiveGenerationConfigOverrides(resolved)["thinking_config"])
+			_, effLocked := modeldefs.LockedGenerationConfigOverrides(resolved)["thinking_config"]
 			source := "default"
-			if explicitLevel != "" {
+			if effLevel != "" && explicitLevel != "" {
 				source = "model"
 			} else if effLevel != "" {
 				source = "profile"

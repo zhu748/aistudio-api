@@ -12,13 +12,13 @@ import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
-    /\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(importer)
+    /\/(ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
-    exports: { default: { render: () => h('section', { 'data-card': path.split('/').at(-1) }) } },
+    exports: { default: { render() { return h('section', { 'data-card': path.split('/').at(-1) }, this.$slots.actions?.()) } } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -77,7 +77,7 @@ let unmount: (() => void) | undefined
 let restore: (() => void) | undefined
 afterEach(() => { unmount?.(); restore?.() })
 
-async function mount() {
+async function mount(component = Page) {
   let currentFocus: Host | undefined
   const node = (tag = '') => new Host(tag, el => { currentFocus = el })
   const root = node('root')
@@ -101,7 +101,7 @@ async function mount() {
     port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_content: '', yaml_revision: null,
   })
   restore = () => read.mockRestore()
-  const app = renderer.createApp(Page)
+  const app = renderer.createApp(component)
   app.use(createPinia())
   app.provide(matchedRouteKey, { value: { leaveGuards: new Set() } })
   app.mount(root)
@@ -253,4 +253,47 @@ test('a key deletion reloads the shared YAML revision and supersedes a pre-delet
     expect(card.content).toContain('模型接口仍需鉴权')
     expect(card.content).not.toContain('fixture')
   } finally { keys.mockRestore(); del.mockRestore() }
+})
+
+test('the lock filter counts only effective locks and keeps pending edits; inactive locks can be switched off', async () => {
+  const { default: Card } = await import('../src/components/settings/ThinkingLevelsCard.vue')
+  const row = { displayName: 'test', supportedLevels: [1, 3], defaultLevel: null, source: 'default' as const,
+    level: null, locked: null, effectiveLevel: null, effectiveLocked: false,
+    isImageModel: false, isVideoModel: false, isAudioModel: false }
+  const models = [
+    { ...row, id: 'cleared', level: 'HIGH', locked: true },
+    { ...row, id: 'orphan', locked: true },
+    { ...row, id: 'budget', effectiveLocked: true },
+    { ...row, id: 'blank' },
+    { ...row, id: 'choice', level: 'HIGH', effectiveLevel: 'HIGH', source: 'model' as const },
+  ]
+  const read = spyOn(systemApi, 'getThinkingLevelsConfig').mockResolvedValue({ models, unlisted: [] })
+  const save = spyOn(systemApi, 'updateThinkingLevelsConfig').mockResolvedValue({ ok: true, models, unlisted: [] })
+  try {
+    const { root, findCard } = await mount(Card)
+    const filter = findCard('SegmentedControl')!
+    const item = (id: string) => root.find(node => node.tag === 'tr' && node.content.includes(id))
+    const toggle = (id: string) => item(id)!.find(node => node.props.role === 'switch')!
+    expect(filter.props.options).toContainEqual({ value: 'locked', label: '已锁定', count: 1 })
+    filter.fire('onUpdate:modelValue', 'locked')
+    await nextTick()
+    expect(item('budget')).toBeDefined()
+    expect(Boolean(item('cleared'))).toBe(false)
+    expect(Boolean(item('orphan'))).toBe(false)
+    filter.fire('onUpdate:modelValue', 'all')
+    await nextTick()
+    expect(item('cleared')?.content).toContain('未生效')
+    expect(item('budget')?.content).not.toContain('未生效')
+    expect(toggle('blank').props.disabled).toBe(true)
+    expect(toggle('orphan').props.disabled).toBe(false)
+    expect(toggle('budget').props.disabled).toBe(false)
+    toggle('orphan').fire('onClick')
+    toggle('choice').fire('onClick')
+    filter.fire('onUpdate:modelValue', 'locked')
+    await nextTick()
+    expect(toggle('choice').props['aria-checked']).toBe(true)
+    expect(toggle('orphan').props['aria-checked']).toBe(false)
+    await root.find(node => node.props.variant === 'primary')!.fire('onClick')
+    expect(save.mock.calls).toEqual([[{ models: [{ model: 'orphan', locked: false }, { model: 'choice', locked: true }] }]])
+  } finally { read.mockRestore(); save.mockRestore() }
 })

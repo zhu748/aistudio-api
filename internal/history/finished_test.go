@@ -95,7 +95,15 @@ func TestHistorySummariesExposeDeliveryState(t *testing.T) {
 	rec := Record{RequestID: "req_delivery", StartedAt: now, Result: "success", StatusCode: 200}
 	check := func(want any) {
 		t.Helper()
-		fromRecord, has := rec.Summary()["delivery_state"]
+		encoded, err := json.Marshal(rec.Summary())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fromRecord, has := fields["delivery_state"]
 		if !has || fromRecord != want {
 			t.Fatalf("Record.Summary delivery state = %v (present %v), want %v", fromRecord, has, want)
 		}

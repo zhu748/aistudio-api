@@ -91,57 +91,48 @@ type Record struct {
 	ThoughtSignature map[string]any `json:"thought_signature,omitempty"`
 }
 
-// Summary converts a Record into the compact RequestSummary map expected by the UI.
-func (r Record) Summary() map[string]any {
-	var totalTokens any
-	if r.Usage != nil {
-		if t, ok := r.Usage["total_tokens"]; ok && t != nil {
-			totalTokens = t
-		}
+// RequestSummary is the compact wire representation used by the live list.
+// Keep optional fields present as null, including zero elapsed time while running.
+type RequestSummary struct {
+	AccountID      string   `json:"account_id"`
+	AccountName    *string  `json:"account_name"`
+	AttemptCount   int      `json:"attempt_count"`
+	DeliveryState  *string  `json:"delivery_state"`
+	ElapsedMs      *float64 `json:"elapsed_ms"`
+	FirstByteMs    *float64 `json:"first_byte_ms"`
+	IsStream       bool     `json:"is_stream"`
+	KeyID          string   `json:"key_id"`
+	Model          string   `json:"model"`
+	Protocol       *string  `json:"protocol"`
+	RequestID      string   `json:"request_id"`
+	RequestedModel *string  `json:"requested_model"`
+	Result         string   `json:"result"`
+	Stage          *string  `json:"stage"`
+	StartedAt      float64  `json:"started_at"`
+	StatusCode     int      `json:"status_code"`
+	TotalTokens    any      `json:"total_tokens"`
+}
+
+func summaryText(value string) *string {
+	if value == "" {
+		return nil
 	}
-	attemptCount := len(r.Attempts)
-	var reqModel any
-	if r.RequestedModel != "" {
-		reqModel = r.RequestedModel
+	return &value
+}
+
+func (r Record) Summary() RequestSummary {
+	var elapsed *float64
+	if r.Result != "running" || r.ElapsedMs != 0 {
+		ms := r.ElapsedMs
+		elapsed = &ms
 	}
-	var proto any
-	if r.Protocol != "" {
-		proto = r.Protocol
-	}
-	var accName any
-	if r.AccountName != "" {
-		accName = r.AccountName
-	}
-	var stage any
-	if r.Stage != "" {
-		stage = r.Stage
-	}
-	var delivery any
-	if r.DeliveryState != "" {
-		delivery = r.DeliveryState
-	}
-	var elapsed any = r.ElapsedMs
-	if r.Result == "running" && r.ElapsedMs == 0 {
-		elapsed = nil
-	}
-	return map[string]any{
-		"request_id":      r.RequestID,
-		"started_at":      r.StartedAt,
-		"model":           r.Model,
-		"requested_model": reqModel,
-		"protocol":        proto,
-		"account_id":      r.AccountID,
-		"account_name":    accName,
-		"key_id":          r.KeyID,
-		"result":          r.Result,
-		"delivery_state":  delivery,
-		"stage":           stage,
-		"status_code":     r.StatusCode,
-		"is_stream":       r.IsStream,
-		"elapsed_ms":      elapsed,
-		"first_byte_ms":   r.FirstByteMs,
-		"attempt_count":   attemptCount,
-		"total_tokens":    totalTokens,
+	return RequestSummary{
+		RequestID: r.RequestID, StartedAt: r.StartedAt, Model: r.Model,
+		RequestedModel: summaryText(r.RequestedModel), Protocol: summaryText(r.Protocol),
+		AccountID: r.AccountID, AccountName: summaryText(r.AccountName), KeyID: r.KeyID,
+		Result: r.Result, DeliveryState: summaryText(r.DeliveryState), Stage: summaryText(r.Stage),
+		StatusCode: r.StatusCode, IsStream: r.IsStream, ElapsedMs: elapsed,
+		FirstByteMs: r.FirstByteMs, AttemptCount: len(r.Attempts), TotalTokens: r.Usage["total_tokens"],
 	}
 }
 
@@ -546,7 +537,14 @@ func (s *Store) Active() []Record {
 		out = append(out, r)
 	}
 	s.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
+	// Requests arriving in the same millisecond should not change places
+	// on each poll. Match the finished list's secondary order.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt == out[j].StartedAt {
+			return out[i].RequestID > out[j].RequestID
+		}
+		return out[i].StartedAt > out[j].StartedAt
+	})
 	return out
 }
 

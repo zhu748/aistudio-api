@@ -245,7 +245,7 @@ func TestLateUnaryRateLimitKeepsActualHTTPStatusAndFirstByte(t *testing.T) {
 	if len(active) != 1 {
 		t.Fatalf("expected a single active request: %+v", active)
 	}
-	srv.applyLiveProgress(&active[0], time.Now().UnixMilli(), false)
+	srv.applyLiveProgress(&active[0], time.Now().UnixMilli())
 	if active[0].FirstByteMs == nil || active[0].FirstContentMs != nil {
 		t.Fatalf("keepalive counted as model content or missed on the wire: %+v", active[0])
 	}

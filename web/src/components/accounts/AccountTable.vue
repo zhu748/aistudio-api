@@ -84,8 +84,9 @@ watch(detailAccount, (acc) => {
   }
 })
 watch(
-  () => detailAccount.value?.id,
-  async (id, _, onCleanup) => {
+  // 清空请求历史的回执可能在切换到账号详情后才到达。
+  [() => detailAccount.value?.id, () => systemStore.historyGeneration],
+  async ([id], _, onCleanup) => {
     recentRequests.value = []
     recentError.value = ''
     if (!id) return

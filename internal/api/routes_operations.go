@@ -32,7 +32,7 @@ type requestObservation struct {
 	trace   *signatures.Trace
 }
 
-func applyRequestProgress(rec *history.Record, snap requestctx.TrackerSnapshot) {
+func applyProgress(rec *history.Record, snap requestctx.Progress) {
 	if snap.Model != "" {
 		rec.Model = snap.Model
 	}
@@ -43,9 +43,14 @@ func applyRequestProgress(rec *history.Record, snap requestctx.TrackerSnapshot) 
 		rec.Stage = snap.Stage
 	}
 	rec.AccountID, rec.AccountName = snap.AccountID, snap.AccountName
+	rec.FirstByteMs = snap.FirstByteMs
+}
+
+func applyRequestProgress(rec *history.Record, snap requestctx.TrackerSnapshot) {
+	applyProgress(rec, snap.Progress)
 	rec.Proxy, rec.Signer = logging.RedactText(snap.Proxy), logging.RedactText(snap.Signer)
 	rec.FinishReason, rec.Error = snap.FinishReason, logging.RedactText(snap.Error)
-	rec.FirstByteMs, rec.FirstThoughtMs, rec.FirstContentMs = snap.FirstByteMs, snap.FirstThoughtMs, snap.FirstContentMs
+	rec.FirstThoughtMs, rec.FirstContentMs = snap.FirstThoughtMs, snap.FirstContentMs
 	rec.Usage, rec.Events = snap.Usage, snap.Events
 	rec.RequestParameters, rec.EffectiveParameters = snap.RequestParameters, snap.EffectiveParameters
 	rec.Attempts = make([]history.Attempt, 0, len(snap.Attempts))
@@ -57,19 +62,37 @@ func applyRequestProgress(rec *history.Record, snap requestctx.TrackerSnapshot) 
 	}
 }
 
-func (s *Server) applyLiveProgress(rec *history.Record, nowMs int64, withTrace bool) {
-	s.mu.Lock()
-	observation := s.activeTrackers[rec.RequestID]
-	s.mu.Unlock()
-	if observation.tracker != nil {
-		applyRequestProgress(rec, observation.tracker.Snapshot())
-	}
-	if withTrace && observation.trace != nil {
-		rec.ThoughtSignature = observation.trace.ToDict()
-	}
+func (s *Server) liveObservation(rec *history.Record, nowMs int64) requestObservation {
 	if rec.ElapsedMs == 0 && rec.StartedAt > 0 {
 		rec.ElapsedMs = float64(max(0, nowMs-int64(rec.StartedAt*1000)))
 	}
+	s.mu.Lock()
+	observation := s.activeTrackers[rec.RequestID]
+	s.mu.Unlock()
+	return observation
+}
+
+func (s *Server) applyLiveProgress(rec *history.Record, nowMs int64) {
+	observation := s.liveObservation(rec, nowMs)
+	if observation.tracker != nil {
+		applyRequestProgress(rec, observation.tracker.Snapshot())
+	}
+	if observation.trace != nil {
+		rec.ThoughtSignature = observation.trace.ToDict()
+	}
+}
+
+func (s *Server) liveSummary(rec *history.Record, nowMs int64) history.RequestSummary {
+	attempts, tokens := len(rec.Attempts), rec.Usage["total_tokens"]
+	if tracker := s.liveObservation(rec, nowMs).tracker; tracker != nil {
+		var progress requestctx.Progress
+		progress, attempts, tokens = tracker.LiveSummary()
+		applyProgress(rec, progress)
+	}
+	rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
+	summary := rec.Summary()
+	summary.AttemptCount, summary.TotalTokens = attempts, tokens
+	return summary
 }
 
 // requestAccountLabel resolves legacy labels by the actual serving account ID.
@@ -265,20 +288,20 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		active := s.History.Active()
 		nowMs := time.Now().UnixMilli()
-		for i := range active {
-			s.applyLiveProgress(&active[i], nowMs, !summaryOnly)
-			active[i].AccountName = s.requestAccountLabel(active[i].AccountID, active[i].AccountName)
-		}
 		w.Header().Set("Cache-Control", "no-store")
-		if !summaryOnly {
-			s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
+		if summaryOnly {
+			out := make([]history.RequestSummary, len(active))
+			for i := range active {
+				out[i] = s.liveSummary(&active[i], nowMs)
+			}
+			s.writeReportJSON(w, r, map[string]any{"items": out, "total": len(out)})
 			return
 		}
-		out := make([]map[string]any, 0, len(active))
-		for _, record := range active {
-			out = append(out, record.Summary())
+		for i := range active {
+			s.applyLiveProgress(&active[i], nowMs)
+			active[i].AccountName = s.requestAccountLabel(active[i].AccountID, active[i].AccountName)
 		}
-		s.writeReportJSON(w, r, map[string]any{"items": out, "total": len(out)})
+		s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
 	case path == "/stats":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -416,7 +439,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if rec.Result == "running" {
-				s.applyLiveProgress(&rec, time.Now().UnixMilli(), true)
+				s.applyLiveProgress(&rec, time.Now().UnixMilli())
 			}
 			rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
 			w.Header().Set("Cache-Control", "no-store")
