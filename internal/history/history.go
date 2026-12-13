@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -814,44 +815,114 @@ func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters Query
 	if s.utf8 {
 		projection = "SELECT CAST(detail AS BLOB)" + finishedWithDetail
 	}
-	return queryPage(ctx, s, page, pageSize, filters, projection, decodeRecord)
+	var record Record
+	var valid bool
+	read := pageJSON(func(payload []byte) { record, valid = decodeRecord(payload) })
+	return queryPage(ctx, s, page, pageSize, filters, projection, func(rows *sql.Rows) (Record, bool, error) {
+		err := rows.Scan(read)
+		return record, valid, err
+	})
 }
 
-// QuerySummaries reads a narrow projection from the page selected by SQLite.
-// The pagination count and items come from the same read transaction.
-func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
-	// Match requestctx.UsageTotal without amending old records. Never let SQLite
-	// coerce legacy strings to counters. Integer addition promotes to REAL on overflow.
-	const summary = `json_object(
-		'request_id', request_id, 'started_at', started_at, 'model', model,
-		'requested_model', NULLIF(json_extract(payload, '$.requested_model'), ''),
-		'protocol', NULLIF(json_extract(payload, '$.protocol'), ''),
-		'account_id', account_id, 'account_name', NULLIF(json_extract(payload, '$.account_name'), ''),
-		'key_id', key_id, 'result', result, 'stage', NULLIF(json_extract(payload, '$.stage'), ''),
-		'delivery_state', NULLIF(json_extract(payload, '$.delivery_state'), ''),
-		'status_code', status_code,
-		'is_stream', json(CASE WHEN json_extract(payload, '$.is_stream') = 1 THEN 'true' ELSE 'false' END),
-		'elapsed_ms', json_extract(payload, '$.elapsed_ms'),
-		'first_byte_ms', json_extract(payload, '$.first_byte_ms'),
-		'attempt_count', COALESCE(json_extract(payload, '$.attempt_count'), 0),
-		'total_tokens', COALESCE(NULLIF(json_extract(payload, '$.total_tokens'), 0),
-			(SELECT CASE WHEN typeof(p + c) != 'real' THEN COALESCE(p + c, p, c) END
-			 FROM (
-				SELECT CASE WHEN typeof(input) IN ('integer', 'real') AND input >= 0 AND input = CAST(input AS INTEGER)
-					THEN CAST(input AS INTEGER) END AS p,
-					CASE WHEN typeof(output) IN ('integer', 'real') AND output >= 0 AND output = CAST(output AS INTEGER)
-					THEN CAST(output AS INTEGER) END AS c
-				FROM (SELECT json_extract(payload, '$.prompt_tokens') AS input, json_extract(payload, '$.completion_tokens') AS output)
-			 )),
-			json_extract(payload, '$.total_tokens')))`
-	// Keep both long queries constant, even for an empty page.
-	projection := "SELECT " + summary + finishedSource
-	if s.utf8 {
-		projection = "SELECT CAST(" + summary + " AS BLOB)" + finishedSource
+// The compact SQLite projection uses integer flags and flattened token fields.
+// Keep those storage details separate from the wire format shared with live rows.
+type summaryData struct {
+	RequestedModel string         `json:"requested_model"`
+	Protocol       string         `json:"protocol"`
+	AccountName    string         `json:"account_name"`
+	Stage          string         `json:"stage"`
+	DeliveryState  string         `json:"delivery_state"`
+	IsStream       float64        `json:"is_stream"`
+	ElapsedMs      any            `json:"elapsed_ms"`
+	FirstByteMs    any            `json:"first_byte_ms"`
+	AttemptCount   int            `json:"attempt_count"`
+	Prompt         summaryCounter `json:"prompt_tokens"`
+	Completion     summaryCounter `json:"completion_tokens"`
+	Total          summaryCounter `json:"total_tokens"`
+}
+
+func summaryMillis(value any) *float64 {
+	// An absent or non-numeric legacy sample isn't a zero-duration event.
+	if ms, ok := value.(float64); ok {
+		return &ms
 	}
-	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection, func(payload []byte) (json.RawMessage, bool) {
-		return bytes.Clone(payload), true
+	return nil
+}
+
+// Avoid rounding SQLite integers through float64. Keep null distinct from
+// a known zero and let UsageTotal handle legacy non-integer counters.
+type summaryCounter struct{ value any }
+
+func (c *summaryCounter) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		c.value = nil
+		return nil
+	}
+	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
+		c.value = n
+		return nil
+	}
+	return json.Unmarshal(raw, &c.value)
+}
+
+// QuerySummaryPage reads the compact projection, not any captured bodies.
+// The API can resolve labels before encoding the entire page once.
+func (s *Store) QuerySummaryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]RequestSummary, int, error) {
+	const fields = "SELECT request_id, started_at, model, account_id, key_id, result, status_code, "
+	projection := fields + "payload" + finishedSource
+	if s.utf8 {
+		projection = fields + "CAST(payload AS BLOB)" + finishedSource
+	}
+
+	var row RequestSummary
+	var data summaryData
+	var payload sql.RawBytes
+	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection, func(rows *sql.Rows) (RequestSummary, bool, error) {
+		if err := rows.Scan(&row.RequestID, &row.StartedAt, &row.Model, &row.AccountID,
+			&row.KeyID, &row.Result, &row.StatusCode, &payload); err != nil {
+			return RequestSummary{}, false, err
+		}
+		data = summaryData{}
+		if err := json.Unmarshal(payload, &data); err != nil {
+			// Older journals can have a wrong type in one optional field. The
+			// decoder skips that field; don't lose the other rows on the page.
+			var mismatch *json.UnmarshalTypeError
+			if !errors.As(err, &mismatch) {
+				return RequestSummary{}, false, err
+			}
+		}
+		row.RequestedModel = summaryText(data.RequestedModel)
+		row.Protocol = summaryText(data.Protocol)
+		row.AccountName = summaryText(data.AccountName)
+		row.Stage = summaryText(data.Stage)
+		row.DeliveryState = summaryText(data.DeliveryState)
+		row.IsStream = data.IsStream == 1
+		row.ElapsedMs = summaryMillis(data.ElapsedMs)
+		row.FirstByteMs = summaryMillis(data.FirstByteMs)
+		row.AttemptCount = data.AttemptCount
+		row.TotalTokens, _ = requestctx.UsageTotal(map[string]any{
+			"total_tokens":      data.Total.value,
+			"prompt_tokens":     data.Prompt.value,
+			"completion_tokens": data.Completion.value,
+		})
+		return row, true, nil
 	})
+}
+
+// QuerySummaries is the encoded form for callers that consume individual JSON rows.
+func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
+	items, total, err := s.QuerySummaryPage(ctx, page, pageSize, filters)
+	if err != nil {
+		return nil, 0, err
+	}
+	encoded := make([]json.RawMessage, len(items))
+	for i := range items {
+		encoded[i], err = json.Marshal(&items[i])
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return encoded, total, nil
 }
 
 // Decode before Scan returns so the SQLite driver can lend us the bytes.
@@ -871,7 +942,7 @@ func (read pageJSON) Scan(src any) error {
 	return nil
 }
 
-func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, projection string, decode func([]byte) (T, bool)) ([]T, int, error) {
+func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, projection string, scan func(*sql.Rows) (T, bool, error)) ([]T, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -904,14 +975,13 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 	defer rows.Close()
 	// Cap preallocation for callers outside the paginated API.
 	items := make([]T, 0, min(total-offset, pageSize, 200))
-	read := pageJSON(func(payload []byte) {
-		if item, ok := decode(payload); ok {
-			items = append(items, item)
-		}
-	})
 	for rows.Next() {
-		if err := rows.Scan(read); err != nil {
+		item, ok, err := scan(rows)
+		if err != nil {
 			return nil, 0, err
+		}
+		if ok {
+			items = append(items, item)
 		}
 	}
 	return items, total, rows.Err()

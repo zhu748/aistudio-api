@@ -94,7 +94,6 @@ func (s *Server) liveSummary(rec *history.Record, nowMs int64) history.RequestSu
 		progress, attempts, tokens = tracker.LiveSummary()
 		applyProgress(rec, progress)
 	}
-	rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
 	summary := rec.Summary()
 	if tracker != nil {
 		summary.AttemptCount, summary.TotalTokens = attempts, tokens
@@ -102,58 +101,60 @@ func (s *Server) liveSummary(rec *history.Record, nowMs int64) history.RequestSu
 	return summary
 }
 
-func (s *Server) prepareRequestDetail(rec *history.Record) {
-	rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
+type accountNames struct{ original, display string }
+
+// Resolve each serving account once per response. A rename or removal between
+// rows must not change the same placeholder halfway through a page.
+type requestLabels struct {
+	store *accounts.Store
+	seen  map[string]accountNames
+}
+
+func (s *Server) requestAccountLabel(id, recorded string) string {
+	return requestLabels{store: s.Store}.resolve(id, recorded)
+}
+
+func (l requestLabels) resolve(id, recorded string) string {
+	if l.store == nil || id == "" || (recorded != id && strings.Contains(recorded, "@")) {
+		return recorded
+	}
+	names, seen := l.seen[id]
+	if !seen {
+		if account, ok := l.store.Get(id); ok {
+			names = accountNames{original: account.Name, display: account.DisplayName()}
+		}
+		if l.seen != nil {
+			l.seen[id] = names
+		}
+	}
+	// Keep the historical identity of deleted or differently named accounts.
+	if names.display == "" {
+		return recorded
+	}
+	placeholder := strings.HasPrefix(recorded, "Google Account (u/") && strings.HasSuffix(recorded, ")")
+	if recorded == "" || recorded == id || recorded == names.original || placeholder {
+		return names.display
+	}
+	return recorded
+}
+
+func (l requestLabels) prepareSummary(summary *history.RequestSummary) {
+	var recorded string
+	if summary.AccountName != nil {
+		recorded = *summary.AccountName
+	}
+	if name := l.resolve(summary.AccountID, recorded); name != recorded {
+		summary.AccountName = &name
+	}
+}
+
+func (l requestLabels) prepareDetail(rec *history.Record) {
+	rec.AccountName = l.resolve(rec.AccountID, rec.AccountName)
 	if total, inferred := requestctx.UsageTotal(rec.Usage); inferred {
 		// The active row may still be shared with other readers.
 		rec.Usage = maps.Clone(rec.Usage)
 		rec.Usage["total_tokens"] = total
 	}
-}
-
-// requestAccountLabel resolves legacy labels by the actual serving account ID.
-// Preserve a historical identity if it no longer matches the account metadata.
-func (s *Server) requestAccountLabel(id, recorded string) string {
-	if s.Store == nil || id == "" || (recorded != id && strings.Contains(recorded, "@")) {
-		return recorded
-	}
-	account, ok := s.Store.Get(id)
-	if !ok {
-		return recorded
-	}
-	placeholder := strings.HasPrefix(recorded, "Google Account (u/") && strings.HasSuffix(recorded, ")")
-	if recorded == "" || recorded == id || recorded == account.Name || placeholder {
-		return account.DisplayName()
-	}
-	return recorded
-}
-
-func (s *Server) labelRequestSummary(summary json.RawMessage) json.RawMessage {
-	if s.Store == nil {
-		return summary
-	}
-	var account struct {
-		ID   string `json:"account_id"`
-		Name string `json:"account_name"`
-	}
-	if json.Unmarshal(summary, &account) != nil {
-		return summary
-	}
-	name := s.requestAccountLabel(account.ID, account.Name)
-	if name == account.Name {
-		return summary
-	}
-	// Rewrite only the compact summary, preserving all other fields and numbers.
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(summary, &fields) != nil {
-		return summary
-	}
-	fields["account_name"], _ = json.Marshal(name)
-	updated, err := json.Marshal(fields)
-	if err != nil {
-		return summary
-	}
-	return updated
 }
 
 func inAPIFamily(path, base string) bool {
@@ -247,6 +248,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 503, map[string]any{"detail": "请求历史存储未初始化"})
 		return
 	}
+	labels := requestLabels{store: s.Store, seen: make(map[string]accountNames)}
 	path := strings.TrimPrefix(r.URL.Path, "/api/requests")
 	switch {
 	case path == "" || path == "/":
@@ -272,13 +274,13 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if summaryOnly {
-			items, total, err := s.History.QuerySummaries(r.Context(), page, pageSize, filters)
+			items, total, err := s.History.QuerySummaryPage(r.Context(), page, pageSize, filters)
 			if err != nil {
 				s.writeHistoryError(w, r.Context(), err, "无法读取请求历史摘要")
 				return
 			}
 			for i := range items {
-				items[i] = s.labelRequestSummary(items[i])
+				labels.prepareSummary(&items[i])
 			}
 			s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 			return
@@ -290,7 +292,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		captureBytes := 0
 		for i := range items {
-			s.prepareRequestDetail(&items[i])
+			labels.prepareDetail(&items[i])
 			captureBytes += len(items[i].Payload) + len(items[i].ClientBody)
 		}
 		// Keep the ordinary path for pages with at most one capture's worth of data.
@@ -318,13 +320,14 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			out := make([]history.RequestSummary, len(active))
 			for i := range active {
 				out[i] = s.liveSummary(&active[i], nowMs)
+				labels.prepareSummary(&out[i])
 			}
 			s.writeReportJSON(w, r, map[string]any{"items": out, "total": len(out)})
 			return
 		}
 		for i := range active {
 			s.applyLiveProgress(&active[i], nowMs)
-			s.prepareRequestDetail(&active[i])
+			labels.prepareDetail(&active[i])
 		}
 		s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
 	case path == "/stats":
@@ -460,7 +463,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			if rec.Result == "running" {
 				s.applyLiveProgress(&rec, time.Now().UnixMilli())
 			}
-			s.prepareRequestDetail(&rec)
+			labels.prepareDetail(&rec)
 			w.Header().Set("Cache-Control", "no-store")
 			s.writeReportJSON(w, r, rec)
 			return

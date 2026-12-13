@@ -116,3 +116,38 @@ func BenchmarkHistoryDetailPage(b *testing.B) {
 		})
 	}
 }
+
+func TestSummaryProjectionPreservesOptionalFieldsAndIntegerCounts(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
+	t.Cleanup(s.Close)
+	now := float64(time.Now().Unix())
+	for i, raw := range []string{
+		`{"is_stream":1.0,"protocol":"openai","attempts":[{}],"elapsed_ms":1.5,"first_byte_ms":0,"usage":{"prompt_tokens":9007199254740993,"completion_tokens":2}}`,
+		`{"is_stream":null,"elapsed_ms":"unknown","first_byte_ms":"unknown","usage":{"total_tokens":9007199254740993}}`,
+		`{"stage":42,"usage":{"prompt_tokens":9223372036854775807,"completion_tokens":1}}`,
+		`{}`,
+	} {
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, 'model', '', '', 'success', 200, ?)", fmt.Sprintf("req_%d", i), now-float64(i), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, n, err := s.QuerySummaryPage(t.Context(), 1, 50, QueryFilters{})
+	if err != nil || n != 4 || len(rows) != 4 {
+		t.Fatalf("summary page: rows=%d total=%d err=%v", len(rows), n, err)
+	}
+	for i, row := range rows {
+		total, err := json.Marshal(row.TotalTokens)
+		want := []string{"9007199254740995", "9007199254740993", "null", "null"}[i]
+		if err != nil || string(total) != want {
+			t.Fatalf("row %d tokens = %s (%v), want %s", i, total, err, want)
+		}
+		if i == 0 {
+			if !row.IsStream || row.Protocol == nil || *row.Protocol != "openai" || row.AttemptCount != 1 ||
+				row.ElapsedMs == nil || *row.ElapsedMs != 1.5 || row.FirstByteMs == nil || *row.FirstByteMs != 0 {
+				t.Fatalf("lost first row fields: %+v", row)
+			}
+		} else if row.IsStream || row.Protocol != nil || row.AttemptCount != 0 || row.ElapsedMs != nil || row.FirstByteMs != nil || row.Stage != nil {
+			t.Fatalf("row %d inherited fields or reported an unknown duration: %+v", i, row)
+		}
+	}
+}

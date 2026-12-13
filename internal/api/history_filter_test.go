@@ -66,6 +66,42 @@ func TestHistorySearchCombinesCurrentAndStoredLabelsWithKeys(t *testing.T) {
 	}
 }
 
+func TestRequestLabelsAreStableWithinOnePage(t *testing.T) {
+	s, _ := newTestServer(t, "dashboard")
+	account := accounts.Meta{ID: "one", Name: "before"}
+	if err := s.Store.Create(account, nil); err != nil {
+		t.Fatal(err)
+	}
+	page := requestLabels{store: s.Store, seen: make(map[string]accountNames)}
+	check := func(labels requestLabels, id, recorded, want string) {
+		t.Helper()
+		rec := history.Record{AccountID: id, AccountName: recorded}
+		summary := rec.Summary()
+		labels.prepareSummary(&summary)
+		labels.prepareDetail(&rec)
+		if summary.AccountName == nil || *summary.AccountName != want || rec.AccountName != want {
+			t.Fatalf("%q / %q: summary=%v detail=%q, want %q", id, recorded, summary.AccountName, rec.AccountName, want)
+		}
+	}
+	check(page, "one", "", "before")
+	check(page, "missing", "missing", "missing")
+
+	account.Name = "after"
+	if err := s.Store.Update(account); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.Create(accounts.Meta{ID: "missing", Name: "new"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(page, "one", "Google Account (u/0)", "before")
+	check(page, "one", "old@example.test", "old@example.test")
+	check(page, "one", "historical name", "historical name")
+	check(page, "missing", "missing", "missing")
+	next := requestLabels{store: s.Store, seen: make(map[string]accountNames)}
+	check(next, "one", "one", "after")
+	check(next, "missing", "missing", "new")
+}
+
 func BenchmarkHistoryFilterOptions(b *testing.B) {
 	b.Setenv("AISTUDIO_CONFIG_FILE", "../config/defaults.yaml")
 	b.Cleanup(config.Invalidate)
@@ -98,6 +134,59 @@ func BenchmarkHistoryFilterOptions(b *testing.B) {
 				w := historyV2Request(h, "/api/requests/options", "dashboard")
 				if w.Code != 200 || w.Body.Len() == 0 {
 					b.Fatal(w.Code)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRequestSummaryPage(b *testing.B) {
+	b.Setenv("AISTUDIO_CONFIG_FILE", "../config/defaults.yaml")
+	b.Cleanup(config.Invalidate)
+	level := logging.Level()
+	logging.SetLevel("ERROR")
+	b.Cleanup(func() { logging.SetLevel(level) })
+	for _, kind := range []string{"unassigned", "normal", "legacy"} {
+		b.Run(kind, func(b *testing.B) {
+			dir := b.TempDir()
+			store, err := accounts.NewStore(filepath.Join(dir, "accounts"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			email := "fixture@example.test"
+			if err := store.Create(accounts.Meta{ID: "fixture", Email: &email}, nil); err != nil {
+				b.Fatal(err)
+			}
+			hist := history.New(filepath.Join(dir, "history.sqlite3"), true, 7, 1000)
+			b.Cleanup(hist.Close)
+			now := float64(time.Now().Unix())
+			first := 22.51
+			for i := range 200 {
+				row := history.Record{
+					RequestID: fmt.Sprintf("req_%032d", i), StartedAt: now - float64(i),
+					Result: "error", StatusCode: 400, Protocol: "openai",
+					Stage: "finished", ElapsedMs: 88.25, KeyID: "client",
+				}
+				if kind != "unassigned" {
+					row.AccountID, row.AccountName, row.Model = "fixture", email, "fixture"
+					row.Result, row.StatusCode, row.FirstByteMs = "success", 200, &first
+					row.Usage = map[string]any{"prompt_tokens": 17, "completion_tokens": 5, "total_tokens": 22}
+					row.Attempts = []history.Attempt{{StatusCode: 200}}
+					if kind == "legacy" {
+						row.AccountName = "Google Account (u/0)"
+						delete(row.Usage, "total_tokens")
+					}
+				}
+				hist.Finish(row)
+			}
+			s := NewServer(&config.Settings{DataDir: dir, WebPassword: "dashboard"}, store, nil, nil, nil, nil, nil, nil, nil, hist)
+			b.Cleanup(s.StartShutdown)
+			h := s.Handler()
+			b.ReportAllocs()
+			for b.Loop() {
+				w := historyV2Request(h, "/api/requests?summary=true&page_size=50", "dashboard")
+				if w.Code != 200 || w.Body.Len() < 10000 {
+					b.Fatal(w.Code, w.Body.Len())
 				}
 			}
 		})
