@@ -11,7 +11,7 @@
 ### 1. 四协议统一接入
 - **Gemini 原生协议**：`/v1beta/models/{model}:generateContent`、`:streamGenerateContent`（SSE）、`:countTokens` 与模型目录接口。
 - **OpenAI Chat Completions**：`/v1/chat/completions`（流式 / 非流式、工具调用、多模态输入、`reasoning` / `extra_content`、精确停止序列截断）。
-- **OpenAI Responses**：`/v1/responses`（标准 `reasoning` / `message` / `function_call` 输出顺序与完整流式事件生命周期）。重放工具历史时跳过未完成的调用和结果。工具结果中的图片与文件可通过 Base64 `data:` URL 内联，远程引用以文本占位。
+- **OpenAI Responses**：`/v1/responses`（标准 `reasoning` / `message` / `function_call` 输出顺序与完整流式事件生命周期）。重放工具历史时跳过未完成的调用和结果。工具结果中的图片与文件可通过 Base64 `data:` URL 内联，`input_file.file_data` 也支持直接传 Base64。无效的内联文件返回 HTTP 400；远程引用只保留文本占位，不发起下载。
 - **Anthropic Claude Messages**：`/v1/messages` 与 `/v1/messages/count_tokens`（思考块与正文块合并、`thinking.signature` 信封透传、工具调用与文档输入）。
 - **灵活的模型映射与思考控制**：支持厂商前缀自动剥离（如 `openai/`、`anthropic/`、`google/`）、精确/最长前缀映射、模型级与档案级思考强度覆盖与锁定。
 

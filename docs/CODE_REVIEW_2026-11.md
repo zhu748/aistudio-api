@@ -104,3 +104,36 @@
 - **测试与隔离**：conftest Settings 单例字段直覆（消除 settings.* 与 resolve_*() 双真相源）+ 凭据 env 清零；新增真实 AccountRotator tier 抢占矩阵（原先全 mock，required_tiers 硬过滤回归零覆盖）、compat_errors 三表逐键穷举参数化（原先抽查 8 键）、掩码/新鲜度/keepalive 链/停止词截断/provider 前缀/allowed_tools/签名缓存脏标记等 73 项回归。
 - **部署与文档**：README Go 1.22→1.27 与环境变量表补 7 项（含新增 AISTUDIO_SIGNER_TIMEOUT）；模板补 upstream_snapshot_keep 键并回灌 2026-11-12 目录实测知识（paid_model_rules 与 video_models 补 omni/deep-research/lyria）；AGENT.md 结构索引反映全部拆分；ARCHITECTURE.md 路由与 waa 子系统更新；entrypoint 死分支清理；.dockerignore 放行 THIRD_PARTY_NOTICES.md；Settings.log_level 死字段删除；历史重构脚本归档 scripts/archive/。
 - **核销（存疑/需真机验证）**：pion TURN allocation 自动刷新行为（需 coturn 实测定谳，dialTURN 生命周期管理本身已验证闭环）；OpenAI stop 泄漏的实际触发面取决于上游是否执行 stopSequences（防御与 Claude 侧对齐无论如何正确）；draft-04 位置式 items 数组仅取首元素的兜底嵌入（改动收益低于风险）；uvicorn spec 2.4 升级语义与多 worker 部署为边界提示不入正式项。
+
+## Go 版复审（2026-12-13，第 1 轮）
+
+基线 `e90eff9`。本轮按功能、资源占用、可维护性分开检查，再合并复测。下表区分代码审查、离线测试和仅做目录盘点的部分；不把未验证路径计作通过。
+
+| 范围 | 本轮覆盖与结果 |
+| --- | --- |
+| `cmd/aistudio-api`、`internal/config`、`defaults` | 检查启动、配置、退出和模板一致性。保活生命周期测试改用回环服务。复现日志设置写回会丢注释、展开引用、把 JSON 改成 YAML；与网络设置共用按字段编辑逻辑，显式拒绝修改共享值，重复提交不替换文件。见 `d9c492e`。 |
+| `internal/api`、`application`、`domain`、`streaming` | 审查公开协议校验、模型分页、工具历史、流式交付和取消。旧版本会遗漏工具结果里的裸 Base64 文件，且错误数据进入调度；复用现有内联解码器，合法 PDF 留在对应结果中，错误数据提前返回 400，远程引用不下载。移除已验证游标后的重复边界分支、模型列表重复类型转换和单行包装。见 `9b47543`。 |
+| `internal/modeldefs`、`requestctx`、`history` | 内置目录按首次出现的 ID 或别名索引，保留动态目录优先和重复 ID 首项语义。收尾分类只读取状态，最终事件写入后再复制完整快照。活动请求排序移到锁外，终态空值只在序列化时补齐。SQLite 筛选、迁移、统计及导出做离线回归。见 `559a72b`。 |
+| `internal/logging`、`memorybudget`、`requestmemory` | 复现旧日志长行取消延迟及合法 `..slice` 目录被错当作父目录；长行改用单个扫描缓冲区，逐块检查取消。已知长度的请求不再为正常 EOF 分配尾部读取缓冲区，仍对额外数据记账并传播读取错误。目录越界检查保留。见 `559a72b`。 |
+| `web/src`、`web/tests`、`static` | 检查路由、刷新、仪表盘、配置、日志、历史和通用组件。修正嵌套弹窗焦点及键盘事件归属、剪贴板失败后临时节点残留；统一确认框结算，取消过期日志请求，通知定时器随移除释放。连续 1,000 条通知最多 5 个计时器。重建并校验静态包。见 `11f016b`。 |
+| `internal/accounts`、`upstreamdump` | 仅检查本地记录、回滚及诊断文件管理。分别抽测 3 个用例：标识校验、删除和批量操作落盘失败回滚；路径限制、敏感头脱敏、清空时的异步写入隔离。未发现需在本轮修改的问题。 |
+| Makefile、Dockerfile、Compose、Render、CI、`scripts` | 核对构建入口、端口、健康检查和静态资源校验。运行主程序构建、本地 Git 发布引用测试、Shell 语法和 YAML 解析；未实际构建容器或执行 PowerShell、远端发布。 |
+| `internal/gateway`、`transport`、`wire`、`signatures`、`rotator`、`waa`、`proxybridge`，独立 `proxybridge/`、`waa-signer/`，浏览器采集与检查脚本 | 仅盘点边界，未做专项优化或外部联调。第三方验证与凭据轮换、私有协议及采集回放不在本轮范围内。 |
+
+### 资源测量
+
+Linux amd64、Go 1.27.5、`GOMAXPROCS=2`。同一输入比较基线和修改版；表中为每次操作的分配量与次数，并非进程常驻内存。前两项运行 4 次，每次 400 ms，后三项运行 3 次，每次 300 ms。耗时仅用于说明本地热点，不能外推为端到端提速。
+
+| 微基准 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| `BenchmarkScanLongArchiveLines`，20 行，每行约 256 KiB | 约 14,814,055 B / 162 次 | 约 778,272 B / 6 次 |
+| `BenchmarkReadAllSizedExact`，64 KiB | 66,128 B / 4 次 | 65,585 B / 3 次 |
+| `BenchmarkStaticCanonicalName/omni-featured`，预热后的内置别名 | 528 B / 5 次，耗时中位 3,634 ns | 0 B / 0 次，约 82 ns |
+| `BenchmarkStaticCanonicalName/unknown-fixture`，未命中 | 1,216 B / 12 次，耗时中位 7,889 ns | 0 B / 0 次，约 35 ns |
+| `BenchmarkHistoryClassification`，12 个事件、2 次尝试，仅读取收尾分类所需状态 | 1,864 B / 9 次 | 0 B / 0 次 |
+
+### 复测与边界
+
+- 上表前四组涉及的 12 个 Go 包执行范围内的 `go test -race -count=1`，244 个顶层测试通过，2 个可选 Python 对照测试初次跳过。另以 Python 分支 `a77aabc` 的本地历史写入器补测 `TestOriginalPythonHistoryMigration`，通过。未跑原生私有链路对照。再加 6 个本地存储与脱敏测试，共 251 个顶层测试通过。14 个涉及包 `go vet` 通过，`gofmt -l cmd internal` 无输出。
+- Bun 1.4.4 冻结依赖，`bun test ./tests` 303 项通过，ESLint、Vue 类型检查、生产构建通过。独立重建后 `scripts/verify_static_assets.mjs` 核对 17 个文件一致。
+- `make build` 后用临时配置、空账号库和一次性本地鉴权启动 `./bin/aistudio-api server --port 0`。通过 12 次回环 HTTP 检查：健康、首页和真实 JS 包、OpenAPI、未登录配置 401、非法附件 400、超限 413、请求列表及归档查询、日志设置保存及重复提交、非法级别 400。SIGTERM 后正常退出。未使用真实凭据，未连接外部生产服务；浏览器交互仅有组件测试，未做真机端到端测试。
