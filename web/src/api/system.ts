@@ -1,6 +1,5 @@
 import { request } from './client.ts'
 import type {
-  StatsResponse,
   RotationStatusResponse,
   RotationSummaryResponse,
   ClearCooldownRequest,
@@ -22,10 +21,6 @@ import type {
 
 
 export const systemApi = {
-  getStats(): Promise<StatsResponse> {
-    return request<StatsResponse>('/stats')
-  },
-
   getRotation(): Promise<RotationStatusResponse> {
     return request<RotationStatusResponse>('/rotation')
   },

@@ -40,13 +40,11 @@ const reasoningTokens = computed(() => systemStore.stats?.totals?.reasoning_toke
 const cachedTokens = computed(() => systemStore.stats?.totals?.cached_tokens || 0)
 
 async function handleQuickSwitch() {
-  await systemStore.forceNextAccount()
-  await accountsStore.fetchAll()
+  await systemStore.forceNextAccount(accountsStore.fetchDashboard)
 }
 
 async function handleQuickResetCooldown() {
-  await systemStore.clearCooldown()
-  await accountsStore.fetchAll()
+  await systemStore.clearCooldown({}, accountsStore.fetchDashboard)
 }
 
 async function loadData() {

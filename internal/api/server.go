@@ -269,6 +269,17 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				r.URL.Path = "/"
 			}
 		}
+		if s.Settings.RequestTimeout > 0 && !isLongLivedPath(r.URL.Path) {
+			ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Settings.RequestTimeout*float64(time.Second)))
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
+		if deadline, ok := r.Context().Deadline(); ok && r.ContentLength != 0 {
+			// Include early rejections and management uploads. Do not clear
+			// this on failure: net/http may drain the remaining HTTP/1 body
+			// before flushing our reply. It resets the deadline on reuse.
+			_ = http.NewResponseController(w).SetReadDeadline(deadline)
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/") {
 			w.Header().Add("Vary", "Origin")
 			s.corsHeaders(w, r)
@@ -315,17 +326,10 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				s.active--
 				s.mu.Unlock()
 			}()
-		}
-		if s.Settings.RequestTimeout > 0 && !isLongLivedPath(r.URL.Path) {
-			ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.Settings.RequestTimeout*float64(time.Second)))
-			defer cancel()
-			r = r.WithContext(ctx)
-		}
-		if isModelRequest {
+
 			mem := requestmemory.NewRequest(s.Memory)
 			defer mem.Close()
-			r = r.WithContext(mem.Context(r.Context()))
-			r = r.WithContext(requestctx.WithKeyID(r.Context(), verifiedKeyID))
+			r = r.WithContext(requestctx.WithKeyID(mem.Context(r.Context()), verifiedKeyID))
 		}
 		recorder := &statusRecorder{ResponseWriter: w, status: 200}
 		w = recorder
@@ -348,8 +352,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			initialModel, isStream = requestHistoryMetadata(r, nil)
 			tracker.SetModel(initialModel, initialModel)
 			trace.SetContext(requestID, initialModel, "")
-			ctx := requestctx.WithRequestID(r.Context(), requestID)
-			ctx = requestctx.WithProtocol(ctx, proto)
+			ctx := requestctx.WithProtocol(r.Context(), proto)
 			ctx = requestctx.WithTrace(ctx, trace)
 			ctx = requestctx.WithTracker(ctx, tracker)
 			r = r.WithContext(ctx)
@@ -568,16 +571,8 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		if isModelRequest {
-			controller := http.NewResponseController(w)
-			deadline, hasDeadline := r.Context().Deadline()
-			if hasDeadline {
-				_ = controller.SetReadDeadline(deadline)
-			}
 			var err error
 			payload, err = readBody(r)
-			if hasDeadline {
-				_ = controller.SetReadDeadline(time.Time{})
-			}
 			switch {
 			case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(r.Context().Err(), context.DeadlineExceeded):
 				msg := "Request exceeded total timeout"
@@ -1266,8 +1261,6 @@ func (s *Server) validSession(token string) bool {
 	return ok && time.Now().Before(exp)
 }
 
-var _ = fmt.Sprintf
-
 type statusRecorder struct {
 	http.ResponseWriter
 	status      int
@@ -1324,6 +1317,9 @@ func requestHistoryMetadata(r *http.Request, payload []byte) (model string, stre
 	if strings.HasPrefix(r.URL.Path, "/v1beta/") {
 		model, action := splitGeminiAction(r.URL.Path)
 		return strings.TrimPrefix(model, "models/"), action == "streamGenerateContent"
+	}
+	if len(payload) == 0 {
+		return "", false
 	}
 	var body struct {
 		Model  string          `json:"model"`

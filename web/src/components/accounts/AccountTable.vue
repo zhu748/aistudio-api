@@ -81,16 +81,19 @@ watch(detailAccount, (acc) => {
   }
 })
 watch(
-  detailsId,
-  async (id) => {
+  () => detailAccount.value?.id,
+  async (id, _, onCleanup) => {
     recentRequests.value = []
     recentError.value = ''
     if (!id) return
+    const controller = new AbortController()
+    const { signal } = controller
+    onCleanup(() => controller.abort())
     try {
-      const response = await operationsApi.requests(new URLSearchParams({ account_id: id, page_size: '5' }))
-      if (detailsId.value === id) recentRequests.value = response.items
+      const response = await operationsApi.requests(new URLSearchParams({ account_id: id, page_size: '5' }), signal)
+      if (!signal.aborted) recentRequests.value = response.items
     } catch {
-      if (detailsId.value === id) recentError.value = '最近调用加载失败，可前往请求记录查询。'
+      if (!signal.aborted) recentError.value = '最近调用加载失败，可前往请求记录查询。'
     }
   },
   { immediate: true },
@@ -349,13 +352,11 @@ async function handleReverifyAccount(acc: AccountWithStats) {
 }
 
 async function handleClearAccountCooldown(accountId: string) {
-  await systemStore.clearCooldown({ account_id: accountId })
-  await accountsStore.fetchAll()
+  await systemStore.clearCooldown({ account_id: accountId }, accountsStore.fetchAll)
 }
 
 async function handleClearModelCooldown(accountId: string, model: string) {
-  await systemStore.clearCooldown({ account_id: accountId, model })
-  await accountsStore.fetchAll()
+  await systemStore.clearCooldown({ account_id: accountId, model }, accountsStore.fetchAll)
 }
 </script>
 

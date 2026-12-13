@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, type Ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
@@ -144,36 +144,36 @@ export const useSystemStore = defineStore('system', () => {
     return readRotation('summary')
   }
 
-  async function clearCooldown(req: ClearCooldownRequest = {}) {
-    const toast = useToastStore()
-    resettingCooldown.value = true
+  async function rotationAction(
+    busy: Ref<boolean>,
+    mutate: () => Promise<void>,
+    refresh: (() => Promise<unknown>) | undefined,
+    failure: string,
+  ) {
+    busy.value = true
     try {
-      await systemApi.clearCooldown(req)
-      toast.success(req.account_id ? '账号配额锁定已清除' : '所有账号配额锁定已重置')
-      await fetchRotation()
-    } catch (err: unknown) {
-      const msg = errorMessage(err, '重置失败')
-      toast.error(msg)
+      await mutate().catch((err: unknown) => useToastStore().error(errorMessage(err, failure)))
+      // Each caller selects the report it needs. Reconcile even if the POST failed:
+      // the server may have applied it before a connection error.
+      await refresh?.()
     } finally {
-      resettingCooldown.value = false
+      busy.value = false
     }
   }
 
-  async function forceNextAccount() {
-    const toast = useToastStore()
-    switchingNext.value = true
-    try {
-      const res = await systemApi.forceNextAccount()
-      toast.success(`已切换至账号: ${res.account.name || res.account.email || res.account.id}`)
-      await fetchRotation()
-      return true
-    } catch (err: unknown) {
-      const msg = errorMessage(err, '切换失败')
-      toast.error(msg)
-      return false
-    } finally {
-      switchingNext.value = false
-    }
+  function clearCooldown(req: ClearCooldownRequest, refresh?: () => Promise<unknown>) {
+    return rotationAction(resettingCooldown, async () => {
+      await systemApi.clearCooldown(req)
+      useToastStore().success(req.account_id ? '账号配额锁定已清除' : '所有账号配额锁定已重置')
+      if (!refresh) await fetchRotation()
+    }, refresh, '重置失败')
+  }
+
+  function forceNextAccount(refresh: () => Promise<unknown>) {
+    return rotationAction(switchingNext, async () => {
+      const { account } = await systemApi.forceNextAccount()
+      useToastStore().success(`已切换至账号: ${account.name || account.email || account.id}`)
+    }, refresh, '切换失败')
   }
 
   return {

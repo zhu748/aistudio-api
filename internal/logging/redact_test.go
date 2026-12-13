@@ -98,3 +98,19 @@ func TestMaskJSONBytesAndMaskEmail(t *testing.T) {
 		t.Fatalf("MaskEmail(short) = %q, want a***@example.com", got)
 	}
 }
+
+func BenchmarkRedactDiagnosticText(b *testing.B) {
+	for _, tc := range []struct{ name, text string }{
+		{"ordinary", "generation complete: 1487 ms, account fixture, processed 305 tokens"},
+		{"long_plain", strings.Repeat("request finished: worker=local status=success elapsed=0.213s 输出完成。 ", 120)},
+		{"synthetic_credentials", "GET https://user:fixture-token@localhost/path?key=fixture-key\nAuthorization: Bearer fixture-token\nCookie: SID=fixture-cookie\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.text)))
+			for b.Loop() {
+				_ = RedactText(tc.text)
+			}
+		})
+	}
+}

@@ -178,9 +178,8 @@ type metricsCacheKey struct {
 }
 
 type metricsCacheEntry struct {
-	revision int
-	expires  time.Time
-	value    map[string]any
+	expires time.Time
+	value   map[string]any
 }
 
 func sqliteDSN(path string) string {
@@ -283,6 +282,7 @@ func (s *Store) Close() {
 	s.mu.Lock()
 	db := s.db
 	s.db = nil
+	s.invalidateMetricsLocked()
 	s.mu.Unlock()
 	if db != nil {
 		_ = db.Close()
@@ -427,7 +427,7 @@ func (s *Store) Finish(r Record) {
 	s.mu.Lock()
 	delete(s.active, r.RequestID)
 	if s.enabled {
-		s.metricsRev++
+		s.invalidateMetricsLocked()
 	}
 	s.mu.Unlock()
 	if insertErr != nil {
@@ -483,8 +483,14 @@ func (s *Store) SyncResumeReceipt(requestID string, status int, firstByteMs *flo
 
 func (s *Store) invalidateMetrics() {
 	s.mu.Lock()
-	s.metricsRev++
+	s.invalidateMetricsLocked()
 	s.mu.Unlock()
+}
+
+// invalidateMetricsLocked discards results that can no longer serve a hit.
+func (s *Store) invalidateMetricsLocked() {
+	s.metricsRev++
+	clear(s.metricsCache)
 }
 
 func firstByteJSON(v *float64) string {
@@ -951,7 +957,7 @@ func (s *Store) RecoverInterrupted() error {
 	}
 	s.mu.Lock()
 	s.active = map[string]Record{}
-	s.metricsRev++
+	s.invalidateMetricsLocked()
 	s.mu.Unlock()
 	return nil
 }

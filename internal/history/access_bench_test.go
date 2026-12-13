@@ -49,9 +49,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 	b.Run("dashboard_burst", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			store.mu.Lock()
-			store.metricsRev++
-			store.mu.Unlock()
+			store.invalidateMetrics()
 			var wg sync.WaitGroup
 			for range 8 {
 				wg.Go(func() {

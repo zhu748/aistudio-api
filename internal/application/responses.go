@@ -934,7 +934,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 			fullText := msgText.String()
 			part := map[string]any{"type": "output_text", "text": fullText, "annotations": []any{}}
 			if !emit("response.output_text.done", map[string]any{
-				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0, "text": fullText,
+				"item_id": msgID, "output_index": msgOutputIndex, "content_index": 0, "text": fullText, "logprobs": []any{},
 			}) {
 				return false
 			}

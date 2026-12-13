@@ -253,7 +253,11 @@ func run(portOverride int) error {
 	}
 
 	addr := fmt.Sprintf(":%d", settings.Port)
-	srv := &http.Server{Addr: addr, Handler: server.Handler(), ReadHeaderTimeout: 30 * time.Second}
+	srv := &http.Server{
+		Addr: addr, Handler: server.Handler(),
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second, // Between requests only; never interrupts an active stream.
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		logging.Info("server", "listening on %s", addr)

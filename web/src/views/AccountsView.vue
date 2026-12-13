@@ -113,15 +113,11 @@ async function handleClearAllCooldowns() {
     confirmText: '确认重置',
     variant: 'warning',
   })
-  if (ok) {
-    await systemStore.clearCooldown()
-    await accountsStore.fetchAll()
-  }
+  if (ok) await systemStore.clearCooldown({}, accountsStore.fetchAll)
 }
 
 async function handleForceNext() {
-  await systemStore.forceNextAccount()
-  await accountsStore.fetchAll()
+  await systemStore.forceNextAccount(accountsStore.fetchAll)
 }
 
 async function handleApplyPreset(presetId: string) {

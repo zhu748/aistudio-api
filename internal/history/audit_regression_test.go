@@ -186,3 +186,46 @@ func TestDashboardMetricsCancellationWhileWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
+	defer store.Close()
+
+	now := float64(time.Now().Unix())
+	store.Finish(Record{RequestID: "r1", StartedAt: now, Result: "success"})
+	// Two dashboard windows exercise invalidation of entries that won't
+	// necessarily be requested again.
+	for _, hours := range []int{24, 48} {
+		metrics, err := store.DashboardMetrics(0, 0, hours, "", "")
+		if err != nil || metrics["totals"].(map[string]any)["requests"] != 1 {
+			t.Fatalf("initial metrics: got %v", err)
+		}
+	}
+	if got := len(store.metricsCache); got != 2 {
+		t.Fatalf("fixture: %d cached snapshots, want 2", got)
+	}
+	store.Finish(Record{RequestID: "r2", StartedAt: now, Result: "success"})
+	if got := len(store.metricsCache); got != 0 {
+		t.Fatalf("invalidated revisions retain %d unreachable snapshots", got)
+	}
+	metrics, err := store.DashboardMetrics(0, 0, 24, "", "")
+	if err != nil || metrics["totals"].(map[string]any)["requests"] != 2 {
+		t.Fatalf("refreshed metrics: got %v", err)
+	}
+}
+
+func TestClosedHistoryNeverServesCachedMetrics(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
+	t.Cleanup(store.Close)
+
+	store.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()), Result: "success"})
+	metrics, err := store.DashboardMetrics(0, 0, 24, "", "")
+	if err != nil || metrics["totals"].(map[string]any)["requests"] != 1 {
+		t.Fatalf("initial metrics: got %v", err)
+	}
+	store.Close()
+	metrics, err = store.DashboardMetrics(0, 0, 24, "", "")
+	if err != nil || metrics["totals"].(map[string]any)["requests"] != 0 {
+		t.Fatalf("closed history served stale metrics (err=%v)", err)
+	}
+}

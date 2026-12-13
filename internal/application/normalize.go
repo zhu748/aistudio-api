@@ -28,7 +28,8 @@ func decodeObject(data []byte) (map[string]any, error) {
 	if err := dec.Decode(&out); err != nil {
 		return nil, err
 	}
-	if out == nil || len(bytes.TrimSpace(data[dec.InputOffset():])) != 0 {
+	// Only the four whitespace bytes in JSON may follow the object.
+	if out == nil || len(bytes.Trim(data[dec.InputOffset():], " \t\r\n")) != 0 {
 		return nil, fmt.Errorf("request body must contain exactly one JSON object")
 	}
 	return out, nil

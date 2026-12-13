@@ -286,10 +286,10 @@ export const operationsApi = {
       removed: { success: number; error: number }
     }>(`/api/requests/upstream-snapshots?scope=${scope}`, { method: 'DELETE' })
   },
-  requests(params: URLSearchParams) {
+  requests(params: URLSearchParams, signal?: AbortSignal) {
     const query = new URLSearchParams(params)
     query.set('summary', 'true')
-    return request<Page<RequestSummary>>(`/api/requests?${query}`)
+    return request<Page<RequestSummary>>(`/api/requests?${query}`, { signal })
   },
   async exportRequests(params: URLSearchParams) {
     const query = new URLSearchParams(params)

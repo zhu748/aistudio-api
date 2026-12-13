@@ -440,7 +440,7 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 		}
 		s.mu.Lock()
 		flight = metricsFlight{key, s.metricsRev}
-		if cached, ok := s.metricsCache[key]; ok && cached.revision == flight.revision && time.Now().Before(cached.expires) {
+		if cached, ok := s.metricsCache[key]; ok && time.Now().Before(cached.expires) {
 			cloned := maps.Clone(cached.value)
 			cloned["active"] = len(s.active)
 			s.mu.Unlock()
@@ -473,7 +473,7 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 	result["active"] = len(s.active)
 	revision := flight.revision
 	if s.metricsRev == revision {
-		s.metricsCache[key] = metricsCacheEntry{revision: revision, expires: time.Now().Add(15 * time.Second), value: result}
+		s.metricsCache[key] = metricsCacheEntry{expires: time.Now().Add(15 * time.Second), value: result}
 		if len(s.metricsCache) > 16 {
 			for k := range s.metricsCache {
 				delete(s.metricsCache, k)

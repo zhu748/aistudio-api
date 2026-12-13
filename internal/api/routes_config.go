@@ -269,7 +269,14 @@ func yamlContainsMaskedSecret(doc map[string]any) bool {
 	return false
 }
 
-// configApplyMu serializes settings that also update a live service.
+// Serialize persistent changes with live updates, never with the client
+// response. Readers can see the new values even while the caller is stalled.
+func (s *Server) withLiveConfig(fn func()) {
+	s.configApplyMu.Lock()
+	defer s.configApplyMu.Unlock()
+	fn()
+}
+
 func (s *Server) applyProxy(proxy string) {
 	s.mu.Lock()
 	s.Settings.ProxyURL = proxy
@@ -350,10 +357,23 @@ func (s *Server) handleConfigYAMLPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.configApplyMu.Lock()
-	defer s.configApplyMu.Unlock()
-	before := config.NetworkSettings()
-	rev, err := config.UpdateRawYAML(*body.YAMLContent, body.BaseRevision)
+	var rev string
+	s.withLiveConfig(func() {
+		before := config.NetworkSettings()
+		rev, err = config.UpdateRawYAML(*body.YAMLContent, body.BaseRevision)
+		if err != nil {
+			return
+		}
+		s.applyLogging((config.Snapshot{Document: doc}).Logging())
+		oldProxy, _ := before["proxy_url"].(string)
+		if strings.TrimSpace(oldProxy) != newProxy {
+			s.applyProxy(newProxy)
+		}
+		keepalive := config.KeepaliveFromYAML(after)
+		if keepalive != config.KeepaliveFromYAML(before) {
+			s.applyKeepalive(keepalive.WithEnvironment(), false)
+		}
+	})
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "服务器配置已变化，未写入；请先复制草稿并载入最新配置"})
 		return
@@ -361,15 +381,6 @@ func (s *Server) handleConfigYAMLPut(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败: " + err.Error()})
 		return
-	}
-	s.applyLogging((config.Snapshot{Document: doc}).Logging())
-	oldProxy, _ := before["proxy_url"].(string)
-	if strings.TrimSpace(oldProxy) != newProxy {
-		s.applyProxy(newProxy)
-	}
-	keepalive := config.KeepaliveFromYAML(after)
-	if keepalive != config.KeepaliveFromYAML(before) {
-		s.applyKeepalive(keepalive.WithEnvironment(), false)
 	}
 	s.writeJSON(w, 200, s.protectRevision(r, map[string]any{"ok": true, "message": "配置已保存并重载", "yaml_revision": rev}, "yaml_revision"))
 }
@@ -432,14 +443,18 @@ func (s *Server) handleLoggingPut(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
-	s.configApplyMu.Lock()
-	defer s.configApplyMu.Unlock()
-	settings, err := config.UpdateLogging(body.Level, body.DumpRequests, body.DumpToFile, body.DumpDir, body.UpstreamSnapshotKeep)
+	var settings config.LoggingSettings
+	var err error
+	s.withLiveConfig(func() {
+		settings, err = config.UpdateLogging(body.Level, body.DumpRequests, body.DumpToFile, body.DumpDir, body.UpstreamSnapshotKeep)
+		if err == nil {
+			s.applyLogging(settings)
+		}
+	})
 	if err != nil {
 		s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
 		return
 	}
-	s.applyLogging(settings)
 	s.writeJSON(w, 200, map[string]any{
 		"ok": true, "log_level": settings.Level, "dump_requests": settings.DumpRequests,
 		"debug_env_active": config.DebugEnabled(),
@@ -963,9 +978,10 @@ func (s *Server) keepalivePayload(snapshot config.Snapshot, r *http.Request) map
 
 func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		s.configApplyMu.Lock()
-		payload := s.protectRevision(r, s.keepalivePayload(config.Read(), r), "yaml_revision")
-		s.configApplyMu.Unlock()
+		var payload map[string]any
+		s.withLiveConfig(func() {
+			payload = s.protectRevision(r, s.keepalivePayload(config.Read(), r), "yaml_revision")
+		})
 		s.writeJSON(w, 200, payload)
 		return
 	}
@@ -1000,10 +1016,17 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.configApplyMu.Lock()
-	defer s.configApplyMu.Unlock()
-	saved, err := config.EditNetwork(body.BaseRevision, map[string]any{
-		"keepalive_url": body.URL, "keepalive_interval": *body.Interval, "keepalive_allow_private": body.AllowPrivate,
+	var payload map[string]any
+	var err error
+	s.withLiveConfig(func() {
+		var saved config.Snapshot
+		saved, err = config.EditNetwork(body.BaseRevision, map[string]any{
+			"keepalive_url": body.URL, "keepalive_interval": *body.Interval, "keepalive_allow_private": body.AllowPrivate,
+		})
+		if err == nil {
+			s.applyKeepalive(config.KeepaliveSettings{URL: body.URL, Interval: *body.Interval, AllowPrivate: body.AllowPrivate}, true)
+			payload = s.protectRevision(r, s.keepalivePayload(saved, r), "yaml_revision")
+		}
 	})
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "保活配置已变化，未写入；请先读取最新保活配置"})
@@ -1018,8 +1041,7 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.applyKeepalive(config.KeepaliveSettings{URL: body.URL, Interval: *body.Interval, AllowPrivate: body.AllowPrivate}, true)
-	s.writeJSON(w, 200, s.protectRevision(r, s.keepalivePayload(saved, r), "yaml_revision"))
+	s.writeJSON(w, 200, payload)
 }
 
 func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
@@ -1203,9 +1225,13 @@ func (s *Server) handleProxiesGlobal(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "代理地址无效"})
 		return
 	}
-	s.configApplyMu.Lock()
-	defer s.configApplyMu.Unlock()
-	_, err := config.EditNetwork(nil, map[string]any{"proxy_url": proxy})
+	var err error
+	s.withLiveConfig(func() {
+		_, err = config.EditNetwork(nil, map[string]any{"proxy_url": proxy})
+		if err == nil {
+			s.applyProxy(proxy)
+		}
+	})
 	if errors.Is(err, config.ErrNetworkEditUnsupported) {
 		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
 		return
@@ -1214,7 +1240,6 @@ func (s *Server) handleProxiesGlobal(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败"})
 		return
 	}
-	s.applyProxy(proxy)
 	s.writeJSON(w, 200, map[string]any{
 		"ok": true, "global_proxy": logging.RedactText(proxy),
 		"note": "当前进程立即生效；重启时环境变量代理配置优先。",

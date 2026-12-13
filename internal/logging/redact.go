@@ -50,15 +50,35 @@ func RedactText(value string) string {
 	if value == "" {
 		return ""
 	}
-	text := urlUserinfoRe.ReplaceAllString(value, "${1}://***@")
-	text = jsonSecretRe.ReplaceAllString(text, `${1}"***"`)
-	text = keyPathRe.ReplaceAllString(text, "${1}***")
-	text = querySecretRe.ReplaceAllString(text, "${1}***")
-	text = authHeaderRe.ReplaceAllString(text, "${1}***")
+	// Skip searches only when a literal required by the pattern is absent.
+	// Keep the original regexp and ordering for all possible matches.
+	text := value
+	if strings.Contains(text, "@") {
+		text = urlUserinfoRe.ReplaceAllString(text, "${1}://***@")
+	}
+	if strings.Contains(text, `"`) && strings.Contains(text, ":") {
+		text = jsonSecretRe.ReplaceAllString(text, `${1}"***"`)
+	}
+	if strings.Contains(text, "/") {
+		text = keyPathRe.ReplaceAllString(text, "${1}***")
+	}
+	if strings.ContainsAny(text, "?&") && strings.Contains(text, "=") {
+		text = querySecretRe.ReplaceAllString(text, "${1}***")
+	}
+	if strings.Contains(text, ":") {
+		text = authHeaderRe.ReplaceAllString(text, "${1}***")
+	}
 	text = bearerRe.ReplaceAllString(text, "${1}***")
-	text = cookieHeadRe.ReplaceAllString(text, "${1}***")
-	text = redactBareUserinfo(text)
-	return namedSecretRe.ReplaceAllString(text, "${1}***")
+	if strings.Contains(text, ":") {
+		text = cookieHeadRe.ReplaceAllString(text, "${1}***")
+	}
+	if strings.Contains(text, "@") {
+		text = redactBareUserinfo(text)
+	}
+	if strings.ContainsAny(text, ":=") {
+		text = namedSecretRe.ReplaceAllString(text, "${1}***")
+	}
+	return text
 }
 
 // redactBareUserinfo replaces "user:pass@" (no URL scheme prefix, e.g.
