@@ -10,6 +10,7 @@ import { getTokenGeneration } from '@/api/client.ts'
 import type { SnapshotPresetRequest } from '@/types'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
+import PresetApplyModal from '@/components/accounts/PresetApplyModal.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import AccountPoolSummary from '@/components/accounts/AccountPoolSummary.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
@@ -112,9 +113,7 @@ async function handleForceNext() {
   await systemStore.forceNextAccount(accountsStore.fetchAll)
 }
 
-async function handleApplyPreset(presetId: string) {
-  await accountsStore.applyPreset(presetId)
-}
+const presetToApply = ref<string | null>(null)
 
 // A snapshot covers the entire account pool, not the filtered table. The
 // independently polled rotation report can temporarily disagree with the list.
@@ -289,7 +288,7 @@ async function handleDeletePreset(presetId: string, name: string) {
               预设池方案
             </h2>
             <p class="mt-0.5 text-xs leading-relaxed text-slate-600">
-              应用预设可切换启用组合，也可以保存当前组合。
+              点击方案名预览全部分组的变化，确认后再应用。
             </p>
           </div>
         </div>
@@ -326,7 +325,7 @@ async function handleDeletePreset(presetId: string, name: string) {
             class="min-h-8 min-w-0 break-words rounded-lg px-2.5 text-left hover:text-brand-700 disabled:cursor-wait"
             :title="p.description || p.name"
             :disabled="accountsStore.applyingPresetId !== null"
-            @click="handleApplyPreset(p.id)"
+            @click="presetToApply = p.id"
           >
             {{ p.name }}
           </button>
@@ -384,6 +383,13 @@ async function handleDeletePreset(presetId: string, name: string) {
         </div>
       </template>
     </AccountTable>
+
+    <PresetApplyModal
+      v-if="presetToApply !== null"
+      :key="presetToApply"
+      :preset-id="presetToApply"
+      @close="presetToApply = null"
+    />
 
     <!-- Snapshot Save Modal (Unified Modal Component) -->
     <Modal

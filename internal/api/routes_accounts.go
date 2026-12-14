@@ -42,6 +42,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 405, map[string]any{"message": "Method not allowed"})
 		return
 	}
+	// An action is a subpath after the ID, not an ID named "preview" or "apply".
+	presetID, presetAction, _ := strings.Cut(strings.TrimPrefix(path, "/presets/"), "/")
 	switch {
 	case path == "/active":
 		if r.Method != http.MethodGet {
@@ -124,12 +126,16 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, presetResponse(saved))
 	case path == "/presets/snapshot" || path == "/presets/snapshot/checked" || path == "/presets/snapshot/once":
 		s.createAccountSnapshot(w, r, path)
-	case strings.HasPrefix(path, "/presets/") && strings.HasSuffix(path, "/apply"):
+	case presetID != "" && presetAction == "preview":
+		s.previewAccountPreset(w, r, presetID)
+	case presetID != "" && presetAction == "apply/checked":
+		s.applyAccountPresetChecked(w, r, presetID)
+	case presetID != "" && presetAction == "apply":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		id := strings.TrimSuffix(strings.TrimPrefix(path, "/presets/"), "/apply")
+		id := presetID
 		preset, _ := s.Store.GetPreset(id)
 		enabled, disabled, err := s.Store.ApplyPreset(id)
 		if err != nil {
@@ -140,16 +146,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, status, map[string]any{"detail": err.Error()})
 			return
 		}
-		s.syncActiveSession()
-		presetName := preset.Name
-		if presetName == "" {
-			presetName = id
-		}
-		s.writeJSON(w, 200, map[string]any{
-			"ok": true, "preset_id": id, "preset_name": presetName,
-			"enabled_count": len(enabled), "disabled_count": len(disabled),
-			"enabled_account_ids": enabled, "disabled_account_ids": disabled,
-		})
+		s.writeAppliedAccountPreset(w, id, preset.Name, enabled, disabled)
 	case strings.HasPrefix(path, "/presets/"):
 		id := strings.TrimPrefix(path, "/presets/")
 		if r.Method == http.MethodDelete {
@@ -260,6 +257,73 @@ func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, p
 	default:
 		s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
 	}
+}
+
+func (s *Server) previewAccountPreset(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+		return
+	}
+	plan, err := s.Store.PreviewPresetApply(id)
+	if err != nil {
+		s.writePresetApplyError(w, err)
+		return
+	}
+	s.writeJSON(w, 200, plan)
+}
+
+func (s *Server) applyAccountPresetChecked(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+		return
+	}
+	var body struct {
+		ExpectedRevision string `json:"expected_revision"`
+	}
+	err := decodeBodyLimit(r, &body, 1<<20)
+	switch {
+	case errors.Is(err, ErrBodyTooLarge):
+		s.writeJSON(w, 413, map[string]string{"detail": "预设应用请求超过 1 MiB"})
+		return
+	case err != nil:
+		s.writeJSON(w, 400, map[string]string{"detail": "invalid request body"})
+		return
+	}
+	plan, err := s.Store.ApplyPresetChecked(id, body.ExpectedRevision)
+	if err != nil {
+		s.writePresetApplyError(w, err)
+		return
+	}
+	s.writeAppliedAccountPreset(w, plan.PresetID, plan.PresetName, plan.EnabledAccountIDs, plan.DisabledAccountIDs)
+}
+
+func (s *Server) writePresetApplyError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, accounts.ErrPresetNotFound):
+		s.writeJSON(w, 404, map[string]string{"code": "preset_not_found", "detail": err.Error()})
+	case errors.Is(err, accounts.ErrPresetConflict):
+		s.writeJSON(w, 409, map[string]string{"code": "preset_conflict", "detail": err.Error()})
+	case errors.Is(err, accounts.ErrPresetNoTargets):
+		s.writeJSON(w, 409, map[string]string{"code": "preset_no_targets", "detail": err.Error()})
+	case errors.Is(err, accounts.ErrPresetInvalidRevision):
+		s.writeJSON(w, 400, map[string]string{"detail": err.Error()})
+	default:
+		s.writeJSON(w, 500, map[string]string{"detail": err.Error()})
+	}
+}
+
+func (s *Server) writeAppliedAccountPreset(w http.ResponseWriter, id, name string, enabled, disabled []string) {
+	s.syncActiveSession()
+	if name == "" {
+		name = id
+	}
+	s.writeJSON(w, 200, map[string]any{
+		"ok": true, "preset_id": id, "preset_name": name,
+		"enabled_count": len(enabled), "disabled_count": len(disabled),
+		"enabled_account_ids": enabled, "disabled_account_ids": disabled,
+	})
 }
 
 func (s *Server) syncActiveSession() {

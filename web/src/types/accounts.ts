@@ -55,14 +55,25 @@ export interface SnapshotPresetRequest {
   description?: string
 }
 
-export interface ApplyPresetResponse {
-  ok: boolean
+interface PresetResult {
   preset_id: string
   preset_name: string
-  enabled_count: number
-  disabled_count: number
   enabled_account_ids: string[]
   disabled_account_ids: string[]
+}
+
+export interface PresetPreview extends PresetResult {
+  revision: string
+  blocked: boolean
+  enable_ids: string[]
+  disable_ids: string[]
+  missing_account_ids: string[]
+}
+
+export interface ApplyPresetResponse extends PresetResult {
+  ok: boolean
+  enabled_count: number
+  disabled_count: number
 }
 
 export interface ImportCookiesRequest {

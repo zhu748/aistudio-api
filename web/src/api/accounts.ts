@@ -11,6 +11,7 @@ import type {
   CreatePresetRequest,
   SnapshotPresetRequest,
   ApplyPresetResponse,
+  PresetPreview,
 } from '@/types'
 
 type TextCondition = string | { revision: string }
@@ -21,6 +22,34 @@ export interface CookieGroupPreview {
 }
 
 const groupMembersPath = (cookieId: string) => `/api/accounts/group/${encodeURIComponent(cookieId)}/members`
+
+const presetPath = (id: string) => `/api/accounts/presets/${encodeURIComponent(id)}`
+
+// Each account belongs to exactly one result list. Changes must be a
+// duplicate-free subset of the corresponding result, not just equal counts.
+function validPresetPreview(id: string, plan: PresetPreview) {
+  if (plan?.preset_id !== id || typeof plan.preset_name !== 'string' || !plan.preset_name ||
+    typeof plan.blocked !== 'boolean' || typeof plan.revision !== 'string' || !/^[a-f0-9]{64}$/.test(plan.revision)) return false
+  const ids = new Set<string>()
+  function add(list: string[]) {
+    if (!Array.isArray(list)) return false
+    for (const item of list) {
+      if (typeof item !== 'string' || !item.trim() || ids.has(item)) return false
+      ids.add(item)
+    }
+    return true
+  }
+  function subset(list: string[], changes: string[]) {
+    const result = new Set(list)
+    return Array.isArray(changes) && changes.every(item => result.delete(item))
+  }
+  return add(plan.enabled_account_ids) && add(plan.disabled_account_ids) && add(plan.missing_account_ids) &&
+    subset(plan.enabled_account_ids, plan.enable_ids) && subset(plan.disabled_account_ids, plan.disable_ids)
+}
+
+function sameIDs(ids: string[], expected: string[]) {
+  return Array.isArray(ids) && ids.length === expected.length && ids.every((id, i) => id === expected[i])
+}
 
 export const accountsApi = {
   list(signal?: AbortSignal): Promise<Account[]> {
@@ -167,15 +196,35 @@ export const accountsApi = {
     return saved
   },
 
-  deletePreset(id: string): Promise<{ ok: boolean }> {
-    return request<{ ok: boolean }>(`/api/accounts/presets/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    })
+  async deletePreset(id: string): Promise<{ ok: boolean }> {
+    try {
+      const result = await request<{ ok: boolean }>(presetPath(id), { method: 'DELETE', expectedStatus: 200 })
+      if (result?.ok !== true) throw new Error('缺少删除回执')
+      return result
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err
+      throw Object.assign(new Error('未能确认方案删除结果，请核对方案列表。'), { cause: err })
+    }
   },
 
-  applyPreset(id: string): Promise<ApplyPresetResponse> {
-    return request<ApplyPresetResponse>(`/api/accounts/presets/${encodeURIComponent(id)}/apply`, {
+  async previewPreset(id: string, signal: AbortSignal): Promise<PresetPreview> {
+    const plan = await request<PresetPreview>(`${presetPath(id)}/preview`, { signal, expectedStatus: 200 })
+    if (!validPresetPreview(id, plan)) throw new Error('预览名单不完整，未应用方案。')
+    return plan
+  },
+
+  async applyPreset(plan: PresetPreview): Promise<ApplyPresetResponse> {
+    // The legacy /apply endpoint ignores the request body. Never fall back to it.
+    const result = await request<ApplyPresetResponse>(`${presetPath(plan.preset_id)}/apply/checked`, {
+      expectedStatus: 200,
       method: 'POST',
+      body: JSON.stringify({ expected_revision: plan.revision }),
     })
+    if (result?.ok !== true || result.preset_id !== plan.preset_id || result.preset_name !== plan.preset_name ||
+      result.enabled_count !== plan.enabled_account_ids.length || result.disabled_count !== plan.disabled_account_ids.length ||
+      !sameIDs(result.enabled_account_ids, plan.enabled_account_ids) || !sameIDs(result.disabled_account_ids, plan.disabled_account_ids)) {
+      throw new Error('应用回执与预览名单不符')
+    }
+    return result
   },
 }

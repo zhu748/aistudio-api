@@ -11,6 +11,7 @@ import type {
   ImportBundleRequest,
   AccountPreset,
   SnapshotPresetRequest,
+  PresetPreview,
 } from '@/types'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -213,6 +214,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     const session = getTokenGeneration()
     if (accountSession === session) return
     accountSession = session
+    applyingPresetId.value = null
     batchAction.value = null
     listReady.value = false
     accounts.value = []
@@ -365,16 +367,22 @@ export const useAccountsStore = defineStore('accounts', () => {
     })
   }
 
-  async function applyPreset(presetId: string) {
-    applyingPresetId.value = presetId
+  async function applyPreset(plan: PresetPreview) {
+    if (applyingPresetId.value !== null || plan.blocked || !(plan.enable_ids.length || plan.disable_ids.length)) return false
+    const session = getTokenGeneration()
+    applyingPresetId.value = plan.preset_id
     try {
-      const res = await withAction(() => accountsApi.applyPreset(presetId), {
-        success: (preset) => `已应用「${preset.preset_name}」: 启用 ${preset.enabled_count} 个`,
-        failure: '应用方案失败',
-      })
-      return res !== null
+      const result = await accountsApi.applyPreset(plan)
+      if (session !== getTokenGeneration()) return false
+      useToastStore().success(`已应用「${result.preset_name}」：本次启用 ${plan.enable_ids.length} 个，停用 ${plan.disable_ids.length} 个`)
+      return true
     } finally {
-      applyingPresetId.value = null
+      // A dropped response may have committed. Supersede any pre-write poll,
+      // even if the dialog was closed or the user left the account view.
+      if (session === getTokenGeneration()) {
+        applyingPresetId.value = null
+        void fetchAll()
+      }
     }
   }
 
@@ -411,6 +419,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     const res = await withAction(() => accountsApi.deletePreset(presetId), {
       success: '方案已删除',
       failure: '删除方案失败',
+      refreshOnError: true,
       refresh: () => fetchPresets('fresh'),
     })
     return res !== null

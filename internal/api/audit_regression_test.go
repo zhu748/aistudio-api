@@ -390,6 +390,9 @@ func TestLogStreamDeliversLogsWrittenRightAfterClear(t *testing.T) {
 	defer resp.Body.Close()
 
 	scanner := bufio.NewScanner(resp.Body)
+	// The initial snapshot can include 300 entries from earlier HTTP tests
+	// on one SSE data line, larger than Scanner's default 64 KiB.
+	scanner.Buffer(nil, 1<<20)
 	seenSnapshot := false
 	seenClear := false
 	seenPostClear := false
@@ -418,6 +421,9 @@ func TestLogStreamDeliversLogsWrittenRightAfterClear(t *testing.T) {
 				break
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("read log stream: %v", err)
 	}
 	if !seenClear {
 		t.Fatalf("expected SSE clear event after Clear; stream:\n%s", buf.String())
