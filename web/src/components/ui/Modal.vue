@@ -8,6 +8,7 @@ interface Props {
   title?: string
   subtitle?: string
   fallbackFocus?: HTMLElement | null
+  focusOwner?: number
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '4xl'
 }
 
@@ -15,6 +16,7 @@ const props = withDefaults(defineProps<Props>(), {
   title: '',
   subtitle: '',
   fallbackFocus: null,
+  focusOwner: undefined,
   maxWidth: 'md',
 })
 
@@ -26,6 +28,7 @@ const titleId = useId()
 const noticeHost = ref<HTMLElement | null>(null)
 const panel = ref<HTMLElement | null>(null)
 let previousFocus: HTMLElement | null = null
+let previousOwner: number | undefined
 
 function closeModal() {
   emit('update:modelValue', false)
@@ -72,7 +75,9 @@ onMounted(() => {
 function releaseModal() {
   const wasTop = isTopModal(titleId)
   setModalScroll(titleId, false)
-  if (wasTop) {
+  // A reused list can still contain the opener belonging to a different
+  // history entry. Focusing it would scroll the new destination away.
+  if (wasTop && previousOwner === props.focusOwner) {
     // Responsive views may have replaced the opener with its other layout.
     if (previousFocus?.isConnected) previousFocus.focus()
     else if (previousFocus?.id) document.getElementById(previousFocus.id)?.focus()
@@ -94,6 +99,7 @@ watch(
   (val) => {
     if (val) {
       setModalScroll(titleId, true, () => noticeHost.value)
+      previousOwner = props.focusOwner
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       void nextTick(() => {
         if (isTopModal(titleId)) panel.value?.focus()

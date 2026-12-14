@@ -101,6 +101,8 @@ export const router = createRouter({
     // A reused list handles direct jumps in place. A newly mounted one
     // must start at zero even when the loading placeholder can scroll.
     if (to.name === 'proxies' && saved) return from.name === to.name ? false : { top: 0 }
+    // Requests restores after rendering the matching snapshot or live page.
+    if (to.name === 'requests' && saved) return false
     // Query changes keep the current table and filters in view.
     return saved ?? (to.path !== from.path ? { top: 0 } : false)
   },

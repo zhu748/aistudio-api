@@ -37,7 +37,7 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   })
 
   // Closing the mobile drawer focuses the menu button without user input.
-  for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown', 'click']) {
+  for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown', 'click', 'input']) {
     window.addEventListener(event, cancel, { capture: true, passive: true, signal: input.signal })
   }
   // Ignore the router's own reset to the top.

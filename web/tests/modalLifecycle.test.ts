@@ -50,7 +50,7 @@ function mountModals() {
   Object.defineProperty(globalThis, 'document', { configurable: true, value: document })
   Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: MockElement })
   const mount = () => {
-    const props = reactive({ modelValue: false })
+    const props = reactive({ modelValue: false, focusOwner: undefined as number | undefined })
     const first = new MockElement(), last = new MockElement()
     const panel = markRaw(Object.assign(new MockElement(), {
       querySelectorAll: (selector: string) => [first, last].filter(el => !selector.includes(':not([disabled])') || !el.disabled),
@@ -106,6 +106,19 @@ test('only the top nested modal handles Escape and Tab; final close restores ori
   expect(outer.props.modelValue).toBe(false)
   expect(document.activeElement).toBe(opener)
   expect(document.body.style.overflow).toBe('clip')
+})
+
+test('leaving an opener behind releases the scroll lock without refocusing its still-mounted row', async () => {
+  const { outer, opener, document } = mountModals()
+  opener.focus()
+  outer.props.focusOwner = 1
+  outer.props.modelValue = true
+  await nextTick(); await nextTick()
+  outer.props.focusOwner = 3
+  outer.props.modelValue = false
+  await nextTick()
+  expect(document.body.style.overflow).toBe('clip')
+  expect(document.activeElement).not.toBe(opener)
 })
 
 test('Tab stays in the top dialog when an async action disables the focused control or drops focus', async () => {

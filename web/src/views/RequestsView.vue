@@ -209,7 +209,10 @@ async function readHistory(feedback?: AbortSignal) {
   try {
     const response = await operationsApi.requests(params(), signal)
     if (!isLatest()) return false
-    const ok = await accept(response, scope, feedback)
+    // Commit the list, timestamp and loading state in one render. Even an
+    // empty result grows when its loading hint changes. Only corrections wait.
+    const accepted = accept(response, scope, feedback)
+    const ok = typeof accepted === 'boolean' ? accepted : await accepted
     if (ok && isLatest()) {
       error.value = ''
       const readAt = Date.now()
@@ -393,7 +396,7 @@ const enterRequest = useRequestReturn(() => ({
   opener: historyOpener,
   // A partially filled native date can have an empty Vue value.
   needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
-}))
+}), () => systemStore.historyGeneration)
 const formEntry = ref<number>()
 let restoredOpener = ''
 watch(selectedId, (id, previous) => {
@@ -405,8 +408,17 @@ watch(
   // Query identity also changes on a traversal to exactly the same URL.
   [() => route.query, () => submitted.value.scope, rawPage],
   ([, scope, page], [, previousScope, previousPage]) => {
-    const entry = enterRequest?.()
+    // Bind to this entry's applied query, not the draft or the next URL.
+    // A matching snapshot is ready on first render. Do not wait for active
+    // requests or options, or follow a detail dialog with a delayed scroll.
+    const requested = submitted.value
+    const entry = enterRequest?.(() => {
+      const list = displayed.value
+      if (list?.scope === requested.scope && list.page === requested.page) return true
+      return loading.value && !selectedId.value ? undefined : false
+    })
     if (entry) {
+      turningFrom = undefined
       // Replace only the form (including any half-typed native dates).
       // Do not remount the results or refetch an unchanged query.
       formEntry.value = entry.position
@@ -836,6 +848,7 @@ usePageRefresh(refresh)
     <RequestDetail
       v-model:tab="selectedTab"
       :request-id="selectedId"
+      :focus-owner="formEntry"
       :key-names="options?.key_names"
       @close="closeDetail"
     />

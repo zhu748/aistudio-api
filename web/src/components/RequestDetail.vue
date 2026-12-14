@@ -26,7 +26,7 @@ import { useSystemStore } from '@/stores/system.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
-const props = defineProps<{ requestId: string; keyNames?: Record<string, string> }>()
+const props = defineProps<{ requestId: string; keyNames?: Record<string, string>; focusOwner?: number }>()
 const emit = defineEmits<{ close: [] }>()
 const { copy } = useClipboard()
 const { record, loading, error, load, resetAndLoad } = useRequestDetailRecord(
@@ -191,6 +191,7 @@ function value(number: unknown) {
 <template>
   <Modal
     :model-value="!!requestId"
+    :focus-owner="focusOwner"
     title="请求详情"
     :subtitle="requestId"
     max-width="4xl"

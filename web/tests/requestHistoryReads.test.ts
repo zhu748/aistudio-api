@@ -2,13 +2,14 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { inTimeZone } from './inTimeZone.ts'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, nextTick, reactive } from 'vue'
+import { createRenderer, nextTick, reactive, watch } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
 import { createRequestReturn, requestReturnKey } from '../src/composables/requestReturn.ts'
 import { setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
+import { useSystemStore } from '../src/stores/system.ts'
 import { useAuthStore } from '../src/stores/auth.ts'
 import * as downloads from '../src/utils/requests.ts'
 import { operationsApi, type Page, type RequestSummary } from '../src/api/operations.ts'
@@ -698,11 +699,11 @@ function exportFixture() {
   const download = spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
   async function ready(query: LocationQuery = {}, slot?: ReturnType<typeof createRequestReturn>) {
     const ui = setup(query, pinia, slot)
-    ui.history[0].reply(page(1, 64))
+    ui.history[0].reply(page(query.page === '2' ? 2 : 1, 64))
     await flush()
     return ui
   }
-  return { auth, calls, download, ready, toast: useToastStore(pinia) }
+  return { auth, calls, download, ready, toast: useToastStore(pinia), pinia }
 }
 
 test('all ten unsubmitted filters block export without changing the active query', async () => {
@@ -823,7 +824,7 @@ async function withReturn(check: (visit: ReturnType<typeof returnFixture>) => Pr
   const prior = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   try {
     const visit = returnFixture()
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: { history: visit.history, location: { protocol: 'test:' } } })
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: visit.browser })
     Object.defineProperty(globalThis, 'document', { configurable: true, value: new EventTarget() })
     await check(visit)
   } finally {
@@ -838,9 +839,19 @@ async function withReturn(check: (visit: ReturnType<typeof returnFixture>) => Pr
 function returnFixture() {
   const history = { state: { position: 1, current: '', forward: '' } }
   const slot = createRequestReturn()
-  const { calls, ready } = exportFixture()
+  const { calls, ready, pinia } = exportFixture()
+  const stops: number[] = []
+  const browser = Object.assign(new EventTarget(), {
+    history, location: { protocol: 'test:' }, scrollY: 0,
+    scrollTo({ top }: { top: number }) { this.scrollY = top; stops.push(top) },
+  })
   return {
-    history, calls, slot,
+    browser, stops, history, calls, slot, system: useSystemStore(pinia),
+    back(query: LocationQuery = {}) {
+      history.state = { current: stringifyQuery(query), position: 1, forward: '/accounts' }
+      slot.commit(1, 1)
+      return setup(query, pinia, slot)
+    },
     async enter(query: LocationQuery = {}, position = 1, forward = '/accounts', traversal = !!forward) {
       slot.commit(position, traversal ? position : position - 1)
       history.state = { current: stringifyQuery(query), position, forward }
@@ -1196,4 +1207,138 @@ test('a new branch through unrelated screens forgets displaced drafts but preser
     expect(fresh.state.filters.value.search).toBe('')
     visit.leave(2)
     expect((await visit.enter()).state.filters.value.search).toBe('kept')
+  }))
+
+test('an accepted empty list renders with the final hint, not another loading placeholder', async () => {
+  const { state, history } = setup()
+  const frames: boolean[] = []
+  const unwatch = watch(state.displayed, () => frames.push(state.loading.value), { flush: 'post' })
+  history[0].reply(page(1, 0))
+  await flush()
+  unwatch()
+  expect(frames).toEqual([false])
+})
+
+test('a cold Back restores only the submitted page without waiting for options or exporting its draft', () =>
+  withReturn(async visit => {
+    const query = { model: 'alpha' }
+    const first = await visit.enter(query)
+    first.state.filters.value.model = 'draft'
+    visit.browser.scrollY = 720
+    visit.leave()
+    visit.browser.scrollY = 0
+    const ui = visit.back(query)
+    await nextTick()
+    expect(visit.stops).toEqual([])
+    expect(ui.historyParams[0].get('model')).toBe('alpha')
+    expect(ui.state.filters.value.model).toBe('draft')
+    ui.history[0].reply(page(1, 64))
+    await flush()
+    expect(visit.stops).toEqual([720])
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    ui.options[0].reply(opts)
+    ui.active[0].reply(empty)
+    await flush()
+    expect(visit.stops).toEqual([720])
+    expect(ui.history).toHaveLength(1)
+  }))
+
+test.each(['same', 'model', 'page'])('direct %s jump waits for matching results and keeps the other position', kind =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.filters.value.search = 'draft'
+    visit.browser.scrollY = 850
+    visit.leave()
+    visit.browser.scrollY = 0
+    const next = kind === 'model' ? { model: 'alpha' } : kind === 'page' ? { page: '2' } : {}
+    const ui = await visit.enter(next, 3, '')
+    visit.browser.scrollY = 123
+    visit.history.state = { position: 1, current: '', forward: '/accounts' }
+    await ui.navigate({}, true)
+    if (kind !== 'same') {
+      expect(visit.browser.scrollY).toBe(0)
+      ui.history.at(-1)?.reply(page(1, 75))
+      await flush()
+    }
+    expect(visit.browser.scrollY).toBe(850)
+    expect(ui.state.filters.value.search).toBe('draft')
+    visit.history.state = { position: 3, current: stringifyQuery(next), forward: '' }
+    await ui.navigate(next, true)
+    if (kind !== 'same') {
+      ui.history.at(-1)?.reply(page(kind === 'page' ? 2 : 1, 75))
+      await flush()
+    }
+    expect(visit.browser.scrollY).toBe(123)
+    expect(ui.state.filters.value.search).toBe('')
+    expect(ui.history).toHaveLength(kind === 'same' ? 1 : 3)
+  }))
+
+test('rapid Forward preserves a pending Back, not the short placeholder', () =>
+  withReturn(async visit => {
+    await visit.enter()
+    visit.browser.scrollY = 800
+    visit.leave()
+    visit.browser.scrollY = 0
+    const early = visit.back()
+    await nextTick()
+    visit.leave()
+    expect(early.history[0].signal?.aborted).toBe(true)
+    await visit.enter()
+    expect(visit.stops).toEqual([800])
+  }))
+
+test.each(['wheel', 'input', 'scroll', 'filters', 'detail', 'failure', 'session', 'clear', 'correction'])(
+  'do not scroll a late or superseded list after %s', reason => withReturn(async visit => {
+    const query = reason === 'correction' ? { page: '2' } : {}
+    await visit.enter(query)
+    visit.browser.scrollY = 800
+    visit.leave()
+    visit.browser.scrollY = 0
+    const ui = visit.back(query)
+    await nextTick()
+    if (reason === 'session') setToken('')
+    if (reason === 'clear') visit.system.historyGeneration++
+    if (reason === 'filters') {
+      visit.history.state.current = 'model=new'
+      await ui.navigate({ model: 'new' })
+    }
+    if (reason === 'detail') {
+      visit.history.state.current = 'request_id=opened'
+      ui.state.showDetail({ request_id: 'opened' })
+    }
+    if (reason === 'failure') {
+      ui.history[0].fail(new Error('offline'))
+      await flush()
+      void ui.state.load()
+    }
+    if (reason === 'correction') {
+      visit.history.state.current = 'page=1'
+      ui.history[0].reply(page(2, 9))
+      await flush()
+      expect(ui.historyParams[1].get('page')).toBe('1')
+    }
+    if (['wheel', 'input', 'scroll'].includes(reason)) {
+      if (reason === 'scroll') visit.browser.scrollY = 90
+      visit.browser.dispatchEvent(new Event(reason))
+      visit.browser.scrollY = 0
+    }
+    await nextTick()
+    ui.history.at(-1)?.reply(page(1, 9))
+    await flush()
+    expect(visit.stops).toEqual([])
+  }))
+
+test('a pending page turn must not save the previous page offset for its destination', () =>
+  withReturn(async visit => {
+    const ui = await visit.enter()
+    visit.browser.scrollY = 800
+    visit.history.state.current = 'page=2'
+    await ui.navigate({ page: '2' })
+    visit.leave()
+    visit.browser.scrollY = 0
+    const back = visit.back({ page: '2' })
+    back.history[0].reply(page(2, 80))
+    await flush()
+    expect(visit.stops).toEqual([])
   }))
