@@ -34,7 +34,7 @@ const { isOpen, options, handleConfirm, handleCancel } = useConfirm()
           class="w-4 h-4"
         />
       </div>
-      <div class="text-[13px] text-slate-600 leading-relaxed pt-0.5">
+      <div class="min-w-0 wrap-anywhere text-[13px] text-slate-600 leading-relaxed pt-0.5">
         {{ options.message }}
       </div>
     </div>

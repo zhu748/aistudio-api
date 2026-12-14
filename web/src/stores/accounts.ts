@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, reactive, type Ref } from 'vue'
-import { accountsApi } from '@/api/accounts.ts'
+import { accountsApi, type CookieGroupPreview } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
   Account,
@@ -442,15 +442,37 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function deleteAccount(id: string) {
-    await withAction(() => accountsApi.delete(id), { success: '账号已删除', failure: '删除失败' })
+  // 断线或回执不符时也可能已提交。重新读完整列表和分组，不能自动重发删除。
+  function runDelete(remove: () => Promise<boolean>, success: string) {
+    return withAction(async () => {
+      try {
+        return await remove()
+      } catch (err) {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          if (err.status !== 404 && err.status !== 405) throw err
+          throw Object.assign(new Error('无法核对删除结果，请检查服务版本并刷新账号列表。'), { cause: err })
+        }
+        throw Object.assign(new Error('未能确认删除结果，请核对最新账号列表。'), { cause: err })
+      }
+    }, {
+      success: deleted => deleted ? success : useToastStore().info('子账号已不存在，本次未执行删除。'),
+      failure: '删除失败',
+      refreshOnError: true,
+      refresh: () => Promise.all([fetchAll(), fetchGroups('fresh')]),
+    })
   }
 
-  async function deleteCookieGroup(cookieId: string, revision: string) {
-    await withAction(() => accountsApi.deleteCookieGroup(cookieId, revision), {
-      success: (res) => `已成功删除该 Cookie 凭据下的全部 ${res.deleted} 个子账号`,
-      failure: '删除失败',
-    })
+  async function deleteAccount(id: string, revision: string) {
+    await runDelete(async () => (await accountsApi.delete(id, revision)).deleted, '账号已删除')
+  }
+
+  async function deleteCookieGroup(cookieId: string, preview: CookieGroupPreview) {
+    const count = preview.members.length
+    await runDelete(async () => {
+      const receipt = await accountsApi.deleteCookieGroup(cookieId, preview.revision)
+      if (receipt.deleted !== count) throw new Error('删除数量与预览不符')
+      return true
+    }, `已成功删除该 Cookie 凭据下的全部 ${count} 个子账号`)
   }
 
   // 同一账号跨弹窗/组件实例互斥；不阻塞其它账号，也不替用户排队重放草稿。

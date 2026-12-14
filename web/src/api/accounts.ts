@@ -82,10 +82,15 @@ export const accountsApi = {
     })
   },
 
-  delete(id: string): Promise<{ ok: boolean }> {
-    return request<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
+  async delete(id: string, revision: string) {
+    const receipt = await request<{ ok: boolean; id: string; revision: string; deleted: boolean }>('/api/accounts/delete/checked', {
+      method: 'POST', expectedStatus: 200,
+      body: JSON.stringify({ id, expected_revision: revision }),
     })
+    if (receipt?.ok !== true || receipt.id !== id || receipt.revision !== revision || typeof receipt.deleted !== 'boolean') {
+      throw new Error('删除回执与子账号不符')
+    }
+    return receipt
   },
 
   update(id: string, name: string, expected: TextCondition): Promise<Account> {
@@ -110,13 +115,17 @@ export const accountsApi = {
       body: JSON.stringify(req),
     })
   },
-  previewCookieGroup(cookieId: string): Promise<unknown> {
-    return request<unknown>(groupMembersPath(cookieId))
+  async previewCookieGroup(cookieId: string): Promise<unknown> {
+    const preview = await request<{ profiles_checked?: boolean }>(groupMembersPath(cookieId))
+    if (preview?.profiles_checked !== true) throw new Error('无法核对整组账号资料，请升级服务后再删除。')
+    return preview
   },
-  deleteCookieGroup(cookieId: string, revision: string): Promise<{ deleted: number }> {
-    return request<{ deleted: number }>(`${groupMembersPath(cookieId)}?expected_revision=${encodeURIComponent(revision)}`, {
-      method: 'DELETE',
+  async deleteCookieGroup(cookieId: string, revision: string): Promise<{ deleted: number }> {
+    const receipt = await request<{ deleted: number; revision: string }>(`${groupMembersPath(cookieId)}?expected_revision=${encodeURIComponent(revision)}`, {
+      method: 'DELETE', expectedStatus: 200,
     })
+    if (receipt?.revision !== revision) throw new Error('删除回执与凭据组不符')
+    return receipt
   },
   importBundle(req: ImportBundleRequest): Promise<ImportBundleResponse> {
     return request<ImportBundleResponse>('/api/accounts/import-bundle', {

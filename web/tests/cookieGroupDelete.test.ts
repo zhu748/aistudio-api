@@ -2,6 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createPinia, setActivePinia } from 'pinia'
 import { effectScope } from 'vue'
 import { accountsApi, type CookieGroupPreview } from '../src/api/accounts.ts'
+import { getToken, setToken } from '../src/api/client.ts'
 import { useCookieGroupDelete } from '../src/components/accounts/useCookieGroupDelete.ts'
 import { systemApi } from '../src/api/system.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -24,6 +25,7 @@ function setup() {
   const preview = spyOn(accountsApi, 'previewCookieGroup').mockResolvedValue(snapshot())
   const write = spyOn(accountsApi, 'deleteCookieGroup').mockResolvedValue({ deleted: 3 })
   spyOn(accountsApi, 'list').mockResolvedValue([])
+  spyOn(accountsApi, 'listGroups').mockResolvedValue([])
   spyOn(accountsApi, 'getActive').mockResolvedValue(null)
   spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   const errors = () => useToastStore(pinia).toasts.filter((item) => item.type === 'error')
@@ -111,6 +113,7 @@ test('unchanged member identity and a legacy empty display name are accepted', a
   const ui = setup()
   const sample = { ...snapshot(), members: [{ id: 'Old.Id@Example', name: '' }] }
   ui.preview.mockResolvedValueOnce(sample)
+  ui.write.mockResolvedValueOnce({ deleted: 1 })
   await ui.previewGroupDelete('inside')
   expect(ui.groupDelete.value?.preview).toEqual(sample)
   await ui.confirmGroupDelete()
@@ -148,4 +151,45 @@ test('only the backend’s specific no-active 404 clears the active account', as
   } finally {
     if (!storage) Reflect.deleteProperty(globalThis, 'sessionStorage')
   }
+})
+
+test.each(['reading', 'confirming'])('session replacement while %s invalidates a group confirmation', async when => {
+  const token = getToken()
+  const ui = setup()
+  try {
+    const read = ui.previewGroupDelete('inside')
+    if (when === 'confirming') await read
+    setToken('new-session')
+    await read
+    await ui.confirmGroupDelete()
+    expect(ui.write).not.toHaveBeenCalled()
+    expect(ui.groupDelete.value).toBeNull()
+  } finally {
+    ui.scope.stop()
+    setToken(token)
+  }
+})
+
+test('a preview from an old service cannot authorize a group deletion', async () => {
+  const fetch = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(snapshot()))
+  await expect(accountsApi.previewCookieGroup('inside')).rejects.toThrow('升级服务')
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test('a successful group receipt must refer to the same revision', async () => {
+  const fetch = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ revision: snapshot('b').revision, deleted: 3 }))
+  await expect(accountsApi.deleteCookieGroup('inside', snapshot().revision)).rejects.toThrow('回执')
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test('a mismatched group count requires a fresh list, not a success toast or retry', async () => {
+  const ui = setup()
+  ui.write.mockResolvedValueOnce({ deleted: 1 })
+  await ui.previewGroupDelete('inside')
+  await ui.confirmGroupDelete()
+  expect(ui.write).toHaveBeenCalledTimes(1)
+  expect(accountsApi.list).toHaveBeenCalledTimes(1)
+  expect(accountsApi.listGroups).toHaveBeenCalledTimes(1)
+  expect(ui.errors().map(t => t.message)).toEqual(['未能确认删除结果，请核对最新账号列表。'])
+  ui.scope.stop()
 })

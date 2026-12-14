@@ -6,6 +6,7 @@ import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { getToken, setToken } from '../src/api/client.ts'
+import { useConfirm } from '../src/composables/useConfirm.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
 
 plugin({ name: 'account-refresh-tests', setup(build) {
@@ -721,3 +722,86 @@ test('switching from details to the editor keeps the same target outside the fil
     expect(lookup).toHaveBeenCalledTimes(1)
   } finally { stop() }
 })
+
+const deleteRow = { ...account('a@pool'), name: 'Twin', delete_revision: 'a'.repeat(32) }
+const deleteResult = { ok: true, id: deleteRow.id, revision: deleteRow.delete_revision, deleted: true }
+
+test.each(['cancel', 'missing version', 'malformed version', 'session', 'unmounted', 'updated', 'gone', 'read failed'])(
+  'delete confirmation never authorizes a different account, session or revision: %s', async scenario => {
+    const token = getToken()
+    const fetch = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
+    const row = { ...deleteRow, delete_revision: scenario === 'missing version' ? undefined :
+      scenario === 'malformed version' ? [deleteRow.delete_revision] : deleteRow.delete_revision }
+    const { vm, stop } = await mount(Table, { accounts: [row], activeId: '' })
+    const prompt = useConfirm()
+    try {
+      vm.accountsStore.listReady = true
+      const pending = vm.handleDeleteAccount(row)
+      if (scenario.endsWith('version')) {
+        expect(prompt.isOpen.value).toBe(false)
+        expect(vm.toast.toasts.at(-1)?.message).toContain('升级服务')
+      } else {
+        expect(prompt.isOpen.value).toBe(true)
+        expect(prompt.options.value.message).toContain(row.name)
+        expect(prompt.options.value.message).toContain(row.id)
+        if (scenario === 'session') setToken('another-user')
+        if (scenario === 'updated') vm.accountsStore.accounts = [{ ...row, delete_revision: 'b'.repeat(32) }]
+        if (scenario === 'gone') vm.accountsStore.accounts = []
+        if (scenario === 'read failed') vm.accountsStore.listReady = false
+        if (scenario === 'unmounted') stop()
+        if (scenario === 'cancel') prompt.handleCancel()
+        else prompt.handleConfirm()
+      }
+      await pending
+      expect(fetch).not.toHaveBeenCalled()
+    } finally {
+      if (scenario !== 'unmounted') stop()
+      if (scenario === 'session') setToken(token)
+    }
+  },
+)
+
+test.each(['success', 'already gone', 'disconnected', 'empty', 'wrong ID', 'wrong revision', 'wrong flag', 'not OK', '202', '409', '405'])(
+  'delete makes one conditional submission and rereads even on uncertain receipts: %s', async scenario => {
+    const writes: unknown[] = []
+    const reads: string[] = []
+    const conflict = scenario === '409'
+    const unchanged = conflict || scenario === '405'
+    spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const path = String(url)
+      if (init?.method && init.method !== 'GET') {
+        writes.push([path, init.method, init.body])
+        if (scenario === 'disconnected') throw new TypeError('network error')
+        if (scenario === 'empty') return new Response('')
+        if (unchanged) return Response.json({ detail: 'rejected' }, { status: Number(scenario) })
+        const response = { ...deleteResult, deleted: scenario !== 'already gone' }
+        if (scenario === 'wrong ID') response.id = 'peer'
+        if (scenario === 'wrong revision') response.revision = 'f'.repeat(32)
+        if (scenario === 'wrong flag') return Response.json({ ...response, deleted: 'true' })
+        if (scenario === 'not OK') response.ok = false
+        return Response.json(response, { status: scenario === '202' ? 202 : 200 })
+      }
+      reads.push(path)
+      if (path === '/api/accounts') return Response.json(unchanged ? [{ ...deleteRow, name: 'Current' }] : [])
+      if (path === '/api/accounts/active') return Response.json(null)
+      return Response.json(path === '/rotation' ? rotation : [])
+    })
+    const { vm, stop } = await mount(Table, { accounts: [deleteRow], activeId: '' })
+    try {
+      vm.accountsStore.listReady = true
+      const pending = vm.handleDeleteAccount(deleteRow)
+      const prompt = useConfirm()
+      prompt.handleConfirm()
+      prompt.handleConfirm()
+      await pending
+      expect(writes).toEqual([['/api/accounts/delete/checked', 'POST', JSON.stringify({
+        id: deleteRow.id, expected_revision: deleteRow.delete_revision,
+      })]])
+      expect(reads.sort()).toEqual(['/api/accounts', '/api/accounts/active', '/api/accounts/groups/list', '/rotation'])
+      expect(vm.accountsStore.accounts.map((a: typeof deleteRow) => a.name)).toEqual(unchanged ? ['Current'] : [])
+      expect(vm.toast.toasts.map((t: { type: string }) => t.type)).toEqual([
+        scenario === 'success' ? 'success' : scenario === 'already gone' ? 'info' : 'error',
+      ])
+    } finally { stop() }
+  },
+)

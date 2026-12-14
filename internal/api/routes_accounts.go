@@ -31,7 +31,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		if r.Method == http.MethodGet {
 			list := s.Store.List()
-			out := make([]map[string]any, 0, len(list))
+			out := make([]accountView, 0, len(list))
 			revealProxy := s.isAdminPasswordSession(r)
 			for _, m := range list {
 				out = append(out, accountResponse(m, revealProxy))
@@ -158,6 +158,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	case path == "/delete/checked":
+		s.deleteAccountChecked(w, r)
 	case path == "/import-cookies":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -358,39 +360,41 @@ func (s *Server) effectiveAccountProxy(meta accounts.Meta) string {
 	return s.globalProxyURL()
 }
 
-func accountResponse(m accounts.Meta, revealProxy bool) map[string]any {
-	email := any(nil)
-	if m.Email != nil {
-		email = *m.Email
+// Keep the public projection explicit: the store also contains internal
+// account fields. A typed slice avoids a map and key sorting per polled row.
+type accountView struct {
+	ID                   string  `json:"id"`
+	Name                 string  `json:"name"`
+	Email                *string `json:"email"`
+	CreatedAt            string  `json:"created_at"`
+	LastUsed             *string `json:"last_used"`
+	AuthUser             string  `json:"auth_user"`
+	CookieID             string  `json:"cookie_id"`
+	Tier                 string  `json:"tier"`
+	Enabled              bool    `json:"enabled"`
+	Group                string  `json:"group"`
+	Notes                string  `json:"notes"`
+	ProxyURL             *string `json:"proxy_url"`
+	VerificationRequired bool    `json:"verification_required"`
+	NameRevision         string  `json:"name_revision,omitempty"`
+	NotesRevision        string  `json:"notes_revision,omitempty"`
+	ProxyRevision        string  `json:"proxy_revision,omitempty"`
+	DeleteRevision       string  `json:"delete_revision,omitempty"`
+}
+
+func accountResponse(m accounts.Meta, revealProxy bool) accountView {
+	proxy := m.ProxyURL
+	if proxy != nil && !revealProxy {
+		masked := logging.RedactText(*proxy)
+		proxy = &masked
 	}
-	cookieID := accounts.EffectiveCookieGroupID(m)
-	proxy := any(nil)
-	if m.ProxyURL != nil {
-		proxy = *m.ProxyURL
-		if !revealProxy {
-			proxy = logging.RedactText(*m.ProxyURL)
-		}
+	return accountView{
+		ID: m.ID, Name: m.Name, Email: m.Email, CreatedAt: m.CreatedAt, LastUsed: m.LastUsed,
+		AuthUser: m.AuthUser, CookieID: accounts.EffectiveCookieGroupID(m), Tier: m.Tier,
+		Enabled: m.Enabled, Group: m.Group, Notes: m.Notes, ProxyURL: proxy, VerificationRequired: m.VerificationRequired,
+		NameRevision: largeTextRevision(m.Name), NotesRevision: largeTextRevision(m.Notes),
+		ProxyRevision: accountProxyRevision(m), DeleteRevision: m.DeleteRevision(),
 	}
-	lastUsed := any(nil)
-	if m.LastUsed != nil {
-		lastUsed = *m.LastUsed
-	}
-	out := map[string]any{
-		"id": m.ID, "name": m.Name, "email": email, "created_at": m.CreatedAt,
-		"last_used": lastUsed, "auth_user": m.AuthUser, "cookie_id": cookieID,
-		"tier": m.Tier, "enabled": m.Enabled, "group": m.Group, "notes": m.Notes,
-		"proxy_url": proxy, "verification_required": m.VerificationRequired,
-	}
-	if rev := largeTextRevision(m.Name); rev != "" {
-		out["name_revision"] = rev
-	}
-	if rev := largeTextRevision(m.Notes); rev != "" {
-		out["notes_revision"] = rev
-	}
-	if revision := accountProxyRevision(m); revision != "" {
-		out["proxy_revision"] = revision
-	}
-	return out
 }
 
 // The masked display is not an edit condition: two credentials on the same
@@ -423,6 +427,47 @@ func presetResponse(p accounts.Preset) map[string]any {
 	}
 }
 
+// Use a distinct route: older servers ignore conditions on DELETE /{id}.
+func (s *Server) deleteAccountChecked(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+		return
+	}
+	var body struct {
+		ID               string `json:"id"`
+		ExpectedRevision string `json:"expected_revision"`
+	}
+	if err := decodeBodyLimit(r, &body, 1<<20); errors.Is(err, ErrBodyTooLarge) {
+		s.writeJSON(w, 413, map[string]string{"detail": "删除子账号请求超过 1 MiB"})
+		return
+	} else if err != nil || !accounts.IsValidAccountID(body.ID) {
+		s.writeJSON(w, 400, map[string]string{"detail": "invalid request body"})
+		return
+	}
+	deleted, err := s.Store.DeleteChecked(body.ID, body.ExpectedRevision)
+	switch {
+	case errors.Is(err, accounts.ErrDeleteInvalidRevision):
+		s.writeJSON(w, 400, map[string]string{"detail": err.Error()})
+	case errors.Is(err, accounts.ErrDeleteConflict):
+		s.writeJSON(w, 409, map[string]string{"code": "account_delete_conflict", "detail": err.Error()})
+	case err != nil:
+		s.writeJSON(w, 500, map[string]string{"detail": "未能保存账号列表"})
+	default:
+		if deleted {
+			s.finishAccountDelete(body.ID)
+		}
+		s.writeJSON(w, 200, map[string]any{"ok": true, "id": body.ID, "revision": body.ExpectedRevision, "deleted": deleted})
+	}
+}
+
+func (s *Server) finishAccountDelete(id string) {
+	if s.Rotator != nil {
+		s.Rotator.RemoveAccount(id)
+	}
+	s.syncActiveSession()
+}
+
 func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest string) {
 	id, action, _ := strings.Cut(rest, "/")
 	if strings.Contains(action, "/") {
@@ -446,10 +491,7 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
 			return
 		}
-		if s.Rotator != nil {
-			s.Rotator.RemoveAccount(id)
-		}
-		s.syncActiveSession()
+		s.finishAccountDelete(id)
 		s.writeJSON(w, 200, map[string]any{"ok": true})
 	case action == "" && r.Method == http.MethodPut:
 		var body struct {
@@ -900,7 +942,7 @@ func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, rest
 			s.writeJSON(w, 404, map[string]any{"detail": "未找到该凭据组"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{"revision": rev, "members": members})
+		s.writeJSON(w, 200, map[string]any{"revision": rev, "members": members, "profiles_checked": true})
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -927,7 +969,7 @@ func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, rest
 			}
 			s.syncActiveSession()
 		}
-		s.writeJSON(w, 200, map[string]any{"deleted": deleted})
+		s.writeJSON(w, 200, map[string]any{"deleted": deleted, "revision": expected})
 		return
 	}
 	s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -1058,7 +1100,7 @@ func (s *Server) handleProbeImport(w http.ResponseWriter, r *http.Request) {
 	}
 	cookieGroup := "ck_" + randomHex(8)
 	prefix := strings.TrimSpace(body.NamePrefix)
-	imported := make([]any, 0, len(probed))
+	imported := make([]accountView, 0, len(probed))
 	nowStr := time.Now().UTC().Format("2006-01-02 15:04:05")
 	nowEpoch := float64(time.Now().Unix())
 	for _, sub := range probed {
@@ -1374,7 +1416,7 @@ func (s *Server) handleImportBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	revealProxy := s.isAdminPasswordSession(r)
-	imported := make([]map[string]any, 0, len(items))
+	imported := make([]accountView, 0, len(items))
 	var toAutoProbe []struct {
 		meta    accounts.Meta
 		cookies map[string]string

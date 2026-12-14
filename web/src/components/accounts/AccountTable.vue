@@ -2,6 +2,7 @@
 import { ref, shallowRef, computed, toRef, onMounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
+import { getTokenGeneration } from '@/api/client.ts'
 import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
@@ -289,16 +290,25 @@ async function handleCleanupGhosts() {
 }
 
 async function handleDeleteAccount(acc: AccountWithStats) {
-  const name = acc.name || acc.email || acc.id
+  const { id, delete_revision: revision } = acc
+  if (typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision)) {
+    toast.error('无法核对子账号资料，请升级服务并刷新后再删除。')
+    return
+  }
+  const session = getTokenGeneration()
+  const name = acc.name || acc.email || id
   const ok = await confirm({
     title: '删除子账号',
-    message: `确定要删除子账号「${name}」吗？此操作不可撤销。`,
+    message: `确定永久删除子账号「${name}」（ID：${id}）及其本地凭据吗？不会删除同组其他账号。此操作不可撤销。`,
     confirmText: '确认删除',
     variant: 'danger',
   })
-  if (ok) {
-    await accountsStore.deleteAccount(acc.id)
+  if (!ok || session !== getTokenGeneration()) return
+  if (!accountsStore.listReady || accountsStore.accounts.find(a => a.id === id)?.delete_revision !== revision) {
+    toast.warning('子账号已变化或列表未就绪，未删除。请刷新后重新核对。')
+    return
   }
+  await accountsStore.deleteAccount(id, revision)
 }
 
 const { groupDelete, previewGroupDelete, confirmGroupDelete, cancelGroupDelete } = useCookieGroupDelete()

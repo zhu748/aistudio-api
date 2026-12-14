@@ -1,4 +1,5 @@
 import { onScopeDispose, shallowRef } from 'vue'
+import { getTokenGeneration } from '@/api/client.ts'
 import { accountsApi, type CookieGroupPreview } from '@/api/accounts.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -29,7 +30,7 @@ export function useCookieGroupDelete() {
   const toast = useToastStore()
   // Keep the read and confirmation tied to one opening, not to the filtered table
   // or a response from a dismissed dialog (even if it was for this same group).
-  const groupDelete = shallowRef<{ id: string; preview?: CookieGroupPreview } | null>(null)
+  const groupDelete = shallowRef<{ id: string; session: number; preview?: CookieGroupPreview } | null>(null)
   let deletingGroup = false
   function cancelGroupDelete() {
     groupDelete.value = null
@@ -38,19 +39,20 @@ export function useCookieGroupDelete() {
 
   async function previewGroupDelete(id: string) {
     if (groupDelete.value || deletingGroup) return
-    const target = { id }
+    const target = { id, session: getTokenGeneration() }
     groupDelete.value = target
     try {
       const preview = await accountsApi.previewCookieGroup(id)
       if (groupDelete.value !== target) return
+      if (target.session !== getTokenGeneration()) return cancelGroupDelete()
       if (!isCookieGroupPreview(preview)) {
         throw new Error('无法核对凭据组成员，未执行删除')
       }
-      groupDelete.value = { id, preview }
+      groupDelete.value = { ...target, preview }
     } catch (err) {
       if (groupDelete.value !== target) return
       groupDelete.value = null
-      toast.error(errorMessage(err, '无法核对凭据组成员，未执行删除'))
+      if (target.session === getTokenGeneration()) toast.error(errorMessage(err, '无法核对凭据组成员，未执行删除'))
     }
   }
 
@@ -58,9 +60,10 @@ export function useCookieGroupDelete() {
     const target = groupDelete.value
     if (!target?.preview || deletingGroup) return
     groupDelete.value = null
+    if (target.session !== getTokenGeneration()) return
     deletingGroup = true
     try {
-      await accountsStore.deleteCookieGroup(target.id, target.preview.revision)
+      await accountsStore.deleteCookieGroup(target.id, target.preview)
     } finally {
       deletingGroup = false
     }

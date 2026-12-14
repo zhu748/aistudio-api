@@ -163,7 +163,7 @@ func TestAccountConditionalProxyChecksRawValueBehindMask(t *testing.T) {
 	if row.ProxyURL == nil || *row.ProxyURL != second {
 		t.Fatalf("conflict mutated proxy: %+v", row)
 	}
-	if mask := accountResponse(row, false)["proxy_url"]; mask != *a.ProxyURL {
+	if mask := accountResponse(row, false).ProxyURL; mask == nil || *mask != *a.ProxyURL {
 		t.Fatalf("fixture proxies must have the same masked display, got %v and %v", *a.ProxyURL, mask)
 	}
 	good := profileRequest(h, http.MethodPatch, path, "fixture-pass", `{"proxy_url":null,"expected_proxy_revision":"`+written.ProxyRevision+`"}`)

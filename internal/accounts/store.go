@@ -66,6 +66,8 @@ func clonePreset(p *Preset) Preset {
 
 // Meta is the account metadata record.
 type Meta struct {
+	// Process-local; never serialized as part of metadata or credentials.
+	deleteRevision       string
 	Source               string   `json:"source,omitempty"`
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
@@ -83,6 +85,11 @@ type Meta struct {
 	ProxyURL             *string  `json:"proxy_url"`
 	VerificationRequired bool     `json:"verification_required"`
 }
+
+// DeleteRevision identifies this incarnation of the account and its saved
+// profile. A re-import with the same ID, fields and creation time is a new
+// target. Scheduler activity and routine cookie rotation are not profile edits.
+func (m Meta) DeleteRevision() string { return m.deleteRevision }
 
 // DisplayName identifies an account by email when available.
 func (m Meta) DisplayName() string {
@@ -126,23 +133,35 @@ type Store struct {
 	activeID    string
 	presets     map[string]*Preset
 	presetOrder []string
+	deleteEpoch string
+	deleteSeq   uint64
+}
+
+// Called only at initialization or under mu. A random store epoch prevents
+// replay after a restart, and a sequence distinguishes even identical imports.
+// The common prefix compresses on pooled list reads. This is not an auth token.
+func (s *Store) nextDeleteRevision() string {
+	s.deleteSeq++
+	return fmt.Sprintf("%s%016x", s.deleteEpoch, s.deleteSeq)
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]+$`)
-var snapshotRequestPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var hex128Pattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 var (
-	ErrPresetNotFound      = errors.New("预设方案不存在")
-	ErrAccountNotFound     = errors.New("账号不存在")
-	ErrAccountUnavailable  = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
-	ErrCookiesChanged      = errors.New("账号 Cookie 已变化，请重试")
-	ErrAccountProbeStale   = errors.New("探测期间账号已更新，请重新探测")
-	ErrCookieGroupChanged  = errors.New("分组账号列表已变化，请刷新后重试")
-	ErrGroupChanged        = errors.New("账号所属分组已变化，请核对后再保存")
-	ErrSnapshotConflict    = errors.New("已启用账号名单已变化，请核对后再保存")
-	ErrSnapshotInvalidIDs  = errors.New("预期账号名单须包含有效且不重复的账号 ID")
-	ErrSnapshotInvalidKey  = errors.New("request_id 须为 32 位小写十六进制字符串")
-	ErrSnapshotKeyConflict = errors.New("本次保存标识已用于其他方案，请核对方案列表后重新打开保存窗口")
+	ErrPresetNotFound        = errors.New("预设方案不存在")
+	ErrAccountNotFound       = errors.New("账号不存在")
+	ErrDeleteInvalidRevision = errors.New("expected_revision 须为 32 位小写十六进制字符串")
+	ErrDeleteConflict        = errors.New("子账号已变化，未删除。请核对最新资料后重新确认。")
+	ErrAccountUnavailable    = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
+	ErrCookiesChanged        = errors.New("账号 Cookie 已变化，请重试")
+	ErrAccountProbeStale     = errors.New("探测期间账号已更新，请重新探测")
+	ErrCookieGroupChanged    = errors.New("凭据组成员或资料已变化，未删除。请重新核对。")
+	ErrGroupChanged          = errors.New("账号所属分组已变化，请核对后再保存")
+	ErrSnapshotConflict      = errors.New("已启用账号名单已变化，请核对后再保存")
+	ErrSnapshotInvalidIDs    = errors.New("预期账号名单须包含有效且不重复的账号 ID")
+	ErrSnapshotInvalidKey    = errors.New("request_id 须为 32 位小写十六进制字符串")
+	ErrSnapshotKeyConflict   = errors.New("本次保存标识已用于其他方案，请核对方案列表后重新打开保存窗口")
 )
 
 // IsValidAccountID validates an account ID and blocks path traversal tokens.
@@ -161,7 +180,10 @@ func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{health: map[string]credentialHealth{}, dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{}}
+	s := &Store{
+		dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{},
+		health: map[string]credentialHealth{}, deleteEpoch: randomHex(16),
+	}
 	cleanupStaleTempFiles(dir)
 	if err := s.loadRegistry(); err != nil {
 		return nil, err
@@ -286,6 +308,7 @@ func (s *Store) loadRegistry() error {
 		if err != nil {
 			continue
 		}
+		meta.deleteRevision = s.nextDeleteRevision()
 		s.accounts[meta.ID] = meta
 		s.order = append(s.order, meta.ID)
 	}
@@ -609,6 +632,7 @@ func (s *Store) createLocked(meta Meta, cookies map[string]string) error {
 		return fmt.Errorf("账号已存在")
 	}
 	meta = cloneMeta(&meta)
+	meta.deleteRevision = s.nextDeleteRevision()
 	if meta.Source == "" {
 		meta.Source = "manual"
 	}
@@ -682,12 +706,24 @@ func (s *Store) EditIfChanged(id string, edit func(*Meta) (bool, error)) (Meta, 
 	if err := s.saveMetaLocked(stored, old); err != nil {
 		return Meta{}, false, err
 	}
-	return cloneMeta(&stored), true, nil
+	return cloneMeta(s.accounts[id]), true, nil
+}
+
+func sameProfile(a, b *Meta) bool {
+	same := func(x, y *string) bool { return x == y || x != nil && y != nil && *x == *y }
+	return a.Name == b.Name && a.Notes == b.Notes && a.Group == b.Group &&
+		a.Enabled == b.Enabled && a.VerificationRequired == b.VerificationRequired && a.Tier == b.Tier &&
+		a.Source == b.Source && a.CreatedAt == b.CreatedAt && a.AuthUser == b.AuthUser &&
+		same(a.Email, b.Email) && same(a.CookieID, b.CookieID) && same(a.ProxyURL, b.ProxyURL)
 }
 
 func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = old.CreatedAt
+	}
+	meta.deleteRevision = old.deleteRevision
+	if !sameProfile(&meta, old) {
+		meta.deleteRevision = s.nextDeleteRevision()
 	}
 	if err := s.writeMeta(&meta); err != nil {
 		return err
@@ -700,34 +736,52 @@ func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
 	return nil
 }
 
-// Delete removes an account and its files.
+// Delete removes an account and its files for legacy callers.
 func (s *Store) Delete(id string) error {
+	return s.deleteAccount(id, "")
+}
+
+// DeleteChecked compares and removes under one lock. An absent target is
+// already gone, not proof that this caller deleted it. Never replay a delete
+// against a replacement, even if the caller missed the original receipt.
+func (s *Store) DeleteChecked(id, expectedRevision string) (bool, error) {
+	if !hex128Pattern.MatchString(expectedRevision) {
+		return false, ErrDeleteInvalidRevision
+	}
+	err := s.deleteAccount(id, expectedRevision)
+	if err == ErrAccountNotFound {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) deleteAccount(id, expectedRevision string) error {
 	if !IsValidAccountID(id) {
 		return fmt.Errorf("invalid account id")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	account, ok := s.accounts[id]
-	if !ok {
+	account := s.accounts[id]
+	if account == nil {
 		return ErrAccountNotFound
 	}
-	prevActive := s.activeID
-	prevOrder := slices.Clone(s.order)
-	delete(s.accounts, id)
-	for i, x := range s.order {
-		if x == id {
-			s.order = append(s.order[:i], s.order[i+1:]...)
-			break
-		}
+	if expectedRevision != "" && account.deleteRevision != expectedRevision {
+		return ErrDeleteConflict
 	}
+	prevActive := s.activeID
+	delete(s.accounts, id)
 	if s.activeID == id {
 		s.activeID = ""
 	}
 	if err := s.saveRegistryLocked(); err != nil {
 		s.accounts[id] = account
-		s.order = prevOrder
 		s.activeID = prevActive
 		return err
+	}
+	// Registry serialization does not use the sorted index. Change it only
+	// after the commit, avoiding a full copy on every delete.
+	if i, found := slices.BinarySearch(s.order, id); found {
+		s.order = slices.Delete(s.order, i, i+1)
 	}
 	s.removeAccountFilesLocked(id)
 	return nil
@@ -768,8 +822,9 @@ func (s *Store) cookieGroupLocked(cookieID string) ([]CookieGroupMember, string)
 			continue
 		}
 		members = append(members, CookieGroupMember{ID: id, Name: m.Name})
-		// Length-prefix names because user-entered names may contain NUL or newlines.
-		fmt.Fprintf(hash, "%s\x00%d:%s", id, len(m.Name), m.Name)
+		// Bind the preview to the records, not just names that can be
+		// reused. Revisions are fixed-length tags; IDs cannot contain NUL.
+		fmt.Fprintf(hash, "%s\x00%s", id, m.deleteRevision)
 	}
 	return members, hex.EncodeToString(hash.Sum(nil))
 }
@@ -792,7 +847,7 @@ func (s *Store) DeleteCookieGroup(cookieID, expectedRevision string) (int, error
 	if len(members) == 0 {
 		return 0, nil
 	}
-	previousOrder, previousActive := s.order, s.activeID
+	previousActive := s.activeID
 	removed := make(map[string]*Meta, len(members))
 	for _, member := range members {
 		removed[member.ID] = s.accounts[member.ID]
@@ -801,12 +856,12 @@ func (s *Store) DeleteCookieGroup(cookieID, expectedRevision string) (int, error
 	if removed[s.activeID] != nil {
 		s.activeID = ""
 	}
-	s.order = slices.DeleteFunc(slices.Clone(s.order), func(id string) bool { return removed[id] != nil })
 	if err := s.saveRegistryLocked(); err != nil {
 		maps.Copy(s.accounts, removed)
-		s.order, s.activeID = previousOrder, previousActive
+		s.activeID = previousActive
 		return 0, err
 	}
+	s.order = slices.DeleteFunc(s.order, func(id string) bool { return removed[id] != nil })
 	for _, member := range members {
 		s.removeAccountFilesLocked(member.ID)
 	}
@@ -946,7 +1001,7 @@ func (s *Store) CommitAccountProbe(before Meta, cookies map[string]string, email
 	if err := s.saveMetaLocked(next, current); err != nil {
 		return Meta{}, err
 	}
-	return cloneMeta(&next), nil
+	return cloneMeta(s.accounts[before.ID]), nil
 }
 
 // createProbedSubAccount refuses discoveries from credentials since replaced
@@ -1249,6 +1304,7 @@ func (s *Store) setEnabledLocked(desired map[string]bool) error {
 		}
 		next := *m
 		next.Enabled = enabled
+		next.deleteRevision = s.nextDeleteRevision()
 		if err := s.writeMeta(&next); err != nil {
 			return rollback(err)
 		}
@@ -1324,7 +1380,7 @@ func (s *Store) CreateSnapshotPreset(name, description string, expected []string
 // dedicated ID space cannot overlap with the legacy 8-hex-digit generator.
 // Deleting the preset also retires the receipt.
 func (s *Store) CreateSnapshotPresetOnce(name, description string, expected []string, requestID string) (Preset, error) {
-	if !snapshotRequestPattern.MatchString(requestID) {
+	if !hex128Pattern.MatchString(requestID) {
 		return Preset{}, ErrSnapshotInvalidKey
 	}
 	if expected == nil {
