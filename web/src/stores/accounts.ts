@@ -20,6 +20,9 @@ import { useReadOwner } from '@/composables/useReadOwner.ts'
 type EditField = 'name' | 'notes' | 'proxy_url'
 export type AccountEdits = Partial<Pick<Account, EditField>>
 
+export const batchLabels = { enable: '启用', disable: '停用', probe: '探测邮箱与等级' }
+export type BatchAction = keyof typeof batchLabels
+
 type ReadMode = 'join' | 'fresh'
 type PoolRead = (signal: AbortSignal, current: () => boolean) => Promise<boolean | undefined>
 
@@ -97,6 +100,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   const importing = ref(false)
   const presets = ref<AccountPreset[]>([])
   const groups = ref<string[]>([])
+  const batchAction = ref<BatchAction | null>(null)
   const applyingPresetId = ref<string | null>(null)
   const activeId = computed(() => activeAccount.value?.id || '')
 
@@ -203,6 +207,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     const session = getTokenGeneration()
     if (accountSession === session) return
     accountSession = session
+    batchAction.value = null
     accounts.value = []
     activeAccount.value = null
     presets.value = []
@@ -311,6 +316,35 @@ export const useAccountsStore = defineStore('accounts', () => {
       success: (updated) => `账号已${updated.enabled ? '启用' : '停用'}`,
       failure: '切换状态失败',
     })
+  }
+
+  // 已确认的名单不随筛选变动。切换路由仍共用一个批次，切换登录会话则停止后续请求。
+  async function runAccountBatch(action: BatchAction, ids: string[]) {
+    if (!ids.length || batchAction.value) return
+    const session = getTokenGeneration()
+    batchAction.value = action
+    const completed: string[] = []
+    try {
+      for (let index = 0; index < ids.length; index += 4) {
+        const chunk = ids.slice(index, index + 4)
+        const results = await Promise.allSettled(chunk.map(id =>
+          action === 'probe' ? accountsApi.detectEmail(id) : accountsApi.toggle(id, action === 'enable'),
+        ))
+        if (session !== getTokenGeneration()) return
+        results.forEach((result, i) => {
+          if (result.status === 'fulfilled') completed.push(chunk[i])
+        })
+      }
+      await fetchAll()
+      if (session !== getTokenGeneration()) return
+      const failed = ids.length - completed.length
+      const toast = useToastStore()
+      if (failed) toast.error(`已完成 ${completed.length} 个，${failed} 个请求失败，请核对后重试`)
+      else toast.success(action === 'probe' ? `已探测 ${ids.length} 个账号` : `已${batchLabels[action]} ${ids.length} 个账号`)
+      return completed
+    } finally {
+      if (session === getTokenGeneration()) batchAction.value = null
+    }
   }
 
   async function updateAccountGroup(id: string, group: string, expectedGroup?: string) {
@@ -539,6 +573,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     groups,
     groupState,
     applyingPresetId,
+    batchAction,
+    runAccountBatch,
     fetchPresets,
     fetchGroups,
     toggleAccountEnabled,

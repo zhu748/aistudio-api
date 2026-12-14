@@ -138,6 +138,7 @@ async function handleDetectTier() {
           v-if="selectable"
           type="checkbox"
           :checked="selected"
+          :disabled="!!accountsStore.batchAction"
           :aria-label="`选择账号 ${account.email || account.name || account.id}`"
           class="mt-0.5 size-4 shrink-0 accent-brand-600"
           @change="emit('select')"
@@ -148,7 +149,7 @@ async function handleDetectTier() {
           role="switch"
           :aria-checked="isEnabled"
           :aria-label="`启用账号 ${account.email || account.name || account.id}`"
-          :disabled="togglingEnabled"
+          :disabled="togglingEnabled || !!accountsStore.batchAction"
           class="relative mt-0.5 inline-flex h-4.5 w-8 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
           :class="[
             isEnabled ? 'bg-brand-600' : 'bg-slate-300',
@@ -217,7 +218,7 @@ async function handleDetectTier() {
                       : 'bg-slate-100 text-slate-600 border-slate-200/80',
                 { 'opacity-50 cursor-wait': detectingTier },
               ]"
-              :disabled="detectingTier"
+              :disabled="detectingTier || !!accountsStore.batchAction"
               title="点击重新探测此子账号的订阅等级 (Free / Plus / Pro / Ultra)"
               @click="handleDetectTier"
             >
@@ -392,7 +393,7 @@ async function handleDetectTier() {
             aria-label="探测真实邮箱与订阅等级"
             :class="{ 'opacity-50 cursor-not-allowed': detectingEmail }"
             title="探测真实邮箱与订阅等级"
-            :disabled="detectingEmail"
+            :disabled="detectingEmail || !!accountsStore.batchAction"
             @click="handleDetectEmail"
           >
             <Mail class="w-3.5 h-3.5" />

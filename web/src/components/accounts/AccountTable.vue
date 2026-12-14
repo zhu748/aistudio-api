@@ -2,19 +2,19 @@
 import { ref, shallowRef, computed, toRef, onMounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
-import { accountsApi } from '@/api/accounts.ts'
 import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import { duration, resultLabels } from '@/utils/requests.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { accountHealth, countAccountHealth, type AccountHealthStatus } from '@/utils/accountHealth.ts'
-import { useAccountsStore } from '@/stores/accounts.ts'
+import { batchLabels, useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
+import { useAccountBatch } from './useAccountBatch.ts'
 import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
@@ -61,9 +61,6 @@ const searchKeyword = ref('')
 const searchField = ref<HTMLInputElement | null>(null)
 type StatusKey = 'all' | AccountHealthStatus
 const statusFilter = ref<StatusKey>('all')
-const selectedIds = ref<Set<string>>(new Set())
-const batchMode = ref(false)
-const batching = ref(false)
 const groupEditor = shallowRef<AccountWithStats>()
 async function closeGroupEditor() {
   groupEditor.value = undefined
@@ -111,63 +108,10 @@ watch(
   },
   { immediate: true },
 )
-function toggleSelected(id: string) {
-  const next = new Set(selectedIds.value)
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
-  selectedIds.value = next
-}
-function toggleBatchMode() {
-  batchMode.value = !batchMode.value
-  selectedIds.value = new Set()
-}
 function editDetails() {
   if (!detailAccount.value) return
   emit('editName', detailAccount.value)
   closeDetails()
-}
-function selectVisible() {
-  const ids = filteredAccounts.value.map((account) => account.id)
-  const allSelected = ids.length > 0 && ids.every((id) => selectedIds.value.has(id))
-  const next = new Set(selectedIds.value)
-  for (const id of ids) {
-    if (allSelected) next.delete(id)
-    else next.add(id)
-  }
-  selectedIds.value = next
-}
-watch(
-  () => props.accounts,
-  (accounts) => {
-    const valid = new Set(accounts.map((account) => account.id))
-    selectedIds.value = new Set([...selectedIds.value].filter((id) => valid.has(id)))
-  },
-)
-async function batch(action: 'enable' | 'disable' | 'probe') {
-  const ids = [...selectedIds.value]
-  if (!ids.length) return
-  batching.value = true
-  let failed = 0
-  try {
-    for (let index = 0; index < ids.length; index += 4) {
-      const outcomes = await Promise.allSettled(
-        ids
-          .slice(index, index + 4)
-          .map((id) =>
-            action === 'probe' ? accountsApi.detectEmail(id) : accountsApi.toggle(id, action === 'enable'),
-          ),
-      )
-      failed += outcomes.filter((item) => item.status === 'rejected').length
-    }
-    await accountsStore.fetchAll()
-    if (failed) toast.error(`已完成 ${ids.length - failed} 个，${failed} 个失败，请重试`)
-    else
-      toast.success(
-        `已${action === 'probe' ? '探测' : action === 'enable' ? '启用' : '停用'} ${ids.length} 个账号`,
-      )
-  } finally {
-    batching.value = false
-  }
 }
 
 const statusCounts = computed(() => countAccountHealth(props.accounts))
@@ -239,9 +183,9 @@ onMounted(() => {
   }
 })
 
-function saveCollapsedState(set: Set<string>) {
+function saveCollapsedState() {
   try {
-    localStorage.setItem(STORAGE_COLLAPSED_KEY, JSON.stringify(Array.from(set)))
+    localStorage.setItem(STORAGE_COLLAPSED_KEY, JSON.stringify([...collapsedCookieIds.value]))
   } catch {
     // ignore
   }
@@ -252,29 +196,29 @@ function isGroupCollapsed(cid: string): boolean {
 }
 
 function toggleCookieGroup(cid: string) {
-  const next = new Set(collapsedCookieIds.value)
-  if (next.has(cid)) {
-    next.delete(cid)
-  } else {
-    next.add(cid)
-  }
-  collapsedCookieIds.value = next
-  saveCollapsedState(next)
+  if (!collapsedCookieIds.value.delete(cid)) collapsedCookieIds.value.add(cid)
+  saveCollapsedState()
 }
 
-const allGroupsCollapsed = computed(() => {
-  if (!cookieGroups.value.length) return false
-  return cookieGroups.value.every((g) => collapsedCookieIds.value.has(g.id))
-})
+const allGroupsCollapsed = computed(() =>
+  cookieGroups.value.length > 0 && cookieGroups.value.every(group => isGroupCollapsed(group.id)),
+)
 
 function toggleAllGroups() {
-  if (allGroupsCollapsed.value) {
-    collapsedCookieIds.value = new Set()
-  } else {
-    collapsedCookieIds.value = new Set(cookieGroups.value.map((g) => g.id))
+  if (!cookieGroups.value.length) return
+  // 只改当前筛选的凭据组，保留搜索、状态和业务分组隐藏的折叠记录。
+  const expand = allGroupsCollapsed.value
+  for (const group of cookieGroups.value) {
+    if (expand) collapsedCookieIds.value.delete(group.id)
+    else collapsedCookieIds.value.add(group.id)
   }
-  saveCollapsedState(collapsedCookieIds.value)
+  saveCollapsedState()
 }
+
+const {
+  batchMode, selectedIds, visibleCount, toggleBatchMode, toggleSelected, selectVisible,
+  batchPreview, batchChanged, previewBatch, confirmBatch,
+} = useAccountBatch(cookieGroups, collapsedCookieIds)
 
 // Global expand/collapse per-model quota grid
 const forceExpandAllModels = ref(false)
@@ -436,11 +380,12 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           size="xs"
           :aria-pressed="batchMode"
           :class="{ 'bg-brand-50 text-brand-700': batchMode }"
-          :disabled="batching"
+          :disabled="!!accountsStore.batchAction"
           @click="toggleBatchMode"
         >
           <ListChecks class="size-3.5" />
-          {{ batchMode ? '结束批量管理' : '批量管理' }}
+          <span v-if="!batchMode && accountsStore.batchAction">正在批量{{ batchLabels[accountsStore.batchAction] }}</span>
+          <span v-else>{{ batchMode ? '结束批量管理' : '批量管理' }}</span>
         </Button>
         <Button
           variant="ghost"
@@ -455,6 +400,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         <Button
           variant="ghost"
           size="xs"
+          :disabled="!cookieGroups.length"
           @click="toggleAllGroups"
         >
           <ChevronsUpDown class="size-3.5" />
@@ -481,34 +427,29 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       <Button
         size="xs"
         variant="outline"
-        :disabled="batching"
+        :disabled="!visibleCount || !!accountsStore.batchAction"
         @click="selectVisible"
       >
-        选择/取消当前筛选结果
+        {{ visibleCount && selectedIds.size === visibleCount ? '取消全选' : '全选可见账号' }}
       </Button>
-      <span class="font-medium text-brand-700">已选 {{ selectedIds.size }} 个</span>
+      <span
+        role="status"
+        class="font-medium text-brand-700"
+      >已选 {{ selectedIds.size }} / {{ visibleCount }} 个可见账号</span>
       <Button
+        v-for="(label, action) in batchLabels"
+        :key="action"
         size="xs"
-        :disabled="!selectedIds.size || batching"
-        @click="batch('enable')"
+        aria-haspopup="dialog"
+        :loading="accountsStore.batchAction === action"
+        :disabled="!selectedIds.size || !!accountsStore.batchAction"
+        @click="previewBatch(action)"
       >
-        启用
+        {{ label }}
       </Button>
-      <Button
-        size="xs"
-        :disabled="!selectedIds.size || batching"
-        @click="batch('disable')"
-      >
-        停用
-      </Button>
-      <Button
-        size="xs"
-        :loading="batching"
-        :disabled="!selectedIds.size"
-        @click="batch('probe')"
-      >
-        探测邮箱与等级
-      </Button>
+      <p class="basis-full text-slate-600">
+        {{ accountsStore.batchAction ? '正在按确认名单执行，更改筛选不会改变本次名单。' : '只选择当前展开的账号。筛选或折叠后，隐藏的账号会取消勾选。' }}
+      </p>
     </div>
     <div class="divide-y divide-slate-100">
       <CookieGroupBlock
@@ -579,6 +520,56 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </Button>
       </div>
     </div>
+    <Modal
+      :model-value="!!batchPreview"
+      :title="batchPreview ? '批量' + batchLabels[batchPreview.action] : ''"
+      @update:model-value="batchPreview = undefined"
+    >
+      <div
+        v-if="batchPreview"
+        class="space-y-3 text-sm"
+      >
+        <p>只对以下 {{ batchPreview.members.length }} 个账号执行操作。确认后，更改筛选不会改变这份名单。</p>
+        <p v-if="batchPreview.action === 'probe'">
+          将向上游查询邮箱和订阅等级，查到的结果会更新到账号资料。
+        </p>
+        <ul class="max-h-48 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 px-3">
+          <li
+            v-for="member in batchPreview.members"
+            :key="member.id"
+            class="py-1.5 break-all"
+          >
+            {{ member.email || member.name }} <span class="font-mono text-xs text-slate-500">ID: {{ member.id }}</span>
+            <span v-if="member.verification_required"> · 待验证</span>
+          </li>
+        </ul>
+        <p
+          v-if="batchChanged"
+          role="alert"
+          class="text-amber-800"
+        >
+          账号或勾选范围已变化，请取消后重新核对。
+        </p>
+      </div>
+      <template #footer>
+        <Button
+          size="sm"
+          variant="ghost"
+          @click="batchPreview = undefined"
+        >
+          取消
+        </Button>
+        <Button
+          v-if="batchPreview"
+          size="sm"
+          :variant="batchPreview.action === 'disable' ? 'danger' : 'primary'"
+          :disabled="batchChanged || !!accountsStore.batchAction"
+          @click="confirmBatch"
+        >
+          确认{{ batchLabels[batchPreview.action] }}
+        </Button>
+      </template>
+    </Modal>
     <AccountGroupEditor
       v-if="groupEditor"
       :account="groupEditor"
