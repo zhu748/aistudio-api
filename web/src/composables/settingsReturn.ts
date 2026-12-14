@@ -30,5 +30,5 @@ export function provideSettingsReturn(slot: ReturnType<typeof createSettingsRetu
     active.value = next ?? 'general'
     key.value = source?.position
   }, { immediate: true })
-  return key
+  return { key, active }
 }

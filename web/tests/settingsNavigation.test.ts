@@ -10,7 +10,7 @@ import { operationsApi } from '../src/api/operations.ts'
 import { ApiError, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
-import { refreshCurrentPage } from '../src/composables/usePageRefresh.ts'
+import { refreshCurrentPage, refreshSuperseded, useRefreshFeedback } from '../src/composables/usePageRefresh.ts'
 
 // Compile the settings view, key manager and editor; tests can opt into real sibling cards.
 const siblings = new Map<string, Component>()
@@ -127,11 +127,14 @@ async function mount(component: Component = Page, props: Record<string, unknown>
     port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_content: '', yaml_revision: null,
   })
   restore = () => { read.mockRestore(); nav?.dispose() }
+  const reports: boolean[] = []
+  let bar: ReturnType<typeof useRefreshFeedback> | undefined
   const route = ref(0)
   const app = renderer.createApp({
     setup() {
       const entry = nav && provideSettingsReturn(nav.slot)
-      return () => nav?.route.name === 'accounts' ? null : h(component, { ...props, key: entry?.value ?? route.value })
+      if (nav && entry) bar = useRefreshFeedback([() => nav.route.name, entry.key, entry.active], ok => reports.push(ok))
+      return () => nav?.route.name === 'accounts' ? null : h(component, { ...props, key: entry?.key.value ?? route.value })
     },
   })
   if (nav) app.provide(routeLocationKey, nav.route)
@@ -153,7 +156,7 @@ async function mount(component: Component = Page, props: Record<string, unknown>
     await nextTick()
     expect(prevented).toBeTrue()
   }
-  return { root, tab, panel, findCard, keydown, read, focus: () => currentFocus,
+  return { root, tab, panel, findCard, keydown, read, reports, bar, focus: () => currentFocus,
     guards, remount: async () => { route.value++; await nextTick(); await settingsTick() },
   }
 }
@@ -499,10 +502,10 @@ const grace = (n: number, version: string) => ({
   disconnect_grace_seconds: n, source: 'yaml' as const, base_revision: version.repeat(64),
 })
 
-async function mountEditor(source?: string) {
+async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHistory>) {
   siblings.set('ThinkingLevelsCard.vue', (await import('../src/components/settings/ThinkingLevelsCard.vue')).default)
   siblings.set('ReconnectCard.vue', (await import('../src/components/settings/ReconnectCard.vue')).default)
-  const { read, panel, tab, findCard } = await mount()
+  const { read, panel, tab, findCard, reports, bar, keydown } = await mount(Page, {}, nav)
   const roots = ['Document', 'ShadowRoot'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key] of roots) Object.defineProperty(globalThis, key, { configurable: true, value: class {} })
   const config = { port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false,
@@ -544,8 +547,139 @@ async function mountEditor(source?: string) {
     await settingsTick()
     expect(write).toHaveBeenCalledWith(updated, config.yaml_revision)
   }
-  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write }
+  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab }
 }
+
+test.each([true, false])('only the new category owns refresh feedback (old read first: %p)', async oldFirst => {
+  const { show, levels, read, bar, reports, keydown, tab, thinking } = await mountEditor(undefined, settingsHistory())
+  await show('thinking')
+  const old = Promise.withResolvers<never>(), next = Promise.withResolvers<typeof updated>()
+  levels.mockReturnValueOnce(old.promise)
+  const first = bar!.refresh()
+  await keydown(tab('thinking'), 'ArrowRight')
+  await show('thinking')
+  expect(bar!.refreshing.value).toBeTrue() // Focus or reselect does not abandon the batch.
+  await show('models')
+  expect(bar!.refreshing.value).toBeFalse()
+  read.mockReturnValueOnce(next.promise)
+  const second = bar!.refresh()
+  expect(bar!.refreshing.value).toBeTrue()
+  if (oldFirst) {
+    old.reject(new Error('offline')); await first
+    expect([bar!.refreshing.value, reports]).toEqual([true, []])
+  }
+  next.resolve(updated); await second
+  expect([bar!.refreshing.value, reports]).toEqual([false, [true]])
+  if (!oldFirst) { old.reject(new Error('offline')); await first }
+  await show('thinking')
+  expect(thinking().find(n => n.props.role === 'alert')).toBeDefined()
+  expect([bar!.refreshing.value, reports, useToastStore().toasts]).toEqual([false, [true], []])
+})
+
+test('an abandoned visit cannot post even a detailed failure after switching away and back', async () => {
+  const { show, levels, read, bar, reports, primary, selection } = await mountEditor(undefined, settingsHistory())
+  await show('thinking')
+  selection().fire('onChange', { target: { value: 'MEDIUM' } })
+  const old = Promise.withResolvers<never>()
+  levels.mockReturnValueOnce(old.promise); read.mockReturnValueOnce(old.promise)
+  const first = bar!.refresh()
+  await show('models'); await show('thinking')
+  old.reject(new Error('previous visit')); await first
+  expect([bar!.refreshing.value, reports, useToastStore().toasts]).toEqual([false, [], []])
+  expect([selection().props.value, primary('thinking').props.disabled]).toEqual(['MEDIUM', true])
+  await bar!.refresh()
+  expect([reports, primary('thinking').props.disabled]).toEqual([[true], false])
+})
+
+test('even identical settings entries have distinct feedback and join only their own first config read', async () => {
+  const nav = settingsHistory()
+  const { read, bar, reports } = await mount(Page, {}, nav)
+  const old = Promise.withResolvers<never>(), fresh = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+  const first = bar!.refresh()
+  await nav.go(3, '/settings', true)
+  expect([bar!.refreshing.value, read.mock.calls[1]![0]?.aborted]).toEqual([false, true])
+  const second = bar!.refresh()
+  old.reject(new Error('offline')); await first
+  expect([bar!.refreshing.value, read.mock.calls.length, reports]).toEqual([true, 3, []])
+  fresh.resolve(updated); await second
+  expect(reports).toEqual([true])
+  await bar!.refresh()
+  expect(read).toHaveBeenCalledTimes(4) // No caching once the shared read is complete.
+})
+
+test('only the same visit shares the initial directory GET, even if an obsolete reader ignores abort', async () => {
+  const { show, levels, locked } = await mountEditor()
+  const first = Promise.withResolvers<typeof initialLevels>(), latest = Promise.withResolvers<typeof savedLevels>()
+  levels.mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise)
+  await show('thinking')
+  const joined = refreshCurrentPage()
+  expect(levels).toHaveBeenCalledTimes(1)
+  await show('models'); await show('thinking')
+  const next = refreshCurrentPage()
+  expect(levels.mock.calls[0]![1]?.aborted).toBeTrue()
+  first.resolve(initialLevels)
+  expect(await joined).toBe(refreshSuperseded)
+  const again = refreshCurrentPage()
+  expect(levels).toHaveBeenCalledTimes(2)
+  latest.resolve(savedLevels)
+  expect(await Promise.all([next, again])).toEqual([true, true])
+  expect(locked()).toBeTrue()
+})
+
+test('a sibling write replaces a pre-save config read; a refresh in another tab joins the verification', async () => {
+  const { read, tab, findCard } = await mount()
+  tab('transport').fire('onClick'); await nextTick()
+  const old = Promise.withResolvers<never>(), fresh = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+  const first = refreshCurrentPage()
+  const saved = findCard('KeepaliveCard')!.fire('onSaved')
+  tab('general').fire('onClick'); await nextTick()
+  const second = refreshCurrentPage()
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(read.mock.calls.slice(1).map(([signal]) => signal?.aborted)).toEqual([true, false])
+  fresh.resolve(updated); await saved
+  old.reject(new Error('offline'))
+  expect(await Promise.all([first, second])).toEqual([refreshSuperseded, true])
+  expect(useToastStore().toasts).toHaveLength(0)
+})
+
+test('rejoining an ongoing verification also opts into its error detail', async () => {
+  const { read, tab, findCard } = await mount()
+  tab('transport').fire('onClick'); await nextTick()
+  const verify = Promise.withResolvers<never>()
+  read.mockReturnValueOnce(verify.promise)
+  const saved = findCard('KeepaliveCard')!.fire('onSaved')
+  tab('general').fire('onClick'); await nextTick()
+  const joined = refreshCurrentPage()
+  verify.reject(new Error('verification failed'))
+  expect(await joined).toBeFalse()
+  await saved
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(useToastStore().toasts.map(t => t.message)).toEqual(['verification failed'])
+})
+
+test('changing categories cannot cancel or duplicate the post-PUT check after a lost receipt', async () => {
+  const { show, selection, primary, levels, locked } = await mountEditor()
+  const ack = Promise.withResolvers<never>(), verify = Promise.withResolvers<typeof initialLevels>()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig').mockReturnValue(ack.promise)
+  try {
+    await show('thinking')
+    selection().fire('onChange', { target: { value: 'MEDIUM' } })
+    const saving = primary('thinking').fire('onClick')
+    selection().fire('onChange', { target: { value: 'HIGH' } })
+    levels.mockReturnValueOnce(verify.promise)
+    const during = refreshCurrentPage()
+    await show('models')
+    ack.reject(new Error('lost')); await saving; await settingsTick()
+    await show('thinking')
+    const after = refreshCurrentPage()
+    expect([put.mock.calls.length, levels.mock.calls.length, levels.mock.calls[1]![1]?.aborted]).toEqual([1, 2, false])
+    verify.resolve(levelSnapshot('MEDIUM', true))
+    expect(await Promise.all([during, after])).toEqual([true, true])
+    expect([selection().props.value, locked(), primary('thinking').props.disabled]).toEqual(['HIGH', true, false])
+  } finally { put.mockRestore() }
+})
 
 test('a failed first thinking read remains distinct from loading, an empty directory and a search miss', async () => {
   const { show, thinking, primary, levels } = await mountEditor()

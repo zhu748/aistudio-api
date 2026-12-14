@@ -18,11 +18,12 @@ export async function refreshCurrentPage(): Promise<boolean | typeof refreshSupe
   return results.every((result) => result.status === 'fulfilled' && result.value !== false)
 }
 
-// A route query may change without replacing its view (e.g. opening request details).
-export function useRefreshFeedback(page: WatchSource, report: (ok: boolean) => void) {
+// Watch page identity, not every query change (e.g. opening request details).
+// A settings category or history entry can change without a new route name.
+export function useRefreshFeedback(page: WatchSource | WatchSource[], report: (ok: boolean) => void) {
   const pending = shallowRef<symbol>()
   const abandon = () => { pending.value = undefined }
-  watch(page, abandon, { flush: 'sync' })
+  watch(Array.isArray(page) ? page : [page], abandon, { flush: 'sync' })
   onScopeDispose(abandon)
 
   async function refresh() {

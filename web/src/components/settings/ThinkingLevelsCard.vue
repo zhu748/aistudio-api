@@ -12,6 +12,7 @@ import { BrainCircuit, RefreshCw, Save, Search, Info, RotateCcw, Lock } from 'lu
 import { errorMessage } from '@/utils/errors.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { getTokenGeneration } from '@/api/client.ts'
+import { useSettingsRead } from '@/composables/useSettingsRead.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 const props = defineProps<{ visible: boolean; yamlWrites: number }>()
@@ -129,7 +130,7 @@ function accept(payload: ThinkingLevelsConfig & { ok?: boolean }, saved = false)
   readFailed.value = false
 }
 
-async function loadConfig(force = false) {
+async function loadConfig(sameVisit: () => boolean, force: boolean) {
   if (!current()) return refreshSuperseded
   const signal = reads.begin()
   if (!signal) return refreshSuperseded
@@ -142,12 +143,12 @@ async function loadConfig(force = false) {
     const res = await systemApi.getThinkingLevelsConfig(force, signal)
     if (!owns()) return refreshSuperseded
     accept(res)
-    if (force && props.visible) toast.success(`已读取模型目录，共 ${res.models.length} 个模型`)
+    if (force && props.visible && sameVisit()) toast.success(`已读取模型目录，共 ${res.models.length} 个模型`)
     return true
   } catch (err: unknown) {
     if (!owns()) return refreshSuperseded
     readFailed.value = true
-    if (props.visible) toast.error(errorMessage(err, '获取思考强度设置失败'))
+    if (props.visible && sameVisit()) toast.error(errorMessage(err, '获取思考强度设置失败'))
     return false
   } finally {
     if (owns()) reading.value = null
@@ -171,16 +172,17 @@ async function handleSave() {
     drafts.settle(false)
     toast.error(errorMessage(err, '保存思考强度设置失败'))
     // A queued refresh already reads after this PUT. Never replay the write.
-    if (!reading.value) void loadConfig()
+    if (!reading.value) void reconcile()
   } finally {
     pendingSave.value = null
   }
 }
 
-onMounted(() => { void loadConfig() })
-usePageRefresh(() => props.visible ? loadConfig() : undefined)
+const { refresh, reconcile, force } = useSettingsRead(() => props.visible, loadConfig)
+onMounted(() => { void refresh() })
+usePageRefresh(() => props.visible ? refresh(saving.value) : undefined)
 // YAML edits can change effective values even when the card is hidden.
-watch(() => props.yamlWrites, () => { void loadConfig() })
+watch(() => props.yamlWrites, reconcile)
 </script>
 
 <template>
@@ -208,7 +210,7 @@ watch(() => props.yamlWrites, () => { void loadConfig() })
           :loading="reading === 'refresh'"
           :disabled="saving || !!reading"
           title="跳过缓存，立即向上游重新拉取模型列表与各模型支持的档位"
-          @click="loadConfig(true)"
+          @click="force"
         >
           <RefreshCw class="w-3.5 h-3.5" />
           <span>刷新</span>
@@ -242,7 +244,7 @@ watch(() => props.yamlWrites, () => { void loadConfig() })
         size="xs"
         :loading="!!reading"
         :disabled="saving"
-        @click="loadConfig()"
+        @click="refresh()"
       >
         重试读取
       </Button>

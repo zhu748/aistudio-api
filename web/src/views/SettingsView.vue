@@ -3,6 +3,7 @@ import { inject, onMounted, ref, watch } from 'vue'
 import { settingsTabKey, type SettingsTab } from '@/composables/settingsReturn.ts'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
 import { useLoggingWrites } from '@/stores/loggingWrites.ts'
+import { useSettingsRead } from '@/composables/useSettingsRead.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { systemApi } from '@/api/system.ts'
@@ -103,13 +104,13 @@ function restoreTabStop(event: FocusEvent) {
 const yamlWrites = ref(0)
 function onYamlWrite() {
   yamlWrites.value++
-  void loadConfig()
+  void reconcile()
 }
 
 const reads = useReadOwner()
 const session = getTokenGeneration()
 
-async function loadConfig() {
+async function loadConfig(sameVisit: () => boolean) {
   if (session !== getTokenGeneration()) return refreshSuperseded
   const signal = reads.begin()
   if (!signal) return refreshSuperseded
@@ -123,7 +124,7 @@ async function loadConfig() {
     return true
   } catch (err: unknown) {
     if (!current()) return refreshSuperseded
-    toast.error(errorMessage(err, '获取系统配置失败'))
+    if (sameVisit()) toast.error(errorMessage(err, '获取系统配置失败'))
     return false
   } finally {
     if (current()) loading.value = false
@@ -131,13 +132,12 @@ async function loadConfig() {
   }
 }
 
-onMounted(() => {
-  void loadConfig()
-})
-usePageRefresh(loadConfig)
+const { refresh, reconcile } = useSettingsRead(activeTab, loadConfig)
+onMounted(() => { void refresh() })
+usePageRefresh(refresh)
 const keyWrites = useApiKeyWrites()
 const loggingWrites = useLoggingWrites()
-watch([() => keyWrites.revision, () => loggingWrites.revision], loadConfig)
+watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
 </script>
 
 <template>
@@ -233,12 +233,12 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], loadConfig)
               <KeepaliveCard
                 :visible="activeTab === 'transport'"
                 :yaml-revision="config?.yaml_revision"
-                @saved="loadConfig"
+                @saved="reconcile"
               />
               <ReconnectCard
                 :yaml-writes="yamlWrites"
                 :visible="activeTab === 'transport'"
-                @saved="loadConfig"
+                @saved="reconcile"
               />
               <AntiTruncationCard />
             </template>
@@ -247,7 +247,7 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], loadConfig)
               v-else-if="tab.key === 'thinking'"
               :visible="activeTab === 'thinking'"
               :yaml-writes="yamlWrites"
-              @saved="loadConfig"
+              @saved="reconcile"
             />
             <ApiKeyManagerCard
               v-else-if="tab.key === 'apikeys'"

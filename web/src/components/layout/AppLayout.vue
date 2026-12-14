@@ -37,7 +37,7 @@ const settingsReturn = createSettingsReturn()
 trackHistoryBranches(router, logReturn, requestReturn, settingsReturn)
 const logViewKey = provideLogReturn(logReturn)
 provide(requestReturnKey, requestReturn)
-const settingsViewKey = provideSettingsReturn(settingsReturn)
+const { key: settingsViewKey, active: settingsTab } = provideSettingsReturn(settingsReturn)
 provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 
 const desktopQuery = window.matchMedia('(min-width: 64rem)')
@@ -49,7 +49,7 @@ const drawerId = useId()
 const sidebarOpen = ref(false)
 const tokenModalOpen = ref(false)
 
-const { refreshing, refresh: handleRefresh } = useRefreshFeedback(() => route.name, (ok) => {
+const { refreshing, refresh: handleRefresh } = useRefreshFeedback([() => route.name, settingsViewKey, settingsTab], (ok) => {
   if (ok) toast.success('当前页面数据已刷新')
   else toast.error('部分数据刷新失败，请查看页面提示')
 })
