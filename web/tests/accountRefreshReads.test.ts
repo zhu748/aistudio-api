@@ -186,16 +186,18 @@ test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent ca
   } finally { stop() }
 })
 
+const snapshotRequest = { request_id: '1'.repeat(32), name: 'latest', expected_account_ids: [] }
 function poolFixture() {
   const calls: string[] = []
   const gates = new Map<string, { signal?: AbortSignal | null; promise: Promise<Response> }>()
   const fail = new Set<string>()
-  const preset = { id: 'fixture', name: 'latest', action: 'snapshot', account_ids: [], is_system: false }
+  const preset = { id: 'preset_' + snapshotRequest.request_id, name: 'latest', description: '', action: 'snapshot',
+    account_ids: [], target_groups: [], target_tiers: [], is_system: false }
   const directory = ['/api/accounts/presets/list', '/api/accounts/groups/list'] as const
   const pool = ['/api/accounts', '/api/accounts/active', '/rotation'] as const
   const data: Record<string, unknown> = {
     [pool[0]]: [account('B')], [pool[1]]: account('B'), '/rotation': rotation, '/rotation/summary': rotation,
-    [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot/checked': preset,
+    [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot/once': preset,
     '/api/accounts/A/group': account('A'), '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
   }
   const requests = spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
@@ -376,7 +378,7 @@ test.each(['presets', 'groups'])('late %s poll cannot undo the authoritative rea
     const store = vm.accountsStore
     const old = hold(directory[kind === 'presets' ? 0 : 1])
     const poll = kind === 'presets' ? store.fetchPresets() : store.fetchGroups()
-    if (kind === 'presets') await store.createSnapshotPreset({ name: 'latest', expected_account_ids: [] })
+    if (kind === 'presets') await store.createSnapshotPreset(snapshotRequest)
     else await store.updateAccountGroup('A', 'latest')
     old.resolve(Response.json([]))
     await poll
@@ -393,7 +395,7 @@ test('overlapping account refreshes share all five GETs; a write supersedes just
     const a = refreshCurrentPage()
     const b = refreshCurrentPage()
     const reads = calls.slice()
-    const saved = vm.accountsStore.createSnapshotPreset({ name: 'latest', expected_account_ids: [] })
+    const saved = vm.accountsStore.createSnapshotPreset(snapshotRequest)
     await Bun.sleep(0)
     held.forEach(gate => gate.release())
     await saved

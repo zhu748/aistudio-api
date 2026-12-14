@@ -149,17 +149,20 @@ export const accountsApi = {
   },
 
   async createSnapshotPreset(req: SnapshotPresetRequest): Promise<AccountPreset> {
-    // An older server ignores unknown POST fields. Use a distinct route so
-    // it cannot save the latest list without checking the user's selection.
-    const saved = await request<AccountPreset>('/api/accounts/presets/snapshot/checked', {
+    // Older POST routes ignore unknown fields, including request_id. Never
+    // fall back to an endpoint that can silently duplicate an uncertain write.
+    const saved = await request<AccountPreset>('/api/accounts/presets/snapshot/once', {
       expectedStatus: 200,
       method: 'POST',
       body: JSON.stringify(req),
     })
     const ids = new Set(req.expected_account_ids)
-    if (!saved?.id || saved.action !== 'snapshot' || !Array.isArray(saved.account_ids) ||
+    if (saved?.id !== 'preset_' + req.request_id || saved.name !== req.name || saved.description !== (req.description ?? '') ||
+      saved.action !== 'snapshot' || saved.is_system !== false ||
+      !Array.isArray(saved.target_groups) || saved.target_groups.length ||
+      !Array.isArray(saved.target_tiers) || saved.target_tiers.length || !Array.isArray(saved.account_ids) ||
       saved.account_ids.length !== ids.size || !saved.account_ids.every(id => ids.delete(id))) {
-      throw new Error('未能确认快照保存结果，请先查看方案列表，避免重复保存。')
+      throw new Error('快照回执与本次保存内容不符')
     }
     return saved
   },

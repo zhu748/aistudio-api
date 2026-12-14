@@ -6,6 +6,8 @@ import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useLatest } from '@/composables/useLatest.ts'
+import { getTokenGeneration } from '@/api/client.ts'
+import type { SnapshotPresetRequest } from '@/types'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
@@ -127,9 +129,14 @@ const snapshotCurrent = computed(() => {
   return ids
 })
 const snapshotBase = shallowRef<Set<string>>()
+// Keep just the last submission in this dialog. Polls don't replace the
+// reviewed set; accepting a different list or reopening starts a new intent.
+let snapshotAttempt: { session: number; base: Set<string>; request: SnapshotPresetRequest } | undefined
 watch([snapshotModalOpen, snapshotCurrent], ([open, current]) => {
-  if (!open) snapshotBase.value = undefined
-  else if (!snapshotBase.value) snapshotBase.value = current
+  if (!open) {
+    snapshotAttempt = undefined
+    snapshotBase.value = undefined
+  } else if (!snapshotBase.value) snapshotBase.value = current
 }, { flush: 'sync' })
 
 const snapshotIds = computed(() => [...(snapshotBase.value ?? [])].join('、'))
@@ -146,19 +153,33 @@ function reviewSnapshot() {
   if (!snapshotSaving.value && snapshotChanges.value) snapshotBase.value = snapshotCurrent.value
 }
 
+// Go's TrimSpace also trims U+0085. Match the receipt without changing
+// whitespace inside a name or description.
+function snapshotText(value: string) {
+  const spaces = value.replace(/\u0085/g, ' ')
+  return value.slice(value.length - spaces.trimStart().length, spaces.trimEnd().length)
+}
+const snapshotTitle = computed(() => snapshotText(snapshotName.value))
 const canSaveSnapshot = computed(() => !!snapshotCurrent.value && !snapshotChanges.value &&
-  !!snapshotName.value.trim() && !snapshotSaving.value)
+  !!snapshotTitle.value && !snapshotSaving.value)
 
 async function handleSaveSnapshot() {
-  if (!canSaveSnapshot.value || !snapshotBase.value) return
+  const base = snapshotBase.value
+  if (!canSaveSnapshot.value || !base) return
+  const session = getTokenGeneration()
+  const name = snapshotTitle.value
+  const description = snapshotText(snapshotDesc.value)
+  if (snapshotAttempt?.session !== session || snapshotAttempt.base !== base ||
+      snapshotAttempt.request.name !== name || snapshotAttempt.request.description !== description) {
+    // getRandomValues also works for consoles served over ordinary HTTP.
+    const bytes = crypto.getRandomValues(new Uint8Array(16))
+    const request_id = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('')
+    snapshotAttempt = { session, base, request: { request_id, name, description, expected_account_ids: [...base] } }
+  }
   const isCurrent = snapshotOwner.begin()
   snapshotSaving.value = true
   try {
-    const created = await accountsStore.createSnapshotPreset({
-      name: snapshotName.value.trim(),
-      description: snapshotDesc.value.trim(),
-      expected_account_ids: [...snapshotBase.value],
-    })
+    const created = await accountsStore.createSnapshotPreset(snapshotAttempt.request)
     if (created && isCurrent()) {
       snapshotName.value = ''
       snapshotDesc.value = ''

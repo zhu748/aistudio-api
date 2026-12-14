@@ -2,6 +2,7 @@
 package accounts
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -128,17 +129,20 @@ type Store struct {
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]+$`)
+var snapshotRequestPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 var (
-	ErrPresetNotFound     = errors.New("预设方案不存在")
-	ErrAccountNotFound    = errors.New("账号不存在")
-	ErrAccountUnavailable = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
-	ErrCookiesChanged     = errors.New("账号 Cookie 已变化，请重试")
-	ErrAccountProbeStale  = errors.New("探测期间账号已更新，请重新探测")
-	ErrCookieGroupChanged = errors.New("分组账号列表已变化，请刷新后重试")
-	ErrGroupChanged       = errors.New("账号所属分组已变化，请核对后再保存")
-	ErrSnapshotConflict   = errors.New("已启用账号名单已变化，请核对后再保存")
-	ErrSnapshotInvalidIDs = errors.New("预期账号名单须包含有效且不重复的账号 ID")
+	ErrPresetNotFound      = errors.New("预设方案不存在")
+	ErrAccountNotFound     = errors.New("账号不存在")
+	ErrAccountUnavailable  = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
+	ErrCookiesChanged      = errors.New("账号 Cookie 已变化，请重试")
+	ErrAccountProbeStale   = errors.New("探测期间账号已更新，请重新探测")
+	ErrCookieGroupChanged  = errors.New("分组账号列表已变化，请刷新后重试")
+	ErrGroupChanged        = errors.New("账号所属分组已变化，请核对后再保存")
+	ErrSnapshotConflict    = errors.New("已启用账号名单已变化，请核对后再保存")
+	ErrSnapshotInvalidIDs  = errors.New("预期账号名单须包含有效且不重复的账号 ID")
+	ErrSnapshotInvalidKey  = errors.New("request_id 须为 32 位小写十六进制字符串")
+	ErrSnapshotKeyConflict = errors.New("本次保存标识已用于其他方案，请核对方案列表后重新打开保存窗口")
 )
 
 // IsValidAccountID validates an account ID and blocks path traversal tokens.
@@ -410,10 +414,12 @@ func metaFromMap(id string, raw map[string]any) (*Meta, error) {
 	return m, nil
 }
 
+const unnamedPreset = "未命名预设"
+
 func presetFromMap(id string, raw map[string]any) *Preset {
 	p := &Preset{
 		ID:           id,
-		Name:         "未命名预设",
+		Name:         unnamedPreset,
 		Action:       "snapshot",
 		AccountIDs:   []string{},
 		TargetTiers:  []string{},
@@ -1311,6 +1317,23 @@ func (s *Store) CreateOrUpdatePreset(p Preset) (Preset, error) {
 // CreateSnapshotPreset stores the current enabled IDs. A non-nil expected
 // list (including an empty list) must match before anything is written.
 func (s *Store) CreateSnapshotPreset(name, description string, expected []string) (Preset, error) {
+	return s.createSnapshotPreset(name, description, expected, "")
+}
+
+// CreateSnapshotPresetOnce uses the preset itself as a durable receipt. The
+// dedicated ID space cannot overlap with the legacy 8-hex-digit generator.
+// Deleting the preset also retires the receipt.
+func (s *Store) CreateSnapshotPresetOnce(name, description string, expected []string, requestID string) (Preset, error) {
+	if !snapshotRequestPattern.MatchString(requestID) {
+		return Preset{}, ErrSnapshotInvalidKey
+	}
+	if expected == nil {
+		return Preset{}, ErrSnapshotInvalidIDs
+	}
+	return s.createSnapshotPreset(cmp.Or(name, unnamedPreset), description, expected, "preset_"+requestID)
+}
+
+func (s *Store) createSnapshotPreset(name, description string, expected []string, presetID string) (Preset, error) {
 	ids := slices.Clone(expected)
 	checked := ids != nil
 	if checked {
@@ -1324,6 +1347,15 @@ func (s *Store) CreateSnapshotPreset(name, description string, expected []string
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A replay acknowledges the original write, not today's enabled set.
+	// Never feed a duplicate key into the update path, even with new input.
+	if saved := s.presets[presetID]; presetID != "" && saved != nil {
+		if saved.IsSystem || saved.Action != "snapshot" || saved.Name != name || saved.Description != description ||
+			len(saved.TargetGroups)+len(saved.TargetTiers) != 0 || !slices.Equal(saved.AccountIDs, ids) {
+			return Preset{}, ErrSnapshotKeyConflict
+		}
+		return clonePreset(saved), nil
+	}
 	// Registry order is sorted. Compare the enabled subsequence without
 	// cloning account metadata, then keep the lock through preset persistence.
 	matched := 0
@@ -1342,7 +1374,7 @@ func (s *Store) CreateSnapshotPreset(name, description string, expected []string
 	if checked && matched != len(ids) {
 		return Preset{}, ErrSnapshotConflict
 	}
-	return s.savePresetLocked(Preset{Name: name, Description: description, Action: "snapshot", AccountIDs: ids})
+	return s.savePresetLocked(Preset{ID: presetID, Name: name, Description: description, Action: "snapshot", AccountIDs: ids})
 }
 
 func (s *Store) savePresetLocked(p Preset) (Preset, error) {
@@ -1353,9 +1385,7 @@ func (s *Store) savePresetLocked(p Preset) (Preset, error) {
 	if !IsValidAccountID(p.ID) {
 		return Preset{}, fmt.Errorf("invalid preset id")
 	}
-	if p.Name == "" {
-		p.Name = "未命名预设"
-	}
+	p.Name = cmp.Or(p.Name, unnamedPreset)
 	if p.Action == "" {
 		p.Action = "snapshot"
 	}
@@ -1369,7 +1399,6 @@ func (s *Store) savePresetLocked(p Preset) (Preset, error) {
 		p.TargetGroups = []string{}
 	}
 	prevPreset, hadPrev := s.presets[p.ID]
-	prevOrder := slices.Clone(s.presetOrder)
 	if hadPrev && p.CreatedAt == "" {
 		p.CreatedAt = prevPreset.CreatedAt
 	}
@@ -1379,18 +1408,19 @@ func (s *Store) savePresetLocked(p Preset) (Preset, error) {
 	p.UpdatedAt = now
 	cp := clonePreset(&p)
 	s.presets[p.ID] = &cp
-	if !hadPrev {
-		s.presetOrder = append(s.presetOrder, p.ID)
-		sort.Strings(s.presetOrder)
-	}
 	if err := s.savePresetsLocked(); err != nil {
 		if hadPrev {
 			s.presets[p.ID] = prevPreset
 		} else {
 			delete(s.presets, p.ID)
 		}
-		s.presetOrder = prevOrder
 		return Preset{}, err
+	}
+	// Only the map is persisted. Update the sorted index after commit so
+	// we don't copy the entire slice for rollback or sort it on each save.
+	if !hadPrev {
+		i, _ := slices.BinarySearch(s.presetOrder, p.ID)
+		s.presetOrder = slices.Insert(s.presetOrder, i, p.ID)
 	}
 	return clonePreset(&cp), nil
 }
@@ -1412,18 +1442,13 @@ func (s *Store) DeletePreset(id string) error {
 	if existing.IsSystem {
 		return fmt.Errorf("系统预设不能删除")
 	}
-	prevOrder := slices.Clone(s.presetOrder)
 	delete(s.presets, id)
-	for i, x := range s.presetOrder {
-		if x == id {
-			s.presetOrder = append(s.presetOrder[:i], s.presetOrder[i+1:]...)
-			break
-		}
-	}
 	if err := s.savePresetsLocked(); err != nil {
 		s.presets[id] = existing
-		s.presetOrder = prevOrder
 		return err
+	}
+	if i, found := slices.BinarySearch(s.presetOrder, id); found {
+		s.presetOrder = slices.Delete(s.presetOrder, i, i+1)
 	}
 	return nil
 }

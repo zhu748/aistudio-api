@@ -386,7 +386,7 @@ export const useAccountsStore = defineStore('accounts', () => {
       } catch (err) {
         if (session === getTokenGeneration() && err instanceof ApiError) {
           if (err.status === 404 || err.status === 405) {
-            throw Object.assign(new Error('当前服务不支持核对启用名单，请升级服务后再保存。'), { cause: err })
+            throw Object.assign(new Error('当前服务不支持快照重试去重，请升级服务后再保存。'), { cause: err })
           }
           if (err.code === 'snapshot_conflict') {
             // Supersede any poll started before the conflict. Only a successful
@@ -394,6 +394,9 @@ export const useAccountsStore = defineStore('accounts', () => {
             listReady.value = false
             await fetchAll()
           }
+        }
+        if (!(err instanceof ApiError) || err.status === 0 || err.status >= 500) {
+          throw Object.assign(new Error('未能确认快照保存结果。请在本窗口原样重试；修改内容或重新打开将新建方案。'), { cause: err })
         }
         throw err
       }

@@ -16,6 +16,8 @@ import (
 const (
 	snapshotPath  = "/api/accounts/presets/snapshot"
 	snapshotCheck = snapshotPath + "/checked"
+	snapshotOnce  = snapshotPath + "/once"
+	snapshotKey   = "0123456789abcdef0123456789abcdef"
 	snapshotAdmin = "snapshot-fixture"
 )
 
@@ -117,8 +119,8 @@ func TestCheckedSnapshotRequestContractAndLegacyCompatibility(t *testing.T) {
 }
 
 func TestCheckedSnapshotRemainsAdminOnlyAndUpdateGuarded(t *testing.T) {
-	const valid = `{"name":"test","expected_account_ids":[]}`
-	for _, path := range []string{snapshotCheck, "/accounts/presets/snapshot/checked"} {
+	const valid = `{"name":"test","expected_account_ids":[],"request_id":"` + snapshotKey + `"}`
+	for _, path := range []string{snapshotCheck, "/accounts/presets/snapshot/checked", snapshotOnce, "/accounts/presets/snapshot/once"} {
 		t.Run(path, func(t *testing.T) {
 			srv, _ := newTestServer(t, "")
 			h := srv.Handler()
@@ -138,6 +140,156 @@ func TestCheckedSnapshotRemainsAdminOnlyAndUpdateGuarded(t *testing.T) {
 				t.Fatal("a denied request changed data")
 			}
 		})
+	}
+}
+
+func TestSnapshotOnceRequiresBothKeyAndConditionWithoutChangingOlderRoutes(t *testing.T) {
+	srv, _ := newTestServer(t, snapshotAdmin)
+	h := srv.Handler()
+	post := func(body string) *httptest.ResponseRecorder {
+		return snapshotRequest(h, http.MethodPost, snapshotOnce, snapshotAdmin, body)
+	}
+	const valid = `{"request_id":"` + snapshotKey + `","name":"backup","expected_account_ids":[]}`
+	for _, body := range []string{
+		`{"name":"missing key","expected_account_ids":[]}`,
+		`{"name":"missing list","request_id":"` + snapshotKey + `"}`,
+		strings.Replace(valid, "[]", "null", 1),
+		strings.Replace(valid, "[]", `["a","a"]`, 1),
+		strings.Replace(valid, snapshotKey, "", 1),
+		strings.Replace(valid, snapshotKey, snapshotKey[:31], 1),
+		strings.Replace(valid, snapshotKey, snapshotKey+"a", 1),
+		strings.Replace(valid, snapshotKey, strings.ToUpper(snapshotKey), 1),
+		strings.Replace(valid, snapshotKey, "z"+snapshotKey[1:], 1),
+	} {
+		checkSnapshotStatus(t, post(body), http.StatusBadRequest)
+	}
+	checkSnapshotStatus(t, post(valid+strings.Repeat(" ", (1<<20)-len(valid)+1)), http.StatusRequestEntityTooLarge)
+	checkSnapshotConflict(t, post(strings.Replace(valid, "[]", `["absent"]`, 1)))
+	if len(srv.Store.Presets()) != 0 {
+		t.Fatal("unexpected write")
+	}
+	once := readSavedSnapshot(t, post(valid))
+	if once.ID != "preset_"+snapshotKey {
+		t.Fatalf("wrong operation ID: %q", once.ID)
+	}
+	for _, path := range []string{snapshotCheck, snapshotPath} {
+		for _, body := range []string{valid, strings.Replace(valid, `"`+snapshotKey+`"`, `{}`, 1)} {
+			legacy := readSavedSnapshot(t, snapshotRequest(h, http.MethodPost, path, snapshotAdmin, body))
+			if legacy.ID == once.ID {
+				t.Fatalf("legacy endpoint honored request_id: %q", path)
+			}
+		}
+	}
+	if len(srv.Store.Presets()) != 5 {
+		t.Fatal("distinct creates were coalesced")
+	}
+}
+
+func TestSnapshotOnceReturnsOriginalReceiptAfterRestartAndMembershipChange(t *testing.T) {
+	srv, _ := newTestServer(t, snapshotAdmin)
+	testSnapshotAccounts(t, srv.Store, accounts.Meta{ID: "a", Enabled: true}, accounts.Meta{ID: "b", Enabled: true})
+	h := srv.Handler()
+	post := func(body string) *httptest.ResponseRecorder {
+		return snapshotRequest(h, http.MethodPost, snapshotOnce, snapshotAdmin, body)
+	}
+	const body = `{"request_id":"` + snapshotKey + `","name":" backup ","description":" note ","expected_account_ids":["b","a"],"id":"other","is_system":true}`
+	first := post(body)
+	saved := readSavedSnapshot(t, first, "a", "b")
+	if saved.ID != "preset_"+snapshotKey || saved.Name != "backup" || saved.Description != "note" {
+		t.Fatalf("wrong receipt: %+v", saved)
+	}
+	checkSnapshotStatus(t, snapshotRequest(h, http.MethodPost, "/api/accounts/b/toggle", snapshotAdmin, `{"enabled":false}`), 200)
+	reopened, err := accounts.NewStore(srv.Store.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Store = reopened
+	file := filepath.Join(reopened.Dir(), "presets.json")
+	f, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := post(strings.Replace(body, `"b","a"`, `"a","b"`, 1))
+	checkSnapshotStatus(t, retry, 200)
+	if first.Body.String() != retry.Body.String() {
+		t.Fatalf("receipt changed: %s", retry.Body)
+	}
+	for _, changed := range []string{
+		strings.Replace(body, "backup", "new", 1),
+		strings.Replace(body, "note", "other", 1),
+		strings.Replace(body, `"b","a"`, `"a"`, 1),
+	} {
+		w := post(changed)
+		checkSnapshotStatus(t, w, 409)
+		if !strings.Contains(w.Body.String(), `"snapshot_request_conflict"`) {
+			t.Fatalf("wrong conflict: %s", w.Body)
+		}
+	}
+	fresh := strings.Replace(body, snapshotKey, strings.Repeat("a", 32), 1)
+	checkSnapshotConflict(t, post(fresh))
+	after, err := os.Stat(file)
+	if err != nil || !os.SameFile(before, after) || len(reopened.Presets()) != 1 {
+		t.Fatalf("a retry or conflict rewrote the file: %v", err)
+	}
+	second := readSavedSnapshot(t, post(strings.Replace(fresh, `"b","a"`, `"a"`, 1)), "a")
+	if second.ID == saved.ID || len(reopened.Presets()) != 2 {
+		t.Fatal("a second explicit save should create a separate preset")
+	}
+}
+
+func TestSnapshotOnceConcurrentFirstWriterWins(t *testing.T) {
+	srv, _ := newTestServer(t, snapshotAdmin)
+	testSnapshotAccounts(t, srv.Store, accounts.Meta{ID: "a", Enabled: true})
+	h := srv.Handler()
+	type response struct {
+		name string
+		w    *httptest.ResponseRecorder
+	}
+	start := make(chan struct{})
+	results := make(chan response, 16)
+	for i := range cap(results) {
+		go func() {
+			name := []string{"day", "night"}[i%2]
+			body := `{"request_id":"` + snapshotKey + `","name":"` + name + `","expected_account_ids":["a"]}`
+			<-start
+			results <- response{name, snapshotRequest(h, http.MethodPost, snapshotOnce, snapshotAdmin, body)}
+		}()
+	}
+	close(start)
+	statuses := map[string][]int{}
+	for range cap(results) {
+		r := <-results
+		statuses[r.name] = append(statuses[r.name], r.w.Code)
+		if r.w.Code == 200 {
+			p := readSavedSnapshot(t, r.w, "a")
+			if p.ID != "preset_"+snapshotKey || p.Name != r.name {
+				t.Fatalf("inconsistent receipt: %+v", p)
+			}
+		}
+	}
+	restored, err := accounts.NewStore(srv.Store.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := restored.Presets()
+	if len(got) != 1 || got[0].ID != "preset_"+snapshotKey || len(statuses[got[0].Name]) != 8 {
+		t.Fatalf("wrong winning preset: %+v", got)
+	}
+	for name, codes := range statuses {
+		want := 409
+		if name == got[0].Name {
+			want = 200
+		}
+		for _, code := range codes {
+			if code != want {
+				t.Fatalf("%s: expected all %d, got %v", name, want, codes)
+			}
+		}
 	}
 }
 

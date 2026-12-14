@@ -122,8 +122,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeJSON(w, 200, presetResponse(saved))
-	case path == "/presets/snapshot" || path == "/presets/snapshot/checked":
-		s.createAccountSnapshot(w, r, path == "/presets/snapshot/checked")
+	case path == "/presets/snapshot" || path == "/presets/snapshot/checked" || path == "/presets/snapshot/once":
+		s.createAccountSnapshot(w, r, path)
 	case strings.HasPrefix(path, "/presets/") && strings.HasSuffix(path, "/apply"):
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -193,7 +193,9 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, checked bool) {
+func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, path string) {
+	checked := path != "/presets/snapshot"
+	once := path == "/presets/snapshot/once"
 	if r.Method != http.MethodPost {
 		if checked {
 			w.Header().Set("Allow", http.MethodPost)
@@ -205,19 +207,23 @@ func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, c
 		Name        *string `json:"name"`
 		Description string  `json:"description"`
 	}
-	var body input
-	var expected []string
+	type checkedInput struct {
+		input
+		ExpectedIDs []string `json:"expected_account_ids"`
+	}
+	var body struct {
+		checkedInput
+		RequestID string `json:"request_id"`
+	}
 	var err error
-	if checked {
-		var req struct {
-			input
-			ExpectedIDs []string `json:"expected_account_ids"`
-		}
-		err = decodeBody(r, &req)
-		body, expected = req.input, req.ExpectedIDs
-	} else {
-		// Keep the old route unconditional, even if a caller adds fields.
+	// Each older route continues to ignore newer fields, even if malformed.
+	switch {
+	case once:
 		err = decodeBody(r, &body)
+	case checked:
+		err = decodeBody(r, &body.checkedInput)
+	default:
+		err = decodeBody(r, &body.input)
 	}
 	if checked && errors.Is(err, ErrBodyTooLarge) {
 		s.writeJSON(w, 413, map[string]any{"detail": "账号快照请求超过 1 MiB"})
@@ -227,7 +233,7 @@ func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, c
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
-	if checked && expected == nil {
+	if checked && body.ExpectedIDs == nil {
 		s.writeJSON(w, 400, map[string]any{"detail": "expected_account_ids must be an array"})
 		return
 	}
@@ -235,13 +241,21 @@ func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, c
 	if name == "" {
 		name = "自定义快照方案"
 	}
-	saved, err := s.Store.CreateSnapshotPreset(name, strings.TrimSpace(body.Description), expected)
+	var saved accounts.Preset
+	description := strings.TrimSpace(body.Description)
+	if once {
+		saved, err = s.Store.CreateSnapshotPresetOnce(name, description, body.ExpectedIDs, body.RequestID)
+	} else {
+		saved, err = s.Store.CreateSnapshotPreset(name, description, body.ExpectedIDs)
+	}
 	switch {
 	case err == nil:
 		s.writeJSON(w, 200, presetResponse(saved))
 	case errors.Is(err, accounts.ErrSnapshotConflict):
 		s.writeJSON(w, 409, map[string]any{"code": "snapshot_conflict", "detail": err.Error()})
-	case errors.Is(err, accounts.ErrSnapshotInvalidIDs):
+	case errors.Is(err, accounts.ErrSnapshotKeyConflict):
+		s.writeJSON(w, 409, map[string]any{"code": "snapshot_request_conflict", "detail": err.Error()})
+	case errors.Is(err, accounts.ErrSnapshotInvalidIDs), errors.Is(err, accounts.ErrSnapshotInvalidKey):
 		s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
 	default:
 		s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
