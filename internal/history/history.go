@@ -360,38 +360,45 @@ func decodeDocument(payload []byte, dst any) bool {
 
 // Keep unknown legacy fields (including exact JSON numbers) when protecting
 // archived headers. Rows with no captured headers retain their original bytes.
-func (buf *exportRow) protect() bool {
-	var meta struct {
-		ClientHeaders json.RawMessage `json:"client_headers"`
+func (row *exportRow) protect(buf *bytes.Buffer) []byte {
+	raw := row.Bytes()
+	// The literal is only a hint to decode the full object directly.
+	// Always decode even if absent: old keys may be escaped or mixed case.
+	if !bytes.Contains(raw, []byte(`"client_headers":`)) {
+		var meta struct {
+			ClientHeaders json.RawMessage `json:"client_headers"`
+		}
+		if !decodeDocument(raw, &meta) {
+			return nil
+		}
+		if meta.ClientHeaders == nil {
+			return raw
+		}
 	}
-	if !decodeDocument(buf.Bytes(), &meta) {
-		return false
+	fields := exportFields(raw)
+	if fields == nil {
+		return nil
 	}
-	if meta.ClientHeaders == nil {
-		return true
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(buf.Bytes(), &fields); err != nil {
-		return false
-	}
+	found := false
 	for key, value := range fields {
 		if strings.EqualFold(key, "client_headers") {
 			var headers [][2]string
 			if err := json.Unmarshal(value, &headers); err != nil {
-				return false
+				return nil
 			}
 			safe, _ := safeHeaders(headers)
 			fields[key], _ = json.Marshal(safe)
+			found = true
 		}
 	}
-	// RawMessage owns a copy of each field. Reuse the input space for
-	// the protected record, omitting the encoder's trailing newline.
+	if !found {
+		return raw
+	}
 	buf.Reset()
 	if err := json.NewEncoder(buf).Encode(fields); err != nil {
-		return false
+		return nil
 	}
-	buf.Truncate(buf.Len() - 1)
-	return true
+	return buf.Bytes()[:buf.Len()-1]
 }
 
 func (s *Store) payload(r Record) string {
@@ -657,14 +664,21 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		defer rows.Close()
 		tailSize := len(exportSuffix(itemsOnly, result)) // false occupies the most bytes
 		record := exportRow{limit: maxBytes}
-		for rows.Next() {
+		// The field slices can point into record; encode into separate,
+		// reusable storage without holding the SQLite row during redaction.
+		var protected bytes.Buffer
+		for ctx.Err() == nil && rows.Next() {
 			if err := rows.Scan(&record); err != nil {
 				return result, err
 			}
 			if record.stop {
 				break
 			}
-			if !record.protect() {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			payload := record.protect(&protected)
+			if payload == nil {
 				continue
 			}
 			remaining := maxBytes - used - tailSize
@@ -675,7 +689,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 				// A partial prefix ends in true, one byte shorter than false.
 				remaining++
 			}
-			if record.Len() > remaining {
+			if len(payload) > remaining || ctx.Err() != nil {
 				break
 			}
 			if result.Count > 0 {
@@ -683,8 +697,11 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 					return result, err
 				}
 				used++
+				if err := ctx.Err(); err != nil {
+					return result, err
+				}
 			}
-			n, err := dst.Write(record.Bytes())
+			n, err := dst.Write(payload)
 			if err != nil {
 				return result, err
 			}
@@ -695,6 +712,9 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 			return result, err
 		}
 		result.Truncated = result.Count < result.Total
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	suffix := exportSuffix(itemsOnly, result)
 	if len(suffix) > maxBytes-used {

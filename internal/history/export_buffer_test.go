@@ -2,6 +2,8 @@ package history
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -236,4 +238,65 @@ func BenchmarkFilteredCaptures(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestExportProtectsDecodedHeaderNamesAndKeepsRawValues(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			now := time.Now().Unix()
+			// A nested field or string value isn't a captured header.
+			const plain = "  " + `{ "x": {"client_headers":[]}, "s":"client_headers", "x": 22 }` + " "
+			const large = `{"client_headers":[["Authorization","hidden"]],"z":9007199254740993,"b":1.230e-12,"nested": [ {"id":2, "id":3}, null, true ],"a":"`
+			const aliases = `{"Cli\u0065nt_Headers":[["X-Client-Token","hidden"]],"client_headerſ":[["Authorization","hidden"]],"z":0,"\u007a":1}`
+			const repeated = `{"client_headers":[["Authorization","hidden"]],"client_he\u0061ders":[["X-Page-Token","cursor"]],"CLIENT_HEADERS":null}`
+			body := strings.Repeat("abc中文🙂", 4096)
+			rows := []string{
+				plain, large + body + `"}`,
+				`{"client_headers":[]} true`, `[{"client_headers":[]}]`,
+				`{"client_headers":[],"client_he\u0061ders":false}`,
+				`{"client_headers":[],}`, `{"client_headers":[]`, aliases, repeated,
+			}
+			for i, raw := range rows {
+				if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, 'm', '', '', 'success', 200, ?)", strconv.Itoa(i), now-int64(i), raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := "[" + plain +
+				`,{"a":"` + body + `","b":1.230e-12,"client_headers":[["Authorization","[REDACTED]"]],"nested":[{"id":2,"id":3},null,true],"z":9007199254740993}` +
+				`,{"Client_Headers":[["X-Client-Token","[REDACTED]"]],"client_headerſ":[["Authorization","[REDACTED]"]],"z":1}` +
+				`,{"CLIENT_HEADERS":null,"client_headers":[["X-Page-Token","cursor"]]}` + "]\n"
+			var got bytes.Buffer
+			result, err := s.Export(t.Context(), &got, QueryFilters{Model: "m"}, true, len(want))
+			if err != nil || result.Total != len(rows) || result.Count != 4 || !result.Truncated || got.String() != want {
+				t.Fatalf("result=%+v, bytes=%d (want %d), hidden=%v, err=%v", result, got.Len(), len(want), strings.Contains(got.String(), "hidden"), err)
+			}
+		})
+	}
+}
+
+func TestExportStopsBeforeCancelledBody(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	now := float64(time.Now().Unix())
+	s.Finish(Record{RequestID: "first", StartedAt: now, Result: "success"})
+	s.Finish(Record{RequestID: "second", StartedAt: now - 1, Result: "success", ClientBody: strings.Repeat("x", 64<<10), ClientHeaders: [][2]string{{"Authorization", "hidden"}}})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var after int
+	dst := exportWriter(func(b []byte) (int, error) {
+		if ctx.Err() != nil {
+			after += len(b)
+		}
+		if bytes.Equal(b, []byte(",")) {
+			cancel()
+		}
+		return len(b), nil
+	})
+	result, err := s.Export(ctx, dst, QueryFilters{}, true, 1<<20)
+	if !errors.Is(err, context.Canceled) || after != 0 || result.Count != 1 {
+		t.Fatalf("result=%+v, wrote %d bytes after cancellation, err=%v", result, after, err)
+	}
+	if res, err := s.Export(t.Context(), io.Discard, QueryFilters{}, true, 1<<20); err != nil || res.Count != 2 || res.Truncated {
+		t.Fatalf("export after cancellation=%+v: %v", res, err)
+	}
 }
