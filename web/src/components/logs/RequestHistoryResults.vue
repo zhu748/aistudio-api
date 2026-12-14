@@ -21,9 +21,11 @@ const rowPrefix = `${useId()}-request-`
 defineExpose({
   focusRow(id: string) {
     const button = document.getElementById(rowPrefix + id)
-    if (!button) return
+    if (!button) return false
     button.focus({ preventScroll: true })
+    if (document.activeElement !== button) return false
     button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    return true
   },
 })
 function changeLayout() {

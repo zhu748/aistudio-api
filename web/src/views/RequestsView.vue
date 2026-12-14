@@ -23,6 +23,9 @@ import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLoc
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { emptyFilters, useRequestReturn } from '@/composables/requestReturn.ts'
+import { historyEntry } from '@/composables/historyEntry.ts'
+import { topModal } from '@/composables/modalScroll.ts'
+import { restoreScroll } from '@/composables/scrollReturn.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
@@ -119,6 +122,7 @@ const selectedTab = computed({
   },
 })
 const historyReads = useReadOwner()
+let historyReadVersion = 0
 const optionReads = useReadOwner()
 const activeReads = useReadOwner()
 let pendingActive: { result: Promise<boolean>; finished: Set<string> } | undefined
@@ -201,6 +205,7 @@ watch(loading, busy => {
 async function readHistory(feedback?: AbortSignal) {
   const signal = historyReads.begin()
   if (!signal) return false
+  historyReadVersion++
   const session = getTokenGeneration()
   const generation = systemStore.historyGeneration
   const isLatest = () => historyReads.owns(signal) && getTokenGeneration() === session && systemStore.historyGeneration === generation
@@ -298,9 +303,20 @@ async function submit(query: Record<string, string>) {
   if (submitted.value.scope === scope && rawPage.value === page) await load()
 }
 const historyResults = ref<InstanceType<typeof RequestHistoryResults>>()
+const formEntry = ref<number>()
+// Only an in-view click has a DOM opener. A traversal can reuse a still-
+// focused button from another entry, even a different row in the same list.
+const openedHere = ref<number>()
+const detailFocusOwner = computed(() => selectedId.value ? openedHere.value : formEntry.value)
 let historyOpener = ''
+let restoredOpener = ''
+function showingPage(requested = submitted.value) {
+  const list = displayed.value
+  return list?.scope === requested.scope && list.page === requested.page
+}
 function showDetail(row: Pick<RequestHistoryRow, 'request_id'>, fromRow = false) {
-  historyOpener = fromRow ? row.request_id : ''
+  openedHere.value = formEntry.value
+  historyOpener = fromRow && showingPage() ? row.request_id : ''
   const query = { ...route.query }
   query.request_id = row.request_id
   delete query.tab
@@ -349,6 +365,7 @@ async function clear() {
 watch(() => systemStore.historyGeneration, () => {
   // A call listed by the outstanding active GET may have finished
   // before the DELETE. Only a fresh read can tell which ones survived.
+  historyOpener = restoredOpener = ''
   activeReads.cancel()
   pendingActive = undefined
   // Don't fall back to deleted data if the next GET fails.
@@ -397,12 +414,31 @@ const enterRequest = useRequestReturn(() => ({
   // A partially filled native date can have an empty Vue value.
   needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
 }), () => systemStore.historyGeneration)
-const formEntry = ref<number>()
-let restoredOpener = ''
-watch(selectedId, (id, previous) => {
-  if (!restoredOpener || id === restoredOpener) return
-  if (!id && previous === restoredOpener) historyResults.value?.focusRow(previous)
+const viewSession = getTokenGeneration()
+watch(() => route.query, (_, previous, cleanup) => {
+  if (!restoredOpener || selectedId.value === restoredOpener) return
+  const id = restoredOpener
   restoredOpener = ''
+  const entry = historyEntry(route.fullPath)
+  if (!entry || entry.position !== formEntry.value || selectedId.value || previous.request_id !== id ||
+    viewSession !== getTokenGeneration() || topModal()) return
+  // The leaving dialog can still hold focus during its exit transition.
+  const active = document.activeElement
+  if (active !== document.body && !active?.closest('[role="dialog"]')) return
+  if (showingPage() && historyResults.value?.focusRow(id)) return
+
+  // Give keyboard users a stable destination while the original read finishes.
+  // Never let a retry, a later poll or a change of focus claim this handoff.
+  historySection.value?.focus({ preventScroll: true })
+  if (!loading.value) return
+  const read = historyReadVersion
+  const ready = () => loading.value ? undefined : read === historyReadVersion && showingPage()
+  cleanup(restoreScroll({
+    ...entry,
+    focusRow() {
+      if (!topModal() && historySection.value?.matches(':focus')) historyResults.value?.focusRow(id)
+    },
+  }, [ready], () => systemStore.historyGeneration))
 }, { flush: 'post' })
 watch(
   // Query identity also changes on a traversal to exactly the same URL.
@@ -413,17 +449,18 @@ watch(
     // requests or options, or follow a detail dialog with a delayed scroll.
     const requested = submitted.value
     const entry = enterRequest?.(() => {
-      const list = displayed.value
-      if (list?.scope === requested.scope && list.page === requested.page) return true
+      if (showingPage(requested)) return true
       return loading.value && !selectedId.value ? undefined : false
     })
+    if (entry || scope !== previousScope || page !== previousPage) {
+      openedHere.value = undefined
+      historyOpener = restoredOpener = ''
+    }
     if (entry) {
       turningFrom = undefined
       // Replace only the form (including any half-typed native dates).
       // Do not remount the results or refetch an unchanged query.
       formEntry.value = entry.position
-      restoredOpener = ''
-      historyOpener = ''
       reviewedScope = undefined
       needsReview.value = entry.controls === null
       autoRefresh.value = !needsReview.value
@@ -437,7 +474,7 @@ watch(
       autoRefresh.value = returned.autoRefresh
       advanced.value = returned.advanced
       needsReview.value = returned.needsReview
-      if (returned.opener && returned.opener === selectedId.value) {
+      if (returned.generation === systemStore.historyGeneration && returned.opener && returned.opener === selectedId.value) {
         restoredOpener = historyOpener = selectedId.value
       }
     } else if (entry || scope !== previousScope) {
@@ -848,7 +885,7 @@ usePageRefresh(refresh)
     <RequestDetail
       v-model:tab="selectedTab"
       :request-id="selectedId"
-      :focus-owner="formEntry"
+      :focus-owner="detailFocusOwner"
       :key-names="options?.key_names"
       @close="closeDetail"
     />

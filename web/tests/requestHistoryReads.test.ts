@@ -893,6 +893,7 @@ test('Back restores ten edited controls but lists, active rows and downloads sti
     const focusRow = mock()
     back.state.historyResults.value = { focusRow }
     back.state.closeDetail()
+    visit.history.state.current = stringifyQuery(query)
     await nextTick()
     expect(focusRow.mock.calls).toEqual([['req_a']])
   }))
@@ -1044,6 +1045,7 @@ test.each(['detail', 'identical URL', 'different scope'])('direct Back swaps con
     expect(visit.calls).toHaveLength(0)
     expect([ui.options.length, ui.active.length]).toEqual([1, 1])
     ui.state.closeDetail()
+    visit.history.state.current = stringifyQuery(firstQuery)
     await nextTick()
     expect(focusRow.mock.calls).toEqual([['req_a']])
   }))
@@ -1341,4 +1343,166 @@ test('a pending page turn must not save the previous page offset for its destina
     back.history[0].reply(page(2, 80))
     await flush()
     expect(visit.stops).toEqual([])
+  }))
+
+async function coldDetail(visit: ReturnType<typeof returnFixture>, list: LocationQuery = { model: 'alpha' }) {
+  const first = await visit.enter(list)
+  const detail = { ...list, request_id: 'req_a' }
+  first.state.filters.value.search = 'draft'
+  first.state.showDetail({ request_id: 'req_a' }, true)
+  visit.history.state.current = stringifyQuery(detail)
+  await nextTick()
+  visit.leave()
+  const back = visit.back(detail)
+  const focus = mock()
+  const anchor = mock()
+  back.state.historySection.value = { focus: anchor, matches: () => anchor.mock.calls.length === 1 }
+  // Like the real component, a button is focusable only after its row appears.
+  back.state.historyResults.value = {
+    focusRow(id: string) {
+      if (!back.state.rows.value.some((row: RequestSummary) => row.request_id === id)) return false
+      focus(id)
+      return true
+    },
+  }
+  await nextTick()
+  const close = async () => {
+    back.state.closeDetail()
+    visit.history.state.current = stringifyQuery(list)
+    await nextTick()
+  }
+  return { ...back, focus, anchor, close, list }
+}
+
+test.each(['first', 'second', 'tab', 'closing panel', 'stale scope', 'stale page'])('return focus once after the cold list renders: %s', kind =>
+  withReturn(async visit => {
+    const number = kind === 'second' ? 2 : 1
+    const ui = await coldDetail(visit, { model: 'alpha', page: String(number) })
+    if (kind === 'tab') {
+      ui.state.selectedTab.value = 'timeline'
+      visit.history.state.current = stringifyQuery({ ...ui.list, request_id: 'req_a', tab: 'timeline' })
+      await nextTick()
+    }
+    if (kind === 'stale scope' || kind === 'stale page') {
+      ui.state.displayed.value = {
+        ...page(kind === 'stale page' ? 2 : 1, 70), items: [current],
+        scope: kind === 'stale page' ? ui.state.submitted.value.scope : '{}',
+      }
+    }
+    if (kind === 'closing panel') Object.assign(document, { activeElement: { closest: () => ({}) } })
+    await ui.close()
+    expect(ui.anchor.mock.calls).toEqual([[{ preventScroll: true }]])
+    expect(ui.focus).not.toHaveBeenCalled()
+    expect(ui.historyParams).toHaveLength(1)
+    expect(ui.historyParams[0].get('model')).toBe('alpha')
+    expect(ui.historyParams[0].has('search')).toBe(false)
+    const result = { ...page(number, 70), items: [current] }
+    ui.history[0].reply(result)
+    await flush()
+    expect(ui.focus.mock.calls).toEqual([['req_a']])
+    expect(ui.state.filters.value.search).toBe('draft')
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    ui.options[0].reply(opts)
+    ui.active[0].reply(empty)
+    void ui.state.load()
+    ui.history[1].reply(result)
+    await flush()
+    expect(ui.focus).toHaveBeenCalledTimes(1)
+    expect(visit.stops).toEqual([])
+  }))
+
+test.each(['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 'scroll', 'focusin', 'focused', 'blur', 'lost focus',
+  'clear', 'earlier clear', 'session', 'failure', 'retry', 'entry', 'path', 'same URL', 'other model', 'other page',
+  'new detail', 'unmounted'])('a returned dialog cannot claim focus after %s', reason =>
+  withReturn(async visit => {
+    const ui = await coldDetail(visit)
+    const result = { ...page(1, 70), items: [current] }
+    if (reason === 'focused') Object.assign(document, { activeElement: { closest: () => null } })
+    if (reason === 'earlier clear') visit.system.historyGeneration++
+    await ui.close()
+    if (reason === 'session') setToken('')
+    if (reason === 'clear') visit.system.historyGeneration++
+    if (reason === 'lost focus') ui.state.historySection.value.matches = () => false
+    if (reason === 'entry') visit.history.state.position++
+    if (reason === 'path') visit.history.state.current = 'changed'
+    if (reason === 'unmounted') visit.leave()
+    if (reason === 'failure') {
+      ui.history[0].fail(new Error('offline'))
+      await flush()
+      void ui.state.load()
+    }
+    if (reason === 'retry') void ui.state.load()
+    if (['same URL', 'other model', 'other page', 'new detail'].includes(reason)) {
+      const query = { ...ui.list }
+      if (reason === 'same URL') visit.history.state.position++
+      if (reason === 'other model') query.model = 'beta'
+      if (reason === 'other page') query.page = '2'
+      if (reason === 'new detail') query.request_id = 'other'
+      visit.history.state.current = stringifyQuery(query)
+      await ui.navigate(query, true)
+    }
+    if (reason === 'scroll') visit.browser.scrollY = 8
+    if (['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 'scroll', 'focusin', 'blur'].includes(reason))
+      visit.browser.dispatchEvent(new Event(reason))
+    visit.browser.scrollY = 0
+    await nextTick()
+    ui.history.at(-1)?.reply({ ...result, page: reason === 'other page' ? 2 : 1 })
+    await flush()
+    expect(ui.focus).not.toHaveBeenCalled()
+  }))
+
+test('only locally opened details have a DOM opener owned by this entry', () =>
+  withReturn(async visit => {
+    const ui = await visit.enter()
+    const detail = { request_id: 'req_a' }
+    for (const row of [false, true]) {
+      ui.state.showDetail(detail, row)
+      visit.history.state.current = stringifyQuery(detail)
+      await nextTick()
+      expect(ui.state.detailFocusOwner.value).toBe(1)
+      if (!row) {
+        ui.state.closeDetail()
+        visit.history.state.current = ''
+        await nextTick()
+        expect(ui.state.detailFocusOwner.value).toBe(1)
+      }
+    }
+    visit.leave()
+    const later = await visit.enter({}, 3, '')
+    visit.history.state = { position: 1, current: stringifyQuery(detail), forward: '/accounts' }
+    await later.navigate(detail, true)
+    expect(later.state.detailFocusOwner.value).toBeUndefined()
+    later.state.closeDetail()
+    visit.history.state.current = ''
+    await nextTick()
+    expect(later.state.detailFocusOwner.value).toBe(1)
+  }))
+
+test.each(['removed', 'new generation', 'stale opener'])('no focus handoff for a %s request', reason =>
+  withReturn(async visit => {
+    const ui = await visit.enter()
+    const detail = { request_id: 'req_a' }
+    if (reason === 'stale opener') ui.state.displayed.value = { ...page(1, 70), scope: 'other', items: [current] }
+    ui.state.showDetail(detail, true)
+    visit.history.state.current = stringifyQuery(detail)
+    await nextTick()
+    visit.leave()
+    if (reason === 'new generation') visit.system.historyGeneration++
+    const back = visit.back(detail)
+    const anchor = mock(), focus = mock()
+    back.state.historySection.value = { focus: anchor, matches: () => true }
+    back.state.historyResults.value = { focusRow: focus }
+    back.history[0].reply({ ...page(1, 1), items: reason === 'removed' ? [] : [current] })
+    await flush()
+    back.state.closeDetail()
+    visit.history.state.current = ''
+    await nextTick()
+    expect(anchor).toHaveBeenCalledTimes(reason === 'removed' ? 1 : 0)
+    if (reason !== 'removed') expect(focus).not.toHaveBeenCalled()
+    focus.mockClear()
+    void back.state.load()
+    back.history[1].reply({ ...page(1, 70), items: [current] })
+    await flush()
+    expect(focus).not.toHaveBeenCalled()
   }))

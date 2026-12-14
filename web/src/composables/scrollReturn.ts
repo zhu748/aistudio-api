@@ -6,13 +6,14 @@ import { historyEntry, type HistoryEntry } from './historyEntry.ts'
 export type Ready = () => boolean | undefined
 export type ScrollTarget = HistoryEntry & { top?: number }
 
-// Only for entries with a positive offset. The owner saves a still-pending
-// target on rapid navigation, then cancels on departure. Never poll or cache rows.
-export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?: WatchSource) {
+// A closed, restored detail reveals its opener instead of replaying a pixel
+// offset. Only a pending offset can be saved on quick Forward, never a row.
+type RowTarget = HistoryEntry & { focusRow: () => void }
+export function restoreScroll(target: ScrollTarget | RowTarget, checks: Ready[], invalidate?: WatchSource) {
   const session = getTokenGeneration()
   const cancel = () => {
-    if (!target.top) return
-    target.top = undefined
+    if (input.signal.aborted) return
+    if (!('focusRow' in target)) target.top = undefined
     checks.length = 0
     stop()
     stopInvalidation?.()
@@ -28,15 +29,21 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   const stop = watchPostEffect(() => {
     const states = checks.map(check => check())
     if (!states.includes(false) && states.includes(undefined)) return
-    if (states.every(Boolean) && target.top && performance.now() < deadline &&
+    if (states.every(Boolean) && performance.now() < deadline &&
       session === getTokenGeneration() && historyEntry(target.path)?.position === target.position &&
       window.scrollY === 0) {
-      window.scrollTo({ top: target.top })
+      if ('focusRow' in target) target.focusRow()
+      else if (target.top) window.scrollTo({ top: target.top })
     }
     cancel()
   })
 
   // Closing the mobile drawer focuses the menu button without user input.
+  // Only a delayed focus handoff must yield to any new focus owner.
+  if ('focusRow' in target) {
+    window.addEventListener('focusin', cancel, { capture: true, signal: input.signal })
+    window.addEventListener('blur', cancel, { signal: input.signal })
+  }
   for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown', 'click', 'input']) {
     window.addEventListener(event, cancel, { capture: true, passive: true, signal: input.signal })
   }
