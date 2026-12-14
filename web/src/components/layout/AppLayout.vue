@@ -4,6 +4,7 @@ import { directoryFiltersKey, createDirectoryFilters } from '@/components/accoun
 import { trackHistoryBranches } from '@/composables/historyEntry.ts'
 import { createLogReturn, provideLogReturn } from '@/components/logs/logReturn.ts'
 import { createRequestReturn, requestReturnKey } from '@/composables/requestReturn.ts'
+import { proxyOverviewKey } from '@/composables/proxyOverview.ts'
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useRefreshFeedback } from '@/composables/usePageRefresh.ts'
@@ -28,6 +29,7 @@ accountsStore.syncReadSession()
 const toast = useToastStore()
 const systemStore = useSystemStore()
 provide(directoryFiltersKey, createDirectoryFilters())
+provide(proxyOverviewKey, {})
 const logReturn = createLogReturn()
 const requestReturn = createRequestReturn()
 trackHistoryBranches(router, logReturn, requestReturn)

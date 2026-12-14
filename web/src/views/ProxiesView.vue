@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { ArrowUpRight, Cable, Network, RefreshCw, Save, Users } from 'lucide-vue-next'
 import { operationsApi, type ProxyStatus, type ProxyCheck, type ProxyAccount } from '@/api/operations.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -7,14 +7,17 @@ import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
 import SettingsCardHeader from '@/components/settings/SettingsCardHeader.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
+import { getTokenGeneration } from '@/api/client.ts'
+import { proxyOverviewKey } from '@/composables/proxyOverview.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 const toast = useToastStore()
-const status = ref<ProxyStatus>({ global_proxy: '', signer: '', accounts: [] })
+// A successful read replaces the entire response. No defaults imply a known route.
+const status = shallowRef<ProxyStatus>()
 const proxy = ref('')
-const loading = ref(false)
+const loading = ref(true)
 const saving = ref(false)
 const testing = ref('')
 const checks = ref<ProxyCheck[]>([])
@@ -35,7 +38,7 @@ interface ExitGroup {
 
 const exitGroups = computed<ExitGroup[]>(() => {
   const groups = new Map<string, ExitGroup>()
-  for (const account of status.value.accounts) {
+  for (const account of status.value?.accounts ?? []) {
     const key = account.proxy || '__direct__'
     let group = groups.get(key)
     if (!group) {
@@ -59,7 +62,41 @@ const exitGroups = computed<ExitGroup[]>(() => {
   return [...groups.values()]
 })
 
-const totalAccounts = computed(() => status.value.accounts.length)
+const totalAccounts = computed(() => status.value?.accounts.length ?? 0)
+
+const reads = useLatest()
+const slot = inject(proxyOverviewKey, null)
+const session = getTokenGeneration()
+const last = slot?.last
+const age = last ? Date.now() - last.readAt : Infinity
+const previous = last?.session === session && age >= 0 && age < 120_000 ? last : undefined
+if (slot && !previous) slot.last = undefined
+let readAt = 0
+
+// Save only on departure: a late response from a closed view cannot repopulate the slot.
+onBeforeUnmount(() => {
+  reads.invalidate()
+  if (!slot || !status.value || session !== getTokenGeneration()) return
+  slot.last = {
+    session, readAt, configured: !!status.value.global_proxy, bridge: status.value.bridge?.available,
+    accounts: totalAccounts.value, exits: exitGroups.value.length,
+  }
+})
+
+const stale = computed(() => !!(status.value || previous) && (loading.value || !!error.value))
+const unknown = computed(() => loading.value ? '正在读取…' : '暂时无法读取')
+const outlet = computed(() => {
+  if (status.value) return status.value.global_proxy || '直连'
+  if (previous) return previous.configured ? '已配置代理' : '直连'
+  return unknown.value
+})
+const bridge = computed(() => status.value ? status.value.bridge?.available : previous?.bridge)
+const routeSummary = computed(() => {
+  if (!stale.value) return '按有效出口聚合'
+  const accounts = status.value ? totalAccounts.value : previous?.accounts
+  const exits = status.value ? exitGroups.value.length : previous?.exits
+  return `上次读取：${accounts} 个账号，${exits} 个出口`
+})
 
 function sourceLabel(source: string) {
   return source === 'account' ? '账号独立' : source === 'global' ? '继承全局' : '直连'
@@ -69,16 +106,23 @@ function groupSourceLabel(group: ExitGroup) {
   return [...group.sources].map(sourceLabel).join(' + ')
 }
 
-const reads = useLatest()
-
 async function load(): Promise<boolean | typeof refreshSuperseded> {
   const current = reads.begin()
   loading.value = true
+  error.value = ''
   try {
     const next = await operationsApi.proxies()
     if (!current()) return refreshSuperseded
+    // Empty bodies and malformed rows are not evidence of a direct or empty route.
+    if (typeof next?.global_proxy !== 'string' || typeof next.signer !== 'string'
+      || (next.bridge != null && (typeof next.bridge.available !== 'boolean' || !Array.isArray(next.bridge.instances)))
+      || !Array.isArray(next.accounts) || !next.accounts.every(row =>
+        typeof row?.account_id === 'string' && typeof row.name === 'string' && typeof row.enabled === 'boolean'
+        && typeof row.proxy === 'string' && (row.source === 'account' || row.source === 'global' || row.source === 'direct'))) {
+      throw new Error('出口状态数据不完整，请刷新重试。')
+    }
+    readAt = Date.now()
     status.value = next
-    error.value = ''
     return true
   } catch (err) {
     if (!current()) return refreshSuperseded
@@ -174,8 +218,15 @@ usePageRefresh(load)
             <h2 class="text-base font-semibold tracking-tight text-slate-900">
               全局代理
             </h2>
-            <p class="mt-0.5 text-sm text-slate-600">
-              当前出口：<code class="break-all font-mono font-medium text-slate-900">{{ status.global_proxy || '直连' }}</code>
+            <p
+              role="status"
+              class="mt-0.5 text-sm text-slate-600"
+            >
+              {{ stale ? '上次读取' : '当前出口' }}：<code class="break-all font-mono font-medium text-slate-900">{{ outlet }}</code>
+              <span
+                v-if="stale"
+                :class="{ 'text-rose-700': error }"
+              > · {{ loading ? '正在更新…' : '刷新失败' }}</span>
             </p>
           </div>
         </div>
@@ -237,21 +288,27 @@ usePageRefresh(load)
         <dl class="grid min-w-0 flex-1 gap-3 text-xs sm:flex sm:flex-wrap sm:gap-x-6">
           <div class="min-w-0">
             <dt class="font-medium text-slate-500">
-              签名节点
+              签名节点{{ stale && status ? '（上次读取）' : '' }}
             </dt>
             <dd class="mt-1 break-all font-mono text-slate-800">
-              {{ status.signer || '—' }}
+              {{ status ? status.signer || '—' : unknown }}
             </dd>
           </div>
           <div class="min-w-0">
             <dt class="font-medium text-slate-500">
-              TURN/SSTP 桥接器
+              TURN/SSTP 桥接器{{ stale ? '（上次读取）' : '' }}
             </dt>
             <dd
-              v-if="status.bridge?.available"
+              v-if="bridge === undefined"
+              class="mt-1 leading-relaxed text-slate-600"
+            >
+              {{ status || previous ? '未提供状态' : unknown }}
+            </dd>
+            <dd
+              v-else-if="bridge"
               class="mt-1 leading-relaxed text-emerald-800"
             >
-              可用<template v-if="status.bridge.instances.length">
+              可用<template v-if="status?.bridge?.instances.length">
                 （{{ status.bridge.instances.length }} 个运行中）
               </template>
             </dd>
@@ -259,7 +316,7 @@ usePageRefresh(load)
               v-else
               class="mt-1 leading-relaxed text-amber-800"
             >
-              未安装 aistudio-proxy-bridge（使用 turn/sstp 前需构建或改用 Docker 镜像）
+              不可用
             </dd>
           </div>
         </dl>
@@ -277,7 +334,7 @@ usePageRefresh(load)
     <div
       v-if="error"
       role="alert"
-      class="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700"
+      class="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm wrap-anywhere text-rose-700"
     >
       {{ error }}
     </div>
@@ -312,7 +369,7 @@ usePageRefresh(load)
         <SettingsCardHeader
           level="h2"
           title="账号出口路由"
-          description="按有效出口聚合"
+          :description="routeSummary"
           :icon="Users"
         >
           <template #actions>
@@ -415,7 +472,9 @@ usePageRefresh(load)
             aria-hidden="true"
           />
         </span>
-        <p>{{ loading ? '正在读取账号出口…' : error ? '暂时无法读取账号出口。' : '导入账号后，可在这里查看每个账号的有效出口。' }}</p>
+        <p role="status">
+          {{ loading ? '正在读取账号出口…' : error ? '暂时无法读取账号出口。' : '导入账号后，可在这里查看每个账号的有效出口。' }}
+        </p>
       </div>
       <p
         v-if="totalAccounts"

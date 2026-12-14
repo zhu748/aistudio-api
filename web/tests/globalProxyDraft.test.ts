@@ -3,7 +3,9 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { operationsApi } from '../src/api/operations.ts'
+import { getTokenGeneration } from '../src/api/client.ts'
+import { proxyOverviewKey, type ProxyOverviewSlot } from '../src/composables/proxyOverview.ts'
+import { operationsApi, type ProxyStatus } from '../src/api/operations.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 
@@ -25,11 +27,12 @@ const status = { global_proxy: a, signer: '', accounts: [] }
 let unmount: (() => void) | undefined
 afterEach(() => { unmount?.(); mock.restore() })
 
-async function form() {
+async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot) {
   const input = { value: '' }, select = { value: 'auto' }
   class Host {
     constructor(readonly tag: string) {}
     parent: Host | null = null
+    get attached(): boolean { return this.tag === 'root' || !!this.parent?.attached }
     text = ''
     props: Record<string, unknown> = {}
     fire(name: string, value: unknown): unknown {
@@ -44,13 +47,16 @@ async function form() {
     createElement(tag) { const el = new Host(tag); nodes.push(el); return el },
     insert(child, parent) { child.parent = parent }, patchProp(el, key, _, value) { el.props[key] = value },
     parentNode: node => node.parent, nextSibling: () => null,
-    createText: () => new Host(''), createComment: () => new Host(''), remove(node) { node.parent = null },
+    createText(text) { const node = new Host(''); node.text = text; nodes.push(node); return node },
+    createComment: () => new Host(''), remove(node) { node.parent = null },
     setText(node, text) { node.text = text }, setElementText(node, text) { node.text = text },
   })
   const read = spyOn(operationsApi, 'proxies').mockResolvedValue(status)
+  if (initial) read.mockReturnValueOnce(initial)
   const app = renderer.createApp(Page)
+  if (slot) app.provide(proxyOverviewKey, slot)
   app.use(createPinia()); app.component('RouterLink', { render: () => null }); app.mount(new Host('root'))
-  unmount = () => app.unmount()
+  unmount = () => { app.unmount(); unmount = undefined }
   await nextTick(); read.mockClear() // Ignore the normal initial read.
   const form = nodes.find(n => n.tag === 'form')!, field = nodes.find(n => n.tag === 'proxy-field')!
   const button = nodes.find(n => n.tag === 'button' && n.props.type === 'submit')!
@@ -65,6 +71,10 @@ async function form() {
   return { read, edit, model: () => field.props.modelValue, saving: () => button.props.loading,
     localRefresh: () => refresh.fire('onClick', {}), busy: () => refresh.props.loading,
     displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
+    facts: () => nodes.filter(n => n.attached && n.tag === 'dd').map(n => n.text.trim()),
+    text: () => nodes.filter(n => n.attached).map(n => n.text).join(' '),
+    hasRows: () => nodes.some(n => n.attached && n.tag === 'tbody'),
+    summary: () => nodes.find(n => n.attached && n.props.title === '账号出口路由')?.props.description,
     submit: () => form.fire('onSubmit', { currentTarget: form, preventDefault() {} }),
   }
 }
@@ -167,4 +177,105 @@ test('read after save supersedes an older Topbar refresh without writing a new d
   latest.resolve(status); await saving; await nextTick()
   expect([ui.busy(), ui.saving(), ui.displayed(), ui.model()]).toEqual([false, false, a, b])
   expect(put.mock.calls).toEqual([[a]])
+})
+
+const shared = {
+  global_proxy: a, signer: 'local-only',
+  bridge: { available: true, binary: 'example', idle_minutes: 30, instances: [] },
+  accounts: ['first', 'second'].map(id => ({
+    account_id: id, name: 'example-' + id, proxy: a, source: 'global', enabled: true,
+  })),
+}
+
+test('first load and failed read show no assumed route, bridge installation, or empty pool', async () => {
+  const first = Promise.withResolvers<ProxyStatus>()
+  const ui = await form(first.promise)
+  expect([ui.busy(), ui.displayed(), ui.facts()]).toEqual([true, '正在读取…', ['正在读取…', '正在读取…']])
+  expect(ui.text()).toContain('正在读取账号出口')
+  first.reject(new Error('offline'))
+  await first.promise.catch(() => {}); await nextTick()
+  expect([ui.busy(), ui.displayed(), ui.alert()]).toEqual([false, '暂时无法读取', 'offline'])
+  expect(ui.facts()).toEqual(['暂时无法读取', '暂时无法读取'])
+  expect(ui.text()).toContain('暂时无法读取账号出口')
+  expect(ui.text()).not.toContain('导入账号后')
+  const retry = Promise.withResolvers<ProxyStatus>()
+  ui.read.mockReturnValueOnce(retry.promise)
+  const pending = ui.localRefresh()
+  await nextTick()
+  expect(ui.alert()).toBeUndefined()
+  retry.resolve({ ...status, global_proxy: '' })
+  expect(await pending).toBe(true)
+  await nextTick()
+  expect([ui.displayed(), ui.facts()]).toEqual(['直连', ['—', '未提供状态']])
+  expect(ui.text()).toContain('导入账号后')
+})
+
+test('explicitly unavailable and omitted availability differ on refresh', async () => {
+  const ui = await form(Promise.resolve({ ...shared, bridge: { ...shared.bridge, available: false } }))
+  expect(ui.facts()).toEqual(['local-only', '不可用'])
+  ui.read.mockResolvedValueOnce(status)
+  expect(await refreshCurrentPage()).toBe(true)
+  await nextTick()
+  expect(ui.facts()).toEqual(['—', '未提供状态'])
+})
+
+test.each([null, {}, { ...status, global_proxy: null }, { ...status, signer: [] }, { ...status, accounts: null },
+  { ...status, accounts: [null] }, { ...status, accounts: [{ ...shared.accounts[0], source: 'other' }] },
+  { ...status, bridge: { available: 'false' } }, { ...status, bridge: { available: true, instances: null } },
+])('an invalid status cannot replace a good read: %j', async invalid => {
+  const ui = await form(Promise.resolve(shared))
+  ui.read.mockResolvedValueOnce(invalid as ProxyStatus)
+  expect(await refreshCurrentPage()).toBe(false)
+  await nextTick()
+  expect(ui.alert()).toContain('数据不完整')
+  expect(ui.displayed()).toBe(a)
+  expect(ui.summary()).toBe('上次读取：2 个账号，1 个出口')
+  expect(ui.text()).toContain('刷新失败')
+})
+
+test('revisit only restores primitive overview facts; an older failure or delayed response cannot replace them', async () => {
+  const slot: ProxyOverviewSlot = {}
+  const ui = await form(Promise.resolve(shared), slot)
+  const older = Promise.withResolvers<ProxyStatus>()
+  ui.read.mockReturnValueOnce(older.promise)
+  const refreshing = refreshCurrentPage()
+  await nextTick()
+  expect(ui.displayed()).toBe(a)
+  expect(ui.text()).toContain('正在更新')
+  unmount?.()
+  expect(slot.last).toEqual({
+    session: getTokenGeneration(), readAt: expect.any(Number), configured: true, bridge: true, accounts: 2, exits: 1,
+  })
+  const snapshot = slot.last
+  const held = Promise.withResolvers<ProxyStatus>()
+  const next = await form(held.promise, slot)
+  expect([next.displayed(), next.summary()]).toEqual(['已配置代理', '上次读取：2 个账号，1 个出口'])
+  expect(next.text()).not.toContain(a)
+  expect(next.text()).not.toContain('local-only')
+  expect(next.hasRows()).toBe(false)
+  held.reject(new Error('retry later'))
+  await held.promise.catch(() => {}); await nextTick()
+  expect([next.alert(), next.displayed()]).toEqual(['retry later', '已配置代理'])
+  unmount?.()
+  older.resolve({ ...status, global_proxy: '' })
+  expect(await refreshing).toBe(refreshSuperseded)
+  expect(slot.last).toBe(snapshot)
+  const latest = await form(Promise.resolve({ ...status, global_proxy: '' }), slot)
+  expect([latest.displayed(), latest.summary(), latest.facts()]).toEqual(['直连', '按有效出口聚合', ['—', '未提供状态']])
+  unmount?.()
+  expect(slot.last).toMatchObject({ configured: false, accounts: 0, exits: 0, bridge: undefined })
+})
+
+test.each(['expired', 'clock reversal', 'new session'])('no previous overview after %s', async mode => {
+  const slot: ProxyOverviewSlot = { last: {
+    session: getTokenGeneration() + Number(mode === 'new session'),
+    readAt: Date.now() + (mode === 'clock reversal' ? 60_000 : mode === 'expired' ? -120_000 : 0),
+    configured: true, bridge: true, accounts: 2, exits: 1,
+  } }
+  const first = Promise.withResolvers<ProxyStatus>()
+  const ui = await form(first.promise, slot)
+  expect(slot.last).toBeUndefined()
+  expect([ui.displayed(), ui.summary()]).toEqual(['正在读取…', '按有效出口聚合'])
+  first.resolve(status); await first.promise; await nextTick()
+  expect(ui.displayed()).toBe(a)
 })
