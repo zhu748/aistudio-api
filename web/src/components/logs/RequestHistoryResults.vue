@@ -18,6 +18,14 @@ const emit = defineEmits<{ show: [row: RequestHistoryRow] }>()
 const wide = window.matchMedia('(min-width: 80rem)')
 const desktop = ref(wide.matches)
 const rowPrefix = `${useId()}-request-`
+defineExpose({
+  focusRow(id: string) {
+    const button = document.getElementById(rowPrefix + id)
+    if (!button) return
+    button.focus({ preventScroll: true })
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  },
+})
 function changeLayout() {
   const id = document.activeElement?.id
   desktop.value = wide.matches

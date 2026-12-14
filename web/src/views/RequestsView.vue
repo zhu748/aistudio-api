@@ -22,6 +22,7 @@ import {
 import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import { emptyFilters, useRequestReturn } from '@/composables/requestReturn.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
@@ -44,18 +45,8 @@ const showingSnapshot = ref(false)
 const snapshot = useRequestHistorySnapshot()
 // Immutable snapshots: only a new response or a clear should rebuild the three datalists.
 const options = shallowRef<Awaited<ReturnType<typeof operationsApi.options>> | null>(null)
-const emptyFilters = {
-  search: '',
-  model: '',
-  account_id: '',
-  key_id: '',
-  result: '',
-  protocol: '',
-  since: '',
-  until: '',
-  retried: undefined as string | undefined,
-  min_elapsed_ms: undefined as string | undefined,
-}
+const needsReview = ref(false)
+let reviewedScope: string | undefined
 const filters = ref({ ...emptyFilters })
 // Display equivalent deep links as checked without rewriting them on unrelated edits.
 const retryOnly = computed({
@@ -223,6 +214,10 @@ async function readHistory(feedback?: AbortSignal) {
       error.value = ''
       const readAt = Date.now()
       syncTimeFields(false)
+      if (scope === reviewedScope) {
+        needsReview.value = false
+        reviewedScope = undefined
+      }
       updatedAt.value = new Date(readAt).toLocaleTimeString()
       showingSnapshot.value = false
       if (displayed.value) snapshot.remember(displayed.value, generation, readAt)
@@ -293,16 +288,23 @@ async function submit(query: Record<string, string>) {
   // either watched value. A deliberate resubmission still retries the read.
   const { scope } = submitted.value
   const page = rawPage.value
+  // As with appliedFilters, the query follows filterKeys order. Only a
+  // successful read of a deliberately reviewed scope can lift this block.
+  if (needsReview.value) reviewedScope = JSON.stringify(query)
   await router.replace({ path: '/requests', query })
   if (submitted.value.scope === scope && rawPage.value === page) await load()
 }
-function showDetail(row: Pick<RequestHistoryRow, 'request_id'>) {
+const historyResults = ref<InstanceType<typeof RequestHistoryResults>>()
+let historyOpener = ''
+function showDetail(row: Pick<RequestHistoryRow, 'request_id'>, fromRow = false) {
+  historyOpener = fromRow ? row.request_id : ''
   const query = { ...route.query }
   query.request_id = row.request_id
   delete query.tab
   void router.replace({ query })
 }
 function closeDetail() {
+  historyOpener = ''
   const query = { ...route.query }
   delete query.request_id
   delete query.tab
@@ -312,6 +314,7 @@ function closeDetail() {
 // subject to server limits. Never silently use a different filter set.
 const exportHint = computed(() => {
   if (historyExport.pending) return '正按导出时的条件下载，切页不中断。'
+  if (needsReview.value) return '部分筛选未能恢复，请核对后查询或重置，再导出。'
   if (hasDraft.value) return '筛选条件已修改，请先查询再导出。'
   if (!sameFilters.value) return loading.value ? '正在查询，结果返回后可导出。' : '请重新查询，成功后再导出。'
   return ''
@@ -400,6 +403,34 @@ watch(
   },
   { immediate: true },
 )
+// The immediate route watch above initializes the applied query and starts
+// one read. Restore only the editable controls, never the request parameters.
+const returned = useRequestReturn(() => ({
+  filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
+  advanced: advanced.value, autoRefresh: autoRefresh.value,
+  opener: historyOpener,
+  // A partially filled native date can have an empty Vue value.
+  needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
+}))
+if (returned) {
+  filters.value = returned.filters
+  Object.assign(shownMinutes, returned.shownMinutes)
+  syncTimeFields(false)
+  autoRefresh.value = returned.autoRefresh
+  advanced.value = returned.advanced
+  needsReview.value = returned.needsReview
+  if (returned.opener && returned.opener === selectedId.value) {
+    historyOpener = selectedId.value
+    // Remounting with an open dialog loses its normal DOM focus owner.
+    watch(selectedId, (id, previous) => {
+      if (!id) historyResults.value?.focusRow(previous)
+    }, { once: true, flush: 'post' })
+  }
+} else if (returned === null) {
+  needsReview.value = true
+  autoRefresh.value = false
+}
+
 async function loadOptions(feedback?: AbortSignal): Promise<boolean> {
   const signal = optionReads.begin()
   if (!signal) return false
@@ -755,11 +786,12 @@ usePageRefresh(refresh)
       aria-labelledby="finished-requests-title"
     >
       <RequestHistoryResults
+        ref="historyResults"
         :rows="rows"
         :loading="loading && (!rows.length || showingSnapshot)"
         :same-filters="sameFilters"
         :showing-snapshot="showingSnapshot"
-        @show="showDetail"
+        @show="showDetail($event, true)"
       />
       <div
         ref="pageControls"

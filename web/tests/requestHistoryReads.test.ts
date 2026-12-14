@@ -5,6 +5,7 @@ import { createPinia } from 'pinia'
 import { createRenderer, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
+import { createRequestReturn, requestReturnKey } from '../src/composables/requestReturn.ts'
 import { setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
@@ -48,7 +49,7 @@ const empty = { items: [], total: 0 }
 const page = (number: number, total: number) => ({ ...empty, total, page: number, page_size: 50 })
 const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
-function setup(query: LocationQuery = {}, pinia = createPinia()) {
+function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnType<typeof createRequestReturn>) {
   const history = staged<Page<RequestSummary>>()
   const active = staged<{ items: RequestSummary[]; total: number }>()
   const options = staged<Awaited<ReturnType<typeof operationsApi.options>>>()
@@ -67,13 +68,14 @@ function setup(query: LocationQuery = {}, pinia = createPinia()) {
       default: throw new Error(`unexpected fetch ${url}`)
     }
   })
-  const route = reactive({ query, get fullPath() { return stringifyQuery(this.query) } })
+  const route = reactive({ name: 'requests', query, get fullPath() { return stringifyQuery(this.query) } })
   const router = { replace: async ({ query }: { query: typeof route.query }) => { route.query = query } }
   let state!: ReturnType<typeof View.setup>
   const app = renderer.createApp({ setup() {
     state = View.setup({}, { expose() {} })
     return () => null
   } }).use(pinia)
+  if (slot) app.provide(requestReturnKey, slot)
   app.provide(routeLocationKey, route as never)
   app.provide(routerKey, router as never)
   app.mount({})
@@ -687,8 +689,8 @@ function exportFixture() {
       },
     })))
   const download = spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
-  async function ready(query: LocationQuery = {}) {
-    const ui = setup(query, pinia)
+  async function ready(query: LocationQuery = {}, slot?: ReturnType<typeof createRequestReturn>) {
+    const ui = setup(query, pinia, slot)
     ui.history[0].reply(page(1, 64))
     await flush()
     return ui
@@ -807,3 +809,167 @@ test.each([true, false])('logout cancels an export and its late receipt cannot r
   await current
   expect(download).toHaveBeenCalledTimes(1)
 })
+
+// Model completed router transitions, including the destination already being
+// current when Vue unmounts the outgoing view. No browser state holds a draft.
+async function withReturn(check: (visit: ReturnType<typeof returnFixture>) => Promise<void>) {
+  const prior = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  try {
+    const visit = returnFixture()
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { history: visit.history, location: { protocol: 'test:' } } })
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: new EventTarget() })
+    await check(visit)
+  } finally {
+    stop?.(); stop = undefined
+    for (const [key, descriptor] of prior) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+  }
+}
+
+function returnFixture() {
+  const history = { state: { position: 1, current: '', forward: '' } }
+  const slot = createRequestReturn()
+  const { calls, ready } = exportFixture()
+  return {
+    history, calls,
+    async enter(query: LocationQuery = {}, position = 1, forward = '/accounts') {
+      history.state = { current: stringifyQuery(query), position, forward }
+      return ready(query, slot)
+    },
+    leave(position = 2) {
+      history.state = { current: '/accounts', position, forward: '' }
+      stop?.(); stop = undefined
+      expect(history.state).toEqual({ current: '/accounts', position, forward: '' })
+    },
+  }
+}
+
+test('Back restores ten edited controls but lists, active rows and downloads still follow the submitted scope', () =>
+  withReturn(async visit => {
+    const query = { model: ['ignored', 'alpha'], since: '100.25', retried: 'Y', min_elapsed_ms: '3e4', key_id: 'k1' }
+    const { state } = await visit.enter(query)
+    const draft = { model: 'draft', account_id: 'other', key_id: 'k2', search: 'new', protocol: 'claude',
+      result: 'failed', since: '', until: '2026-11-05T00:00', retried: undefined, min_elapsed_ms: undefined }
+    Object.assign(state.filters.value, draft)
+    state.advanced.value = state.autoRefresh.value = false
+    state.showDetail({ request_id: 'req_a' }, true)
+    const detail = { ...query, request_id: 'req_a' }
+    visit.history.state.current = stringifyQuery(detail)
+    await nextTick()
+    visit.leave()
+    const back = await visit.enter(detail)
+    expect([back.state.advanced.value, back.state.autoRefresh.value]).toEqual([false, false])
+    expect(back.state.filters.value).toEqual(draft)
+    expect(back.historyParams).toHaveLength(1)
+    expect(Object.fromEntries(back.historyParams[0])).toEqual({
+      ...query, model: 'alpha', summary: 'true', page: '1', page_size: '50',
+    })
+    back.active[0].reply({ items: [current], total: 1 })
+    await flush()
+    expect(back.state.visibleActive.value).toEqual([current])
+    back.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    const focusRow = mock()
+    back.state.historyResults.value = { focusRow }
+    back.state.closeDetail()
+    await nextTick()
+    expect(focusRow.mock.calls).toEqual([['req_a']])
+  }))
+
+test.each(['different path', 'different position', 'fresh branch', 'new session', 'missing position'])(
+  'no draft or synthetic focus crosses a %s', reason => withReturn(async visit => {
+    const query = { request_id: 'req_a' }
+    const first = await visit.enter(query)
+    first.state.filters.value.search = 'draft'
+    first.state.autoRefresh.value = false
+    visit.leave()
+    if (reason === 'new session') setToken('')
+    const next = await visit.enter(reason === 'different path' ? { ...query, model: 'blue' } : query,
+      reason === 'different position' ? 3 : reason === 'missing position' ? NaN : 1, reason === 'fresh branch' ? '' : '/accounts')
+    expect(next.state.filters.value.search).toBe('')
+    expect(next.state.autoRefresh.value).toBe(true)
+    const focusRow = mock()
+    next.state.historyResults.value = { focusRow }
+    next.state.closeDetail()
+    await nextTick()
+    expect(focusRow).not.toHaveBeenCalled()
+  }))
+
+test('a new link further ahead never borrows or discards the original Back destination', () =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.filters.value.search = 'draft'
+    visit.leave()
+    const later = await visit.enter({}, 3, '')
+    expect(later.state.filters.value.search).toBe('')
+    visit.leave(2)
+    const back = await visit.enter()
+    expect(back.state.filters.value.search).toBe('draft')
+    back.state.filters.value.search = 'revised'
+    visit.leave()
+    expect((await visit.enter()).state.filters.value.search).toBe('revised')
+  }))
+
+test.each(['partial time', 'large draft', 'large URL'])('%s on exit blocks export until explicit review, even across another trip',
+  reason => withReturn(async visit => {
+    const query = reason === 'large URL' ? { extra: 'x'.repeat(8193) } : {}
+    const first = await visit.enter(query)
+    if (reason === 'partial time') first.state.filtersForm.value = { querySelector: (q: string) => q === ':invalid' ? {} : null }
+    if (reason === 'large draft') first.state.filters.value.search = '🌍'.repeat(4097)
+    visit.leave()
+    const back = await visit.enter(query)
+    expect(back.state.exportHint.value).toContain('未能恢复')
+    back.state.exportRows()
+    visit.leave()
+    const { state, history, active } = await visit.enter(query)
+    state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    const reset = state.reset()
+    await nextTick()
+    history.at(-1)?.reply(page(1, 50))
+    active[0].reply(empty)
+    await reset
+    expect(state.exportHint.value).toBe('')
+  }))
+
+test('Back reprojects only untouched bounds; a draft colliding with the new local minute still blocks export', () =>
+  inTimeZone('UTC', () => withReturn(async visit => {
+    const query = { since: '1793510137.500000', until: '1793513737.500001' }
+    const first = await visit.enter(query)
+    first.state.filters.value.since = '2026-11-01T01:15'
+    visit.leave()
+    process.env.TZ = 'America/New_York'
+    const { state } = await visit.enter(query)
+    expect(state.filters.value).toMatchObject({ since: '2026-11-01T01:15', until: '2026-11-01T01:15' })
+    state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    expect(state.params().get('until')).toBe(query.until)
+    await state.apply()
+    expect(state.params().get('since')).toBe('1793510100')
+    expect(state.params().get('until')).toBe(query.until)
+  })))
+
+test('a failed confirmation never unlocks an earlier successful result for export', () =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.filters.value.model = 'x'.repeat(8193)
+    visit.leave()
+    const ui = await visit.enter()
+    const failed = ui.state.apply()
+    await nextTick()
+    ui.history[1].fail(new Error('offline'))
+    ui.active[0].reply(empty)
+    await failed
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    ui.state.filters.value.model = 'alpha'
+    await ui.state.apply()
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    ui.history[2].reply(page(1, 3))
+    await flush()
+    expect(ui.state.exportHint.value).toBe('')
+    expect(ui.state.params().get('model')).toBe('alpha')
+  }))

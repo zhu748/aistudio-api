@@ -2,6 +2,7 @@
 import { ref, nextTick, provide, watch, onMounted, onBeforeUnmount, useId } from 'vue'
 import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
 import { logReturnKey, createLogReturn } from '@/components/logs/logReturn.ts'
+import { createRequestReturn, requestReturnKey } from '@/composables/requestReturn.ts'
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useRefreshFeedback } from '@/composables/usePageRefresh.ts'
@@ -27,6 +28,7 @@ const toast = useToastStore()
 const systemStore = useSystemStore()
 provide(directoryFiltersKey, createDirectoryFilters())
 provide(logReturnKey, createLogReturn())
+provide(requestReturnKey, createRequestReturn())
 provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 
 const desktopQuery = window.matchMedia('(min-width: 64rem)')
