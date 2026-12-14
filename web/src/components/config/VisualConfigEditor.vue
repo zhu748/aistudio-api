@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import { unsupportedModelRules } from './configYamlDraft.ts'
 import { useConfigYamlDraft } from './useConfigYamlDraft.ts'
 import type { ParsedConfigYaml, ModelProfileItem, ModelDefaultsConfig, CompatConfig } from './types.ts'
 import ProfileCard from './ProfileCard.vue'
@@ -61,19 +62,44 @@ function toggleAllProfiles() {
   forceAllProfilesExpanded.value = !forceAllProfilesExpanded.value
 }
 
-const filteredProfilesWithIndex = computed(() => {
-  const list = parsedConfig.value.model_defaults?.profiles || []
-  const kw = filterKeyword.value.trim().toLowerCase()
-  return list
-    .map((profile, originalIndex) => ({ profile, originalIndex }))
-    .filter(({ profile }) => {
-      if (!kw) return true
-      const inName = profile.name.toLowerCase().includes(kw)
-      const inContains = profile.match?.contains?.some((c) => c.toLowerCase().includes(kw))
-      const inPrefix = profile.match?.prefixes?.some((p) => p.toLowerCase().includes(kw))
-      const inExact = profile.match?.exact?.some((e) => e.toLowerCase().includes(kw))
-      return inName || inContains || inPrefix || inExact
-    })
+const unsupported = computed(() => unsupportedModelRules(parsedConfig.value.model_defaults))
+
+// A row's index moves on deletion; its name can be missing, shared or edited.
+// Keep keys per list position across our immutable edits, never in the YAML.
+// A freshly loaded document gets fresh keys even if the names are identical.
+interface ProfileRow { key: symbol; profile: ModelProfileItem }
+const rowsByList = new WeakMap<ModelProfileItem[], ProfileRow[]>()
+const profileRows = computed(() => {
+  const list = parsedConfig.value.model_defaults?.profiles
+  if (!list) return []
+  let rows = rowsByList.get(list)
+  if (!rows) {
+    rows = list.map(profile => ({ key: Symbol(), profile }))
+    rowsByList.set(list, rows)
+  }
+  return rows
+})
+
+const lastEdited = ref<symbol>()
+watch([filterKeyword, activeTab], () => { lastEdited.value = undefined })
+
+const visibleProfiles = computed(() => {
+  const keyword = filterKeyword.value.trim().toLowerCase()
+  const matches = (value: unknown) => typeof value === 'string' && value.toLowerCase().includes(keyword)
+  const anyMatch = (list: unknown) => Array.isArray(list) && list.some(matches)
+  const indexes: number[] = []
+  let retained = -1
+  profileRows.value.forEach(({ profile: { name, match }, key }, index) => {
+    if (!keyword || matches(typeof name === 'number' ? String(name) : name)
+      || anyMatch(match?.contains) || anyMatch(match?.prefixes) || anyMatch(match?.exact)) {
+      indexes.push(index)
+    } else if (key === lastEdited.value) {
+      // Don't unmount the active name input on the first non-matching key.
+      retained = index
+      indexes.push(index)
+    }
+  })
+  return { indexes, retained }
 })
 
 // 全量 models 传给 ModelOverrideCard（卡片内部仅做展示层过滤）：
@@ -131,16 +157,21 @@ function updateCompat(nextCompat: CompatConfig) {
 
 function updateModelDefault<K extends keyof ModelDefaultsConfig>(key: K, value: Required<ModelDefaultsConfig>[K]) {
   const config = parsedConfig.value
-  updateForm({
+  return updateForm({
     ...config,
     model_defaults: { ...config.model_defaults, [key]: value },
   })
 }
 
+function replaceProfiles(rows: ProfileRow[]) {
+  const profiles = rows.map(row => row.profile)
+  rowsByList.set(profiles, rows)
+  return updateModelDefault('profiles', profiles)
+}
+
 function handleAddProfile() {
-  const currentProfiles = parsedConfig.value.model_defaults?.profiles || []
   const newProfile: ModelProfileItem = {
-    name: `profile_${currentProfiles.length + 1}`,
+    name: `profile_${profileRows.value.length + 1}`,
     match: {
       prefixes: ['gemini-'],
     },
@@ -152,13 +183,15 @@ function handleAddProfile() {
     },
     drop_unsupported_params: true,
   }
-  updateModelDefault('profiles', [...currentProfiles, newProfile])
+  const key = Symbol()
+  if (replaceProfiles([...profileRows.value, { key, profile: newProfile }])) lastEdited.value = key
 }
 
 function updateProfile(index: number, updated: ModelProfileItem) {
-  const currentProfiles = [...(parsedConfig.value.model_defaults?.profiles || [])]
-  currentProfiles[index] = updated
-  updateModelDefault('profiles', currentProfiles)
+  const rows = profileRows.value.slice()
+  const key = rows[index].key
+  rows[index] = { key, profile: updated }
+  if (replaceProfiles(rows)) lastEdited.value = key
 }
 
 // Visual edits replace the document. A refresh can reuse a row's index or
@@ -174,13 +207,13 @@ async function confirmVisualChange(options: ConfirmOptions, apply: () => void) {
 }
 
 function deleteProfile(index: number) {
-  const profiles = parsedConfig.value.model_defaults?.profiles
-  if (!profiles?.[index]) return
+  const rows = profileRows.value
+  if (!rows[index]) return
   return confirmVisualChange({
     title: '删除模型规则组',
-    message: `确定要删除规则组「${profiles[index].name || 'unnamed'}」吗？`,
+    message: `确定要删除第 ${index + 1} 组「${rows[index].profile.name ?? 'unnamed_profile'}」吗？`,
     confirmText: '确认删除',
-  }, () => updateModelDefault('profiles', profiles.filter((_, i) => i !== index)))
+  }, () => replaceProfiles(rows.filter((_, i) => i !== index)))
 }
 
 function deleteModel(key: string) {
@@ -377,7 +410,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
           variant="ghost"
           size="sm"
           title="重置模型分组为官方推荐规则"
-          :disabled="activeTab !== 'visual'"
+          :disabled="activeTab !== 'visual' || Boolean(unsupported)"
           @click="handleResetDefaults"
         >
           <RotateCcw class="w-3.5 h-3.5" />
@@ -429,7 +462,13 @@ onBeforeRouteLeave(async (_to, _from, next) => {
 
     <!-- Mode 1: Visual Form Editor -->
     <div
-      v-if="activeTab === 'visual'"
+      v-if="activeTab === 'visual' && unsupported"
+      class="text-xs text-amber-800"
+    >
+      当前表单不支持 {{ unsupported }} 的结构，请切换至「YAML 源码」查看或编辑。原文已保留。
+    </div>
+    <div
+      v-else-if="activeTab === 'visual'"
       class="space-y-6"
     >
       <!-- OpenAI / Claude Protocol Compatibility Mapping Section -->
@@ -478,7 +517,7 @@ onBeforeRouteLeave(async (_to, _from, next) => {
               <Layers class="w-4 h-4 text-brand-600 shrink-0" />
               <span>模型分组规则 (Model Profiles)</span>
               <span class="px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 text-slate-600 rounded tabular-nums whitespace-nowrap shrink-0">
-                {{ filteredProfilesWithIndex.length }} 组
+                {{ visibleProfiles.indexes.length }} 组
               </span>
             </h4>
           </div>
@@ -504,17 +543,23 @@ onBeforeRouteLeave(async (_to, _from, next) => {
         </div>
 
         <div
-          v-if="filteredProfilesWithIndex.length"
+          v-if="visibleProfiles.indexes.length"
           class="space-y-3"
         >
+          <p
+            v-if="visibleProfiles.retained !== -1"
+            class="text-xs text-amber-800"
+          >
+            第 {{ visibleProfiles.retained + 1 }} 组不再匹配筛选，暂时保留以便继续编辑。
+          </p>
           <ProfileCard
-            v-for="item in filteredProfilesWithIndex"
-            :key="item.originalIndex"
-            :profile="item.profile"
-            :index="item.originalIndex"
+            v-for="index in visibleProfiles.indexes"
+            :key="profileRows[index].key"
+            :profile="profileRows[index].profile"
+            :index="index"
             :force-expanded="forceAllProfilesExpanded"
-            @update:profile="updateProfile(item.originalIndex, $event)"
-            @delete="deleteProfile(item.originalIndex)"
+            @update:profile="updateProfile(index, $event)"
+            @delete="deleteProfile(index)"
           />
         </div>
         <div

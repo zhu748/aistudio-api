@@ -15,6 +15,23 @@ export function parseConfig(source: string): ParsedConfigYaml {
   return value
 }
 
+// This is a rendering constraint, not YAML validation. Keep the original
+// source available (including unsupported rows) and never submit a subset.
+export function unsupportedModelRules(defaults: unknown): string | undefined {
+  if (defaults == null) return
+  if (!record(defaults)) return 'model_defaults'
+  const { profiles, models } = defaults
+  const editable = (row: unknown) => record(row)
+    && [row.default_tools, row.clear_generation_config_indexes, row.lock_generation_config_indexes]
+      .every(field => field == null || Array.isArray(field))
+  if (profiles != null) {
+    if (!Array.isArray(profiles)) return 'model_defaults.profiles'
+    const index = profiles.findIndex(row => !editable(row) || (row.match != null && !record(row.match)))
+    if (index !== -1) return `model_defaults.profiles[${index}]`
+  }
+  if (models != null && (!record(models) || !Object.values(models).every(editable))) return 'model_defaults.models'
+}
+
 // Visual controls submit immutable changes. Unchanged subtrees (including aliases)
 // share references, so neither equality nor the patch needs to expand them.
 export function sameConfig(a: unknown, b: unknown): boolean {

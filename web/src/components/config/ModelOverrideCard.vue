@@ -327,7 +327,12 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
       v-else
       class="p-6 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-xl bg-slate-50/40"
     >
-      暂无单模型覆盖配置，全部模型遵循上方 Profiles 分组规则。
+      <template v-if="filterKeyword?.trim()">
+        未找到匹配 "{{ filterKeyword }}" 的单模型覆盖规则
+      </template>
+      <template v-else>
+        暂无单模型覆盖配置，全部模型遵循上方 Profiles 分组规则。
+      </template>
     </div>
   </div>
 </template>

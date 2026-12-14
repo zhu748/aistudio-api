@@ -27,7 +27,7 @@ export type SafetyCategory = 'Harassment' | 'Hate' | 'Sexually Explicit' | 'Dang
 export type SafetySettingsMap = Record<string, number>
 
 export interface ModelProfileItem {
-  name: string
+  name?: string | number | null
   match?: MatchRules
   is_image_model?: boolean
   default_tools?: string[]

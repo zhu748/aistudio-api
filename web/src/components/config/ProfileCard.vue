@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { ModelProfileItem, ThinkingConfig, GenerationConfigDefaults } from './types.ts'
 import {
   TOOL_SUGGESTIONS,
@@ -23,18 +23,33 @@ import {
   Layers,
 } from 'lucide-vue-next'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   profile: ModelProfileItem
   index: number
   forceExpanded?: boolean
-}>()
+}>(), { forceExpanded: undefined })
 
 const emit = defineEmits<{
   'update:profile': [val: ModelProfileItem]
   delete: []
 }>()
 
-const expanded = ref(props.index === 0)
+const expanded = ref(props.forceExpanded ?? (props.index === 0))
+
+const matchFields = [
+  { key: 'contains', title: '包含', label: '包含关键词', hint: '如 image', placeholder: '输入关键词并按回车' },
+  { key: 'prefixes', title: '前缀', label: '前缀匹配', hint: '如 gemini-, gemma-', placeholder: '输入前缀并按回车' },
+  { key: 'exact', title: '精确', label: '精确匹配', hint: '特定模型全称', placeholder: '输入完整模型名并按回车' },
+] as const
+
+// The gateway ignores non-text selectors. Don't turn a scalar into a tag
+// per character or discard unrecognised entries on the next form edit.
+const conditions = computed(() => matchFields.map(field => {
+  const raw = props.profile.match?.[field.key]
+  const values = Array.isArray(raw) ? raw.filter(value => typeof value === 'string') : []
+  const editable = raw == null || (Array.isArray(raw) && raw.length === values.length)
+  return { ...field, values, editable }
+}))
 
 watch(
   () => props.forceExpanded,
@@ -116,7 +131,7 @@ function toggleLockedSlot(slot: number, on: boolean) {
         <div class="truncate">
           <div class="flex items-center gap-2 flex-wrap">
             <span class="font-bold text-slate-900 text-xs font-mono">
-              {{ profile.name || 'unnamed_profile' }}
+              {{ profile.name === '' ? 'unnamed_profile' : profile.name ?? 'unnamed_profile' }}
             </span>
             <span
               v-if="profile.is_image_model"
@@ -138,9 +153,12 @@ function toggleLockedSlot(slot: number, on: boolean) {
             </span>
           </div>
           <div class="text-[11px] text-slate-400 font-mono flex items-center gap-2 mt-0.5 truncate">
-            <span v-if="profile.match?.contains?.length">包含: {{ profile.match.contains.join(', ') }}</span>
-            <span v-if="profile.match?.prefixes?.length">前缀: {{ profile.match.prefixes.join(', ') }}</span>
-            <span v-if="profile.match?.exact?.length">精确: {{ profile.match.exact.join(', ') }}</span>
+            <template
+              v-for="field in conditions"
+              :key="field.key"
+            >
+              <span v-if="field.values.length">{{ field.title }}: {{ field.values.join(', ') }}</span>
+            </template>
           </div>
         </div>
       </div>
@@ -170,7 +188,7 @@ function toggleLockedSlot(slot: number, on: boolean) {
         <ConfigInput
           :model-value="profile.name"
           label="规则分组名称"
-          description="唯一标识"
+          description="可选，不参与模型匹配"
           placeholder="例如: image_models"
           schema-key="profile.name"
           @update:model-value="updateField('name', String($event || ''))"
@@ -193,29 +211,25 @@ function toggleLockedSlot(slot: number, on: boolean) {
           <FieldHelpTip schema-key="match.rules" />
         </div>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <ConfigTagList
-            :model-value="profile.match?.contains || []"
-            label="包含关键词"
-            description="如 image"
-            placeholder="输入关键词并按回车"
-            @update:model-value="updateField('match', { ...profile.match, contains: $event as string[] })"
-          />
-
-          <ConfigTagList
-            :model-value="profile.match?.prefixes || []"
-            label="前缀匹配"
-            description="如 gemini-, gemma-"
-            placeholder="输入前缀并按回车"
-            @update:model-value="updateField('match', { ...profile.match, prefixes: $event as string[] })"
-          />
-
-          <ConfigTagList
-            :model-value="profile.match?.exact || []"
-            label="精确匹配"
-            description="特定模型全称"
-            placeholder="输入完整模型名并按回车"
-            @update:model-value="updateField('match', { ...profile.match, exact: $event as string[] })"
-          />
+          <template
+            v-for="field in conditions"
+            :key="field.key"
+          >
+            <ConfigTagList
+              v-if="field.editable"
+              :model-value="field.values"
+              :label="field.label"
+              :description="field.hint"
+              :placeholder="field.placeholder"
+              @update:model-value="updateField('match', { ...profile.match, [field.key]: $event })"
+            />
+            <p
+              v-else
+              class="text-xs text-amber-800"
+            >
+              {{ field.label }}不是纯文本列表，请在 YAML 源码中编辑此项。
+            </p>
+          </template>
         </div>
       </div>
 

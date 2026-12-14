@@ -386,6 +386,109 @@ async function mountEditor(source?: string) {
   return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write }
 }
 
+const profileSource = `# operator note
+model_defaults:
+  profiles:
+    - name: Other
+    - match: { prefixes: [DeMo-], contains: [Photo], exact: [Snapshot] }
+      custom: 0012 # keep
+    - name: Other
+  models: { unrelated: { custom: "off" } }
+`
+
+async function profileEditor(source = profileSource) {
+  const actions = await mountEditor(source)
+  await actions.show('models')
+  const root = actions.panel('models')
+  const card = (index: number) => root.find(n => n.props['data-card'] === 'ProfileCard.vue' && n.props.index === index)
+  const filter = async (keyword: string) => {
+    root.find(n => n.tag === 'input' && String(n.props.placeholder).startsWith('快速筛选'))!.type(keyword)
+    await nextTick()
+  }
+  return { ...actions, root, filter, card }
+}
+
+test('unnamed rules are searchable by each condition without changing the source', async () => {
+  const { filter, card, openYaml, primary, write } = await profileEditor()
+  for (const query of ['  demo- ', 'PHOTO', 'sNaPsHoT']) {
+    await filter(query)
+    expect(card(0)).toBeUndefined()
+    expect(card(1)).toBeDefined()
+    expect(card(2)).toBeUndefined()
+  }
+  await filter('  ')
+  expect(card(0)).toBeDefined()
+  expect((await openYaml()).value).toBe(profileSource)
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('search ignores non-text match entries and scalar selectors, but keeps numeric labels', async () => {
+  const source = 'model_defaults:\n  profiles:\n    - name: null\n      match: { contains: literal, exact: [null, 410, false, Demo] }\n    - name: 2026\n'
+  const { filter, card, openYaml } = await profileEditor(source)
+  for (const query of ['410', 'false', 'literal']) {
+    await filter(query)
+    expect(card(0)).toBeUndefined()
+  }
+  await filter('Demo')
+  expect(card(0)).toBeDefined()
+  await filter('2026')
+  expect(card(1)).toBeDefined()
+  expect((await openYaml()).value).toBe(source)
+})
+
+test('a name edit that stops matching the search keeps the same input until the next filter', async () => {
+  const { filter, card, openYaml } = await profileEditor(profileSource.replace('    - match:', '    - name: Middle\n      match:'))
+  await filter('middle')
+  const row = card(1)!
+  for (const name of ['r', 'renamed']) {
+    row.fire('onUpdate:profile', { ...row.props.profile as object, name })
+    await nextTick()
+    expect(card(1) === row).toBeTrue()
+  }
+  await filter('mid')
+  expect(card(1)).toBeUndefined()
+  await filter('renamed')
+  expect(card(1)).toBeDefined()
+  const yaml = (await openYaml()).value
+  expect(yaml).toContain('name: "renamed"')
+  expect(yaml).toContain('custom: 0012 # keep')
+  expect(yaml.match(/name: Other/g)).toHaveLength(2)
+})
+
+test('deleting a filtered group removes its own YAML node and no other rule', async () => {
+  const { filter, card, openYaml } = await profileEditor()
+  await filter('photo')
+  const pending = card(1)!.fire('onDelete')
+  useConfirm().handleConfirm()
+  await pending; await nextTick()
+  expect(card(1)).toBeUndefined()
+  await filter('')
+  const yaml = (await openYaml()).value
+  expect(yaml.match(/name: Other/g)).toHaveLength(2)
+  expect(yaml).not.toContain('0012')
+  expect(yaml).toContain('custom: "off"')
+})
+
+test('deleting a rule does not move its unfinished inputs to the next identically named group', async () => {
+  const { card } = await profileEditor('model_defaults: {profiles: [{name: Same}, {name: Same}]}\n')
+  const second = card(1)
+  const pending = card(0)!.fire('onDelete')
+  useConfirm().handleConfirm()
+  await pending; await nextTick()
+  expect(card(0) === second).toBeTrue()
+})
+
+test('unsupported model rule containers keep the YAML draft accessible without enabling destructive edits', async () => {
+  const source = 'model_defaults: {profiles: {custom: true}}\n'
+  const { root, openYaml, primary, write } = await profileEditor(source)
+  expect(root.content).toContain('model_defaults.profiles')
+  expect(root.find(n => n.props.title === '重置模型分组为官方推荐规则')!.props.disabled).toBeTrue()
+  expect((await openYaml()).value).toBe(source)
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
 function indent(editor: Host, options = {}) {
   let prevented = false
   editor.fire('onKeydown', { key: 'Tab', target: editor, ...options, preventDefault() { prevented = true } })

@@ -92,9 +92,8 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     title: '规则分组名称',
     category: 'profiles',
     type: 'string',
-    description: '该模型分组规则的唯一英文标识名称。',
-    explanation: '用于在配置中区分不同的模型分类（如 image_models, gemini_models, gemma_models）。不可重名。',
-    defaultValue: 'custom_profile',
+    description: '可选的规则组名称，便于识别和搜索。',
+    explanation: '名称不参与模型匹配。未命名或同名的规则组也可以通过匹配条件搜索。',
     tags: ['基础项'],
   },
   'profile.is_image_model': {
