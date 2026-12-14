@@ -27,6 +27,8 @@ export function editRevision(row: EditResult, field: EditField) {
 // Send both, never the full account (which can contain proxy credentials).
 export type ToggleTarget = Pick<Account, 'id' | 'delete_revision' | 'enabled' | 'verification_required'>
 
+export type ActiveAccount = Account & { active_revision?: string }
+
 export function validProfileRevision(revision: unknown): revision is string {
   return typeof revision === 'string' && /^[0-9a-f]{32}$/.test(revision)
 }
@@ -71,9 +73,9 @@ export const accountsApi = {
     return request<Account[]>('/api/accounts', { signal })
   },
 
-  async getActive(signal?: AbortSignal): Promise<Account | null> {
+  async getActive(signal?: AbortSignal): Promise<ActiveAccount | null> {
     try {
-      return await request<Account>('/api/accounts/active', { signal })
+      return await request<ActiveAccount>('/api/accounts/active', { signal })
     } catch (err) {
       // An empty/disabled pool is authoritative; a transient or unrelated 404 is not.
       if (err instanceof ApiError && err.status === 404 && err.detail === '没有活跃账号') return null
@@ -81,11 +83,17 @@ export const accountsApi = {
     }
   },
 
-  activate(id: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/activate`, {
-      method: 'POST',
+  async activate(id: string, instance: string, revision: string) {
+    const receipt = await request<{ ok: boolean; id: string; edit_instance: string; previous_revision: string }>('/api/accounts/activate/checked', {
+      method: 'POST', expectedStatus: 200,
+      body: JSON.stringify({ id, expected_instance: instance, expected_active_revision: revision }),
     })
+    if (receipt?.ok !== true || receipt.id !== id || receipt.edit_instance !== instance || receipt.previous_revision !== revision) {
+      throw new Error('激活回执与所选账号不符')
+    }
+    return receipt
   },
+
   detectEmail(id: string): Promise<Account> {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}/detect-email`, {
       method: 'POST',

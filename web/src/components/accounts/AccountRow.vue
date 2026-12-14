@@ -2,7 +2,7 @@
 import { ref, computed, watch } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import Badge from '@/components/ui/Badge.vue'
-import Button from '@/components/ui/Button.vue'
+import AccountActivateButton from './AccountActivateButton.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import {
   CheckCircle2,
@@ -25,14 +25,12 @@ import { AI_STUDIO_VERIFY_URL } from '@/utils/constants.ts'
 const props = defineProps<{
   account: AccountWithStats
   active: boolean
-  activating?: boolean
   forceExpanded?: boolean
   selectable?: boolean
   selected?: boolean
 }>()
 
 const emit = defineEmits<{
-  activate: []
   delete: []
   editName: []
   editGroup: []
@@ -360,15 +358,10 @@ async function handleDetectTier() {
             <span>恢复</span>
           </button>
 
-          <Button
+          <AccountActivateButton
             v-if="!active && !account.session_expired && isEnabled"
-            variant="secondary"
-            size="xs"
-            :loading="activating"
-            @click="emit('activate')"
-          >
-            <span>激活</span>
-          </Button>
+            :account="account"
+          />
 
           <button
             type="button"

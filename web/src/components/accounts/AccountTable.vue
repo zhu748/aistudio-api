@@ -315,8 +315,10 @@ async function handleDeleteAccount(acc: AccountWithStats) {
 const { groupDelete, previewGroupDelete, confirmGroupDelete, cancelGroupDelete } = useCookieGroupDelete()
 
 async function handleReverifyAccount(acc: AccountWithStats) {
+  const session = getTokenGeneration()
+  const from = accountsStore.activeAccount
   await systemStore.clearCooldown({ account_id: acc.id })
-  await accountsStore.activateAccount(acc.id)
+  if (session === getTokenGeneration()) await accountsStore.activateAccount(acc, from)
 }
 
 async function handleClearAccountCooldown(accountId: string) {
@@ -511,14 +513,12 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           :key="acc.id"
           :account="acc"
           :active="acc.id === activeId"
-          :activating="accountsStore.activatingId === acc.id"
           :force-expanded="forceExpandAllModels"
           :selectable="batchMode"
           :selected="selectedIds.has(acc.id)"
           @select="toggleSelected(acc.id)"
           @details="openDetails(acc.id)"
           @edit-group="groupEditor = acc"
-          @activate="accountsStore.activateAccount(acc.id)"
           @delete="handleDeleteAccount(acc)"
           @edit-name="editingAccount = acc"
           @clear-cooldown="

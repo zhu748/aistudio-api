@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, reactive, type Ref } from 'vue'
-import { accountsApi, editRevision, validProfileRevision, type EditField, type EditResult, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
+import { accountsApi, editRevision, validProfileRevision, type ActiveAccount, type EditField, type EditResult, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
   Account,
@@ -116,7 +116,8 @@ function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
   const listReady = ref(false)
-  const activeAccount = ref<Account | null>(null)
+  const activeAccount = ref<ActiveAccount | null>(null)
+  let activeRead = false
   const systemStore = useSystemStore()
   const rotationAccounts = computed<Record<string, AccountRotationStats>>(() => {
     return systemStore.rotation?.accounts || {}
@@ -240,6 +241,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     listReady.value = false
     accounts.value = []
     activeAccount.value = null
+    activeRead = false
+    activatingId.value = null
     presets.value = []
     groups.value = []
     presetState.value = 'loading'
@@ -288,6 +291,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         }
       }
 
+      activeRead = activeRes.status === 'fulfilled'
       if (activeRes.status === 'fulfilled') {
         activeAccount.value = activeRes.value
       } else {
@@ -480,20 +484,38 @@ export const useAccountsStore = defineStore('accounts', () => {
     return res !== null
   }
 
-  async function activateAccount(id: string) {
+  // Different rows still write one shared selection. Hold it through the fresh
+  // read; a delayed receipt must never replace newer account data on its own.
+  async function activateAccount(target: Pick<Account, 'id' | 'edit_instance'>, from = activeAccount.value) {
+    if (activatingId.value) return
+    const session = getTokenGeneration()
+    const { id, edit_instance: instance } = target
+    const revision = from?.active_revision
+    const upgrade = '无法核对账号激活版本，请升级服务并刷新列表。'
     activatingId.value = id
     try {
-      await withAction(() => accountsApi.activate(id), {
-        success: (updated) => {
-          // 激活成功后先就地更新激活账号，再交给 fetchAll 与后端对账
-          activeAccount.value = updated
-          return `已成功激活账号: ${updated.name || updated.email || updated.id}`
-        },
+      const receipt = await withAction(() => {
+        if (!activeRead || !from) throw new Error('未读到活跃账号，请刷新列表后再激活。')
+        if (!validProfileRevision(instance) || !validProfileRevision(revision)) throw new Error(upgrade)
+        return checkedChange(() => accountsApi.activate(id, instance, revision), upgrade, '未能确认激活结果，请核对最新活跃账号。')
+      }, {
         failure: '激活失败',
         refreshOnError: true,
+        refresh: () => {
+          activeRead = false
+          return fetchAll()
+        },
       })
+      if (!receipt || session !== getTokenGeneration()) return
+      const current = activeAccount.value
+      if (!activeRead || current?.id !== id || current.edit_instance !== instance ||
+        !validProfileRevision(current.active_revision) || current.active_revision === revision) {
+        useToastStore().warning('激活请求已提交，未确认当前活跃账号，请刷新核对。')
+      } else {
+        useToastStore().success(`已成功激活账号: ${current.name || current.email || id}`)
+      }
     } finally {
-      activatingId.value = null
+      if (session === getTokenGeneration()) activatingId.value = null
     }
   }
 

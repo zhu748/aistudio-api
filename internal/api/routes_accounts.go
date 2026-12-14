@@ -48,12 +48,15 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		active, ok := s.Store.Active()
+		active, revision, ok := s.Store.ActiveSelection()
 		if !ok {
 			s.writeJSON(w, 404, map[string]any{"detail": "没有活跃账号"})
 			return
 		}
-		s.writeJSON(w, 200, accountResponse(active, s.isAdminPasswordSession(r)))
+		s.writeJSON(w, 200, struct {
+			accountView
+			ActiveRevision string `json:"active_revision"`
+		}{accountResponse(active, s.isAdminPasswordSession(r)), revision})
 	case path == "/groups/list":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -162,6 +165,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.toggleAccountChecked(w, r)
 	case path == "/profile/checked":
 		s.editAccountProfileChecked(w, r)
+	case path == "/activate/checked":
+		s.activateAccountChecked(w, r)
 	case path == "/move/checked":
 		s.moveAccountChecked(w, r)
 	case path == "/import-cookies":
@@ -344,12 +349,16 @@ func (s *Server) syncActiveSession() {
 }
 
 func (s *Server) activateAccount(id string) (accounts.Meta, error) {
+	return s.activateAccountIf(id, nil)
+}
+
+func (s *Server) activateAccountIf(id string, check *accounts.ActivationCheck) (accounts.Meta, error) {
 	var meta accounts.Meta
 	var err error
 	if s.Client != nil && s.Client.Session != nil {
-		meta, err = s.Client.Session.ActivateAccount(s.Store, id)
+		meta, err = s.Client.Session.ActivateAccountIf(s.Store, id, check)
 	} else {
-		meta, err = s.Store.Activate(id, nil)
+		meta, err = s.Store.ActivateIf(id, check, nil)
 	}
 	if err == nil && s.Discovery != nil {
 		s.Discovery.InvalidateCache()
@@ -444,6 +453,50 @@ func (s *Server) checkedAccountPost(w http.ResponseWriter, r *http.Request) bool
 	w.Header().Set("Allow", http.MethodPost)
 	s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
 	return false
+}
+
+func (s *Server) activateAccountChecked(w http.ResponseWriter, r *http.Request) {
+	if !s.checkedAccountPost(w, r) {
+		return
+	}
+	var body struct {
+		ID             string `json:"id"`
+		Instance       string `json:"expected_instance"`
+		ActiveRevision string `json:"expected_active_revision"`
+	}
+	if err := decodeBodyLimit(r, &body, 1<<20); errors.Is(err, ErrBodyTooLarge) {
+		s.writeJSON(w, 413, map[string]string{"detail": "账号激活请求超过 1 MiB"})
+		return
+	} else if err != nil || !accounts.IsValidAccountID(body.ID) || !accounts.ValidProfileRevision(body.Instance) || !accounts.ValidProfileRevision(body.ActiveRevision) {
+		s.writeJSON(w, 400, map[string]string{"detail": "invalid request body"})
+		return
+	}
+	s.writeAccountActivation(w, r, body.ID, &accounts.ActivationCheck{Instance: body.Instance, ActiveRevision: body.ActiveRevision})
+}
+
+func (s *Server) writeAccountActivation(w http.ResponseWriter, r *http.Request, id string, check *accounts.ActivationCheck) {
+	meta, err := s.activateAccountIf(id, check)
+	if err != nil {
+		switch {
+		case errors.Is(err, accounts.ErrActivationConflict):
+			s.writeJSON(w, 409, map[string]string{"code": "account_activation_conflict", "detail": err.Error()})
+		case errors.Is(err, accounts.ErrAccountUnavailable):
+			s.writeJSON(w, 400, map[string]string{"detail": err.Error()})
+		case errors.Is(err, accounts.ErrAccountNotFound):
+			s.writeJSON(w, 404, map[string]string{"detail": err.Error()})
+		default:
+			s.writeJSON(w, 500, map[string]string{"detail": "切换失败"})
+		}
+		return
+	}
+	if s.Rotator != nil {
+		s.Rotator.ClearCooldown(id, "")
+	}
+	if check == nil {
+		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+		return
+	}
+	s.writeJSON(w, 200, map[string]any{"ok": true, "id": meta.ID, "edit_instance": meta.EditInstance(), "previous_revision": check.ActiveRevision})
 }
 
 func (s *Server) moveAccountChecked(w http.ResponseWriter, r *http.Request) {
@@ -613,22 +666,7 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		}
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
 	case action == "activate" && r.Method == http.MethodPost:
-		meta, err := s.activateAccount(id)
-		if err != nil {
-			switch {
-			case errors.Is(err, accounts.ErrAccountUnavailable):
-				s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
-			case errors.Is(err, accounts.ErrAccountNotFound):
-				s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
-			default:
-				s.writeJSON(w, 500, map[string]any{"detail": "切换失败"})
-			}
-			return
-		}
-		if s.Rotator != nil {
-			s.Rotator.ClearCooldown(id, "")
-		}
-		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+		s.writeAccountActivation(w, r, id, nil)
 	case action == "detect-email" && r.Method == http.MethodPost:
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()

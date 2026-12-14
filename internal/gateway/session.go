@@ -179,10 +179,15 @@ func (s *Session) setContext(c SessionContext) {
 
 // ActivateAccount publishes new credentials only after validation and persistence succeed.
 func (s *Session) ActivateAccount(store *accounts.Store, id string) (accounts.Meta, error) {
+	return s.ActivateAccountIf(store, id, nil)
+}
+
+// ActivateAccountIf keeps the same publication order for conditional switches.
+func (s *Session) ActivateAccountIf(store *accounts.Store, id string, check *accounts.ActivationCheck) (accounts.Meta, error) {
 	s.accountMu.Lock()
 	defer s.accountMu.Unlock()
 	var next SessionContext
-	meta, err := store.Activate(id, func(meta accounts.Meta) error {
+	meta, err := store.ActivateIf(id, check, func(meta accounts.Meta) error {
 		var err error
 		next, err = loadAccountContext(store.AuthPath(id), &meta)
 		return err

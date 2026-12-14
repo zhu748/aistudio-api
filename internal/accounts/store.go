@@ -178,6 +178,7 @@ type Store struct {
 	accounts    map[string]*Meta // immutable after publication; updates replace the pointer
 	order       []string
 	activeID    string
+	selection   string // process-local version of the selection, not the account profile
 	presets     map[string]*Preset
 	presetOrder []string
 	editEpoch   string
@@ -208,6 +209,7 @@ var (
 	ErrAccountNotFound       = errors.New("账号不存在")
 	ErrDeleteInvalidRevision = errors.New("expected_revision 须为 32 位小写十六进制字符串")
 	ErrDeleteConflict        = errors.New("子账号已变化，未删除。请核对最新资料后重新确认。")
+	ErrActivationConflict    = errors.New("活跃账号或目标账号已变化，未切换。请核对最新账号后再激活。")
 	ErrAccountUnavailable    = errors.New("账号已禁用或需要验证，无法切换为活跃账号")
 	ErrCookiesChanged        = errors.New("账号 Cookie 已变化，请重试")
 	ErrAccountProbeStale     = errors.New("探测期间账号已更新，请重新探测")
@@ -610,12 +612,32 @@ func (s *Store) Get(id string) (Meta, bool) {
 func (s *Store) Active() (Meta, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.activeLocked()
+}
+
+// ActiveSelection returns the selection and its revision from the same read.
+// Only console reads need a revision; ordinary Active calls don't allocate one.
+func (s *Store) ActiveSelection() (Meta, string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.activeLocked()
+	if !ok {
+		return Meta{}, "", false
+	}
+	if s.selection == "" {
+		s.selection = s.nextProfileRevision()
+	}
+	return m, s.selection, true
+}
+
+func (s *Store) activeLocked() (Meta, bool) {
 	if m, ok := s.accounts[s.activeID]; ok && m.Enabled && !m.VerificationRequired {
 		return cloneMeta(m), true
 	}
 	for _, id := range s.order {
 		if m := s.accounts[id]; m != nil && m.Enabled && !m.VerificationRequired {
 			s.activeID = id
+			s.selection = ""
 			if err := s.saveRegistryLocked(); err != nil {
 				logging.Warning("accounts", "saving fallback active account: %v", err)
 			}
@@ -634,12 +656,31 @@ func (s *Store) SetActive(id string) error {
 // Activate validates and prepares an eligible account before persisting the switch.
 // prepare runs under the store lock and must not call methods that lock the store.
 func (s *Store) Activate(id string, prepare func(Meta) error) (Meta, error) {
+	return s.ActivateIf(id, nil, prepare)
+}
+
+type ActivationCheck struct {
+	Instance       string
+	ActiveRevision string
+}
+
+// ActivateIf checks the displayed selection and the target instance under the
+// same lock as preparation and commit. A nil check keeps legacy semantics.
+func (s *Store) ActivateIf(id string, check *ActivationCheck, prepare func(Meta) error) (Meta, error) {
 	if !IsValidAccountID(id) {
 		return Meta{}, fmt.Errorf("invalid account id")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.accounts[id]
+	if check != nil {
+		active := s.accounts[s.activeID]
+		if !ok || check.Instance == "" || check.Instance != m.editInstance ||
+			active == nil || !active.Enabled || active.VerificationRequired ||
+			check.ActiveRevision == "" || check.ActiveRevision != s.selection {
+			return Meta{}, ErrActivationConflict
+		}
+	}
 	if !ok {
 		return Meta{}, ErrAccountNotFound
 	}
@@ -652,15 +693,16 @@ func (s *Store) Activate(id string, prepare func(Meta) error) (Meta, error) {
 			return Meta{}, err
 		}
 	}
-	if s.activeID == id {
-		return meta, nil
+	if s.activeID != id {
+		prev := s.activeID
+		s.activeID = id
+		if err := s.saveRegistryLocked(); err != nil {
+			s.activeID = prev
+			return Meta{}, err
+		}
 	}
-	prev := s.activeID
-	s.activeID = id
-	if err := s.saveRegistryLocked(); err != nil {
-		s.activeID = prev
-		return Meta{}, err
-	}
+	// Also consume a same-account selection, without rewriting the registry.
+	s.selection = ""
 	return meta, nil
 }
 
@@ -835,6 +877,9 @@ func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
 	if err := s.saveRegistryLocked(); err != nil {
 		s.accounts[meta.ID] = old
 		return errors.Join(err, s.writeMeta(old))
+	}
+	if meta.ID == s.activeID && (meta.editInstance != old.editInstance || !meta.Enabled || meta.VerificationRequired) {
+		s.selection = ""
 	}
 	return nil
 }
