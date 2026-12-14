@@ -280,3 +280,46 @@ func TestPresetApplyHTTPAuthAndDeploymentGuard(t *testing.T) {
 		t.Fatal("denied deployment writes dirtied account state")
 	}
 }
+
+func TestPresetApplyHTTPRejectsReusedIDBeforeActiveSwitch(t *testing.T) {
+	srv, _ := newTestServer(t, snapshotAdmin)
+	for _, row := range []accounts.Meta{{ID: "a", Enabled: true}, {ID: "b"}} {
+		if err := srv.Store.Create(row, map[string]string{"SAPISID": "fixture-" + row.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := srv.activateAccount("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store.SavePreset(accounts.Preset{ID: "p", Action: "snapshot", AccountIDs: []string{"b"}}); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	preview := func() accounts.PresetApplyPreview {
+		t.Helper()
+		return readPresetPreview(t, snapshotRequest(h, "GET", presetApplyBase+"p/preview", snapshotAdmin, ""))
+	}
+	apply := func(p accounts.PresetApplyPreview) *httptest.ResponseRecorder {
+		return snapshotRequest(h, "POST", presetApplyBase+"p/apply/checked", snapshotAdmin, presetApplyPayload(p.Revision))
+	}
+	old := preview()
+	checkSnapshotStatus(t, snapshotRequest(h, "DELETE", "/api/accounts/b", snapshotAdmin, ""), 200)
+	checkSnapshotStatus(t, snapshotRequest(h, "POST", "/api/accounts/import-bundle", snapshotAdmin,
+		`{"accounts":[{"id":"b","enabled":false,"name":"New","auth_user":"2","cookie_id":"other","cookies":{"SAPISID":"replacement"}}]}`), 200)
+	row, ok := srv.Store.Get("b")
+	if !ok || row.Enabled || row.AuthUser != "2" {
+		t.Fatalf("invalid replacement: %+v", row)
+	}
+	checkPresetApplyCode(t, apply(old), 409, "preset_conflict")
+	if srv.Store.ActiveID() != "a" || srv.Client.Session.Cookies()["SAPISID"] != "fixture-a" {
+		t.Fatal("stale request switched the active account")
+	}
+	fresh := preview()
+	if !slices.Equal(fresh.EnableIDs, []string{"b"}) || !slices.Equal(fresh.DisableIDs, []string{"a"}) {
+		t.Fatalf("stale request changed the account state: %+v", fresh)
+	}
+	checkSnapshotStatus(t, apply(fresh), 200)
+	if srv.Store.ActiveID() != "b" || srv.Client.Session.Cookies()["SAPISID"] != "replacement" {
+		t.Fatal("freshly confirmed preset did not activate the new account")
+	}
+}

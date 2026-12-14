@@ -15,13 +15,13 @@ var presetRevisionPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 var (
 	ErrPresetInvalidRevision = errors.New("expected_revision 须为 64 位小写十六进制字符串")
-	ErrPresetConflict        = errors.New("预设应用结果已变化，请重新预览后再确认")
+	ErrPresetConflict        = errors.New("未应用预设。方案或账号已变化，同一 ID 也可能是重新导入的账号。请核对账号列表后重新预览。")
 	ErrPresetNoTargets       = errors.New("该预设没有匹配的账号，未应用")
 )
 
 // PresetApplyPreview describes the complete result and changes for a preset.
-// Its revision is based on the impact shown to the user, not on other fields
-// (such as account notes, credentials, or preset timestamps).
+// Its revision binds the impact to the account instances in that preview.
+// Saved snapshots still match by ID across reimports and store restarts.
 type PresetApplyPreview struct {
 	PresetID           string   `json:"preset_id"`
 	PresetName         string   `json:"preset_name"`
@@ -105,7 +105,6 @@ func (s *Store) planPresetApplyLocked(id string, reviewed bool) (PresetApplyPrev
 	}
 	plan := PresetApplyPreview{
 		PresetID: id, PresetName: cmp.Or(p.Name, id),
-		EnabledAccountIDs: []string{}, DisabledAccountIDs: []string{},
 		EnableIDs: []string{}, DisableIDs: []string{}, MissingAccountIDs: []string{},
 	}
 	var accountSet map[string]struct{}
@@ -120,11 +119,21 @@ func (s *Store) planPresetApplyLocked(id string, reviewed bool) (PresetApplyPrev
 			}
 		}
 	}
-	// s.order is already sorted; do not clone account metadata for a plan.
+	// Every row appears in exactly one result list. Fill one buffer from
+	// both ends, then restore ascending order and isolate append capacity.
+	results := make([]string, len(s.order))
+	plan.EnabledAccountIDs = results[:0]
+	disabledStart := len(results)
+	instances := sha256.New()
 	for _, id := range s.order {
 		m := s.accounts[id]
 		if m == nil {
 			continue
+		}
+		if reviewed {
+			// One fixed-width instance tag per ID in sorted registry
+			// order. No second lookup or binding to ordinary edits.
+			instances.Write([]byte(m.editInstance))
 		}
 		if presetMatches(p, accountSet, m) {
 			plan.EnabledAccountIDs = append(plan.EnabledAccountIDs, id)
@@ -132,12 +141,16 @@ func (s *Store) planPresetApplyLocked(id string, reviewed bool) (PresetApplyPrev
 				plan.EnableIDs = append(plan.EnableIDs, id)
 			}
 		} else {
-			plan.DisabledAccountIDs = append(plan.DisabledAccountIDs, id)
+			disabledStart--
+			results[disabledStart] = id
 			if m.Enabled {
 				plan.DisableIDs = append(plan.DisableIDs, id)
 			}
 		}
 	}
+	plan.EnabledAccountIDs = slices.Clip(plan.EnabledAccountIDs)
+	plan.DisabledAccountIDs = results[disabledStart:]
+	slices.Reverse(plan.DisabledAccountIDs)
 	if reviewed {
 		for id := range accountSet {
 			if s.accounts[id] == nil {
@@ -147,7 +160,8 @@ func (s *Store) planPresetApplyLocked(id string, reviewed bool) (PresetApplyPrev
 		slices.Sort(plan.MissingAccountIDs)
 		explicitClear := p.Action == presetDisableAll || (p.Action == presetSnapshot && len(p.AccountIDs) == 0)
 		plan.Blocked = len(plan.EnabledAccountIDs) == 0 && !explicitClear
-		plan.Revision = presetApplyRevision(plan)
+		var sum [sha256.Size]byte
+		plan.Revision = presetApplyRevision(plan, instances.Sum(sum[:0]))
 	}
 	return plan, nil
 }
@@ -177,8 +191,9 @@ func containsFold(list []string, value string) bool {
 	return slices.ContainsFunc(list, func(candidate string) bool { return strings.EqualFold(candidate, value) })
 }
 
-func presetApplyRevision(plan PresetApplyPreview) string {
+func presetApplyRevision(plan PresetApplyPreview, instances []byte) string {
 	hash := sha256.New()
+	hash.Write(instances)
 	// Frame each string by its byte length and each list by its item
 	// count. Names can include the same delimiters as IDs or list entries.
 	var size [binary.MaxVarintLen64]byte

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -143,5 +144,133 @@ func TestPresetApplyCheckedRollsBackMetadataAndRegistryFailures(t *testing.T) {
 				t.Fatalf("retry not persisted: preview=%+v err=%v", q, err)
 			}
 		})
+	}
+}
+
+func TestPresetApplyBindsPoolInstancesOnlyForConfirmation(t *testing.T) {
+	// This snapshot changes two rows, and leaves one enabled and one disabled.
+	// Reusing any of those IDs changes the reviewed pool, not the saved preset.
+	for _, id := range []string{"enable", "disable", "on", "off"} {
+		t.Run(id, func(t *testing.T) {
+			store, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range []Meta{
+				{ID: "on", Enabled: true}, {ID: "off"},
+				{ID: "disable", Enabled: true}, {ID: "enable"},
+			} {
+				if err := store.Create(m, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			preset := Preset{ID: "today", Action: "snapshot", AccountIDs: []string{"enable", "on"}}
+			if err := store.SavePreset(preset); err != nil {
+				t.Fatal(err)
+			}
+			preview := func() PresetApplyPreview {
+				t.Helper()
+				plan, err := store.PreviewPresetApply(preset.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return plan
+			}
+			old := preview()
+			row, ok := store.Get(id)
+			if !ok {
+				t.Fatalf("missing %q", id)
+			}
+			if err := store.Delete(id); err != nil {
+				t.Fatal(err)
+			}
+			// Supply even the original name, dates and in-process tags.
+			if err := store.Create(row, nil); err != nil {
+				t.Fatal(err)
+			}
+			fresh := preview()
+			if fresh.Revision == old.Revision {
+				t.Fatal("same-ID replacement did not invalidate the confirmation")
+			}
+			expected := old
+			expected.Revision = fresh.Revision
+			if !reflect.DeepEqual(expected, fresh) {
+				t.Fatalf("expected unchanged projection: before=%+v after=%+v", old, fresh)
+			}
+			// Appending to a returned list must not corrupt its sibling.
+			extra := append(fresh.EnabledAccountIDs, "another")
+			if len(extra) != 3 || !slices.Equal(old.DisabledAccountIDs, fresh.DisabledAccountIDs) {
+				t.Fatal("append changed disabled IDs")
+			}
+			before, err := os.Stat(store.registryPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyPresetChecked(preset.ID, old.Revision); !errors.Is(err, ErrPresetConflict) {
+				t.Fatalf("stale confirmation: %v", err)
+			}
+			after, err := os.Stat(store.registryPath())
+			if err != nil || !os.SameFile(before, after) || preview().Revision != fresh.Revision {
+				t.Fatal("stale confirmation changed the pool")
+			}
+			if _, err := store.ApplyPresetChecked(preset.ID, fresh.Revision); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := NewStore(store.Dir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			final, err := reopened.PreviewPresetApply(preset.ID)
+			if err != nil || !slices.Equal(final.EnabledAccountIDs, preset.AccountIDs) || len(final.EnableIDs)+len(final.DisableIDs) != 0 {
+				t.Fatalf("preset no longer follows saved IDs: %+v %v", final, err)
+			}
+		})
+	}
+}
+
+func TestPresetApplyInstanceReassignmentAndRestart(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(Meta{ID: "a"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePreset(Preset{ID: "all", Action: "enable_all"}); err != nil {
+		t.Fatal(err)
+	}
+	preview := func() string {
+		t.Helper()
+		p, err := s.PreviewPresetApply("all")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Revision
+	}
+	before := preview()
+	if _, err := s.Edit("a", func(m *Meta) { m.Group, m.Notes, m.Name, m.Tier = "new", "note", "name", "Other" }); err != nil {
+		t.Fatal(err)
+	}
+	if preview() != before {
+		t.Fatal("unrelated edits invalidated an all-accounts plan")
+	}
+	for _, authUser := range []string{"2", "0"} {
+		if _, err := s.Edit("a", func(m *Meta) { m.AuthUser = authUser }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ApplyPresetChecked("all", before); !errors.Is(err, ErrPresetConflict) {
+			t.Fatalf("reassigned identity: %v", err)
+		}
+	}
+	before = preview()
+	s, err = NewStore(s.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyPresetChecked("all", before); !errors.Is(err, ErrPresetConflict) {
+		t.Fatalf("pre-restart preview: %v", err)
+	}
+	if _, err := s.ApplyPresetChecked("all", preview()); err != nil {
+		t.Fatal(err)
 	}
 }
