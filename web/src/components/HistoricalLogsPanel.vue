@@ -36,7 +36,7 @@ if (props.previous) {
   initial.search = props.previous.search
   initial.level = props.previous.level
 }
-const { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate } = useArchivePager(
+const { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate, returnTarget } = useArchivePager(
   initial,
   (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
 )
@@ -47,10 +47,10 @@ const controls = ref<HTMLElement>()
 const draft = computed(() => search.value !== displayedFilters.value.search || level.value !== displayedFilters.value.level)
 const turnError = ref(false)
 function position(): ArchivePosition | undefined {
-  if (!panel.value || !pane.value || !displayed.value.items.length) return
-  const { search: applied, level: severity } = displayedFilters.value
+  if (!panel.value || !pane.value) return
+  const { page, filters: { search: applied, level: severity } } = returnTarget()
   return {
-    page: displayed.value.page, top: pane.value.scrollTop, height: panel.value.offsetHeight,
+    page, top: pane.value.scrollTop, height: panel.value.offsetHeight,
     search: applied, level: severity, draftSearch: search.value, draftLevel: level.value,
   }
 }

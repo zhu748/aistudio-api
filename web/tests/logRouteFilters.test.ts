@@ -1445,3 +1445,178 @@ test.each(['evicted', 'long path'])('a missing log scope after %s returns paused
     move(1, path)
     expect(entry.take(path)).toBeUndefined()
   }))
+
+test.each(['paused', 'active', 'archive', 'oversized'])('an in-place push keeps the first %s visit for Back', mode =>
+  withLogHistory((entry, move) => {
+    const first = '/logs?request_id=r1'
+    const prior = mode === 'archive' ? archiveReturn : { ...backToLive, live: mode === 'active',
+      search: mode === 'oversized' ? 'x'.repeat(8193) : 'term A' }
+    const reuse = mock((target: unknown) => target === undefined ? prior : undefined)
+    move(1, first)
+    entry.take(first, reuse)
+    move(2, '/logs')
+    expect(entry.jump('/logs')).toBe(false)
+    expect(reuse.mock.calls).toEqual([[undefined]])
+    move(1, first, '/logs')
+    expect(entry.jump(first)).toBe(true)
+    entry.displace(() => backToLive)
+    expect(entry.take(first)).toEqual(mode === 'oversized' ? null : prior)
+
+    // A new push to B's old URL and position must not consume B's controls.
+    move(2, '/logs')
+    expect(entry.jump('/logs')).toBe(false)
+    expect(reuse).toHaveBeenCalledTimes(2)
+  }))
+
+test('a same-position replace updates the saved URL and does not create a second visit', () =>
+  withLogHistory((entry, move) => {
+    const reuse = mock(() => archiveReturn)
+    move(1, '/logs')
+    entry.take('/logs', reuse)
+    move(1, '/logs?model=x', '', true)
+    expect(entry.jump('/logs?model=x')).toBe(false)
+    expect(reuse).not.toHaveBeenCalled()
+    move(2, '/logs')
+    entry.jump('/logs')
+    expect(reuse).toHaveBeenCalledTimes(1)
+    move(3, '/settings')
+    entry.jump()
+    entry.displace(() => backToLive)
+    move(1, '/logs?model=x', '/logs')
+    expect(entry.take('/logs?model=x')).toEqual(archiveReturn)
+    expect(reuse).toHaveBeenCalledTimes(1)
+  }))
+
+test.each(['empty', 'failure', 'pending'])('an archive with %s results keeps the submitted target and the unsent form', async mode => {
+  const { d, read } = panel()
+  await flushRefreshFeedback()
+  d.panel.value = { offsetHeight: 600 }
+  d.pane.value = { scrollTop: 0, querySelector: () => null }
+  const reply = Promise.withResolvers<ReturnType<typeof archiveResult>>()
+  if (mode === 'failure') read.mockRejectedValueOnce(new Error('unavailable'))
+  if (mode === 'pending') read.mockReturnValueOnce(reply.promise)
+  d.search.value = 'applied'
+  d.level.value = 'WARNING'
+  const task = d.submitDraft()
+  if (mode !== 'pending') await task
+  d.search.value = 'edited'
+  d.level.value = 'ERROR'
+  expect(d.position()).toEqual({
+    page: 1, height: 600, top: 0, search: 'applied', level: 'WARNING', draftSearch: 'edited', draftLevel: 'ERROR',
+  })
+  if (mode === 'pending') {
+    reply.resolve(archiveResult(1))
+    await task
+  }
+})
+
+test.each(['local', 'scope', 'linked padding'])('a live revisit restores all controls before deciding whether to reconnect: %s', async mode => {
+  const owner = slot()
+  const take = spyOn(owner, 'take')
+  const ui = liveRows(false, { request_id: 'req-A', search: 'linked' }, owner)
+  const { d } = ui
+  const reuse = take.mock.calls[0]![1]!
+  d.logContainer.value = {}
+  d.liveSection.value = { offsetHeight: 650 }
+  d.searchInput.value = 'typed A'
+  d.order.value = 'asc'
+  await nextTick()
+  const first = ui.source()
+  const prior = reuse(undefined)
+  expect(prior).toMatchObject({ request: 'req-A', search: 'typed A', order: 'asc', live: true })
+  await ui.navigate({ request_id: ['old', 'req-A'] })
+  expect(ui.state()).toEqual({ ...defaults, request_id: 'req-A' })
+  d.searchInput.value = 'typed B'
+  d.order.value = 'desc'
+  await nextTick()
+  const target = mode === 'local' ? prior : { ...prior, account: ' acct ', category: 'system', level: 'WARNING' }
+  const linked = mode === 'linked padding' ? { account_id: ' acct ' } : {}
+  expect(reuse(target)).toMatchObject({ search: 'typed B', order: 'desc' })
+  await ui.navigate({ request_id: 'req-A', search: 'linked', ...linked })
+  expect([d.order.value, d.search.value, d.searchInput.value]).toEqual(['asc', 'typed A', 'typed A'])
+  jest.advanceTimersByTime(500)
+  expect(d.search.value).toBe('typed A')
+  expect(first.closed).toBe(mode !== 'local')
+  if (mode === 'local') expect(ui.source()).toBe(first)
+  else expect(Object.fromEntries(new URL(ui.source().url, 'http://local').searchParams)).toMatchObject({
+    request_id: 'req-A', category: 'system', account_id: mode === 'linked padding' ? ' acct ' : 'acct', level: 'WARNING',
+  })
+  await ui.navigate({ search: 'next', request_id: 'next' })
+  expect([d.search.value, d.requestFilter.value]).toEqual(['next', 'next'])
+})
+
+test('lost, paused, archive and focused log destinations require an isolated view', () => {
+  const owner = slot()
+  const take = spyOn(owner, 'take')
+  const { d } = liveRows(false, {}, owner)
+  d.logContainer.value = {}
+  d.liveSection.value = { offsetHeight: 650 }
+  const reuse = take.mock.calls[0]![1]!
+  for (const target of [null, archiveReturn, backToLive, { ...backToLive, live: false, anchor: undefined }])
+    expect(reuse(target)).toBeUndefined()
+  const active = { ...backToLive, anchor: undefined }
+  d.live.value = false
+  expect(reuse(active)).toBeUndefined()
+  d.live.value = true
+  d.historical.value = true
+  expect(reuse(active)).toBeUndefined()
+})
+
+test('live history compares the final wire ID, not an intermediate combination of link and draft', async () => {
+  const owner = slot()
+  const take = spyOn(owner, 'take')
+  const ui = liveRows(false, { request_id: ' A ' }, owner)
+  const { d } = ui
+  const reuse = take.mock.calls[0]![1]!
+  d.logContainer.value = {}
+  d.liveSection.value = { offsetHeight: 650 }
+  d.requestFilter.value = 'A'
+  await nextTick(); jest.advanceTimersByTime(300)
+  const first = ui.source()
+  const prior = reuse(undefined)
+  await ui.navigate({ request_id: 'A' })
+  d.requestFilter.value = ' A '
+  await nextTick(); jest.advanceTimersByTime(300)
+  expect(ui.source()).toBe(first)
+  const second = reuse(prior)
+  await ui.navigate({ request_id: ' A ' })
+  jest.advanceTimersByTime(300)
+  expect([d.requestFilter.value, d.requestId.value]).toEqual(['A', 'A'])
+  expect(ui.source()).toBe(first)
+  reuse(second)
+  await ui.navigate({ request_id: 'A' })
+  jest.advanceTimersByTime(300)
+  expect([d.requestFilter.value, d.requestId.value]).toEqual([' A ', 'A'])
+  expect(ui.source()).toBe(first)
+  expect(first.closed).toBe(false)
+})
+
+test.each([true, false])('an archive return preserves the inactive subscriber and its controls (live=%s)', async live => {
+  const standby = { live, level: 'WARNING', order: 'asc' as const, autoScroll: false, search: 'live draft' }
+  const owner = slot({ ...archiveReturn, standby })
+  const ui = liveRows(false, {}, owner)
+  const { d } = ui
+  expect(ui.source()).toBeUndefined()
+  expect(d.historical.value).toBe(true)
+  expect([d.live.value, d.level.value, d.order.value, d.searchInput.value]).toEqual([live, 'WARNING', 'asc', 'live draft'])
+  d.historical.value = false
+  await nextTick()
+  expect(!!ui.source()).toBe(live)
+  d.historical.value = true
+  await nextTick()
+  d.panel.value = { position: () => archiveReturn }
+  ui.leave('r1')
+  expect(owner.displace.mock.results[0].value.standby).toEqual(standby)
+})
+
+test('the inactive live filter is charged to the same archive return limit', () =>
+  withLogHistory((entry, move) => {
+    const standby = { live: false, level: 'WARNING', order: 'asc' as const, autoScroll: true, search: 'x'.repeat(8192) }
+    move(1, '/logs')
+    entry.take('/logs')
+    move(2, '/settings')
+    entry.jump()
+    entry.displace(() => ({ ...archiveReturn, standby }))
+    move(1, '/logs', '/settings')
+    expect(entry.take('/logs')).toBeNull()
+  }))

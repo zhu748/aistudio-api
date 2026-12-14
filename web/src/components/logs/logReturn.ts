@@ -12,32 +12,45 @@ export interface ArchivePosition {
   draftLevel: string
 }
 
-export interface LivePosition {
+interface LiveControls {
   live: boolean
   order: 'asc' | 'desc'
   autoScroll: boolean
   search: string
   level: string
+}
+
+export interface LivePosition extends LiveControls {
   height: number
   anchor?: { ring: string; seq: number; offset: number }
 }
 
-type LogReturn = (ArchivePosition | LivePosition) & {
+// The archive tab hides (but does not reset) the live controls.
+type ArchiveReturn = ArchivePosition & { standby?: LiveControls }
+export type LogReturn = (ArchiveReturn | LivePosition) & {
   category: string
   request: string
   model: string
   account: string
 }
 
+// Return the outgoing controls only if this view can handle the incoming
+// visit in place. Otherwise the normal unmount captures the outgoing state.
+type Reuse = (destination: LogReturn | null | undefined) => LogReturn | undefined
+
+function stringLength(fields: object) {
+  let size = 0
+  for (const value of Object.values(fields)) if (typeof value === 'string') size += value.length
+  return size
+}
+
 export function createLogReturn() {
   const history = createHistoryReturns<LogReturn>(query => {
-    let size = 'live' in query && query.anchor ? query.anchor.ring.length : 0
-    for (const value of Object.values(query)) {
-      if (typeof value === 'string') size += value.length
-    }
-    return size
+    const extra = 'live' in query ? query.anchor : query.standby
+    return stringLength(query) + (extra ? stringLength(extra) : 0)
   })
   let mounted: HistoryEntry | undefined
+  let reuse: Reuse | undefined
   // Only populated between the committed jump and the replacement view's setup.
   let arriving: (HistoryEntry & { query: LogReturn | null }) | undefined
 
@@ -51,7 +64,10 @@ export function createLogReturn() {
       const next = historyEntry(path)
       if (next && mounted && next.position !== mounted.position) {
         const query = history.take(next)
-        if (query !== undefined) {
+        // Runs in the layout, before the reused view applies linked fields.
+        const previous = history.owns() ? reuse?.(query) : undefined
+        if (previous) history.save(mounted, previous)
+        else if (query !== undefined) {
           arriving = { ...next, query }
           return true
         }
@@ -62,8 +78,10 @@ export function createLogReturn() {
     displace(read: () => LogReturn | undefined) {
       history.leave(mounted, read)
       mounted = undefined
+      reuse = undefined
     },
-    take(path: string) {
+    take(path: string, onReuse?: Reuse) {
+      reuse = onReuse
       mounted = historyEntry(path)
       const entry = arriving
       arriving = undefined

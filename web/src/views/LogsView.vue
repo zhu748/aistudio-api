@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
 import { useRoute } from 'vue-router'
-import { logReturnKey, type LivePosition } from '@/components/logs/logReturn.ts'
+import { logReturnKey, type LivePosition, type LogReturn } from '@/components/logs/logReturn.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -22,12 +22,17 @@ import { useReadOwner } from '@/composables/useReadOwner.ts'
 const route = useRoute()
 // Compare the selected value, not the array. Earlier occurrences and
 // unrelated navigation must not reset a local edit or replace a live stream.
-function linkedFilter(key: string) {
-  const linked = computed(() => lastQueryValue(route.query[key]))
-  const draft = ref(linked.value ?? '')
-  watch(linked, value => { draft.value = value ?? '' })
+const linked = computed(() => ({
+  category: linkedCategory(),
+  request: lastQueryValue(route.query.request_id),
+  model: lastQueryValue(route.query.model),
+  account: lastQueryValue(route.query.account_id),
+  search: lastQueryValue(route.query.search),
+}))
+function linkedFilter(key: 'request' | 'model' | 'account') {
+  const draft = ref(linked.value[key] ?? '')
   // Keep the original padding for a linked value. Trim only a different draft.
-  const sent = computed(() => draft.value === linked.value ? draft.value : draft.value.trim())
+  const sent = computed(() => draft.value === linked.value[key] ? draft.value : draft.value.trim())
   return [draft, sent] as const
 }
 function linkedCategory() {
@@ -37,19 +42,20 @@ function linkedCategory() {
   const match = /^\p{White_Space}*(?:(model|system|thought_signature|all)\p{White_Space}*)?$/u.exec(raw.toLowerCase())
   return match ? match[1] ?? 'model' : raw
 }
-const category = ref(linkedCategory() ?? 'model')
-watch(linkedCategory, value => { category.value = value ?? 'model' })
-const [requestFilter, requestId] = linkedFilter('request_id')
+const category = ref(linked.value.category ?? 'model')
+const [requestFilter, requestId] = linkedFilter('request')
 const [modelFilter, model] = linkedFilter('model')
-const [accountFilter, accountId] = linkedFilter('account_id')
+const [accountFilter, accountId] = linkedFilter('account')
 const logReturn = inject(logReturnKey, null)
-const returned = logReturn?.take(route.fullPath)
-const previousLive = returned && 'live' in returned ? returned : undefined
+let resuming: (LogReturn & LivePosition) | undefined
+const returned = logReturn?.take(route.fullPath, reuseLogView)
+const previousPosition = returned && 'live' in returned ? returned : undefined
+const previousLive = returned && 'page' in returned ? returned.standby : previousPosition
 const panel = ref<InstanceType<typeof HistoricalLogsPanel>>()
 const previous = shallowRef(returned && 'page' in returned ? returned : undefined)
 const historical = ref(!!previous.value)
-if (returned) {
-  const { category: selected, request, model, account } = returned
+if (returned) applyScope(returned)
+function applyScope({ category: selected, request, model, account }: LogReturn) {
   category.value = selected
   requestFilter.value = request
   modelFilter.value = model
@@ -66,8 +72,7 @@ const capacity = ref(0)
 const loadError = ref('')
 const level = ref(previousLive?.level ?? 'INFO')
 const linkedSearchRevision = ref(0)
-const linkedSearch = computed(() => lastQueryValue(route.query.search))
-const searchInput = ref(previousLive?.search ?? linkedSearch.value ?? '')
+const searchInput = ref(previousLive?.search ?? linked.value.search ?? '')
 const search = ref(searchInput.value)
 const order = ref(previousLive?.order ?? 'desc')
 const live = ref(returned !== null && (previousLive?.live ?? true))
@@ -302,18 +307,55 @@ function captureAnchor(pane: HTMLElement, request: string) {
   return { ring: row.ring_id, seq: row.ring_seq, offset: link.getBoundingClientRect().top - pane.getBoundingClientRect().top }
 }
 
-function readLogPosition(request = '') {
+function readLogPosition(request = ''): LogReturn | undefined {
   const pane = logContainer.value
-  const position = historical.value ? panel.value?.position() : pane && liveSection.value && {
-    live: live.value, order: order.value, autoScroll: autoScroll.value,
-    search: searchInput.value, level: level.value, height: liveSection.value.offsetHeight,
-    anchor: request ? captureAnchor(pane, request) : undefined,
+  const scope = {
+    category: category.value, request: requestFilter.value, model: modelFilter.value, account: accountFilter.value,
   }
-  if (position) return {
-    ...position, category: category.value, request: requestFilter.value,
-    model: modelFilter.value, account: accountFilter.value,
+  const controls = {
+    live: live.value, order: order.value, autoScroll: autoScroll.value, search: searchInput.value, level: level.value,
+  }
+  if (historical.value) {
+    const archive = panel.value?.position()
+    if (archive) return { ...scope, ...archive, standby: controls }
+  } else if (pane && liveSection.value) {
+    return {
+      ...scope, ...controls, height: liveSection.value.offsetHeight,
+      anchor: request ? captureAnchor(pane, request) : undefined,
+    }
   }
 }
+
+// A new visit inherits unchanged controls. Two active views without an
+// anchor can also exchange controls in place. Let the connection watcher
+// compare the final server scope once, without reopening for a local edit.
+function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined {
+  if (next === undefined) return readLogPosition()
+  if (!next || !('live' in next) || !next.live || next.anchor || !live.value || historical.value || restoring.value) return
+  const source = readLogPosition()
+  if (source) resuming = next
+  return source
+}
+
+watch(linked, (next, old) => {
+  if (resuming) {
+    applyScope(resuming)
+    level.value = resuming.level
+    order.value = resuming.order
+    autoScroll.value = resuming.autoScroll
+    searchInput.value = search.value = resuming.search
+    resuming = undefined
+    return
+  }
+  if (next.category !== old.category) category.value = next.category ?? 'model'
+  if (next.request !== old.request) requestFilter.value = next.request ?? ''
+  if (next.model !== old.model) modelFilter.value = next.model ?? ''
+  if (next.account !== old.account) accountFilter.value = next.account ?? ''
+  if (next.search !== old.search) {
+    searchInput.value = search.value = next.search ?? ''
+    linkedSearchRevision.value++
+  }
+})
 
 // Capture only on a committed departure. The original row is still in the
 // DOM, but the route already identifies the destination (Back or Forward).
@@ -323,7 +365,7 @@ onBeforeUnmount(() => logReturn?.displace(() =>
 
 // Reserve the section, including the wrapping header, for router scroll restoration.
 // Restore the inner position only on the first snapshot, never on reconnect.
-const restoring = shallowRef<LivePosition | undefined>(previousLive?.live ? previousLive : undefined)
+const restoring = shallowRef<LivePosition | undefined>(previousPosition?.live ? previousPosition : undefined)
 // A gesture cancels just the pending focus. Collapsing the placeholder on
 // pointerdown can move the pause button out from under the pointer before click.
 function skipAnchor() {
@@ -631,10 +673,6 @@ const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
   clearScope: () => { entries.value = []; logGap.value = undefined; loadError.value = '' },
 })
 
-watch(linkedSearch, value => {
-  searchInput.value = search.value = value ?? ''
-  linkedSearchRevision.value++
-})
 watch([searchInput, historical], ([text, archive], _, onCleanup) => {
   // Seed the archive before it mounts. A later live timer must not replace an archive draft.
   if (archive) {

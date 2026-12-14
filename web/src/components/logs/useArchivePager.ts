@@ -93,5 +93,11 @@ export function useArchivePager<Filters>(
     error.value = ''
   }
 
-  return { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate }
+  // With no rows there is no displayed page to revisit. Keep the last
+  // submitted target (including an unfinished read), not a later draft.
+  function returnTarget() {
+    return displayed.value.items.length ? { page: displayed.value.page, filters: displayedFilters.value } : submitted
+  }
+
+  return { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate, returnTarget }
 }
