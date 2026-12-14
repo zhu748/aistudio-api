@@ -25,6 +25,7 @@ import type { LogPosition } from '@/composables/requestReturn.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { useHistoryExport } from '@/stores/historyExport.ts'
 import { useSystemStore } from '@/stores/system.ts'
+import { useRequestPreviewPosition } from './useRequestPreviewPosition.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
@@ -118,6 +119,12 @@ const signatureHasRisk = computed(() => {
   // 兄弟 FC 不带签名是上游正常形态，用 fc_unsigned 会误报。
   return signatureRejected.value || bareLeadTurns.value > 0 || t.replay.conflicts > 0 || t.client_in.dropped > 0
 })
+const preview = useRequestPreviewPosition(
+  () => record.value?.request_id,
+  () => tab.value === 'payload',
+  // The parent replaces this marker on every history entry, not on tab clicks.
+  () => props.logVisit,
+)
 const previewReads = useReadOwner()
 const previewSession = getTokenGeneration()
 let pendingPreviews: Promise<void> | undefined
@@ -626,11 +633,12 @@ function value(number: unknown) {
             <p class="font-mono text-xs break-all">
               {{ clientRequest.method }} {{ clientRequest.target }} · {{ clientRequest.body_bytes.toLocaleString() }} 字节
             </p>
-            <details>
+            <details :ref="preview.client">
               <summary class="cursor-pointer text-slate-500 text-xs">
                 客户端请求头（鉴权凭据已打码）
               </summary>
               <RequestJsonPreview
+                :ref="preview.clientHeaders"
                 class="mt-2 rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all"
                 :value="clientRequest.headers"
               />
@@ -653,13 +661,17 @@ function value(number: unknown) {
             >
               页面仅显示正文开头，下载可获取完整的已采集内容。
             </p>
-            <pre class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all">{{ clientRequest.body ?? '（正文已省略）' }}</pre>
+            <pre
+              :ref="preview.body"
+              class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all"
+            >{{ clientRequest.body ?? '（正文已省略）' }}</pre>
           </template>
           <template v-else-if="payload?.available">
             <p class="text-amber-700 text-xs">
               此记录只有旧版脱敏正文，没有保留原始格式。
             </p>
             <RequestJsonPreview
+              :ref="preview.legacy"
               class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all"
               :value="payload.payload?.body"
             />
@@ -672,7 +684,10 @@ function value(number: unknown) {
             开启「保存客户端原始请求」以采集后续请求
           </router-link>
         </section>
-        <details class="rounded-xl border border-amber-200 bg-amber-50/50 p-4 space-y-3">
+        <details
+          :ref="preview.snapshot"
+          class="rounded-xl border border-amber-200 bg-amber-50/50 p-4 space-y-3"
+        >
           <summary class="cursor-pointer font-semibold text-amber-900">
             转换后的上游请求快照（本程序 → Google）
           </summary>
@@ -730,6 +745,7 @@ function value(number: unknown) {
                 请求头（{{ Object.keys(upstream.upstream.headers).length }} 个，凭据仅保留长度）
               </p>
               <RequestJsonPreview
+                :ref="preview.headers"
                 class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all"
                 :value="upstream.upstream.headers"
               />
@@ -739,6 +755,7 @@ function value(number: unknown) {
                 wire 请求体（{{ upstream.upstream.body_bytes.toLocaleString() }} 字节，证明字段已脱敏）
               </p>
               <RequestJsonPreview
+                :ref="preview.wire"
                 class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all"
                 :value="upstream.upstream.wire_body"
                 :indent="1"
@@ -749,6 +766,7 @@ function value(number: unknown) {
                 上游响应样本（最多 64 KiB）
               </p>
               <pre
+                :ref="preview.sample"
                 class="rounded-lg bg-slate-950 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all"
                 :class="
                   (upstream.success ?? ((upstream.response?.status ?? 0) >= 200 && (upstream.response?.status ?? 0) < 300))
@@ -773,6 +791,7 @@ function value(number: unknown) {
               返回客户端的响应正文（已脱敏）
             </h3>
             <RequestJsonPreview
+              :ref="preview.response"
               class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all"
               :value="payload.payload?.response_body"
               missing="未采集或已省略"
@@ -785,7 +804,7 @@ function value(number: unknown) {
             响应正文超过采集上限，已省略。
           </p>
         </template>
-        <details>
+        <details :ref="preview.usage">
           <summary class="cursor-pointer text-slate-500">
             原始用量元数据
           </summary>

@@ -929,3 +929,149 @@ test('a different hidden log visit does not refetch the visible previews', async
   expect(read.mock.calls.map(([params]) => params.get('page'))).toEqual(['3'])
   expect(logPane(ui).scrollTop).toBe(273)
 })
+
+function previewControls(ui: ReturnType<typeof fixture>) {
+  const nodes = ui.root.descendants
+  const boxes = nodes.filter(node => node.tag === 'details') as (Node & { open: boolean })[]
+  const panes = nodes.filter(node => node.tag === 'pre') as (Node & { scrollTop: number })[]
+  return {
+    boxes, panes,
+    position: () => ({ open: boxes.map(box => !!box.open), tops: panes.map(pane => pane.scrollTop ?? 0) }),
+  }
+}
+
+function samples(ui: ReturnType<typeof fixture>, legacy = false) {
+  const body = legacy ? { body: ['legacy'] } : {
+    client_request: { headers: [['Example', 'one']], body: 'client', body_bytes: 6, complete: true },
+  }
+  ui.calls.at(-2)!.respond(Response.json({ available: true, payload: { ...body, response_body: ['returned'] } }))
+  ui.calls.at(-1)!.respond(Response.json({
+    available: true, upstream: { headers: { Example: 'two' }, wire_body: ['wire'], body_bytes: 12 },
+    response: { body: 'sample' },
+  }))
+}
+
+test.each(['current', 'legacy'])('tab return restores independent %s preview panes once, before either refresh', async mode => {
+  const ui = fixture()
+  samples(ui, mode === 'legacy')
+  await flush()
+  const original = previewControls(ui)
+  original.boxes.forEach(box => { box.open = true })
+  original.panes.slice(0, -1).forEach((pane, i) => { pane.scrollTop = (i + 1) * 61 })
+  const expected = original.position()
+  await ui.click('执行过程')
+  expect(previewText(ui)).toEqual([])
+  await ui.click('调用概览')
+  await ui.click('请求与响应')
+  const back = previewControls(ui)
+  expect(back.panes[0]).not.toBe(original.panes[0])
+  expect(back.position()).toEqual(expected)
+  back.panes[0].scrollTop = 249
+  back.boxes.at(-2)!.open = false
+  const changed = back.position()
+  samples(ui, mode === 'legacy')
+  await flush()
+  expect(previewControls(ui).position()).toEqual(changed)
+  expect(ui.calls).toHaveLength(4)
+  expect(ui.recordReads()).toBe(1)
+})
+
+test.each(['client', 'snapshot', 'usage'])('a native %s collapse drops only that section and skips hidden layout', async mode => {
+  const ui = fixture()
+  samples(ui)
+  await flush()
+  const { boxes, panes } = previewControls(ui)
+  const open = ['client', 'snapshot', 'usage'].map(name => name !== mode)
+  boxes.forEach((box, i) => { box.open = open[i] })
+  const tops = [open[0], true, open[1], open[1], open[1], true, false].map((shown, i) => shown ? i + 101 : 0)
+  panes.forEach((pane, i) => {
+    if (tops[i]) pane.scrollTop = tops[i]
+    else Object.defineProperty(pane, 'scrollTop', { get() { throw new Error('unexpected layout') } })
+  })
+  await ui.click('执行过程')
+  await ui.click('请求与响应')
+  expect(previewControls(ui).position()).toEqual({ open, tops })
+})
+
+test.each(['close', 'change', 'session', 'clear', 'missing', 'visit', 'reused'])(
+  'a preview position belongs to a single dialog visit: %s', async mode => {
+    const ui = fixture(finished, true)
+    samples(ui)
+    ui.history[0].reply(ui.response())
+    await flush()
+    const { boxes, panes } = previewControls(ui)
+    boxes.forEach(box => { box.open = true })
+    panes[4].scrollTop = 645
+    if (mode !== 'reused') await ui.click('执行过程')
+    if (mode === 'close' || mode === 'change') {
+      if (mode === 'close') { ui.props.requestId = ''; await nextTick() }
+      ui.props.requestId = mode === 'close' ? 'A +/汉字' : 'B'
+      await nextTick()
+    } else if (mode === 'session') setToken(getToken())
+    else if (mode === 'clear') {
+      const clearing = ui.clear()
+      ui.history.at(-1)!.reply(Response.json({ removed: 1 }))
+      await clearing
+    } else if (mode === 'missing') {
+      await ui.click('刷新')
+      ui.history.at(-1)!.reply(Response.json({ detail: 'missing' }, { status: 404 }))
+      await flush()
+      await ui.click('重试')
+    } else ui.props.logVisit = { page: 1, top: 0 }
+    await nextTick()
+    if (ui.history.length > 1) ui.history.at(-1)!.reply(ui.response())
+    await flush()
+    if (mode !== 'reused') await ui.click('请求与响应')
+    if (ui.calls.length === 4) samples(ui)
+    await flush()
+    const current = previewControls(ui)
+    expect(current.position()).toEqual({ open: [false, false, false], tops: Array(7).fill(0) })
+    expect(ui.calls).toHaveLength(mode === 'session' || mode === 'reused' ? 2 : 4)
+  })
+
+test('preview errors and retries do not replay positions or reopen a native disclosure', async () => {
+  const ui = fixture()
+  samples(ui)
+  await flush()
+  const { boxes, panes } = previewControls(ui)
+  boxes[1].open = true
+  panes[4].scrollTop = 645
+  await ui.click('执行过程')
+  await ui.click('请求与响应')
+  ui.calls[2].reply('body failed', 503)
+  ui.calls[3].reply('snapshot failed', 503)
+  await flush()
+  const back = previewControls(ui)
+  expect(back.boxes[1].open).toBe(true)
+  expect(back.panes[4].scrollTop).toBe(645)
+  expect(ui.root.label).toContain('snapshot failed')
+  back.panes[4].scrollTop = 230
+  back.boxes[1].open = false
+  await ui.click('刷新')
+  samples(ui)
+  await flush()
+  expect(previewControls(ui).boxes[1].open).toBe(false)
+  expect(previewControls(ui).panes[4].scrollTop).toBe(230)
+  expect(ui.root.label).not.toContain('snapshot failed')
+})
+
+test('no scroll handoff to a different body format or a newly available snapshot', async () => {
+  const ui = fixture()
+  samples(ui)
+  await flush()
+  const { boxes, panes } = previewControls(ui)
+  boxes[1].open = true
+  panes[1].scrollTop = 366
+  panes[4].scrollTop = 645
+  await ui.click('执行过程')
+  await ui.click('请求与响应')
+  expect(previewControls(ui).panes[1].scrollTop).toBe(366)
+  ui.calls[2].respond(Response.json({ available: true, payload: { body: ['legacy'] } }))
+  ui.calls[3].respond(Response.json({ available: false }))
+  await flush()
+  expect(previewControls(ui).panes[0].scrollTop ?? 0).toBe(0)
+  await ui.click('刷新')
+  samples(ui)
+  await flush()
+  expect(previewControls(ui).position()).toEqual({ open: [false, true, false], tops: Array(7).fill(0) })
+})
