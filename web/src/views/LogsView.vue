@@ -171,14 +171,53 @@ function matchesSearch(entry: LogEntry, needle: string) {
   return index.found
 }
 
+// Match the gateway's minimum-level semantics, including legacy aliases.
+// The previous snapshot stays available while paused or awaiting a reconnect.
+function levelRank(value?: string) {
+  switch (value?.trim().toUpperCase()) {
+    case 'DEBUG': return 10
+    case 'WARN':
+    case 'WARNING': return 30
+    case 'ERROR': return 40
+    case 'FATAL':
+    case 'CRITICAL': return 50
+    default: return 20 // INFO
+  }
+}
+
+// Track a lower bound once per received batch, not once per retained row
+// on every tick. Eviction and clear can only leave this bound too low,
+// in which case we filter until the next snapshot instead of skipping it.
+const levelFloor = ref(10)
+function batchFloor(batch: LiveEntry[], floor = 50) {
+  for (const row of batch) {
+    if (floor === 10) break
+    floor = Math.min(floor, levelRank(row.level))
+  }
+  return floor
+}
+
 const searchTerm = computed(() => search.value.trim().toLowerCase())
-const visibleLogs = computed(() => {
+const visibleLogs = computed<LiveEntry[]>((previous) => {
   const needle = searchTerm.value
+  const minimum = levelRank(level.value)
   const list = entries.value
   const descending = order.value === 'desc'
-  if (!needle) return descending ? list.slice().reverse() : list
-  const matches = list.filter(entry => matchesSearch(entry, needle))
-  return descending ? matches.reverse() : matches
+  const checkLevel = minimum > levelFloor.value
+  let matches = list
+  if (needle || checkLevel) {
+    matches = list.filter(entry =>
+      (!checkLevel || levelRank(entry.level) >= minimum) && (!needle || matchesSearch(entry, needle)))
+    if (descending) matches.reverse()
+  } else if (descending) {
+    matches = list.slice().reverse()
+  }
+  // Row identity and order both matter: an unrelated arrival can evict a
+  // match, and two distinct rows can have identical text.
+  if (previous && previous.length === matches.length && matches.every((entry, i) => entry === previous[i])) {
+    return previous
+  }
+  return matches
 })
 
 function parseEventData<T>(ev: Event): T | null {
@@ -252,8 +291,10 @@ function applyStats(data: StreamStats | null, ring: string | undefined) {
 
 // Follow the displayed list, even if no more events arrive after a search
 // or after the user checks the box. Don't apply an obsolete scroll later.
-watch([entries, order, autoScroll, search, historical], (_, __, onCleanup) => {
-  if (!autoScroll.value || order.value !== 'asc' || historical.value) return
+const followedLogs = computed(() =>
+  autoScroll.value && order.value === 'asc' && !historical.value ? visibleLogs.value : undefined)
+watch([followedLogs, search], ([rows], _, onCleanup) => {
+  if (!rows) return
   const frame = requestAnimationFrame(() => {
     const el = logContainer.value
     if (el) el.scrollTop = el.scrollHeight
@@ -263,6 +304,7 @@ watch([entries, order, autoScroll, search, historical], (_, __, onCleanup) => {
 
 function appendEntries(incoming: LiveEntry[]) {
   if (!incoming.length) return
+  levelFloor.value = batchFloor(incoming, levelFloor.value)
   const merged = entries.value.concat(incoming)
   entries.value = merged.length > MAX_LOCAL_ENTRIES ? merged.slice(-MAX_LOCAL_ENTRIES) : merged
 }
@@ -398,6 +440,7 @@ async function openStream(seq: number) {
     if (!Array.isArray(data?.logs)) return
     const logs = data.logs.length > MAX_LOCAL_ENTRIES ? data.logs.slice(-MAX_LOCAL_ENTRIES) : data.logs
     entries.value = reconcileSnapshot(logs, ring, data.ring_seq)
+    levelFloor.value = batchFloor(entries.value)
     logGap.value = undefined
     loadError.value = ''
     finishRefresh?.(true)

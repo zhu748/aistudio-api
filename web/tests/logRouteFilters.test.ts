@@ -527,6 +527,111 @@ test('clearing while a scroll batch is waiting only drops rows before the cut', 
   expect(ui.shown()).toEqual(['after'])
 })
 
+test('paused minimum level filters the retained snapshot and just-flushed rows without discarding either', async () => {
+  const ui = liveRows(); ui.ready('A', 4)
+  const old = ui.source()
+  const logs = ['INFO', 'WARNING', 'ERROR', 'CRITICAL'].map((level, i) => ({ level, ring_seq: i + 1, message: level }))
+  old.frame('snapshot', { logs })
+  ui.row(5, 'queued')
+  old.frame('log', { level: 'ERROR', ring_seq: 6, message: 'late error' })
+  ui.d.live.value = false
+  ui.d.level.value = 'ERROR'
+  await nextTick()
+  const messages = () => ui.d.visibleLogs.value.map((row: { message: string }) => row.message)
+  expect(messages()).toEqual(['late error', 'CRITICAL', 'ERROR'])
+  expect(ui.shown()).toHaveLength(6)
+  old.frame('snapshot', { logs: [] })
+  ui.d.level.value = 'WARNING'
+  await nextTick(); jest.advanceTimersByTime(300)
+  expect(ui.source()).toBe(old)
+  expect(old.closed).toBe(true)
+  expect(messages()).toEqual(['late error', 'CRITICAL', 'ERROR', 'WARNING'])
+  ui.d.search.value = 'late'; expect(messages()).toEqual(['late error'])
+  ui.d.search.value = ''; ui.d.level.value = 'INFO'
+  expect(messages()).toEqual(ui.shown().reverse())
+})
+
+test('a stricter level applies through debounce, ready and interruption, until a new snapshot takes over', async () => {
+  const ui = liveRows(); ui.ready()
+  const old = ui.source()
+  old.frame('snapshot', { logs: [{ level: 'INFO' }, { level: 'ERROR' }] })
+  ui.d.level.value = 'ERROR'
+  await nextTick()
+  jest.advanceTimersByTime(299)
+  expect(ui.source()).toBe(old)
+  expect(ui.d.visibleLogs.value).toEqual([expect.objectContaining({ level: 'ERROR' })])
+  jest.advanceTimersByTime(1)
+  expect(new URL(ui.source().url, 'http://local').searchParams.get('level')).toBe('ERROR')
+  ui.ready('B')
+  old.frame('log', { level: 'INFO' })
+  ui.source().onerror!()
+  ui.flush()
+  expect(ui.d.visibleLogs.value).toHaveLength(1)
+  ui.ready('B')
+  ui.source().frame('snapshot', { logs: [{ level: 'CRITICAL', message: 'replacement' }] })
+  expect(ui.shown()).toEqual(['replacement'])
+  ui.d.level.value = 'DEBUG'
+  expect(ui.d.visibleLogs.value).toEqual(ui.d.entries.value)
+})
+
+test('legacy rows preserve level aliases and the INFO fallback when filtering locally', async () => {
+  const ui = liveRows()
+  ui.source().frame('ready', { total: 8 })
+  const levels = ['DEBUG', undefined, 'unknown', 'INFO', 'warn', ' WARNING ', 'Error', 'fatal']
+  ui.source().frame('snapshot', { logs: levels.map(level => ({ level })) })
+  ui.d.live.value = false
+  await nextTick()
+  for (const [minimum, count] of [['ERROR', 2], ['WARNING', 4], ['INFO', 7], ['DEBUG', 8]] as const) {
+    ui.d.level.value = minimum
+    expect(ui.d.visibleLogs.value.map((row: { level: string }) => row.level)).toEqual(levels.slice(-count).reverse())
+  }
+})
+
+test('the fast path rechecks the level of a new batch even after an all-critical snapshot', () => {
+  const ui = liveRows(); ui.ready()
+  ui.source().frame('snapshot', { logs: [{ level: 'CRITICAL', message: 'first' }] })
+  ui.source().frame('log', { level: 'DEBUG', message: 'lower' })
+  ui.row(3, 'info'); ui.flush()
+  expect(ui.shown()).toEqual(['first', 'lower', 'info'])
+  const messages = () => ui.d.visibleLogs.value.map((row: { message: string }) => row.message)
+  expect(messages()).toEqual(['info', 'first'])
+  ui.d.level.value = 'ERROR'; expect(messages()).toEqual(['first'])
+  ui.d.level.value = 'DEBUG'; expect(messages()).toEqual(['info', 'lower', 'first'])
+})
+
+test.each(['asc', 'desc'])('unchanged %s matches stay stable until eviction, even for identical message text', order => {
+  const ui = liveRows(false, { search: 'match' }); ui.ready()
+  ui.d.order.value = order
+  ui.row(1, 'match'); ui.row(2, 'match'); ui.flush()
+  const first = ui.d.visibleLogs.value
+  for (let seq = 3; seq <= 1000; seq++) ui.row(seq, 'other')
+  ui.flush()
+  expect(ui.d.visibleLogs.value).toBe(first)
+  ui.row(1001, 'match'); ui.flush()
+  const next = ui.d.visibleLogs.value
+  expect(next).not.toBe(first)
+  expect(next.map((row: { ring_seq: number }) => row.ring_seq)).toEqual(order === 'asc' ? [2, 1001] : [1001, 2])
+  ui.row(1002, 'other'); ui.flush()
+  expect(ui.d.visibleLogs.value).toHaveLength(1)
+  ui.source().frame('clear', cleared(1001))
+  expect(ui.d.visibleLogs.value).toHaveLength(0)
+  ui.d.search.value = ''
+  expect(ui.d.visibleLogs.value).toEqual([expect.objectContaining({ ring_seq: 1002 })])
+})
+
+test('same-position reconnect stays stable but replacement rings and cursorless snapshots redraw', () => {
+  const ui = liveRows(false, { search: 'hit' })
+  const snapshot = (ring_id?: string) => {
+    ui.source().frame('ready', { ring_id, ring_seq: 1 })
+    ui.source().frame('snapshot', { logs: [{ ring_seq: 1, level: 'INFO', message: 'hit' }] })
+    return ui.d.visibleLogs.value
+  }
+  const first = snapshot('A')
+  expect(snapshot('A')).toBe(first)
+  expect(snapshot('B')).not.toBe(first)
+  expect(snapshot()).not.toBe(snapshot())
+})
+
 test('following scrolls on enable and search; following and full batches flush on time', async () => {
   const ui = liveRows(); ui.ready()
   const now = spyOn(performance, 'now').mockReturnValue(0)
@@ -559,18 +664,26 @@ test('following scrolls on enable and search; following and full batches flush o
     expect(follow).toHaveBeenCalledTimes(1)
     follow.mock.calls[0]![0](100)
     expect(viewport.scrollTop).toBe(200)
-    ui.d.search.value = ''
+    for (let seq = 2; seq <= 4; seq++) {
+      ui.row(seq, 'unrelated'); ui.flush()
+      await nextTick()
+    }
+    expect(follow).toHaveBeenCalledTimes(1)
+    ui.row(5, 'following again'); ui.flush()
     await nextTick()
     expect(follow).toHaveBeenCalledTimes(2)
+    ui.d.search.value = ''
+    await nextTick()
+    expect(follow).toHaveBeenCalledTimes(3)
     follow.mockClear()
     stopFollow.mockClear()
     ui.d.autoScroll.value = false
     await nextTick()
     expect(stopFollow).toHaveBeenCalledTimes(1)
-    for (let seq = 2; seq <= 1001; seq++) ui.row(seq, String(seq))
+    for (let seq = 6; seq <= 1005; seq++) ui.row(seq, String(seq))
     now.mockReturnValue(200); ui.d.onLogGesture(); ui.flush()
     expect(ui.shown()).toHaveLength(1000)
-    expect(ui.shown().at(-1)).toBe('1001')
+    expect(ui.shown().at(-1)).toBe('1005')
     await nextTick()
     expect(follow).not.toHaveBeenCalled()
   } finally {
