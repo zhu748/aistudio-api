@@ -209,6 +209,127 @@ test('one failed preview shows its error immediately; a later explicit refresh r
   expect(ui.root.label).not.toContain('客户端预览读取失败')
 })
 
+const running = { result: 'running', status_code: 0, delivery_state: '' }
+test.each([
+  ['success', 'delivered', '已交付'],
+  ['success', 'awaiting_delivery', '等待交付'],
+  ['timeout', 'broken', '交付中断'],
+  ['cancelled', '', '已取消'],
+])('producer completion (%s, %s) replaces a running pair; new and old reads can finish in either order', async (result, delivery_state, label) => {
+  const ui = fixture(running, true)
+  ui.history[0].reply(ui.response())
+  await flush()
+  await ui.click('刷新')
+  expect(ui.calls).toHaveLength(2)
+  const final = { result, delivery_state, status_code: 0 }
+  ui.history[1].reply(ui.response(final))
+  await flush()
+  expect(ui.root.label).toContain(label)
+  expect(ui.calls.map(c => c.signal?.aborted)).toEqual([true, true, false, false])
+  expect(ui.calls.slice(2).map(c => c.url.href)).toEqual(ui.calls.slice(0, 2).map(c => c.url.href))
+  ui.calls[0].reply('旧客户端错误', 500)
+  ui.calls[3].reply('最终归档')
+  await flush()
+  expect(ui.root.label).toContain('最终归档')
+  expect(ui.root.label).toContain('正在查询客户端原始请求')
+  await ui.click('刷新')
+  ui.history[2].reply(ui.response(final))
+  ui.calls[2].reply('最终正文')
+  ui.calls[1].reply('旧归档')
+  await flush()
+  expect(ui.calls).toHaveLength(4)
+  expect(ui.root.label).toContain('最终正文')
+  expect(ui.root.label).toContain('最终归档')
+  expect(ui.root.label).not.toContain('旧')
+})
+
+test('previews from the same refresh can finish before the record: replace a miss, keep readable content during recheck', async () => {
+  const ui = fixture(running, true)
+  ui.history[0].reply(ui.response())
+  ui.calls[0].reply()
+  ui.calls[1].reply()
+  await flush()
+  await ui.click('刷新')
+  ui.calls[2].respond(Response.json({ available: false, note: '执行中尚无正文' }))
+  ui.calls[3].respond(Response.json({ upstream: { body_bytes: 0, headers: {} }, response: { body: '中间样本' } }))
+  await flush()
+  expect(ui.root.label).toContain('执行中尚无正文')
+  ui.history[1].reply(ui.response(finished))
+  await flush()
+  expect(ui.calls).toHaveLength(6)
+  expect(ui.root.label).not.toContain('执行中尚无正文')
+  expect(ui.root.label).toContain('中间样本')
+  ui.calls[4].reply('最终正文读取失败', 503)
+  ui.calls[5].reply('最终归档')
+  await flush()
+  expect(ui.root.label).not.toContain('中间样本')
+  expect(ui.root.label).toContain('最终正文读取失败')
+  expect(ui.root.label).toContain('最终归档')
+  expect(ui.calls).toHaveLength(6)
+})
+
+test('a superseded final record and transient failure do not restart previews; only the accepted completion does', async () => {
+  const ui = fixture(running, true)
+  ui.history[0].reply(ui.response())
+  ui.calls[1].reply('执行中读取错误', 500)
+  await flush()
+  await ui.click('刷新')
+  await ui.click('刷新')
+  ui.history[1].reply(ui.response(finished))
+  ui.history[2].reply(Response.json({ detail: '稍后重试' }, { status: 503 }))
+  await flush()
+  expect(ui.calls).toHaveLength(2)
+  expect(ui.root.label).toContain('执行中读取错误')
+  await ui.click('刷新')
+  ui.history[3].reply(ui.response(finished))
+  await flush()
+  expect(ui.root.label).not.toContain('执行中读取错误')
+  expect(ui.calls).toHaveLength(4)
+})
+
+test('leaving the preview tab before completion does not restart either previews or logs', async () => {
+  const logs = spyOn(operationsApi, 'logs').mockResolvedValue({ items: [], page_size: 100, total: 0, page: 1 })
+  const ui = fixture(running, true)
+  ui.history[0].reply(ui.response())
+  ui.calls[0].reply('旧的正文提示')
+  await flush()
+  await ui.click('刷新')
+  await ui.click('关联日志')
+  ui.history[1].reply(ui.response(finished))
+  await flush()
+  expect(logs).toHaveBeenCalledTimes(1)
+  expect(ui.calls).toHaveLength(2)
+  await ui.click('请求与响应')
+  expect(ui.calls).toHaveLength(4)
+  expect(ui.root.label).not.toContain('旧的正文提示')
+})
+
+test.each(['404', 'session', 'close', 'switch', 'clear'])('obsolete completion (%s) cannot read previews for a new owner', async change => {
+  const ui = fixture(running, true)
+  ui.history[0].reply(ui.response())
+  await flush()
+  await ui.click('刷新')
+  if (change === 'session') setToken(getToken())
+  if (change === 'close') ui.unmount()
+  if (change === 'switch') {
+    ui.props.requestId = 'B'
+    await nextTick()
+    ui.history[2].reply(ui.response(finished))
+  }
+  if (change === 'clear') {
+    const reset = ui.clear()
+    ui.history[2].reply(Response.json({ removed: 1 }))
+    expect(await reset).toBe(true)
+    ui.history[3].reply(ui.response(finished))
+  }
+  ui.history[1].reply(change === '404' ? Response.json({ detail: '不存在' }, { status: 404 }) : ui.response(finished))
+  ui.calls[0].reply('上一代提示')
+  ui.calls[1].reply('上一代错误', 500)
+  await flush()
+  expect(ui.calls).toHaveLength(['switch', 'clear'].includes(change) ? 4 : 2)
+  expect(ui.root.label).not.toContain('上一代')
+})
+
 for (const outcome of ['delivered', 'expired'] as const) {
   test(`receipt-only polling updates a finished record after ${outcome} and then stops reading`, async () => {
     const saved = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -285,7 +406,6 @@ test.each(['visible snapshot', 'late snapshot'])('successful clear drops a %s an
 
 test('failed clear preserves the snapshot; successful clear rereads a surviving active request and its current tab', async () => {
   const ui = fixture(finished, true)
-  const running = { result: 'running', status_code: 0, delivery_state: '' }
   ui.history[0].reply(ui.response(running))
   ui.calls[0].reply('旧的在途预览')
   ui.calls[1].reply('旧的在途归档')

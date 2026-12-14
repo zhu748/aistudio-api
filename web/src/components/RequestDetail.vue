@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
+import { getTokenGeneration } from '@/api/client.ts'
 import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
@@ -109,29 +110,48 @@ const signatureHasRisk = computed(() => {
   return signatureRejected.value || bareLeadTurns.value > 0 || t.replay.conflicts > 0 || t.client_in.dropped > 0
 })
 const previewReads = useReadOwner()
+const previewSession = getTokenGeneration()
 let pendingPreviews: Promise<void> | undefined
 
-watch([tabRequestId, () => tab.value === 'payload'], ([id], [previousId]) => {
+function cancelPreviews() {
   previewReads.cancel()
   pendingPreviews = undefined
-  if (id !== previousId) {
-    payload.value = null
-    upstream.value = null
-    payloadError.value = ''
-    upstreamError.value = ''
-  }
+}
+
+function clearPreviews(keepVisible = false) {
+  if (!keepVisible || !payload.value?.available) payload.value = null
+  if (!keepVisible || !upstream.value?.upstream) upstream.value = null
+  payloadError.value = ''
+  upstreamError.value = ''
+}
+
+watch([tabRequestId, () => tab.value === 'payload'], ([id], [previousId]) => {
+  cancelPreviews()
+  if (id !== previousId) clearPreviews()
+}, { flush: 'sync' })
+
+// Parallel reads (even the ones started by this refresh) may have sampled the
+// running request. Recheck once after producer completion, not on later receipts.
+watch(record, (next, previous) => {
+  if (previous?.result !== 'running' || !next?.result || next.result === 'running'
+    || previous.request_id !== next.request_id || next.request_id !== tabRequestId.value) return
+  const visible = tab.value === 'payload'
+  cancelPreviews()
+  clearPreviews(visible)
+  if (visible) void loadCurrentTab()
 }, { flush: 'sync' })
 
 async function updatePreview<T>(
   signal: AbortSignal, read: Promise<T>, value: Ref<T | null>, error: Ref<string>, fallback: string,
 ) {
+  const current = () => previewReads.owns(signal) && previewSession === getTokenGeneration()
   try {
     const next = await read
-    if (!previewReads.owns(signal)) return
+    if (!current()) return
     value.value = next
     error.value = ''
   } catch (err) {
-    if (previewReads.owns(signal)) error.value = errorMessage(err, fallback)
+    if (current()) error.value = errorMessage(err, fallback)
   }
 }
 
@@ -139,7 +159,7 @@ function loadCurrentTab() {
   const id = tabRequestId.value
   if (!id) return
   if (tab.value === 'logs') return loadLogs()
-  if (tab.value !== 'payload') return
+  if (tab.value !== 'payload' || previewSession !== getTokenGeneration()) return
   if (pendingPreviews) return pendingPreviews
   const signal = previewReads.begin()
   if (!signal) return
