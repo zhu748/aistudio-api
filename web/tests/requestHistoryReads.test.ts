@@ -8,7 +8,9 @@ import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 
 import { setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
-import type { operationsApi, Page, RequestSummary } from '../src/api/operations.ts'
+import { useAuthStore } from '../src/stores/auth.ts'
+import * as downloads from '../src/utils/requests.ts'
+import { operationsApi, type Page, type RequestSummary } from '../src/api/operations.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 
 plugin({ name: 'request-history-fixture', setup(build) {
@@ -665,4 +667,143 @@ test('detail tabs preserve filters and page without reloading or following an un
   expect(ui.queries()).toEqual(list)
   expect(ui.history).toHaveLength(1)
   expect(ui.active).toHaveLength(1)
+})
+
+function exportFixture() {
+  const pinia = createPinia()
+  const auth = useAuthStore(pinia)
+  auth.state = 'verified'
+  const calls: Array<{
+    query: URLSearchParams
+    signal?: AbortSignal
+    reply: (count?: number, total?: number) => void
+    fail: (cause: Error) => void
+  }> = []
+  spyOn(operationsApi, 'exportRequests').mockImplementation((query, signal) =>
+    new Promise((resolve, fail) => calls.push({
+      query, signal, fail,
+      reply(count = 0, total = 0) {
+        resolve({ blob: new Blob(['[]']), count, total, truncated: count < total })
+      },
+    })))
+  const download = spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
+  async function ready(query: LocationQuery = {}) {
+    const ui = setup(query, pinia)
+    ui.history[0].reply(page(1, 64))
+    await flush()
+    return ui
+  }
+  return { auth, calls, download, ready, toast: useToastStore(pinia) }
+}
+
+test('all ten unsubmitted filters block export without changing the active query', async () => {
+  const { ready, calls } = exportFixture()
+  const { state, queries } = await ready()
+  for (const [key, value] of Object.entries({
+    model: 'alpha', search: 'alpha', account_id: 'A', key_id: 'K', protocol: 'openai',
+    result: 'failed', retried: 'true', min_elapsed_ms: '30000', since: '2026-11-04T00:00', until: '2026-11-05T00:00',
+  })) {
+    const original = state.filters.value[key]
+    state.filters.value[key] = value
+    state.exportRows()
+    expect(calls).toHaveLength(0)
+    state.filters.value[key] = original
+    expect(state.exportHint.value).toBe('')
+  }
+  expect(queries()).toEqual({})
+})
+
+test('a new query cannot export until the displayed scope matches, including after a failed read', async () => {
+  const { ready, calls, download, toast } = exportFixture()
+  const ui = await ready({ model: 'alpha' })
+  ui.state.filters.value.model = ''
+  await ui.state.apply()
+  ui.state.exportRows()
+  expect(calls).toHaveLength(0)
+  ui.history[1].fail(new Error('retry'))
+  await flush()
+  ui.state.exportRows()
+  expect(calls).toHaveLength(0)
+  ui.state.apply()
+  await flush()
+  ui.history[2].reply(page(1, 0))
+  await flush()
+  const exporting = ui.state.exportRows()
+  expect(calls).toHaveLength(1)
+  expect(calls[0].query.has('model')).toBe(false)
+  calls[0].reply()
+  await exporting
+  expect(download).toHaveBeenCalledTimes(1)
+  expect(toast.toasts.at(-1)?.message).toContain('0 / 0')
+})
+
+test('exact instants, numeric aliases and untouched spaces survive export after a timezone change', () =>
+  inTimeZone('America/New_York', async () => {
+    const { ready, calls } = exportFixture()
+    const raw = { since: '1793510137.500000', until: '1793513737.500001', retried: 'Y', min_elapsed_ms: '3e4', model: 'alpha', search: ' Smith' }
+    const ui = await ready({ ...raw, model: ['other', 'alpha'] })
+    process.env.TZ = 'UTC'
+    ui.state.filters.value.model = ' alpha '
+    const exporting = ui.state.exportRows()
+    expect(Object.fromEntries(calls[0].query)).toEqual({ ...raw, page: '1', page_size: '50' })
+    calls[0].reply()
+    await exporting
+    ui.state.filters.value.until = '2026-11-01T06:15'
+    ui.state.exportRows()
+    expect(calls).toHaveLength(1)
+  }))
+
+test('a partial native time input with an empty model must not export all rows', async () => {
+  const { ready, calls } = exportFixture()
+  const { state } = await ready()
+  state.filtersForm.value = { querySelector: (key: string) => key === ':invalid' ? {} : null }
+  state.exportRows()
+  expect(calls).toHaveLength(0)
+  expect(state.advanced.value).toBe(true)
+})
+
+test('the same session can leave and return without restarting a download or changing its filters', async () => {
+  const { ready, calls, download, toast } = exportFixture()
+  const first = await ready({ model: 'one' })
+  const original = first.state.exportRows()
+  first.state.exportRows()
+  stop?.()
+  const next = await ready({ model: 'two' })
+  next.state.exportRows()
+  expect(calls).toHaveLength(1)
+  expect(calls[0].query.get('model')).toBe('one')
+  expect(calls[0].signal?.aborted).toBe(false)
+  calls[0].reply(1, 64)
+  await original
+  expect(download).toHaveBeenCalledTimes(1)
+  expect(toast.toasts.at(-1)?.type).toBe('warning')
+  const retry = next.state.exportRows()
+  expect(calls[1].query.get('model')).toBe('two')
+  calls[1].fail(new Error('already exporting'))
+  await retry
+  expect(download).toHaveBeenCalledTimes(1)
+  expect(toast.toasts.at(-1)?.message).toBe('already exporting')
+  expect(next.state.exportHint.value).toBe('')
+})
+
+test.each([true, false])('logout cancels an export and its late receipt cannot release the next one (%p)', async ok => {
+  const { ready, calls, auth, download, toast } = exportFixture()
+  const initial = await ready()
+  const expired = initial.state.exportRows()
+  stop?.()
+  auth.logout()
+  expect(calls[0].signal?.aborted).toBe(true)
+  auth.state = 'verified'
+  const ui = await ready()
+  const current = ui.state.exportRows()
+  if (ok) calls[0].reply()
+  else calls[0].fail(new Error('stale error'))
+  await expired
+  ui.state.exportRows()
+  expect(calls).toHaveLength(2)
+  expect(download).not.toHaveBeenCalled()
+  expect(toast.toasts).toHaveLength(0)
+  calls[1].reply()
+  await current
+  expect(download).toHaveBeenCalledTimes(1)
 })

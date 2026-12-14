@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Activity, ChevronRight, Download, Ellipsis, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -11,13 +11,13 @@ import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
+import { useHistoryExport } from '@/stores/historyExport.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import {
   duration,
   resultLabels,
   protocolLabels,
   stageLabels,
-  downloadBlob,
 } from '@/utils/requests.ts'
 import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
@@ -33,7 +33,8 @@ const systemStore = useSystemStore()
 const { confirm } = useConfirm()
 const active = shallowRef<RequestSummary[]>([])
 const loading = ref(false)
-const exporting = ref(false)
+const historyExport = useHistoryExport()
+const filtersForm = ref<HTMLFormElement>()
 const error = ref('')
 const activeError = ref('')
 const autoRefresh = ref(true)
@@ -88,7 +89,7 @@ const appliedFilters = computed(() => {
   return result
 })
 // A zone change may alter the projection of an instant. Keep edited fields as drafts.
-const shownMinutes = { since: '', until: '' }
+const shownMinutes = reactive({ since: '', until: '' })
 function syncTimeFields(replaceDrafts: boolean) {
   for (const key of ['since', 'until'] as const) {
     if (!replaceDrafts && filters.value[key] !== shownMinutes[key]) continue
@@ -240,6 +241,19 @@ async function readHistory(feedback?: AbortSignal) {
   }
 }
 
+function submittedText(draft: string, raw?: string) {
+  return draft === raw ? raw : draft.trim()
+}
+
+// Compare with the projection shown to the user. Do not reinterpret the
+// minute in a new time zone or discard the precision of a deep link.
+const hasDraft = computed(() => filterKeys.some(key => {
+  const raw = appliedFilters.value[key]
+  if (key === 'since' || key === 'until') return filters.value[key] !== shownMinutes[key]
+  if (key === 'retried' || key === 'min_elapsed_ms') return filters.value[key] !== raw
+  return submittedText(filters.value[key], raw) !== (raw ?? '')
+}))
+
 async function apply() {
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
@@ -259,7 +273,7 @@ async function apply() {
       }
       if (value || raw === '') query[key] = value
     } else {
-      const text = draft === raw ? raw : draft.trim()
+      const text = submittedText(draft, raw)
       if (text) query[key] = text
     }
   }
@@ -294,22 +308,26 @@ function closeDetail() {
   delete query.tab
   void router.replace({ query })
 }
-async function exportRows() {
-  exporting.value = true
-  try {
-    const response = await operationsApi.exportRequests(params())
-    downloadBlob(response.blob, `requests-${new Date().toISOString().slice(0, 10)}.json`)
-    if (response.truncated) {
-      toast.warning(`导出不完整，已下载 ${response.count} / ${response.total} 条记录`)
-    } else {
-      toast.success(`已导出 ${response.count} / ${response.total} 条记录`)
-    }
-  } catch (err) {
-    toast.error(errorMessage(err, '导出失败'))
-  } finally {
-    exporting.value = false
+// Pagination does not affect the export: it includes every matching page,
+// subject to server limits. Never silently use a different filter set.
+const exportHint = computed(() => {
+  if (historyExport.pending) return '正按导出时的条件下载，切页不中断。'
+  if (hasDraft.value) return '筛选条件已修改，请先查询再导出。'
+  if (!sameFilters.value) return loading.value ? '正在查询，结果返回后可导出。' : '请重新查询，成功后再导出。'
+  return ''
+})
+
+function exportRows() {
+  if (exportHint.value) return
+  // An incomplete datetime-local field may still have an empty model.
+  if (filtersForm.value?.querySelector(':invalid')) {
+    advanced.value = true
+    toast.error('请先补全或清除时间，再查询并导出。')
+    return
   }
+  return historyExport.start(params())
 }
+
 async function clear() {
   const session = getTokenGeneration()
   if (!(await confirm('清空全部请求历史和对应统计？这会删除筛选范围外和等待交付的记录，保留执行中的调用。此操作无法恢复。'))) return
@@ -462,7 +480,9 @@ usePageRefresh(refresh)
             />刷新
           </Button>
           <Button
-            :loading="exporting"
+            :loading="historyExport.pending"
+            :disabled="!!exportHint"
+            aria-describedby="request-export-hint"
             @click="exportRows"
           >
             <Download
@@ -512,6 +532,13 @@ usePageRefresh(refresh)
           </details>
         </div>
       </div>
+      <p
+        id="request-export-hint"
+        role="status"
+        class="mt-2 text-xs leading-relaxed text-slate-600"
+      >
+        {{ exportHint || '导出当前筛选的所有页，受导出上限限制。' }}
+      </p>
     </section>
     <p
       v-if="options && !options.enabled"
@@ -520,6 +547,7 @@ usePageRefresh(refresh)
       请求历史采集已关闭，新的调用结束后不会保存。执行中状态仍可查看。
     </p>
     <form
+      ref="filtersForm"
       class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
       aria-labelledby="request-filters-title"
       @submit.prevent="apply"

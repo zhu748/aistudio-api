@@ -10,6 +10,7 @@ test.each([
   globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
     expect(String(url)).toBe('/api/requests/export?model=fixture&items_only=true')
     const headers = new Headers({
+      'Content-Type': 'application/json; charset=UTF-8',
       'X-AIStudio-Export-Count': String(count),
       'X-AIStudio-Export-Total': String(total),
     })
@@ -37,5 +38,51 @@ test('log pages request only items without mutating the caller’s filters', asy
     expect(filters.toString()).toBe('page=2&search=a%26b')
   } finally {
     globalThis.fetch = originalFetch
+  }
+})
+
+test.each([
+  [204, '0', '0', null, 'application/json'],
+  [206, '1', '1', '[{}]', 'application/json'],
+  [200, null, '0', '[]', 'application/json'],
+  [200, '0', null, '[]', 'application/json'],
+  [200, '0', '', '[]', 'application/json'],
+  [200, '-1', '1', '[]', 'application/json'],
+  [200, '0', '1e2', '[]', 'application/json'],
+  [200, '0', '9007199254740992', '[]', 'application/json'],
+  [200, '2', '1', '[{},{}]', 'application/json'],
+  [200, '0', '0', '', 'application/json'],
+  [200, '0', '0', '<html></html>', 'text/html'],
+] as const)('export rejects an unexpected response (%d %p/%p %p %s)', async (status, count, total, body, type) => {
+  const original = globalThis.fetch
+  globalThis.fetch = Object.assign(async () => {
+    const headers = new Headers({ 'Content-Type': type })
+    if (count !== null) headers.set('X-AIStudio-Export-Count', count)
+    if (total !== null) headers.set('X-AIStudio-Export-Total', total)
+    return new Response(body, { headers, status })
+  }, { preconnect: original.preconnect })
+  try {
+    await expect(operationsApi.exportRequests(new URLSearchParams())).rejects.toThrow()
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('a caller can abort the in-flight history download, including a fetch that resolves anyway', async () => {
+  const original = globalThis.fetch
+  const owner = new AbortController()
+  let aborted = false
+  globalThis.fetch = Object.assign(async (_: unknown, options?: RequestInit) => {
+    options?.signal?.addEventListener('abort', () => { aborted = true })
+    owner.abort()
+    return new Response('[]', { headers: {
+      'Content-Type': 'application/json', 'X-AIStudio-Export-Count': '0', 'X-AIStudio-Export-Total': '0',
+    } })
+  }, { preconnect: original.preconnect })
+  try {
+    await expect(operationsApi.exportRequests(new URLSearchParams(), owner.signal)).rejects.toThrow()
+    expect(aborted).toBe(true)
+  } finally {
+    globalThis.fetch = original
   }
 })

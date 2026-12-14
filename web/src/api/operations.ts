@@ -216,6 +216,12 @@ export interface ProxyCheck {
   error?: string
 }
 
+function exportNumber(value: string | null) {
+  if (!value || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+    throw new Error('无法确认导出条数，未下载文件')
+  return Number(value)
+}
+
 export const operationsApi = {
   metrics(params: URLSearchParams, signal?: AbortSignal) {
     return request<RequestMetricsResponse>(`/api/requests/stats?${params}`, { signal })
@@ -298,14 +304,20 @@ export const operationsApi = {
     query.set('summary', 'true')
     return request<Page<RequestSummary>>(`/api/requests?${query}`, { signal })
   },
-  async exportRequests(params: URLSearchParams) {
+  async exportRequests(params: URLSearchParams, signal?: AbortSignal) {
     const query = new URLSearchParams(params)
     query.set('items_only', 'true')
     const { blob, headers } = await requestBlob(`/api/requests/export?${query}`, {
+      signal,
+      expectedStatus: 200,
       timeoutMs: 60_000,
     })
-    const count = Number(headers.get('X-AIStudio-Export-Count'))
-    const total = Number(headers.get('X-AIStudio-Export-Total'))
+    // Never announce a missing receipt as a successful 0/0 download.
+    // Keep the file as a Blob instead of parsing a second copy in memory.
+    const count = exportNumber(headers.get('X-AIStudio-Export-Count'))
+    const total = exportNumber(headers.get('X-AIStudio-Export-Total'))
+    if (count > total || blob.size < 2 || !/^application\/json(?:;|$)/i.test(blob.type))
+      throw new Error('导出响应异常，未下载文件')
     return {
       blob, count, total,
       truncated: headers.get('X-AIStudio-Export-Truncated') === 'true' || count < total,
