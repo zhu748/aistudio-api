@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
 import { useRoute } from 'vue-router'
-import { logReturnKey, type LivePosition, type LogReturn } from '@/components/logs/logReturn.ts'
+import { logReturnKey, type LivePosition, type LogAnchor, type LogReturn } from '@/components/logs/logReturn.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -61,7 +61,6 @@ function applyScope({ category: selected, request, model, account }: LogReturn) 
   modelFilter.value = model
   accountFilter.value = account
 }
-watch(historical, active => { if (!active) previous.value = undefined })
 
 // Scope live positions to their ring and keep them out of the search index.
 type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number; snapshot_seq?: number }
@@ -293,6 +292,17 @@ function applyStats(data: StreamStats | null, ring: string | undefined) {
   if (typeof data.capacity === 'number') capacity.value = data.capacity
 }
 
+function rowAnchor(index: number, offset: number) {
+  const row = visibleLogs.value[index]
+  if (row?.ring_id && row.ring_seq !== undefined && Number.isSafeInteger(row.ring_seq))
+    return { ring: row.ring_id, seq: row.ring_seq, offset }
+}
+
+function anchoredRow(anchor: LogAnchor) {
+  const index = visibleLogs.value.findIndex(row => row.ring_id === anchor.ring && row.ring_seq === anchor.seq)
+  return logRows.value?.children[index]
+}
+
 // The same request may have many log lines. Only a focused link with a
 // stable, per-row position can identify the one to restore after navigation.
 function captureAnchor(pane: HTMLElement, request: string) {
@@ -301,11 +311,57 @@ function captureAnchor(pane: HTMLElement, request: string) {
   const link = list?.querySelector('a:focus')
   if (!list || !link) return
   const index = Array.from(list.children).findIndex(child => child.contains(link))
-  const row = visibleLogs.value[index]
-  if (!row?.ring_id || row.request_id !== request ||
-    row.ring_seq === undefined || !Number.isSafeInteger(row.ring_seq)) return
-  return { ring: row.ring_id, seq: row.ring_seq, offset: link.getBoundingClientRect().top - pane.getBoundingClientRect().top }
+  if (visibleLogs.value[index]?.request_id === request)
+    return rowAnchor(index, link.getBoundingClientRect().top - pane.getBoundingClientRect().top)
 }
+
+// Sample the first visible row only when switching tabs, before closeStream
+// flushes any queued rows. Neither a request ID nor a pixel count identifies it.
+function captureViewport() {
+  const pane = logContainer.value
+  const rows = logRows.value?.children
+  if (!pane || !rows || !pane.scrollTop || (order.value === 'asc' && autoScroll.value)
+    || searchTerm.value !== searchInput.value.trim().toLowerCase()) return
+  const top = pane.getBoundingClientRect().top
+  let low = 0, high = rows.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (rows[mid]!.getBoundingClientRect().bottom <= top) low = mid + 1
+    else high = mid
+  }
+  if (rows[low]) return rowAnchor(low, rows[low].getBoundingClientRect().top - top)
+}
+
+function alignViewport(pane: HTMLElement, target: LogAnchor) {
+  const row = anchoredRow(target)
+  if (!row) {
+    pane.scrollTop = 0
+    return false
+  }
+  const rect = row.getBoundingClientRect()
+  const offset = rect.height + target.offset > 0 ? target.offset : 0
+  const shift = rect.top - pane.getBoundingClientRect().top - offset
+  if (shift) pane.scrollTop += shift
+  return true
+}
+
+let viewport = previous.value?.viewport
+let pendingViewport: { target: LogAnchor; top: number } | undefined
+watch(historical, archive => {
+  restoring.value = undefined
+  if (archive) viewport = captureViewport()
+  else previous.value = undefined
+})
+// Show retained rows immediately, even when paused. After an archive history
+// return there are no retained rows: only the normal subscription can supply them.
+watch(historical, archive => {
+  if (archive) return
+  const target = viewport
+  viewport = undefined
+  const pane = logContainer.value
+  if (!target || !pane || (logRows.value && !alignViewport(pane, target))) return
+  if (live.value) pendingViewport = { target, top: pane.scrollTop }
+}, { flush: 'post' })
 
 function readLogPosition(request = ''): LogReturn | undefined {
   const pane = logContainer.value
@@ -317,7 +373,7 @@ function readLogPosition(request = ''): LogReturn | undefined {
   }
   if (historical.value) {
     const archive = panel.value?.position()
-    if (archive) return { ...scope, ...archive, standby: controls }
+    if (archive) return { ...scope, ...archive, standby: controls, viewport: live.value ? viewport : undefined }
   } else if (pane && liveSection.value) {
     // Before the first snapshot the empty pane has neither the original
     // link nor a meaningful height. Carry the unclaimed target forward.
@@ -339,13 +395,16 @@ function readLogPosition(request = ''): LogReturn | undefined {
 function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined {
   if (next === undefined) {
     const source = readLogPosition()
-    // This stream may continue, but the new entry must not inherit the old link.
-    restoring.value = undefined
+    // The stream may continue, but the new entry owns neither position.
+    discardPosition()
     return source
   }
   if (!next || !('live' in next) || !next.live || next.anchor || !live.value || historical.value || restoring.value) return
   const source = readLogPosition()
-  if (source) resuming = next
+  if (source) {
+    resuming = next
+    pendingViewport = undefined
+  }
   return source
 }
 
@@ -382,11 +441,14 @@ const restoring = shallowRef<LivePosition | undefined>(previousPosition?.live ? 
 // pointerdown can move the pause button out from under the pointer before click.
 function skipAnchor() {
   if (restoring.value) restoring.value.anchor = undefined
+  pendingViewport = undefined
 }
-if (restoring.value) {
-  watch([restoring, live, historical, order, autoScroll, searchInput, level, category, requestId, model, accountId, loadError],
-    () => { restoring.value = undefined }, { once: true })
+function discardPosition() {
+  restoring.value = undefined
+  viewport = pendingViewport = undefined
 }
+watch([live, order, autoScroll, searchInput, level, category, requestId, model, accountId], discardPosition)
+watch(loadError, error => { if (error) discardPosition() })
 
 function restorePosition(seq: number) {
   const anchor = restoring.value?.anchor
@@ -395,8 +457,7 @@ function restorePosition(seq: number) {
   void nextTick(() => {
     const pane = logContainer.value
     if (!pane || !isCurrent(seq) || document.hidden || document.activeElement !== document.body) return
-    const index = visibleLogs.value.findIndex(row => row.ring_id === anchor.ring && row.ring_seq === anchor.seq)
-    const link = logRows.value?.children[index]?.querySelector('a')
+    const link = anchoredRow(anchor)?.querySelector('a')
     if (!link) return
     pane.scrollTop += link.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.offset
     link.focus({ preventScroll: true })
@@ -477,6 +538,7 @@ function queueLogEntry(entry: LiveEntry) {
 }
 
 function closeStream() {
+  pendingViewport = undefined
   lastGesture = -Infinity
   ticketReads.cancel()
   finishRefresh?.(refreshSuperseded)
@@ -555,9 +617,17 @@ async function openStream(seq: number) {
     const data = parseEventData<{ logs?: LiveEntry[]; ring_seq?: number }>(ev)
     if (!Array.isArray(data?.logs)) return
     const logs = data.logs.length > MAX_LOCAL_ENTRIES ? data.logs.slice(-MAX_LOCAL_ENTRIES) : data.logs
+    // Check actual scroll before patching the DOM. A scrollbar drag may
+    // have moved the viewport without any wheel or key event.
+    if (pendingViewport && logContainer.value?.scrollTop !== pendingViewport.top) pendingViewport = undefined
     entries.value = reconcileSnapshot(logs, ring, data.ring_seq)
     levelFloor.value = batchFloor(entries.value)
     if (restoring.value) restorePosition(seq)
+    if (pendingViewport) void nextTick(() => {
+      if (!isCurrent(seq) || !pendingViewport) return
+      if (!document.hidden && logContainer.value) alignViewport(logContainer.value, pendingViewport.target)
+      pendingViewport = undefined
+    })
     logGap.value = undefined
     loadError.value = ''
     finishRefresh?.(true)
@@ -596,7 +666,7 @@ async function openStream(seq: number) {
   })
   source.onerror = () => {
     if (!isCurrent(seq)) return
-    restoring.value = undefined
+    discardPosition()
     if (finishRefresh) {
       loadError.value = '获取初始日志快照时连接中断'
       finishRefresh(false)
@@ -730,9 +800,9 @@ usePageRefresh(() => {
 <template>
   <div
     class="min-w-0 space-y-4"
-    @pointerdown.capture.once="skipAnchor"
-    @keydown.capture.once="skipAnchor"
-    @wheel.capture.passive.once="skipAnchor"
+    @pointerdown.capture="skipAnchor"
+    @keydown.capture="skipAnchor"
+    @wheel.capture.passive="skipAnchor"
   >
     <section
       class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"

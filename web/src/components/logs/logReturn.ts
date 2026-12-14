@@ -20,13 +20,15 @@ interface LiveControls {
   level: string
 }
 
+export type LogAnchor = { ring: string; seq: number; offset: number }
+
 export interface LivePosition extends LiveControls {
   height: number
-  anchor?: { ring: string; seq: number; offset: number }
+  anchor?: LogAnchor
 }
 
 // The archive tab hides (but does not reset) the live controls.
-type ArchiveReturn = ArchivePosition & { standby?: LiveControls }
+type ArchiveReturn = ArchivePosition & { standby?: LiveControls; viewport?: LogAnchor }
 export type LogReturn = (ArchiveReturn | LivePosition) & {
   category: string
   request: string
@@ -46,8 +48,9 @@ function stringLength(fields: object) {
 
 export function createLogReturn() {
   const history = createHistoryReturns<LogReturn>(query => {
-    const extra = 'live' in query ? query.anchor : query.standby
-    return stringLength(query) + (extra ? stringLength(extra) : 0)
+    const anchor = 'live' in query ? query.anchor : query.viewport
+    const controls = 'page' in query ? query.standby : undefined
+    return stringLength(query) + (controls ? stringLength(controls) : 0) + (anchor?.ring.length ?? 0)
   })
   let mounted: HistoryEntry | undefined
   let reuse: Reuse | undefined

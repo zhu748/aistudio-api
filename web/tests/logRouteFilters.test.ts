@@ -348,6 +348,7 @@ test('a log return is bounded, session-owned and consumed once for the matching 
     expect(entry.take('/logs')).toBeUndefined()
     for (const large of [
       { ...archiveReturn, draftSearch: 'Q'.repeat(8192) },
+      { ...archiveReturn, viewport: { ...backToLive.anchor, ring: 'X'.repeat(8192) } },
       { ...backToLive, search: 'X'.repeat(8192) },
       { ...backToLive, anchor: { ...backToLive.anchor, ring: 'X'.repeat(8192) } },
     ]) {
@@ -1772,3 +1773,106 @@ test('the inactive live filter is charged to the same archive return limit', () 
     move(1, '/logs', '/settings')
     expect(entry.take('/logs')).toBeNull()
   }))
+
+function logPane(ui: ReturnType<typeof liveRows>) {
+  const { d } = ui
+  const pane = { scrollTop: 0, getBoundingClientRect: () => ({ top: 70 }) }
+  d.logContainer.value = pane
+  d.logRows.value = {
+    get children() {
+      return d.visibleLogs.value.map((_: unknown, index: number) => ({
+        getBoundingClientRect() {
+          const top = 70 + 64 * index - pane.scrollTop
+          return { top, height: 64, bottom: top + 64 }
+        },
+      }))
+    },
+  }
+  const snapshot = (start: number, ring = 'A', legacy = false) => {
+    ui.ready(ring, start + 15)
+    ui.source().frame('snapshot', {
+      logs: Array.from({ length: 16 }, (_, i) => ({ ...linkedRow(start + i), ring_seq: legacy ? undefined : start + i })),
+    })
+  }
+  return { pane, snapshot, async show() {
+    // v-if mounts a fresh scroll pane over the retained entries.
+    pane.scrollTop = 0
+    d.historical.value = false
+    await nextTick()
+  } }
+}
+
+test.each(['paused', 'same', 'appended', 'queued', 'replaced', 'evicted', 'legacy', 'scroll', 'gesture', 'pause', 'reconnect'])(
+  'switching log tabs keeps the visible row without owning later scroll: %s', async mode => {
+    const ui = liveRows()
+    const { pane, snapshot, show } = logPane(ui)
+    const first = ui.source()
+    snapshot(100)
+    if (mode === 'paused') ui.d.live.value = false
+    await nextTick()
+    pane.scrollTop = 149
+    if (mode === 'queued') ui.row(116, 'pending')
+    ui.d.historical.value = true
+    await nextTick()
+    expect(first.closed).toBe(true)
+    await show()
+    expect(ui.source() === first).toBe(mode === 'paused')
+    const immediate = mode === 'queued' ? 213 : 149
+    expect(pane.scrollTop).toBe(immediate)
+    if (mode === 'paused') return
+    if (mode === 'scroll') pane.scrollTop = 76
+    if (mode === 'gesture') ui.d.skipAnchor()
+    if (mode === 'pause') { ui.d.live.value = false; await nextTick() }
+    if (mode === 'reconnect') await ui.d.connectStream()
+    const fresh = ['replaced', 'evicted', 'legacy'].includes(mode)
+    snapshot(mode === 'evicted' ? 200 : mode === 'same' ? 100 : 102, mode === 'replaced' ? 'B' : 'A', mode === 'legacy')
+    await nextTick()
+    const untouched = ['same', 'gesture', 'pause', 'reconnect'].includes(mode)
+    expect(pane.scrollTop).toBe(fresh ? 0 : mode === 'scroll' ? 76 : untouched ? immediate : 277)
+    // A later snapshot is not another navigation.
+    pane.scrollTop = 37
+    snapshot(103)
+    await nextTick()
+    expect(pane.scrollTop).toBe(37)
+  },
+)
+
+test.each(['active', 'paused', 'scope', 'search', 'new visit'])(
+  'an archive departure saves only a matching, resumable live cursor: %s', async mode => {
+    const owner = slot()
+    const take = spyOn(owner, 'take')
+    const ui = liveRows(false, {}, owner)
+    const { pane, snapshot } = logPane(ui)
+    snapshot(100)
+    if (mode === 'paused') ui.d.live.value = false
+    await nextTick()
+    pane.scrollTop = 149
+    if (mode === 'search') ui.d.searchInput.value = 'different'
+    ui.d.historical.value = true
+    await nextTick()
+    ui.d.panel.value = { position: () => archiveReturn }
+    if (mode === 'scope') { ui.d.modelFilter.value = 'other'; await nextTick() }
+    const target = { ring: 'A', seq: 113, offset: -21 }
+    if (mode === 'new visit') expect(take.mock.calls[0]![1]!(undefined)).toMatchObject({ viewport: target })
+    ui.leave('r1')
+    const saved = owner.displace.mock.results[0].value
+    expect(saved.viewport).toEqual(mode === 'active' ? target : undefined)
+    expect(JSON.stringify(saved)).not.toContain('match')
+  },
+)
+
+test.each(['return', 'key', 'missing'])('the live tab after Back waits for its first snapshot: %s', async mode => {
+  const standby = { live: true, level: 'INFO', search: '', order: 'desc' as const, autoScroll: false }
+  const viewport = { ring: 'A', seq: 113, offset: -21 }
+  const ui = liveRows(false, {}, slot({ ...archiveReturn, standby, viewport }))
+  const { pane, snapshot, show } = logPane(ui)
+  const list = ui.d.logRows.value
+  ui.d.logRows.value = undefined
+  expect(ui.source()).toBeUndefined()
+  await show()
+  if (mode === 'key') ui.d.skipAnchor()
+  ui.d.logRows.value = list
+  snapshot(102, mode === 'missing' ? 'B' : 'A')
+  await nextTick()
+  expect(pane.scrollTop).toBe(mode === 'return' ? 277 : 0)
+})
