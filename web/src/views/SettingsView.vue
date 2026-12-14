@@ -2,6 +2,7 @@
 import { inject, onMounted, ref, shallowRef, watch } from 'vue'
 import { settingsTabKey, type SettingsTab } from '@/composables/settingsReturn.ts'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
+import { useThinkingWrites } from '@/stores/thinkingWrites.ts'
 import { useYamlWrites } from '@/stores/yamlWrites.ts'
 import { useLoggingWrites } from '@/stores/loggingWrites.ts'
 import { useSettingsRead } from '@/composables/useSettingsRead.ts'
@@ -154,8 +155,11 @@ usePageRefresh(refresh)
 const keyWrites = useApiKeyWrites()
 const loggingWrites = useLoggingWrites()
 const yamlWrites = useYamlWrites()
+const thinkingWrites = useThinkingWrites()
 // Only a YAML write also invalidates the mounted cards' effective-value endpoints.
-watch([() => keyWrites.revision, () => loggingWrites.revision, () => yamlWrites.revision], reconcile)
+watch([
+  () => keyWrites.revision, () => loggingWrites.revision, () => yamlWrites.revision, () => thinkingWrites.revision,
+], reconcile)
 </script>
 
 <template>

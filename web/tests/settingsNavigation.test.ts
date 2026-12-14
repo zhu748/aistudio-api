@@ -1221,6 +1221,204 @@ test('a YAML receipt while away does not read in the background or reload twice 
   expect(read).toHaveBeenCalledTimes(before + 1)
 })
 
+async function pendingLevel() {
+  const nav = settingsHistory()
+  const ui = await mountEditor(undefined, nav)
+  const ack = Promise.withResolvers<typeof savedLevels & { ok: boolean }>()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig').mockReturnValue(ack.promise)
+  const before = restore
+  restore = () => { before?.(); put.mockRestore() }
+  await ui.show('thinking')
+  const choose = (value: string) => ui.selection().fire('onChange', { target: { value } })
+  const save = () => ui.primary('thinking')
+  const submit = () => save().fire('onClick')
+  choose('HIGH')
+  const task = submit()
+  await nav.go(2, '/accounts', true)
+  const back = () => nav.go(1)
+  const succeed = () => ack.resolve({ ...savedLevels, ok: true })
+  const toasts = () => useToastStore().toasts.map(t => t.type)
+  return { ...ui, task, ack, put, choose, save, submit, nav, back, succeed, toasts }
+}
+
+test.each(['success', 'lost', 'malformed', 'timeout', 'server'])('a detached thinking PUT (%s) invalidates both snapshots, not the new draft', async kind => {
+  const { back, succeed, choose, save, submit, ack, task, put, levels, read, openYaml, selection, locked, toasts } = await pendingLevel()
+  await back()
+  expect(selection().props.value).toBe('LOW')
+  choose('MEDIUM')
+  await nextTick()
+  expect([save().props.loading, save().props.disabled]).toEqual([true, true])
+  await submit()
+  levels.mockResolvedValue(savedLevels)
+  read.mockResolvedValue(yamlSnapshot('b'))
+  const before = read.mock.calls.length
+  if (kind === 'success') succeed()
+  else if (kind === 'malformed') ack.resolve({ ok: true } as never)
+  else ack.reject(kind === 'lost' ? new Error('offline') : new ApiError(kind === 'timeout' ? 408 : 500, 'unknown'))
+  await task; await settingsTick()
+  expect([selection().props.value, locked(), save().props.disabled, toasts()]).toEqual(['MEDIUM', true, false, []])
+  expect([put.mock.calls.length, levels.mock.calls.map(([force]) => force), read.mock.calls.length]).toEqual([1, [false, false, false], before + 1])
+  expect((await openYaml()).value).toBe(yamlSnapshot('b').yaml_content)
+})
+
+test.each([true, false])('a detached receipt supersedes both reads on return (old first: %p)', async oldFirst => {
+  const { levels, read, back, succeed, task, selection, openYaml, put } = await pendingLevel()
+  const old = Promise.withResolvers<typeof initialLevels>(), latest = Promise.withResolvers<typeof savedLevels>()
+  levels.mockReturnValueOnce(old.promise).mockReturnValueOnce(latest.promise)
+  const oldConfig = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(oldConfig.promise).mockResolvedValue(yamlSnapshot('b'))
+  await back()
+  const signals = [levels.mock.calls[1]![1], read.mock.calls.at(-1)![0]]
+  succeed(); await task; await settingsTick()
+  const stale = () => { old.resolve(initialLevels); oldConfig.resolve(updated) }
+  if (oldFirst) { stale(); await settingsTick() }
+  latest.resolve(savedLevels); await settingsTick()
+  if (!oldFirst) { stale(); await settingsTick() }
+  expect(signals.map(s => s?.aborted)).toEqual([true, true])
+  expect(selection().props.value).toBe('HIGH')
+  expect((await openYaml()).value).toBe(yamlSnapshot('b').yaml_content)
+  expect(put).toHaveBeenCalledTimes(1)
+})
+
+test.each(['pending', 'reading', 'failed'])('an explicit return to the old value during %s survives verification', async phase => {
+  const { levels, back, choose, thinking, save, submit, selection, locked, put, succeed, task } = await pendingLevel()
+  await back()
+  const verify = Promise.withResolvers<typeof savedLevels>()
+  levels.mockReturnValueOnce(verify.promise)
+  const edit = () => {
+    choose('MEDIUM'); choose('LOW')
+    const toggle = () => thinking().find(n => n.props.role === 'switch')!.fire('onClick')
+    toggle(); toggle()
+  }
+  if (phase === 'pending') edit()
+  succeed(); await task; await settingsTick()
+  if (phase === 'reading') edit()
+  if (phase === 'failed') {
+    expect(levels).toHaveBeenCalledTimes(3)
+    verify.reject(new Error('offline')); await settingsTick()
+    expect(thinking().find(n => n.props.role === 'alert')).toBeDefined()
+    edit()
+    await nextTick()
+    expect(save().props.disabled).toBeTrue()
+    levels.mockResolvedValue(savedLevels)
+    expect(await refreshCurrentPage()).toBeTrue()
+  } else verify.resolve(savedLevels)
+  await settingsTick()
+  expect([selection().props.value, locked(), save().props.disabled]).toEqual(['LOW', false, false])
+  put.mockResolvedValue({ ...initialLevels, ok: true })
+  await submit()
+  expect(put.mock.calls).toEqual([
+    [{ models: [{ model: 'demo', level: 'HIGH' }] }],
+    [{ models: [{ model: 'demo', level: 'LOW', locked: false }] }],
+  ])
+})
+
+test('a queued refresh on the new page serves as the sole directory check, even after switching tabs', async () => {
+  const { back, show, levels, selection, succeed, task, put } = await pendingLevel()
+  await back()
+  const verify = Promise.withResolvers<typeof savedLevels>()
+  levels.mockReturnValueOnce(verify.promise)
+  const during = refreshCurrentPage()
+  await show('models')
+  expect(levels).toHaveBeenCalledTimes(2)
+  succeed(); await task; await settingsTick()
+  await show('thinking')
+  const after = refreshCurrentPage()
+  expect(levels).toHaveBeenCalledTimes(3)
+  verify.resolve(savedLevels)
+  expect(await Promise.all([during, after])).toEqual([true, true])
+  expect(selection().props.value).toBe('HIGH')
+  expect(put).toHaveBeenCalledTimes(1)
+})
+
+test('an unmounted thinking card cannot trigger a background read or post feedback', async () => {
+  const { back, levels, selection, succeed, task, read, toasts } = await pendingLevel()
+  const before = read.mock.calls.length
+  levels.mockResolvedValue(savedLevels)
+  succeed(); await task; await settingsTick()
+  expect([levels.mock.calls.length, read.mock.calls.length, toasts()]).toEqual([1, before, []])
+  await back()
+  expect([levels.mock.calls.length, read.mock.calls.length, selection().props.value]).toEqual([2, before + 1, 'HIGH'])
+})
+
+test('a fresh settings page without the card checks only the configuration until the card opens', async () => {
+  const { nav, levels, show, openYaml, selection, succeed, task, read, toasts } = await pendingLevel()
+  await nav.go(3, '/settings', true)
+  const field = await openYaml()
+  field.type(localYaml)
+  levels.mockResolvedValue(savedLevels)
+  read.mockResolvedValue(yamlSnapshot('b'))
+  const before = read.mock.calls.length
+  succeed(); await task; await settingsTick()
+  expect([levels.mock.calls.length, read.mock.calls.length, field.value, toasts()]).toEqual([1, before + 1, localYaml, ['warning']])
+  await show('thinking')
+  expect([levels.mock.calls.length, selection().props.value]).toEqual([2, 'HIGH'])
+})
+
+test('a detached rejection leaves the new draft alone and retires no-op choices', async () => {
+  const { back, ack, task, read, levels, choose, save, selection, locked, thinking, toasts } = await pendingLevel()
+  await back()
+  choose('MEDIUM')
+  const toggle = () => thinking().find(n => n.props.role === 'switch')!.fire('onClick')
+  toggle(); toggle()
+  const before = read.mock.calls.length
+  ack.reject(new ApiError(400, 'unsupported')); await task; await settingsTick()
+  expect([save().props.disabled, read.mock.calls.length, levels.mock.calls.length, toasts()]).toEqual([false, before, 2, []])
+  levels.mockResolvedValue(savedLevels)
+  expect(await refreshCurrentPage()).toBeTrue()
+  expect([selection().props.value, locked()]).toEqual(['MEDIUM', true])
+})
+
+test.each(['success', 'lost', 'rejected'])('an older login’s %s cannot release or re-read for a new thinking write', async kind => {
+  const { back, show, choose, ack, task, put, submit, save, succeed, levels, read, toasts } = await pendingLevel()
+  setToken('another')
+  try {
+    await back(); await show('thinking')
+    const next = Promise.withResolvers<typeof savedLevels & { ok: boolean }>()
+    put.mockReturnValueOnce(next.promise)
+    choose('MEDIUM')
+    const saving = submit()
+    const before = read.mock.calls.length
+    if (kind === 'success') succeed()
+    else ack.reject(new ApiError(kind === 'lost' ? 503 : 401, 'obsolete'))
+    await task; await settingsTick()
+    const state = [save().props.loading, levels.mock.calls.length, read.mock.calls.length, toasts()]
+    next.resolve({ ...levelSnapshot('MEDIUM', false), ok: true })
+    await saving; await settingsTick()
+    expect(state).toEqual([true, 2, before, []])
+    expect([put.mock.calls.length, levels.mock.calls.length, read.mock.calls.length, toasts()]).toEqual([2, 2, before + 1, ['success']])
+  } finally { setToken('') }
+})
+
+test('a no-op selection on the old snapshot can be explicitly undone before verification', async () => {
+  const { back, choose, thinking, levels, succeed, task, selection, save } = await pendingLevel()
+  await back()
+  choose('MEDIUM'); choose('LOW'); await nextTick()
+  const undo = () => thinking().find(n => n.props.title === '撤销此行的未保存更改')
+  expect(undo()).toBeDefined()
+  undo()!.fire('onClick'); await nextTick()
+  expect(undo()).toBeUndefined()
+  levels.mockResolvedValue(savedLevels)
+  succeed(); await task; await settingsTick()
+  expect([selection().props.value, save().props.disabled]).toEqual(['HIGH', true])
+})
+
+test('a rejected current choice refreshes only the directory and pauses the retired level', async () => {
+  const { show, primary, thinking, selection, read, levels } = await mountEditor()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig').mockRejectedValue(new ApiError(400, 'no longer supported'))
+  try {
+    await show('thinking')
+    selection().fire('onChange', { target: { value: 'HIGH' } })
+    levels.mockResolvedValue({ models: [{ ...initialLevels.models[0]!, supportedLevels: [1] }], unlisted: [] })
+    const before = read.mock.calls.length
+    await primary('thinking').fire('onClick')
+    await settingsTick()
+    expect([read.mock.calls.length, levels.mock.calls.length, put.mock.calls.length]).toEqual([before, 2, 1])
+    expect(thinking().content).toContain('原选档位 HIGH')
+    expect(primary('thinking').props.disabled).toBeTrue()
+  } finally { put.mockRestore() }
+})
+
 async function conflictEditor() {
   const editor = await mountEditor(yamlSnapshot('a').yaml_content)
   const { panel, primary, write } = editor

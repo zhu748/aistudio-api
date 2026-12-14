@@ -11,7 +11,8 @@ import { THINKING_LEVEL_LABELS } from '@/components/config/schema.ts'
 import { BrainCircuit, RefreshCw, Save, Search, Info, RotateCcw, Lock } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
-import { getTokenGeneration } from '@/api/client.ts'
+import { useThinkingWrites } from '@/stores/thinkingWrites.ts'
+import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { useSettingsRead } from '@/composables/useSettingsRead.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
@@ -24,12 +25,14 @@ const INHERIT = ''
 
 const readFailed = ref(false)
 const reading = ref<'load' | 'refresh' | null>(null)
-const pendingSave = shallowRef<ReturnType<typeof systemApi.updateThinkingLevelsConfig> | null>(null)
-const saving = computed(() => !!pendingSave.value)
+const session = getTokenGeneration()
+const writes = useThinkingWrites()
+const saving = computed(() => writes.pending?.session === session)
 // The directory and unlisted overrides are one immutable server snapshot, not drafts.
 const snapshot = shallowRef<ThinkingLevelsConfig | null>(null)
 const models = computed(() => snapshot.value?.models ?? [])
-const drafts = useThinkingLevelDrafts()
+// Choosing the displayed baseline is still an edit while that baseline may be stale.
+const drafts = useThinkingLevelDrafts(() => saving.value || !!reading.value || readFailed.value)
 const { level, locked, isDirty, resetRow, resetAll } = drafts
 const searchKeyword = ref('')
 const filter = ref<'all' | 'set' | 'locked' | 'unsupported'>('all')
@@ -94,7 +97,6 @@ function selectOptions(m: ThinkingLevelModel) {
 }
 
 const reads = useReadOwner()
-const session = getTokenGeneration()
 let active = true
 const current = () => active && session === getTokenGeneration()
 onScopeDispose(() => { active = false })
@@ -130,6 +132,7 @@ function accept(payload: ThinkingLevelsConfig & { ok?: boolean }, saved = false)
   readFailed.value = false
 }
 
+let queued = false
 async function loadConfig(sameVisit: () => boolean, force: boolean) {
   if (!current()) return refreshSuperseded
   const signal = reads.begin()
@@ -137,8 +140,12 @@ async function loadConfig(sameVisit: () => boolean, force: boolean) {
   const owns = () => current() && reads.owns(signal)
   reading.value = force ? 'refresh' : 'load'
   try {
-    // Queue a page refresh or YAML reconciliation after an in-flight PUT.
-    if (pendingSave.value) await pendingSave.value.catch(() => {})
+    // A new page can render immediately. Subsequent reads wait for the PUT
+    // and can serve as its verification, even across category switches.
+    const pending = writes.pending
+    const wait = pending?.session === session && (snapshot.value || readFailed.value) ? pending.done : undefined
+    queued = !!wait
+    if (wait) await wait
     if (!owns()) return refreshSuperseded
     const res = await systemApi.getThinkingLevelsConfig(force, signal)
     if (!owns()) return refreshSuperseded
@@ -151,7 +158,10 @@ async function loadConfig(sameVisit: () => boolean, force: boolean) {
     if (props.visible && sameVisit()) toast.error(errorMessage(err, '获取思考强度设置失败'))
     return false
   } finally {
-    if (owns()) reading.value = null
+    if (owns()) {
+      queued = false
+      reading.value = null
+    }
     reads.finish(signal)
   }
 }
@@ -161,26 +171,45 @@ async function handleSave() {
   const payload = drafts.submit(models.value)
   if (!payload.models.length) return
   try {
-    pendingSave.value = systemApi.updateThinkingLevelsConfig(payload)
-    const res = await pendingSave.value
-    if (!current()) return
+    const request = systemApi.updateThinkingLevelsConfig(payload)
+    writes.pending = { session, done: request.then(() => {}, () => {}) }
+    const res = await request
+    if (session !== getTokenGeneration()) return
+    if (!active) {
+      writes.revision++
+      return
+    }
     accept(res, true)
     emit('saved')
     toast.success(`已保存 ${payload.models.length} 个模型的思考强度设置`)
   } catch (err: unknown) {
-    if (!current()) return
+    if (session !== getTokenGeneration()) return
+    const uncertain = !(err instanceof ApiError) || err.status === 0 || err.status === 408 || err.status >= 500
+    if (uncertain) writes.revision++
+    if (!active) return
     drafts.settle(false)
-    toast.error(errorMessage(err, '保存思考强度设置失败'))
-    // A queued refresh already reads after this PUT. Never replay the write.
-    if (!reading.value) void reconcile()
+    if (uncertain) toast.warning('未能确认保存结果，请核对思考强度设置')
+    else {
+      toast.error(errorMessage(err, '保存思考强度设置失败'))
+      // The server may have rejected a choice no longer available in the directory.
+      if (!reading.value) void reconcile()
+    }
   } finally {
-    pendingSave.value = null
+    if (writes.pending?.session === session) writes.pending = null
   }
 }
 
 const { refresh, reconcile, force } = useSettingsRead(() => props.visible, loadConfig)
 onMounted(() => { void refresh() })
 usePageRefresh(() => props.visible ? refresh(saving.value) : undefined)
+watch([() => writes.revision, saving], ([revision, busy], [previous]) => {
+  if (revision !== previous) {
+    if (!queued) void reconcile()
+  } else if (!busy && !reading.value && !readFailed.value) {
+    // A definite rejection leaves the baseline intact. Retire any no-op edits.
+    drafts.receive(models.value)
+  }
+})
 // YAML edits can change effective values even when the card is hidden.
 watch(() => props.yamlWrites, reconcile)
 </script>
@@ -249,6 +278,13 @@ watch(() => props.yamlWrites, reconcile)
         重试读取
       </Button>
     </div>
+    <p
+      v-else-if="saving && snapshot"
+      role="status"
+      class="text-xs text-slate-600"
+    >
+      正在保存思考强度设置。可继续编辑，保存结束后请核对当前生效值。
+    </p>
     <p
       v-else-if="reading || !snapshot"
       role="status"
@@ -348,7 +384,7 @@ watch(() => props.yamlWrites, reconcile)
             <tr
               v-for="m in filteredModels"
               :key="m.id"
-              v-memo="[m, level.value(m), level.paused(m), locked.value(m)]"
+              v-memo="[m, level.value(m), level.paused(m), locked.value(m), drafts.edited(m)]"
               class="transition-colors"
               :class="{ 'bg-brand-50/30': isDirty(m) }"
             >
@@ -483,7 +519,7 @@ watch(() => props.yamlWrites, reconcile)
               <!-- 行操作 -->
               <td class="px-3 py-2.5 align-top text-right">
                 <button
-                  v-if="isDirty(m) || level.paused(m)"
+                  v-if="drafts.edited(m)"
                   type="button"
                   class="text-[11px] text-slate-400 hover:text-slate-700 cursor-pointer"
                   title="撤销此行的未保存更改"
