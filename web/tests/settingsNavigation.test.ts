@@ -460,7 +460,7 @@ test('the lock filter counts only effective locks and keeps pending edits; inact
   const read = spyOn(systemApi, 'getThinkingLevelsConfig').mockResolvedValue({ models, unlisted: [] })
   const save = spyOn(systemApi, 'updateThinkingLevelsConfig').mockResolvedValue({ ok: true, models, unlisted: [] })
   try {
-    const { root, findCard } = await mount(Card, { yamlWrites: 0 })
+    const { root, findCard } = await mount(Card, { yamlWrites: 0, visible: true })
     const filter = findCard('SegmentedControl')!
     const item = (id: string) => root.find(node => node.tag === 'tr' && node.content.includes(id))
     const toggle = (id: string) => item(id)!.find(node => node.props.role === 'switch')!
@@ -546,6 +546,192 @@ async function mountEditor(source?: string) {
   }
   return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write }
 }
+
+test('a failed first thinking read remains distinct from loading, an empty directory and a search miss', async () => {
+  const { show, thinking, primary, levels } = await mountEditor()
+  const first = Promise.withResolvers<typeof initialLevels>()
+  levels.mockReturnValueOnce(first.promise)
+  await show('thinking')
+  const card = thinking()
+  expect(card.find(n => n.props.role === 'status')?.content).toContain('正在读取')
+  expect(primary('thinking').props.loading).toBeFalse()
+  expect(card.find(n => n.tag === 'table')).toBeUndefined()
+  first.reject(new ApiError(503, 'offline'))
+  await settingsTick()
+  await show('general'); await show('thinking')
+  expect(card.find(n => n.props.role === 'alert')?.content).toContain('尚未取得')
+  expect(card.content).not.toContain('无匹配模型')
+  expect(levels).toHaveBeenCalledTimes(1)
+  levels.mockResolvedValueOnce({ models: [], unlisted: ['retired'] })
+  await card.find(n => n.props['data-card'] === 'Button.vue' && n.content.includes('重试读取'))!.fire('onClick')
+  await nextTick()
+  expect(card.content).toContain('目录中暂无模型')
+  expect(card.content).toContain('retired')
+  expect(card.find(n => n.props.role === 'alert')).toBeUndefined()
+  expect(levels.mock.calls.map(([force]) => force)).toEqual([false, false])
+  expect(await refreshCurrentPage()).toBeTrue()
+  card.find(n => n.tag === 'input')!.type('unknown')
+  await nextTick()
+  expect(card.content).toContain('无匹配模型')
+})
+
+test('a hidden thinking card does not join another category’s page refresh or discard its draft', async () => {
+  const { show, selection, levels } = await mountEditor()
+  await show('thinking')
+  selection().fire('onChange', { target: { value: 'MEDIUM' } })
+  await show('models')
+  levels.mockRejectedValueOnce(new Error('offline'))
+  expect(await refreshCurrentPage()).toBeTrue()
+  await show('thinking')
+  expect(levels).toHaveBeenCalledTimes(1)
+  expect(selection().props.value).toBe('MEDIUM')
+  expect(await refreshCurrentPage()).toBeFalse()
+})
+
+test('an incomplete thinking response cannot partially replace a row, consume a draft or enable Save', async () => {
+  const { show, selection, locked, levels, thinking, primary } = await mountEditor()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig')
+  try {
+    await show('thinking')
+    selection().fire('onChange', { target: { value: 'MEDIUM' } })
+    const server = levelSnapshot('MEDIUM', true)
+    const row = server.models[0]!
+    const bad = (patch: object) => ({ models: [row, { ...row, id: 'other', ...patch }], unlisted: [] })
+    for (const value of [
+      null, {}, { models: [] }, { ...server, ok: false }, { ...server, unlisted: [1] }, { ...server, unlisted: ['old', 'old'] }, { models: [null], unlisted: [] },
+      bad({ id: ' ' }), bad({ id: 'models/DEMO' }), bad({ displayName: {} }), bad({ source: 'unknown' }),
+      bad({ supportedLevels: null }), bad({ supportedLevels: [1, '2'] }), bad({ supportedLevels: [2, 2] }),
+      bad({ defaultLevel: 1.25 }), bad({ level: false }), bad({ locked: 0 }), bad({ effectiveLevel: [] }),
+      bad({ effectiveLocked: null }), bad({ isAudioModel: 'false' }),
+    ]) {
+      levels.mockResolvedValueOnce(value as never)
+      expect(await refreshCurrentPage()).toBeFalse()
+      expect(thinking().find(n => n.props.role === 'alert')?.content).toContain('上次读取')
+      expect([selection().props.value, locked(), primary('thinking').props.disabled]).toEqual(['MEDIUM', false, true])
+      await primary('thinking').fire('onClick')
+    }
+    expect(put).not.toHaveBeenCalled()
+    levels.mockResolvedValueOnce(savedLevels)
+    expect(await refreshCurrentPage()).toBeTrue()
+    expect([selection().props.value, locked(), primary('thinking').props.disabled]).toEqual(['MEDIUM', true, false])
+  } finally { put.mockRestore() }
+})
+
+test('future thinking codes, an empty label and a null lock are still displayable', async () => {
+  const { show, thinking, levels } = await mountEditor()
+  levels.mockResolvedValueOnce({
+    models: [{ ...initialLevels.models[0]!, displayName: '', supportedLevels: [1, 7], defaultLevel: 7,
+      level: null, locked: null, effectiveLevel: 'FUTURE', source: 'profile' }],
+    unlisted: [],
+  })
+  await show('thinking')
+  expect(thinking().content).toContain('FUTURE')
+  expect(thinking().find(n => n.tag === 'option' && n.props.value === '7')).toBeDefined()
+})
+
+test('a slow forced directory refresh blocks writes and its superseded failure is silent', async () => {
+  const { show, selection, locked, levels, thinking, primary } = await mountEditor()
+  await show('thinking')
+  const slow = Promise.withResolvers<typeof initialLevels>()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig')
+  try {
+    selection().fire('onChange', { target: { value: 'MEDIUM' } })
+    levels.mockReturnValueOnce(slow.promise).mockResolvedValue(savedLevels)
+    const forced = thinking().find(n => String(n.props.title).startsWith('跳过缓存'))!.fire('onClick')
+    await nextTick()
+    expect(primary('thinking').props.disabled).toBeTrue()
+    await primary('thinking').fire('onClick')
+    expect(put).not.toHaveBeenCalled()
+    expect(await refreshCurrentPage()).toBeTrue()
+    expect(levels.mock.calls.map(([force]) => force)).toEqual([false, true, false])
+    expect(levels.mock.calls[1]![1]?.aborted).toBeTrue()
+    slow.reject(new Error('obsolete'))
+    await forced; await nextTick()
+    expect([selection().props.value, locked(), primary('thinking').props.disabled]).toEqual(['MEDIUM', true, false])
+    expect(useToastStore().toasts).toHaveLength(0)
+  } finally { put.mockRestore() }
+})
+
+test.each(['no flag', 'false flag', 'missing list', 'bad row'])('a thinking PUT with %s is not proof of success', async kind => {
+  const { show, selection, primary, levels } = await mountEditor()
+  const bad = kind === 'no flag' ? savedLevels : kind === 'false flag' ? { ...savedLevels, ok: false }
+    : kind === 'missing list' ? { ok: true, models: [] } : { ok: true, models: [null], unlisted: [] }
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig').mockResolvedValue(bad as never)
+  try {
+    await show('thinking')
+    selection().fire('onChange', { target: { value: 'MEDIUM' } })
+    levels.mockRejectedValueOnce(new Error('offline'))
+    await primary('thinking').fire('onClick')
+    await settingsTick()
+    expect(levels.mock.calls.map(([force]) => force)).toEqual([false, false])
+    expect(useToastStore().toasts.some(t => t.type === 'success')).toBeFalse()
+    expect([selection().props.value, primary('thinking').props.disabled]).toEqual(['MEDIUM', true])
+    expect(await refreshCurrentPage()).toBeTrue()
+    expect([selection().props.value, primary('thinking').props.disabled]).toEqual(['MEDIUM', false])
+    expect(put).toHaveBeenCalledTimes(1)
+  } finally { put.mockRestore() }
+})
+
+test('a page refresh queued during a lost thinking receipt performs only one read and keeps later edits', async () => {
+  const { show, selection, primary, levels } = await mountEditor()
+  const ack = Promise.withResolvers<never>()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig').mockReturnValue(ack.promise)
+  try {
+    await show('thinking')
+    selection().fire('onChange', { target: { value: 'MEDIUM' } })
+    const saving = primary('thinking').fire('onClick')
+    selection().fire('onChange', { target: { value: 'HIGH' } })
+    const refresh = refreshCurrentPage()
+    expect(levels).toHaveBeenCalledTimes(1)
+    levels.mockResolvedValue(levelSnapshot('MEDIUM', false))
+    ack.reject(new Error('offline'))
+    await saving
+    expect(await refresh).toBeTrue()
+    expect([selection().props.value, primary('thinking').props.disabled]).toEqual(['HIGH', false])
+    expect(levels).toHaveBeenCalledTimes(2)
+    expect(put.mock.calls).toEqual([[{ models: [{ model: 'demo', level: 'MEDIUM' }] }]])
+  } finally { put.mockRestore() }
+})
+
+test('reused thinking rows still update the active lock, paused choice and row reset after a filter change', async () => {
+  const { show, thinking, levels, selection, locked, primary } = await mountEditor()
+  await show('thinking')
+  selection().fire('onChange', { target: { value: 'MEDIUM' } })
+  thinking().find(n => n.props.role === 'switch')!.fire('onClick')
+  await nextTick()
+  expect(locked()).toBeTrue()
+  const input = thinking().find(n => n.tag === 'input')!
+  input.type('unmatched'); await nextTick()
+  input.type('demo'); await nextTick()
+  expect([selection().props.value, locked()]).toEqual(['MEDIUM', true])
+  levels.mockResolvedValueOnce({ ...initialLevels, models: [{ ...initialLevels.models[0]!, supportedLevels: [1] }] })
+  expect(await refreshCurrentPage()).toBeTrue()
+  expect(thinking().content).toContain('原选档位 MEDIUM')
+  expect([selection().props.value, locked()]).toEqual(['LOW', true])
+  thinking().find(n => n.props.title === '撤销此行的未保存更改')!.fire('onClick')
+  await nextTick()
+  expect(thinking().content).not.toContain('原选档位')
+  expect([locked(), primary('thinking').props.disabled]).toEqual([false, true])
+})
+
+test('a prior session cannot restore a late thinking receipt or trigger a verification read', async () => {
+  const { show, selection, levels, primary } = await mountEditor()
+  const ack = Promise.withResolvers<never>()
+  const put = spyOn(systemApi, 'updateThinkingLevelsConfig').mockReturnValue(ack.promise)
+  try {
+    await show('thinking')
+    selection().fire('onChange', { target: { value: 'MEDIUM' } })
+    const saving = primary('thinking').fire('onClick')
+    const refresh = refreshCurrentPage()
+    setToken('')
+    ack.reject(new Error('obsolete'))
+    await saving; await refresh
+    await primary('thinking').fire('onClick')
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(levels).toHaveBeenCalledTimes(1)
+    expect(useToastStore().toasts).toHaveLength(0)
+  } finally { put.mockRestore() }
+})
 
 const profileSource = `# operator note
 model_defaults:
@@ -737,13 +923,17 @@ test('a YAML save refreshes both visited settings cards, even if their previous 
   const slowLevels = Promise.withResolvers<typeof initialLevels>(), slowGrace = Promise.withResolvers<ReturnType<typeof grace>>()
   levels.mockReturnValueOnce(slowLevels.promise).mockResolvedValue(savedLevels)
   reconnect.mockReturnValueOnce(slowGrace.promise).mockResolvedValue(grace(87, 'd'))
+  // Start each refresh while its card is visible; both are still pending at the YAML write.
+  await show('thinking')
   const refresh = refreshCurrentPage()
+  await show('transport')
+  const refreshTransport = refreshCurrentPage()
   await saveYaml()
   slowLevels.resolve(initialLevels); slowGrace.resolve(grace(30, 'c'))
-  await refresh
+  await Promise.all([refresh, refreshTransport])
   await show('thinking'); await show('transport')
   expect([selection().props.value, locked(), panel('transport').content.includes('配置值：87 秒')]).toEqual(['HIGH', true, true])
-  expect(levels.mock.calls).toEqual([[false], [false], [false]])
+  expect(levels.mock.calls.map(([force]) => force)).toEqual([false, false, false])
   expect(reconnect).toHaveBeenCalledTimes(3)
 })
 
@@ -829,7 +1019,7 @@ test('a YAML confirmation received during a model save queues a fresh read after
     ack.resolve({ ...levelSnapshot('MEDIUM', false), ok: true })
     await pending; await show('thinking')
     expect([selection().props.value, locked()]).toEqual(['HIGH', true])
-    expect(levels.mock.calls).toEqual([[false], [false]])
+    expect(levels.mock.calls.map(([force]) => force)).toEqual([false, false])
     expect(save).toHaveBeenCalledTimes(1)
   } finally { save.mockRestore() }
 })

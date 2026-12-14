@@ -78,9 +78,9 @@ export const systemApi = {
   },
 
   /** `refresh=true` 跳过目录缓存立即向上游重拉（面板「刷新」按钮）。 */
-  getThinkingLevelsConfig(refresh = false): Promise<ThinkingLevelsConfig> {
+  getThinkingLevelsConfig(refresh = false, signal?: AbortSignal): Promise<ThinkingLevelsConfig> {
     return request<ThinkingLevelsConfig>(
-      `/config/thinking-levels${refresh ? '?refresh=true' : ''}`,
+      `/config/thinking-levels${refresh ? '?refresh=true' : ''}`, { signal },
     )
   },
 

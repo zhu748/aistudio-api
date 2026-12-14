@@ -245,6 +245,7 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], loadConfig)
 
             <ThinkingLevelsCard
               v-else-if="tab.key === 'thinking'"
+              :visible="activeTab === 'thinking'"
               :yaml-writes="yamlWrites"
               @saved="loadConfig"
             />

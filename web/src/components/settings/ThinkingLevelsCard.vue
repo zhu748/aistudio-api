@@ -11,21 +11,23 @@ import { THINKING_LEVEL_LABELS } from '@/components/config/schema.ts'
 import { BrainCircuit, RefreshCw, Save, Search, Info, RotateCcw, Lock } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { getTokenGeneration } from '@/api/client.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 
-const props = defineProps<{ yamlWrites: number }>()
+const props = defineProps<{ visible: boolean; yamlWrites: number }>()
 const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
 
 /** 下拉框「遵循档案 / 默认」的占位值（空串），与 null 档位区分。 */
 const INHERIT = ''
 
-const awaitingYamlRead = ref(false)
+const readFailed = ref(false)
 const reading = ref<'load' | 'refresh' | null>(null)
-const pendingSave = shallowRef<Promise<ThinkingLevelsConfig> | null>(null)
+const pendingSave = shallowRef<ReturnType<typeof systemApi.updateThinkingLevelsConfig> | null>(null)
 const saving = computed(() => !!pendingSave.value)
-const models = ref<ThinkingLevelModel[]>([])
-const unlisted = ref<string[]>([])
+// The directory and unlisted overrides are one immutable server snapshot, not drafts.
+const snapshot = shallowRef<ThinkingLevelsConfig | null>(null)
+const models = computed(() => snapshot.value?.models ?? [])
 const drafts = useThinkingLevelDrafts()
 const { level, locked, isDirty, resetRow, resetAll } = drafts
 const searchKeyword = ref('')
@@ -69,6 +71,8 @@ const filterOptions = computed(() => [
 ])
 
 const dirtyCount = computed(() => models.value.filter(isDirty).length)
+// The PUT has no revision guard. Never submit from an unread or stale snapshot.
+const canSave = computed(() => !!snapshot.value && !saving.value && !reading.value && !readFailed.value && dirtyCount.value > 0)
 
 function levelLabel(name: string | null | undefined): string {
   if (!name) return '默认'
@@ -88,72 +92,95 @@ function selectOptions(m: ThinkingLevelModel) {
   ]
 }
 
-const reads = useLatest()
+const reads = useReadOwner()
+const session = getTokenGeneration()
 let active = true
-onScopeDispose(() => { active = false; reads.invalidate() })
+const current = () => active && session === getTokenGeneration()
+onScopeDispose(() => { active = false })
 
-function applyPayload(payload: ThinkingLevelsConfig) {
-  models.value = payload.models
-  unlisted.value = payload.unlisted
+// Validate the entire response before replacing any rows or consuming submitted
+// edits. Unknown integer codes and older configured names remain displayable.
+function accept(payload: ThinkingLevelsConfig & { ok?: boolean }, saved = false) {
+  const ids = new Set<string>()
+  const validRow = (m: ThinkingLevelModel) => {
+    if (typeof m?.id !== 'string') return false
+    const id = m.id.trim().replace(/^models\//, '').toLowerCase()
+    if (!id || ids.has(id)) return false
+    ids.add(id)
+    return typeof m.displayName === 'string' &&
+      Array.isArray(m.supportedLevels) && m.supportedLevels.every(Number.isSafeInteger) &&
+      new Set(m.supportedLevels).size === m.supportedLevels.length &&
+      (m.defaultLevel === null || Number.isSafeInteger(m.defaultLevel)) &&
+      (m.level === null || typeof m.level === 'string') &&
+      (m.locked === null || typeof m.locked === 'boolean') &&
+      (m.effectiveLevel === null || typeof m.effectiveLevel === 'string') &&
+      typeof m.effectiveLocked === 'boolean' && ['model', 'profile', 'default'].includes(m.source) &&
+      typeof m.isImageModel === 'boolean' && typeof m.isVideoModel === 'boolean' && typeof m.isAudioModel === 'boolean'
+  }
+  if (!Array.isArray(payload?.models) || !Array.isArray(payload.unlisted) ||
+    ((saved || 'ok' in payload) && payload.ok !== true) ||
+    !payload.unlisted.every(id => typeof id === 'string') || new Set(payload.unlisted).size !== payload.unlisted.length ||
+    !payload.models.every(validRow)) {
+    throw new Error(saved ? '保存回执不完整，正在重新读取思考强度设置' : '思考强度设置响应不完整')
+  }
+  if (saved) drafts.settle(true)
+  snapshot.value = payload
   drafts.receive(payload.models)
+  readFailed.value = false
 }
 
 async function loadConfig(force = false) {
-  const current = reads.begin()
-  // A refresh requested during a PUT must read after that write, not deliver
-  // a pre-write snapshot after the PUT's acknowledgement.
-  if (pendingSave.value) await pendingSave.value.catch(() => {})
   if (!current()) return refreshSuperseded
+  const signal = reads.begin()
+  if (!signal) return refreshSuperseded
+  const owns = () => current() && reads.owns(signal)
   reading.value = force ? 'refresh' : 'load'
   try {
-    const res = await systemApi.getThinkingLevelsConfig(force)
-    if (!current()) return refreshSuperseded
-    applyPayload(res)
-    awaitingYamlRead.value = false
-    if (force) toast.success(`已刷新模型目录，共 ${res.models.length} 个模型`)
+    // Queue a page refresh or YAML reconciliation after an in-flight PUT.
+    if (pendingSave.value) await pendingSave.value.catch(() => {})
+    if (!owns()) return refreshSuperseded
+    const res = await systemApi.getThinkingLevelsConfig(force, signal)
+    if (!owns()) return refreshSuperseded
+    accept(res)
+    if (force && props.visible) toast.success(`已读取模型目录，共 ${res.models.length} 个模型`)
     return true
   } catch (err: unknown) {
-    if (!current()) return refreshSuperseded
-    toast.error(errorMessage(err, '获取思考强度设置失败'))
+    if (!owns()) return refreshSuperseded
+    readFailed.value = true
+    if (props.visible) toast.error(errorMessage(err, '获取思考强度设置失败'))
     return false
   } finally {
-    if (current()) reading.value = null
+    if (owns()) reading.value = null
+    reads.finish(signal)
   }
 }
 
 async function handleSave() {
-  if (!active || saving.value || awaitingYamlRead.value) return
+  if (!current() || !props.visible || !canSave.value) return
   const payload = drafts.submit(models.value)
   if (!payload.models.length) return
-  reads.invalidate()
-  reading.value = null
   try {
     pendingSave.value = systemApi.updateThinkingLevelsConfig(payload)
     const res = await pendingSave.value
-    if (!active) return
-    drafts.settle(true)
-    applyPayload(res)
+    if (!current()) return
+    accept(res, true)
     emit('saved')
     toast.success(`已保存 ${payload.models.length} 个模型的思考强度设置`)
   } catch (err: unknown) {
-    if (!active) return
+    if (!current()) return
     drafts.settle(false)
     toast.error(errorMessage(err, '保存思考强度设置失败'))
-    void loadConfig()
+    // A queued refresh already reads after this PUT. Never replay the write.
+    if (!reading.value) void loadConfig()
   } finally {
     pendingSave.value = null
   }
 }
 
-onMounted(() => {
-  void loadConfig()
-})
-usePageRefresh(() => loadConfig())
-watch(() => props.yamlWrites, () => {
-  // A model PUT has no revision guard. Don't submit from a known stale snapshot.
-  awaitingYamlRead.value = true
-  void loadConfig()
-})
+onMounted(() => { void loadConfig() })
+usePageRefresh(() => props.visible ? loadConfig() : undefined)
+// YAML edits can change effective values even when the card is hidden.
+watch(() => props.yamlWrites, () => { void loadConfig() })
 </script>
 
 <template>
@@ -179,7 +206,7 @@ watch(() => props.yamlWrites, () => {
           variant="secondary"
           size="sm"
           :loading="reading === 'refresh'"
-          :disabled="saving"
+          :disabled="saving || !!reading"
           title="跳过缓存，立即向上游重新拉取模型列表与各模型支持的档位"
           @click="loadConfig(true)"
         >
@@ -189,8 +216,8 @@ watch(() => props.yamlWrites, () => {
         <Button
           variant="primary"
           size="sm"
-          :loading="saving || reading === 'load'"
-          :disabled="dirtyCount === 0 || awaitingYamlRead"
+          :loading="saving"
+          :disabled="!canSave"
           @click="handleSave"
         >
           <Save class="w-3.5 h-3.5" />
@@ -199,12 +226,33 @@ watch(() => props.yamlWrites, () => {
       </template>
     </SettingsCardHeader>
 
-    <p
-      v-if="awaitingYamlRead"
-      role="status"
-      class="text-xs text-amber-800"
+    <div
+      v-if="readFailed"
+      :role="reading ? 'status' : 'alert'"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900"
     >
-      配置文件可能已更新，请核对下方档位和锁定状态。{{ reading || saving ? '正在核对…' : '请用顶部刷新按钮重试。' }}
+      <p v-if="reading">
+        正在重新读取思考强度设置…{{ snapshot ? '暂时显示上次读取的目录。' : '' }}
+      </p>
+      <p v-else>
+        读取思考强度设置失败。{{ snapshot ? '下方是上次读取的目录，已保留本页修改。请重新读取并核对后再保存。' : '尚未取得模型目录。' }}
+        也可使用顶部刷新按钮重试。
+      </p>
+      <Button
+        size="xs"
+        :loading="!!reading"
+        :disabled="saving"
+        @click="loadConfig()"
+      >
+        重试读取
+      </Button>
+    </div>
+    <p
+      v-else-if="reading || !snapshot"
+      role="status"
+      class="text-xs text-slate-600"
+    >
+      {{ snapshot ? '正在核对思考强度设置，暂时显示上次读取的目录。' : '正在读取模型目录…' }}
     </p>
 
     <!-- 说明 -->
@@ -222,14 +270,14 @@ watch(() => props.yamlWrites, () => {
 
     <!-- 不在目录中的已配置模型 -->
     <div
-      v-if="unlisted.length > 0"
+      v-if="snapshot?.unlisted.length"
       class="p-3 bg-amber-50/80 border border-amber-200/80 rounded-lg flex items-start gap-2.5 text-xs text-amber-900 leading-relaxed"
     >
       <Info class="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
       <div>
         以下模型已保存设置但不在当前目录中（配置仍保留，重新上架后自动恢复显示）：
         <span
-          v-for="id in unlisted"
+          v-for="id in snapshot.unlisted"
           :key="id"
           class="inline-block ml-1 px-1.5 py-0.5 rounded bg-white border border-amber-200/80 font-mono"
         >{{ id }}</span>
@@ -237,7 +285,10 @@ watch(() => props.yamlWrites, () => {
     </div>
 
     <!-- Toolbar -->
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div
+      v-if="snapshot"
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+    >
       <SegmentedControl
         v-model="filter"
         :options="filterOptions"
@@ -256,7 +307,10 @@ watch(() => props.yamlWrites, () => {
     </div>
 
     <!-- Table -->
-    <div class="border border-slate-200 rounded-xl overflow-hidden">
+    <div
+      v-if="snapshot"
+      class="border border-slate-200 rounded-xl overflow-hidden"
+    >
       <div class="overflow-x-auto">
         <table class="w-full text-xs">
           <thead>
@@ -285,12 +339,14 @@ watch(() => props.yamlWrites, () => {
                 colspan="6"
                 class="px-3 py-8 text-center text-slate-400"
               >
-                {{ reading === 'load' ? '加载模型目录中…' : '无匹配模型' }}
+                {{ models.length ? '无匹配模型' : '目录中暂无模型' }}
               </td>
             </tr>
+            <!-- Server rows are replaced, not mutated. Include every displayed draft value, even paused choices. -->
             <tr
               v-for="m in filteredModels"
               :key="m.id"
+              v-memo="[m, level.value(m), level.paused(m), locked.value(m)]"
               class="transition-colors"
               :class="{ 'bg-brand-50/30': isDirty(m) }"
             >
