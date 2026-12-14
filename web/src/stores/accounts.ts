@@ -190,11 +190,13 @@ export const useAccountsStore = defineStore('accounts', () => {
   const receipts = new Map<string, { value: string; version: number }>()
   let receiptVersion = 0
 
-  function rememberReceipt(id: string, field: EditField, updated: Account) {
+  function rememberReceipt(id: string, field: EditField, submitted: string | null, updated: Account) {
     const value = updated[field]
-    if (updated.id === id && (typeof value === 'string' || (field === 'proxy_url' && value === null))) {
-      receipts.set(`${id}:${field}`, { value: value ?? '', version: ++receiptVersion })
-    }
+    // 代理可能只回显脱敏地址，不能要求逐字匹配；清空仍须返回 null。
+    const masked = field === 'proxy_url' && submitted !== null && typeof value === 'string' && value.includes('***')
+    const matches = value === submitted || masked
+    if (updated.id !== id || !matches) throw new Error('未能确认账号资料保存结果，草稿已保留，请核对后重试。')
+    receipts.set(`${id}:${field}`, { value: value ?? '', version: ++receiptVersion })
   }
 
   const full: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotation, signal, current)
@@ -414,37 +416,6 @@ export const useAccountsStore = defineStore('accounts', () => {
     })
   }
 
-  async function updateAccountName(id: string, name: string) {
-    const res = await withAction(() => accountsApi.update(id, name), {
-      success: (updated) => {
-        rememberReceipt(id, 'name', updated)
-        return '账号名称已更新'
-      },
-      failure: '更新失败',
-    })
-    return res !== null
-  }
-
-  async function updateAccountProxy(id: string, proxyUrl: string | null) {
-    const res = await withAction(() => accountsApi.updateProxy(id, proxyUrl), {
-      success: (updated) => {
-        rememberReceipt(id, 'proxy_url', updated)
-        return proxyUrl ? `账号代理已更新: ${proxyUrl}` : '已恢复使用全局代理'
-      },
-      failure: '代理更新失败',
-    })
-    return res !== null
-  }
-
-  async function updateAccountNotes(id: string, notes: string) {
-    // 备注保存无成功提示（编辑框直接展示结果），与原实现一致
-    const res = await withAction(() => accountsApi.updateNotes(id, notes), {
-      success: (updated) => rememberReceipt(id, 'notes', updated),
-      failure: '备注更新失败',
-    })
-    return res !== null
-  }
-
   // 同一账号跨弹窗/组件实例互斥；不阻塞其它账号，也不替用户排队重放草稿。
   const editing = reactive(new Set<string>())
   function isSavingAccount(id: string) {
@@ -457,23 +428,43 @@ export const useAccountsStore = defineStore('accounts', () => {
     return listed && (listed[field] ?? '') === value && (!receipt || receipt.value === value)
   }
 
-  async function saveAccountEdits(id: string, edits: AccountEdits, settled?: (field: keyof AccountEdits) => void) {
+  function writeEdit(id: string, field: EditField, value: string | null) {
+    if (field === 'proxy_url') return accountsApi.updateProxy(id, value)
+    if (value === null) throw new Error('账号名称和备注须为文本')
+    return field === 'notes' ? accountsApi.updateNotes(id, value) : accountsApi.update(id, value)
+  }
+
+  async function saveAccountEdits(id: string, edits: AccountEdits, settled?: (field: EditField) => void) {
     if (editing.has(id)) return false
+    const session = getTokenGeneration()
+    const submitted = { ...edits }
+    const toast = useToastStore()
+    let attempted = false
     editing.add(id)
     try {
-      if (edits.proxy_url !== undefined) {
-        if (!editMatches(id, 'proxy_url', edits.proxy_url ?? '') && !(await updateAccountProxy(id, edits.proxy_url))) return false
-        settled?.('proxy_url')
-      }
-      if (edits.notes !== undefined) {
-        if (!editMatches(id, 'notes', edits.notes) && !(await updateAccountNotes(id, edits.notes))) return false
-        settled?.('notes')
-      }
-      if (edits.name !== undefined) {
-        if (!editMatches(id, 'name', edits.name) && !(await updateAccountName(id, edits.name))) return false
-        settled?.('name')
-      }
-      return true
+      // 按字段顺序写，遇错停止；已确认的字段不随重试重发。整次保存结束后只刷新一次。
+      const saved = await withAction(async () => {
+        for (const field of ['proxy_url', 'notes', 'name'] as const) {
+          const value = submitted[field]
+          if (value === undefined) continue
+          if (session !== getTokenGeneration()) return false
+          if (!editMatches(id, field, value ?? '')) {
+            attempted = true
+            const updated = await writeEdit(id, field, value)
+            if (session !== getTokenGeneration()) return false
+            rememberReceipt(id, field, value, updated)
+            if (field === 'proxy_url') toast.success(value ? '账号代理已更新' : '已恢复使用全局代理')
+            if (field === 'name') toast.success('账号名称已更新')
+          }
+          settled?.(field)
+        }
+        return true
+      }, {
+        failure: '账号资料保存失败',
+        refreshOnError: true,
+        refresh: async () => { if (attempted) await fetchAll() },
+      })
+      return saved === true
     } finally {
       editing.delete(id)
     }
@@ -560,9 +551,6 @@ export const useAccountsStore = defineStore('accounts', () => {
     deleteCookieGroup,
     isSavingAccount,
     saveAccountEdits,
-    updateAccountName,
-    updateAccountProxy,
-    updateAccountNotes,
     importCookies,
     probeAndImport,
     importBundle,

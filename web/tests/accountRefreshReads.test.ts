@@ -702,3 +702,20 @@ test('reviewing an externally changed group does not turn an untouched input int
     expect(calls).toEqual([])
   } finally { stop() }
 })
+
+test('switching from details to the editor keeps the same target outside the filtered list', async () => {
+  const lookup = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items: [] }))
+  const { vm, stop } = await mount(Table, { accounts: [account('A')], activeId: 'A' })
+  try {
+    vm.accountsStore.accounts = [account('A'), account('B')]
+    vm.openDetails('B')
+    await nextTick()
+    await vm.editDetails()
+    expect(vm.detailAccount.value).toBeNull()
+    expect(vm.editingAccount.value?.id).toBe('B')
+    vm.accountsStore.accounts = [account('B'), account('A')]
+    await nextTick()
+    expect(vm.editingAccount.value?.id).toBe('B')
+    expect(lookup).toHaveBeenCalledTimes(1)
+  } finally { stop() }
+})

@@ -20,6 +20,7 @@ import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
 import AccountGroupEditor from './AccountGroupEditor.vue'
+import EditAccountModal from '@/components/modals/EditAccountModal.vue'
 import Button from '@/components/ui/Button.vue'
 import { Cookie, Search, SearchX, Layers, Clock, Trash2, Plus, ChevronsUpDown, ListChecks } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
@@ -33,7 +34,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  editName: [account: AccountWithStats]
   openImport: []
   clearGroupFilter: []
 }>()
@@ -54,6 +54,7 @@ const searchKeyword = ref('')
 const searchField = ref<HTMLInputElement | null>(null)
 type StatusKey = 'all' | AccountHealthStatus
 const statusFilter = ref<StatusKey>('all')
+const editingAccount = shallowRef<AccountWithStats | null>(null)
 const groupEditor = shallowRef<AccountWithStats>()
 async function closeGroupEditor() {
   groupEditor.value = undefined
@@ -131,7 +132,7 @@ async function editDetails() {
   closeDetails()
   // 先恢复目录焦点，避免编辑弹窗记住即将被卸载的「编辑资料」按钮。
   await nextTick()
-  emit('editName', account)
+  editingAccount.value = account
 }
 
 const statusCounts = computed(() => countAccountHealth(props.accounts))
@@ -508,7 +509,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           @edit-group="groupEditor = acc"
           @activate="accountsStore.activateAccount(acc.id)"
           @delete="handleDeleteAccount(acc)"
-          @edit-name="emit('editName', acc)"
+          @edit-name="editingAccount = acc"
           @clear-cooldown="
             acc.session_expired ? handleReverifyAccount(acc) : handleClearAccountCooldown(acc.id)
           "
@@ -604,6 +605,12 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </Button>
       </template>
     </Modal>
+    <EditAccountModal
+      :model-value="!!editingAccount"
+      :account="editingAccount"
+      :fallback-focus="searchField"
+      @update:model-value="editingAccount = null"
+    />
     <AccountGroupEditor
       v-if="groupEditor"
       :account="groupEditor"

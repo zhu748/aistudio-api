@@ -197,6 +197,7 @@ async function handleDetectTier() {
             </button>
 
             <button
+              :id="`account-edit-${account.id}`"
               type="button"
               class="flex size-6 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-brand-700"
               aria-label="编辑备注名称与独立代理"

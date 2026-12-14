@@ -6,13 +6,11 @@ import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useLatest } from '@/composables/useLatest.ts'
-import type { AccountWithStats } from '@/types/accounts.ts'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import AccountPoolSummary from '@/components/accounts/AccountPoolSummary.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
-import EditAccountModal from '@/components/modals/EditAccountModal.vue'
 import {
   Plus,
   RotateCcw,
@@ -30,8 +28,6 @@ const systemStore = useSystemStore()
 const { confirm } = useConfirm()
 
 const importModalOpen = ref(false)
-const editModalOpen = ref(false)
-const editingAccount = ref<AccountWithStats | null>(null)
 const snapshotModalOpen = ref(false)
 const snapshotName = ref('')
 const snapshotDesc = ref('')
@@ -99,11 +95,6 @@ const filteredAccounts = computed(() => {
 const enabledCount = computed(() => {
   return accountsStore.accountRows.filter((a) => a.enabled !== false).length
 })
-
-function handleEditName(acc: AccountWithStats) {
-  editingAccount.value = acc
-  editModalOpen.value = true
-}
 
 async function handleClearAllCooldowns() {
   const ok = await confirm({
@@ -303,7 +294,6 @@ async function handleDeletePreset(presetId: string, name: string) {
       :accounts="filteredAccounts"
       :active-id="accountsStore.activeId"
       :group-filtered="selectedGroupKey !== ALL_GROUPS_KEY"
-      @edit-name="handleEditName"
       @open-import="importModalOpen = true"
       @clear-group-filter="selectedGroupKey = ALL_GROUPS_KEY"
     >
@@ -399,11 +389,5 @@ async function handleDeletePreset(presetId: string, name: string) {
 
     <!-- Cookie Import Modal -->
     <CookieImportModal v-model="importModalOpen" />
-
-    <!-- Edit Account Name Modal -->
-    <EditAccountModal
-      v-model="editModalOpen"
-      :account="editingAccount"
-    />
   </div>
 </template>

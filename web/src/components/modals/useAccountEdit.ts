@@ -33,6 +33,8 @@ export function useAccountEdit(
   const toast = useToastStore()
   const text = reactive({ name: '', notes: '' })
   const inputProxy = ref('')
+  const compositionStartValue = ref<string | null>(null)
+  const composing = computed(() => compositionStartValue.value !== null)
   const proxyError = ref('')
   const checks = ref<ProxyCheck[]>([])
   const testing = ref(false)
@@ -54,10 +56,22 @@ export function useAccountEdit(
     owner.revision++
   }
 
+  function startComposition(event: CompositionEvent) {
+    // 组字时 v-model 尚未更新。只让旧保存失去关窗权，不能把候选字当作已修改字段。
+    compositionStartValue.value = (event.target as HTMLInputElement | HTMLTextAreaElement).value
+    if (owner) owner.revision++
+  }
+  function endComposition() {
+    compositionStartValue.value = null
+  }
+
   function input(field: TextField) {
     return computed({
       get: () => text[field],
       set(value: string) {
+        // Vue 在 compositionend / change 冒泡前也会为取消组字派发 input。
+        // 对比组字前的 DOM 值（textarea 会规范化换行），避免把取消当成还原旧值。
+        if (value === compositionStartValue.value) return
         text[field] = value
         // 即使重新输入了屏幕上相同的旧值，也可能是在明确还原刚保存的字段。
         markEdited(field)
@@ -76,6 +90,7 @@ export function useAccountEdit(
   }, { flush: 'sync' })
   watch(() => props.modelValue ? props.account?.id : undefined, (id) => {
     owner = null
+    endComposition()
     resetCheck()
     if (!id || !props.account) return
     const account = store.accounts.find((a) => a.id === id) ?? props.account
@@ -104,7 +119,7 @@ export function useAccountEdit(
   }
 
   async function testProxy() {
-    if (!owner || testing.value) return
+    if (!owner || testing.value || composing.value) return
     const raw = inputProxy.value.trim()
     if (rejectMaskedProxy(raw, owner.maskedProxyAtOpen !== null)) return
     const isLatest = checkLatest.begin()
@@ -127,7 +142,7 @@ export function useAccountEdit(
   async function handleSave() {
     const opened = owner
     const name = text.name.trim()
-    if (!opened || !name || saving.value) return
+    if (!opened || !name || saving.value || composing.value) return
     const revision = opened.revision
     const fieldRevision = { ...opened.fieldRevision }
     const proxy = inputProxy.value.trim()
@@ -154,5 +169,8 @@ export function useAccountEdit(
     if (saved && owner === opened && opened.revision === revision && inputProxy.value.trim() === proxy) close()
   }
 
-  return { inputName: input('name'), inputNotes: input('notes'), inputProxy, proxyError, checks, testing, saving, testProxy, handleSave }
+  return {
+    inputName: input('name'), inputNotes: input('notes'), inputProxy, proxyError, checks, testing, saving,
+    composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
+  }
 }

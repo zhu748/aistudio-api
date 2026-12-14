@@ -2,6 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import { effectScope, reactive } from 'vue'
 import { accountsApi } from '../src/api/accounts.ts'
+import { getToken, setToken } from '../src/api/client.ts'
 import { operationsApi, type ProxyCheck } from '../src/api/operations.ts'
 import { systemApi } from '../src/api/system.ts'
 import { useAccountEdit } from '../src/components/modals/useAccountEdit.ts'
@@ -513,4 +514,169 @@ test('switching owners discards the mask error; preserve real partial asterisks 
   d.inputProxy.value = literalFragment
   await d.handleSave()
   expect(writes.proxy.mock.calls).toEqual([['B', 'http://known:***@raw.invalid:8081'], ['B', literalFragment]])
+})
+
+test.each(['PUT', 'list'])('a composition started during %s keeps the editor and protects the uncommitted input', async stage => {
+  const { pinia, db, writes, lists, update } = setup()
+  const d = editor(pinia, { ...db.A })
+  const pending = gate<void>(), started = gate<void>()
+  const hold = async () => { started.resolve(); await pending.promise }
+  if (stage === 'PUT') writes.notes.mockImplementationOnce(async (id, notes) => {
+    await hold()
+    return update(id, { notes })
+  })
+  else lists.mockImplementationOnce(async () => { await hold(); return [{ ...db.A }] })
+  d.inputNotes.value = 'first'
+  const first = d.handleSave()
+  await started.promise
+  d.startComposition({ target: { value: 'first' } } as CompositionEvent)
+  pending.resolve()
+  await first
+  expect(d.props.modelValue).toBe(true)
+  await d.handleSave()
+  expect(d.close).not.toHaveBeenCalled()
+  expect(writes.notes.mock.calls).toEqual([['A', 'first']])
+  d.inputNotes.value = 'first 最新'
+  d.endComposition()
+  expect(writes.notes).toHaveBeenCalledTimes(1)
+  await d.handleSave()
+  expect(writes.notes.mock.calls).toEqual([['A', 'first'], ['A', 'first 最新']])
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test.each(['name', 'notes'] as const)('cancelling composition does not turn %s into an external-value restore', async field => {
+  const { pinia, db, store, writes } = setup()
+  if (field === 'notes') db.A.notes = 'line 1\r\nline 2'
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  const original = db.A[field]!.replace(/\r\n/g, '\n')
+  d.startComposition({ target: { value: original } } as CompositionEvent)
+  // v-model emits the DOM value even on cancellation, before the end event bubbles.
+  d[field === 'name' ? 'inputName' : 'inputNotes'].value = original
+  d.endComposition()
+  db.A[field] = 'updated elsewhere'
+  await store.fetchAll()
+  d[field === 'name' ? 'inputNotes' : 'inputName'].value = 'edit another field'
+  await d.handleSave()
+  expect(writes[field]).not.toHaveBeenCalled()
+  expect(db.A[field]).toBe('updated elsewhere')
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test('closing while composing does not lock the next editor or send an unfinished proxy for checking', async () => {
+  const { pinia, db, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  const check = spyOn(operationsApi, 'testProxy').mockResolvedValue({ proxy: '', checks: [] })
+  d.startComposition({ target: { value: '' } } as CompositionEvent)
+  await d.testProxy()
+  expect(check).not.toHaveBeenCalled()
+  d.reopen({ ...db.B })
+  d.inputNotes.value = 'B edit'
+  await d.handleSave()
+  expect(writes.notes.mock.calls).toEqual([['B', 'B edit']])
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test('three edits share one trailing refresh, no-ops need none and success messages omit the proxy address', async () => {
+  const { pinia, db, lists, rotation, store } = setup()
+  const proxy = 'http://example.invalid:3128'
+  const edits = { name: 'name', notes: 'notes', proxy_url: proxy }
+  const settled: string[] = []
+  expect(await store.saveAccountEdits('A', edits, field => settled.push(field))).toBe(true)
+  expect(settled).toEqual(['proxy_url', 'notes', 'name'])
+  expect(store.accounts[0]).toEqual({ ...db.A, ...edits })
+  expect(await store.saveAccountEdits('A', edits)).toBe(true)
+  expect([lists.mock.calls.length, rotation.mock.calls.length]).toEqual([1, 1])
+  expect(useToastStore(pinia).toasts.some(t => t.message.includes(proxy))).toBe(false)
+})
+
+test('partial failure refreshes once before releasing the lock, then retries only the unsettled fields', async () => {
+  const { pinia, db, lists, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  const final = gate<Account[]>(), fetching = gate<void>()
+  lists.mockImplementationOnce(() => { fetching.resolve(); return final.promise })
+  d.inputProxy.value = 'http://example.invalid:3128'
+  d.inputNotes.value = 'keep notes'
+  d.inputName.value = 'keep name'
+  writes.notes.mockRejectedValueOnce(new Error('failed'))
+  const first = d.handleSave()
+  await fetching.promise
+  expect(d.saving.value).toBe(true)
+  expect(writes.notes).toHaveBeenCalledTimes(1)
+  expect(writes.name).not.toHaveBeenCalled()
+  final.resolve([{ ...db.A }])
+  await first
+  expect(d.props.modelValue).toBe(true)
+  db.A.proxy_url = null
+  await d.handleSave()
+  expect([writes.proxy.mock.calls.length, writes.notes.mock.calls.length, writes.name.mock.calls.length]).toEqual([1, 2, 1])
+  expect([db.A.proxy_url, db.A.notes, db.A.name]).toEqual([null, 'keep notes', 'keep name'])
+  expect(lists).toHaveBeenCalledTimes(2)
+})
+
+test.each(['identity', 'value'])('an unexpected %s in a write receipt cannot discard drafts or send more fields', async mismatch => {
+  const { pinia, db, lists, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  d.inputNotes.value = 'keep'
+  d.inputName.value = 'later'
+  writes.notes.mockResolvedValueOnce(mismatch === 'identity' ? { ...db.B, notes: 'keep' } : { ...db.A })
+  await d.handleSave()
+  expect([d.props.modelValue, d.inputNotes.value, d.inputName.value]).toEqual([true, 'keep', 'later'])
+  expect(writes.name).not.toHaveBeenCalled()
+  expect(lists).toHaveBeenCalledTimes(1)
+  await d.handleSave()
+  expect(writes.notes).toHaveBeenCalledTimes(2)
+  expect(writes.name.mock.calls).toEqual([['A', 'later']])
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test('a masked proxy receipt is valid, but a different plain address or an unconfirmed clear is not', async () => {
+  const { db, store, writes } = setup()
+  const proxy = 'http://example.invalid:8123'
+  writes.proxy.mockResolvedValueOnce({ ...db.A, proxy_url: 'http://elsewhere.invalid:8123' })
+  expect(await store.saveAccountEdits('A', { proxy_url: proxy })).toBe(false)
+  const masked = { ...db.A, proxy_url: 'http://***@example.invalid:8123' }
+  writes.proxy.mockResolvedValueOnce(masked)
+  expect(await store.saveAccountEdits('A', { proxy_url: 'http://user:fixture@example.invalid:8123' })).toBe(true)
+  db.A.proxy_url = masked.proxy_url
+  await store.fetchAll()
+  writes.proxy.mockResolvedValueOnce(masked)
+  expect(await store.saveAccountEdits('A', { proxy_url: null })).toBe(false)
+  expect(await store.saveAccountEdits('A', { proxy_url: null })).toBe(true)
+})
+
+test('a lost receipt triggers a read; retry after a confirmed write does not replay it', async () => {
+  const { pinia, db, writes, lists } = setup()
+  const d = editor(pinia, { ...db.A })
+  writes.notes.mockImplementationOnce(async (_, notes) => {
+    db.A.notes = notes
+    throw new Error('response lost')
+  })
+  d.inputNotes.value = 'already saved'
+  d.inputName.value = 'to be saved'
+  await d.handleSave()
+  expect(d.props.modelValue).toBe(true)
+  expect(lists).toHaveBeenCalledTimes(1)
+  expect(writes.name).not.toHaveBeenCalled()
+  await d.handleSave()
+  expect(writes.notes).toHaveBeenCalledTimes(1)
+  expect(writes.name).toHaveBeenCalledTimes(1)
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test('a login change during the first write stops the remaining writes, toasts and refresh', async () => {
+  const { pinia, db, store, writes, lists } = setup()
+  const token = getToken()
+  const pending = gate<Account>()
+  writes.proxy.mockReturnValueOnce(pending.promise)
+  const edits = { proxy_url: 'http://example.invalid:8123', notes: 'later' }
+  const first = store.saveAccountEdits('A', edits)
+  setToken(token)
+  store.syncReadSession()
+  pending.resolve({ ...db.A, ...edits })
+  expect(await first).toBe(false)
+  expect(writes.notes).not.toHaveBeenCalled()
+  expect(lists).not.toHaveBeenCalled()
+  expect(useToastStore(pinia).toasts).toEqual([])
+  expect(store.isSavingAccount('A')).toBe(false)
 })

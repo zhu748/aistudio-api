@@ -33,6 +33,8 @@ function closeModal() {
 
 function handleKeydown(e: KeyboardEvent) {
   if (!props.modelValue || !isTopModal(titleId)) return
+  // 输入法候选窗口先处理 Escape 和 Tab，不关闭弹窗或移动焦点。
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Escape') {
     e.stopImmediatePropagation()
     closeModal()

@@ -10,24 +10,34 @@ import { PlugZap } from 'lucide-vue-next'
 const props = defineProps<{
   modelValue: boolean
   account: AccountWithStats | null
+  fallbackFocus: HTMLElement | null
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [val: boolean]
 }>()
 
-const { inputName, inputProxy, inputNotes, proxyError, saving, testing, checks, testProxy, handleSave } =
-  useAccountEdit(props, () => emit('update:modelValue', false))
+const {
+  inputName, inputProxy, inputNotes, proxyError, saving, testing, checks,
+  composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
+} = useAccountEdit(props, () => emit('update:modelValue', false))
 </script>
 
 <template>
   <Modal
     :model-value="modelValue"
+    :fallback-focus="fallbackFocus"
     title="编辑账号信息与代理"
     :subtitle="account ? `账号 ID: ${account.id} (u/${account.auth_user})` : ''"
     @update:model-value="emit('update:modelValue', $event)"
   >
-    <div class="space-y-4">
+    <div
+      :key="account?.id"
+      class="space-y-4"
+      @compositionstart="startComposition"
+      @compositionend="endComposition"
+      @change="endComposition"
+    >
       <div class="space-y-1.5">
         <label class="block text-xs font-semibold text-slate-700"> 账号备注名称 </label>
         <input
@@ -45,14 +55,15 @@ const { inputName, inputProxy, inputNotes, proxyError, saving, testing, checks, 
         <div class="flex flex-wrap gap-2 items-start">
           <div class="flex-1 min-w-56">
             <ProxyInputField
-              :key="account?.id"
               v-model="inputProxy"
               placeholder="留空使用全局代理；支持 socks5://、127.0.0.1:7890 或 turn:host:3478"
+              @compositionstart="resetCheck"
             />
           </div>
           <Button
             size="sm"
             :loading="testing"
+            :disabled="composing"
             title="先用该代理探测 Google 连通性与出口 IP，通过后再保存"
             @click="testProxy"
           >
@@ -99,12 +110,12 @@ const { inputName, inputProxy, inputNotes, proxyError, saving, testing, checks, 
         size="sm"
         @click="emit('update:modelValue', false)"
       >
-        取消
+        {{ saving ? '关闭' : '取消' }}
       </Button>
       <Button
         variant="primary"
         size="sm"
-        :disabled="!inputName.trim()"
+        :disabled="!inputName.trim() || composing"
         :loading="saving"
         @click="handleSave"
       >

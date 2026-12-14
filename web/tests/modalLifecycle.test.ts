@@ -67,8 +67,8 @@ function mountModals() {
   let index = 0
   const outer = mount(), inner = mount()
   cleanup = () => { inner.unmount(); outer.unmount() }
-  const key = (key: string, shiftKey = false) => {
-    const event = Object.assign(new Event('keydown', { cancelable: true }), { key, shiftKey })
+  const key = (key: string, shiftKey = false, ime = {}) => {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key, shiftKey, ...ime })
     window.dispatchEvent(event)
     return event
   }
@@ -267,4 +267,19 @@ test('a removed opener uses the fallback, but an available opener still takes pr
     await nextTick()
     expect(document.activeElement).toBe(available ? opener : inner.first)
   }
+})
+
+test('Escape and Tab selecting or dismissing IME candidates belong to the input method', async () => {
+  const { outer, key, document } = mountModals()
+  outer.props.modelValue = true
+  await nextTick(); await nextTick()
+  outer.last.focus()
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    expect(key('Tab', false, ime).defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(outer.last)
+    key('Escape', false, ime)
+    expect(outer.props.modelValue).toBe(true)
+  }
+  key('Escape')
+  expect(outer.props.modelValue).toBe(false)
 })
