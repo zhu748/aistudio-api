@@ -33,7 +33,7 @@ export type LogAnchor = { ring: string; seq: number; offset: number }
 
 export interface LivePosition extends LiveControls {
   height: number
-  anchor?: LogAnchor
+  anchor?: LogAnchor & { top: number }
   archive?: ArchivePosition
 }
 

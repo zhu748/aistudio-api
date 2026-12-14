@@ -19,6 +19,7 @@ import Button from '@/components/ui/Button.vue'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
+import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 const route = useRoute()
@@ -316,8 +317,9 @@ function captureAnchor(pane: HTMLElement, request: string) {
   const link = list?.querySelector('a:focus')
   if (!list || !link) return
   const index = Array.from(list.children).findIndex(child => child.contains(link))
-  if (visibleLogs.value[index]?.request_id === request)
-    return rowAnchor(index, link.getBoundingClientRect().top - pane.getBoundingClientRect().top)
+  if (visibleLogs.value[index]?.request_id !== request) return
+  const anchor = rowAnchor(index, link.getBoundingClientRect().top - pane.getBoundingClientRect().top)
+  if (anchor) return { ...anchor, top: window.scrollY }
 }
 
 // Sample the first visible row only when switching tabs, before closeStream
@@ -353,7 +355,7 @@ function alignViewport(pane: HTMLElement, target: LogAnchor) {
 let viewport = archiveVisit?.viewport
 let pendingViewport: { target: LogAnchor; top: number } | undefined
 watch(historical, archive => {
-  restoring.value = undefined
+  finishRestore()
   if (archive) viewport = captureViewport()
   else previous.value = panel.value?.position()
 })
@@ -385,7 +387,7 @@ function readLogPosition(request = ''): LogReturn | undefined {
     const pending = restoring.value
     if (pending) return {
       ...scope, ...controls, archive: previous.value, height: pending.height,
-      anchor: document.activeElement === document.body ? pending.anchor : undefined,
+      anchor: finishRestore(),
     }
     return {
       ...scope, ...controls, archive: previous.value, height: liveSection.value.offsetHeight,
@@ -454,6 +456,26 @@ onBeforeUnmount(() => logReturn?.displace(() =>
 // Reserve the section, including the wrapping header, for router scroll restoration.
 // Restore the inner position only on the first snapshot, never on reconnect.
 const restoring = shallowRef<LivePosition | undefined>(previousPosition?.live ? previousPosition : undefined)
+
+// Home on the body or a gesture in the top bar also cancels focus, even
+// if we leave again before the ticket or the first snapshot arrives.
+const saved = restoring.value?.anchor
+const focusEntry = saved && window.history.state?.position
+const claimFocus = saved && useResultReveal(restoring)({
+  top() {
+    // The router scrolls after mount. A taller viewport or a wider layout
+    // can put the original offset beyond the bottom of the page.
+    const page = document.scrollingElement
+    if (!page || window.scrollY === saved.top) return saved.top
+    return Math.min(saved.top, page.scrollHeight - page.clientHeight)
+  },
+})
+function finishRestore() {
+  const anchor = restoring.value?.anchor
+  restoring.value = undefined
+  if (claimFocus?.() && document.activeElement === document.body) return anchor
+}
+
 // A gesture cancels just the pending focus. Collapsing the placeholder on
 // pointerdown can move the pause button out from under the pointer before click.
 function skipAnchor() {
@@ -461,19 +483,19 @@ function skipAnchor() {
   pendingViewport = undefined
 }
 function discardPosition() {
-  restoring.value = undefined
+  finishRestore()
   viewport = pendingViewport = undefined
 }
 watch([live, order, autoScroll, searchInput, level, category, requestId, model, accountId], discardPosition)
 watch(loadError, error => { if (error) discardPosition() })
 
 function restorePosition(seq: number) {
-  const anchor = restoring.value?.anchor
-  restoring.value = undefined
+  const anchor = finishRestore()
   if (!anchor) return
   void nextTick(() => {
     const pane = logContainer.value
-    if (!pane || !isCurrent(seq) || document.hidden || document.activeElement !== document.body) return
+    if (!pane || !isCurrent(seq) || window.history.state?.position !== focusEntry ||
+      document.hidden || document.activeElement !== document.body) return
     const link = anchoredRow(anchor)?.querySelector('a')
     if (!link) return
     pane.scrollTop += link.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.offset

@@ -547,7 +547,11 @@ afterEach(() => {
   if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
   else Reflect.deleteProperty(globalThis, 'EventSource')
 })
-function liveRows(protectedLogs = false, query: Record<string, unknown> = {}, slot?: ReturnSlot) {
+function logWindow() {
+  return Object.assign(new EventTarget(), { scrollY: 310, history: { state: { position: 1 } } })
+}
+function liveRows(protectedLogs = false, query: Record<string, unknown> = {}, slot?: ReturnSlot, browser = logWindow()) {
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
   const sources: Source[] = []
   class Source extends EventTarget {
     static CLOSED = 2
@@ -582,7 +586,7 @@ function liveRows(protectedLogs = false, query: Record<string, unknown> = {}, sl
 const backToLive = {
   category: 'all', request: ' req-A ', model: ' model-A ', account: ' account-A ',
   level: 'WARNING', search: ' match ', order: 'asc' as const, live: true, autoScroll: false,
-  height: 710, anchor: { ring: 'A', seq: 72, offset: 55 },
+  height: 710, anchor: { ring: 'A', seq: 72, offset: 55, top: 310 },
 }
 const linkedRow = (ring_seq: number) => ({
   level: 'WARNING', request_id: 'req-A', ring_seq, message: 'match',
@@ -715,9 +719,37 @@ test.each(['gesture', 'focused', 'pause', 'edit', 'failed', 'missing'])(
   },
 )
 
-test.each(['same', 'new ring', 'expired', 'legacy', 'edited', 'gesture', 'other focus', 'replaced', 'closed'])(
+test.each(['wheel', 'keydown', 'blur', 'scroll'])('input outside the view cancels even an interrupted ticket: %s', async kind => {
+  const ticket = Promise.withResolvers<{ ok: boolean; ticket: string }>()
+  const reads = spyOn(systemApi, 'createLogStreamTicket').mockReturnValue(ticket.promise)
+  const saved = slot({ ...backToLive })
+  const browser = logWindow()
+  const ui = liveRows(true, {}, saved, browser)
+  ui.d.logContainer.value = {}
+  ui.d.liveSection.value = { offsetHeight: 360 }
+  if (kind === 'scroll') browser.scrollY = 0
+  browser.dispatchEvent(new Event(kind))
+  browser.scrollY = 310
+  expect(ui.d.restoring.value.height).toBe(710)
+  ui.leave('req-A')
+  expect(saved.displace.mock.results[0].value).toEqual({ ...backToLive, anchor: undefined })
+  expect(reads).toHaveBeenCalledTimes(1)
+  expect(reads.mock.calls[0]![0]?.aborted).toBe(true)
+  ticket.resolve({ ok: true, ticket: 'late' })
+  await flushRefreshFeedback()
+  expect(ui.source()).toBeUndefined()
+})
+
+test.each(['same', 'new ring', 'expired', 'legacy', 'edited', 'gesture', 'other focus', 'replaced', 'closed',
+  'wheel', 'keydown', 'touchmove', 'pointerdown', 'input', 'click', 'focusin', 'blur', 'moved', 'session', 'branch',
+  'clamped', 'moved after resize', 'wheel after resize'])(
   'restore a live link at most once, only on the matching first snapshot: %s', async mode => {
-    const ui = liveRows(false, {}, slot({ ...backToLive }))
+    const browser = logWindow()
+    browser.scrollY = 0
+    const ui = liveRows(false, {}, slot({ ...backToLive }), browser)
+    // The router applies saved scroll after mount; this is not user input.
+    browser.scrollY = backToLive.anchor.top
+    browser.dispatchEvent(new Event('scroll'))
     const { d } = ui
     const focus = mock()
     const pane = { scrollTop: 0, getBoundingClientRect: () => ({ top: 90 }) }
@@ -731,21 +763,55 @@ test.each(['same', 'new ring', 'expired', 'legacy', 'edited', 'gesture', 'other 
     }
     if (mode === 'other focus') Object.assign(document, { activeElement: {} })
     ui.ready(mode === 'new ring' ? 'B' : 'A', 74)
+    if (mode === 'clamped' || mode.endsWith('after resize')) {
+      Object.assign(document, { scrollingElement: { scrollHeight: 995, clientHeight: 880 } })
+      browser.scrollY = 115
+      browser.dispatchEvent(new Event('scroll'))
+      if (mode === 'moved after resize') browser.scrollY--
+      if (mode === 'wheel after resize') browser.dispatchEvent(new Event('wheel'))
+    }
+    if (mode === 'branch') browser.history.state.position++
+    if (mode === 'moved') browser.scrollY = 0 // scroll event not delivered yet
+    if (mode === 'session') client.setToken('')
+    if (['wheel', 'keydown', 'touchmove', 'pointerdown', 'input', 'click', 'focusin', 'blur'].includes(mode)) {
+      browser.dispatchEvent(new Event(mode))
+      expect(d.restoring.value.height).toBe(710)
+    }
     const logs = mode === 'legacy' ? [{ ...linkedRow(72), ring_seq: undefined }]
       : [linkedRow(mode === 'expired' ? 73 : 72), linkedRow(74)]
     ui.source().frame('snapshot', { logs })
     if (mode === 'replaced') void d.connectStream()
     if (mode === 'closed') stop?.()
     await nextTick()
-    expect(pane.scrollTop).toBe(mode === 'same' ? 158 : 0)
-    expect(focus).toHaveBeenCalledTimes(mode === 'same' ? 1 : 0)
-    if (mode === 'same') expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    const restore = mode === 'same' || mode === 'clamped'
+    expect(pane.scrollTop).toBe(restore ? 158 : 0)
+    expect(focus).toHaveBeenCalledTimes(restore ? 1 : 0)
+    expect(link.scrollIntoView).toHaveBeenCalledTimes(restore ? 1 : 0)
+    if (restore) expect(focus).toHaveBeenCalledWith({ preventScroll: true })
     Object.assign(document, { activeElement: undefined })
     pane.scrollTop = 19
     ui.ready('A', 74)
     ui.source().frame('snapshot', { logs: [linkedRow(72)] })
     await nextTick()
     expect(pane.scrollTop).toBe(19)
+  },
+)
+
+test.each(['paused', 'switched', 'edited', 'failed', 'unmounted', 'snapshot', 'no link'])(
+  'page listeners live only as long as an unclaimed link: %s', async mode => {
+    const browser = logWindow()
+    const added = spyOn(browser, 'addEventListener')
+    const ui = liveRows(false, {}, slot({ ...backToLive, anchor: mode === 'no link' ? undefined : backToLive.anchor }), browser)
+    const active = () => added.mock.calls.some(([, , opts]) => typeof opts === 'object' && opts.signal && !opts.signal.aborted)
+    expect(active()).toBe(mode !== 'no link')
+    if (mode === 'paused') ui.d.live.value = false
+    if (mode === 'switched') ui.d.historical.value = true
+    if (mode === 'edited') ui.d.searchInput.value = 'new'
+    if (mode === 'failed') ui.source().onerror!()
+    if (mode === 'unmounted') ui.leave('req-A')
+    if (mode === 'snapshot') ui.snapshot(0, [])
+    await nextTick()
+    expect(active()).toBe(false)
   },
 )
 
