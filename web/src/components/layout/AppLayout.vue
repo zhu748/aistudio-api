@@ -4,6 +4,7 @@ import { directoryFiltersKey, createDirectoryFilters } from '@/components/accoun
 import { trackHistoryBranches } from '@/composables/historyEntry.ts'
 import { createLogReturn, provideLogReturn } from '@/components/logs/logReturn.ts'
 import { createRequestReturn, requestReturnKey } from '@/composables/requestReturn.ts'
+import { createSettingsReturn, provideSettingsReturn } from '@/composables/settingsReturn.ts'
 import { proxyOverviewKey } from '@/composables/proxyOverview.ts'
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -32,9 +33,11 @@ provide(directoryFiltersKey, createDirectoryFilters())
 provide(proxyOverviewKey, {})
 const logReturn = createLogReturn()
 const requestReturn = createRequestReturn()
-trackHistoryBranches(router, logReturn, requestReturn)
+const settingsReturn = createSettingsReturn()
+trackHistoryBranches(router, logReturn, requestReturn, settingsReturn)
 const logViewKey = provideLogReturn(logReturn)
 provide(requestReturnKey, requestReturn)
+const settingsViewKey = provideSettingsReturn(settingsReturn)
 provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 
 const desktopQuery = window.matchMedia('(min-width: 64rem)')
@@ -156,7 +159,7 @@ onBeforeUnmount(() => {
         tabindex="-1"
         class="mx-auto w-full max-w-[1440px] p-4 outline-none sm:px-7 sm:py-6 xl:px-8"
       >
-        <slot :key="logViewKey" />
+        <slot :key="settingsViewKey ?? logViewKey" />
       </main>
     </div>
 

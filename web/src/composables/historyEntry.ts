@@ -29,7 +29,7 @@ export function createHistoryReturns<T>(length: (controls: T) => number) {
     traversal = position === before ? position : undefined
     if (traversal !== undefined) return
     // A new push cuts off the entire Forward branch, even when neither
-    // the source nor the destination is a request or log page.
+    // the source nor the destination uses this store.
     const start = position ?? -Infinity
     for (const index of saved.keys()) if (index >= start) saved.delete(index)
     if (lost && start <= lost.first) lost = undefined

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { unsupportedModelRules } from './configYamlDraft.ts'
 import { useConfigYamlDraft } from './useConfigYamlDraft.ts'
 import type { ParsedConfigYaml, ModelProfileItem, ModelDefaultsConfig, CompatConfig } from './types.ts'
@@ -353,19 +353,19 @@ function syncYamlScroll() {
   }
 }
 
-onBeforeRouteLeave(async (_to, _from, next) => {
-  if (draft.dirty.value) {
-    const ok = await confirm({
-      title: '存在未保存的配置修改',
-      message: '当前配置有未保存的修改，离开本页将丢失修改，确定离开吗？',
-      confirmText: '放弃修改并离开',
-      variant: 'warning',
-    })
-    next(ok)
-  } else {
-    next()
-  }
-})
+function confirmLeave() {
+  if (!draft.dirty.value) return true
+  return confirm({
+    title: '存在未保存的配置修改',
+    message: '当前配置有未保存的修改，离开本页将丢失修改，确定离开吗？',
+    confirmText: '放弃修改并离开',
+    variant: 'warning',
+  })
+}
+
+// A jump to a different settings entry replaces the editor too.
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate(confirmLeave)
 </script>
 
 <template>

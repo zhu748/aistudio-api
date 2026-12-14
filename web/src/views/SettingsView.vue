@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { inject, onMounted, ref, watch } from 'vue'
+import { settingsTabKey, type SettingsTab } from '@/composables/settingsReturn.ts'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
 import { useLoggingWrites } from '@/stores/loggingWrites.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -34,12 +35,11 @@ const toast = useToastStore()
 const config = ref<SystemConfig | null>(null)
 const loading = ref(false)
 
-type SettingsTab = 'general' | 'transport' | 'thinking' | 'apikeys' | 'models' | 'updates'
-const activeTab = ref<SettingsTab>('general')
+const activeTab = inject(settingsTabKey, ref<SettingsTab>('general'))
 // 懒挂载 + 保活：切回已访问过的 Tab 不再销毁重建组件（原先每个 Tab 用
 // v-if，切走即卸载，未保存的表单草稿丢失且每次回来都重新拉取配置）。
 // 只记录访问过的 Tab，首次访问前不挂载，避免首屏并发拉四份配置。
-const mountedTabs = ref<Set<SettingsTab>>(new Set<SettingsTab>(['general']))
+const mountedTabs = ref(new Set<SettingsTab>([activeTab.value]))
 
 const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activity }[] = [
   { key: 'general', label: '日志与调试', desc: '日志级别与报文转储', icon: Activity },
@@ -50,7 +50,7 @@ const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activi
   { key: 'models', label: '模型与协议规则', desc: '协议映射与 YAML', icon: SlidersHorizontal },
 ]
 
-const focusedTab = ref<SettingsTab>('general')
+const focusedTab = ref<SettingsTab>(activeTab.value)
 const tablist = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
 

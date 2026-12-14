@@ -1,8 +1,9 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, ref, type Component } from 'vue'
-import { matchedRouteKey } from 'vue-router'
+import { createRenderer, h, nextTick, ref, shallowReactive, type Component } from 'vue'
+import { matchedRouteKey, routeLocationKey } from 'vue-router'
+import { createSettingsReturn, provideSettingsReturn } from '../src/composables/settingsReturn.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { systemApi } from '../src/api/system.ts'
 import { operationsApi } from '../src/api/operations.ts'
@@ -102,7 +103,7 @@ let unmount: (() => void) | undefined
 let restore: (() => void) | undefined
 afterEach(() => { unmount?.(); restore?.(); siblings.clear() })
 
-async function mount(component: Component = Page, props: Record<string, unknown> = {}) {
+async function mount(component: Component = Page, props: Record<string, unknown> = {}, nav?: ReturnType<typeof settingsHistory>) {
   let currentFocus: Host | undefined
   const node = (tag = '') => new Host(tag, el => { currentFocus = el })
   const root = node('root')
@@ -125,12 +126,19 @@ async function mount(component: Component = Page, props: Record<string, unknown>
   const read = spyOn(systemApi, 'getConfig').mockResolvedValue({
     port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_content: '', yaml_revision: null,
   })
-  restore = () => read.mockRestore()
+  restore = () => { read.mockRestore(); nav?.dispose() }
   const route = ref(0)
-  const app = renderer.createApp({ render: () => h(component, { ...props, key: route.value }) })
+  const app = renderer.createApp({
+    setup() {
+      const entry = nav && provideSettingsReturn(nav.slot)
+      return () => nav?.route.name === 'accounts' ? null : h(component, { ...props, key: entry?.value ?? route.value })
+    },
+  })
+  if (nav) app.provide(routeLocationKey, nav.route)
   app.use(createPinia())
   app.provide('siblings', siblings)
-  app.provide(matchedRouteKey, { value: { leaveGuards: new Set() } })
+  const guards = { leaveGuards: new Set(), updateGuards: new Set() }
+  app.provide(matchedRouteKey, { value: guards })
   app.mount(root)
   unmount = () => app.unmount()
   await Promise.resolve()
@@ -146,7 +154,7 @@ async function mount(component: Component = Page, props: Record<string, unknown>
     expect(prevented).toBeTrue()
   }
   return { root, tab, panel, findCard, keydown, read, focus: () => currentFocus,
-    remount: async () => { route.value++; await nextTick(); await settingsTick() },
+    guards, remount: async () => { route.value++; await nextTick(); await settingsTick() },
   }
 }
 
@@ -185,6 +193,159 @@ for (const target of ['profile', 'override', 'defaults']) {
     else expect(findCard('ModelOverrideCard')!.props.models).toEqual({})
   })
 }
+
+// The layout outlives the routed page. A new query object also represents
+// a direct browser jump between distinct entries with identical URLs.
+function settingsHistory() {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const history = { state: { position: 1, current: '/settings' } }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history } })
+  const route = shallowReactive({ name: 'settings', fullPath: '/settings', query: {} })
+  const slot = createSettingsReturn()
+  return {
+    route, slot,
+    async go(position: number, path = '/settings', push = false) {
+      slot.commit(position, push ? history.state.position : position)
+      history.state = { position, current: path }
+      route.fullPath = path
+      route.name = path === '/accounts' ? 'accounts' : 'settings'
+      route.query = {}
+      await nextTick()
+      await settingsTick()
+    },
+    dispose() {
+      if (previous) Object.defineProperty(globalThis, 'window', previous)
+      else Reflect.deleteProperty(globalThis, 'window')
+    },
+  }
+}
+
+test.each([
+  ['thinking', 'ThinkingLevelsCard'],
+  ['transport', 'KeepaliveCard'],
+  ['updates', 'OnlineUpdate'],
+])('Back reopens only the active %s category, not the focused tab or visited cards', async (key, card) => {
+  const nav = settingsHistory()
+  const { tab, panel, findCard, read, keydown } = await mount(Page, {}, nav)
+  tab(key).fire('onClick')
+  await nextTick()
+  const initial = findCard(card)
+  expect(initial).toBeDefined()
+  await keydown(tab(key), 'Home')
+  expect(tab('general').props.tabindex).toBe(0)
+  await nav.go(2, '/accounts', true)
+  expect(tab(key)).toBeUndefined()
+  await nav.go(1)
+  expect(tab(key).props['aria-selected']).toBeTrue()
+  expect(tab(key).props.tabindex).toBe(0)
+  expect(tab('general').props.tabindex).toBe(-1)
+  expect(panel(key).style.display).not.toBe('none')
+  expect(findCard('LogConfigCard')).toBeUndefined()
+  expect(findCard(card)).toBeDefined()
+  expect(findCard(card) === initial).toBeFalse()
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(await refreshCurrentPage()).toBeTrue()
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(tab(key).props['aria-selected']).toBeTrue()
+  tab('general').fire('onClick')
+  await nextTick()
+  expect(findCard('LogConfigCard')).toBeDefined()
+})
+
+test('identical settings URLs have independent categories, including direct jumps and a new branch', async () => {
+  const nav = settingsHistory()
+  const { tab, read, findCard } = await mount(Page, {}, nav)
+  tab('thinking').fire('onClick')
+  await nav.go(2, '/accounts', true)
+  await nav.go(3, '/settings', true)
+  expect(tab('general').props['aria-selected']).toBeTrue()
+  tab('updates').fire('onClick')
+  await nextTick()
+  await nav.go(1)
+  expect(tab('thinking').props['aria-selected']).toBeTrue()
+  expect(findCard('OnlineUpdate')).toBeUndefined()
+  tab('transport').fire('onClick')
+  await nav.go(3)
+  expect(tab('updates').props['aria-selected']).toBeTrue()
+  await nav.go(1)
+  expect(tab('transport').props['aria-selected']).toBeTrue()
+  expect(read).toHaveBeenCalledTimes(5) // Each distinct visit must read its own configuration.
+  await nav.go(2, '/accounts')
+  await nav.go(3, '/settings', true)
+  expect(tab('general').props['aria-selected']).toBeTrue()
+  await nav.go(2, '/accounts')
+  await nav.go(1)
+  expect(tab('transport').props['aria-selected']).toBeTrue()
+})
+
+test('both leaving and jumping to another settings entry protect a dirty editor', async () => {
+  const nav = settingsHistory()
+  const { tab, panel, guards } = await mount(Page, {}, nav)
+  tab('models').fire('onClick')
+  await nextTick()
+  panel('models').find(n => n.props['data-card'] === 'SegmentedControl.vue')!.fire('onUpdate:modelValue', 'yaml')
+  await nextTick()
+  const editor = panel('models').find(n => n.tag === 'textarea')!
+  editor.type('name: unsaved')
+  await nextTick()
+  const dialog = useConfirm()
+  for (const group of [guards.leaveGuards, guards.updateGuards]) {
+    expect(group.size).toBe(1)
+    const [guard] = group
+    const result = guard()
+    expect(dialog.isOpen.value).toBeTrue()
+    dialog.handleCancel()
+    expect(await result).toBeFalse()
+    expect(editor.value).toContain('unsaved')
+  }
+  const [jump] = guards.updateGuards
+  const accepted = jump()
+  dialog.handleConfirm()
+  expect(await accepted).toBeTrue()
+  await nav.go(3, '/settings', true)
+  expect(tab('general').props['aria-selected']).toBeTrue()
+  await nav.go(1)
+  expect(tab('models').props['aria-selected']).toBeTrue()
+  expect(panel('models').find(n => n.tag === 'textarea')).toBeUndefined()
+})
+
+test('a failed read does not reset a restored editor; retry uses the latest config', async () => {
+  const nav = settingsHistory()
+  const { tab, panel, read } = await mount(Page, {}, nav)
+  tab('models').fire('onClick')
+  await nav.go(2, '/accounts', true)
+  read.mockRejectedValueOnce(new Error('offline'))
+  await nav.go(1)
+  expect(tab('models').props['aria-selected']).toBeTrue()
+  expect(panel('models').content).toContain('暂时无法读取配置')
+  expect(await refreshCurrentPage()).toBeTrue()
+  await nextTick()
+  expect(panel('models').content).not.toContain('暂时无法读取配置')
+  expect(tab('models').props['aria-selected']).toBeTrue()
+  expect(read).toHaveBeenCalledTimes(3)
+})
+
+test.each(['other path', 'replacement', 'new login', 'evicted'])('%s cannot restore a previous category', async mode => {
+  const nav = settingsHistory()
+  const { tab } = await mount(Page, {}, nav)
+  try {
+    tab('updates').fire('onClick')
+    await nav.go(mode === 'replacement' ? 1 : 2, '/accounts')
+    if (mode === 'new login') setToken('next-session')
+    if (mode === 'evicted') {
+      for (let position = 3; position <= 9; position += 2) {
+        await nav.go(position, '/settings', true)
+        tab('transport').fire('onClick')
+        await nav.go(position + 1, '/accounts', true)
+      }
+    }
+    await nav.go(1, mode === 'other path' ? '/settings?tab=thinking' : '/settings')
+    expect(tab('general').props['aria-selected']).toBeTrue()
+    expect(tab('general').props.tabindex).toBe(0)
+  } finally {
+    if (mode === 'new login') setToken('')
+  }
+})
 
 test('manually activated tabs move focus without mounting; focus returns to selected tab stop on exit', async () => {
   const { root, tab, panel, findCard, keydown, focus, read } = await mount()
