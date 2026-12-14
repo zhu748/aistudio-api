@@ -52,8 +52,13 @@ export function createHistoryReturns<T>(length: (controls: T) => number) {
     })
   }
 
-  function take({ position, path }: HistoryEntry) {
-    if (!owns() || position !== traversal) return
+  function traversing({ position }: HistoryEntry) {
+    return position === traversal
+  }
+
+  function take(target: HistoryEntry) {
+    if (!owns() || !traversing(target)) return
+    const { position, path } = target
     const entry = saved.get(position)
     saved.delete(position)
     if (entry) {
@@ -70,7 +75,7 @@ export function createHistoryReturns<T>(length: (controls: T) => number) {
     if (controls !== undefined) save(source, controls)
   }
 
-  return { commit, save, take, leave, owns }
+  return { commit, save, take, leave, owns, traversing }
 }
 
 // Popstate (including Forward to the last entry) is already at the new

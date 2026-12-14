@@ -1,9 +1,11 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick } from 'vue'
+import { createRenderer, h, nextTick, shallowReactive } from 'vue'
+import { routeLocationKey, type RouteLocationNormalizedLoaded } from 'vue-router'
+import { createHistoryReturns } from '../src/composables/historyEntry.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { getTokenGeneration } from '../src/api/client.ts'
+import { getTokenGeneration, setToken } from '../src/api/client.ts'
 import { proxyOverviewKey, type ProxyOverviewSlot } from '../src/composables/proxyOverview.ts'
 import { operationsApi, type ProxyStatus } from '../src/api/operations.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -25,9 +27,10 @@ const { default: Page } = await import('../src/views/ProxiesView.vue')
 const a = 'http://a.invalid:8101', b = 'https://b.invalid:8102'
 const status = { global_proxy: a, signer: '', accounts: [] }
 let unmount: (() => void) | undefined
-afterEach(() => { unmount?.(); mock.restore() })
+let cleanup: (() => void) | undefined
+afterEach(() => { unmount?.(); cleanup?.(); cleanup = undefined; mock.restore() })
 
-async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot) {
+async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, route?: ReturnType<typeof navigation>['route']) {
   const input = { value: '' }, select = { value: 'auto' }
   class Host {
     constructor(readonly tag: string) {}
@@ -55,6 +58,7 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot) {
   if (initial) read.mockReturnValueOnce(initial)
   const app = renderer.createApp(Page)
   if (slot) app.provide(proxyOverviewKey, slot)
+  if (route) app.provide(routeLocationKey, route as RouteLocationNormalizedLoaded)
   app.use(createPinia()); app.component('RouterLink', { render: () => null }); app.mount(new Host('root'))
   unmount = () => { app.unmount(); unmount = undefined }
   await nextTick(); read.mockClear() // Ignore the normal initial read.
@@ -278,4 +282,134 @@ test.each(['expired', 'clock reversal', 'new session'])('no previous overview af
   expect([ui.displayed(), ui.summary()]).toEqual(['正在读取…', '按有效出口聚合'])
   first.resolve(status); await first.promise; await nextTick()
   expect(ui.displayed()).toBe(a)
+})
+
+function navigation() {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const route = shallowReactive({ name: 'proxies', fullPath: '/proxies', query: {} })
+  const history = { state: { current: '/proxies', position: 1 } }
+  const stops: number[] = []
+  const viewport = Object.assign(new EventTarget(), {
+    history, scrollY: 0, scrollTo({ top }: { top: number }) { this.scrollY = top; stops.push(top) },
+  })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: viewport })
+  cleanup = () => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+  const slot = { scroll: createHistoryReturns<number>(() => 0) }
+  return {
+    viewport, route, stops, slot,
+    mount: (result = Promise.resolve<ProxyStatus>(shared)) => form(result, slot, route),
+    async go(position: number, current = '/proxies', push = false) {
+      slot.scroll.commit(position, push ? history.state.position : position)
+      history.state = { position, current }
+      route.name = current === '/accounts' ? 'accounts' : 'proxies'
+      route.fullPath = current
+      route.query = {}
+      if (route.name === 'accounts') unmount?.()
+      await nextTick()
+    },
+  }
+}
+
+async function delayedReturn() {
+  const nav = navigation()
+  await nav.mount()
+  nav.viewport.scrollY = 2191
+  await nav.go(2, '/accounts', true)
+  nav.viewport.scrollY = 0
+  await nav.go(1)
+  const pending = Promise.withResolvers<ProxyStatus>()
+  const ui = await nav.mount(pending.promise)
+  expect(ui.hasRows()).toBeFalse()
+  expect(nav.stops).toEqual([])
+  return { ...nav, ui, pending }
+}
+
+test('restore only after the validated rows render, never again on refresh', async () => {
+  const { ui, pending, viewport } = await delayedReturn()
+  const rendered: [number, boolean][] = []
+  viewport.scrollTo = ({ top }) => { rendered.push([top, ui.hasRows()]) }
+  pending.resolve(shared)
+  await pending.promise; await nextTick()
+  expect(rendered).toEqual([[2191, true]])
+  expect(ui.read).not.toHaveBeenCalled()
+  await refreshCurrentPage()
+  await nextTick()
+  expect(rendered).toHaveLength(1)
+})
+
+test.each(['wheel', 'pointerdown', 'touchstart', 'keydown', 'click', 'scroll', 'offset', 'session', 'path', 'position', 'failure', 'invalid'])(
+  '%s invalidates a pending listing return before any later refresh', async mode => {
+    const { ui, pending, viewport, stops } = await delayedReturn()
+    try {
+      if (mode === 'session') setToken('another-session')
+      else if (mode === 'offset') viewport.scrollY = 49
+      else if (mode === 'position') viewport.history.state.position++
+      else if (mode === 'path') viewport.history.state.current = '/proxies?other'
+      else if (mode === 'failure') pending.reject(new Error('offline'))
+      else if (mode === 'invalid') pending.resolve({} as ProxyStatus)
+      else {
+        if (mode === 'scroll') viewport.scrollY = 22
+        viewport.dispatchEvent(new Event(mode))
+        viewport.scrollY = 0
+      }
+      pending.resolve(shared)
+      await pending.promise.catch(() => {}); await nextTick()
+      if (mode === 'failure' || mode === 'invalid') expect(ui.hasRows()).toBeFalse()
+      await refreshCurrentPage(); await nextTick()
+      expect(stops).toEqual([])
+    } finally {
+      if (mode === 'session') setToken('')
+    }
+  },
+)
+
+test('rapid Forward and Back retain the desired position; an abandoned result cannot scroll', async () => {
+  const { go, mount, pending, stops } = await delayedReturn()
+  await go(2, '/accounts')
+  await go(1)
+  const current = Promise.withResolvers<ProxyStatus>()
+  await mount(current.promise)
+  pending.resolve(shared)
+  await pending.promise; await nextTick()
+  expect(stops).toEqual([])
+  current.resolve(shared)
+  await current.promise; await nextTick()
+  expect(stops).toEqual([2191])
+})
+
+test('identical URL jumps reuse the list without losing an edit or mixing positions', async () => {
+  const nav = navigation()
+  await nav.mount()
+  nav.viewport.scrollY = 2020
+  await nav.go(2, '/accounts', true)
+  nav.viewport.scrollY = 0
+  await nav.go(3, '/proxies', true)
+  const ui = await nav.mount()
+  await ui.edit(b)
+  nav.viewport.scrollY = 420
+  await nav.go(1)
+  await nav.go(3)
+  expect(nav.stops).toEqual([2020, 420])
+  expect(ui.model()).toBe(b)
+  expect(ui.read).not.toHaveBeenCalled()
+  await nav.go(2, '/accounts')
+  nav.viewport.scrollY = 0
+  await nav.go(3, '/proxies', true)
+  await nav.mount()
+  expect(nav.stops).toEqual([2020, 420])
+})
+
+test('a fresh query keeps the current viewport, but a direct return to an unknown entry starts at zero', async () => {
+  const nav = navigation()
+  const ui = await nav.mount()
+  nav.viewport.scrollY = 832
+  await nav.go(2, '/proxies?draft', true)
+  await nav.go(2, '/proxies?edited')
+  expect(nav.stops).toEqual([])
+  await nav.go(4)
+  expect(nav.stops).toEqual([0])
+  expect(ui.read).not.toHaveBeenCalled()
 })

@@ -98,6 +98,9 @@ export const router = createRouter({
     // The settings view restores its own session- and entry-bound offset
     // after the category loads, not against a much shorter placeholder.
     if (to.name === 'settings' && saved) return { top: 0 }
+    // A reused list handles direct jumps in place. A newly mounted one
+    // must start at zero even when the loading placeholder can scroll.
+    if (to.name === 'proxies' && saved) return from.name === to.name ? false : { top: 0 }
     // Query changes keep the current table and filters in view.
     return saved ?? (to.path !== from.path ? { top: 0 } : false)
   },

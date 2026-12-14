@@ -8,7 +8,7 @@ import ProxyInputField from '@/components/ui/ProxyInputField.vue'
 import SettingsCardHeader from '@/components/settings/SettingsCardHeader.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
 import { getTokenGeneration } from '@/api/client.ts'
-import { proxyOverviewKey } from '@/composables/proxyOverview.ts'
+import { proxyOverviewKey, useProxyScroll } from '@/composables/proxyOverview.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -66,6 +66,7 @@ const totalAccounts = computed(() => status.value?.accounts.length ?? 0)
 
 const reads = useLatest()
 const slot = inject(proxyOverviewKey, null)
+useProxyScroll(slot?.scroll, () => loading.value ? undefined : !!status.value && !error.value)
 const session = getTokenGeneration()
 const last = slot?.last
 const age = last ? Date.now() - last.readAt : Infinity
