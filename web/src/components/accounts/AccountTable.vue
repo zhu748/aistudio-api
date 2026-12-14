@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, toRef, onMounted, watch, nextTick } from 'vue'
+import { ref, shallowRef, computed, toRef, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -10,12 +10,13 @@ import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import { duration, resultLabels } from '@/utils/requests.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
-import { accountHealth, countAccountHealth, type AccountHealthStatus } from '@/utils/accountHealth.ts'
+import { accountHealth, countAccountHealth } from '@/utils/accountHealth.ts'
 import { batchLabels, useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
+import { useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
 import { useAccountBatch } from './useAccountBatch.ts'
 import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
@@ -52,10 +53,9 @@ usePolling(() => {
 }, 30000)
 
 // Search & status filter
-const searchKeyword = ref('')
+const { searchKeyword, statusFilter } = useDirectoryFilters()
 const searchField = ref<HTMLInputElement | null>(null)
-type StatusKey = 'all' | AccountHealthStatus
-const statusFilter = ref<StatusKey>('all')
+type StatusKey = typeof statusFilter.value
 const editingAccount = shallowRef<AccountWithStats | null>(null)
 const groupEditor = shallowRef<AccountWithStats>()
 async function closeGroupEditor() {
@@ -190,21 +190,22 @@ const { cookieGroups } = useCookieGroups(filteredAccounts, toRef(props, 'activeI
 
 // Persist collapsed cookie group IDs
 const STORAGE_COLLAPSED_KEY = 'aistudio_collapsed_cookie_ids'
-const collapsedCookieIds = ref<Set<string>>(new Set())
-
-onMounted(() => {
+// The pool is often already available on return. Read the preference before
+// the first render, not after mounting all the rows that will be hidden.
+function readCollapsedGroups(): Set<string> {
   try {
     const raw = localStorage.getItem(STORAGE_COLLAPSED_KEY)
     if (raw) {
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed)) {
-        collapsedCookieIds.value = new Set(parsed)
-      }
+      const ids = JSON.parse(raw)
+      if (Array.isArray(ids)) return new Set(ids.filter(id => typeof id === 'string'))
     }
   } catch {
-    // ignore
+    // Unavailable storage or an unreadable preference: start expanded.
   }
-})
+  return new Set()
+}
+
+const collapsedCookieIds = ref(readCollapsedGroups())
 
 function saveCollapsedState() {
   try {

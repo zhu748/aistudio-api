@@ -8,6 +8,7 @@ import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePag
 import { getToken, setToken } from '../src/api/client.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
+import { createDirectoryFilters, directoryFiltersKey } from '../src/components/accounts/directoryFilters.ts'
 
 plugin({ name: 'account-refresh-tests', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'account-refresh' }, async ({ path }) => {
@@ -39,18 +40,22 @@ const renderer = createRenderer<object, object>({
 const account = (id: string) => ({ id, name: id, email: null, created_at: '', auth_user: '0', enabled: true })
 const rotation = { enabled: true, mode: '', accounts: {} }
 
-async function mount(view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' }, url = '/accounts') {
+async function mount(
+  view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' },
+  url = '/accounts', layout?: { pinia: ReturnType<typeof createPinia>; filters: ReturnType<typeof createDirectoryFilters> },
+) {
   let vm!: ReturnType<typeof view.setup>
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/accounts', component: {} }] })
   await router.push(url)
-  const pinia = createPinia()
-  if (view === Table) useAccountsStore(pinia).accounts = (props as { accounts: ReturnType<typeof account>[] }).accounts
+  const pinia = layout?.pinia ?? createPinia()
+  if (view === Table && !layout) useAccountsStore(pinia).accounts = (props as { accounts: ReturnType<typeof account>[] }).accounts
   const app = renderer.createApp(defineComponent({
     setup() {
       vm = view.setup(reactive(props), { expose() {}, emit() {} })
       return () => null
     },
   })).use(pinia).use(router)
+  if (layout) app.provide(directoryFiltersKey, layout.filters)
   app.mount({})
   return { vm, router, stop: () => app.unmount() }
 }
@@ -226,6 +231,83 @@ function poolFixture() {
   }
   return { calls, directory, pool, hold, fail, preset, data, requests }
 }
+
+function directoryFixture(pinia = createPinia()) {
+  const layout = { pinia, filters: createDirectoryFilters() }
+  const rows = [
+    { ...account('A'), group: 'North', enabled: false },
+    { ...account('B'), group: 'South', enabled: false },
+    { ...account('C'), group: 'North', enabled: true },
+  ]
+  const open = async () => {
+    const view = await mount(Accounts, undefined, '/accounts', layout)
+    const store = view.vm.accountsStore
+    store.accounts = rows.map(row => ({ ...row }))
+    const table = await mount(Table, {
+      get accounts() { return view.vm.filteredAccounts.value },
+      activeId: '',
+    }, '/accounts', layout)
+    return { view: view.vm, table: table.vm, close() { table.stop(); view.stop() } }
+  }
+  return { pinia, rows, open }
+}
+
+test('a return restores current filters, not a batch, action dialog or old list', async () => {
+  const { rows, open } = directoryFixture()
+  const original = await open()
+  try {
+    original.view.selectedGroupKey.value = 'group:North'
+    original.table.searchKeyword.value = ' a '
+    original.table.setStatusFilter('disabled')
+    original.table.toggleBatchMode()
+    original.table.selectVisible()
+    original.table.previewBatch('enable')
+    expect(original.table.batchPreview.value.members.map((row: { id: string }) => row.id)).toEqual(['A'])
+    original.view.snapshotModalOpen.value = true
+    original.view.snapshotName.value = 'temporary'
+  } finally { original.close() }
+
+  // The row moved while the directory was unmounted.
+  rows[0]!.group = 'South'
+  const { view, table, close } = await open()
+  try {
+    expect(view.selectedGroupKey.value).toBe('group:North')
+    expect(view.filteredAccounts.value.map((row: { id: string }) => row.id)).toEqual(['C'])
+    expect(table.searchKeyword.value).toBe(' a ')
+    expect(table.statusFilter.value).toBe('disabled')
+    expect(table.filteredAccounts.value).toEqual([])
+    expect(table.batchMode.value).toBe(false)
+    expect(table.selectedIds.size).toBe(0)
+    expect(table.batchPreview.value).toBeUndefined()
+    expect(view.snapshotModalOpen.value).toBe(false)
+    expect(view.snapshotName.value).toBe('')
+    table.clearFilters()
+  } finally { close() }
+  const cleared = await open()
+  try {
+    expect(cleared.table.searchKeyword.value).toBe('')
+    expect(cleared.table.statusFilter.value).toBe('all')
+  } finally { cleared.close() }
+})
+
+test('a new layout starts unfiltered even with the same Pinia and token value', async () => {
+  const { pinia, open } = directoryFixture()
+  const before = await open()
+  try {
+    before.view.selectedGroupKey.value = 'group:North'
+    before.table.searchKeyword.value = 'previous'
+    before.table.setStatusFilter('expired')
+  } finally { before.close() }
+  setToken(getToken())
+  useAccountsStore(pinia).syncReadSession()
+  const after = await directoryFixture(pinia).open()
+  try {
+    expect(after.view.selectedGroupKey.value).toBe('all')
+    expect(after.table.searchKeyword.value).toBe('')
+    expect(after.table.statusFilter.value).toBe('all')
+    expect(after.table.filteredAccounts.value).toHaveLength(3)
+  } finally { after.close() }
+})
 
 test('moving a row out of the selected group keeps its live detail and does not refetch recent calls', async () => {
   const { calls, data } = poolFixture()

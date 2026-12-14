@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, provide, watch, onMounted, onBeforeUnmount, useId } from 'vue'
+import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
 import { archiveReturnKey, createArchiveReturn } from '@/components/logs/archiveReturn.ts'
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -24,6 +25,7 @@ const accountsStore = useAccountsStore()
 accountsStore.syncReadSession()
 const toast = useToastStore()
 const systemStore = useSystemStore()
+provide(directoryFiltersKey, createDirectoryFilters())
 provide(archiveReturnKey, createArchiveReturn())
 provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, watch } from 'vue'
+import { ALL_GROUPS_KEY, useDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -45,9 +46,9 @@ function trackSnapshotInput(event: Event, committed: string) {
 }
 
 // SegmentedControl 用字符串做标识；每个业务组名都加前缀，不会与全池选项碰撞。
-const ALL_GROUPS_KEY = 'all'
 const NAMED_GROUP_PREFIX = 'group:'
-const selectedGroupKey = ref(ALL_GROUPS_KEY)
+const { selectedGroupKey } = useDirectoryFilters()
+const selectedGroupName = computed(() => selectedGroupKey.value.slice(NAMED_GROUP_PREFIX.length))
 
 // 轮询降频拆分（P8）：账号列表/活跃账号/调度统计是离频变化数据，8s 轮询；
 // 预设方案与分组只在用户操作后变化（各 mutation 已自行刷新），降到 60s
@@ -92,7 +93,7 @@ const filteredAccounts = computed(() => {
   if (selectedGroupKey.value === ALL_GROUPS_KEY) {
     return accountsStore.accountRows
   }
-  const name = selectedGroupKey.value.slice(NAMED_GROUP_PREFIX.length)
+  const name = selectedGroupName.value
   return accountsStore.accountRows.filter((a) => (a.group || 'default') === name)
 })
 
@@ -372,6 +373,13 @@ const duplicateNames = computed(() => {
           class="text-xs text-amber-800"
         >
           账号分组加载失败，分组列表可能不是最新的，请刷新重试。
+        </p>
+        <p
+          v-if="selectedGroupKey !== ALL_GROUPS_KEY && !allGroups.includes(selectedGroupName)"
+          role="status"
+          class="text-xs text-amber-800 wrap-anywhere"
+        >
+          分组选项中没有「{{ selectedGroupName }}」，仍按此分组筛选。
         </p>
         <div class="flex min-w-0 flex-wrap items-start gap-2.5">
           <span class="inline-flex min-h-8 shrink-0 items-center gap-1.5 text-xs font-medium text-slate-600">

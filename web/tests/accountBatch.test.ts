@@ -33,6 +33,7 @@ const receipt = (r: ReturnType<typeof row>, enabled: boolean) => ({ ok: true, id
 function mount(n = 4) {
   const props = reactive({ accounts: Array.from({ length: n }, (_, i) => row(i)), activeId: '' })
   let ui!: ReturnType<typeof Table.setup>
+  let firstCollapsed: string[] | undefined
   const pinia = createPinia()
   const renderer = createRenderer<object, object>({
     createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
@@ -41,7 +42,10 @@ function mount(n = 4) {
   })
   const app = renderer.createApp(defineComponent({ setup() {
     ui = proxyRefs(Table.setup(props, { expose() {}, emit() {} }))
-    return () => h('i')
+    return () => {
+      firstCollapsed ??= [...ui.collapsedCookieIds]
+      return h('i')
+    }
   } })).use(pinia).use(createRouter({ history: createMemoryHistory(), routes: [] }))
   app.mount({})
   ui.accountsStore.listReady = true
@@ -52,12 +56,46 @@ function mount(n = 4) {
   spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   ui.toggleBatchMode()
   return {
-    ui, props, writes, probes, refresh, toast: useToastStore(pinia), ids: () => [...ui.selectedIds],
+    ui, props, firstCollapsed, writes, probes, refresh, toast: useToastStore(pinia), ids: () => [...ui.selectedIds],
     stop() { app.unmount(); disposePinia(pinia) },
   }
 }
 
 afterEach(() => mock.restore())
+
+test.each([
+  { raw: '["pair1","other","pair1",false,null]', folded: ['pair1', 'other'] },
+  { raw: '{', folded: [] },
+  { raw: '{"pair1":true}', folded: [] },
+  { raw: null, folded: [] },
+  { raw: 'blocked', folded: [] },
+])('the first render and select-all agree on stored folds: $raw', ({ raw, folded }) => {
+  const key = 'aistudio_collapsed_cookie_ids'
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const getItem = mock((name: string) => {
+    if (raw === 'blocked') throw new Error('storage unavailable')
+    return name === key ? raw : null
+  })
+  const setItem = mock(() => {
+    if (raw === 'blocked') throw new Error('storage unavailable')
+  })
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem, setItem } })
+  try {
+    const { ui, firstCollapsed, ids, stop } = mount()
+    try {
+      expect(firstCollapsed).toEqual(folded)
+      ui.selectVisible()
+      expect(ids()).toEqual(folded.length ? ['0', '1'] : ['0', '1', '2', '3'])
+      expect(getItem.mock.calls).toEqual([[key]])
+      expect(setItem).not.toHaveBeenCalled()
+      ui.toggleCookieGroup('pair0')
+      expect(setItem).toHaveBeenCalledWith(key, JSON.stringify([...folded, 'pair0']))
+    } finally { stop() }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
 
 test('collapse and expand affect only matching cookie groups; an empty result changes nothing', () => {
   const { ui, stop } = mount()
