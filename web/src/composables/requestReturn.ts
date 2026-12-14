@@ -26,7 +26,7 @@ type Controls = {
 }
 
 export function createRequestReturn() {
-  return createHistoryReturns<Controls & { top: number; generation: number }>(controls => {
+  return createHistoryReturns<Controls & { top: number; generation: number; needsActive: boolean }>(controls => {
     let size = controls.opener.length + controls.shownMinutes.since.length + controls.shownMinutes.until.length
     for (const value of Object.values(controls.filters)) size += value?.length ?? 0
     return size
@@ -35,20 +35,27 @@ export function createRequestReturn() {
 
 export const requestReturnKey: InjectionKey<ReturnType<typeof createRequestReturn>> = Symbol()
 
-export function useRequestReturn(read: () => Controls, generation: () => number) {
+export function useRequestReturn(
+  read: () => Controls,
+  generation: () => number,
+  active: { needed: (top: number) => boolean; ready: Ready },
+) {
   const slot = inject(requestReturnKey, null)
   if (!slot) return
   const route = useRoute()
   let source: HistoryEntry | undefined
   let displayed: Ready | undefined
-  let pending: { target: ScrollTarget; cancel: () => void } | undefined
+  let pending: { target: ScrollTarget; needsActive: boolean; cancel: () => void } | undefined
 
   // A failed or unfinished page turn still shows the previous page. Never
   // attach its offset to the new URL, or lose a pending target on quick Forward.
-  const capture = () => ({
-    ...read(), generation: generation(),
-    top: pending?.target.top ?? (displayed?.() ? window.scrollY : 0),
-  })
+  const capture = () => {
+    const top = pending?.target.top ?? (displayed?.() ? window.scrollY : 0)
+    return {
+      ...read(), generation: generation(), top,
+      needsActive: pending?.target.top ? pending.needsActive : top > 0 && active.needed(top),
+    }
+  }
   onBeforeUnmount(() => {
     slot.leave(source, capture)
     pending?.cancel()
@@ -71,8 +78,10 @@ export function useRequestReturn(read: () => Controls, generation: () => number)
     if (slot.traversing(next)) {
       if (window.scrollY) window.scrollTo({ top: 0 })
       if (controls && controls.top > 0 && controls.generation === generation()) {
-        const target = { ...next, top: controls.top }
-        pending = { target, cancel: restoreScroll(target, [ready], generation) }
+        const { top, needsActive } = controls
+        const target = { ...next, top, guardPageFocus: needsActive }
+        const checks = needsActive ? [ready, active.ready] : [ready]
+        pending = { target, needsActive, cancel: restoreScroll(target, checks, generation) }
       }
     }
     return { position: next.position, controls }

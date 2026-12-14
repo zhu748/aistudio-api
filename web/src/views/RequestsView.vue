@@ -35,7 +35,9 @@ const router = useRouter()
 const toast = useToastStore()
 const systemStore = useSystemStore()
 const { confirm } = useConfirm()
-const active = shallowRef<RequestSummary[]>([])
+// An empty response is a settled layout; before the first response it isn't.
+const active = shallowRef<RequestSummary[]>()
+const activeSection = ref<HTMLElement>()
 const loading = ref(false)
 const historyExport = useHistoryExport()
 const filtersForm = ref<HTMLFormElement>()
@@ -130,10 +132,10 @@ let pendingActive: { result: Promise<boolean>; finished: Set<string> } | undefin
 // 两份快照可能跨过同一请求的完成点。已完成的 ID 不再显示为执行中；
 // 慢查询跨页复用时，只保留这次读取期间见过的 ID，读取结束即释放。
 watch(rows, items => {
-  if (!items.length || (!pendingActive && !active.value.length)) return
+  if (!items.length || (!pendingActive && !active.value?.length)) return
   const finished = pendingActive?.finished ?? new Set<string>()
   for (const row of items) finished.add(row.request_id)
-  if (active.value.length) active.value = active.value.filter(row => !finished.has(row.request_id))
+  if (active.value?.length) active.value = active.value.filter(row => !finished.has(row.request_id))
 }, { flush: 'sync' })
 
 // Active rows are filtered locally, so changing the history URL does not require another GET.
@@ -378,7 +380,7 @@ watch(() => systemStore.historyGeneration, () => {
 const visibleActive = computed(() => {
   // The active snapshot is immutable. No work (or new array) is needed
   // for an empty feed or for the common unfiltered view.
-  const items = active.value
+  const items = active.value ?? []
   if (!items.length || !appliedFilterCount.value) return items
   const f = appliedFilters.value
   if (f.result) return []
@@ -407,13 +409,27 @@ const visibleActive = computed(() => {
       || row.key_id?.toLowerCase().includes(term)
   })
 })
+// During a direct jump the URL already has the destination filters. Check
+// the outgoing DOM once, not the new filter or the unfiltered active feed.
+function needsActiveLayout(top: number) {
+  if (!activeSection.value) return false
+  // At the end of a long history the browser can already clamp and anchor
+  // to the last rows. Keep them reachable immediately, even on a slow feed.
+  return top + window.innerHeight < document.documentElement.scrollHeight ||
+    !historySection.value || historySection.value.getBoundingClientRect().top > 0
+}
+function activeReady() {
+  if (selectedId.value) return true // never add a delayed scroll behind a dialog
+  if (activeError.value || (!loading.value && error.value)) return false
+  if (active.value) return true
+}
 const enterRequest = useRequestReturn(() => ({
   filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
   advanced: advanced.value, autoRefresh: autoRefresh.value,
   opener: historyOpener,
   // A partially filled native date can have an empty Vue value.
   needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
-}), () => systemStore.historyGeneration)
+}), () => systemStore.historyGeneration, { needed: needsActiveLayout, ready: activeReady })
 const viewSession = getTokenGeneration()
 watch(() => route.query, (_, previous, cleanup) => {
   if (!restoredOpener || selectedId.value === restoredOpener) return
@@ -445,8 +461,7 @@ watch(
   [() => route.query, () => submitted.value.scope, rawPage],
   ([, scope, page], [, previousScope, previousPage]) => {
     // Bind to this entry's applied query, not the draft or the next URL.
-    // A matching snapshot is ready on first render. Do not wait for active
-    // requests or options, or follow a detail dialog with a delayed scroll.
+    // A matching history snapshot is ready immediately, independent of options.
     const requested = submitted.value
     const entry = enterRequest?.(() => {
       if (showingPage(requested)) return true
@@ -807,6 +822,7 @@ usePageRefresh(refresh)
     </p>
     <section
       v-if="visibleActive.length"
+      ref="activeSection"
       class="space-y-3 rounded-2xl border border-brand-100 bg-brand-50/70 p-4 sm:p-5"
       aria-labelledby="active-requests-title"
     >

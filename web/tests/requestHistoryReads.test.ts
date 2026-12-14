@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { inTimeZone } from './inTimeZone.ts'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, nextTick, reactive, watch } from 'vue'
+import { createRenderer, h, nextTick, reactive, watch } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
 import { createRequestReturn, requestReturnKey } from '../src/composables/requestReturn.ts'
@@ -74,7 +74,8 @@ function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnTy
   let state!: ReturnType<typeof View.setup>
   const app = renderer.createApp({ setup() {
     state = View.setup({}, { expose() {} })
-    return () => null
+    // Only the rendered, filtered section can affect a return's geometry.
+    return () => slot && state.visibleActive.value.length ? h('section', { ref: state.activeSection }) : null
   } }).use(pinia)
   if (slot) app.provide(requestReturnKey, slot)
   app.provide(routeLocationKey, route as never)
@@ -1342,6 +1343,83 @@ test('a pending page turn must not save the previous page offset for its destina
     const back = visit.back({ page: '2' })
     back.history[0].reply(page(2, 80))
     await flush()
+    expect(visit.stops).toEqual([])
+  }))
+
+const running = { items: [current], total: 1 }
+async function fromActive(visit: ReturnType<typeof returnFixture>, model = 'alpha', end = false) {
+  const query = { model }
+  const first = await visit.enter(query)
+  first.active[0].reply(running)
+  await flush()
+  first.state.filters.value.search = 'draft'
+  first.state.historySection.value = { getBoundingClientRect: () => ({ top: -20 }) }
+  Object.assign(visit.browser, { scrollY: 1250, innerHeight: 880 })
+  Object.assign(document, { documentElement: { scrollHeight: 1250 + 880 + (end ? 0 : 1) } })
+  visit.leave()
+  visit.browser.scrollY = 0
+  return visit.back(query)
+}
+
+test.each(['history', 'active', 'snapshot', 'empty', 'finished', 'rapid', 'filtered', 'end'])(
+  'return once with the active section and matching page: %s', kind => withReturn(async visit => {
+    const model = kind === 'filtered' ? 'other' : 'alpha'
+    let ui = await fromActive(visit, model, kind === 'end')
+    const list = { ...page(1, 75), items: kind === 'finished' ? [current] : [] }
+    if (kind === 'active') ui.active[0].reply(running)
+    else if (kind === 'snapshot') ui.state.displayed.value = { ...list, scope: ui.state.submitted.value.scope }
+    else ui.history[0].reply(list)
+    await flush()
+    expect(visit.stops).toEqual(['filtered', 'end'].includes(kind) ? [1250] : [])
+    if (kind === 'rapid') {
+      visit.leave()
+      expect(ui.active[0].signal?.aborted).toBe(true)
+      ui = visit.back({ model })
+      ui.history[0].reply(list)
+      await flush()
+      expect(visit.stops).toEqual([])
+    }
+    if (kind === 'active') ui.history[0].reply(list)
+    else ui.active[0].reply(kind === 'empty' ? empty : running)
+    await flush()
+    expect(visit.stops).toEqual([1250])
+    expect(ui.state.visibleActive.value).toEqual(['empty', 'finished', 'filtered'].includes(kind) ? [] : [current])
+    expect(ui.state.filters.value.search).toBe('draft')
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    if (kind === 'snapshot') ui.history[0].reply(list)
+    ui.options[0].reply(opts)
+    await flush()
+    expect(visit.stops).toEqual([1250])
+    expect([ui.history.length, ui.options.length, ui.active.length]).toEqual([1, 1, 1])
+  }))
+
+test.each(['active failure', 'history failure', 'snapshot failure', 'wheel', 'edit', 'focusin', 'blur', 'entry', 'clear', 'session', 'leave', 'detail'])(
+  'do not reclaim scroll while waiting for active after %s', kind => withReturn(async visit => {
+    const ui = await fromActive(visit)
+    if (kind === 'snapshot failure') {
+      ui.state.displayed.value = { ...page(1, 65), scope: ui.state.submitted.value.scope }
+      await nextTick()
+    }
+    if (kind === 'history failure' || kind === 'snapshot failure') ui.history[0].fail(new Error('offline'))
+    else ui.history[0].reply(page(1, 75))
+    await flush()
+    if (kind === 'entry') visit.history.state.position++
+    if (kind === 'clear') visit.system.historyGeneration++
+    if (kind === 'session') setToken('')
+    if (kind === 'leave') visit.leave()
+    if (kind === 'detail') ui.state.showDetail(current, true)
+    if (kind === 'focusin') Object.assign(document, { activeElement: { closest: (s: string) => s === 'main' } })
+    if (['wheel', 'edit', 'focusin', 'blur'].includes(kind)) visit.browser.dispatchEvent(new Event(kind === 'edit' ? 'input' : kind))
+    if (kind === 'active failure') ui.active[0].fail(new Error('offline'))
+    else ui.active[0].reply(running)
+    await flush()
+    if (kind.includes('failure')) {
+      const retry = ui.state.load()
+      ui.history[1].reply(page(1, 75))
+      ui.active[1].reply(running)
+      await retry
+    }
     expect(visit.stops).toEqual([])
   }))
 

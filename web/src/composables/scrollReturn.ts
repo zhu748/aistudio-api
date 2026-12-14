@@ -4,7 +4,7 @@ import { historyEntry, type HistoryEntry } from './historyEntry.ts'
 
 // undefined = still loading; false = failed (a later retry is a new action).
 export type Ready = () => boolean | undefined
-export type ScrollTarget = HistoryEntry & { top?: number }
+export type ScrollTarget = HistoryEntry & { top?: number; guardPageFocus?: boolean }
 
 // A closed, restored detail reveals its opener instead of replaying a pixel
 // offset. Only a pending offset can be saved on quick Forward, never a row.
@@ -38,10 +38,13 @@ export function restoreScroll(target: ScrollTarget | RowTarget, checks: Ready[],
     cancel()
   })
 
-  // Closing the mobile drawer focuses the menu button without user input.
-  // Only a delayed focus handoff must yield to any new focus owner.
-  if ('focusRow' in target) {
-    window.addEventListener('focusin', cancel, { capture: true, signal: input.signal })
+  // While a second section is still loading, a reader can already focus a
+  // filter or a result without typing or scrolling. Keep it in view.
+  if ('focusRow' in target || target.guardPageFocus) {
+    window.addEventListener('focusin', () => {
+      // Closing the drawer automatically focuses the menu outside main.
+      if ('focusRow' in target || document.activeElement?.closest('main')) cancel()
+    }, { capture: true, signal: input.signal })
     window.addEventListener('blur', cancel, { signal: input.signal })
   }
   for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown', 'click', 'input']) {
