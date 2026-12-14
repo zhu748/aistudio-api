@@ -8,8 +8,24 @@ import (
 )
 
 const finishedSource = " FROM finished_requests"
-const finishedWithDetail = ` FROM finished_requests LEFT JOIN
-	(SELECT request_id, payload AS detail FROM requests) USING (request_id)`
+const finishedOrder = " ORDER BY started_at DESC, request_id DESC"
+const finishedPage = finishedOrder + " LIMIT ? OFFSET ?"
+const requestDetails = "(SELECT request_id, payload AS detail FROM requests)"
+
+// The model and exact-result indexes lack the page ordering. Keep the
+// direct join for the usual time-, key- and account-ordered scans.
+// column is a fixed SQL expression; filter values remain bound parameters.
+func (f QueryFilters) detailPage(column, where string) string {
+	if f.Model == "" && (f.Result == "" || f.Result == "failed") {
+		return "SELECT " + column + finishedSource + " LEFT JOIN " + requestDetails + " USING (request_id)" + where + finishedPage
+	}
+	// Sort and page keys, not captured documents. The outer ORDER BY is
+	// still required. GROUP BY on the same unique keys lets SQLite finish
+	// that sort before the scalar lookup (NULL for a missing document).
+	return "SELECT (SELECT " + column + " FROM " + requestDetails + " AS d WHERE page.request_id = d.request_id)" +
+		" FROM (SELECT request_id, started_at" + finishedSource + where + finishedPage +
+		") AS page GROUP BY started_at, request_id" + finishedOrder
+}
 
 // initFinishedIndex keeps frequently queried fields on small SQLite pages.
 // The original table remains the source of truth for full records. Triggers

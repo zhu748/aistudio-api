@@ -643,15 +643,14 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		// additional candidates, compare a byte-limited UTF-8 %s against
 		// the original; never return the formatted (possibly clipped) text.
 		args := append([]any{maxBytes}, params...)
-		projection := `SELECT CASE
+		column := `CASE
 			WHEN octet_length(detail) <= ?1 THEN detail
 			WHEN octet_length(detail) <= 2 * ?1 AND printf('%.*s', ?1, detail) = detail COLLATE BINARY THEN detail
-			END` + finishedWithDetail
+			END`
 		if s.utf8 {
-			projection = "SELECT CASE WHEN octet_length(detail) <= ? THEN CAST(detail AS BLOB) END" + finishedWithDetail
+			column = "CASE WHEN octet_length(detail) <= ? THEN CAST(detail AS BLOB) END"
 		}
-		rows, err := tx.QueryContext(ctx, projection+
-			where+" ORDER BY started_at DESC, request_id DESC LIMIT ?", append(args, maxExportRows)...)
+		rows, err := tx.QueryContext(ctx, opts.detailPage(column, where), append(args, maxExportRows, 0)...)
 		if err != nil {
 			return result, err
 		}
@@ -867,14 +866,15 @@ func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, 
 
 // QueryPage reads full records and the matching total from the same SQLite snapshot.
 func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]Record, int, error) {
-	projection := "SELECT detail" + finishedWithDetail
+	column := "detail"
 	if s.utf8 {
-		projection = "SELECT CAST(detail AS BLOB)" + finishedWithDetail
+		column = "CAST(detail AS BLOB)"
 	}
 	var record Record
 	var valid bool
 	read := pageJSON(func(payload []byte) { record, valid = decodeRecord(payload) })
-	return queryPage(ctx, s, page, pageSize, filters, projection, func(rows *sql.Rows) (Record, bool, error) {
+	query := func(where string) string { return filters.detailPage(column, where) }
+	return queryPage(ctx, s, page, pageSize, filters, query, func(rows *sql.Rows) (Record, bool, error) {
 		err := rows.Scan(read)
 		return record, valid, err
 	})
@@ -925,7 +925,8 @@ func (s *Store) QuerySummaryPage(ctx context.Context, page, pageSize int, filter
 	var row RequestSummary
 	var data summaryData
 	var payload sql.RawBytes
-	return queryPage(ctx, s, page, min(pageSize, 200), filters, projection, func(rows *sql.Rows) (RequestSummary, bool, error) {
+	query := func(where string) string { return projection + where + finishedPage }
+	return queryPage(ctx, s, page, min(pageSize, 200), filters, query, func(rows *sql.Rows) (RequestSummary, bool, error) {
 		if err := rows.Scan(&row.RequestID, &row.StartedAt, &row.Model, &row.AccountID,
 			&row.KeyID, &row.Result, &row.StatusCode, &payload); err != nil {
 			return RequestSummary{}, false, err
@@ -974,7 +975,7 @@ func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters 
 }
 
 // Decode before Scan returns so the SQLite driver can lend us the bytes.
-// Unlike RawBytes, this still distinguishes a missing joined row (SQL NULL)
+// Unlike RawBytes, this still distinguishes a missing document (SQL NULL)
 // from an empty or malformed legacy document, which just skips one item.
 type pageJSON func([]byte)
 
@@ -990,7 +991,7 @@ func (read pageJSON) Scan(src any) error {
 	return nil
 }
 
-func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, projection string, scan func(*sql.Rows) (T, bool, error)) ([]T, int, error) {
+func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, query func(string) string, scan func(*sql.Rows) (T, bool, error)) ([]T, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -1016,7 +1017,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return []T{}, total, nil
 	}
 	offset := pageIndex * pageSize
-	rows, err := tx.QueryContext(ctx, projection+where+" ORDER BY started_at DESC, request_id DESC LIMIT ? OFFSET ?", append(args, pageSize, offset)...)
+	rows, err := tx.QueryContext(ctx, query(where), append(args, pageSize, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}

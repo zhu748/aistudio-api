@@ -158,3 +158,82 @@ func TestExportFitsExactTruncatedEnvelope(t *testing.T) {
 		t.Fatalf("exact truncated envelope: %+v body=%q err=%v", r, dst.String(), err)
 	}
 }
+
+// Give an off-page document an observable read cost. A temporary view on
+// one connection raises a SQL error if the document reaches the projection.
+// This checks actual reads, independently of SQLite's query-plan wording.
+func TestFilteredDetailsDeferDocumentsUntilNeeded(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			now := time.Now().Unix()
+			const first = `{"request_id":"z","n":9007199254740993,"text":"示例"}`
+			for _, item := range []struct{ id, model, raw string }{
+				{"a", "model", `{"request_id":"a"}`},
+				{"b", "models/model", `{"request_id":"b","text":"` + strings.Repeat("x", 512) + `"}`},
+				{"z", "model", first},
+			} {
+				if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, ?, '', '', 'success', 200, ?)", item.id, now, item.model, item.raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.db.Exec(`PRAGMA reverse_unordered_selects = ON;
+				CREATE TEMP VIEW requests AS
+				SELECT request_id, CASE WHEN request_id = 'a' THEN abs(-9223372036854775808) ELSE payload END AS payload
+				FROM main.requests`); err != nil {
+				t.Fatal(err)
+			}
+			for _, filter := range []QueryFilters{
+				{Model: "model"}, {Result: "success"},
+				{Model: "models/model", Result: "success", Since: float64(now)},
+			} {
+				rows, total, err := s.QueryPage(t.Context(), 2, 1, filter)
+				if err != nil || total != 3 || len(rows) != 1 || rows[0].RequestID != "b" {
+					t.Errorf("%+v: second detail: %d/%d, %v", filter, len(rows), total, err)
+				}
+				if _, _, err := s.QueryPage(t.Context(), 3, 1, filter); err == nil {
+					t.Errorf("%+v: third detail should report the read error", filter)
+				}
+				var buf bytes.Buffer
+				out, err := s.Export(t.Context(), &buf, filter, true, 128)
+				if err != nil || out.Total != 3 || out.Count != 1 || !out.Truncated || buf.String() != "["+first+"]\n" {
+					t.Errorf("%+v: limited export: %+v bytes=%d, %v", filter, out, buf.Len(), err)
+				}
+				if _, err := s.Export(t.Context(), io.Discard, filter, true, 1024); err == nil {
+					t.Errorf("%+v: full export should report the read error", filter)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFilteredCaptures(b *testing.B) {
+	const n = 256
+	s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 7, n)
+	b.Cleanup(s.Close)
+	now := float64(time.Now().Unix())
+	body := strings.Repeat("x", 32<<10)
+	for i := range n {
+		s.Finish(Record{RequestID: strconv.Itoa(i), StartedAt: now - float64(i), Result: "success", Model: "example", ClientBody: body})
+	}
+	f := QueryFilters{Model: "example"}
+	b.Run("limitedExport", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := s.Export(b.Context(), io.Discard, f, true, 128<<10)
+			if err != nil || out.Count != 3 || !out.Truncated || out.Total != n {
+				b.Fatalf("export: %+v, %v", out, err)
+			}
+		}
+	})
+	b.Run("deepPage", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			rows, total, err := s.QueryPage(b.Context(), n/4, 4, f)
+			if err != nil || total != n || len(rows) != 4 || rows[0].RequestID != strconv.Itoa(n-4) {
+				b.Fatalf("page: %d/%d, %v", len(rows), total, err)
+			}
+		}
+	})
+}
