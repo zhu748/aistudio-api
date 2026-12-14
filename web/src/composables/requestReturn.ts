@@ -18,12 +18,15 @@ export const emptyFilters = {
 
 export type RequestOpener = { id: string; active: boolean }
 
+export type LogPosition = { page: number; top: number }
+
 type Controls = {
   filters: typeof emptyFilters
   shownMinutes: { since: string; until: string }
   advanced: boolean
   autoRefresh: boolean
   opener?: RequestOpener
+  logs?: LogPosition
   needsReview: boolean
 }
 

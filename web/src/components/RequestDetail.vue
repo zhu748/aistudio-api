@@ -21,13 +21,19 @@ import {
   downloadJson,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import type { LogPosition } from '@/composables/requestReturn.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { useHistoryExport } from '@/stores/historyExport.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 
-const props = defineProps<{ requestId: string; keyNames?: Record<string, string>; focusOwner?: number }>()
+const props = defineProps<{
+  requestId: string
+  keyNames?: Record<string, string>
+  focusOwner?: number
+  logVisit?: LogPosition
+}>()
 const emit = defineEmits<{ close: [] }>()
 const { copy } = useClipboard()
 const { record, loading, error, load, resetAndLoad, initialRead } = useRequestDetailRecord(
@@ -57,6 +63,7 @@ const tab = defineModel<string>('tab', {
 })
 const tabRequestId = computed(() => requireFreshRecord.value && !record.value ? '' : props.requestId)
 const {
+  region: logRegion, position: logPosition, enter: enterLogs,
   displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
 } = useRequestDetailLogs(
   () => tabRequestId.value,
@@ -64,10 +71,7 @@ const {
   operationsApi.logs,
   () => !!record.value?.result && record.value.request_id === tabRequestId.value && record.value.result !== 'running',
 )
-const logRegion = ref<HTMLElement>()
-watch(() => logPage.value.page, () => {
-  if (logRegion.value) logRegion.value.scrollTop = 0
-}, { flush: 'post' })
+defineExpose({ logPosition })
 const payloadError = ref('')
 const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
 const clientRequest = computed(() => payload.value?.payload?.client_request)
@@ -206,7 +210,19 @@ async function refresh() {
 }
 
 // 同一轮更新中离开日志又切回，也需要接替已经作废的读取。
-watch(() => [tabRequestId.value, tab.value], loadCurrentTab, { immediate: true })
+watch(
+  () => ({ id: tabRequestId.value, tab: tab.value, visit: props.logVisit }),
+  ({ id, tab, visit }, previous) => {
+    if (visit !== previous?.visit) {
+      enterLogs(visit)
+      // A direct history jump can reuse this dialog. Don't re-read an
+      // unchanged preview just because its hidden log position changed.
+      if (tab !== 'logs' && previous?.id === id && previous.tab === tab) return
+    }
+    return loadCurrentTab()
+  },
+  { immediate: true },
+)
 usePolling(
   async () => {
     if (!props.requestId || loading.value) return

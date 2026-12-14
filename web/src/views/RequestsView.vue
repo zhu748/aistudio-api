@@ -23,7 +23,7 @@ import {
 import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
-import { emptyFilters, type RequestOpener, useRequestReturn } from '@/composables/requestReturn.ts'
+import { emptyFilters, type LogPosition, type RequestOpener, useRequestReturn } from '@/composables/requestReturn.ts'
 import { historyEntry } from '@/composables/historyEntry.ts'
 import { topModal } from '@/composables/modalScroll.ts'
 import { restoreScroll } from '@/composables/scrollReturn.ts'
@@ -425,7 +425,10 @@ function activeReady() {
   if (activeError.value || (!loading.value && error.value)) return false
   if (active.value) return true
 }
+const detail = ref<InstanceType<typeof RequestDetail>>()
+const logVisit = shallowRef<LogPosition>()
 const enterRequest = useRequestReturn(() => ({
+  logs: detail.value?.logPosition(),
   filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
   advanced: advanced.value, autoRefresh: autoRefresh.value,
   opener,
@@ -482,6 +485,11 @@ watch(
       return loading.value && !selectedId.value ? undefined : false
     })
     if (entry || scope !== previousScope || page !== previousPage) {
+      // Capture ran against the outgoing dialog. The incoming path (including
+      // the request ID) must match exactly; a new entry gets its own visit.
+      const saved = entry?.controls
+      logVisit.value = saved && saved.generation === systemStore.historyGeneration && saved.logs
+        ? saved.logs : { page: 1, top: 0 }
       openedHere.value = undefined
       opener = restoredOpener = undefined
     }
@@ -914,7 +922,9 @@ usePageRefresh(refresh)
       </div>
     </section>
     <RequestDetail
+      ref="detail"
       v-model:tab="selectedTab"
+      :log-visit="logVisit"
       :request-id="selectedId"
       :focus-owner="detailFocusOwner"
       :key-names="options?.key_names"

@@ -1,6 +1,7 @@
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
 import type { LogPage } from '@/api/operations.ts'
+import type { LogPosition } from '@/composables/requestReturn.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
@@ -14,7 +15,9 @@ export function useRequestDetailLogs(
   readLogs: (params: URLSearchParams, signal: AbortSignal) => Promise<LogPage>,
   finished: () => boolean = () => false,
 ) {
-  const displayed = ref(emptyPage())
+  // Pages are replaced as a whole. Keep the individual rows immutable.
+  const displayed = shallowRef(emptyPage())
+  const region = ref<HTMLElement>()
   const pages = computed(() => lastPage(displayed.value.total))
   const error = ref('')
   const loading = ref(false)
@@ -22,17 +25,50 @@ export function useRequestDetailLogs(
   const session = getTokenGeneration()
   const provisional = ref(false)
   let submittedPage = 1
+  let pending: LogPosition | undefined
 
-  watch([requestId, isActive], ([id], [previousId]) => {
+  // Save the visible page, not a failed or unfinished turn. A rapid Forward
+  // can leave before either the detail or its log page has arrived.
+  function position(): LogPosition | undefined {
+    if (!requestId() || session !== getTokenGeneration()) return
+    if (pending) return pending
+    const page = displayed.value.page
+    const top = region.value?.scrollTop ?? 0
+    if (page > 1 || top > 0) return { page, top }
+  }
+
+  function cancel() {
     reads.cancel()
     provisional.value = false
     loading.value = false
-    if (id !== previousId) {
-      displayed.value = emptyPage()
-      submittedPage = 1
-      error.value = ''
+  }
+
+  function enter(saved?: LogPosition) {
+    cancel()
+    pending = saved && (saved.page > 1 || saved.top > 0) ? saved : undefined
+    submittedPage = saved?.page ?? 1
+    displayed.value = emptyPage()
+    error.value = ''
+  }
+
+  watch([requestId, isActive], ([id, active], [previousId]) => {
+    if (id !== previousId) return enter()
+    cancel()
+    if (!active) {
+      pending = position()
+      submittedPage = pending?.page ?? 1
     }
   }, { flush: 'sync' })
+
+  // Either the element or its rows can arrive first. Apply once, even when
+  // the retained tab page is still refreshing; never scroll on that late read.
+  watch([region, displayed], ([node, page], [, before]) => {
+    if (!node || !isActive() || session !== getTokenGeneration()) return
+    if (pending && page.total) {
+      node.scrollTop = pending.page === page.page ? pending.top : 0
+      pending = undefined
+    } else if (page.page !== before.page) node.scrollTop = 0
+  }, { flush: 'post' })
 
   // The log page and detail can arrive in either order. Only the latest
   // successful read may trigger a check, never a retained page after failure.
@@ -67,6 +103,7 @@ export function useRequestDetailLogs(
           page = last
           continue
         }
+        if (!result.total) pending = undefined
         displayed.value = result.total ? result : { ...result, page: 1 }
         submittedPage = displayed.value.page
         error.value = ''
@@ -89,5 +126,5 @@ export function useRequestDetailLogs(
     if (!loading.value && next >= 1 && next <= pages.value) return load(next)
   }
 
-  return { displayed, pages, loading, error, load, turn }
+  return { displayed, pages, loading, error, load, turn, region, position, enter }
 }

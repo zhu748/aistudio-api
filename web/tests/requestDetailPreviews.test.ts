@@ -74,7 +74,7 @@ afterEach(async () => {
 
 const finished = { result: 'success', status_code: 200, delivery_state: '' }
 function fixture(record = finished, stageHistory = false, pinia = createPinia(), requestId = 'A +/汉字', tab = 'payload') {
-  const props = reactive({ requestId, tab })
+  const props = reactive({ requestId, tab, logVisit: undefined as { page: number; top: number } | undefined })
   const calls: {
     url: URL; signal?: AbortSignal
     reply: (note?: string, status?: number) => void
@@ -573,7 +573,109 @@ test('tab clicks update the controlled selection; only a new log page resets its
   expect(ui.root.label).toContain('客户端模型 → 实际模型')
 })
 
+function logPane(ui: ReturnType<typeof fixture>) {
+  return ui.root.descendants.find(n => n.props['aria-label'] === '关联日志内容')! as Node & { scrollTop: number }
+}
+
+test.each([1, 2])('a return to tab page %i restores once, before slow refresh, without stealing subsequent scroll', async page => {
+  const read = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
+    items: [], page_size: 100, total: 204, page: Number(params.get('page')),
+  }))
+  const ui = fixture(finished, false, createPinia(), 'req_A', 'logs')
+  await flush()
+  if (page === 2) { await ui.click('下一页'); await flush() }
+  const old = logPane(ui)
+  old.scrollTop = 680
+  await ui.click('执行过程')
+  let release!: () => void
+  read.mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ page, page_size: 100, total: 205, items: [] })
+  }))
+  await ui.click('关联日志')
+  const pane = logPane(ui)
+  expect(pane).not.toBe(old)
+  expect(pane.scrollTop).toBe(680)
+  pane.scrollTop = 437
+  release()
+  await flush()
+  expect(pane.scrollTop).toBe(437)
+  expect(read.mock.calls.map(([params]) => params.get('page'))).toEqual(page === 1 ? ['1', '1'] : ['1', '2', '2'])
+})
+
+test.each(['first', 'logs', 'detail', 'rotate', 'error', 'change', 'clear', 'empty'])(
+  'the log visit owns the next page, not the placeholder or a later refresh: %s', async kind => {
+    const read = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
+      items: [], page_size: 100, total: 210, page: Number(params.get('page')),
+    }))
+    const ui = fixture(finished, true, createPinia(), 'req_A', 'timeline')
+    ui.props.logVisit = { page: kind === 'first' ? 1 : 2, top: 680 }
+    await nextTick()
+    expect(read).not.toHaveBeenCalled()
+    if (kind === 'detail') { ui.history[0].reply(ui.response()); await flush() }
+    if (kind === 'rotate') read.mockResolvedValueOnce({ page: 2, items: [], page_size: 100, total: 64 })
+    if (kind === 'empty') read.mockResolvedValueOnce({ page: 2, items: [], page_size: 100, total: 0 })
+    if (kind === 'error') read.mockRejectedValueOnce(new Error('offline'))
+    if (kind === 'change') ui.props.requestId = 'req_B'
+    ui.props.tab = 'logs'
+    await flush()
+    if (kind !== 'detail') { ui.history.at(-1)!.reply(ui.response()); await flush() }
+    if (kind === 'error') {
+      expect(ui.root.label).toContain('offline')
+      await ui.click('刷新')
+      ui.history.at(-1)!.reply(ui.response())
+      await flush()
+    }
+    const pages = () => read.mock.calls.map(([params]) => params.get('page'))
+    const target = kind === 'first' || kind === 'change' ? '1' : '2'
+    expect(pages()).toEqual(kind === 'rotate' ? ['2', '1'] : kind === 'error' ? ['2', '2'] : [target])
+    const reset = ['rotate', 'empty', 'change'].includes(kind)
+    expect(logPane(ui).scrollTop ?? 0).toBe(reset ? 0 : 680)
+    if (kind === 'clear') {
+      const clearing = ui.clear()
+      ui.history.at(-1)!.reply(Response.json({ removed: 1 }))
+      await clearing
+      ui.history.at(-1)!.reply(ui.response())
+      await flush()
+      expect(pages()).toEqual(['2', '1'])
+      expect(logPane(ui).scrollTop ?? 0).toBe(0)
+    }
+    if (kind === 'empty') {
+      await ui.click('刷新')
+      ui.history.at(-1)!.reply(ui.response())
+      await flush()
+      expect(pages()).toEqual(['2', '1'])
+      expect(logPane(ui).scrollTop ?? 0).toBe(0)
+    }
+  })
+
+test('same id, tab and URL in a different entry cancel the outgoing page, not the detail or new scroll', async () => {
+  const read = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
+    items: [], page_size: 100, total: 247, page: Number(params.get('page')),
+  }))
+  const ui = fixture(finished, false, createPinia(), 'req_A', 'logs')
+  await flush()
+  let release!: () => void
+  read.mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ page: 2, items: [], page_size: 100, total: 11 })
+  }))
+  await ui.click('下一页')
+  ui.props.logVisit = { page: 3, top: 202 }
+  await flush()
+  expect(read.mock.calls[1][1]?.aborted).toBe(true)
+  expect(logPane(ui).scrollTop).toBe(202)
+  logPane(ui).scrollTop = 430
+  release()
+  await flush()
+  expect(logPane(ui).scrollTop).toBe(430)
+  ui.props.logVisit = { page: 3, top: 730 }
+  await flush()
+  expect(logPane(ui).scrollTop).toBe(730)
+  expect(read.mock.calls.map(([params]) => params.get('page'))).toEqual(['1', '2', '3', '3'])
+  expect(ui.recordReads()).toBe(1)
+})
+
 const client = '下载客户端请求'
+
 const upstream = '下载快照'
 
 function previewText(ui: ReturnType<typeof fixture>) {
@@ -811,4 +913,19 @@ test.each(['direct', 'refresh'])('%s logs and detail stay parallel and reconcile
   expect(ui.root.label).not.toContain('核对失败')
   expect(ui.root.label).toContain('暂无关联日志')
   expect(logs).toHaveBeenCalledTimes(ui.history.length + 1)
+})
+
+test('a different hidden log visit does not refetch the visible previews', async () => {
+  const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 3, page_size: 100, total: 250, items: [] })
+  const ui = fixture()
+  ui.calls.forEach(call => call.reply())
+  await flush()
+  ui.props.logVisit = { page: 3, top: 273 }
+  await flush()
+  expect(read).not.toHaveBeenCalled()
+  expect(ui.calls).toHaveLength(2)
+  await ui.click('关联日志')
+  await flush()
+  expect(read.mock.calls.map(([params]) => params.get('page'))).toEqual(['3'])
+  expect(logPane(ui).scrollTop).toBe(273)
 })

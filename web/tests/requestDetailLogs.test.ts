@@ -304,3 +304,45 @@ test.each(['initial', 'recheck'])('session replacement fences a late %s log page
     expect(calls).toHaveLength(0)
   } finally { scope.stop() }
 })
+
+test.each(['turn', 'failed', 'hidden', 'loading'])(
+  'capture just the visible page and offset, even while %s', async mode => {
+    const { logs, scope, take, active, show, id } = fixture()
+    try {
+      const target = { page: 2, top: 680 }
+      expect(logs.position()).toBeUndefined()
+      if (mode === 'loading') logs.enter(target)
+      else {
+        await show(2)
+        logs.region.value = { scrollTop: 680 } as HTMLElement
+        await nextTick()
+      }
+      if (mode === 'hidden') {
+        active.value = false
+        logs.region.value = undefined
+      } else {
+        const read = mode === 'loading' ? logs.load() : logs.turn(1)
+        const pending = take(mode === 'loading' ? 2 : 3)
+        if (mode === 'failed') pending.fail()
+        else {
+          expect(logs.position()).toEqual(target)
+          active.value = false
+          pending.ok()
+        }
+        await read
+      }
+      expect(logs.position()).toEqual(target)
+      id.value = ''
+      expect(logs.position()).toBeUndefined()
+    } finally { scope.stop() }
+  })
+
+test('a session replacement also fences an unconsumed return position', () => {
+  const { logs, scope } = fixture()
+  try {
+    logs.enter({ page: 2, top: 650 })
+    expect(logs.position()).toEqual({ page: 2, top: 650 })
+    setToken(getToken())
+    expect(logs.position()).toBeUndefined()
+  } finally { scope.stop() }
+})

@@ -1689,3 +1689,49 @@ test.each(['link', 'finished', 'filtered', 'gone', 'session', 'cleared', 'failed
       expect(ui.reveal).not.toHaveBeenCalled()
       if (reason === 'link') expect(ui.anchor).not.toHaveBeenCalled()
     }))
+
+test.each(['same', 'request', 'filter', 'clear', 'session', 'branch', 'capacity'])(
+  'detail log position follows only this history entry: %s', reason => withReturn(async visit => {
+    const route = { request_id: 'req_a', tab: 'logs', model: 'm' }
+    const { state } = await visit.enter(route)
+    const logs = { page: 2, top: 680 }
+    state.detail.value = { logPosition: () => logs }
+    visit.leave()
+    if (reason === 'clear') visit.system.historyGeneration++
+    if (reason === 'session') setToken('')
+    if (reason === 'capacity') {
+      for (let n = 3; n <= 6; n++) {
+        await visit.enter(route, n, '')
+        visit.leave(n + 1)
+      }
+    }
+    const target = reason === 'request' ? { ...route, request_id: 'req_b' }
+      : reason === 'filter' ? { ...route, model: 'other' } : route
+    const back = await visit.enter(target, 1, reason === 'branch' ? '' : '/logs')
+    expect(back.state.logVisit.value).toEqual(reason === 'same' ? logs : { page: 1, top: 0 })
+    expect(back.state.needsReview.value).toBe(reason === 'capacity')
+    expect(back.historyParams).toHaveLength(1)
+  }))
+
+test('direct jumps between identical URLs capture the outgoing pane before changing visit, without reading the list', () =>
+  withReturn(async visit => {
+    const route = { request_id: 'req_a', tab: 'logs', model: 'm' }
+    const ui = await visit.enter(route)
+    const first = { page: 2, top: 680 }, second = { page: 3, top: 239 }
+    let visible = first
+    ui.state.detail.value = { logPosition: () => visible }
+    const jump = async (position: number, query = route) => {
+      visit.history.state = { current: stringifyQuery(query), position, forward: '/logs' }
+      await ui.navigate({ ...query }, true)
+      return ui.state.logVisit.value
+    }
+    expect(await jump(3)).toEqual({ page: 1, top: 0 })
+    visible = second
+    expect(await jump(1)).toEqual(first)
+    visible = first
+    expect(await jump(1, { ...route, tab: 'timeline' })).toBe(first)
+    expect(await jump(3)).toEqual(second)
+    expect(ui.historyParams).toHaveLength(1)
+    expect(await jump(3, { ...route, model: 'other' })).toEqual({ page: 1, top: 0 })
+    expect(ui.historyParams).toHaveLength(2)
+  }))
