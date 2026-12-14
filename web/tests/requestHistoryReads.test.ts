@@ -4,7 +4,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { type LocationQuery, matchedRouteKey, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
+import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
 import { createRequestReturn, requestReturnKey } from '../src/composables/requestReturn.ts'
 import { setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -75,18 +75,17 @@ function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnTy
     state = View.setup({}, { expose() {} })
     return () => null
   } }).use(pinia)
-  const updateGuards = new Set<(to: { fullPath: string }) => void>()
-  if (slot) {
-    app.provide(requestReturnKey, slot)
-    app.provide(matchedRouteKey, { value: { updateGuards } } as never)
-  }
+  if (slot) app.provide(requestReturnKey, slot)
   app.provide(routeLocationKey, route as never)
   app.provide(routerKey, router as never)
   app.mount({})
   stop = () => app.unmount()
   return { deletions: deletions.calls, history: history.calls, historyParams, active: active.calls, options: options.calls, queries: () => route.query,
     state, navigate: async (query: typeof route.query, traversal = false) => {
-      if (traversal) updateGuards.forEach(guard => guard({ fullPath: stringifyQuery(query) }))
+      if (slot) {
+        const { position } = window.history.state
+        slot.commit(position, traversal ? position : position - 1)
+      }
       await router.replace({ query })
       await nextTick()
     } }
@@ -841,8 +840,9 @@ function returnFixture() {
   const slot = createRequestReturn()
   const { calls, ready } = exportFixture()
   return {
-    history, calls,
-    async enter(query: LocationQuery = {}, position = 1, forward = '/accounts') {
+    history, calls, slot,
+    async enter(query: LocationQuery = {}, position = 1, forward = '/accounts', traversal = !!forward) {
+      slot.commit(position, traversal ? position : position - 1)
       history.state = { current: stringifyQuery(query), position, forward }
       return ready(query, slot)
     },
@@ -1047,7 +1047,7 @@ test.each(['partial', 'oversize', 'long address'])('a %s review survives direct 
     const ui = await visit.enter({}, 3, '')
     ui.state.filtersForm.value = { querySelector: () => ({}) }
     visit.history.state = { position: 1, current: stringifyQuery(query), forward: '/accounts' }
-    await ui.navigate({ ...query })
+    await ui.navigate({ ...query }, true)
     ui.state.filtersForm.value = undefined
     expect(ui.state.exportHint.value).toContain('未能恢复')
     ui.state.exportRows()
@@ -1067,7 +1067,7 @@ test.each(['new session', 'new branch', 'other URL'])('a reused view refuses a d
     const ui = await visit.enter({}, 3, '')
     ui.state.filters.value.search = 'later'
     visit.history.state = { position: 1, current: '', forward: '/accounts' }
-    await ui.navigate({})
+    await ui.navigate({}, true)
     expect(ui.state.filters.value.search).toBe('first')
     if (reason === 'new session') setToken('')
     const query = reason === 'other URL' ? { request_id: 'another' } : {}
@@ -1088,7 +1088,7 @@ test('switching entries does not retarget an in-flight export or let its receipt
     const ui = await visit.enter({ model: 'submitted' }, 3, '')
     const exporting = ui.state.exportRows()
     visit.history.state = { position: 1, current: '', forward: '/accounts' }
-    await ui.navigate({})
+    await ui.navigate({}, true)
     ui.history[1].reply(page(1, 50))
     visit.calls[0].reply()
     await exporting
@@ -1114,4 +1114,86 @@ test.each(['push', 'Forward'])('one step to the same position and URL: %s', meth
     await ui.navigate({}, method === 'Forward')
     expect(ui.state.filters.value.search).toBe(method === 'Forward' ? 'later' : '')
     expect(ui.state.autoRefresh.value).toBe(method === 'push')
+  }))
+
+test.each(['partial date', 'oversized draft', 'draft', 'submitted'])('nested request exits keep the older %s independent of a later visit', reason =>
+  withReturn(async visit => {
+    const query = { model: ['ignored', 'alpha'], since: '1793510137.500000', key_id: 'k1', retried: 'YES' }
+    const first = await visit.enter(query)
+    first.state.autoRefresh.value = false
+    if (reason === 'partial date') first.state.filtersForm.value = { querySelector: () => ({}) }
+    if (reason === 'oversized draft') first.state.filters.value.model = 'X'.repeat(8193)
+    if (reason === 'draft') first.state.filters.value.model = 'draft A'
+    visit.leave(2)
+
+    const second = await visit.enter(query, 3, '')
+    second.state.filters.value.model = 'draft B'
+    visit.leave(4)
+    const later = await visit.enter(query, 3)
+    expect(later.state.filters.value.model).toBe('draft B')
+    later.state.exportRows()
+    later.state.filters.value.model = 'revised B'
+    visit.leave(2)
+    const back = await visit.enter(query, 1)
+    expect(back.state.autoRefresh.value).toBe(false)
+    expect(back.state.filters.value.model).toBe(reason === 'draft' ? 'draft A' : 'alpha')
+    expect(back.historyParams[0].getAll('model')).toEqual(['alpha'])
+    expect(back.historyParams[0].get('since')).toBe(query.since)
+    if (reason === 'submitted') {
+      const download = back.state.exportRows()
+      expect(visit.calls[0].query.get('since')).toBe(query.since)
+      expect(visit.calls[0].query.getAll('model')).toEqual(['alpha'])
+      visit.calls[0].reply()
+      await download
+    } else {
+      if (reason !== 'draft') expect(back.state.exportHint.value).toContain('未能恢复')
+      back.state.exportRows()
+      expect(visit.calls).toHaveLength(0)
+    }
+    visit.leave(2)
+    const forward = await visit.enter(query, 3, '', true)
+    expect(forward.state.filters.value.model).toBe('revised B')
+    expect(forward.state.autoRefresh.value).toBe(true)
+    expect(forward.state.exportHint.value).toContain('已修改')
+  }))
+
+test('a fifth exit evicts the oldest request draft, not its export protection', () =>
+  withReturn(async visit => {
+    for (let i = 1; i <= 9; i += 2) {
+      const view = await visit.enter({}, i, '')
+      view.state.filters.value.search = 'draft ' + i
+      visit.leave(i + 1)
+    }
+    for (let i = 9; i >= 3; i -= 2) {
+      const returned = await visit.enter({}, i)
+      expect(returned.state.filters.value.search).toBe('draft ' + i)
+      visit.leave(i - 1)
+    }
+    const oldest = await visit.enter()
+    expect(oldest.state.filters.value.search).toBe('')
+    expect(oldest.state.autoRefresh.value).toBe(false)
+    expect(oldest.state.exportHint.value).toContain('未能恢复')
+    oldest.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    const reset = oldest.state.reset()
+    await nextTick()
+    oldest.history.at(-1)?.reply(page(1, 8))
+    oldest.active[0].reply(empty)
+    await reset
+    expect(oldest.state.exportHint.value).toBe('')
+  }))
+
+test('a new branch through unrelated screens forgets displaced drafts but preserves the earlier entry', () =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.filters.value.search = 'kept'
+    visit.leave(2)
+    const second = await visit.enter({}, 4, '')
+    second.state.filters.value.search = 'gone'
+    visit.leave(2)
+    visit.slot.commit(3, 2)
+    const fresh = await visit.enter({}, 4, '/accounts')
+    expect(fresh.state.filters.value.search).toBe('')
+    visit.leave(2)
+    expect((await visit.enter()).state.filters.value.search).toBe('kept')
   }))

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, nextTick, provide, watch, onMounted, onBeforeUnmount, useId } from 'vue'
 import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
-import { provideLogReturn } from '@/components/logs/logReturn.ts'
+import { trackHistoryBranches } from '@/composables/historyEntry.ts'
+import { createLogReturn, provideLogReturn } from '@/components/logs/logReturn.ts'
 import { createRequestReturn, requestReturnKey } from '@/composables/requestReturn.ts'
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -27,8 +28,11 @@ accountsStore.syncReadSession()
 const toast = useToastStore()
 const systemStore = useSystemStore()
 provide(directoryFiltersKey, createDirectoryFilters())
-const logViewKey = provideLogReturn()
-provide(requestReturnKey, createRequestReturn())
+const logReturn = createLogReturn()
+const requestReturn = createRequestReturn()
+trackHistoryBranches(router, logReturn, requestReturn)
+const logViewKey = provideLogReturn(logReturn)
+provide(requestReturnKey, requestReturn)
 provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 
 const desktopQuery = window.matchMedia('(min-width: 64rem)')

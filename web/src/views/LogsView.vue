@@ -7,7 +7,7 @@ import { systemApi } from '@/api/system.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
-import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { logReturnKey, type LivePosition } from '@/components/logs/logReturn.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
@@ -84,7 +84,7 @@ const logContainer = ref<HTMLElement | null>(null)
 const logRows = ref<HTMLElement>()
 const authStore = useAuthStore()
 const toast = useToastStore()
-if (returned === null) toast.warning('离开前的筛选条件过长，未能恢复。请确认筛选条件后再恢复订阅。')
+if (returned === null) toast.warning('未能恢复离开前的筛选条件。请确认筛选条件后再恢复订阅。')
 const ticketReads = useReadOwner()
 let es: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
@@ -315,14 +315,11 @@ function readLogPosition(request = '') {
   }
 }
 
-if (logReturn) {
-  onBeforeRouteLeave((to, from) => {
-    if (to.name !== 'requests' || typeof to.query.request_id !== 'string' || !to.query.request_id) return
-    const position = readLogPosition(to.query.request_id)
-    if (position) logReturn.remember(from.fullPath, position)
-  })
-  onBeforeUnmount(() => logReturn.displace(readLogPosition))
-}
+// Capture only on a committed departure. The original row is still in the
+// DOM, but the route already identifies the destination (Back or Forward).
+onBeforeUnmount(() => logReturn?.displace(() =>
+  readLogPosition(route.name === 'requests' && typeof route.query.request_id === 'string' ? route.query.request_id : ''),
+))
 
 // Reserve the section, including the wrapping header, for router scroll restoration.
 // Restore the inner position only on the first snapshot, never on reconnect.

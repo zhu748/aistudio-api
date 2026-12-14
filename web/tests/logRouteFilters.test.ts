@@ -3,7 +3,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { matchedRouteKey, routeLocationKey } from 'vue-router'
+import { routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
@@ -53,20 +53,20 @@ function filters(query: Record<string, unknown> = {}, protectedLogs = false, slo
   spyOn(client, 'getToken').mockReturnValue('')
   Object.defineProperty(globalThis, 'document', { configurable: true, value: Object.assign(new EventTarget(), { hidden: true }) })
   const pinia = createPinia()
-  const leaveGuards = new Set<(to: object, from: object) => void>()
-  const route = reactive({ query, fullPath: '/logs' }), app = renderer.createApp({ setup() {
+  const route = reactive({ name: 'logs', query, fullPath: '/logs' }), app = renderer.createApp({ setup() {
     d = View.setup({}, { expose() {} }); return () => null
   } }).use(pinia)
   if (protectedLogs) useAuthStore(pinia).state = 'required'
   let d!: ReturnType<typeof View.setup>
-  if (slot) {
-    app.provide(logReturnKey, slot)
-    app.provide(matchedRouteKey, { value: { leaveGuards } } as never)
-  }
+  if (slot) app.provide(logReturnKey, slot)
   app.provide(routeLocationKey, route as never); app.mount({}); stop = () => app.unmount()
   const state = () => ({ category: d.category.value, request_id: d.requestFilter.value, model: d.modelFilter.value,
     account_id: d.accountFilter.value, search: d.searchInput.value })
-  const leave = (id: string) => leaveGuards.forEach(fn => fn({ name: 'requests', query: { request_id: id } }, route))
+  const leave = (id: string) => {
+    Object.assign(route, { name: 'requests', query: { request_id: id } })
+    stop?.()
+    stop = undefined
+  }
   return { d, state, leave, async navigate(q: Record<string, unknown>) { route.query = q; await nextTick() } }
 }
 for (const key of Object.keys(initial) as (keyof typeof initial)[]) {
@@ -234,60 +234,48 @@ test('archive refresh disarms only a link whose destination actually changed dur
   expect(focus).toHaveBeenCalledTimes(1)
 })
 
-test('a log return is bounded, session-owned and consumed once for the matching history entry only', () => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
-  const state = { current: '/logs', position: 2, forward: '/requests?request_id=r1' }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history: { state } } })
-  try {
-    const owner = spyOn(client, 'getTokenGeneration').mockReturnValue(5)
-    const entry = createLogReturn()
-    const query = { page: 2, top: 121, height: 600, category: 'system', model: 'local', request: 'r1',
-      account: 'account', level: 'INFO', search: 'first', draftSearch: 'second', draftLevel: 'ERROR' }
-    entry.remember('/logs', query)
-    expect(state).toEqual({ current: '/logs', position: 2, forward: '/requests?request_id=r1' })
-    expect(entry.take('/logs')).toEqual(query)
-    expect(entry.take('/logs')).toBeUndefined()
-    entry.remember('/logs', query)
-    state.position++
-    expect(entry.take('/logs')).toBeUndefined()
-    entry.remember('/logs', query)
-    expect(entry.take('/logs?search=other')).toBeUndefined()
-    entry.remember('/logs', query)
-    state.forward = ''
-    expect(entry.take('/logs')).toBeUndefined()
-    state.forward = '/requests?request_id=r1'
-    entry.remember('/logs', { ...query, draftSearch: 'Q'.repeat(8192) })
-    expect(entry.take('/logs')).toBeNull()
-
-    const liveQuery = { category: 'model', model: '', search: '', request: 'r1', account: 'a', live: true, order: 'asc' as const, height: 500,
-      autoScroll: false, level: 'ERROR', anchor: { ring: 'R', seq: 2, offset: 33 } }
-    entry.remember('/logs', liveQuery)
-    state.current = '/other'
-    expect(entry.take('/logs')).toBeUndefined()
-    state.current = '/logs'
-    entry.remember('/logs', liveQuery)
-    expect(entry.take('/logs')).toEqual(liveQuery)
-    expect(entry.take('/logs')).toBeUndefined()
-    const position = state.position
-    for (const [delta, back] of [[1, '/logs'], [1, '/elsewhere'], [2, '/logs'], [-1, '/logs']] as const) {
-      Object.assign(state, { current: '/requests?request_id=r1', position: position + delta, back })
-      entry.remember('/logs', liveQuery)
-      Object.assign(state, { current: '/logs', position })
-      expect(entry.take('/logs')).toEqual(delta === 1 && back === '/logs' ? liveQuery : undefined)
+test('a log return is bounded, session-owned and consumed once for the matching history entry only', () =>
+  withLogHistory((entry, move) => {
+    const visit = (value: NonNullable<ReturnType<ReturnSlot['take']>>) => {
+      move(2, '/logs', '/requests')
+      entry.take('/logs')
+      move(3, '/requests')
+      entry.jump()
+      entry.displace(() => value)
+      expect(window.history.state).toEqual({ current: '/requests', position: 3, forward: '' })
     }
-    for (const oversized of [{ search: 'X'.repeat(8192) }, { anchor: { ...liveQuery.anchor, ring: 'X'.repeat(8192) } }]) {
-      entry.remember('/logs', { ...liveQuery, ...oversized })
+    visit(archiveReturn)
+    move(2, '/logs', '/requests')
+    expect(entry.take('/logs')).toEqual(archiveReturn)
+    expect(entry.take('/logs')).toBeUndefined()
+    visit(archiveReturn)
+    move(4, '/logs')
+    expect(entry.take('/logs')).toBeUndefined()
+    move(2, '/logs?search=other', '/requests')
+    expect(entry.take('/logs?search=other')).toBeUndefined()
+    visit(archiveReturn)
+    move(2, '/logs')
+    expect(entry.take('/logs')).toBeUndefined()
+    for (const large of [
+      { ...archiveReturn, draftSearch: 'Q'.repeat(8192) },
+      { ...backToLive, search: 'X'.repeat(8192) },
+      { ...backToLive, anchor: { ...backToLive.anchor, ring: 'X'.repeat(8192) } },
+    ]) {
+      visit(large)
+      move(2, '/logs', '/requests')
       expect(entry.take('/logs')).toBeNull()
       expect(entry.take('/logs')).toBeUndefined()
     }
-    entry.remember('/logs', query)
-    owner.mockReturnValue(6)
+    visit(backToLive)
+    move(2, '/other', '/requests')
     expect(entry.take('/logs')).toBeUndefined()
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'window', original)
-    else Reflect.deleteProperty(globalThis, 'window')
-  }
-})
+    move(2, '/logs', '/requests')
+    expect(entry.take('/logs')).toEqual(backToLive)
+    visit(archiveReturn)
+    move(2, '/logs', '/requests')
+    spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+    expect(entry.take('/logs')).toBeUndefined()
+  }))
 
 async function renderArchive() {
   type Node = { tag: string; id?: string; text?: string; children: Node[]; parent?: Node }
@@ -440,10 +428,10 @@ const linkedRow = (ring_seq: number) => ({
   level: 'WARNING', request_id: 'req-A', ring_seq, message: 'match',
 })
 function slot(saved?: ReturnType<ReturnSlot['take']>) {
-  return { remember: mock(), take: () => saved, displace: mock(), jump: mock() }
+  return { commit: mock(), take: () => saved, displace: mock((read: () => unknown) => read()), jump: mock() }
 }
 
-test('a live request link remembers only controls, height and the actual occurrence, not the log contents', async () => {
+test.each(['row', 'auto-scroll', 'no link'])('save controls and height but no log contents on departure: %s', async mode => {
   const saved = slot()
   const ui = liveRows(false, {}, saved)
   const { d } = ui
@@ -462,14 +450,13 @@ test('a live request link remembers only controls, height and the actual occurre
   d.logRows.value = { querySelector: () => link, children: [{ contains: () => false }, { contains: () => true }] }
   // Leave inside the search debounce window. Save what is currently in the box.
   d.searchInput.value = ' match '
-  ui.leave('')
-  expect(saved.remember).not.toHaveBeenCalled()
-  ui.leave('req-A')
-  expect(saved.remember.mock.calls).toEqual([['/logs', backToLive]])
-  d.autoScroll.value = true
-  ui.leave('req-A')
-  expect(saved.remember.mock.calls[1][1].anchor).toBeUndefined()
-  stop?.()
+  d.autoScroll.value = mode === 'auto-scroll'
+  expect(saved.displace).not.toHaveBeenCalled()
+  ui.leave(mode === 'no link' ? '' : 'req-A')
+  expect(saved.displace).toHaveBeenCalledTimes(1)
+  expect(saved.displace.mock.results[0].value).toEqual({
+    ...backToLive, autoScroll: mode === 'auto-scroll', anchor: mode === 'row' ? backToLive.anchor : undefined,
+  })
 })
 
 test('back applies the manual scope before the first connection; a later explicit URL wins', async () => {
@@ -1297,12 +1284,14 @@ test('a full-ring burst bounds pending rows without confusing the local view lim
   expect(ui.shown()).toEqual(['7000', '7001'])
 })
 
-function withLogHistory(check: (slot: ReturnSlot, move: (position: number, path: string, forward?: string) => void) => void) {
+function withLogHistory(check: (slot: ReturnSlot, move: (position: number, path: string, forward?: string, traversal?: boolean) => void) => void) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const history = { state: {} }
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { history } })
   try {
-    check(createLogReturn(), (position, current, forward = '') => {
+    const slot = createLogReturn()
+    check(slot, (position, current, forward = '', traversal = !!forward) => {
+      slot.commit(position, traversal ? position : position - 1)
       history.state = { current, position, forward }
     })
   } finally {
@@ -1323,15 +1312,15 @@ test.each(['live', 'paused', 'archive', 'oversize'])('two Back steps via the det
     const first = '/logs', detail = '/requests?request_id=r1', later = '/logs?request_id=r1'
     move(1, first)
     expect(entry.take(first)).toBeUndefined()
-    entry.remember(first, prior)
     move(2, detail)
     expect(entry.jump()).toBe(false)
+    entry.displace(() => prior)
     move(3, later)
     expect(entry.jump(later)).toBe(false)
     expect(entry.take(later)).toBeUndefined()
     move(2, detail, later)
-    entry.remember(later, backToLive)
     entry.jump()
+    entry.displace(() => backToLive)
     move(1, first, detail)
     expect(entry.jump(first)).toBe(false)
     expect(entry.take(first)).toEqual(mode === 'oversize' ? null : prior)
@@ -1346,20 +1335,19 @@ test.each(['identical paths', 'different paths', 'archive', 'large draft'])('dir
     const second = mode === 'large draft' ? { ...archiveReturn, draftSearch: 'q'.repeat(8192) } : backToLive
     move(1, first)
     entry.take(first)
-    entry.remember(first, prior)
+    move(2, '/requests')
     entry.jump()
+    entry.displace(() => prior)
     move(3, later)
     entry.jump(later)
     expect(entry.take(later)).toBeUndefined()
     const read = mock(() => second)
-    entry.displace(read)
-    expect(read).not.toHaveBeenCalled()
     move(1, first, '/requests?request_id=r1')
     expect(entry.jump(first)).toBe(true)
     entry.displace(read)
     expect(read).toHaveBeenCalledTimes(1)
     expect(entry.take(first)).toEqual(prior)
-    move(3, later)
+    move(3, later, '', true)
     expect(entry.jump(later)).toBe(true)
     entry.displace(() => prior)
     expect(entry.take(later)).toEqual(mode === 'large draft' ? null : second)
@@ -1367,21 +1355,93 @@ test.each(['identical paths', 'different paths', 'archive', 'large draft'])('dir
 
 test.each(['different URL', 'missing position', 'no Forward', 'new session', 'ordinary replace'])(
   'a log visit cannot force a replacement on %s', mode => withLogHistory((entry, move) => {
-    const owner = spyOn(client, 'getTokenGeneration').mockReturnValue(7)
+    const owner = spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration())
     const first = '/logs', later = '/logs?request_id=r1'
     move(1, first)
     entry.take(first)
-    entry.remember(first, backToLive)
+    move(2, '/requests')
     entry.jump()
+    entry.displace(() => backToLive)
     move(3, later)
     entry.jump(later)
     entry.take(later)
-    if (mode === 'new session') owner.mockReturnValue(8)
+    if (mode === 'new session') owner.mockReturnValue(client.getTokenGeneration() + 1)
     const path = mode === 'different URL' ? '/logs?model=A' : first
     move(mode === 'missing position' ? NaN : mode === 'ordinary replace' ? 3 : 1, path, mode === 'no Forward' ? '' : '/requests')
     expect(entry.jump(path)).toBe(false)
     const read = mock()
     entry.displace(read)
     expect(read).not.toHaveBeenCalled()
+    expect(entry.take(path)).toBeUndefined()
+  }))
+
+test.each(['live', 'paused', 'archive', 'oversized'])('two nested detail visits retain independent %s settings on Back and Forward', mode =>
+  withLogHistory((entry, move) => {
+    const old = mode === 'archive' ? archiveReturn : { ...backToLive, live: mode === 'live',
+      search: mode === 'oversized' ? 'x'.repeat(8193) : 'older' }
+    const first = '/logs', second = '/logs?model=B', detail = '/requests?request_id=r1'
+    const later = { ...backToLive, live: false, search: 'later' }
+    move(1, first)
+    entry.take(first)
+    move(2, detail)
+    entry.jump()
+    entry.displace(() => old)
+    move(3, second)
+    expect(entry.take(second)).toBeUndefined()
+    move(4, detail)
+    entry.jump()
+    entry.displace(() => later)
+    move(3, second, detail)
+    expect(entry.take(second)).toEqual(later)
+    move(2, detail, second)
+    entry.jump()
+    entry.displace(() => ({ ...later, search: 'edited B' }))
+    move(1, first, detail)
+    expect(entry.take(first)).toEqual(mode === 'oversized' ? null : old)
+    move(2, detail, second)
+    entry.jump()
+    entry.displace(() => ({ ...archiveReturn, draftSearch: 'edited A' }))
+    move(3, second, detail)
+    expect(entry.take(second)).toEqual({ ...later, search: 'edited B' })
+    move(1, first, detail)
+    expect(entry.jump(first)).toBe(true)
+    entry.displace(() => later)
+    expect(entry.take(first)).toEqual({ ...archiveReturn, draftSearch: 'edited A' })
+  }))
+
+test('take the oldest log destination before a direct jump displaces a fifth visit', () =>
+  withLogHistory((entry, move) => {
+    for (let i = 1; i <= 9; i += 2) {
+      move(i, '/logs')
+      expect(entry.take('/logs')).toBeUndefined()
+      if (i === 9) break
+      move(i + 1, '/requests')
+      entry.jump()
+      entry.displace(() => ({ ...archiveReturn, page: i }))
+    }
+    move(1, '/logs', '/requests')
+    expect(entry.jump('/logs')).toBe(true)
+    entry.displace(() => backToLive)
+    expect(entry.take('/logs')).toEqual({ ...archiveReturn, page: 1 })
+    move(9, '/logs', '/requests')
+    expect(entry.jump('/logs')).toBe(true)
+    entry.displace(() => archiveReturn)
+    expect(entry.take('/logs')).toEqual(backToLive)
+  }))
+
+test.each(['evicted', 'long path'])('a missing log scope after %s returns paused, never an implicit unfiltered stream', mode =>
+  withLogHistory((entry, move) => {
+    const path = mode === 'long path' ? '/logs?x=' + 'x'.repeat(8193) : '/logs'
+    const until = mode === 'long path' ? 1 : 9
+    for (let i = 1; i <= until; i += 2) {
+      move(i, path)
+      entry.take(path)
+      move(i + 1, '/requests')
+      entry.jump()
+      entry.displace(() => backToLive)
+    }
+    move(1, path, '/requests')
+    expect(entry.take(path)).toBeNull()
+    move(1, path)
     expect(entry.take(path)).toBeUndefined()
   }))
