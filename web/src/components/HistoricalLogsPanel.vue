@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch, onMounted, onUnmounted } from 'vue'
 import { Archive, Search } from 'lucide-vue-next'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import { operationsApi } from '@/api/operations.ts'
@@ -41,7 +41,9 @@ const { displayed, displayedFilters, loading, error, load, refresh, turn, clear,
   (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
 )
 const panel = ref<HTMLElement>()
-const restoringHeight = ref(props.previous?.height)
+// An empty loading or error pane cannot describe where the reader left off.
+const restoring = shallowRef(props.previous)
+const restoringHeight = computed(() => error.value ? undefined : restoring.value?.height)
 const pane = ref<HTMLElement>()
 const controls = ref<HTMLElement>()
 const draft = computed(() => search.value !== displayedFilters.value.search || level.value !== displayedFilters.value.level)
@@ -50,7 +52,9 @@ function position(): ArchivePosition | undefined {
   if (!panel.value || !pane.value) return
   const { page, filters: { search: applied, level: severity } } = returnTarget()
   return {
-    page, top: pane.value.scrollTop, height: panel.value.offsetHeight,
+    page,
+    top: restoring.value?.top ?? pane.value.scrollTop,
+    height: restoring.value?.height ?? panel.value.offsetHeight,
     search: applied, level: severity, draftSearch: search.value, draftLevel: level.value,
   }
 }
@@ -68,7 +72,13 @@ watch(displayed, (page, previous) => {
   })
 })
 watch([displayed, displayedFilters], ([page, filters], [previous, old]) => {
-  if (pane.value && (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level))
+  // A failed read leaves displayed untouched. Apply once on success, even
+  // after a manual retry; an empty or corrected page also consumes the offset.
+  const saved = restoring.value
+  restoring.value = undefined
+  if (!pane.value) return
+  if (saved?.page === page.page && page.items.length) pane.value.scrollTop = saved.top
+  else if (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level)
     pane.value.scrollTop = 0
 }, { flush: 'post' })
 
@@ -106,6 +116,7 @@ function cancelScopeQuery() {
 function submitDraft() {
   // Submitting already reads the current scope; never sample the draft again later.
   cancelScopeQuery()
+  restoring.value = undefined
   turnError.value = false
   return load(1, archiveFilters())
 }
@@ -119,19 +130,14 @@ usePageRefresh(() => {
   cancelScopeQuery()
   return refresh()
 })
-onMounted(async () => {
-  const previous = props.previous
-  const ok = await load(previous?.page)
-  restoringHeight.value = undefined
-  if (ok && previous && displayed.value.page === previous.page && pane.value)
-    pane.value.scrollTop = previous.top
-})
+onMounted(() => load(props.previous?.page))
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
     () => props.category, () => props.requestId, () => props.model, () => props.accountId],
   ([text, linked, ...scope], [oldText, oldLinked, ...previous]) => {
     // Archive search can be an unsubmitted local draft. Unrelated URL fields don't own it.
     if (text !== oldText || linked !== oldLinked) search.value = text ?? ''
+    restoring.value = undefined
     clear(archiveFilters())
     if (scopeTimer === undefined && scope.every((value, i) => value === previous[i])) {
       void load(1)

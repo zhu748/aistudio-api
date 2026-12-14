@@ -113,10 +113,11 @@ test('CLOSED reconnect probes the current session without delaying the next stre
   }
 })
 
-function panel(previous?: ArchivePosition) {
+function panel(previous?: ArchivePosition, first?: ReturnType<typeof operationsApi.logs>) {
   jest.useFakeTimers()
   const props = reactive({ previous, category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
   const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 1, total: 0, page_size: 100, items: [] })
+  if (first) read.mockReturnValueOnce(first)
   let d!: ReturnType<typeof Archive.setup>
   const app = renderer.createApp({ setup() { d = Archive.setup(props, { expose() {} }); return () => null } })
   app.mount({}); stop = () => app.unmount()
@@ -216,6 +217,95 @@ test('archive return reads the displayed page once, not the separate unsubmitted
   expect(Object.fromEntries(read.mock.calls[0]![0])).toMatchObject({ search: 'applied', level: 'WARNING', page: '2' })
   expect([d.search.value, d.level.value, d.draft.value]).toEqual(['edited', 'ERROR', true])
   expect(d.restoringHeight.value).toBeUndefined()
+})
+
+function returningArchive(page = 2) {
+  const reply = Promise.withResolvers<ReturnType<typeof archiveResult>>()
+  const saved = { page, top: 675, height: 820, search: 'sent', level: 'INFO', draftSearch: 'draft', draftLevel: 'ERROR' }
+  const ui = panel(saved, reply.promise)
+  const pane = { scrollTop: 0, querySelector: () => null }
+  ui.d.panel.value = { offsetHeight: 450 }
+  ui.d.pane.value = pane
+  return { ...ui, saved, pane, reply }
+}
+
+test.each([1, 2])('leaving while archive page %i is restoring keeps its offset and the latest draft', async page => {
+  const { read, d, pane, saved, reply } = returningArchive(page)
+  d.search.value = 'edited again'
+  d.level.value = 'DEBUG'
+  expect(d.position()).toEqual({ ...saved, draftSearch: 'edited again', draftLevel: 'DEBUG' })
+  stop?.()
+  stop = undefined
+  expect(read.mock.calls[0]![1]?.aborted).toBe(true)
+  reply.resolve(archiveResult(page))
+  await flushRefreshFeedback()
+  expect(pane.scrollTop).toBe(0)
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+test.each([1, 2])('refresh retries a failed archive return to page %i and consumes the offset just once', async page => {
+  const { read, d, pane, reply, saved } = returningArchive(page)
+  reply.reject(new Error('offline'))
+  await flushRefreshFeedback()
+  expect(d.error.value).toBe('offline')
+  expect(d.restoringHeight.value).toBeUndefined()
+  expect(d.position()).toEqual(saved)
+  read.mockResolvedValue(archiveResult(page))
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(pane.scrollTop).toBe(saved.top)
+  pane.scrollTop = 212
+  await refreshCurrentPage()
+  expect(d.position()).toEqual({ ...saved, top: 212, height: 450 })
+  expect(read.mock.calls.map(([query]) => [query.get('page'), query.get('search')]))
+    .toEqual(Array(3).fill([String(page), 'sent']))
+})
+
+test('an archive return shares an in-flight read with refresh and avoids a second scroll write', async () => {
+  const { d, read, reply, saved } = returningArchive()
+  const write = mock()
+  d.pane.value = { set scrollTop(y: number) { write(y) }, querySelector: () => null }
+  const joined = refreshCurrentPage()
+  reply.resolve(archiveResult(2))
+  expect(await joined).toBe(true)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(write.mock.calls).toEqual([[saved.top]])
+})
+
+test.each(['submit', 'scope', 'linked'])('an archive %s change abandons a pending offset even on page one', async mode => {
+  const { read, props, d, pane, reply } = returningArchive(1)
+  read.mockResolvedValue(archiveResult(1))
+  if (mode === 'submit') {
+    d.search.value = 'sent'
+    d.level.value = 'INFO'
+    await d.submitDraft()
+  } else {
+    if (mode === 'scope') props.model = 'next'
+    else props.initialSearch = 'next'
+    await nextTick()
+    jest.advanceTimersByTime(300)
+    await flushRefreshFeedback()
+  }
+  expect(read.mock.calls[0]![1]?.aborted).toBe(true)
+  expect(d.displayed.value.items).toHaveLength(1)
+  expect(pane.scrollTop).toBe(0)
+  pane.scrollTop = 129
+  reply.resolve(archiveResult(1))
+  await flushRefreshFeedback()
+  expect(d.position()).toMatchObject({ top: 129, height: 450 })
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
+test.each(['empty', 'out of range'])('an %s archive page consumes the old offset even when rows later reappear', async mode => {
+  const page = mode === 'empty' ? 1 : 2
+  const { read, d, reply, pane } = returningArchive(page)
+  read.mockResolvedValue(archiveResult(1))
+  reply.resolve({ ...archiveResult(page), total: mode === 'empty' ? 0 : 1, items: [] })
+  await flushRefreshFeedback()
+  expect(d.position()).toMatchObject({ page: 1, top: 0, height: 450 })
+  expect(read).toHaveBeenCalledTimes(mode === 'empty' ? 1 : 2)
+  await refreshCurrentPage()
+  expect(pane.scrollTop).toBe(0)
+  expect(d.displayed.value.items).toHaveLength(1)
 })
 
 test('archive refresh disarms only a link whose destination actually changed during the patch', async () => {
