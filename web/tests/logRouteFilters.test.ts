@@ -39,10 +39,13 @@ const renderer = createRenderer<object, object>({
 })
 let stop: (() => void) | undefined
 const doc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+const view = Object.getOwnPropertyDescriptor(globalThis, 'window')
 afterEach(() => {
   stop?.(); stop = undefined
   if (doc) Object.defineProperty(globalThis, 'document', doc)
   else Reflect.deleteProperty(globalThis, 'document')
+  if (view) Object.defineProperty(globalThis, 'window', view)
+  else Reflect.deleteProperty(globalThis, 'window')
   jest.useRealTimers(); mock.restore()
 })
 const initial = { category: 'system', request_id: 'req-A', model: 'model-A', account_id: 'acct-A', search: 'term-A' }
@@ -161,13 +164,22 @@ const archiveResult = (page: number) => ({
   page, page_size: 1, total: 3, items: [{ ts: 'fixed', ts_ms: 100, level: 'INFO', name: 'fixture', message: 'repeat', request_id: 'r' + page }],
 })
 
-test('archive turns reset only a newly displayed page, never a failure or same-page refresh', async () => {
+async function archiveFocus() {
   const { d, read } = panel()
   await flushRefreshFeedback()
-  let controlsFocused = false
+  const browser = Object.assign(new EventTarget(), { scrollY: 400 })
+  const doc = { hidden: false, activeElement: {} }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
   const pane = { scrollTop: 600, focus: mock(), scrollIntoView: mock(), querySelector: () => null }
   d.pane.value = pane
+  let controlsFocused = false
   d.controls.value = { focus: () => { controlsFocused = true }, matches: () => controlsFocused }
+  return { d, read, pane, browser, doc, blur: () => { controlsFocused = false } }
+}
+
+test('archive turns reset only a newly displayed page, never a failure or same-page refresh', async () => {
+  const { d, read, pane, blur } = await archiveFocus()
   read.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(archiveResult(2))
   await d.turnPage(1)
   expect([d.error.value, pane.scrollTop, d.displayed.value.page]).toEqual(['unavailable', 600, 1])
@@ -181,11 +193,67 @@ test('archive turns reset only a newly displayed page, never a failure or same-p
   expect(pane.scrollTop).toBe(300)
   read.mockResolvedValueOnce(archiveResult(1))
   const back = d.turnPage(-1)
-  controlsFocused = false
+  blur()
   await back
   expect(pane.scrollTop).toBe(0)
   expect(pane.focus).toHaveBeenCalledTimes(1)
   expect(pane.scrollIntoView).toHaveBeenCalledTimes(1)
+})
+
+test.each(['wheel', 'touchmove', 'pointerdown', 'keydown', 'click', 'focusin', 'blur', 'hidden', 'session', 'offset', 'inner', 'round trip'])(
+  'archive turn after %s: update the rows without reclaiming focus or the viewport', async reason => {
+    const { d, read, browser, doc, pane } = await archiveFocus()
+    read.mockResolvedValueOnce(archiveResult(2)).mockResolvedValueOnce(archiveResult(1))
+    d.search.value = 'draft'
+    const turn = d.turnPage(1)
+    if (reason === 'session') spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+    else if (reason === 'hidden') doc.hidden = true
+    else if (reason === 'offset') browser.scrollY = 0 // no scroll event yet
+    else if (reason === 'inner') pane.scrollTop = 390
+    else if (reason === 'round trip') {
+      browser.scrollY = 180
+      browser.dispatchEvent(new Event('scroll'))
+      browser.scrollY = 400
+    } else browser.dispatchEvent(new Event(reason))
+    await turn
+    expect([d.displayed.value.page, pane.scrollTop, d.search.value]).toEqual([2, 0, 'draft'])
+    expect(read.mock.calls.at(-1)![0].get('search')).toBe('')
+    expect(pane.focus).not.toHaveBeenCalled()
+    expect(pane.scrollIntoView).not.toHaveBeenCalled()
+    doc.hidden = false
+    const retry = d.turnPage(-1)
+    browser.dispatchEvent(new Event('scroll')) // queued scroll with no new movement
+    await retry
+    expect(pane.focus).toHaveBeenCalledTimes(1)
+    expect(pane.scrollIntoView).toHaveBeenCalledTimes(1)
+  },
+)
+
+test.each(['input', 'keydown', 'wheel', 'unchanged'])('archive search still owns the same input after %s', async reason => {
+  const { d, read, browser, pane } = await archiveFocus()
+  read.mockResolvedValueOnce(archiveResult(1))
+  d.search.value = 'query'
+  const query = d.submitForm({ currentTarget: { contains: () => true } })
+  if (reason !== 'unchanged') browser.dispatchEvent(new Event(reason))
+  await query
+  expect(d.displayedFilters.value.search).toBe('query')
+  expect(pane.focus).toHaveBeenCalledTimes(reason === 'unchanged' ? 1 : 0)
+  expect(pane.scrollIntoView).toHaveBeenCalledTimes(reason === 'unchanged' ? 1 : 0)
+})
+
+test('late superseded archive turn cannot cancel the new reveal', async () => {
+  const { d, read, pane } = await archiveFocus()
+  const old = Promise.withResolvers<ReturnType<typeof archiveResult>>()
+  const current = Promise.withResolvers<ReturnType<typeof archiveResult>>()
+  read.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+  const stale = d.turnPage(1)
+  const next = d.turnPage(1)
+  old.resolve(archiveResult(2))
+  await stale
+  expect(pane.focus).not.toHaveBeenCalled()
+  current.resolve(archiveResult(2))
+  await next
+  expect(pane.focus).toHaveBeenCalledTimes(1)
 })
 
 test('archive draft notice and return position keep the displayed query separate from a failed submission', async () => {

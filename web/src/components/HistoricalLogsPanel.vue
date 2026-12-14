@@ -6,6 +6,7 @@ import { operationsApi } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
 import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
+import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
 import { unconfirmedArchive, type ArchivePosition } from '@/components/logs/logReturn.ts'
@@ -84,6 +85,7 @@ watch([displayed, displayedFilters], ([page, filters], [previous, old]) => {
     pane.value.scrollTop = 0
 }, { flush: 'post' })
 
+const reserveReveal = useResultReveal(displayed)
 function revealResults() {
   pane.value?.focus({ preventScroll: true })
   pane.value?.scrollIntoView({ block: 'start' })
@@ -93,7 +95,9 @@ async function turnPage(delta: -1 | 1) {
   const page = displayed.value.page
   controls.value?.focus({ preventScroll: true })
   turnError.value = true
-  if (await turn(delta) && page !== displayed.value.page && controls.value?.matches(':focus')) revealResults()
+  const claim = reserveReveal({ pane: pane.value })
+  const ok = await turn(delta)
+  if (claim() && ok && page !== displayed.value.page && controls.value?.matches(':focus')) revealResults()
 }
 
 async function submitForm(event: SubmitEvent) {
@@ -103,9 +107,9 @@ async function submitForm(event: SubmitEvent) {
   if (document.activeElement === event.submitter || document.activeElement === document.body)
     form.focus({ preventScroll: true })
   const owner = document.activeElement
-  const top = window.scrollY
-  if (await submitDraft() && !draft.value && owner === document.activeElement
-    && form.contains(owner) && top === window.scrollY) revealResults()
+  const claim = reserveReveal({ pane: pane.value })
+  const ok = await submitDraft()
+  if (claim() && ok && !draft.value && owner === document.activeElement && form.contains(owner)) revealResults()
 }
 
 let scopeTimer: ReturnType<typeof setTimeout> | undefined

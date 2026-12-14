@@ -8,6 +8,7 @@ import RequestHistoryResults from '@/components/logs/RequestHistoryResults.vue'
 import RequestDetail from '@/components/RequestDetail.vue'
 import Button from '@/components/ui/Button.vue'
 import { usePolling } from '@/composables/usePolling.ts'
+import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -185,22 +186,34 @@ async function load(feedback?: AbortSignal): Promise<boolean> {
 
 const historySection = ref<HTMLElement>()
 const pageControls = ref<HTMLElement>()
-let turningFrom: number | undefined
-function turnPage(delta: -1 | 1) {
-  if (target(delta) === null) return
-  turningFrom = displayed.value?.page
+const reserveReveal = useResultReveal(displayed)
+let pendingTurn: { page: number; claim: () => boolean } | undefined
+function finishTurn() {
+  const owner = pendingTurn
+  pendingTurn = undefined
+  return owner?.claim() ? owner.page : undefined
+}
+async function turnPage(delta: -1 | 1) {
+  if (!displayed.value || target(delta) === null) return
   // The clicked button becomes disabled during the read. Keep a stable focus
   // owner so slow responses never move someone back from a filter or dialog.
   pageControls.value?.focus({ preventScroll: true })
-  return turn(delta)
+  const owner = { page: displayed.value.page, claim: reserveReveal({ controls: pageControls.value }) }
+  pendingTurn = owner
+  try {
+    return await turn(delta)
+  } finally {
+    // A cancelled navigation need not start a read or notify the watcher.
+    if (pendingTurn === owner && !loading.value) finishTurn()
+  }
 }
 
 // A correction can take more than one GET. Wait for the actual page and DOM.
 watch(loading, busy => {
-  if (busy || turningFrom === undefined) return
-  const changed = displayed.value && displayed.value.page !== turningFrom
-  turningFrom = undefined
-  if (changed && !selectedId.value && pageControls.value?.matches(':focus')) {
+  if (busy || !pendingTurn) return
+  const from = finishTurn()
+  if (from !== undefined && displayed.value && displayed.value.page !== from
+    && !selectedId.value && pageControls.value?.matches(':focus')) {
     historySection.value?.focus({ preventScroll: true })
     historySection.value?.scrollIntoView({ block: 'start' })
   }
@@ -494,7 +507,7 @@ watch(
       opener = restoredOpener = undefined
     }
     if (entry) {
-      turningFrom = undefined
+      finishTurn()
       // Replace only the form (including any half-typed native dates).
       // Do not remount the results or refetch an unchanged query.
       formEntry.value = entry.position

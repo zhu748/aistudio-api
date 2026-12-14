@@ -82,7 +82,7 @@ function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnTy
   app.provide(routerKey, router as never)
   app.mount({})
   stop = () => app.unmount()
-  return { deletions: deletions.calls, history: history.calls, historyParams, active: active.calls, options: options.calls, queries: () => route.query,
+  return { router, deletions: deletions.calls, history: history.calls, historyParams, active: active.calls, options: options.calls, queries: () => route.query,
     state, navigate: async (query: typeof route.query, traversal = false) => {
       if (slot) {
         const { position } = window.history.state
@@ -607,6 +607,7 @@ function pagingFocus(ui: ReturnType<typeof setup>) {
   const events: string[] = []
   let controlsFocused = false
   ui.state.pageControls.value = {
+    getBoundingClientRect: () => ({ top: 3200 - window.scrollY }),
     focus() { controlsFocused = true },
     matches: (selector: string) => selector === ':focus' && controlsFocused,
   }
@@ -617,7 +618,7 @@ function pagingFocus(ui: ReturnType<typeof setup>) {
   return { events, blur() { controlsFocused = false } }
 }
 
-test('only a successful manual turn with focus still in the pager moves to the first row', async () => {
+test('only a successful manual turn with focus still in the pager moves to the first row', () => withReturn(async () => {
   const ui = setup()
   const focus = pagingFocus(ui)
   ui.history[0].reply(page(1, 125))
@@ -641,9 +642,9 @@ test('only a successful manual turn with focus still in the pager moves to the f
   await flush()
   expect(ui.state.displayed.value.page).toBe(3)
   expect(focus.events).toHaveLength(2)
-})
+}))
 
-test('a turn corrected by retention moves only when the final displayed page changes', async () => {
+test('a turn corrected by retention moves only when the final displayed page changes', () => withReturn(async () => {
   const ui = setup({ page: '3' })
   const focus = pagingFocus(ui)
   ui.history[0].reply(page(3, 220))
@@ -657,7 +658,60 @@ test('a turn corrected by retention moves only when the final displayed page cha
   await flush()
   expect(focus.events).toEqual(['focus', 'start'])
   ui.active[0].reply(empty)
-})
+}))
+
+test.each(['wheel', 'keydown', 'touchmove', 'offset', 'scroll'])(
+  'request history retains the reader’s viewport on a corrected turn after %s', reason => withReturn(async ({ browser }) => {
+    const ui = setup({ page: '3' })
+    const { events } = pagingFocus(ui)
+    ui.history[0].reply(page(3, 220))
+    await flush()
+    browser.scrollY = 2900
+    await ui.state.turnPage(1)
+    ui.history[1].reply(page(4, 100))
+    await flush()
+    if (reason === 'offset' || reason === 'scroll') browser.scrollY = 0
+    if (reason !== 'offset') browser.dispatchEvent(new Event(reason))
+    ui.history[2].reply(page(2, 100))
+    await flush()
+    expect([ui.state.displayed.value.page, ui.history.length]).toEqual([2, 3])
+    expect(events).toEqual([])
+    await ui.state.turnPage(-1)
+    ui.history[3].reply(page(1, 100))
+    await flush()
+    expect(events).toEqual(['focus', 'start'])
+  }),
+)
+
+test.each([true, false])('an active row disappears during a turn, pager stays anchored: %p', anchored =>
+  withReturn(async ({ browser }) => {
+    const ui = setup()
+    const { events } = pagingFocus(ui)
+    ui.history[0].reply(page(1, 125))
+    await flush()
+    browser.scrollY = 2500
+    await ui.state.turnPage(1)
+    browser.scrollY -= 140
+    if (anchored) ui.state.pageControls.value.getBoundingClientRect = () => ({ top: 700 })
+    browser.dispatchEvent(new Event('scroll'))
+    ui.history[1].reply(page(2, 125))
+    await flush()
+    expect(events).toEqual(anchored ? ['focus', 'start'] : [])
+  }))
+
+test('cancelled request navigation cannot claim an unrelated later page', () => withReturn(async () => {
+  const ui = setup()
+  const { events } = pagingFocus(ui)
+  ui.history[0].reply(page(1, 150))
+  await flush()
+  spyOn(ui.router, 'replace').mockResolvedValueOnce({ type: 'cancelled' } as never)
+  await ui.state.turnPage(1)
+  expect(ui.history).toHaveLength(1)
+  await ui.navigate({ page: '3' })
+  ui.history[1].reply(page(3, 150))
+  await flush()
+  expect(events).toEqual([])
+}))
 
 test('detail tabs preserve filters and page without reloading or following an unrelated request', async () => {
   const list = { page: '2', model: 'saved' }
