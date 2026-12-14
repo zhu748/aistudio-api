@@ -188,6 +188,10 @@ test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent ca
 })
 
 const snapshotRequest = { request_id: '1'.repeat(32), name: 'latest', expected_account_ids: [] }
+const movePath = '/api/accounts/move/checked'
+const groupRevision = 'a'.repeat(32)
+const moved = { id: 'A', revision: groupRevision, group: 'latest', ok: true }
+
 function poolFixture() {
   const calls: string[] = []
   const gates = new Map<string, { signal?: AbortSignal | null; promise: Promise<Response> }>()
@@ -199,7 +203,7 @@ function poolFixture() {
   const data: Record<string, unknown> = {
     [pool[0]]: [account('B')], [pool[1]]: account('B'), '/rotation': rotation, '/rotation/summary': rotation,
     [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot/once': preset,
-    '/api/accounts/A/group': account('A'), '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
+    [movePath]: moved, '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
   }
   const requests = spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
     const path = new URL(String(url), 'http://localhost').pathname
@@ -380,7 +384,10 @@ test.each(['presets', 'groups'])('late %s poll cannot undo the authoritative rea
     const old = hold(directory[kind === 'presets' ? 0 : 1])
     const poll = kind === 'presets' ? store.fetchPresets() : store.fetchGroups()
     if (kind === 'presets') await store.createSnapshotPreset(snapshotRequest)
-    else await store.updateAccountGroup('A', 'latest')
+    else {
+      store.listReady = true
+      expect(await store.updateAccountGroup('A', 'latest', groupRevision)).toEqual(moved)
+    }
     old.resolve(Response.json([]))
     await poll
     expect(store[kind]).toEqual(kind === 'presets' ? [preset] : ['latest'])
@@ -660,10 +667,12 @@ for (const failure of ['no version', 'stale', 'lost receipt', 'wrong result']) {
 }
 
 const { default: GroupEditor } = await import('account-refresh:components/accounts/AccountGroupEditor')
+const groupRow = (group: string, revision = groupRevision) => ({ ...account('A'), group, group_revision: revision })
 async function openGroup(group = 'Blue') {
-  const row = { ...account('A'), group }
+  const row = groupRow(group)
   const mounted = await mount(GroupEditor, { account: row })
   mounted.vm.store.accounts = [{ ...row }]
+  mounted.vm.store.listReady = true
   return mounted
 }
 
@@ -672,7 +681,7 @@ test('an account moving out of a filter keeps the draft; the new group must be a
   const { calls } = poolFixture()
   try {
     vm.draft.value = 'draft'
-    vm.store.accounts = [{ ...account('A'), group: 'Green' }]
+    vm.store.accounts = [groupRow('Green', 'b'.repeat(32))]
     await vm.save()
     expect(vm.canSave.value).toBe(false)
     expect(vm.draft.value).toBe('draft')
@@ -686,10 +695,10 @@ test('an account moving out of a filter keeps the draft; the new group must be a
   } finally { stop() }
 })
 
-test.each(['Blue', '', ' Blue '])('submit the raw group %j once, even when displayed or edited with normalization', async group => {
+test.each(['Blue', '', ' Blue '])('save once using the revision of raw group %j regardless of display normalization', async group => {
   const { vm, stop } = await openGroup(group)
   const { calls, hold, requests } = poolFixture()
-  const path = '/api/accounts/A/group'
+  const path = movePath
   try {
     await vm.save()
     expect(calls).toEqual([])
@@ -699,17 +708,18 @@ test.each(['Blue', '', ' Blue '])('submit the raw group %j once, even when displ
     await vm.save()
     expect(calls).toEqual([path])
     const [, init] = requests.mock.calls[0]!
-    expect(init?.method).toBe('PUT')
-    expect(JSON.parse(String(init?.body))).toEqual({ group: '新组', expected_group: group })
-    pending.release()
+    expect(init?.method).toBe('POST')
+    expect(JSON.parse(String(init?.body))).toEqual({ id: 'A', group: '新组', expected_revision: groupRevision })
+    pending.resolve(Response.json({ ...moved, group: '新组' }))
     await saved
+    expect(vm.failed.value).toBe(false)
   } finally { stop() }
 })
 
 test('IME confirmation and cancellation are not account changes; conflict refresh is not a retry', async () => {
   const { vm, stop } = await openGroup()
   const { calls, data, hold } = poolFixture()
-  const path = '/api/accounts/A/group'
+  const path = movePath
   try {
     vm.draft.value = '输入中'
     for (const key of ['Enter', 'Escape']) {
@@ -718,12 +728,12 @@ test('IME confirmation and cancellation are not account changes; conflict refres
       expect(stopPropagation).toHaveBeenCalledTimes(1)
     }
     expect(calls).toEqual([])
-    data['/api/accounts'] = [{ ...account('A'), group: 'other' }]
+    data['/api/accounts'] = [groupRow('other', 'b'.repeat(32))]
     const stale = hold(path)
     const saving = vm.save()
     stale.resolve(Response.json({ detail: 'stale' }, { status: 409 }))
     await saving
-    expect([vm.saving.value, vm.draft.value, vm.current.value, vm.canSave.value]).toEqual([false, '输入中', 'other', false])
+    expect([vm.saving.value, vm.draft.value, vm.current.value.group, vm.canSave.value]).toEqual([false, '输入中', 'other', false])
     await vm.save()
     expect(calls.filter(p => p === path)).toHaveLength(1)
   } finally { stop() }
@@ -733,13 +743,88 @@ test('reviewing an externally changed group does not turn an untouched input int
   const { vm, stop } = await openGroup()
   const { calls } = poolFixture()
   try {
-    vm.store.accounts = [{ ...account('A'), group: 'other' }]
+    vm.store.accounts = [groupRow('other', 'b'.repeat(32))]
     vm.reviewChange()
     expect(vm.draft.value).toBe('other')
     await vm.save()
     expect(calls).toEqual([])
   } finally { stop() }
 })
+
+test('replacing an account or moving it back to the same group requires explicit review of each new revision', async () => {
+  const { vm, stop } = await openGroup()
+  const { calls, requests } = poolFixture()
+  try {
+    vm.draft.value = 'latest'
+    for (const revision of ['b'.repeat(32), 'c'.repeat(32)]) {
+      vm.store.accounts = [groupRow('Blue', revision)]
+      await vm.save()
+      expect(vm.canSave.value).toBe(false)
+      vm.reviewChange()
+      expect(vm.canSave.value).toBe(true)
+      expect(vm.draft.value).toBe('latest')
+    }
+    // A later unrelated profile edit should not invalidate a reviewed move.
+    vm.store.accounts = [{ ...vm.store.accounts[0], name: 'rename', notes: 'saved', delete_revision: 'd'.repeat(32) }]
+    expect(calls).toEqual([])
+    await vm.save()
+    expect(calls.filter(path => path === movePath)).toHaveLength(1)
+    expect(JSON.parse(String(requests.mock.calls[0]![1]?.body))).toEqual({
+      id: 'A', group: 'latest', expected_revision: 'c'.repeat(32),
+    })
+    // The response was for the first revision, not the reviewed one.
+    expect(vm.failed.value).toBe(true)
+  } finally { stop() }
+})
+
+test.each(['unsupported', 'malformed', 'unavailable', 'new session'])('do not rebind the open group editor on %s', async reason => {
+  const { vm, stop } = await openGroup()
+  const { calls } = poolFixture()
+  const token = getToken()
+  try {
+    vm.draft.value = 'typed'
+    if (reason === 'unsupported') delete vm.store.accounts[0].group_revision
+    if (reason === 'malformed') vm.store.accounts[0].group_revision = [groupRevision]
+    if (reason === 'unavailable') vm.store.listReady = false
+    if (reason === 'new session') setToken(token)
+    vm.reviewChange()
+    await vm.save()
+    expect(calls).toEqual([])
+    expect(vm.draft.value).toBe('typed')
+  } finally {
+    stop()
+    if (reason === 'new session') setToken(token)
+  }
+})
+
+test.each(['wrong ID', 'wrong group', 'wrong revision', 'empty', 'not OK', '202', '405', 'lost', 'read failed'])(
+  'an uncertain move (%s) refreshes once, retains input and never retries using PUT', async reason => {
+    const { vm, stop } = await openGroup()
+    const { calls, hold, data, pool, directory, fail } = poolFixture()
+    try {
+      vm.draft.value = 'latest'
+      data[pool[0]] = [groupRow('latest', 'b'.repeat(32))]
+      if (reason === 'read failed') fail.add(pool[0])
+      const pending = hold(movePath)
+      const saving = vm.save()
+      const response = { ...moved }
+      if (reason === 'wrong ID') response.id = 'B'
+      if (reason === 'wrong group') response.group = 'other'
+      if (reason === 'wrong revision') response.revision = 'b'.repeat(32)
+      if (reason === 'not OK') response.ok = false
+      if (reason === 'lost' || reason === 'read failed') pending.reject(new Error('lost'))
+      else pending.resolve(Response.json(reason === 'empty' ? {} : response, {
+        status: reason === '202' || reason === '405' ? Number(reason) : 200,
+      }))
+      await saving
+      await vm.save()
+      expect(calls).toEqual([movePath, ...pool, directory[1]])
+      expect(vm.draft.value).toBe('latest')
+      expect(vm.failed.value).toBe(true)
+      expect(vm.canSave.value).toBe(false)
+    } finally { stop() }
+  },
+)
 
 test('switching from details to the editor keeps the same target outside the filtered list', async () => {
   const lookup = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items: [] }))

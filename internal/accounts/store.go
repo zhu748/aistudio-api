@@ -68,6 +68,7 @@ func clonePreset(p *Preset) Preset {
 type Meta struct {
 	// Process-local; never serialized as part of metadata or credentials.
 	deleteRevision       string
+	groupRevision        string
 	Source               string   `json:"source,omitempty"`
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
@@ -91,7 +92,11 @@ type Meta struct {
 // target. Scheduler activity and routine cookie rotation are not profile edits.
 func (m Meta) DeleteRevision() string { return m.deleteRevision }
 
-// ValidProfileRevision checks the token format shared by delete and toggle.
+// GroupRevision changes on a new incarnation or move (even a move back),
+// but not on unrelated edits such as a rename, note or enablement change.
+func (m Meta) GroupRevision() string { return m.groupRevision }
+
+// ValidProfileRevision checks the token format shared by delete, toggle and move.
 func ValidProfileRevision(revision string) bool { return hex128Pattern.MatchString(revision) }
 
 // DisplayName identifies an account by email when available.
@@ -131,21 +136,27 @@ type Store struct {
 	health      map[string]credentialHealth
 	mu          sync.RWMutex
 	dir         string
-	accounts    map[string]*Meta
+	accounts    map[string]*Meta // immutable after publication; updates replace the pointer
 	order       []string
 	activeID    string
 	presets     map[string]*Preset
 	presetOrder []string
-	deleteEpoch string
-	deleteSeq   uint64
+	editEpoch   string
+	editSeq     uint64
 }
 
 // Called only at initialization or under mu. A random store epoch prevents
 // replay after a restart, and a sequence distinguishes even identical imports.
 // The common prefix compresses on pooled list reads. This is not an auth token.
-func (s *Store) nextDeleteRevision() string {
-	s.deleteSeq++
-	return fmt.Sprintf("%s%016x", s.deleteEpoch, s.deleteSeq)
+func (s *Store) nextProfileRevision() string {
+	s.editSeq++
+	return fmt.Sprintf("%s%016x", s.editEpoch, s.editSeq)
+}
+
+// A new target or a move invalidates both kinds of confirmation.
+func (s *Store) resetGroupTarget(m *Meta) {
+	m.deleteRevision = s.nextProfileRevision()
+	m.groupRevision = m.deleteRevision
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]+$`)
@@ -185,7 +196,7 @@ func NewStore(dir string) (*Store, error) {
 	}
 	s := &Store{
 		dir: dir, accounts: map[string]*Meta{}, presets: map[string]*Preset{},
-		health: map[string]credentialHealth{}, deleteEpoch: randomHex(16),
+		health: map[string]credentialHealth{}, editEpoch: randomHex(16),
 	}
 	cleanupStaleTempFiles(dir)
 	if err := s.loadRegistry(); err != nil {
@@ -311,7 +322,7 @@ func (s *Store) loadRegistry() error {
 		if err != nil {
 			continue
 		}
-		meta.deleteRevision = s.nextDeleteRevision()
+		s.resetGroupTarget(meta)
 		s.accounts[meta.ID] = meta
 		s.order = append(s.order, meta.ID)
 	}
@@ -506,6 +517,18 @@ func (s *Store) List() []Meta {
 	return listAccounts(s, cloneMeta)
 }
 
+// ProjectList builds a derived list without an intermediate []Meta. Store
+// entries are replaced, never mutated in place. Capture the ordered pointers
+// under RLock, then clone for the caller and do any masking/hashing unlocked.
+func ProjectList[T any](s *Store, project func(Meta) T) []T {
+	snapshot := listAccounts(s, func(m *Meta) *Meta { return m })
+	out := make([]T, len(snapshot))
+	for i, m := range snapshot {
+		out[i] = project(cloneMeta(m))
+	}
+	return out
+}
+
 // Label is the account identity shown in request filters.
 type Label struct {
 	ID   string `json:"id"`
@@ -635,7 +658,7 @@ func (s *Store) createLocked(meta Meta, cookies map[string]string) error {
 		return fmt.Errorf("账号已存在")
 	}
 	meta = cloneMeta(&meta)
-	meta.deleteRevision = s.nextDeleteRevision()
+	s.resetGroupTarget(&meta)
 	if meta.Source == "" {
 		meta.Source = "manual"
 	}
@@ -712,21 +735,32 @@ func (s *Store) EditIfChanged(id string, edit func(*Meta) (bool, error)) (Meta, 
 	return cloneMeta(s.accounts[id]), true, nil
 }
 
-func sameProfile(a, b *Meta) bool {
-	same := func(x, y *string) bool { return x == y || x != nil && y != nil && *x == *y }
-	return a.Name == b.Name && a.Notes == b.Notes && a.Group == b.Group &&
+func sameString(x, y *string) bool {
+	return x == y || x != nil && y != nil && *x == *y
+}
+
+func sameGroupTarget(a, b *Meta) bool {
+	return a.Group == b.Group && a.Source == b.Source && a.CreatedAt == b.CreatedAt &&
+		a.AuthUser == b.AuthUser && sameString(a.CookieID, b.CookieID)
+}
+
+func sameProfileFields(a, b *Meta) bool {
+	return a.Name == b.Name && a.Notes == b.Notes &&
 		a.Enabled == b.Enabled && a.VerificationRequired == b.VerificationRequired && a.Tier == b.Tier &&
-		a.Source == b.Source && a.CreatedAt == b.CreatedAt && a.AuthUser == b.AuthUser &&
-		same(a.Email, b.Email) && same(a.CookieID, b.CookieID) && same(a.ProxyURL, b.ProxyURL)
+		sameString(a.Email, b.Email) && sameString(a.ProxyURL, b.ProxyURL)
 }
 
 func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = old.CreatedAt
 	}
-	meta.deleteRevision = old.deleteRevision
-	if !sameProfile(&meta, old) {
-		meta.deleteRevision = s.nextDeleteRevision()
+	// Reuse a single tag for simultaneous changes. Never accept a tag from
+	// a caller-supplied Meta (including a full replacement via Update).
+	meta.deleteRevision, meta.groupRevision = old.deleteRevision, old.groupRevision
+	if !sameGroupTarget(&meta, old) {
+		s.resetGroupTarget(&meta)
+	} else if !sameProfileFields(&meta, old) {
+		meta.deleteRevision = s.nextProfileRevision()
 	}
 	if err := s.writeMeta(&meta); err != nil {
 		return err
@@ -1252,11 +1286,11 @@ func SessionAnchor(cookies map[string]string) string {
 	return ""
 }
 
-// SetGroup compares the original group and changes it under the same lock.
-// A nil expected group preserves the unconditional update used by older clients.
-func (s *Store) SetGroup(id, group string, expected *string) (Meta, error) {
+// SetGroup checks the reviewed target before even a no-op. Legacy PUT
+// supplies only an optional original group, not a revision.
+func (s *Store) SetGroup(id, group string, expected *string, revision string) (Meta, error) {
 	meta, _, err := s.EditIfChanged(id, func(m *Meta) (bool, error) {
-		if expected != nil && m.Group != *expected {
+		if revision != "" && m.groupRevision != revision || expected != nil && m.Group != *expected {
 			return false, ErrGroupChanged
 		}
 		if m.Group == group {
@@ -1307,7 +1341,7 @@ func (s *Store) setEnabledLocked(desired map[string]bool) error {
 		}
 		next := *m
 		next.Enabled = enabled
-		next.deleteRevision = s.nextDeleteRevision()
+		next.deleteRevision = s.nextProfileRevision()
 		if err := s.writeMeta(&next); err != nil {
 			return rollback(err)
 		}

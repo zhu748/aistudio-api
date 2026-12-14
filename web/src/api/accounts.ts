@@ -156,11 +156,16 @@ export const accountsApi = {
     return receipt
   },
 
-  updateGroup(id: string, group: string, expectedGroup?: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/group`, {
-      method: 'PUT',
-      body: JSON.stringify({ group, expected_group: expectedGroup }),
+  async updateGroup(id: string, group: string, revision: string) {
+    // Legacy PUT ignores unknown conditions. A move must never fall back to it.
+    const receipt = await request<{ ok: boolean; id: string; revision: string; group: string }>('/api/accounts/move/checked', {
+      method: 'POST', expectedStatus: 200,
+      body: JSON.stringify({ id, group, expected_revision: revision }),
     })
+    if (receipt?.ok !== true || receipt.id !== id || receipt.revision !== revision || receipt.group !== group) {
+      throw new Error('分组回执与确认内容不符')
+    }
+    return receipt
   },
 
   updateNotes(id: string, notes: string, expected: TextCondition): Promise<Account> {

@@ -18,6 +18,7 @@ export interface Account {
   proxy_url?: string | null
   proxy_revision?: string
   delete_revision?: string
+  group_revision?: string
 }
 
 export type AccountWithStats = Omit<Account, 'last_used' | 'auth_user' | 'email'> &

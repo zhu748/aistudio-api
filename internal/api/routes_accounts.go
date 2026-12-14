@@ -30,12 +30,10 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	path = strings.TrimSuffix(path, "/")
 	if path == "" {
 		if r.Method == http.MethodGet {
-			list := s.Store.List()
-			out := make([]accountView, 0, len(list))
 			revealProxy := s.isAdminPasswordSession(r)
-			for _, m := range list {
-				out = append(out, accountResponse(m, revealProxy))
-			}
+			out := accounts.ProjectList(s.Store, func(m accounts.Meta) accountView {
+				return accountResponse(m, revealProxy)
+			})
 			s.writeJSON(w, 200, out)
 			return
 		}
@@ -162,6 +160,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.deleteAccountChecked(w, r)
 	case path == "/toggle/checked":
 		s.toggleAccountChecked(w, r)
+	case path == "/move/checked":
+		s.moveAccountChecked(w, r)
 	case path == "/import-cookies":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -382,6 +382,7 @@ type accountView struct {
 	NotesRevision        string  `json:"notes_revision,omitempty"`
 	ProxyRevision        string  `json:"proxy_revision,omitempty"`
 	DeleteRevision       string  `json:"delete_revision,omitempty"`
+	GroupRevision        string  `json:"group_revision,omitempty"`
 }
 
 func accountResponse(m accounts.Meta, revealProxy bool) accountView {
@@ -395,7 +396,7 @@ func accountResponse(m accounts.Meta, revealProxy bool) accountView {
 		AuthUser: m.AuthUser, CookieID: accounts.EffectiveCookieGroupID(m), Tier: m.Tier,
 		Enabled: m.Enabled, Group: m.Group, Notes: m.Notes, ProxyURL: proxy, VerificationRequired: m.VerificationRequired,
 		NameRevision: largeTextRevision(m.Name), NotesRevision: largeTextRevision(m.Notes),
-		ProxyRevision: accountProxyRevision(m), DeleteRevision: m.DeleteRevision(),
+		ProxyRevision: accountProxyRevision(m), DeleteRevision: m.DeleteRevision(), GroupRevision: m.GroupRevision(),
 	}
 }
 
@@ -429,11 +430,46 @@ func presetResponse(p accounts.Preset) map[string]any {
 	}
 }
 
-// Use a distinct route: older servers ignore conditions on DELETE /{id}.
+// Checked operations must use distinct paths. Older servers silently ignore
+// unknown fields in /{id}/group and /{id}/toggle, and on DELETE /{id}.
+func (s *Server) checkedAccountPost(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		return true
+	}
+	w.Header().Set("Allow", http.MethodPost)
+	s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+	return false
+}
+
+func (s *Server) moveAccountChecked(w http.ResponseWriter, r *http.Request) {
+	if !s.checkedAccountPost(w, r) {
+		return
+	}
+	var body struct {
+		ID       string  `json:"id"`
+		Group    *string `json:"group"`
+		Revision string  `json:"expected_revision"`
+	}
+	if err := decodeBodyLimit(r, &body, 1<<20); errors.Is(err, ErrBodyTooLarge) {
+		s.writeJSON(w, 413, map[string]string{"detail": "账号分组请求超过 1 MiB"})
+		return
+	} else if err != nil || !accounts.IsValidAccountID(body.ID) || !accounts.ValidProfileRevision(body.Revision) || body.Group == nil {
+		s.writeJSON(w, 400, map[string]string{"detail": "invalid request body"})
+		return
+	}
+	meta, err := s.Store.SetGroup(body.ID, *body.Group, nil, body.Revision)
+	switch {
+	case errors.Is(err, accounts.ErrGroupChanged), errors.Is(err, accounts.ErrAccountNotFound):
+		s.writeJSON(w, 409, map[string]string{"code": "account_group_conflict", "detail": "账号或分组已变化，未移组。请重新核对。"})
+	case err != nil:
+		s.writeJSON(w, 500, map[string]string{"detail": "未能保存账号分组"})
+	default:
+		s.writeJSON(w, 200, map[string]any{"ok": true, "id": meta.ID, "revision": body.Revision, "group": meta.Group})
+	}
+}
+
 func (s *Server) deleteAccountChecked(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+	if !s.checkedAccountPost(w, r) {
 		return
 	}
 	var body struct {
@@ -470,12 +506,8 @@ func (s *Server) finishAccountDelete(id string) {
 	s.syncActiveSession()
 }
 
-// Use a distinct route. Older servers silently ignore extra fields on
-// /{id}/toggle, and a missing enabled there means "invert".
 func (s *Server) toggleAccountChecked(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+	if !s.checkedAccountPost(w, r) {
 		return
 	}
 	var body struct {
@@ -699,7 +731,7 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 400, map[string]any{"detail": "group is required"})
 			return
 		}
-		meta, err := s.Store.SetGroup(id, *body.Group, body.ExpectedGroup)
+		meta, err := s.Store.SetGroup(id, *body.Group, body.ExpectedGroup, "")
 		if !s.accountEditOK(w, err) {
 			return
 		}

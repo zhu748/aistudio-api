@@ -28,13 +28,14 @@ export const batchLabels = { enable: '启用', disable: '停用', probe: '探测
 export type BatchAction = keyof typeof batchLabels
 
 const toggleUpgrade = '无法核对账号状态，请升级服务并刷新列表。'
+export const groupUpgrade = '无法核对账号分组，请升级服务并刷新列表。'
 
 function hasToggleCondition(target: ToggleTarget) {
   return validProfileRevision(target.delete_revision) && typeof target.enabled === 'boolean' &&
     typeof target.verification_required === 'boolean'
 }
 
-function toggleUnsupported(err: unknown) {
+function checkedUnsupported(err: unknown) {
   return err instanceof ApiError && (err.status === 404 || err.status === 405)
 }
 
@@ -333,17 +334,21 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
+  async function checkedChange<T>(run: () => Promise<T>, upgrade: string, unknownResult: string) {
+    if (!listReady.value) throw new Error('账号列表读取失败，请刷新后再操作。')
+    try {
+      return await run()
+    } catch (err) {
+      if (checkedUnsupported(err)) throw Object.assign(new Error(upgrade), { cause: err })
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err
+      throw Object.assign(new Error(unknownResult), { cause: err })
+    }
+  }
+
   async function toggleAccountEnabled(target: ToggleTarget, enabled: boolean) {
-    return withAction(async () => {
-      if (!listReady.value) throw new Error('账号列表读取失败，请刷新后再操作。')
+    return withAction(() => {
       if (!hasToggleCondition(target)) throw new Error(toggleUpgrade)
-      try {
-        return await accountsApi.toggle(target, enabled)
-      } catch (err) {
-        if (toggleUnsupported(err)) throw Object.assign(new Error(toggleUpgrade), { cause: err })
-        if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err
-        throw Object.assign(new Error('未能确认启停结果，请核对最新账号状态。'), { cause: err })
-      }
+      return checkedChange(() => accountsApi.toggle(target, enabled), toggleUpgrade, '未能确认启停结果，请核对最新账号状态。')
     }, {
       success: (updated) => `账号已${updated.enabled ? '启用' : '停用'}`,
       failure: '切换状态失败',
@@ -374,7 +379,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         results.forEach((result, i) => {
           if (result.status === 'fulfilled') completed.push(chunk[i].id)
           else if (action !== 'probe') {
-            if (toggleUnsupported(result.reason)) unsupported = true
+            if (checkedUnsupported(result.reason)) unsupported = true
             if (result.reason instanceof ApiError && result.reason.code === 'account_toggle_conflict') conflicts++
           }
         })
@@ -396,8 +401,11 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function updateAccountGroup(id: string, group: string, expectedGroup?: string) {
-    return withAction(() => accountsApi.updateGroup(id, group, expectedGroup), {
+  async function updateAccountGroup(id: string, group: string, revision: string) {
+    return withAction(() => {
+      if (!validProfileRevision(revision)) throw new Error(groupUpgrade)
+      return checkedChange(() => accountsApi.updateGroup(id, group, revision), groupUpgrade, '未能确认分组保存结果，请核对最新账号和分组。')
+    }, {
       success: '分组已更新',
       failure: '更新分组失败',
       refreshOnError: true,

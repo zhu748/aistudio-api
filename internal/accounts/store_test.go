@@ -93,3 +93,80 @@ func TestStorePresetsAndApply(t *testing.T) {
 		t.Fatalf("expected traversal ID to fail")
 	}
 }
+
+func TestAccountGroupProjectedListIsolatedDuringReassignment(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"b", "a"} {
+		if err := s.Create(Meta{ID: id, Group: "A", CookieID: new("original")}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An edit between rows must not block on projection, or mix a pre-move
+	// group with a post-move revision. The callback owns its mutable fields.
+	before, _ := s.Get("b")
+	rows := ProjectList(s, func(m Meta) Meta {
+		if m.ID == "a" {
+			if _, err := s.SetGroup("b", "B", nil, before.GroupRevision()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		*m.CookieID = "detached"
+		return m
+	})
+	if len(rows) != 2 || rows[0].ID != "a" || rows[1].ID != "b" || rows[1].Group != "A" || rows[1].GroupRevision() != before.GroupRevision() {
+		t.Fatalf("mixed account snapshot: %+v", rows)
+	}
+	current := s.List()
+	if *current[0].CookieID != "original" || *current[1].CookieID != "original" || current[1].Group != "B" || current[1].GroupRevision() == before.GroupRevision() {
+		t.Fatalf("unexpected store state after projection: %+v", current)
+	}
+}
+
+func TestAccountGroupRevisionOnlyTracksTargetAndGroup(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(Meta{ID: "a", Group: "A", CookieID: new("linked")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	start, _ := s.Get("a")
+	if _, err := s.ToggleGroup("A", true); err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.Edit("a", func(m *Meta) {
+		m.Name, m.Notes, m.Tier = "renamed", "notes", "Pro"
+		m.Email, m.ProxyURL = new("user@example.invalid"), new("http://proxy.invalid:8080")
+		m.VerificationRequired = true
+	})
+	if err != nil || other.GroupRevision() != start.GroupRevision() || other.DeleteRevision() == start.DeleteRevision() {
+		t.Fatalf("wrong revision after unrelated edits: %+v, %v", other, err)
+	}
+	moved, err := s.SetGroup("a", "B", nil, start.GroupRevision())
+	if err != nil || moved.Notes != "notes" || !moved.Enabled || !moved.VerificationRequired || moved.GroupRevision() == start.GroupRevision() {
+		t.Fatalf("move lost other fields: %+v, %v", moved, err)
+	}
+	// A replacement Meta may carry an old token. Restoring old field values
+	// must not restore a previous confirmation.
+	if err := s.Update(start); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := s.Get("a")
+	if row.GroupRevision() == moved.GroupRevision() || row.GroupRevision() == start.GroupRevision() {
+		t.Fatal("Update reused a stale revision")
+	}
+	for _, mutate := range []func(*Meta){
+		func(m *Meta) { m.AuthUser = "2" },
+		func(m *Meta) { m.CookieID = new("relinked") },
+		func(m *Meta) { m.CreatedAt = "2000-01-01 00:00:00" },
+	} {
+		next, err := s.Edit("a", mutate)
+		if err != nil || next.GroupRevision() == row.GroupRevision() || next.DeleteRevision() == row.DeleteRevision() {
+			t.Fatalf("identity change did not revoke confirmations: %+v, %v", next, err)
+		}
+		row = next
+	}
+}
