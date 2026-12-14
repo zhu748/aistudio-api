@@ -387,10 +387,48 @@ const visibleActive = computed(() => {
       || row.key_id?.toLowerCase().includes(term)
   })
 })
+const enterRequest = useRequestReturn(() => ({
+  filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
+  advanced: advanced.value, autoRefresh: autoRefresh.value,
+  opener: historyOpener,
+  // A partially filled native date can have an empty Vue value.
+  needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
+}))
+const formEntry = ref<number>()
+let restoredOpener = ''
+watch(selectedId, (id, previous) => {
+  if (!restoredOpener || id === restoredOpener) return
+  if (!id && previous === restoredOpener) historyResults.value?.focusRow(previous)
+  restoredOpener = ''
+}, { flush: 'post' })
 watch(
-  [() => submitted.value.scope, rawPage],
-  ([scope], [previousScope]) => {
-    if (scope !== previousScope) {
+  // Query identity also changes on a traversal to exactly the same URL.
+  [() => route.query, () => submitted.value.scope, rawPage],
+  ([, scope, page], [, previousScope, previousPage]) => {
+    const entry = enterRequest?.()
+    if (entry) {
+      // Replace only the form (including any half-typed native dates).
+      // Do not remount the results or refetch an unchanged query.
+      formEntry.value = entry.position
+      restoredOpener = ''
+      historyOpener = ''
+      reviewedScope = undefined
+      needsReview.value = entry.controls === null
+      autoRefresh.value = !needsReview.value
+      advanced.value = false
+    }
+    const returned = entry?.controls
+    if (returned) {
+      filters.value = returned.filters
+      Object.assign(shownMinutes, returned.shownMinutes)
+      syncTimeFields(false)
+      autoRefresh.value = returned.autoRefresh
+      advanced.value = returned.advanced
+      needsReview.value = returned.needsReview
+      if (returned.opener && returned.opener === selectedId.value) {
+        restoredOpener = historyOpener = selectedId.value
+      }
+    } else if (entry || scope !== previousScope) {
       for (const key of filterKeys) {
         if (key === 'retried' || key === 'min_elapsed_ms') filters.value[key] = appliedFilters.value[key]
         else if (key !== 'since' && key !== 'until') filters.value[key] = appliedFilters.value[key] ?? ''
@@ -399,37 +437,10 @@ watch(
       if (filters.value.since || filters.value.until || filters.value.protocol || filters.value.key_id)
         advanced.value = true
     }
-    void loadRoute()
+    if (scope !== previousScope || page !== previousPage) void loadRoute()
   },
   { immediate: true },
 )
-// The immediate route watch above initializes the applied query and starts
-// one read. Restore only the editable controls, never the request parameters.
-const returned = useRequestReturn(() => ({
-  filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
-  advanced: advanced.value, autoRefresh: autoRefresh.value,
-  opener: historyOpener,
-  // A partially filled native date can have an empty Vue value.
-  needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
-}))
-if (returned) {
-  filters.value = returned.filters
-  Object.assign(shownMinutes, returned.shownMinutes)
-  syncTimeFields(false)
-  autoRefresh.value = returned.autoRefresh
-  advanced.value = returned.advanced
-  needsReview.value = returned.needsReview
-  if (returned.opener && returned.opener === selectedId.value) {
-    historyOpener = selectedId.value
-    // Remounting with an open dialog loses its normal DOM focus owner.
-    watch(selectedId, (id, previous) => {
-      if (!id) historyResults.value?.focusRow(previous)
-    }, { once: true, flush: 'post' })
-  }
-} else if (returned === null) {
-  needsReview.value = true
-  autoRefresh.value = false
-}
 
 async function loadOptions(feedback?: AbortSignal): Promise<boolean> {
   const signal = optionReads.begin()
@@ -578,6 +589,7 @@ usePageRefresh(refresh)
       请求历史采集已关闭，新的调用结束后不会保存。执行中状态仍可查看。
     </p>
     <form
+      :key="formEntry"
       ref="filtersForm"
       class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
       aria-labelledby="request-filters-title"

@@ -257,7 +257,7 @@ test('a log return is bounded, session-owned and consumed once for the matching 
     expect(entry.take('/logs')).toBeUndefined()
     state.forward = '/requests?request_id=r1'
     entry.remember('/logs', { ...query, draftSearch: 'Q'.repeat(8192) })
-    expect(entry.take('/logs')).toBeUndefined()
+    expect(entry.take('/logs')).toBeNull()
 
     const liveQuery = { category: 'model', model: '', search: '', request: 'r1', account: 'a', live: true, order: 'asc' as const, height: 500,
       autoScroll: false, level: 'ERROR', anchor: { ring: 'R', seq: 2, offset: 33 } }
@@ -440,7 +440,7 @@ const linkedRow = (ring_seq: number) => ({
   level: 'WARNING', request_id: 'req-A', ring_seq, message: 'match',
 })
 function slot(saved?: ReturnType<ReturnSlot['take']>) {
-  return { remember: mock(), take: () => saved }
+  return { remember: mock(), take: () => saved, displace: mock(), jump: mock() }
 }
 
 test('a live request link remembers only controls, height and the actual occurrence, not the log contents', async () => {
@@ -1296,3 +1296,92 @@ test('a full-ring burst bounds pending rows without confusing the local view lim
   ui.flush()
   expect(ui.shown()).toEqual(['7000', '7001'])
 })
+
+function withLogHistory(check: (slot: ReturnSlot, move: (position: number, path: string, forward?: string) => void) => void) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const history = { state: {} }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history } })
+  try {
+    check(createLogReturn(), (position, current, forward = '') => {
+      history.state = { current, position, forward }
+    })
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+}
+
+const archiveReturn = {
+  page: 2, top: 121, height: 600, category: 'system', model: 'local', request: 'r1',
+  account: 'account', level: 'INFO', search: 'first', draftSearch: 'second', draftLevel: 'ERROR',
+}
+
+test.each(['live', 'paused', 'archive', 'oversize'])('two Back steps via the detail preserve the first %s visit', mode =>
+  withLogHistory((entry, move) => {
+    const prior = mode === 'archive' ? archiveReturn
+      : { ...backToLive, live: mode !== 'paused', search: mode === 'oversize' ? 'x'.repeat(8200) : 'local' }
+    const first = '/logs', detail = '/requests?request_id=r1', later = '/logs?request_id=r1'
+    move(1, first)
+    expect(entry.take(first)).toBeUndefined()
+    entry.remember(first, prior)
+    move(2, detail)
+    expect(entry.jump()).toBe(false)
+    move(3, later)
+    expect(entry.jump(later)).toBe(false)
+    expect(entry.take(later)).toBeUndefined()
+    move(2, detail, later)
+    entry.remember(later, backToLive)
+    entry.jump()
+    move(1, first, detail)
+    expect(entry.jump(first)).toBe(false)
+    expect(entry.take(first)).toEqual(mode === 'oversize' ? null : prior)
+    expect(entry.take(first)).toBeUndefined()
+  }))
+
+test.each(['identical paths', 'different paths', 'archive', 'large draft'])('direct traversal exchanges two log visits: %s', mode =>
+  withLogHistory((entry, move) => {
+    const first = '/logs'
+    const later = mode === 'identical paths' ? first : '/logs?request_id=r1'
+    const prior = mode === 'archive' ? archiveReturn : { ...backToLive, live: false }
+    const second = mode === 'large draft' ? { ...archiveReturn, draftSearch: 'q'.repeat(8192) } : backToLive
+    move(1, first)
+    entry.take(first)
+    entry.remember(first, prior)
+    entry.jump()
+    move(3, later)
+    entry.jump(later)
+    expect(entry.take(later)).toBeUndefined()
+    const read = mock(() => second)
+    entry.displace(read)
+    expect(read).not.toHaveBeenCalled()
+    move(1, first, '/requests?request_id=r1')
+    expect(entry.jump(first)).toBe(true)
+    entry.displace(read)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(entry.take(first)).toEqual(prior)
+    move(3, later)
+    expect(entry.jump(later)).toBe(true)
+    entry.displace(() => prior)
+    expect(entry.take(later)).toEqual(mode === 'large draft' ? null : second)
+  }))
+
+test.each(['different URL', 'missing position', 'no Forward', 'new session', 'ordinary replace'])(
+  'a log visit cannot force a replacement on %s', mode => withLogHistory((entry, move) => {
+    const owner = spyOn(client, 'getTokenGeneration').mockReturnValue(7)
+    const first = '/logs', later = '/logs?request_id=r1'
+    move(1, first)
+    entry.take(first)
+    entry.remember(first, backToLive)
+    entry.jump()
+    move(3, later)
+    entry.jump(later)
+    entry.take(later)
+    if (mode === 'new session') owner.mockReturnValue(8)
+    const path = mode === 'different URL' ? '/logs?model=A' : first
+    move(mode === 'missing position' ? NaN : mode === 'ordinary replace' ? 3 : 1, path, mode === 'no Forward' ? '' : '/requests')
+    expect(entry.jump(path)).toBe(false)
+    const read = mock()
+    entry.displace(read)
+    expect(read).not.toHaveBeenCalled()
+    expect(entry.take(path)).toBeUndefined()
+  }))

@@ -4,7 +4,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
+import { type LocationQuery, matchedRouteKey, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
 import { createRequestReturn, requestReturnKey } from '../src/composables/requestReturn.ts'
 import { setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -75,13 +75,21 @@ function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnTy
     state = View.setup({}, { expose() {} })
     return () => null
   } }).use(pinia)
-  if (slot) app.provide(requestReturnKey, slot)
+  const updateGuards = new Set<(to: { fullPath: string }) => void>()
+  if (slot) {
+    app.provide(requestReturnKey, slot)
+    app.provide(matchedRouteKey, { value: { updateGuards } } as never)
+  }
   app.provide(routeLocationKey, route as never)
   app.provide(routerKey, router as never)
   app.mount({})
   stop = () => app.unmount()
   return { deletions: deletions.calls, history: history.calls, historyParams, active: active.calls, options: options.calls, queries: () => route.query,
-    state, navigate: async (query: typeof route.query) => { await router.replace({ query }); await nextTick() } }
+    state, navigate: async (query: typeof route.query, traversal = false) => {
+      if (traversal) updateGuards.forEach(guard => guard({ fullPath: stringifyQuery(query) }))
+      await router.replace({ query })
+      await nextTick()
+    } }
 }
 
 test('rapid filters abort prior list reads and share pending unfiltered active requests', async () => {
@@ -972,4 +980,138 @@ test('a failed confirmation never unlocks an earlier successful result for expor
     await flush()
     expect(ui.state.exportHint.value).toBe('')
     expect(ui.state.params().get('model')).toBe('alpha')
+  }))
+
+test.each(['detail', 'identical URL', 'different scope'])('direct Back swaps controls on the reused request view: %s', reason =>
+  withReturn(async visit => {
+    const firstQuery = reason === 'different scope' ? { model: ['old', 'alpha'], since: '1793510137.500000' } : {}
+    const first = await visit.enter(firstQuery)
+    const detail = { ...firstQuery, request_id: 'req_a' }
+    first.state.filters.value.search = 'draft A'
+    first.state.autoRefresh.value = false
+    first.state.advanced.value = true
+    first.state.showDetail({ request_id: 'req_a' }, true)
+    visit.history.state.current = stringifyQuery(detail)
+    await nextTick()
+    visit.leave()
+
+    const later = reason === 'identical URL' ? detail : {}
+    const ui = await visit.enter({ ...later }, 3, '')
+    ui.state.filters.value.model = 'draft B'
+    const focusRow = mock()
+    ui.state.historyResults.value = { focusRow }
+    const jump = async (position: number) => {
+      const query = position === 1 ? detail : later
+      visit.history.state = { position, current: stringifyQuery(query), forward: position === 1 ? '/accounts' : '' }
+      await ui.navigate({ ...query }, true)
+    }
+
+    await jump(1)
+    expect(ui.state.filters.value.search).toBe('draft A')
+    expect([ui.state.autoRefresh.value, ui.state.advanced.value]).toEqual([false, true])
+    if (reason === 'different scope') {
+      expect(ui.historyParams[1].getAll('model')).toEqual(['alpha'])
+      expect(ui.historyParams[1].get('since')).toBe('1793510137.500000')
+      expect(ui.historyParams[1].has('search')).toBe(false)
+    }
+    ui.state.exportRows()
+    ui.state.filters.value.search = 'revised'
+    await jump(3)
+    expect([ui.state.filters.value.model, ui.state.filters.value.search]).toEqual(['draft B', ''])
+    expect([ui.state.autoRefresh.value, ui.state.advanced.value]).toEqual([true, false])
+    ui.state.exportRows()
+    expect(focusRow).not.toHaveBeenCalled()
+    await jump(1)
+    expect(ui.state.filters.value.search).toBe('revised')
+    expect(ui.history).toHaveLength(reason === 'different scope' ? 4 : 1)
+    if (reason === 'different scope') {
+      expect(ui.history.slice(1).map(r => r.signal?.aborted)).toEqual([true, true, false])
+      ui.history[3].reply(page(1, 30))
+      await flush()
+    }
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    expect([ui.options.length, ui.active.length]).toEqual([1, 1])
+    ui.state.closeDetail()
+    await nextTick()
+    expect(focusRow.mock.calls).toEqual([['req_a']])
+  }))
+
+test.each(['partial', 'oversize', 'long address'])('a %s review survives direct traversal in both directions', reason =>
+  withReturn(async visit => {
+    const query = reason === 'long address' ? { other: 'y'.repeat(8200) } : {}
+    const first = await visit.enter(query)
+    if (reason === 'partial') first.state.filtersForm.value = { querySelector: () => ({}) }
+    if (reason === 'oversize') first.state.filters.value.model = 'x'.repeat(8200)
+    visit.leave()
+    const ui = await visit.enter({}, 3, '')
+    ui.state.filtersForm.value = { querySelector: () => ({}) }
+    visit.history.state = { position: 1, current: stringifyQuery(query), forward: '/accounts' }
+    await ui.navigate({ ...query })
+    ui.state.filtersForm.value = undefined
+    expect(ui.state.exportHint.value).toContain('未能恢复')
+    ui.state.exportRows()
+    visit.history.state = { position: 3, current: '', forward: '' }
+    await ui.navigate({}, true)
+    expect(ui.state.exportHint.value).toContain('未能恢复')
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+    expect(ui.history).toHaveLength(1)
+  }))
+
+test.each(['new session', 'new branch', 'other URL'])('a reused view refuses a displaced draft: %s', reason =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.filters.value.search = 'first'
+    visit.leave()
+    const ui = await visit.enter({}, 3, '')
+    ui.state.filters.value.search = 'later'
+    visit.history.state = { position: 1, current: '', forward: '/accounts' }
+    await ui.navigate({})
+    expect(ui.state.filters.value.search).toBe('first')
+    if (reason === 'new session') setToken('')
+    const query = reason === 'other URL' ? { request_id: 'another' } : {}
+    visit.history.state = { position: reason === 'new branch' ? 2 : 3, current: stringifyQuery(query), forward: '' }
+    await ui.navigate(query)
+    if (reason === 'new branch') {
+      visit.history.state.position++
+      await ui.navigate({})
+    }
+    expect(ui.state.filters.value.search).toBe('')
+  }))
+
+test('switching entries does not retarget an in-flight export or let its receipt unlock draft filters', () =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.filters.value.model = 'draft A'
+    visit.leave()
+    const ui = await visit.enter({ model: 'submitted' }, 3, '')
+    const exporting = ui.state.exportRows()
+    visit.history.state = { position: 1, current: '', forward: '/accounts' }
+    await ui.navigate({})
+    ui.history[1].reply(page(1, 50))
+    visit.calls[0].reply()
+    await exporting
+    await flush()
+    ui.state.exportRows()
+    expect(visit.calls).toHaveLength(1)
+    expect(visit.calls[0].query.getAll('model')).toEqual(['submitted'])
+    expect(ui.state.filters.value.model).toBe('draft A')
+  }))
+
+test.each(['push', 'Forward'])('one step to the same position and URL: %s', method =>
+  withReturn(async visit => {
+    const ui = await visit.enter({ model: 'alpha' })
+    ui.state.filters.value.search = 'older'
+    visit.history.state = { position: 2, current: '', forward: '' }
+    await ui.navigate({})
+    ui.state.filters.value.search = 'later'
+    ui.state.autoRefresh.value = false
+    visit.history.state = { position: 1, current: 'model=alpha', forward: '/requests' }
+    await ui.navigate({ model: 'alpha' }, true)
+    expect(ui.state.filters.value.search).toBe('older')
+    visit.history.state = { position: 2, current: '', forward: '' }
+    await ui.navigate({}, method === 'Forward')
+    expect(ui.state.filters.value.search).toBe(method === 'Forward' ? 'later' : '')
+    expect(ui.state.autoRefresh.value).toBe(method === 'push')
   }))

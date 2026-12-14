@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, nextTick, provide, watch, onMounted, onBeforeUnmount, useId } from 'vue'
 import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
-import { logReturnKey, createLogReturn } from '@/components/logs/logReturn.ts'
+import { provideLogReturn } from '@/components/logs/logReturn.ts'
 import { createRequestReturn, requestReturnKey } from '@/composables/requestReturn.ts'
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -27,7 +27,7 @@ accountsStore.syncReadSession()
 const toast = useToastStore()
 const systemStore = useSystemStore()
 provide(directoryFiltersKey, createDirectoryFilters())
-provide(logReturnKey, createLogReturn())
+const logViewKey = provideLogReturn()
 provide(requestReturnKey, createRequestReturn())
 provideRequestHistorySnapshot(() => auth.token, () => auth.canAccess, () => systemStore.historyGeneration)
 
@@ -150,7 +150,7 @@ onBeforeUnmount(() => {
         tabindex="-1"
         class="mx-auto w-full max-w-[1440px] p-4 outline-none sm:px-7 sm:py-6 xl:px-8"
       >
-        <slot />
+        <slot :key="logViewKey" />
       </main>
     </div>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, inject, nextTick, watch, onUnmounted } from 'vue'
+import { ref, shallowRef, computed, inject, nextTick, watch, onBeforeUnmount, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, Archive, ArrowDownToLine, Radio, Pause, Logs, Terminal } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { authApi } from '@/api/auth.ts'
@@ -302,19 +302,27 @@ function captureAnchor(pane: HTMLElement, request: string) {
   return { ring: row.ring_id, seq: row.ring_seq, offset: link.getBoundingClientRect().top - pane.getBoundingClientRect().top }
 }
 
-if (logReturn) onBeforeRouteLeave((to, from) => {
-  if (to.name !== 'requests' || typeof to.query.request_id !== 'string' || !to.query.request_id) return
+function readLogPosition(request = '') {
   const pane = logContainer.value
   const position = historical.value ? panel.value?.position() : pane && liveSection.value && {
     live: live.value, order: order.value, autoScroll: autoScroll.value,
     search: searchInput.value, level: level.value, height: liveSection.value.offsetHeight,
-    anchor: captureAnchor(pane, to.query.request_id),
+    anchor: request ? captureAnchor(pane, request) : undefined,
   }
-  if (position) logReturn.remember(from.fullPath, {
+  if (position) return {
     ...position, category: category.value, request: requestFilter.value,
     model: modelFilter.value, account: accountFilter.value,
+  }
+}
+
+if (logReturn) {
+  onBeforeRouteLeave((to, from) => {
+    if (to.name !== 'requests' || typeof to.query.request_id !== 'string' || !to.query.request_id) return
+    const position = readLogPosition(to.query.request_id)
+    if (position) logReturn.remember(from.fullPath, position)
   })
-})
+  onBeforeUnmount(() => logReturn.displace(readLogPosition))
+}
 
 // Reserve the section, including the wrapping header, for router scroll restoration.
 // Restore the inner position only on the first snapshot, never on reconnect.
