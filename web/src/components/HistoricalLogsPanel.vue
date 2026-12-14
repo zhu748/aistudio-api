@@ -8,7 +8,7 @@ import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
-import type { ArchivePosition } from '@/components/logs/archiveReturn.ts'
+import type { ArchivePosition } from '@/components/logs/logReturn.ts'
 
 const props = defineProps<{
   previous?: ArchivePosition

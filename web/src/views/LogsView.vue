@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, inject, watch, onUnmounted } from 'vue'
+import { ref, shallowRef, computed, inject, nextTick, watch, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, Archive, ArrowDownToLine, Radio, Pause, Logs, Terminal } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
 import { authApi } from '@/api/auth.ts'
@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
-import { archiveReturnKey } from '@/components/logs/archiveReturn.ts'
+import { logReturnKey, type LivePosition } from '@/components/logs/logReturn.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -42,26 +42,21 @@ watch(linkedCategory, value => { category.value = value ?? 'model' })
 const [requestFilter, requestId] = linkedFilter('request_id')
 const [modelFilter, model] = linkedFilter('model')
 const [accountFilter, accountId] = linkedFilter('account_id')
-const archive = inject(archiveReturnKey, null)
+const logReturn = inject(logReturnKey, null)
+const returned = logReturn?.take(route.fullPath)
+const previousLive = returned && 'live' in returned ? returned : undefined
 const panel = ref<InstanceType<typeof HistoricalLogsPanel>>()
-const previous = shallowRef(archive?.take(route.fullPath))
+const previous = shallowRef(returned && 'page' in returned ? returned : undefined)
 const historical = ref(!!previous.value)
-if (previous.value) {
-  const { category: selected, request, model, account } = previous.value
+if (returned) {
+  const { category: selected, request, model, account } = returned
   category.value = selected
   requestFilter.value = request
   modelFilter.value = model
   accountFilter.value = account
 }
 watch(historical, active => { if (!active) previous.value = undefined })
-if (archive) onBeforeRouteLeave((to, from) => {
-  if (to.name !== 'requests' || !to.query.request_id) return
-  const position = panel.value?.position()
-  if (position) archive.remember(from.fullPath, {
-    ...position, category: category.value, request: requestFilter.value,
-    model: modelFilter.value, account: accountFilter.value,
-  })
-})
+
 // Scope live positions to their ring and keep them out of the search index.
 type LiveEntry = LogEntry & { ring_id?: string; ring_seq?: number; snapshot_seq?: number }
 // A received row is immutable once displayed. Only whole batches need reactivity.
@@ -69,23 +64,27 @@ const entries = shallowRef<LiveEntry[]>([])
 const total = ref(0)
 const capacity = ref(0)
 const loadError = ref('')
-const level = ref<string>('INFO')
+const level = ref(previousLive?.level ?? 'INFO')
 const linkedSearchRevision = ref(0)
 const linkedSearch = computed(() => lastQueryValue(route.query.search))
-const searchInput = ref(linkedSearch.value ?? '')
+const searchInput = ref(previousLive?.search ?? linkedSearch.value ?? '')
 const search = ref(searchInput.value)
-const order = ref<'desc' | 'asc'>('desc')
-const live = ref(true)
-const autoScroll = ref(false)
+const order = ref(previousLive?.order ?? 'desc')
+const live = ref(returned !== null && (previousLive?.live ?? true))
+const autoScroll = ref(previousLive?.autoScroll ?? false)
+const pausedEmpty = computed(() => !live.value && !entries.value.length)
 const connState = ref<'idle' | 'connecting' | 'open' | 'retrying'>('idle')
 
 const MAX_LOCAL_ENTRIES = 1000
 const SNAPSHOT_LIMIT = 500
 const SNAPSHOT_WAIT_MS = 15000
 
+const liveSection = ref<HTMLElement>()
 const logContainer = ref<HTMLElement | null>(null)
+const logRows = ref<HTMLElement>()
 const authStore = useAuthStore()
 const toast = useToastStore()
+if (returned === null) toast.warning('离开前的筛选条件过长，未能恢复。请确认筛选条件后再恢复订阅。')
 const ticketReads = useReadOwner()
 let es: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
@@ -289,6 +288,64 @@ function applyStats(data: StreamStats | null, ring: string | undefined) {
   if (typeof data.capacity === 'number') capacity.value = data.capacity
 }
 
+// The same request may have many log lines. Only a focused link with a
+// stable, per-row position can identify the one to restore after navigation.
+function captureAnchor(pane: HTMLElement, request: string) {
+  if (!live.value || (autoScroll.value && order.value === 'asc')) return
+  const list = logRows.value
+  const link = list?.querySelector('a:focus')
+  if (!list || !link) return
+  const index = Array.from(list.children).findIndex(child => child.contains(link))
+  const row = visibleLogs.value[index]
+  if (!row?.ring_id || row.request_id !== request ||
+    row.ring_seq === undefined || !Number.isSafeInteger(row.ring_seq)) return
+  return { ring: row.ring_id, seq: row.ring_seq, offset: link.getBoundingClientRect().top - pane.getBoundingClientRect().top }
+}
+
+if (logReturn) onBeforeRouteLeave((to, from) => {
+  if (to.name !== 'requests' || typeof to.query.request_id !== 'string' || !to.query.request_id) return
+  const pane = logContainer.value
+  const position = historical.value ? panel.value?.position() : pane && liveSection.value && {
+    live: live.value, order: order.value, autoScroll: autoScroll.value,
+    search: searchInput.value, level: level.value, height: liveSection.value.offsetHeight,
+    anchor: captureAnchor(pane, to.query.request_id),
+  }
+  if (position) logReturn.remember(from.fullPath, {
+    ...position, category: category.value, request: requestFilter.value,
+    model: modelFilter.value, account: accountFilter.value,
+  })
+})
+
+// Reserve the section, including the wrapping header, for router scroll restoration.
+// Restore the inner position only on the first snapshot, never on reconnect.
+const restoring = shallowRef<LivePosition | undefined>(previousLive?.live ? previousLive : undefined)
+// A gesture cancels just the pending focus. Collapsing the placeholder on
+// pointerdown can move the pause button out from under the pointer before click.
+function skipAnchor() {
+  if (restoring.value) restoring.value.anchor = undefined
+}
+if (restoring.value) {
+  watch([restoring, live, historical, order, autoScroll, searchInput, level, category, requestId, model, accountId, loadError],
+    () => { restoring.value = undefined }, { once: true })
+}
+
+function restorePosition(seq: number) {
+  const anchor = restoring.value?.anchor
+  restoring.value = undefined
+  if (!anchor) return
+  void nextTick(() => {
+    const pane = logContainer.value
+    if (!pane || !isCurrent(seq) || document.hidden || document.activeElement !== document.body) return
+    const index = visibleLogs.value.findIndex(row => row.ring_id === anchor.ring && row.ring_seq === anchor.seq)
+    const link = logRows.value?.children[index]?.querySelector('a')
+    if (!link) return
+    pane.scrollTop += link.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.offset
+    link.focus({ preventScroll: true })
+    // A shorter viewport may put that old offset outside the pane or screen.
+    link.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
+}
+
 // Follow the displayed list, even if no more events arrive after a search
 // or after the user checks the box. Don't apply an obsolete scroll later.
 const followedLogs = computed(() =>
@@ -441,6 +498,7 @@ async function openStream(seq: number) {
     const logs = data.logs.length > MAX_LOCAL_ENTRIES ? data.logs.slice(-MAX_LOCAL_ENTRIES) : data.logs
     entries.value = reconcileSnapshot(logs, ring, data.ring_seq)
     levelFloor.value = batchFloor(entries.value)
+    if (restoring.value) restorePosition(seq)
     logGap.value = undefined
     loadError.value = ''
     finishRefresh?.(true)
@@ -479,6 +537,7 @@ async function openStream(seq: number) {
   })
   source.onerror = () => {
     if (!isCurrent(seq)) return
+    restoring.value = undefined
     if (finishRefresh) {
       loadError.value = '获取初始日志快照时连接中断'
       finishRefresh(false)
@@ -614,7 +673,12 @@ usePageRefresh(() => {
 </script>
 
 <template>
-  <div class="min-w-0 space-y-4">
+  <div
+    class="min-w-0 space-y-4"
+    @pointerdown.capture.once="skipAnchor"
+    @keydown.capture.once="skipAnchor"
+    @wheel.capture.passive.once="skipAnchor"
+  >
     <section
       class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
       aria-labelledby="log-source-title"
@@ -844,7 +908,9 @@ usePageRefresh(() => {
       </p>
 
       <section
+        ref="liveSection"
         class="min-w-0 rounded-2xl border border-slate-800 bg-[#11182a] text-slate-200 shadow-sm"
+        :style="{ minHeight: restoring ? restoring.height + 'px' : undefined }"
         aria-labelledby="live-log-title"
       >
         <LogConsoleHeader
@@ -886,18 +952,24 @@ usePageRefresh(() => {
               />
             </span>
             <p class="text-sm font-semibold text-slate-200">
-              {{ connState === 'connecting' ? '正在接入实时日志流…' : '当前过滤条件下暂无日志' }}
+              {{ pausedEmpty ? '实时订阅已暂停' : connState === 'connecting' ? '正在接入实时日志流…' : '当前过滤条件下暂无日志' }}
             </p>
             <p
               v-if="connState !== 'connecting'"
               class="max-w-md text-xs leading-relaxed text-slate-400"
             >
-              尝试调整过滤条件或切换至 DEBUG+。输出级别可在「系统与协议配置 → 日志与调试」中调整。
+              <template v-if="pausedEmpty">
+                点击「已暂停」恢复订阅，读取最新日志。
+              </template>
+              <template v-else>
+                尝试调整过滤条件或切换至 DEBUG+。输出级别可在「系统与协议配置 → 日志与调试」中调整。
+              </template>
             </p>
           </div>
 
           <div
             v-else
+            ref="logRows"
             class="divide-y divide-slate-800 font-mono"
           >
             <LogRow

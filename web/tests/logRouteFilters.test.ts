@@ -3,11 +3,11 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { routeLocationKey } from 'vue-router'
+import { matchedRouteKey, routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
-import { createArchiveReturn, type ArchivePosition } from '../src/components/logs/archiveReturn.ts'
+import { createLogReturn, logReturnKey, type ArchivePosition } from '../src/components/logs/logReturn.ts'
 import { operationsApi } from '../src/api/operations.ts'
 import { useAuthStore } from '../src/stores/auth.ts'
 
@@ -47,20 +47,27 @@ afterEach(() => {
 })
 const initial = { category: 'system', request_id: 'req-A', model: 'model-A', account_id: 'acct-A', search: 'term-A' }
 const defaults = { category: 'model', request_id: '', model: '', account_id: '', search: '' }
-function filters(query: Record<string, unknown> = {}, protectedLogs = false) {
+type ReturnSlot = ReturnType<typeof createLogReturn>
+function filters(query: Record<string, unknown> = {}, protectedLogs = false, slot?: ReturnSlot) {
   jest.useFakeTimers()
   spyOn(client, 'getToken').mockReturnValue('')
   Object.defineProperty(globalThis, 'document', { configurable: true, value: Object.assign(new EventTarget(), { hidden: true }) })
   const pinia = createPinia()
-  const route = reactive({ query }), app = renderer.createApp({ setup() {
+  const leaveGuards = new Set<(to: object, from: object) => void>()
+  const route = reactive({ query, fullPath: '/logs' }), app = renderer.createApp({ setup() {
     d = View.setup({}, { expose() {} }); return () => null
   } }).use(pinia)
   if (protectedLogs) useAuthStore(pinia).state = 'required'
   let d!: ReturnType<typeof View.setup>
+  if (slot) {
+    app.provide(logReturnKey, slot)
+    app.provide(matchedRouteKey, { value: { leaveGuards } } as never)
+  }
   app.provide(routeLocationKey, route as never); app.mount({}); stop = () => app.unmount()
   const state = () => ({ category: d.category.value, request_id: d.requestFilter.value, model: d.modelFilter.value,
     account_id: d.accountFilter.value, search: d.searchInput.value })
-  return { d, state, async navigate(q: Record<string, unknown>) { route.query = q; await nextTick() } }
+  const leave = (id: string) => leaveGuards.forEach(fn => fn({ name: 'requests', query: { request_id: id } }, route))
+  return { d, state, leave, async navigate(q: Record<string, unknown>) { route.query = q; await nextTick() } }
 }
 for (const key of Object.keys(initial) as (keyof typeof initial)[]) {
   test(`same-view URL adds, replaces and removes ${key} without changing other fields`, async () => {
@@ -227,13 +234,13 @@ test('archive refresh disarms only a link whose destination actually changed dur
   expect(focus).toHaveBeenCalledTimes(1)
 })
 
-test('archive return is bounded, session-owned and consumed once for the matching history entry only', () => {
+test('a log return is bounded, session-owned and consumed once for the matching history entry only', () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const state = { current: '/logs', position: 2, forward: '/requests?request_id=r1' }
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { history: { state } } })
   try {
     const owner = spyOn(client, 'getTokenGeneration').mockReturnValue(5)
-    const entry = createArchiveReturn()
+    const entry = createLogReturn()
     const query = { page: 2, top: 121, height: 600, category: 'system', model: 'local', request: 'r1',
       account: 'account', level: 'INFO', search: 'first', draftSearch: 'second', draftLevel: 'ERROR' }
     entry.remember('/logs', query)
@@ -251,6 +258,28 @@ test('archive return is bounded, session-owned and consumed once for the matchin
     state.forward = '/requests?request_id=r1'
     entry.remember('/logs', { ...query, draftSearch: 'Q'.repeat(8192) })
     expect(entry.take('/logs')).toBeUndefined()
+
+    const liveQuery = { category: 'model', model: '', search: '', request: 'r1', account: 'a', live: true, order: 'asc' as const, height: 500,
+      autoScroll: false, level: 'ERROR', anchor: { ring: 'R', seq: 2, offset: 33 } }
+    entry.remember('/logs', liveQuery)
+    state.current = '/other'
+    expect(entry.take('/logs')).toBeUndefined()
+    state.current = '/logs'
+    entry.remember('/logs', liveQuery)
+    expect(entry.take('/logs')).toEqual(liveQuery)
+    expect(entry.take('/logs')).toBeUndefined()
+    const position = state.position
+    for (const [delta, back] of [[1, '/logs'], [1, '/elsewhere'], [2, '/logs'], [-1, '/logs']] as const) {
+      Object.assign(state, { current: '/requests?request_id=r1', position: position + delta, back })
+      entry.remember('/logs', liveQuery)
+      Object.assign(state, { current: '/logs', position })
+      expect(entry.take('/logs')).toEqual(delta === 1 && back === '/logs' ? liveQuery : undefined)
+    }
+    for (const oversized of [{ search: 'X'.repeat(8192) }, { anchor: { ...liveQuery.anchor, ring: 'X'.repeat(8192) } }]) {
+      entry.remember('/logs', { ...liveQuery, ...oversized })
+      expect(entry.take('/logs')).toBeNull()
+      expect(entry.take('/logs')).toBeUndefined()
+    }
     entry.remember('/logs', query)
     owner.mockReturnValue(6)
     expect(entry.take('/logs')).toBeUndefined()
@@ -370,7 +399,7 @@ afterEach(() => {
   if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
   else Reflect.deleteProperty(globalThis, 'EventSource')
 })
-function liveRows(protectedLogs = false, query: Record<string, unknown> = {}) {
+function liveRows(protectedLogs = false, query: Record<string, unknown> = {}, slot?: ReturnSlot) {
   const sources: Source[] = []
   class Source extends EventTarget {
     static CLOSED = 2
@@ -385,7 +414,7 @@ function liveRows(protectedLogs = false, query: Record<string, unknown> = {}) {
     }
   }
   Object.defineProperty(globalThis, 'EventSource', { value: Source, configurable: true })
-  const ui = filters(query, protectedLogs)
+  const ui = filters(query, protectedLogs, slot)
   Object.assign(document, { hidden: false })
   document.dispatchEvent(new Event('visibilitychange'))
   const source = () => sources.at(-1)!
@@ -401,6 +430,115 @@ function liveRows(protectedLogs = false, query: Record<string, unknown> = {}) {
   const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
   return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
 }
+
+const backToLive = {
+  category: 'all', request: ' req-A ', model: ' model-A ', account: ' account-A ',
+  level: 'WARNING', search: ' match ', order: 'asc' as const, live: true, autoScroll: false,
+  height: 710, anchor: { ring: 'A', seq: 72, offset: 55 },
+}
+const linkedRow = (ring_seq: number) => ({
+  level: 'WARNING', request_id: 'req-A', ring_seq, message: 'match',
+})
+function slot(saved?: ReturnType<ReturnSlot['take']>) {
+  return { remember: mock(), take: () => saved }
+}
+
+test('a live request link remembers only controls, height and the actual occurrence, not the log contents', async () => {
+  const saved = slot()
+  const ui = liveRows(false, {}, saved)
+  const { d } = ui
+  d.category.value = 'all'
+  d.requestFilter.value = backToLive.request
+  d.modelFilter.value = backToLive.model
+  d.accountFilter.value = backToLive.account
+  d.level.value = 'WARNING'
+  d.order.value = 'asc'
+  await nextTick(); jest.advanceTimersByTime(300)
+  ui.ready('A', 72)
+  ui.source().frame('snapshot', { logs: [linkedRow(71), linkedRow(72)] })
+  d.liveSection.value = { offsetHeight: 710 }
+  d.logContainer.value = { getBoundingClientRect: () => ({ top: 30 }) }
+  const link = { getBoundingClientRect: () => ({ top: 85 }) }
+  d.logRows.value = { querySelector: () => link, children: [{ contains: () => false }, { contains: () => true }] }
+  // Leave inside the search debounce window. Save what is currently in the box.
+  d.searchInput.value = ' match '
+  ui.leave('')
+  expect(saved.remember).not.toHaveBeenCalled()
+  ui.leave('req-A')
+  expect(saved.remember.mock.calls).toEqual([['/logs', backToLive]])
+  d.autoScroll.value = true
+  ui.leave('req-A')
+  expect(saved.remember.mock.calls[1][1].anchor).toBeUndefined()
+  stop?.()
+})
+
+test('back applies the manual scope before the first connection; a later explicit URL wins', async () => {
+  const ui = liveRows(false, initial, slot(backToLive))
+  const first = ui.source()
+  expect(ui.state()).toEqual({ category: 'all', model: ' model-A ', request_id: ' req-A ', account_id: ' account-A ', search: ' match ' })
+  expect(Object.fromEntries(new URL(first.url, 'http://local').searchParams)).toEqual({
+    level: 'WARNING', category: 'all', request_id: 'req-A', account_id: 'account-A', model: 'model-A',
+    limit: '500', snapshot_positions: '1', with_cursor: '1',
+  })
+  ui.ready()
+  first.frame('snapshot', { logs: [linkedRow(71), { ...linkedRow(72), message: 'else' }, linkedRow(73)] })
+  await nextTick(); jest.advanceTimersByTime(300)
+  expect(ui.source()).toBe(first)
+  expect(ui.d.visibleLogs.value.map((row: { ring_seq: number }) => row.ring_seq)).toEqual([71, 73])
+  await ui.navigate({ ...initial, search: 'latest', account_id: 'new' })
+  jest.advanceTimersByTime(300)
+  expect(ui.d.search.value).toBe('latest')
+  expect(first.closed).toBe(true)
+  expect(new URL(ui.source().url, 'http://local').searchParams.get('account_id')).toBe('new')
+})
+
+test.each(['paused', 'oversized'])('%s live return does not request a ticket or stream until resumed', async cause => {
+  const ticket = spyOn(systemApi, 'createLogStreamTicket').mockResolvedValue({ ticket: 'fresh' })
+  const ui = liveRows(true, {}, slot(cause === 'paused' ? { ...backToLive, live: false, anchor: undefined } : null))
+  await nextTick(); jest.advanceTimersByTime(1000)
+  expect(ticket).not.toHaveBeenCalled()
+  expect(ui.source()).toBeUndefined()
+  expect(ui.d.live.value).toBe(false)
+  expect(ui.d.searchInput.value).toBe(cause === 'paused' ? ' match ' : '')
+  ui.d.live.value = true
+  await flushRefreshFeedback()
+  expect(ticket).toHaveBeenCalledTimes(1)
+  expect(new URL(ui.source().url, 'http://local').searchParams.get('ticket')).toBe('fresh')
+})
+
+test.each(['same', 'new ring', 'expired', 'legacy', 'edited', 'gesture', 'other focus', 'replaced', 'closed'])(
+  'restore a live link at most once, only on the matching first snapshot: %s', async mode => {
+    const ui = liveRows(false, {}, slot({ ...backToLive }))
+    const { d } = ui
+    const focus = mock()
+    const pane = { scrollTop: 0, getBoundingClientRect: () => ({ top: 90 }) }
+    const link = { focus, scrollIntoView: mock(), getBoundingClientRect: () => ({ top: 303 }) }
+    d.logContainer.value = pane
+    d.logRows.value = { children: [{ querySelector: () => link }, { querySelector: () => null }] }
+    if (mode === 'edited') { d.searchInput.value = 'match'; await nextTick() }
+    if (mode === 'gesture') {
+      d.skipAnchor()
+      expect(d.restoring.value.height).toBe(710)
+    }
+    if (mode === 'other focus') Object.assign(document, { activeElement: {} })
+    ui.ready(mode === 'new ring' ? 'B' : 'A', 74)
+    const logs = mode === 'legacy' ? [{ ...linkedRow(72), ring_seq: undefined }]
+      : [linkedRow(mode === 'expired' ? 73 : 72), linkedRow(74)]
+    ui.source().frame('snapshot', { logs })
+    if (mode === 'replaced') void d.connectStream()
+    if (mode === 'closed') stop?.()
+    await nextTick()
+    expect(pane.scrollTop).toBe(mode === 'same' ? 158 : 0)
+    expect(focus).toHaveBeenCalledTimes(mode === 'same' ? 1 : 0)
+    if (mode === 'same') expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    Object.assign(document, { activeElement: undefined })
+    pane.scrollTop = 19
+    ui.ready('A', 74)
+    ui.source().frame('snapshot', { logs: [linkedRow(72)] })
+    await nextTick()
+    expect(pane.scrollTop).toBe(19)
+  },
+)
 
 test('log links use each final value, not a comma join, from initial render through reconnect', async () => {
   const ui = liveRows(false, {
