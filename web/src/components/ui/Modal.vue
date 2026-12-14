@@ -7,12 +7,14 @@ interface Props {
   modelValue: boolean
   title?: string
   subtitle?: string
+  fallbackFocus?: HTMLElement | null
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '4xl'
 }
 
 const props = withDefaults(defineProps<Props>(), {
   title: '',
   subtitle: '',
+  fallbackFocus: null,
   maxWidth: 'md',
 })
 
@@ -60,10 +62,14 @@ onMounted(() => {
 function releaseModal() {
   const wasTop = isTopModal(titleId)
   setModalScroll(titleId, false)
-  if (wasTop && previousFocus) {
+  if (wasTop) {
     // Responsive views may have replaced the opener with its other layout.
-    if (previousFocus.isConnected) previousFocus.focus()
-    else if (previousFocus.id) document.getElementById(previousFocus.id)?.focus()
+    if (previousFocus?.isConnected) previousFocus.focus()
+    else if (previousFocus?.id) document.getElementById(previousFocus.id)?.focus()
+    // The opener may have been filtered out. The leaving panel can still hold focus.
+    if (props.fallbackFocus && (document.activeElement === document.body || panel.value?.contains(document.activeElement))) {
+      props.fallbackFocus.focus()
+    }
   }
   previousFocus = null
 }

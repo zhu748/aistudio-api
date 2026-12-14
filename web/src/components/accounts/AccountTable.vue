@@ -6,6 +6,7 @@ import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import { duration, resultLabels } from '@/utils/requests.ts'
+import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { accountHealth, countAccountHealth, type AccountHealthStatus } from '@/utils/accountHealth.ts'
 import { batchLabels, useAccountsStore } from '@/stores/accounts.ts'
@@ -47,14 +48,6 @@ const clock = ref(Date.now())
 usePolling(() => {
   clock.value = Date.now()
 }, 30000)
-function closeDetails() {
-  detailsId.value = ''
-  if (route.query.account_id) {
-    const query = { ...route.query }
-    delete query.account_id
-    void router.replace({ query })
-  }
-}
 
 // Search & status filter
 const searchKeyword = ref('')
@@ -69,32 +62,54 @@ async function closeGroupEditor() {
   if (document.activeElement === document.body) searchField.value?.focus()
 }
 
-const detailsId = ref(String(route.query.account_id || ''))
-const detailAccount = computed(() => props.accounts.find((account) => account.id === detailsId.value) || null)
+// 目录按组筛选，详情按完整账号池跟随同一 ID。移组不等于删除。
+const linkedId = computed(() => lastQueryValue(route.query.account_id) ?? '')
+const detailsId = ref(linkedId.value)
+const detailAccount = computed(() => {
+  const id = detailsId.value
+  return id ? accountsStore.accountRows.find(account => account.id === id) ?? null : null
+})
+
+function clearDetailLink() {
+  if (route.query.account_id === undefined) return
+  const query = { ...route.query }
+  delete query.account_id
+  void router.replace({ query, hash: route.hash })
+}
+
+function openDetails(id: string) {
+  detailsId.value = id
+  clearDetailLink()
+}
+
+function closeDetails() {
+  detailsId.value = ''
+  clearDetailLink()
+}
+
+watch(linkedId, (id, previous) => {
+  // 清除旧链接的导航可能晚于用户点开另一行。
+  if (id || detailsId.value === previous) detailsId.value = id
+})
+
+// 账号页挂载期间，只有当前会话成功读取完整名单才替换 accounts。
+// 不凭首帧缓存或读取失败判定删除；成功返回空数组也能确认最后一项已移除。
+watch(() => accountsStore.accounts, () => {
+  if (!detailsId.value || detailAccount.value) return
+  closeDetails()
+  toast.warning('最新账号列表中没有此账号。')
+})
+
 const recentRequests = ref<RequestSummary[]>([])
 const recentError = ref('')
-watch(
-  () => route.query.account_id,
-  (id) => {
-    detailsId.value = String(id || '')
-  },
-)
-// 账号被删除（另一标签页/管理员）后 Modal 自动关闭，但 URL 中的
-// account_id 残留：刷新/分享该链接会发起一次注定为空的最近调用请求。
-// 列表非空才判定「已删除」——首帧列表未加载完时不能误清深链参数。
-watch(detailAccount, (acc) => {
-  if (!acc && props.accounts.length > 0 && route.query.account_id) {
-    const query = { ...route.query }
-    delete query.account_id
-    void router.replace({ query })
-  }
-})
+const recentLoading = ref(false)
 watch(
   // 清空请求历史的回执可能在切换到账号详情后才到达。
   [() => detailAccount.value?.id, () => systemStore.historyGeneration],
   async ([id], _, onCleanup) => {
     recentRequests.value = []
     recentError.value = ''
+    recentLoading.value = !!id
     if (!id) return
     const controller = new AbortController()
     const { signal } = controller
@@ -104,14 +119,19 @@ watch(
       if (!signal.aborted) recentRequests.value = response.items
     } catch {
       if (!signal.aborted) recentError.value = '最近调用加载失败，可前往请求记录查询。'
+    } finally {
+      if (!signal.aborted) recentLoading.value = false
     }
   },
   { immediate: true },
 )
-function editDetails() {
-  if (!detailAccount.value) return
-  emit('editName', detailAccount.value)
+async function editDetails() {
+  const account = detailAccount.value
+  if (!account) return
   closeDetails()
+  // 先恢复目录焦点，避免编辑弹窗记住即将被卸载的「编辑资料」按钮。
+  await nextTick()
+  emit('editName', account)
 }
 
 const statusCounts = computed(() => countAccountHealth(props.accounts))
@@ -419,6 +439,20 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       </div>
     </div>
 
+    <div
+      v-if="detailsId && !detailAccount"
+      role="status"
+      class="flex items-center gap-2 px-4 py-2 text-xs text-slate-600 sm:px-6"
+    >
+      等待刷新账号列表以核对链接中的账号。
+      <Button
+        size="xs"
+        variant="ghost"
+        @click="closeDetails(); searchField?.focus()"
+      >
+        取消查看
+      </Button>
+    </div>
     <!-- Tree Body -->
     <div
       v-if="batchMode"
@@ -470,7 +504,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           :selectable="batchMode"
           :selected="selectedIds.has(acc.id)"
           @select="toggleSelected(acc.id)"
-          @details="detailsId = acc.id"
+          @details="openDetails(acc.id)"
           @edit-group="groupEditor = acc"
           @activate="accountsStore.activateAccount(acc.id)"
           @delete="handleDeleteAccount(acc)"
@@ -624,6 +658,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       :model-value="!!detailAccount"
       title="账号详情"
       :subtitle="detailAccount?.id"
+      :fallback-focus="searchField"
       max-width="4xl"
       @update:model-value="closeDetails"
     >
@@ -755,7 +790,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
             v-if="!recentRequests.length && !recentError"
             class="py-6 text-center text-sm text-slate-400"
           >
-            暂无保留期内的请求
+            {{ recentLoading ? '正在加载最近调用…' : '暂无保留期内的请求' }}
           </p>
         </div>
       </div>

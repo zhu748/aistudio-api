@@ -6,6 +6,7 @@ import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { getToken, setToken } from '../src/api/client.ts'
+import { useAccountsStore } from '../src/stores/accounts.ts'
 
 plugin({ name: 'account-refresh-tests', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'account-refresh' }, async ({ path }) => {
@@ -37,16 +38,18 @@ const renderer = createRenderer<object, object>({
 const account = (id: string) => ({ id, name: id, email: null, created_at: '', auth_user: '0', enabled: true })
 const rotation = { enabled: true, mode: '', accounts: {} }
 
-async function mount(view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' }) {
+async function mount(view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' }, url = '/accounts') {
   let vm!: ReturnType<typeof view.setup>
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/accounts', component: {} }] })
-  await router.push('/accounts')
+  await router.push(url)
+  const pinia = createPinia()
+  if (view === Table) useAccountsStore(pinia).accounts = (props as { accounts: ReturnType<typeof account>[] }).accounts
   const app = renderer.createApp(defineComponent({
     setup() {
       vm = view.setup(reactive(props), { expose() {}, emit() {} })
       return () => null
     },
-  })).use(createPinia()).use(router)
+  })).use(pinia).use(router)
   app.mount({})
   return { vm, router, stop: () => app.unmount() }
 }
@@ -216,6 +219,130 @@ function poolFixture() {
   }
   return { calls, directory, pool, hold, fail, preset, data, requests }
 }
+
+test('moving a row out of the selected group keeps its live detail and does not refetch recent calls', async () => {
+  const { calls, data } = poolFixture()
+  data['/api/requests'] = { items: [{ request_id: 'kept' }] }
+  const props = reactive({ accounts: [account('A'), account('B')], activeId: 'A' })
+  const { vm, router, stop } = await mount(Table, props)
+  try {
+    vm.detailsId.value = 'A'
+    await Bun.sleep(0)
+    const moved = { ...account('A'), group: 'Moved' }
+    vm.accountsStore.accounts = [moved, account('B')]
+    props.accounts = [account('B')]
+    await nextTick()
+    expect(vm.detailAccount.value).toMatchObject(moved)
+    expect(vm.recentRequests.value).toEqual([{ request_id: 'kept' }])
+    vm.closeDetails()
+    await nextTick()
+    props.accounts = [moved, account('B')]
+    await nextTick()
+    expect(vm.detailAccount.value).toBeNull()
+    expect(calls).toEqual(['/api/requests'])
+    expect(router.currentRoute.value.fullPath).toBe('/accounts')
+  } finally { stop() }
+})
+
+test.each([true, false])('removing the last account retires the detail even if the ID reappears (link=%p)', async linked => {
+  const { calls, hold } = poolFixture()
+  const recent = hold('/api/requests')
+  const props = reactive({ accounts: [account('A')], activeId: 'A' })
+  const { vm, router, stop } = await mount(Table, props, linked ? '/accounts?account_id=A&x=1#keep' : '/accounts?x=1#keep')
+  try {
+    if (!linked) vm.detailsId.value = 'A'
+    await nextTick()
+    vm.accountsStore.accounts = props.accounts = []
+    await Bun.sleep(0)
+    expect(recent.signal?.aborted).toBe(true)
+    expect(router.currentRoute.value.fullPath).toBe('/accounts?x=1#keep')
+    vm.accountsStore.accounts = props.accounts = [account('A')]
+    recent.resolve(Response.json({ items: [{ request_id: 'late' }] }))
+    await Bun.sleep(0)
+    expect(vm.detailAccount.value).toBeNull()
+    expect(vm.recentRequests.value).toEqual([])
+    expect(calls).toEqual(['/api/requests'])
+  } finally { stop() }
+})
+
+test.each([true, false])('a missing deep link waits for a successful list, not a failed read (empty=%p)', async empty => {
+  const rows = empty ? [] : [account('B')]
+  const { calls, data, fail } = poolFixture()
+  const url = '/accounts?x=1&account_id=A&x=2#keep'
+  const props = reactive({ accounts: [] as ReturnType<typeof account>[], activeId: '' })
+  const { vm, router, stop } = await mount(Table, props, url)
+  try {
+    fail.add('/api/accounts')
+    expect(await vm.accountsStore.fetchAll()).toBe(false)
+    expect(router.currentRoute.value.fullPath).toBe(url)
+    fail.clear()
+    fail.add('/rotation')
+    data['/api/accounts'] = rows
+    expect(await vm.accountsStore.fetchAll()).toBe(false)
+    props.accounts = rows
+    await Bun.sleep(0)
+    expect(router.currentRoute.value.fullPath).toBe('/accounts?x=1&x=2#keep')
+    expect(vm.toast.toasts.at(-1)?.type).toBe('warning')
+    expect(calls).not.toContain('/api/requests')
+  } finally { stop() }
+})
+
+test('a late error from the previous detail cannot end the current loading indicator', async () => {
+  const { hold } = poolFixture()
+  const { vm, stop } = await mount(Table)
+  try {
+    const first = hold('/api/requests')
+    vm.detailsId.value = 'A'
+    await nextTick()
+    const second = hold('/api/requests')
+    vm.detailsId.value = 'B'
+    await nextTick()
+    first.resolve(Response.json({}, { status: 503 }))
+    await Bun.sleep(0)
+    expect(vm.recentLoading.value).toBe(true)
+    expect(vm.recentError.value).toBe('')
+    second.resolve(Response.json({ items: [] }))
+    await Bun.sleep(0)
+    expect(vm.recentLoading.value).toBe(false)
+    expect(vm.recentError.value).toBe('')
+  } finally { stop() }
+})
+
+test('deep links use the last account_id, preserve the fragment, and work outside the active group', async () => {
+  const { calls, data } = poolFixture()
+  data['/api/requests'] = { items: [] }
+  const { vm, router, stop } = await mount(Table, { accounts: [account('B')], activeId: 'B' })
+  try {
+    vm.accountsStore.accounts = [account('A'), account('B')]
+    await router.push('/accounts?account_id=B&account_id=A&x=3#keep')
+    expect(vm.detailAccount.value?.id).toBe('A')
+    await router.push('/accounts?account_id=A&account_id')
+    expect(vm.detailAccount.value).toBeNull()
+    await router.push('/accounts?account_id=B&x=3#keep')
+    vm.closeDetails()
+    await Bun.sleep(0)
+    expect(router.currentRoute.value.fullPath).toBe('/accounts?x=3#keep')
+    expect(calls).toEqual(['/api/requests', '/api/requests'])
+  } finally { stop() }
+})
+
+test('choosing a row supersedes a pending missing link; the delayed URL cleanup cannot close the new detail', async () => {
+  const { calls, data } = poolFixture()
+  data['/api/requests'] = { items: [] }
+  const { vm, router, stop } = await mount(Table, undefined, '/accounts?account_id=missing&x=3#keep')
+  try {
+    const gate = Promise.withResolvers<void>()
+    router.beforeEach(() => gate.promise)
+    vm.openDetails('A')
+    await nextTick()
+    expect(vm.detailAccount.value?.id).toBe('A')
+    gate.resolve()
+    await Bun.sleep(0)
+    expect(vm.detailAccount.value?.id).toBe('A')
+    expect(router.currentRoute.value.fullPath).toBe('/accounts?x=3#keep')
+    expect(calls).toEqual(['/api/requests'])
+  } finally { stop() }
+})
 
 test('account page refresh includes both directories, waits for them, and reports partial failure without clearing data', async () => {
   const { calls, directory, pool, hold, fail, preset } = poolFixture()

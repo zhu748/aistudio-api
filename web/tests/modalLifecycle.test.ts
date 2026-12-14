@@ -254,3 +254,17 @@ test('closing a dialog restores the same action if a layout change replaced its 
   await nextTick()
   expect(document.activeElement).toBe(inner.first)
 })
+
+test('a removed opener uses the fallback, but an available opener still takes priority', async () => {
+  const { outer, inner, opener, document, key } = mountModals()
+  Object.assign(outer.props, { fallbackFocus: markRaw(inner.first) })
+  for (const available of [true, false]) {
+    opener.focus()
+    outer.props.modelValue = true
+    await nextTick(); await nextTick()
+    opener.isConnected = available
+    key('Escape')
+    await nextTick()
+    expect(document.activeElement).toBe(available ? opener : inner.first)
+  }
+})

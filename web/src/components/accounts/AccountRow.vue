@@ -186,7 +186,9 @@ async function handleDetectTier() {
         <div class="min-w-0 flex-1">
           <div class="flex min-w-0 flex-wrap items-center gap-1.5">
             <button
+              :id="`account-detail-${account.id}`"
               type="button"
+              aria-haspopup="dialog"
               class="max-w-full min-w-0 cursor-pointer truncate rounded-sm text-left text-sm font-semibold text-slate-900 hover:text-brand-700 lg:max-w-72"
               :title="`${account.email || account.name || 'Google Account'} · 查看账号详情与最近调用`"
               @click="emit('details')"
