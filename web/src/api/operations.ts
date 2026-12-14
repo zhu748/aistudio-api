@@ -179,6 +179,7 @@ export interface LogPage extends Page<LogEntry> {
   source?: 'archive' | 'memory'
   dropped?: number
   partial?: boolean
+  sampled_running?: boolean
 }
 
 export interface ProxyAccount {

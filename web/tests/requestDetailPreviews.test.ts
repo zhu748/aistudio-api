@@ -73,8 +73,8 @@ afterEach(async () => {
 })
 
 const finished = { result: 'success', status_code: 200, delivery_state: '' }
-function fixture(record = finished, stageHistory = false, pinia = createPinia(), requestId = 'A +/汉字') {
-  const props = reactive({ requestId, tab: 'payload' })
+function fixture(record = finished, stageHistory = false, pinia = createPinia(), requestId = 'A +/汉字', tab = 'payload') {
+  const props = reactive({ requestId, tab })
   const calls: {
     url: URL; signal?: AbortSignal
     reply: (note?: string, status?: number) => void
@@ -778,4 +778,37 @@ test.each([client, upstream])('%s: a failed download neither replaces a preview 
   ui.calls[5].respond(attachment(filename))
   await flush()
   expect(save.mock.calls.map(call => call[1])).toEqual([filename])
+})
+
+test.each(['direct', 'refresh'])('%s logs and detail stay parallel and reconcile an early empty running page only once', async entry => {
+  const logs = spyOn(operationsApi, 'logs').mockResolvedValue({
+    page: 1, page_size: 100, items: [], total: 0, sampled_running: true,
+  })
+  const ui = fixture(finished, true, createPinia(), 'req_A', 'logs')
+  expect(logs).toHaveBeenCalledTimes(1)
+  expect(ui.history).toHaveLength(1)
+  if (entry === 'refresh') {
+    ui.history[0].reply(ui.response(running))
+    await flush()
+    expect(ui.root.label).toContain('执行中')
+    await ui.click('刷新')
+    expect(logs).toHaveBeenCalledTimes(2)
+  }
+  await flush()
+  logs.mockRejectedValueOnce(new Error('核对失败'))
+  ui.history.at(-1)!.reply(ui.response({ ...finished, delivery_state: 'awaiting_delivery', status_code: 0 }))
+  await flush()
+  expect(ui.root.label).toContain('等待交付')
+  expect(ui.root.label).toContain('核对失败')
+  expect(ui.root.label).not.toContain('暂无关联日志')
+  expect(logs).toHaveBeenCalledTimes(ui.history.length + 1)
+  expect(ui.calls).toHaveLength(0)
+  expect(logs.mock.calls.at(-1)![0].get('with_running')).toBe('true')
+  logs.mockResolvedValue({ page: 1, page_size: 100, items: [], total: 0 })
+  await ui.click('刷新')
+  ui.history.at(-1)!.reply(ui.response())
+  await flush()
+  expect(ui.root.label).not.toContain('核对失败')
+  expect(ui.root.label).toContain('暂无关联日志')
+  expect(logs).toHaveBeenCalledTimes(ui.history.length + 1)
 })

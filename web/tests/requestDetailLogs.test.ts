@@ -1,32 +1,36 @@
 import { expect, test } from 'bun:test'
 import { effectScope, nextTick, ref } from 'vue'
-import type { Page } from '../src/api/operations.ts'
-import type { LogEntry } from '../src/types'
+import type { LogPage } from '../src/api/operations.ts'
+import { getToken, setToken } from '../src/api/client.ts'
 import { useRequestDetailLogs } from '../src/components/useRequestDetailLogs.ts'
 
 const A = ' request A+%/中文 '
 function fixture() {
   const id = ref(A)
   const active = ref(true)
+  const finished = ref(false)
   const scope = effectScope()
-  const calls: { params: URLSearchParams; signal: AbortSignal; ok: (total?: number) => void; fail: () => void }[] = []
+  const calls: { params: URLSearchParams; signal: AbortSignal; ok: (total?: number, running?: boolean) => void; fail: () => void }[] = []
   const logs = scope.run(() => useRequestDetailLogs(() => id.value, () => active.value, (params, signal) =>
-    new Promise<Page<LogEntry>>((resolve, reject) => {
+    new Promise<LogPage>((resolve, reject) => {
       const page = Number(params.get('page'))
       calls.push({
         params, signal, fail: () => reject(new Error('temporary error')),
-        ok(total = 251) {
+        ok(total = 251, running = false) {
           const start = (page - 1) * 100
           const items = Array.from({ length: Math.max(0, Math.min(100, total - start)) }, (_, i) =>
             ({ ts: '', ts_ms: start + i + 1, level: 'INFO', name: 'fixture', message: params.get('request_id')! }))
-          resolve({ page, items, total, page_size: 100 })
+          resolve({ page, items, total, page_size: 100, ...(running && { sampled_running: true }) })
         },
       })
-    }),
+    }), () => finished.value,
   ))!
   function take(page: number) {
     const call = calls.shift()
-    expect(Object.fromEntries(call!.params)).toEqual({
+    expect(call).toBeDefined()
+    const filters = new URLSearchParams(call!.params)
+    filters.delete('with_running') // Detail integration tests the sampling flag independently.
+    expect(Object.fromEntries(filters)).toEqual({
       request_id: id.value, category: 'model', level: 'DEBUG', order: 'asc', page: String(page), page_size: '100',
     })
     return call!
@@ -36,7 +40,7 @@ function fixture() {
     take(page).ok()
     await read
   }
-  return { id, active, logs, scope, calls, take, show }
+  return { id, active, finished, logs, scope, calls, take, show }
 }
 
 test.each([[1, 1, 2], [2, 1, 3], [3, -1, 2], [2, -1, 1]] as const)(
@@ -202,5 +206,101 @@ test('an empty detail page keeps its log source, but switching records clears it
     id.value = 'B'
     expect(logs.displayed.value.source).toBeUndefined()
     expect(logs.displayed.value.dropped).toBeUndefined()
+  } finally { scope.stop() }
+})
+
+test.each(['before', 'after'])('page sampled while running arrives %s completion: recheck that page once, including a rotated archive', async order => {
+  const { logs, finished, scope, calls, take, show } = fixture()
+  try {
+    await show(3)
+    const refresh = logs.load()
+    const sampled = take(3)
+    if (order === 'after') finished.value = true
+    sampled.ok(252, true)
+    await nextTick()
+    if (order === 'before') {
+      expect(logs.displayed.value.total).toBe(252)
+      expect(calls).toHaveLength(0)
+      finished.value = true
+    }
+    await nextTick()
+    expect(logs.loading.value).toBe(true)
+    expect(logs.displayed.value.items.at(-1)?.ts_ms).toBe(252)
+    const recheck = take(3)
+    expect(recheck.params.toString()).toBe(sampled.params.toString())
+    // The recheck itself lost its last page to rotation.
+    // Keep the visible page until the corrected one succeeds.
+    recheck.ok(126)
+    await nextTick()
+    expect(logs.displayed.value.total).toBe(252)
+    take(2).ok(126)
+    await refresh
+    await nextTick()
+    expect([logs.displayed.value.page, logs.displayed.value.total, logs.loading.value, calls.length])
+      .toEqual([2, 126, false, 0])
+  } finally { scope.stop() }
+})
+
+test.each(['failure', 'still running'])('a recheck with %s preserves rows and never retries itself', async outcome => {
+  const { logs, finished, scope, calls, take, show } = fixture()
+  try {
+    const first = logs.load()
+    take(1).ok(2, true)
+    await first
+    finished.value = true
+    await nextTick()
+    if (outcome === 'failure') take(1).fail()
+    else take(1).ok(1, true)
+    await nextTick()
+    expect(logs.error.value).toContain(outcome === 'failure' ? 'temporary error' : '刷新')
+    expect(logs.displayed.value.total).toBe(2)
+    expect(logs.loading.value).toBe(false)
+    expect(calls).toHaveLength(0)
+    await show(1)
+    expect(logs.error.value).toBe('')
+  } finally { scope.stop() }
+})
+
+test.each(['leave', 'switch', 'failed turn', 'token', 'newer page'])('a sampled page is invalidated on %s before the detail finishes', async change => {
+  const { logs, id, active, finished, scope, calls, take } = fixture()
+  try {
+    const first = logs.load()
+    take(1).ok(200, true)
+    await first
+    if (change === 'leave') { active.value = false; active.value = true }
+    if (change === 'switch') { id.value = 'B'; id.value = A }
+    if (change === 'token') setToken(getToken())
+    if (change === 'failed turn' || change === 'newer page') {
+      const turn = logs.turn(1)
+      if (change === 'failed turn') take(2).fail()
+      else take(2).ok()
+      await turn
+    }
+    finished.value = true
+    await nextTick()
+    expect(calls).toHaveLength(0)
+  } finally { scope.stop() }
+})
+
+test.each(['initial', 'recheck'])('session replacement fences a late %s log page, even for the same token', async phase => {
+  const { logs, finished, scope, calls, take } = fixture()
+  try {
+    const first = logs.load()
+    if (phase === 'recheck') {
+      take(1).ok(2, true)
+      await first
+      finished.value = true
+      await nextTick()
+    }
+    const late = take(1)
+    const previous = logs.displayed.value
+    setToken(getToken())
+    late.ok(3, phase === 'initial')
+    await first
+    await nextTick()
+    expect(logs.displayed.value).toBe(previous)
+    expect(logs.error.value).toBe('')
+    await logs.load()
+    expect(calls).toHaveLength(0)
   } finally { scope.stop() }
 })

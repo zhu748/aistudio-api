@@ -577,6 +577,15 @@ func firstByteJSON(v *float64) string {
 	return fmt.Sprintf("%g", *v)
 }
 
+// IsActive tests only the in-memory running set. A miss does not imply
+// a finished record exists (it may be unknown or no longer retained).
+func (s *Store) IsActive(requestID string) bool {
+	s.mu.RLock()
+	_, active := s.active[requestID]
+	s.mu.RUnlock()
+	return active
+}
+
 // Active returns running requests.
 func (s *Store) Active() []Record {
 	s.mu.RLock()

@@ -232,3 +232,53 @@ func TestLogArchivePartialReadFollowsAvailableFiles(t *testing.T) {
 	}
 	check("read-test", 2, 1, false)
 }
+
+func TestRelatedLogsSampleOnlyTheRequestedActiveRun(t *testing.T) {
+	s, _ := newTestServer(t, "log-fixture")
+	h := s.Handler()
+	logging.Clear()
+	t.Cleanup(logging.Clear)
+	const path = "/api/logs/history?with_running=true&request_id=req_run"
+	const marker = "sampled_running"
+	rec := history.Record{RequestID: "req_run", StartedAt: float64(time.Now().Unix()), Result: "running"}
+	s.History.Begin(rec)
+	s.History.Begin(history.Record{RequestID: "req_other", Result: "running"})
+	if w := historyV2Request(h, path, ""); w.Code != 401 || bytes.Contains(w.Body.Bytes(), []byte(marker)) {
+		t.Fatalf("unexpected unauthenticated response: %d %s", w.Code, w.Body)
+	}
+	check := func(query, source string, total float64, running bool) {
+		t.Helper()
+		w := historyV2Request(h, path+query, "log-fixture")
+		var page map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
+			page["source"] != source || page["total"] != total || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected log response: %d %v %s", w.Code, w.Header(), w.Body)
+		}
+		value, present := page[marker]
+		if running != present || (present && value != true) {
+			t.Fatalf("running=%t: %s", running, w.Body)
+		}
+	}
+	if w := historyV2Request(h, path+"&with_running=bad", "log-fixture"); w.Code != 400 || bytes.Contains(w.Body.Bytes(), []byte(marker)) {
+		t.Fatalf("unexpected invalid query response: %d %s", w.Code, w.Body)
+	}
+	check("", "memory", 0, true)
+	check("&request_id=unknown", "memory", 0, false)
+	if err := logging.StartArchive(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logging.StopArchive)
+	logging.WithContext("INFO", "requests", "req_other", "", "", "other")
+	check("&items_only=true", "archive", 0, true)
+	logging.WithContext("INFO", "requests", rec.RequestID, "", "", "progress")
+	check("&items_only=true", "archive", 1, true)
+	logging.WithMeta("INFO", "requests", rec.RequestID, "", "", "finished", nil, "done")
+	rec.Result = "success"
+	s.History.Finish(rec)
+	check("&items_only=true", "archive", 2, false)
+	for _, uri := range []string{"/api/logs/history?with_running=true", "/api/logs/history?request_id=req_other", "/api/logs?request_id=req_other"} {
+		if w := historyV2Request(h, uri, "log-fixture"); w.Code != 200 || bytes.Contains(w.Body.Bytes(), []byte(marker)) {
+			t.Fatalf("unexpected active state at %s: %d %s", uri, w.Code, w.Body)
+		}
+	}
+}

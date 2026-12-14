@@ -58,7 +58,12 @@ const tab = defineModel<string>('tab', {
 const tabRequestId = computed(() => requireFreshRecord.value && !record.value ? '' : props.requestId)
 const {
   displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
-} = useRequestDetailLogs(() => tabRequestId.value, () => tab.value === 'logs', operationsApi.logs)
+} = useRequestDetailLogs(
+  () => tabRequestId.value,
+  () => tab.value === 'logs',
+  operationsApi.logs,
+  () => !!record.value?.result && record.value.request_id === tabRequestId.value && record.value.result !== 'running',
+)
 const logRegion = ref<HTMLElement>()
 watch(() => logPage.value.page, () => {
   if (logRegion.value) logRegion.value.scrollTop = 0
@@ -807,7 +812,7 @@ function value(number: unknown) {
             compact
           />
           <p
-            v-if="!logPage.items.length"
+            v-if="!logPage.items.length && !logsError"
             class="text-slate-400 py-8 text-center"
           >
             {{ logsLoading ? '加载中…' : logPage.partial ? '可读的归档中没有关联日志。' : '暂无关联日志。' }}

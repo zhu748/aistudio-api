@@ -96,6 +96,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		pageSize := query.intRange("page_size", 100, 1, 500)
 		search := query.text("search", 256)
 		itemsOnly := query.boolean("items_only")
+		withRunning := query.boolean("with_running")
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
@@ -103,13 +104,17 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(category) == "" {
 			category = "model"
 		}
+		reqID := query.text("request_id", 0)
+		// Sample before pinning the log page: the request may finish during
+		// the scan. Do not read SQLite or hold a history lock while scanning.
+		sampledRunning := withRunning && reqID != "" && s.History != nil && s.History.IsActive(reqID)
 		result, err := logging.QueryArchivePage(
 			r.Context(),
 			level,
 			search,
 			query.text("order", 0),
 			category,
-			query.text("request_id", 0),
+			reqID,
 			query.text("model", 0),
 			query.text("account_id", 0),
 			page, pageSize,
@@ -138,6 +143,12 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"total_truncated": false,
 			"source":          result.Source,
 			"dropped":         result.Dropped,
+		}
+		if withRunning {
+			w.Header().Set("Cache-Control", "no-store")
+			if sampledRunning {
+				resp["sampled_running"] = true
+			}
 		}
 		if result.Partial {
 			resp["partial"] = true
