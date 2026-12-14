@@ -1,18 +1,21 @@
 import { afterEach, expect, test, spyOn } from 'bun:test'
 import { plugin } from 'bun'
+import { createPinia, disposePinia } from 'pinia'
+import { useToastStore } from '../src/stores/toast.ts'
 import { createRenderer, effectScope, h, markRaw, nextTick, reactive, toRaw } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 
 plugin({ name: 'modal-fixture', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'modal-fixture' }, async ({ path }) => {
-    const filename = `${import.meta.dir}/../src/components/ui/Modal.vue`
+    const filename = `${import.meta.dir}/../src/components/ui/${path === 'Toasts' ? 'ToastContainer' : 'Modal'}.vue`
     const { descriptor } = parse(await Bun.file(filename).text(), { filename })
-    return { contents: compileScript(descriptor, { id: 'modal-fixture', inlineTemplate: path === 'Render' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'modal-fixture', inlineTemplate: path !== 'Modal' }).content, loader: 'ts' }
   })
 } })
 const { default: Modal } = await import('modal-fixture:Modal')
 const { default: RenderedModal } = await import('modal-fixture:Render')
+const { default: ToastContainer } = await import('modal-fixture:Toasts')
 const renderer = createRenderer<object, object>({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
   insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
@@ -215,14 +218,20 @@ test('only the originating view can lose its pending confirmation on disposal', 
   expect(await pending).toBe(false)
 })
 
-test('a nested confirmation stacks above its opener even if it mounted first', async () => {
+function renderLayers() {
   class Host {
     props: Record<string, unknown> = {}
     parent: Host | null = null
     children: Host[] = []
     classList = { add() {}, remove() {} }
     style = { overflow: '' }
+    text = ''
     focus() { doc.activeElement = this }
+    get ownerDocument() { return doc }
+    get isConnected(): boolean { return this === doc.body || !!this.parent?.isConnected }
+    contains(element: Host | null): boolean { return element === this || this.children.some(c => c.contains(element)) }
+    closest(): Host | null { return this.props.role === 'dialog' ? this : this.parent?.closest() ?? null }
+    all(): Host[] { return [this, ...this.children.flatMap(child => child.all())] }
   }
   const doc = { body: new Host(), activeElement: null as Host | null }
   Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
@@ -237,7 +246,7 @@ test('a nested confirmation stacks above its opener even if it mounted first', a
     node.parent = null
   }
   const rendered = createRenderer<Host, Host>({
-    createElement: () => new Host(), createText: () => new Host(), createComment: () => new Host(),
+    createElement: () => markRaw(new Host()), createText: () => new Host(), createComment: () => new Host(),
     querySelector: () => doc.body,
     insert(child, parent, anchor = null) {
       remove(child)
@@ -249,7 +258,7 @@ test('a nested confirmation stacks above its opener even if it mounted first', a
     patchProp(el, key, _, value) { el.props[key] = value },
     parentNode: node => node.parent,
     nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
-    setText() {}, setElementText() {},
+    setText() {}, setElementText(el, text) { el.text = text },
   })
   const open = reactive({ confirmation: false, session: false })
   const app = rendered.createApp({
@@ -257,11 +266,23 @@ test('a nested confirmation stacks above its opener even if it mounted first', a
     render: () => [
       h(RenderedModal, { title: 'Confirm', modelValue: open.confirmation }),
       h(RenderedModal, { title: 'Session', modelValue: open.session }),
+      h(ToastContainer),
     ],
   })
-  app.mount(new Host())
-  cleanup = () => app.unmount()
+  const pinia = createPinia()
+  app.use(pinia)
+  const root = new Host()
+  root.parent = doc.body
+  doc.body.children.push(root)
+  app.mount(root)
+  cleanup = () => { app.unmount(); disposePinia(pinia) }
+  const notices = () => doc.body.all().filter(el => el.props['aria-live'] === 'polite')
+  const buttons = () => doc.body.all().filter(el => el.props['aria-label'] === '关闭通知')
+  return { doc, open, notices, buttons, toast: useToastStore(pinia) }
+}
 
+test('a nested confirmation stacks above its opener even if it mounted first', async () => {
+  const { open, doc } = renderLayers()
   open.session = true
   await nextTick()
   open.confirmation = true
@@ -274,6 +295,68 @@ test('a nested confirmation stacks above its opener even if it mounted first', a
   await nextTick()
   expect(toRaw(doc.activeElement)?.parent === confirmation).toBe(true)
   expect(layer(confirmation!)).toBeGreaterThan(layer(session!))
+})
+
+test('one notification region follows nested dialogs without importing earlier feedback', async () => {
+  const { open, doc, toast, notices, buttons } = renderLayers()
+  const region = notices()[0]!
+  expect(region.props['aria-relevant']).toBe('additions')
+  toast.success('login', 0)
+  await nextTick()
+  expect(region.closest()).toBeNull()
+  expect(buttons()).toHaveLength(1)
+  for (const panel of ['session', 'confirmation'] as const) {
+    open[panel] = true
+    await nextTick(); await nextTick()
+    expect(notices()).toHaveLength(1)
+    expect(notices()[0] === region).toBe(true)
+    expect(toRaw(doc.activeElement)?.contains(region)).toBe(true)
+    expect(buttons()).toHaveLength(0)
+    toast.error(panel, 0)
+    await nextTick()
+    expect(buttons()).toHaveLength(1)
+    expect(toRaw(doc.activeElement)?.contains(region)).toBe(true)
+  }
+  open.confirmation = false
+  await nextTick()
+  expect(toRaw(doc.activeElement)?.contains(region)).toBe(true)
+  expect(buttons()).toHaveLength(2)
+  open.session = false
+  await nextTick()
+  expect(region.closest()).toBeNull()
+  expect(buttons()).toHaveLength(3)
+  open.session = true
+  await nextTick()
+  expect(buttons()).toHaveLength(0) // reopening the same component is a new layer
+})
+
+test('newest notices first, described close buttons, and no focus loss on dismissal or expiry', async () => {
+  const { doc, toast, notices, buttons } = renderLayers()
+  toast.error('long-lived error', 0)
+  toast.info('dismiss me', 0)
+  await nextTick()
+  const region = notices()[0]!
+  const descriptions = buttons().map(b => region.all().find(el => el.props.id === b.props['aria-describedby'])?.text)
+  expect(descriptions).toEqual(['dismiss me', 'long-lived error'])
+  const previous = doc.body
+  const enterRegion = () => {
+    previous.focus()
+    const enter = region.props.onFocusin as (e: object) => void
+    enter({ type: 'focusin', currentTarget: region, relatedTarget: previous })
+    buttons()[0]!.focus()
+  }
+  enterRegion()
+  const dismiss = buttons()[0]!.props.onClick as () => void
+  dismiss()
+  await nextTick()
+  expect(doc.activeElement === previous).toBe(true)
+  expect(buttons()).toHaveLength(1)
+  expect(toast.toasts.map(t => t.message)).toEqual(['long-lived error'])
+  enterRegion()
+  toast.remove(toast.toasts[0]!.id)
+  await nextTick()
+  expect(doc.activeElement === previous).toBe(true)
+  expect(buttons()).toHaveLength(0)
 })
 
 test('closing a dialog restores the same action if a layout change replaced its element', async () => {

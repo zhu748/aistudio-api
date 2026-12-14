@@ -1,21 +1,32 @@
 import { defineStore } from 'pinia'
-import { onScopeDispose, ref } from 'vue'
+import { computed, onScopeDispose, ref } from 'vue'
+import { topModal } from '@/composables/modalScroll.ts'
 
 export interface ToastItem {
   id: number
   message: string
   type: 'info' | 'success' | 'warning' | 'error'
   duration?: number
+  layer: number
 }
 
 export const useToastStore = defineStore('toast', () => {
   const toasts = ref<ToastItem[]>([])
+  // Don't bring an unrelated success into a newly opened confirmation.
+  // Feedback produced inside can follow the user back out after it closes.
+  const visible = computed(() => {
+    const layer = topModal()?.layer ?? 0
+    return toasts.value.filter(item => item.layer >= layer).reverse()
+  })
   const timers = new Map<number, ReturnType<typeof setTimeout>>()
   let counter = 0
-  onScopeDispose(() => {
+  onScopeDispose(clear)
+
+  function clear() {
     for (const timer of timers.values()) clearTimeout(timer)
     timers.clear()
-  })
+    toasts.value = []
+  }
 
   function show(message: string, type: ToastItem['type'] = 'info', duration = 3000) {
     const id = ++counter
@@ -23,7 +34,7 @@ export const useToastStore = defineStore('toast', () => {
     if (toasts.value.length >= 5) {
       remove(toasts.value[0]!.id)
     }
-    toasts.value.push({ id, message, type, duration })
+    toasts.value.push({ id, message, type, duration, layer: topModal()?.layer ?? 0 })
 
     if (duration > 0) {
       timers.set(id, setTimeout(() => remove(id), duration))
@@ -57,11 +68,13 @@ export const useToastStore = defineStore('toast', () => {
 
   return {
     toasts,
+    visible,
     show,
     success,
     error,
     warning,
     info,
     remove,
+    clear,
   }
 })

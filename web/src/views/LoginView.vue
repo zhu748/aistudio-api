@@ -5,7 +5,6 @@ import { loginDestination } from '@/router/sessionGuard.ts'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
-import ToastContainer from '@/components/ui/ToastContainer.vue'
 import GatewayMark from '@/components/layout/GatewayMark.vue'
 import { Lock, Eye, EyeOff, ArrowRight, AlertCircle } from 'lucide-vue-next'
 
@@ -59,7 +58,6 @@ async function handleLogin() {
 
 <template>
   <main class="signin-shell grid min-h-dvh place-items-center p-3 sm:p-6 lg:p-10">
-    <ToastContainer />
     <div class="signin-card">
       <section
         class="signin-brand"

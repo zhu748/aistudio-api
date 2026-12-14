@@ -17,7 +17,6 @@ import { getTokenGeneration } from '@/api/client.ts'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
-import ToastContainer from '@/components/ui/ToastContainer.vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
 
@@ -56,7 +55,7 @@ const { refreshing, refresh: handleRefresh } = useRefreshFeedback([() => route.n
 
 async function openSidebar() {
   if (!mobile.value || sidebarOpen.value) return
-  setModalScroll(drawerId, true)
+  setModalScroll(drawerId, true, () => sidebar.value?.noticeHost)
   sidebarOpen.value = true
   await nextTick()
   if (sidebarOpen.value) sidebar.value?.focusDrawer()
@@ -86,9 +85,12 @@ async function handleLogout() {
   if (!accepted || getTokenGeneration() !== owner) return
 
   const ended = auth.endSession()
+  const signedOut = getTokenGeneration()
   tokenModalOpen.value = false
   void router.push('/login')
-  if (await ended) toast.info('已退出登录')
+  const revoked = await ended
+  if (signedOut !== getTokenGeneration()) return
+  if (revoked) toast.info('已退出登录')
   else toast.warning('本机已退出，暂时无法确认服务端会话是否已注销。')
 }
 
@@ -119,8 +121,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="gateway-shell min-h-dvh">
-    <ToastContainer />
-
     <a
       href="#gateway-content"
       :inert="sidebarOpen"

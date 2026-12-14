@@ -20,7 +20,8 @@ const { copied, copy } = useClipboard()
 const panel = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 
-defineExpose({ focusDrawer: () => closeButton.value?.focus() })
+const noticeHost = ref<HTMLElement | null>(null)
+defineExpose({ noticeHost, focusDrawer: () => closeButton.value?.focus() })
 
 const protocolEndpoints = [
   { id: 'gemini', label: 'Gemini', path: '/v1beta', copyPath: '/v1beta' },
@@ -191,6 +192,11 @@ function handleDrawerKeydown(event: KeyboardEvent) {
         </div>
       </div>
     </div>
+
+    <div
+      ref="noticeHost"
+      class="shrink-0"
+    />
 
     <div class="grid gap-2 border-t border-white/10 p-3">
       <button

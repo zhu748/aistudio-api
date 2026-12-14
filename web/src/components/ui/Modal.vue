@@ -23,6 +23,7 @@ const emit = defineEmits<{
   close: []
 }>()
 const titleId = useId()
+const noticeHost = ref<HTMLElement | null>(null)
 const panel = ref<HTMLElement | null>(null)
 let previousFocus: HTMLElement | null = null
 
@@ -92,7 +93,7 @@ watch(
   () => props.modelValue,
   (val) => {
     if (val) {
-      setModalScroll(titleId, true)
+      setModalScroll(titleId, true, () => noticeHost.value)
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       void nextTick(() => {
         if (isTopModal(titleId)) panel.value?.focus()
@@ -181,6 +182,11 @@ const widthClasses: Record<string, string> = {
             <div class="px-4 sm:px-5 py-4 overflow-y-auto overscroll-contain min-h-0">
               <slot />
             </div>
+
+            <div
+              ref="noticeHost"
+              class="shrink-0"
+            />
 
             <!-- Modal Footer -->
             <div

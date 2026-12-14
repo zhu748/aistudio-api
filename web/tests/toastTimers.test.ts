@@ -26,6 +26,11 @@ test('a thousand notifications keep at most five expiry timers and dismissals ca
     expect(store.toasts.map(({ message }) => message)).toEqual(['996', '998', '999'])
     store.info('persistent', 0)
     expect(pending.size).toBe(3)
+    store.clear()
+    expect(store.visible).toEqual([])
+    expect(pending.size).toBe(0)
+    store.info('new session')
+    expect(pending.size).toBe(1)
   } finally {
     store.$dispose()
     globalThis.setTimeout = originalSet
