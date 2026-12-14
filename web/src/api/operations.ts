@@ -216,6 +216,25 @@ export interface ProxyCheck {
   error?: string
 }
 
+function isJsonFile(blob: Blob) {
+  return blob.size >= 2 && /^application\/json(?:;|$)/i.test(blob.type)
+}
+
+async function detailFile(id: string, kind: 'client' | 'upstream', signal?: AbortSignal) {
+  const path = kind === 'client' ? 'payload?download=true' : 'upstream?download=1'
+  const { blob, headers } = await requestBlob(`/api/requests/${encodeURIComponent(id)}/${path}`, {
+    signal, expectedStatus: 200, timeoutMs: 60_000,
+  })
+  // Preview and download share a path. Only the download is an attachment;
+  // success and error snapshots have different names on the gateway.
+  const disposition = headers.get('Content-Disposition') ?? ''
+  const match = /^attachment\s*;\s*filename\s*=\s*(?:"([^"]+)"|([^";\s]+))$/i.exec(disposition)
+  const name = match?.[1] ?? match?.[2]
+  const expected = name === `${id}.${kind}.json` || (kind === 'upstream' && name === `${id}.upstream.ok.json`)
+  if (!expected || !isJsonFile(blob)) throw new Error('下载响应异常，未保存文件')
+  return blob
+}
+
 function exportNumber(value: string | null) {
   if (!value || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
     throw new Error('无法确认导出条数，未下载文件')
@@ -247,12 +266,8 @@ export const operationsApi = {
       `/api/requests/${encodeURIComponent(id)}/payload?preview=true`, { signal },
     )
   },
-  async clientCaptureBlob(id: string) {
-    const { blob } = await requestBlob(
-      `/api/requests/${encodeURIComponent(id)}/payload?download=true`,
-      { timeoutMs: 60_000 },
-    )
-    return blob
+  clientCaptureBlob(id: string, signal?: AbortSignal) {
+    return detailFile(id, 'client', signal)
   },
   upstream(id: string, signal?: AbortSignal) {
     return request<{
@@ -277,12 +292,8 @@ export const operationsApi = {
       }
     }>(`/api/requests/${encodeURIComponent(id)}/upstream`, { signal })
   },
-  async upstreamBlob(id: string) {
-    const { blob } = await requestBlob(
-      `/api/requests/${encodeURIComponent(id)}/upstream?download=1`,
-      { timeoutMs: 60_000 },
-    )
-    return blob
+  upstreamBlob(id: string, signal?: AbortSignal) {
+    return detailFile(id, 'upstream', signal)
   },
   upstreamSnapshotStats(signal?: AbortSignal) {
     return request<{
@@ -316,7 +327,7 @@ export const operationsApi = {
     // Keep the file as a Blob instead of parsing a second copy in memory.
     const count = exportNumber(headers.get('X-AIStudio-Export-Count'))
     const total = exportNumber(headers.get('X-AIStudio-Export-Total'))
-    if (count > total || blob.size < 2 || !/^application\/json(?:;|$)/i.test(blob.type))
+    if (count > total || !isJsonFile(blob))
       throw new Error('导出响应异常，未下载文件')
     return {
       blob, count, total,

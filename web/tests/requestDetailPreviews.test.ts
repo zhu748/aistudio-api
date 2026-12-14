@@ -3,8 +3,12 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { getToken, setToken } from '../src/api/client.ts'
 import { operationsApi } from '../src/api/operations.ts'
+import { useAuthStore } from '../src/stores/auth.ts'
 import { useSystemStore } from '../src/stores/system.ts'
+import { useToastStore } from '../src/stores/toast.ts'
+import * as files from '../src/utils/requests.ts'
 
 plugin({ name: 'request-detail-preview-test', setup(build) {
   // This fixture installs its own document and clock. Keep the real scheduler,
@@ -68,9 +72,13 @@ afterEach(async () => {
 })
 
 const finished = { result: 'success', status_code: 200, delivery_state: '' }
-function fixture(record = finished, stageHistory = false) {
-  const props = reactive({ requestId: 'A +/汉字', tab: 'payload' })
-  const calls: { url: URL; signal?: AbortSignal; reply: (note?: string, status?: number) => void }[] = []
+function fixture(record = finished, stageHistory = false, pinia = createPinia(), requestId = 'A +/汉字') {
+  const props = reactive({ requestId, tab: 'payload' })
+  const calls: {
+    url: URL; signal?: AbortSignal
+    reply: (note?: string, status?: number) => void
+    respond: (response: Response) => void
+  }[] = []
   const history: { method: string; signal?: AbortSignal; reply: (response: Response) => void }[] = []
   const response = (fields = record) => Response.json({
     request_id: props.requestId, ...fields, started_at: 0, usage: {}, attempts: [], events: [],
@@ -89,7 +97,7 @@ function fixture(record = finished, stageHistory = false) {
     // Not all intermediaries honor moving away. Resolve manually after observing abort
     // so the fixture checks both cancellation and stale UI updates with real request().
     return new Promise(resolve => calls.push({
-      url, signal: request?.signal ?? undefined,
+      url, signal: request?.signal ?? undefined, respond: resolve,
       reply: (note = 'already resolved', status = 200) => resolve(Response.json({ note, detail: note }, { status })),
     }))
   })
@@ -97,27 +105,30 @@ function fixture(record = finished, stageHistory = false) {
   const app = renderer.createApp({ setup: () => () => h(Detail, {
     ...props, 'onUpdate:tab': (value: string) => { props.tab = value },
   }) })
-  const pinia = createPinia()
   app.use(pinia)
   app.component('RouterLink', { render: () => null })
   app.mount(root)
   let mounted = true
   const unmount = () => { if (mounted) app.unmount(); mounted = false }
+  const previous = dispose
   dispose = async () => {
     unmount()
+    if (previous) await previous()
     for (const call of calls) call.reply()
     for (const call of history) call.reply(Response.json({ detail: 'disposed' }, { status: 503 }))
     await flush()
   }
 
+  const button = (label: string) => root.descendants.find(node =>
+    ['button', 'test-button'].includes(node.tag) && node.label.trim() === label)
   return {
-    calls, props, root, unmount, recordReads: () => recordReads, history, response,
+    button, calls, props, root, unmount, recordReads: () => recordReads, history, response,
     clear: () => useSystemStore(pinia).clearRequestHistory(),
     async click(label: string) {
-      const button = root.descendants.find(node => ['button', 'test-button'].includes(node.tag) && node.label.trim() === label)
-      if (typeof button?.props.onClick !== 'function') throw new Error(`Missing control: ${label}`)
+      const target = button(label)
+      if (typeof target?.props.onClick !== 'function') throw new Error(`Missing control: ${label}`)
       // Refresh itself is asynchronous and intentionally left waiting on the transport.
-      void button.props.onClick({})
+      void target.props.onClick({})
       await nextTick()
     },
   }
@@ -340,4 +351,130 @@ test('tab clicks update the controlled selection; only a new log page resets its
   ui.props.tab = 'invalid'
   await nextTick()
   expect(ui.root.label).toContain('客户端模型 → 实际模型')
+})
+
+const client = '下载客户端请求'
+const upstream = '下载快照'
+async function previews(pinia: ReturnType<typeof createPinia>, id = 'req_A') {
+  const ui = fixture(finished, false, pinia, id)
+  ui.calls[0].respond(Response.json({ payload: { client_request: { body_bytes: 0, complete: true } } }))
+  ui.calls[1].respond(Response.json({ upstream: { headers: {}, body_bytes: 0 } }))
+  await flush()
+  return ui
+}
+function attachment(name: string) {
+  return Response.json({}, { headers: { 'Content-Disposition': `attachment; filename="${name}"` } })
+}
+
+test('each requested file survives remount once; one completion does not enable its sibling', async () => {
+  const pinia = createPinia()
+  useAuthStore(pinia).state = 'verified'
+  const save = spyOn(files, 'downloadBlob').mockImplementation(() => {})
+  const first = await previews(pinia)
+  await first.click(client)
+  await first.click(upstream)
+  first.unmount()
+  const next = await previews(pinia)
+  const busy = () => [client, upstream].map(label => next.button(label)?.props.loading)
+  expect(busy()).toEqual([true, true])
+  await next.click(client)
+  await next.click(upstream)
+  expect(next.calls).toHaveLength(2)
+  expect(first.calls.slice(2).map(c => [c.url.pathname + c.url.search, c.signal?.aborted])).toEqual([
+    ['/api/requests/req_A/payload?download=true', false],
+    ['/api/requests/req_A/upstream?download=1', false],
+  ])
+  first.calls[3].respond(attachment('req_A.upstream.ok.json'))
+  await flush()
+  expect(busy()).toEqual([true, false])
+  first.calls[2].respond(attachment('req_A.client.json'))
+  await flush()
+  expect(busy()).toEqual([false, false])
+  expect(save.mock.calls.map(call => call[1])).toEqual(['req_A.upstream.json', 'req_A.client.json'])
+})
+
+test('a different detail shows the occupied action without renaming the first file', async () => {
+  const pinia = createPinia()
+  useAuthStore(pinia).state = 'open'
+  const save = spyOn(files, 'downloadBlob').mockImplementation(() => {})
+  const first = await previews(pinia)
+  await first.click(client)
+  first.unmount()
+  const second = await previews(pinia, 'req_B')
+  expect(second.button('其他记录下载中')?.props.disabled).toBe(true)
+  await second.click(upstream)
+  first.calls[2].respond(attachment('req_A.client.json'))
+  second.calls[2].respond(attachment('req_B.upstream.json'))
+  await flush()
+  expect(save.mock.calls.map(call => call[1]).sort()).toEqual(['req_A.client.json', 'req_B.upstream.json'])
+  expect(second.button(client)?.props.disabled).toBe(false)
+})
+
+test.each(['logout', 'token', 'unavailable'])('a session change (%s) aborts both files before new reads', async change => {
+  const pinia = createPinia()
+  const auth = useAuthStore(pinia)
+  auth.state = 'verified'
+  const save = spyOn(files, 'downloadBlob').mockImplementation(() => {})
+  const first = await previews(pinia)
+  await first.click(client)
+  await first.click(upstream)
+  first.unmount()
+  if (change === 'logout') auth.logout()
+  else if (change === 'token') auth.token = 'next-session'
+  else auth.state = 'unavailable'
+  expect(first.calls.slice(2).map(c => c.signal?.aborted)).toEqual([true, true])
+  auth.state = 'verified'
+  const next = await previews(pinia)
+  await next.click(client)
+  await next.click(upstream)
+  first.calls[2].respond(attachment('req_A.client.json'))
+  first.calls[3].reply('stale', 503)
+  await flush()
+  expect(save).not.toHaveBeenCalled()
+  expect(useToastStore(pinia).toasts).toHaveLength(0)
+  for (const label of [client, upstream]) expect(next.button(label)?.props.loading).toBe(true)
+  next.calls[2].respond(attachment('req_A.client.json'))
+  next.calls[3].respond(attachment('req_A.upstream.json'))
+  await flush()
+  expect(save).toHaveBeenCalledTimes(2)
+})
+
+test('a new generation with the same token drops both ready files and late errors', async () => {
+  const pinia = createPinia()
+  useAuthStore(pinia).state = 'verified'
+  const save = spyOn(files, 'downloadBlob').mockImplementation(() => {})
+  const ui = await previews(pinia)
+  await ui.click(client)
+  await ui.click(upstream)
+  // No reactive auth change or abort. Only the generation distinguishes these receipts.
+  setToken(getToken())
+  ui.calls[2].respond(attachment('req_A.client.json'))
+  ui.calls[3].reply('old session', 503)
+  await flush()
+  expect(save).not.toHaveBeenCalled()
+  expect(useToastStore(pinia).toasts).toHaveLength(0)
+  for (const label of [client, upstream]) expect(ui.button(label)?.props.loading).toBe(false)
+})
+
+test.each([client, upstream])('%s: a failed download neither replaces a preview error nor blocks retry', async label => {
+  const pinia = createPinia()
+  useAuthStore(pinia).state = 'verified'
+  const save = spyOn(files, 'downloadBlob').mockImplementation(() => {})
+  const ui = await previews(pinia)
+  await ui.click('刷新')
+  ui.calls[2].reply('client preview failed', 503)
+  ui.calls[3].reply('snapshot preview failed', 503)
+  await flush()
+  await ui.click(label)
+  ui.calls[4].reply('please retry', 429)
+  await flush()
+  expect(useToastStore(pinia).toasts.at(-1)?.message).toContain('please retry')
+  expect(ui.root.label).toContain('client preview failed')
+  expect(ui.root.label).toContain('snapshot preview failed')
+  expect(ui.button(label)?.props.loading).toBe(false)
+  await ui.click(label)
+  const filename = label === client ? 'req_A.client.json' : 'req_A.upstream.json'
+  ui.calls[5].respond(attachment(filename))
+  await flush()
+  expect(save.mock.calls.map(call => call[1])).toEqual([filename])
 })

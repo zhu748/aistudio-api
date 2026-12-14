@@ -86,3 +86,25 @@ test('a caller can abort the in-flight history download, including a fetch that 
     globalThis.fetch = original
   }
 })
+
+test.each([
+  [204, null, 'application/json', 'req_A.client.json'],
+  [206, '{}', 'application/json', 'req_A.client.json'],
+  [200, '', 'application/json', 'req_A.client.json'],
+  [200, '<html/>', 'text/html', 'req_A.client.json'],
+  [200, '{"available":false}', 'application/json', ''],
+  [200, '{}', 'application/json', 'req_B.client.json'],
+  [200, '{}', 'application/json', 'req_A.upstream.ok.json'],
+] as const)('reject a non-file or mismatched client download (%d %p %s %s)', async (status, body, type, name) => {
+  const original = globalThis.fetch
+  globalThis.fetch = Object.assign(async () => {
+    const headers = new Headers({ 'Content-Type': type })
+    if (name) headers.set('Content-Disposition', `attachment; filename="${name}"`)
+    return new Response(body, { status, headers })
+  }, { preconnect: original.preconnect })
+  try {
+    await expect(operationsApi.clientCaptureBlob('req_A')).rejects.toThrow()
+  } finally {
+    globalThis.fetch = original
+  }
+})

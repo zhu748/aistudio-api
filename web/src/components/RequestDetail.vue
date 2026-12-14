@@ -16,11 +16,11 @@ import {
   requestResultLabel,
   protocolLabels,
   stageLabels,
-  downloadBlob,
   downloadJson,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
+import { useHistoryExport } from '@/stores/historyExport.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useRequestDetailLogs } from './useRequestDetailLogs.ts'
 import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
@@ -66,8 +66,7 @@ const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | n
 const clientRequest = computed(() => payload.value?.payload?.client_request)
 const upstream = shallowRef<Awaited<ReturnType<typeof operationsApi.upstream>> | null>(null)
 const upstreamError = ref('')
-const upstreamDownloading = ref(false)
-const clientDownloading = ref(false)
+const downloads = useHistoryExport()
 const detailUrl = computed(() => {
   const url = `${window.location.origin}/requests?request_id=${encodeURIComponent(props.requestId)}`
   return tab.value === 'overview' ? url : `${url}&tab=${tab.value}`
@@ -185,28 +184,6 @@ const usage = computed(() => {
 })
 function value(number: unknown) {
   return typeof number === 'number' ? number.toLocaleString() : '—'
-}
-async function downloadUpstream() {
-  const id = props.requestId
-  upstreamDownloading.value = true
-  try {
-    downloadBlob(await operationsApi.upstreamBlob(id), `${id}.upstream.json`)
-  } catch (err) {
-    if (id === props.requestId) upstreamError.value = errorMessage(err, '下载失败')
-  } finally {
-    upstreamDownloading.value = false
-  }
-}
-async function downloadClientCapture() {
-  const id = props.requestId
-  clientDownloading.value = true
-  try {
-    downloadBlob(await operationsApi.clientCaptureBlob(id), `${id}.client.json`)
-  } catch (err) {
-    if (id === props.requestId) payloadError.value = errorMessage(err, '下载失败')
-  } finally {
-    clientDownloading.value = false
-  }
 }
 </script>
 
@@ -561,10 +538,11 @@ async function downloadClientCapture() {
               </Button>
               <Button
                 size="xs"
-                :loading="clientDownloading"
-                @click="downloadClientCapture"
+                :loading="downloads.clientId === requestId"
+                :disabled="!!downloads.clientId"
+                @click="downloads.downloadClient(requestId)"
               >
-                <Download class="w-3.5 h-3.5" />下载客户端请求
+                <Download class="w-3.5 h-3.5" />{{ downloads.clientId && downloads.clientId !== requestId ? '其他记录下载中' : '下载客户端请求' }}
               </Button>
             </div>
           </div>
@@ -639,10 +617,11 @@ async function downloadClientCapture() {
             <Button
               v-if="upstream?.upstream"
               size="xs"
-              :loading="upstreamDownloading"
-              @click="downloadUpstream"
+              :loading="downloads.upstreamId === requestId"
+              :disabled="!!downloads.upstreamId"
+              @click="downloads.downloadUpstream(requestId)"
             >
-              <Download class="w-3.5 h-3.5" />下载快照
+              <Download class="w-3.5 h-3.5" />{{ downloads.upstreamId && downloads.upstreamId !== requestId ? '其他记录下载中' : '下载快照' }}
             </Button>
           </div>
           <p
