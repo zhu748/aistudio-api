@@ -13,7 +13,13 @@ export function useRequestDetailRecord(
   const error = ref('')
   const reads = useReadOwner()
 
-  async function load() {
+  let pending: Promise<void> | undefined
+  function load() {
+    pending = readRecord()
+    return pending
+  }
+
+  async function readRecord() {
     const id = requestId()
     if (!id) return
     const signal = reads.begin()
@@ -47,5 +53,6 @@ export function useRequestDetailRecord(
 
   watch(requestId, resetAndLoad, { immediate: true, flush: 'sync' })
 
-  return { record, loading, error, load, resetAndLoad }
+  const initialRead = () => !record.value && loading.value ? pending : undefined
+  return { record, loading, error, load, resetAndLoad, initialRead }
 }

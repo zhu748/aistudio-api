@@ -446,14 +446,19 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 						})
 						return
 					}
+					w.Header().Set("Cache-Control", "no-store")
 					snapshot, ok := upstreamdump.ReadPreview(id)
 					if !ok {
 						s.writeJSON(w, 200, map[string]any{
-							"available": false,
-							"note":      "此请求无上游交换快照",
+							"available":       false,
+							"note":            "此请求无上游交换快照",
+							"sampled_running": rec.Result == "running",
 						})
 						return
 					}
+					// The parallel detail read may see a newer record. Only the
+					// history lookup, not the archive file, owns this marker.
+					snapshot["sampled_running"] = rec.Result == "running"
 					s.writeReportJSON(w, r, snapshot)
 				default:
 					s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
@@ -745,7 +750,11 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 		if rec.ClientBodyBytes > 0 {
 			note = "此请求正文超过保留上限，或无法安全解析，未保存正文。"
 		}
-		s.writeJSON(w, 200, map[string]any{"available": false, "note": note})
+		response := map[string]any{"available": false, "note": note}
+		if preview {
+			response["sampled_running"] = rec.Result == "running"
+		}
+		s.writeJSON(w, 200, response)
 		return
 	}
 	headers := make([][2]string, 0, len(rec.ClientHeaders))
@@ -792,7 +801,7 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	if legacy {
 		note = "只读旧版请求副本（已脱敏并重新序列化，不是客户端原文）。"
 	}
-	s.writeReportJSON(w, r, map[string]any{
+	response := map[string]any{
 		"available": true,
 		"note":      note,
 		"payload": map[string]any{
@@ -800,7 +809,11 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 			"body":                   parsedBody,
 			"request_body_truncated": rec.ClientBodyTruncated,
 		},
-	})
+	}
+	if preview {
+		response["sampled_running"] = rec.Result == "running"
+	}
+	s.writeReportJSON(w, r, response)
 }
 
 func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {

@@ -30,7 +30,7 @@ import { useRequestDetailRecord } from './useRequestDetailRecord.ts'
 const props = defineProps<{ requestId: string; keyNames?: Record<string, string>; focusOwner?: number }>()
 const emit = defineEmits<{ close: [] }>()
 const { copy } = useClipboard()
-const { record, loading, error, load, resetAndLoad } = useRequestDetailRecord(
+const { record, loading, error, load, resetAndLoad, initialRead } = useRequestDetailRecord(
   () => props.requestId,
   operationsApi.detail,
 )
@@ -141,13 +141,29 @@ watch(record, (next, previous) => {
   if (visible) void loadCurrentTab()
 }, { flush: 'sync' })
 
-async function updatePreview<T>(
-  signal: AbortSignal, read: Promise<T>, value: Ref<T | null>, error: Ref<string>, fallback: string,
+async function updatePreview<T extends { available?: boolean; sampled_running?: boolean }>(
+  signal: AbortSignal, read: () => Promise<T>, value: Ref<T | null>, error: Ref<string>, fallback: string,
 ) {
   const current = () => previewReads.owns(signal) && previewSession === getTokenGeneration()
+  // Direct links start all three reads together. Arrival order doesn't reveal
+  // which record each preview sampled, and the first detail may already be final.
+  const initial = initialRead()
   try {
-    const next = await read
+    let next = await read()
     if (!current()) return
+    if (initial && next.sampled_running === true) {
+      await initial
+      if (!current() || record.value?.request_id !== tabRequestId.value) return
+      if (record.value.result && record.value.result !== 'running') {
+        if (next.available) value.value = next
+        next = await read()
+        if (!current()) return
+        if (next.sampled_running === true) {
+          error.value = '仍是执行中的预览，请刷新重试'
+          return
+        }
+      }
+    }
     value.value = next
     error.value = ''
   } catch (err) {
@@ -165,8 +181,8 @@ function loadCurrentTab() {
   if (!signal) return
   // Render each preview as it arrives and share reads between polling and refresh.
   pendingPreviews = Promise.all([
-    updatePreview(signal, operationsApi.payload(id, signal), payload, payloadError, '正文加载失败'),
-    updatePreview(signal, operationsApi.upstream(id, signal), upstream, upstreamError, '上游快照加载失败'),
+    updatePreview(signal, () => operationsApi.payload(id, signal), payload, payloadError, '正文加载失败'),
+    updatePreview(signal, () => operationsApi.upstream(id, signal), upstream, upstreamError, '上游快照加载失败'),
   ]).then(() => {
     if (!previewReads.owns(signal)) return
     previewReads.finish(signal)
@@ -176,6 +192,11 @@ function loadCurrentTab() {
 }
 
 async function refresh() {
+  // A retry must not join previews bound to a failed detail read.
+  if (!record.value) {
+    cancelPreviews()
+    clearPreviews()
+  }
   await Promise.all([load(), loadCurrentTab()])
 }
 

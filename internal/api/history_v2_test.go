@@ -16,6 +16,7 @@ import (
 
 	"aistudioapi/internal/history"
 	"aistudioapi/internal/logging"
+	"aistudioapi/internal/upstreamdump"
 )
 
 func historyV2Request(h http.Handler, path, token string) *httptest.ResponseRecorder {
@@ -418,4 +419,59 @@ func TestDashboardExcludesPendingReceiptsWithoutHidingHistory(t *testing.T) {
 			check(bucket)
 		}
 	}
+}
+
+func TestRequestPreviewRunningSampleIsNotAnArchiveField(t *testing.T) {
+	s, dir := newTestServer(t, "admin-fixture")
+	upstreamdump.SetDir(dir)
+	h := s.Handler()
+	const id = "req_sample"
+	const path = "/api/requests/" + id + "/"
+	get := func(suffix string) *httptest.ResponseRecorder {
+		return historyV2Request(h, path+suffix, "admin-fixture")
+	}
+	check := func(running, available bool) {
+		t.Helper()
+		for _, suffix := range []string{"payload?preview=true", "upstream"} {
+			w := get(suffix)
+			var doc map[string]any
+			if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(w.Body.Bytes(), &doc) != nil || doc["available"] != available ||
+				doc["sampled_running"] != running {
+				t.Fatalf("%s: want running=%t available=%t; got %d %v %s", suffix, running, available, w.Code, w.Header(), w.Body)
+			}
+		}
+	}
+	rec := history.Record{RequestID: id, Result: "running", StartedAt: float64(time.Now().Unix())}
+	s.History.Begin(rec)
+	check(true, false)
+	rec.Result = "success"
+	rec.DeliveryState = "awaiting_delivery"
+	s.History.Finish(rec)
+	check(false, false)
+
+	const raw = `{"sampled_running":"from file","response":{"body":"sample"}}`
+	if err := os.WriteFile(filepath.Join(dir, id+".upstream.ok.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec.Result, rec.DeliveryState = "running", ""
+	rec.Payload = json.RawMessage(`{"message":"body"}`)
+	s.History.Begin(rec)
+	check(true, true)
+	for _, suffix := range []string{"payload?preview=true", "upstream"} {
+		if w := historyV2Request(h, path+suffix, ""); w.Code != 401 || strings.Contains(w.Body.String(), "sampled_running") {
+			t.Fatalf("unauthorized %s: %d %s", suffix, w.Code, w.Body)
+		}
+	}
+	for _, suffix := range []string{"payload", "payload?download=true&preview=true"} {
+		if w := get(suffix); w.Code != 200 || strings.Contains(w.Body.String(), "sampled_running") {
+			t.Fatalf("non-preview %s: %d %s", suffix, w.Code, w.Body)
+		}
+	}
+	if w := get("upstream?download=1"); w.Code != 200 || w.Body.String() != raw {
+		t.Fatalf("changed archive: %d %s", w.Code, w.Body)
+	}
+	rec.Result = "timeout"
+	s.History.Finish(rec)
+	check(false, true)
 }

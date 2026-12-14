@@ -26,6 +26,7 @@ export interface ClientRequestCapture {
 }
 
 export interface RequestPayload {
+  sampled_running?: boolean
   available: boolean
   note: string
   payload?: {
@@ -271,6 +272,7 @@ export const operationsApi = {
   },
   upstream(id: string, signal?: AbortSignal) {
     return request<{
+      sampled_running?: boolean
       available?: boolean
       note?: string
       success?: boolean

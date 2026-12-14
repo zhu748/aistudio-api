@@ -210,6 +210,105 @@ test('one failed preview shows its error immediately; a later explicit refresh r
 })
 
 const running = { result: 'running', status_code: 0, delivery_state: '' }
+const sampledMiss = () => Response.json({ available: false, sampled_running: true, note: '旧的缺失提示' })
+
+test.each(['early', 'late'])('first finished detail only rechecks the %s running sample, without waiting for its sibling', async order => {
+  const ui = fixture(finished, true)
+  const side = order === 'early' ? 0 : 1
+  expect(ui.calls).toHaveLength(2)
+  if (order === 'early') ui.calls[side].respond(sampledMiss())
+  await flush()
+  expect(ui.calls).toHaveLength(2)
+  ui.history[0].reply(ui.response())
+  await flush()
+  if (order === 'late') {
+    expect(ui.calls).toHaveLength(2)
+    ui.calls[side].respond(sampledMiss())
+    await flush()
+  }
+  expect(ui.calls).toHaveLength(3)
+  expect(ui.calls[2].url.href).toBe(ui.calls[side].url.href)
+  expect(ui.root.label).not.toContain('旧的缺失提示')
+  ui.calls[2].reply('已补齐')
+  await flush()
+  expect(ui.root.label).toContain('已补齐')
+  ui.calls[1 - side].respond(Response.json({ available: false, sampled_running: false, note: '确实没有' }))
+  await flush()
+  expect(ui.root.label).toContain('确实没有')
+  expect(ui.calls).toHaveLength(3)
+})
+
+test('two provisional previews before a pending receipt: independent reads, one recheck each, no retry loop', async () => {
+  const ui = fixture({ ...finished, delivery_state: 'awaiting_delivery', status_code: 0 }, true)
+  ui.calls[0].respond(sampledMiss())
+  ui.calls[1].respond(Response.json({
+    available: true, sampled_running: true, upstream: { body_bytes: 0, headers: {} }, response: { body: '阶段样本' },
+  }))
+  await flush()
+  ui.history[0].reply(ui.response())
+  await flush()
+  expect(ui.calls).toHaveLength(4)
+  expect(ui.root.label).toContain('阶段样本')
+  expect(ui.root.label).not.toContain('旧的缺失提示')
+  await ui.click('刷新')
+  ui.history[1].reply(ui.response(finished))
+  ui.calls[3].reply('核对失败', 503)
+  ui.calls[2].respond(sampledMiss())
+  await flush()
+  expect(ui.root.label).toContain('核对失败')
+  expect(ui.root.label).toContain('阶段样本')
+  expect(ui.root.label).not.toContain('旧的缺失提示')
+  expect(ui.calls).toHaveLength(4)
+  await ui.click('刷新')
+  expect(ui.history).toHaveLength(3)
+  expect(ui.calls).toHaveLength(6)
+})
+
+test('a failed first detail cannot lend the next attempt a pending preview or a stale error', async () => {
+  const ui = fixture(finished, true)
+  ui.calls[0].respond(sampledMiss())
+  ui.history[0].reply(Response.json({ detail: '详情暂时不可用' }, { status: 503 }))
+  await flush()
+  expect(ui.calls).toHaveLength(2)
+  await ui.click('重试')
+  expect(ui.calls[1].signal?.aborted).toBe(true)
+  expect(ui.calls).toHaveLength(4)
+  ui.calls[1].reply('旧的错误', 503)
+  ui.calls[2].respond(sampledMiss())
+  ui.calls[3].reply('当前归档失败', 503)
+  ui.history[1].reply(ui.response())
+  await flush()
+  expect(ui.calls).toHaveLength(5)
+  ui.calls[4].reply('本次正文')
+  await flush()
+  expect(ui.root.label).toContain('本次正文')
+  expect(ui.root.label).toContain('当前归档失败')
+  expect(ui.root.label).not.toContain('旧的')
+})
+
+test.each(['running', '404', 'token', 'closed', 'tab', 'id', 'clear'])('provisional reads cannot outlive the initial detail owner (%s)', async change => {
+  const ui = fixture(finished, true)
+  ui.calls[0].respond(sampledMiss())
+  await flush()
+  if (change === 'closed') ui.unmount()
+  if (change === 'token') setToken(getToken())
+  if (change === 'tab') ui.props.tab = 'overview'
+  if (change === 'id') ui.props.requestId = 'B'
+  if (change === 'clear') {
+    const done = ui.clear()
+    ui.history[1].reply(Response.json({ removed: 1 }))
+    await done
+  }
+  await nextTick()
+  ui.history[0].reply(change === '404' ? Response.json({ detail: '记录不存在' }, { status: 404 })
+    : ui.response(change === 'running' ? running : finished))
+  ui.calls[1].respond(sampledMiss())
+  await flush()
+  if (change === 'running') expect(ui.root.label).toContain('旧的缺失提示')
+  else expect(ui.root.label).not.toContain('旧的缺失提示')
+  expect(ui.calls).toHaveLength(change === 'id' ? 4 : 2)
+})
+
 test.each([
   ['success', 'delivered', '已交付'],
   ['success', 'awaiting_delivery', '等待交付'],
