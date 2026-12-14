@@ -14,7 +14,14 @@ import type {
   PresetPreview,
 } from '@/types'
 
-type TextCondition = string | { revision: string }
+export const editKey = { name: 'name_edit', notes: 'notes_edit', proxy_url: 'proxy_edit' } as const
+export type EditField = keyof typeof editKey
+export type EditResult = Pick<Account, 'id' | 'edit_instance' | typeof editKey[EditField]> & Partial<Pick<Account, EditField>>
+
+export function editRevision(row: EditResult, field: EditField) {
+  const tag = row[editKey[field]]
+  return tag === undefined ? row.edit_instance : tag
+}
 
 // The display flags may be newer or older than the list's profile revision.
 // Send both, never the full account (which can contain proxy credentials).
@@ -101,13 +108,20 @@ export const accountsApi = {
     return receipt
   },
 
-  update(id: string, name: string, expected: TextCondition): Promise<Account> {
-    return request<Account>(`/api/accounts/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(typeof expected === 'string'
-        ? { name, expected_name: expected }
-        : { name, expected_name_revision: expected.revision }),
+  // Old PATCH routes silently ignore new conditions. Never retry through them.
+  async updateProfile(id: string, field: EditField, value: string | null, revision: string): Promise<EditResult> {
+    const receipt = await request<{
+      ok: boolean; id: string; field: string; value: string | null
+      revision: string; edit_instance: string; edit_revision: string
+    }>('/api/accounts/profile/checked', {
+      method: 'POST', expectedStatus: 200,
+      body: JSON.stringify({ id, field, value, expected_revision: revision }),
     })
+    if (receipt?.ok !== true || receipt.id !== id || receipt.field !== field || receipt.revision !== revision ||
+      !validProfileRevision(receipt.edit_instance) || !validProfileRevision(receipt.edit_revision)) {
+      throw new Error('未能确认账号资料保存结果，草稿已保留，请核对后重试。')
+    }
+    return { id, edit_instance: receipt.edit_instance, [field]: receipt.value, [editKey[field]]: receipt.edit_revision }
   },
 
   importCookies(req: ImportCookiesRequest): Promise<ImportCookiesResponse> {
@@ -166,22 +180,6 @@ export const accountsApi = {
       throw new Error('分组回执与确认内容不符')
     }
     return receipt
-  },
-
-  updateNotes(id: string, notes: string, expected: TextCondition): Promise<Account> {
-    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/notes`, {
-      method: 'PATCH',
-      body: JSON.stringify(typeof expected === 'string'
-        ? { notes, expected_notes: expected }
-        : { notes, expected_notes_revision: expected.revision }),
-    })
-  },
-
-  updateProxy(id: string, proxyUrl: string | null, expected: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/proxy`, {
-      method: 'PATCH',
-      body: JSON.stringify({ proxy_url: proxyUrl, expected_proxy_revision: expected }),
-    })
   },
 
   listGroups(signal?: AbortSignal): Promise<string[]> {

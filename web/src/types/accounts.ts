@@ -19,6 +19,11 @@ export interface Account {
   proxy_revision?: string
   delete_revision?: string
   group_revision?: string
+  // Unchanged fields inherit edit_instance, never the legacy content hashes.
+  edit_instance?: string
+  name_edit?: string
+  notes_edit?: string
+  proxy_edit?: string
 }
 
 export type AccountWithStats = Omit<Account, 'last_used' | 'auth_user' | 'email'> &

@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, reactive, type Ref } from 'vue'
-import { accountsApi, validProfileRevision, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
+import { accountsApi, editRevision, validProfileRevision, type EditField, type EditResult, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
   Account,
@@ -20,12 +20,21 @@ import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
 export const editOrder = ['proxy_url', 'notes', 'name'] as const
-type EditField = typeof editOrder[number]
-export type EditBase = Pick<Account, 'id' | EditField | 'proxy_revision' | 'name_revision' | 'notes_revision'>
+export type EditBase = EditResult & Pick<Account, EditField>
 export type AccountEdits = Partial<Pick<Account, EditField>>
 
 export const batchLabels = { enable: '启用', disable: '停用', probe: '探测邮箱与等级' }
 export type BatchAction = keyof typeof batchLabels
+
+export function profileIssue(base: EditResult, listed?: Account) {
+  if (!listed) return '最新列表中没有此账号，无法保存。'
+  if (!validProfileRevision(base.edit_instance) || !validProfileRevision(listed.edit_instance) ||
+    editOrder.some(field => !validProfileRevision(editRevision(base, field)) || !validProfileRevision(editRevision(listed, field)))) {
+    return '无法核对账号资料版本，请升级服务、刷新列表后重新打开编辑窗口。'
+  }
+  if (listed.edit_instance !== base.edit_instance) return '账号实例已变化，草稿已保留。请关闭后重新核对账号，再编辑资料。'
+  return ''
+}
 
 const toggleUpgrade = '无法核对账号状态，请升级服务并刷新列表。'
 export const groupUpgrade = '无法核对账号分组，请升级服务并刷新列表。'
@@ -207,13 +216,13 @@ export const useAccountsStore = defineStore('accounts', () => {
   const receipts = new Map<string, { value: string; version: number }>()
   let receiptVersion = 0
 
-  function rememberReceipt(id: string, field: EditField, submitted: string | null, updated: Account) {
+  function rememberReceipt(base: EditBase, field: EditField, submitted: string | null, updated: EditResult) {
     const value = updated[field]
     // 代理可能只回显脱敏地址，不能要求逐字匹配；清空仍须返回 null。
-    const masked = field === 'proxy_url' && submitted !== null && typeof value === 'string' && value.includes('***')
+    const masked = field === 'proxy_url' && submitted !== null && /[@?#]/.test(submitted) && value === '***'
     const matches = value === submitted || masked
-    if (updated.id !== id || !matches) throw new Error('未能确认账号资料保存结果，草稿已保留，请核对后重试。')
-    receipts.set(`${id}:${field}`, { value: value ?? '', version: ++receiptVersion })
+    if (updated.id !== base.id || updated.edit_instance !== base.edit_instance || !matches) throw new Error('未能确认账号资料保存结果，草稿已保留，请核对后重试。')
+    receipts.set(`${base.edit_instance}:${field}`, { value: value ?? '', version: ++receiptVersion })
   }
 
   const full: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotation, signal, current)
@@ -527,32 +536,20 @@ export const useAccountsStore = defineStore('accounts', () => {
     return editing.has(id)
   }
 
-  function hasDifferentReceipt(id: string, field: EditField, value: string) {
-    const receipt = receipts.get(`${id}:${field}`)
+  function hasDifferentReceipt(base: EditBase, field: EditField, value: string) {
+    const receipt = receipts.get(`${base.edit_instance}:${field}`)
     return !!receipt && receipt.value !== value
-  }
-
-  function writeEdit(base: EditBase, field: EditField, value: string | null) {
-    if (field === 'proxy_url') {
-      if (base.proxy_url?.trim() && !base.proxy_revision) throw new Error('无法核对代理版本，请更新服务后重试。')
-      return accountsApi.updateProxy(base.id, value, base.proxy_revision ?? '')
-    }
-    if (value === null) throw new Error('账号名称和备注须为文本')
-    const revision = field === 'notes' ? base.notes_revision : base.name_revision
-    const condition = revision ? { revision } : base[field] ?? ''
-    return field === 'notes'
-      ? accountsApi.updateNotes(base.id, value, condition)
-      : accountsApi.update(base.id, value, condition)
   }
 
   async function saveAccountEdits(
     original: EditBase,
     edits: AccountEdits,
-    settled?: (field: EditField, result: EditBase) => void,
+    settled?: (field: EditField, result: EditResult) => void,
     conflicted?: () => void,
   ) {
     const base = { ...original }
     const { id } = base
+    const current = () => accounts.value.find(account => account.id === id)
     if (editing.has(id)) return false
     const session = getTokenGeneration()
     const submitted = { ...edits }
@@ -566,12 +563,14 @@ export const useAccountsStore = defineStore('accounts', () => {
           const value = submitted[field]
           if (value === undefined) continue
           if (session !== getTokenGeneration()) return false
-          const listed = accounts.value.find(account => account.id === id)
-          if (listed && (listed[field] ?? '') === (value ?? '') && !hasDifferentReceipt(id, field, value ?? '')) {
+          const listed = current()
+          const issue = profileIssue(base, listed)
+          if (issue) throw new Error(issue)
+          if (listed && (listed[field] ?? '') === (value ?? '') && !hasDifferentReceipt(base, field, value ?? '')) {
             settled?.(field, listed)
           } else {
             attempted = true
-            const updated = await writeEdit(base, field, value).catch((err: unknown) => {
+            const updated = await accountsApi.updateProfile(id, field, value, editRevision(base, field)!).catch((err: unknown) => {
               if (session === getTokenGeneration() && err instanceof ApiError) {
                 if (err.code === 'account_edit_conflict') conflicted?.()
                 if (err.status === 404 || err.status === 405) throw new Error('账号不存在或服务不支持条件保存，请刷新列表或更新服务。')
@@ -579,7 +578,9 @@ export const useAccountsStore = defineStore('accounts', () => {
               throw err
             })
             if (session !== getTokenGeneration()) return false
-            rememberReceipt(id, field, value, updated)
+            const changed = profileIssue(base, current())
+            if (changed) throw new Error(changed)
+            rememberReceipt(base, field, value, updated)
             if (field === 'proxy_url') toast.success(value ? '账号代理已更新' : '已恢复使用全局代理')
             if (field === 'name') toast.success('账号名称已更新')
             settled?.(field, updated)
@@ -591,7 +592,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         refreshOnError: true,
         refresh: async () => { if (attempted) await fetchAll() },
       })
-      return saved === true
+      return saved === true && !profileIssue(base, current())
     } finally {
       editing.delete(id)
     }

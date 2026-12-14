@@ -1,7 +1,8 @@
 import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
+import { editKey, editRevision, type EditResult } from '@/api/accounts.ts'
 import { operationsApi, type ProxyCheck } from '@/api/operations.ts'
 import { useLatest } from '@/composables/useLatest.ts'
-import { editOrder, useAccountsStore, type AccountEdits, type EditBase } from '@/stores/accounts.ts'
+import { editOrder, profileIssue, useAccountsStore, type AccountEdits, type EditBase } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { AccountWithStats } from '@/types'
 import { errorMessage } from '@/utils/errors.ts'
@@ -56,7 +57,7 @@ export function useAccountEdit(
     revision: number
   } | null>(null)
 
-  // 表单会规范化换行和空白；比较草稿时采用显示值，写入条件仍保留原始值。
+  // 表单会规范化换行和空白；比较草稿时采用显示值，写入仍核对打开时的字段版本。
   const displayed = computed(() => {
     const base = owner.value?.base
     return {
@@ -75,7 +76,7 @@ export function useAccountEdit(
     if (!opened) return
     const draft = draftValue(field)
     // 改了又撤回，不应阻塞另一字段。保存途中重新填写旧值则可能是有意撤销本次提交。
-    if (!saving.value && draft === displayed.value[field] && !store.hasDifferentReceipt(opened.base.id, field, draft)) {
+    if (!saving.value && draft === displayed.value[field] && !store.hasDifferentReceipt(opened.base, field, draft)) {
       opened.edited.delete(field)
     } else {
       opened.edited.add(field)
@@ -122,7 +123,9 @@ export function useAccountEdit(
     endComposition()
     resetCheck()
     if (!id || !props.account) return
-    const account = current.value ?? props.account
+    // 详情切换到编辑窗口之间列表可能已刷新；不能把点击的旧行指向同 ID 的新账号。
+    const latest = current.value
+    const account = latest && latest.edit_instance === props.account.edit_instance ? latest : props.account
     text.name = (Object.prototype.hasOwnProperty.call(account, 'name') ? account.name : props.account.name) || ''
     text.notes = (Object.prototype.hasOwnProperty.call(account, 'notes') ? account.notes : props.account.notes) || ''
     inputProxy.value = account.proxy_url || ''
@@ -130,7 +133,8 @@ export function useAccountEdit(
     owner.value = {
       base: {
         id, name: text.name, notes: text.notes, proxy_url: inputProxy.value,
-        name_revision: account.name_revision, notes_revision: account.notes_revision, proxy_revision: account.proxy_revision,
+        edit_instance: account.edit_instance,
+        name_edit: account.name_edit, notes_edit: account.notes_edit, proxy_edit: account.proxy_edit,
       },
       maskedProxyAtOpen: hasMaskedProxyCredentials(proxy) ? proxy : null,
       proxySettled: false,
@@ -172,15 +176,22 @@ export function useAccountEdit(
     }
   }
 
+  // 实例变化不能像普通字段冲突一样点一下就沿用旧草稿。
+  const blocked = computed(() => {
+    if (!owner.value) return ''
+    if (waiting.value) return '账号资料已变化，正在等待最新列表。草稿已保留。'
+    return profileIssue(owner.value.base, current.value)
+  })
+
   // 只核对本次会写入的字段；别处改了未动的字段，不中断本地编辑。
   const conflict = computed(() => {
     const opened = owner.value
     const latest = current.value
-    if (!opened || !latest || saving.value || waiting.value) return undefined
+    if (!opened || !latest || saving.value || blocked.value) return undefined
     for (const field of editOrder) {
       if (!opened.edited.has(field)) continue
-      const key = field === 'proxy_url' ? 'proxy_revision' : field
-      if (opened.base[key] === latest[key]) continue
+      if (editRevision(opened.base, field) === editRevision(latest, field) &&
+        (field === 'proxy_url' || opened.base[field] === latest[field])) continue
       const draft = draftValue(field)
       if (draft === (latest[field] ?? '')) continue
       if (field === 'proxy_url' && !opened.proxySettled && draft === opened.maskedProxyAtOpen) continue
@@ -190,10 +201,10 @@ export function useAccountEdit(
     return undefined
   })
 
-  function advance(base: EditBase, field: EditField, latest: EditBase) {
+  function advance(base: EditBase, field: EditField, latest: EditResult) {
     if (field === 'proxy_url') base.proxy_url = latest.proxy_url
     else base[field] = latest[field] ?? ''
-    const key = field === 'proxy_url' ? 'proxy_revision' : `${field}_revision` as const
+    const key = editKey[field]
     base[key] = latest[key]
   }
 
@@ -215,7 +226,7 @@ export function useAccountEdit(
   async function handleSave() {
     const opened = owner.value
     const name = text.name.trim()
-    if (!opened || !name || saving.value || composing.value || !current.value || waiting.value || conflict.value) return
+    if (!opened || !name || saving.value || composing.value || blocked.value || conflict.value) return
     const revision = opened.revision
     const fieldRevision = { ...opened.fieldRevision }
     const proxy = inputProxy.value.trim()
@@ -242,11 +253,11 @@ export function useAccountEdit(
     }, () => {
       if (owner.value === opened) waiting.value = true
     })
-    if (saved && owner.value === opened && opened.revision === revision && inputProxy.value.trim() === proxy) close()
+    if (saved && owner.value === opened && !blocked.value && opened.revision === revision && inputProxy.value.trim() === proxy) close()
   }
 
   return {
     inputName: input('name'), inputNotes: input('notes'), inputProxy, proxyError, checks, testing, saving,
-    current, waiting, conflict, reviewChange, composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
+    current, waiting, blocked, conflict, reviewChange, composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
   }
 }

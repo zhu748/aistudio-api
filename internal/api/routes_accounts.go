@@ -160,6 +160,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.deleteAccountChecked(w, r)
 	case path == "/toggle/checked":
 		s.toggleAccountChecked(w, r)
+	case path == "/profile/checked":
+		s.editAccountProfileChecked(w, r)
 	case path == "/move/checked":
 		s.moveAccountChecked(w, r)
 	case path == "/import-cookies":
@@ -365,6 +367,8 @@ func (s *Server) effectiveAccountProxy(meta accounts.Meta) string {
 // Keep the public projection explicit: the store also contains internal
 // account fields. A typed slice avoids a map and key sorting per polled row.
 type accountView struct {
+	*accounts.FieldEdits
+	EditInstance         string  `json:"edit_instance,omitempty"`
 	ID                   string  `json:"id"`
 	Name                 string  `json:"name"`
 	Email                *string `json:"email"`
@@ -392,6 +396,7 @@ func accountResponse(m accounts.Meta, revealProxy bool) accountView {
 		proxy = &masked
 	}
 	return accountView{
+		FieldEdits: m.FieldEdits(), EditInstance: m.EditInstance(),
 		ID: m.ID, Name: m.Name, Email: m.Email, CreatedAt: m.CreatedAt, LastUsed: m.LastUsed,
 		AuthUser: m.AuthUser, CookieID: accounts.EffectiveCookieGroupID(m), Tier: m.Tier,
 		Enabled: m.Enabled, Group: m.Group, Notes: m.Notes, ProxyURL: proxy, VerificationRequired: m.VerificationRequired,
@@ -431,7 +436,7 @@ func presetResponse(p accounts.Preset) map[string]any {
 }
 
 // Checked operations must use distinct paths. Older servers silently ignore
-// unknown fields in /{id}/group and /{id}/toggle, and on DELETE /{id}.
+// unknown conditions on legacy profile, group, toggle and delete routes.
 func (s *Server) checkedAccountPost(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodPost {
 		return true

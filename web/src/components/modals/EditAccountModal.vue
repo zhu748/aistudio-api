@@ -19,7 +19,7 @@ const emit = defineEmits<{
 
 const {
   inputName, inputProxy, inputNotes, proxyError, saving, testing, checks,
-  current, waiting, conflict, reviewChange, composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
+  blocked, conflict, reviewChange, composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
 } = useAccountEdit(props, () => emit('update:modelValue', false))
 </script>
 
@@ -103,11 +103,11 @@ const {
       />
       </label>
       <p
-        v-if="!current || waiting"
+        v-if="blocked"
         role="alert"
         class="text-xs text-amber-800"
       >
-        {{ !current ? '最新列表中没有此账号，无法保存。' : '账号资料已变化，正在等待最新列表。草稿已保留。' }}
+        {{ blocked }}
       </p>
       <div
         v-else-if="conflict"
@@ -153,7 +153,7 @@ const {
       <Button
         variant="primary"
         size="sm"
-        :disabled="!inputName.trim() || composing || !current || waiting || !!conflict"
+        :disabled="!inputName.trim() || composing || !!blocked || !!conflict"
         :loading="saving"
         @click="handleSave"
       >

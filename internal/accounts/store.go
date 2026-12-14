@@ -69,6 +69,8 @@ type Meta struct {
 	// Process-local; never serialized as part of metadata or credentials.
 	deleteRevision       string
 	groupRevision        string
+	editInstance         string
+	edits                *FieldEdits
 	Source               string   `json:"source,omitempty"`
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
@@ -96,7 +98,44 @@ func (m Meta) DeleteRevision() string { return m.deleteRevision }
 // but not on unrelated edits such as a rename, note or enablement change.
 func (m Meta) GroupRevision() string { return m.groupRevision }
 
-// ValidProfileRevision checks the token format shared by delete, toggle and move.
+// FieldEdits is sparse: an untouched field inherits the instance tag. Tags
+// change even on A→B→A, without disclosing a hash of the original value.
+type FieldEdits struct {
+	Name  string `json:"name_edit,omitempty"`
+	Notes string `json:"notes_edit,omitempty"`
+	Proxy string `json:"proxy_edit,omitempty"`
+}
+
+// EditInstance is stable across edits to the same underlying account.
+func (m Meta) EditInstance() string { return m.editInstance }
+
+// FieldEdits returns detached overrides only for previously edited rows.
+func (m Meta) FieldEdits() *FieldEdits {
+	if m.edits == nil {
+		return nil
+	}
+	fields := *m.edits
+	return &fields
+}
+
+func (m Meta) EditRevision(field string) string {
+	var edits FieldEdits
+	if m.edits != nil {
+		edits = *m.edits
+	}
+	switch field {
+	case "name":
+		return cmp.Or(edits.Name, m.editInstance)
+	case "notes":
+		return cmp.Or(edits.Notes, m.editInstance)
+	case "proxy_url":
+		return cmp.Or(edits.Proxy, m.editInstance)
+	default:
+		return ""
+	}
+}
+
+// ValidProfileRevision checks the token format shared by checked account edits.
 func ValidProfileRevision(revision string) bool { return hex128Pattern.MatchString(revision) }
 
 // DisplayName identifies an account by email when available.
@@ -153,10 +192,12 @@ func (s *Store) nextProfileRevision() string {
 	return fmt.Sprintf("%s%016x", s.editEpoch, s.editSeq)
 }
 
-// A new target or a move invalidates both kinds of confirmation.
-func (s *Store) resetGroupTarget(m *Meta) {
+// A new account target invalidates all prior confirmations, even when an
+// identical Meta (including its old process-local tags) was supplied.
+func (s *Store) resetEditTarget(m *Meta) {
 	m.deleteRevision = s.nextProfileRevision()
 	m.groupRevision = m.deleteRevision
+	m.editInstance, m.edits = m.deleteRevision, nil
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]+$`)
@@ -322,7 +363,7 @@ func (s *Store) loadRegistry() error {
 		if err != nil {
 			continue
 		}
-		s.resetGroupTarget(meta)
+		s.resetEditTarget(meta)
 		s.accounts[meta.ID] = meta
 		s.order = append(s.order, meta.ID)
 	}
@@ -658,7 +699,7 @@ func (s *Store) createLocked(meta Meta, cookies map[string]string) error {
 		return fmt.Errorf("账号已存在")
 	}
 	meta = cloneMeta(&meta)
-	s.resetGroupTarget(&meta)
+	s.resetEditTarget(&meta)
 	if meta.Source == "" {
 		meta.Source = "manual"
 	}
@@ -739,29 +780,54 @@ func sameString(x, y *string) bool {
 	return x == y || x != nil && y != nil && *x == *y
 }
 
-func sameGroupTarget(a, b *Meta) bool {
-	return a.Group == b.Group && a.Source == b.Source && a.CreatedAt == b.CreatedAt &&
+func sameEditTarget(a, b *Meta) bool {
+	return a.Source == b.Source && a.CreatedAt == b.CreatedAt &&
 		a.AuthUser == b.AuthUser && sameString(a.CookieID, b.CookieID)
 }
 
-func sameProfileFields(a, b *Meta) bool {
-	return a.Name == b.Name && a.Notes == b.Notes &&
-		a.Enabled == b.Enabled && a.VerificationRequired == b.VerificationRequired && a.Tier == b.Tier &&
-		sameString(a.Email, b.Email) && sameString(a.ProxyURL, b.ProxyURL)
+// Advance only the affected revisions, sharing one tag for simultaneous
+// changes. An immutable pointer keeps ordinary Meta snapshots small.
+func (s *Store) advanceEditRevisions(meta, old *Meta) {
+	if !sameEditTarget(meta, old) {
+		s.resetEditTarget(meta)
+		return
+	}
+	meta.deleteRevision, meta.groupRevision = old.deleteRevision, old.groupRevision
+	meta.editInstance, meta.edits = old.editInstance, old.edits
+	name, notes, proxy := meta.Name != old.Name, meta.Notes != old.Notes, !sameString(meta.ProxyURL, old.ProxyURL)
+	group := meta.Group != old.Group
+	if !name && !notes && !proxy && !group && meta.Enabled == old.Enabled &&
+		meta.VerificationRequired == old.VerificationRequired && meta.Tier == old.Tier && sameString(meta.Email, old.Email) {
+		return
+	}
+	revision := s.nextProfileRevision()
+	meta.deleteRevision = revision
+	if group {
+		meta.groupRevision = revision
+	}
+	if name || notes || proxy {
+		edits := old.FieldEdits()
+		if edits == nil {
+			edits = &FieldEdits{}
+		}
+		if name {
+			edits.Name = revision
+		}
+		if notes {
+			edits.Notes = revision
+		}
+		if proxy {
+			edits.Proxy = revision
+		}
+		meta.edits = edits
+	}
 }
 
 func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = old.CreatedAt
 	}
-	// Reuse a single tag for simultaneous changes. Never accept a tag from
-	// a caller-supplied Meta (including a full replacement via Update).
-	meta.deleteRevision, meta.groupRevision = old.deleteRevision, old.groupRevision
-	if !sameGroupTarget(&meta, old) {
-		s.resetGroupTarget(&meta)
-	} else if !sameProfileFields(&meta, old) {
-		meta.deleteRevision = s.nextProfileRevision()
-	}
+	s.advanceEditRevisions(&meta, old)
 	if err := s.writeMeta(&meta); err != nil {
 		return err
 	}

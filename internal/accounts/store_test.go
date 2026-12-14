@@ -170,3 +170,63 @@ func TestAccountGroupRevisionOnlyTracksTargetAndGroup(t *testing.T) {
 		row = next
 	}
 }
+
+func TestAccountProfileRevisionsFollowInstanceAndOnlyChangedFields(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(Meta{ID: "a", Name: "original", Group: "A", CookieID: new("linked")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	start, _ := s.Get("a")
+	instance := start.EditInstance()
+	if !ValidProfileRevision(instance) || start.FieldEdits() != nil {
+		t.Fatal("new account lacks an instance or already has overrides")
+	}
+	row, err := s.Edit("a", func(m *Meta) {
+		m.Name, m.Group, m.Enabled = "new", "B", true
+		m.LastUsed = new("now")
+	})
+	first := row.EditRevision("name")
+	if err != nil || !ValidProfileRevision(first) || first == instance || row.EditInstance() != instance ||
+		row.EditRevision("notes") != instance || row.EditRevision("proxy_url") != instance {
+		t.Fatalf("rename invalidated a sibling field or lost identity: %v", err)
+	}
+	// A detached projection, previous copy or caller-supplied Meta cannot
+	// mutate or revive the original field conditions.
+	row.FieldEdits().Name = "other"
+	if row.EditRevision("name") != first || start.EditRevision("name") != instance {
+		t.Fatal("shared mutable revisions")
+	}
+	if err := s.Update(start); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = s.Get("a")
+	second := row.EditRevision("name")
+	if second == first || second == instance || row.EditInstance() != instance {
+		t.Fatal("restoring a field restored a revision or changed instance")
+	}
+	if _, err := s.ToggleGroup("A", true); err != nil {
+		t.Fatal(err)
+	}
+	row, err = s.Edit("a", func(m *Meta) {
+		m.Notes, m.ProxyURL, m.Tier = "sibling", new("http://fixture.invalid:8080"), "Pro"
+		m.Email, m.VerificationRequired = new("fixture@example.invalid"), true
+	})
+	if err != nil || row.EditInstance() != instance || row.EditRevision("name") != second ||
+		row.EditRevision("notes") == instance || row.EditRevision("proxy_url") == instance {
+		t.Fatalf("other fields lost the rename revision: %v", err)
+	}
+	for _, mutate := range []func(*Meta){
+		func(m *Meta) { m.CreatedAt = "2000-01-01 00:00:00" },
+		func(m *Meta) { m.AuthUser = "2" },
+		func(m *Meta) { m.CookieID = new("other") },
+	} {
+		next, err := s.Edit("a", mutate)
+		if err != nil || next.EditInstance() == row.EditInstance() || next.FieldEdits() != nil {
+			t.Fatalf("reassignment did not reset all conditions: %v", err)
+		}
+		row = next
+	}
+}
