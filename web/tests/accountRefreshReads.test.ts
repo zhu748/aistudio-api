@@ -531,7 +531,260 @@ test('overlapping dashboard refreshes share a read, but the post-switch refresh 
   } finally { stop() }
 })
 
+// Real AccountsView setup and polling. Keep Pinia alive while the route is
+// unmounted, as the authenticated layout does. Record, don't wait for, timers.
+async function withDirectoryVisits(check: (ui: {
+  store: ReturnType<typeof useAccountsStore>
+  revisit: () => Promise<number[]>
+  visible: () => Promise<void>
+}) => Promise<void>) {
+  const layout = { pinia: createPinia(), filters: createDirectoryFilters() }
+  const store = useAccountsStore(layout.pinia)
+  const original = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  const doc = Object.assign(new EventTarget(), { hidden: false })
+  const delays: number[] = []
+  const window = {
+    location: { protocol: 'https:' },
+    setTimeout(fn: () => void, ms: number) {
+      delays.push(ms)
+      return setTimeout(fn, 60000) // No real 1 ms callback at the simulated deadline.
+    },
+  }
+  let close: (() => void) | undefined
+  async function revisit() {
+    close?.()
+    delays.length = 0
+    close = (await mount(Accounts, undefined, '/accounts', layout)).stop
+    await Bun.sleep(0)
+    return [...delays].sort((a, b) => a - b)
+  }
+  async function visible() {
+    doc.hidden = true
+    doc.dispatchEvent(new Event('visibilitychange'))
+    doc.hidden = false
+    doc.dispatchEvent(new Event('visibilitychange'))
+    await Bun.sleep(0)
+  }
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: window })
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+    await check({ store, revisit, visible })
+  } finally {
+    close?.()
+    for (const [key, descriptor] of original) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+  }
+}
+
+test('revisits reuse even empty directories only until each original deadline; explicit checks bypass both', async () => {
+  const { calls, data, directory, pool } = poolFixture()
+  directory.forEach(path => { data[path] = [] })
+  const clock = spyOn(performance, 'now').mockReturnValue(0)
+  spyOn(Date, 'now').mockReturnValue(1000)
+  await withDirectoryVisits(async ({ revisit, store, visible }) => {
+    const all = [...pool, ...directory].sort()
+    expect(await revisit()).toEqual([8000, 60000, 60000])
+    expect(calls.splice(0).sort()).toEqual(all)
+    clock.mockReturnValue(4000)
+    expect(await revisit()).toEqual([4000, 56000, 56000])
+    expect(calls).toEqual([])
+    await store.fetchGroups('fresh')
+    expect(calls.splice(0)).toEqual([directory[1]])
+    clock.mockReturnValue(59999)
+    expect(await revisit()).toEqual([1, 4001, 8000])
+    expect(calls.splice(0).sort()).toEqual([...pool].sort())
+    clock.mockReturnValue(60000)
+    expect(await revisit()).toEqual([4000, 7999, 60000])
+    expect(calls.splice(0)).toEqual([directory[0]])
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(calls.splice(0).sort()).toEqual(all)
+    await visible()
+    expect(calls.splice(0).sort()).toEqual(all)
+  })
+})
+
+test.each(['presets', 'groups'])('only failed %s retry; rapid revisits share the retry in flight', async kind => {
+  const { calls, directory, fail, hold, preset } = poolFixture()
+  spyOn(performance, 'now').mockReturnValue(0)
+  spyOn(Date, 'now').mockReturnValue(1000)
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    await revisit()
+    const path = directory[kind === 'presets' ? 0 : 1]
+    fail.add(path)
+    expect(await refreshCurrentPage()).toBe(false)
+    expect([store.presets, store.groups]).toEqual([[preset], ['latest']])
+    calls.length = 0
+    fail.clear()
+    const retry = hold(path)
+    try {
+      await revisit()
+      await revisit()
+      expect(calls).toEqual([path])
+      expect(retry.signal?.aborted).toBe(false)
+    } finally { retry.release() }
+    await Bun.sleep(0)
+    expect([store.presetState, store.groupState]).toEqual(['ready', 'ready'])
+    await revisit()
+    expect(calls).toEqual([path])
+  })
+})
+
+test.each([{}, null, [42], ['A', null]].map(body => ({ body })))(
+  'an invalid groups payload %p keeps last good labels and retries on return', async ({ body }) => {
+    const { calls, directory, data } = poolFixture()
+    await withDirectoryVisits(async ({ revisit, store }) => {
+      await revisit()
+      data[directory[1]] = body
+      expect(await refreshCurrentPage()).toBe(false)
+      expect(store.groupState).toBe('error')
+      expect(store.groups).toEqual(['latest'])
+      data[directory[1]] = ['fresh']
+      calls.length = 0
+      await revisit()
+      expect(calls).toEqual([directory[1]])
+      expect(store.groups).toEqual(['fresh'])
+    })
+  },
+)
+
+test('re-login never defers either directory, even after two successful empty responses', async () => {
+  const { calls, directory, data } = poolFixture()
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    await revisit()
+    directory.forEach(path => { data[path] = [] })
+    await refreshCurrentPage()
+    calls.length = 0
+    setToken(getToken())
+    store.syncReadSession()
+    expect([store.presetState, store.groupState]).toEqual(['loading', 'loading'])
+    await revisit()
+    expect(calls.filter(path => path.endsWith('/list')).sort()).toEqual([...directory].sort())
+  })
+})
+
+test.each([true, false])('an uncertain snapshot invalidates a pre-write directory (pending=%p) without replay', async pending => {
+  const { calls, hold, directory, fail, preset } = poolFixture()
+  const save = '/api/accounts/presets/snapshot/once'
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    await revisit()
+    calls.length = 0
+    const delayed = pending ? hold(directory[0]) : undefined
+    const read = delayed && store.fetchPresets()
+    fail.add(save)
+    expect(await store.createSnapshotPreset(snapshotRequest)).toBeNull()
+    expect(calls.splice(0)).toEqual(pending ? [directory[0], save] : [save])
+    delayed?.resolve(Response.json([]))
+    expect(await read).toBeUndefined()
+    expect(store.presets).toEqual([preset])
+    await revisit()
+    expect(calls).toEqual([directory[0]])
+  })
+})
+
+test.each(['import-cookies', 'probe-import', 'import-bundle'])('%s checks groups after a write and never reuses the pre-write poll', async action => {
+  const { calls, hold, directory, data, pool } = poolFixture()
+  const path = '/api/accounts/' + action
+  data[path] = { cookie_count: 1, imported_count: 1, auth_user: '0' }
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    await revisit()
+    const old = hold(directory[1])
+    const prior = store.fetchGroups()
+    data[directory[1]] = ['after']
+    calls.length = 0
+    try {
+      const saved = action === 'import-bundle' ? store.importBundle({}) :
+        action === 'import-cookies' ? store.importCookies({ cookies: '' }) : store.probeAndImport({ cookies: '' })
+      expect(await saved).toBe(true)
+      expect(calls.splice(0).sort()).toEqual([path, ...pool, directory[1]].sort())
+    } finally { old.resolve(Response.json(['before'])) }
+    expect(await prior).toBeUndefined()
+    expect(store.groups).toEqual(['after'])
+    await revisit()
+    expect(calls).toEqual([])
+  })
+})
+
+test('partial HTTP successes cannot become reusable directories or acknowledge an uncertain write', async () => {
+  const { calls, directory, hold } = poolFixture()
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    await revisit()
+    const partial = hold(directory[1])
+    const check = store.fetchGroups()
+    partial.resolve(Response.json(['incomplete'], { status: 206 }))
+    expect(await check).toBe(false)
+    expect(store.groups).toEqual(['latest'])
+    const receipt = hold('/api/accounts/presets/snapshot/once')
+    const save = store.createSnapshotPreset(snapshotRequest)
+    receipt.resolve(new Response(null, { status: 204 }))
+    expect(await save).toBeNull()
+    calls.length = 0
+    await revisit()
+    expect(calls.sort()).toEqual([...directory].sort())
+  })
+})
+
+test('an old import failure cannot refresh the new session or release another import', async () => {
+  const { calls, directory, pool, hold } = poolFixture()
+  const path = '/api/accounts/import-bundle'
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    await revisit()
+    const old = hold(path)
+    const previous = store.importBundle({})
+    setToken(getToken())
+    store.syncReadSession()
+    expect(store.importing).toBe(false)
+    await revisit()
+    const latest = hold(path)
+    const next = store.importBundle({})
+    calls.length = 0
+    old.resolve(Response.json({}, { status: 503 }))
+    expect(await previous).toBe(false)
+    expect(store.importing).toBe(true)
+    expect(calls).toEqual([])
+    latest.resolve(Response.json({}, { status: 503 }))
+    expect(await next).toBe(false)
+    expect(store.importing).toBe(false)
+    expect(calls.sort()).toEqual([...pool, directory[1]].sort())
+  })
+})
+
+test('losing a snapshot receipt during the first list read cannot leave it loading or leak old rows', async () => {
+  const { directory, hold, fail, calls } = poolFixture()
+  await withDirectoryVisits(async ({ revisit, store }) => {
+    const old = hold(directory[0])
+    await revisit()
+    fail.add('/api/accounts/presets/snapshot/once')
+    try {
+      expect(await store.createSnapshotPreset(snapshotRequest)).toBeNull()
+      expect(old.signal?.aborted).toBe(true)
+      expect(store.presetState).toBe('error')
+      calls.length = 0
+      await revisit()
+      expect(calls).toEqual([directory[0]])
+    } finally { old.resolve(Response.json([])) }
+    await Bun.sleep(0)
+    expect(store.presetState).toBe('ready')
+    expect(store.presets).toHaveLength(1)
+  })
+})
+
+test.each([-1, 60000])('a wall clock jump of %i ms cannot extend directory timing across sleep', async elapsed => {
+  const { calls, directory } = poolFixture()
+  spyOn(performance, 'now').mockReturnValue(1000)
+  const wall = spyOn(Date, 'now').mockReturnValue(5000)
+  await withDirectoryVisits(async ({ revisit }) => {
+    await revisit()
+    calls.length = 0
+    wall.mockReturnValue(5000 + elapsed)
+    await revisit()
+    expect(calls.filter(path => path.endsWith('/list')).sort()).toEqual([...directory].sort())
+  })
+})
+
 test('short revisits use the original successful pool check deadline, not a new interval', async () => {
+  spyOn(Date, 'now').mockReturnValue(1000)
   const { calls, hold } = poolFixture()
   const now = spyOn(performance, 'now').mockReturnValue(1000)
   const { vm, stop } = await mount(Accounts)

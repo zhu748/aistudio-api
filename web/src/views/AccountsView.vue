@@ -50,9 +50,8 @@ const NAMED_GROUP_PREFIX = 'group:'
 const { selectedGroupKey } = useDirectoryFilters()
 const selectedGroupName = computed(() => selectedGroupKey.value.slice(NAMED_GROUP_PREFIX.length))
 
-// 轮询降频拆分（P8）：账号列表/活跃账号/调度统计是离频变化数据，8s 轮询；
-// 预设方案与分组只在用户操作后变化（各 mutation 已自行刷新），降到 60s
-// 即可，把周期请求数从 5 个/8s 降到 3 个/8s + 2 个/60s。
+// 账号池每 8 秒、预设和分组各每 60 秒。返回时沿用各自的到期时间，
+// 不能因一项失败或正在重读就重复拉取另一项。手动刷新仍核对全部数据。
 const readPool = () => accountsStore.fetchAll('join')
 async function readDirectory() {
   const results = await Promise.all([accountsStore.fetchPresets(), accountsStore.fetchGroups()])
@@ -60,7 +59,9 @@ async function readDirectory() {
 }
 const poolPollInterval = 8000
 usePolling(readPool, poolPollInterval, { initialDelayMs: accountsStore.initialPoolDelay('full', poolPollInterval) })
-usePolling(readDirectory, 60000)
+const directoryInterval = 60000
+usePolling(accountsStore.fetchPresets, directoryInterval, { initialDelayMs: accountsStore.initialPresetDelay(directoryInterval) })
+usePolling(accountsStore.fetchGroups, directoryInterval, { initialDelayMs: accountsStore.initialGroupDelay(directoryInterval) })
 usePageRefresh(async () => (await readPool()) ?? refreshSuperseded)
 usePageRefresh(readDirectory)
 

@@ -190,8 +190,10 @@ export const accountsApi = {
     return receipt
   },
 
-  listGroups(signal?: AbortSignal): Promise<string[]> {
-    return request<string[]>('/api/accounts/groups/list', { signal })
+  async listGroups(signal?: AbortSignal): Promise<string[]> {
+    const groups = await request<unknown>('/api/accounts/groups/list', { signal, expectedStatus: 200 })
+    if (!Array.isArray(groups) || !groups.every(group => typeof group === 'string')) throw new Error('分组列表不完整')
+    return groups
   },
 
   batchToggleGroup(group: string, enabled: boolean): Promise<{ ok: boolean; count: number; group: string; enabled: boolean }> {

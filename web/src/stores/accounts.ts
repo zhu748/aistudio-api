@@ -52,23 +52,29 @@ type ReadMode = 'join' | 'fresh'
 type PoolRead = (signal: AbortSignal, current: () => boolean) => Promise<boolean | undefined>
 
 // 同一会话、同一种读取才共享在途结果。写后对账必须另起一代，不能复用写前的快照。
-function usePoolRead(trackDeadline = false) {
+function usePoolRead() {
   const owner = useReadOwner()
   let pending: { session: number; read: PoolRead; result: Promise<boolean | undefined> } | undefined
 
   // Keep timing only; the snapshot remains in the existing store.
-  const succeeded = trackDeadline ? new Map<PoolRead, { session: number; at: number }>() : undefined
+  const succeeded = new Map<PoolRead, { session: number; at: number; tick: number }>()
+  function invalidate() {
+    succeeded.clear()
+    pending = undefined
+    owner.cancel()
+  }
+
   function run(read: PoolRead, mode: ReadMode) {
     const session = getTokenGeneration()
     if (mode === 'join' && pending?.session === session && pending.read === read) return pending.result
-    if (mode === 'fresh') succeeded?.clear()
-    else succeeded?.delete(read)
+    if (mode === 'fresh') succeeded.clear()
+    else succeeded.delete(read)
     const signal = owner.begin()
     if (!signal) return Promise.resolve(undefined)
     const current = () => owner.owns(signal) && session === getTokenGeneration()
     const result = read(signal, current).then(ok => {
-      if (succeeded && current()) {
-        if (ok === true) succeeded.set(read, { session, at: performance.now() })
+      if (current()) {
+        if (ok === true) succeeded.set(read, { session, at: Date.now(), tick: performance.now() })
         // A current partial failure may mix newly read fields with the older
         // full report. Do not defer revalidation on either view.
         else if (ok === false) succeeded.clear()
@@ -88,15 +94,20 @@ function usePoolRead(trackDeadline = false) {
     // Let the current view join, or supersede an unfinished read of the
     // other view. A pending read could have an incomplete/failed snapshot.
     if (pending?.session === session) return 0
-    const last = succeeded?.get(read)
-    return last?.session === session ? Math.max(0, last.at + intervalMs - performance.now()) : 0
+    const last = succeeded.get(read)
+    if (last?.session !== session) return 0
+    // As for dashboard metrics, a suspended monotonic clock or a wall clock
+    // correction must not buy an old snapshot another polling interval.
+    const age = Date.now() - last.at
+    if (age < 0) return 0
+    return Math.max(0, intervalMs - Math.max(age, performance.now() - last.tick))
   }
-  return { run, remaining }
+  return { run, remaining, invalidate }
 }
 
 function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise<T[]>) {
   const state = ref<'loading' | 'ready' | 'error'>('loading')
-  const { run } = usePoolRead()
+  const { run, remaining, invalidate } = usePoolRead()
   const read: PoolRead = async (signal, current) => {
     try {
       const data = await list(signal)
@@ -110,7 +121,12 @@ function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise
       return false
     }
   }
-  return { state, refresh: (mode: ReadMode = 'join') => run(read, mode) }
+  return {
+    state,
+    refresh: (mode: ReadMode = 'join') => run(read, mode),
+    initialDelay: (intervalMs: number) => remaining(read, intervalMs),
+    invalidate,
+  }
 }
 
 export const useAccountsStore = defineStore('accounts', () => {
@@ -210,9 +226,11 @@ export const useAccountsStore = defineStore('accounts', () => {
   const poolHealth = computed(() => summary.value.counts)
   const sidebarReady = computed(() => summary.value.sidebarReady)
 
-  const { run: runPool, remaining: remainingPool } = usePoolRead(true)
-  const { state: presetState, refresh: fetchPresets } = useDirectory(presets, signal => accountsApi.listPresets(signal))
-  const { state: groupState, refresh: fetchGroups } = useDirectory(groups, signal => accountsApi.listGroups(signal))
+  const { run: runPool, remaining: remainingPool, invalidate: invalidatePool } = usePoolRead()
+  const presetReads = useDirectory(presets, signal => accountsApi.listPresets(signal))
+  const groupReads = useDirectory(groups, signal => accountsApi.listGroups(signal))
+  const { state: presetState, refresh: fetchPresets } = presetReads
+  const { state: groupState, refresh: fetchGroups } = groupReads
   // fetchAll 错误去重：同一错误文本只弹一次 toast，恢复后重新武装
   let lastFetchError = ''
 
@@ -239,6 +257,10 @@ export const useAccountsStore = defineStore('accounts', () => {
     const session = getTokenGeneration()
     if (accountSession === session) return
     accountSession = session
+    invalidatePool()
+    presetReads.invalidate()
+    groupReads.invalidate()
+    importing.value = false
     applyingPresetId.value = null
     deletingPresetId.value = null
     batchAction.value = null
@@ -418,6 +440,10 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
+  function refreshPoolAndGroups() {
+    return Promise.all([fetchAll(), fetchGroups('fresh')])
+  }
+
   async function updateAccountGroup(id: string, group: string, revision: string) {
     return withAction(() => {
       if (!validProfileRevision(revision)) throw new Error(groupUpgrade)
@@ -426,7 +452,7 @@ export const useAccountsStore = defineStore('accounts', () => {
       success: '分组已更新',
       failure: '更新分组失败',
       refreshOnError: true,
-      refresh: () => Promise.all([fetchAll(), fetchGroups('fresh')]),
+      refresh: refreshPoolAndGroups,
     })
   }
 
@@ -466,7 +492,13 @@ export const useAccountsStore = defineStore('accounts', () => {
             await fetchAll()
           }
         }
-        if (!(err instanceof ApiError) || err.status === 0 || err.status >= 500) {
+        if (!(err instanceof ApiError) || err.status < 400 || err.status >= 500) {
+          // The write might have landed. Don't replay or fetch on a failed
+          // submission, but don't defer the next check on a pre-write poll.
+          if (session === getTokenGeneration()) {
+            presetReads.invalidate()
+            if (presetState.value === 'loading') presetState.value = 'error'
+          }
           throw Object.assign(new Error('未能确认快照保存结果。请在本窗口原样重试；修改内容或重新打开将新建方案。'), { cause: err })
         }
         throw err
@@ -570,7 +602,7 @@ export const useAccountsStore = defineStore('accounts', () => {
       success: deleted => deleted ? success : useToastStore().info('子账号已不存在，本次未执行删除。'),
       failure: '删除失败',
       refreshOnError: true,
-      refresh: () => Promise.all([fetchAll(), fetchGroups('fresh')]),
+      refresh: refreshPoolAndGroups,
     })
   }
 
@@ -655,43 +687,31 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function importCookies(payload: ImportCookiesRequest) {
+  // Imports can add groups too. A missing receipt may still mean a write.
+  async function runImport<T>(submit: () => Promise<T>, success: (result: T) => string, failure: string) {
+    const session = getTokenGeneration()
     importing.value = true
     try {
-      const res = await withAction(() => accountsApi.importCookies(payload), {
-        success: (result) => `导入成功: 解析出 ${result.cookie_count} 个 Cookie (u/${result.auth_user})`,
-        failure: '导入失败',
-      })
-      return res !== null
+      const result = await withAction(submit, { success, failure, refresh: refreshPoolAndGroups, refreshOnError: true })
+      return result !== null
     } finally {
-      importing.value = false
+      if (session === getTokenGeneration()) importing.value = false
     }
   }
 
-  async function probeAndImport(payload: ProbeAndImportRequest) {
-    importing.value = true
-    try {
-      const res = await withAction(() => accountsApi.probeAndImport(payload), {
-        success: (result) => `已完成探测并导入 ${result.imported_count} 个账号`,
-        failure: '自动探活导入失败',
-      })
-      return res !== null
-    } finally {
-      importing.value = false
-    }
+  function importCookies(payload: ImportCookiesRequest) {
+    return runImport(() => accountsApi.importCookies(payload),
+      result => `导入成功: 解析出 ${result.cookie_count} 个 Cookie (u/${result.auth_user})`, '导入失败')
   }
 
-  async function importBundle(payload: ImportBundleRequest) {
-    importing.value = true
-    try {
-      const res = await withAction(() => accountsApi.importBundle(payload), {
-        success: (result) => `批量导入成功: 已入库 ${result.imported_count} 个账号`,
-        failure: '批量导入失败',
-      })
-      return res !== null
-    } finally {
-      importing.value = false
-    }
+  function probeAndImport(payload: ProbeAndImportRequest) {
+    return runImport(() => accountsApi.probeAndImport(payload),
+      result => `已完成探测并导入 ${result.imported_count} 个账号`, '自动探活导入失败')
+  }
+
+  function importBundle(payload: ImportBundleRequest) {
+    return runImport(() => accountsApi.importBundle(payload),
+      result => `批量导入成功: 已入库 ${result.imported_count} 个账号`, '批量导入失败')
   }
 
   async function detectAccountEmail(id: string) {
@@ -731,6 +751,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     fetchAll,
     fetchDashboard,
     initialPoolDelay,
+    initialPresetDelay: presetReads.initialDelay,
+    initialGroupDelay: groupReads.initialDelay,
     syncReadSession,
     activateAccount,
     deleteAccount,
