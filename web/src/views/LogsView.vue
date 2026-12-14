@@ -8,7 +8,9 @@ import { useAuthStore } from '@/stores/auth.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { LogEntry } from '@/types'
 import { useRoute } from 'vue-router'
-import { logReturnKey, type LivePosition, type LogAnchor, type LogReturn } from '@/components/logs/logReturn.ts'
+import {
+  logReturnKey, unconfirmedArchive, type ArchivePosition, type LivePosition, type LogAnchor, type LogReturn,
+} from '@/components/logs/logReturn.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -50,10 +52,13 @@ const logReturn = inject(logReturnKey, null)
 let resuming: (LogReturn & LivePosition) | undefined
 const returned = logReturn?.take(route.fullPath, reuseLogView)
 const previousPosition = returned && 'live' in returned ? returned : undefined
-const previousLive = returned && 'page' in returned ? returned.standby : previousPosition
+const archiveVisit = returned && 'page' in returned ? returned : undefined
+const previousLive = archiveVisit?.standby ?? previousPosition
 const panel = ref<InstanceType<typeof HistoricalLogsPanel>>()
-const previous = shallowRef(returned && 'page' in returned ? returned : undefined)
-const historical = ref(!!previous.value)
+const previous = shallowRef<ArchivePosition | undefined>(returned === null
+  ? unconfirmedArchive(linked.value.search ?? '')
+  : archiveVisit ?? previousPosition?.archive)
+const historical = ref(!!archiveVisit)
 if (returned) applyScope(returned)
 function applyScope({ category: selected, request, model, account }: LogReturn) {
   category.value = selected
@@ -345,12 +350,12 @@ function alignViewport(pane: HTMLElement, target: LogAnchor) {
   return true
 }
 
-let viewport = previous.value?.viewport
+let viewport = archiveVisit?.viewport
 let pendingViewport: { target: LogAnchor; top: number } | undefined
 watch(historical, archive => {
   restoring.value = undefined
   if (archive) viewport = captureViewport()
-  else previous.value = undefined
+  else previous.value = panel.value?.position()
 })
 // Show retained rows immediately, even when paused. After an archive history
 // return there are no retained rows: only the normal subscription can supply them.
@@ -379,11 +384,11 @@ function readLogPosition(request = ''): LogReturn | undefined {
     // link nor a meaningful height. Carry the unclaimed target forward.
     const pending = restoring.value
     if (pending) return {
-      ...scope, ...controls, height: pending.height,
+      ...scope, ...controls, archive: previous.value, height: pending.height,
       anchor: document.activeElement === document.body ? pending.anchor : undefined,
     }
     return {
-      ...scope, ...controls, height: liveSection.value.offsetHeight,
+      ...scope, ...controls, archive: previous.value, height: liveSection.value.offsetHeight,
       anchor: request ? captureAnchor(pane, request) : undefined,
     }
   }
@@ -397,6 +402,7 @@ function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined
     const source = readLogPosition()
     // The stream may continue, but the new entry owns neither position.
     discardPosition()
+    previous.value = undefined
     return source
   }
   if (!next || !('live' in next) || !next.live || next.anchor || !live.value || historical.value || restoring.value) return
@@ -410,6 +416,7 @@ function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined
 
 watch(linked, (next, old) => {
   if (resuming) {
+    previous.value = resuming.archive
     applyScope(resuming)
     level.value = resuming.level
     order.value = resuming.order
@@ -426,6 +433,16 @@ watch(linked, (next, old) => {
     searchInput.value = search.value = next.search ?? ''
     linkedSearchRevision.value++
   }
+})
+
+// The live keyword seeds only the first archive visit. Changing a shared
+// filter invalidates the page, not the applied query or the unsent draft.
+// A new history entry brings its own bookmark and scope together.
+watch([previous, linkedSearchRevision, category, requestId, model, accountId], ([saved, revision], [prior, old]) => {
+  if (historical.value || !saved || saved !== prior) return
+  const reset = { ...saved, page: 1, top: 0, height: 0 }
+  if (revision !== old) reset.search = reset.draftSearch = searchInput.value
+  previous.value = reset
 })
 
 // Capture only on a committed departure. The original row is still in the

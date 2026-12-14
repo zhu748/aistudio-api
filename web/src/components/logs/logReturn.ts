@@ -10,6 +10,13 @@ export interface ArchivePosition {
   level: string
   draftSearch: string
   draftLevel: string
+  needsQuery?: boolean
+}
+
+// Missing history must not turn a tab switch into a broader query. Retain
+// this state like any other bookmark until the user submits the form.
+export function unconfirmedArchive(search: string, level = 'INFO'): ArchivePosition {
+  return { page: 1, top: 0, height: 0, search, level, draftSearch: search, draftLevel: level, needsQuery: true }
 }
 
 interface LiveControls {
@@ -25,9 +32,10 @@ export type LogAnchor = { ring: string; seq: number; offset: number }
 export interface LivePosition extends LiveControls {
   height: number
   anchor?: LogAnchor
+  archive?: ArchivePosition
 }
 
-// The archive tab hides (but does not reset) the live controls.
+// Keep the other tab’s controls, never its rows or a nested history entry.
 type ArchiveReturn = ArchivePosition & { standby?: LiveControls; viewport?: LogAnchor }
 export type LogReturn = (ArchiveReturn | LivePosition) & {
   category: string
@@ -49,7 +57,7 @@ function stringLength(fields: object) {
 export function createLogReturn() {
   const history = createHistoryReturns<LogReturn>(query => {
     const anchor = 'live' in query ? query.anchor : query.viewport
-    const controls = 'page' in query ? query.standby : undefined
+    const controls = 'page' in query ? query.standby : query.archive
     return stringLength(query) + (controls ? stringLength(controls) : 0) + (anchor?.ring.length ?? 0)
   })
   let mounted: HistoryEntry | undefined

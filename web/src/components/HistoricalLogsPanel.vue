@@ -6,9 +6,9 @@ import { operationsApi } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
 import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
-import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
-import type { ArchivePosition } from '@/components/logs/logReturn.ts'
+import { unconfirmedArchive, type ArchivePosition } from '@/components/logs/logReturn.ts'
 
 const props = defineProps<{
   previous?: ArchivePosition
@@ -19,6 +19,7 @@ const props = defineProps<{
   initialSearch?: string
   linkedSearchRevision: number
 }>()
+const needsQuery = ref(!!props.previous?.needsQuery)
 const search = ref(props.previous?.draftSearch ?? props.initialSearch ?? '')
 const level = ref(props.previous?.draftLevel ?? 'INFO')
 function archiveFilters() {
@@ -49,6 +50,7 @@ const controls = ref<HTMLElement>()
 const draft = computed(() => search.value !== displayedFilters.value.search || level.value !== displayedFilters.value.level)
 const turnError = ref(false)
 function position(): ArchivePosition | undefined {
+  if (needsQuery.value) return unconfirmedArchive(search.value, level.value)
   if (!panel.value || !pane.value) return
   const { page, filters: { search: applied, level: severity } } = returnTarget()
   return {
@@ -118,6 +120,7 @@ function submitDraft() {
   cancelScopeQuery()
   restoring.value = undefined
   turnError.value = false
+  needsQuery.value = false
   return load(1, archiveFilters())
 }
 function filterByFp(fp: string) {
@@ -125,18 +128,22 @@ function filterByFp(fp: string) {
   void submitDraft()
 }
 usePageRefresh(() => {
+  if (needsQuery.value) return refreshSuperseded
   // The scope watcher already submitted these filters. Don't start a second read
   // or pick up later unsubmitted edits when the typing timer expires.
   cancelScopeQuery()
   return refresh()
 })
-onMounted(() => load(props.previous?.page))
+onMounted(() => {
+  if (!needsQuery.value) void load(props.previous?.page)
+})
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
     () => props.category, () => props.requestId, () => props.model, () => props.accountId],
   ([text, linked, ...scope], [oldText, oldLinked, ...previous]) => {
     // Archive search can be an unsubmitted local draft. Unrelated URL fields don't own it.
     if (text !== oldText || linked !== oldLinked) search.value = text ?? ''
+    if (needsQuery.value) return
     restoring.value = undefined
     clear(archiveFilters())
     if (scopeTimer === undefined && scope.every((value, i) => value === previous[i])) {
@@ -223,7 +230,15 @@ onUnmounted(() => {
       {{ error }}
     </p>
     <ArchiveNotice :page="displayed" />
+    <p
+      v-if="needsQuery"
+      role="status"
+      class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+    >
+      未能恢复上次归档筛选。请核对条件，再点击“查询归档”。
+    </p>
     <section
+      v-else
       class="min-w-0 rounded-2xl border border-slate-800 bg-[#11182a] text-slate-200 shadow-sm"
       aria-labelledby="archive-log-title"
     >

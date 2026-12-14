@@ -350,6 +350,7 @@ test('a log return is bounded, session-owned and consumed once for the matching 
       { ...archiveReturn, draftSearch: 'Q'.repeat(8192) },
       { ...archiveReturn, viewport: { ...backToLive.anchor, ring: 'X'.repeat(8192) } },
       { ...backToLive, search: 'X'.repeat(8192) },
+      { ...backToLive, archive: { ...archiveBookmark, draftSearch: 'X'.repeat(8150) } },
       { ...backToLive, anchor: { ...backToLive.anchor, ring: 'X'.repeat(8192) } },
     ]) {
       visit(large)
@@ -1875,4 +1876,121 @@ test.each(['return', 'key', 'missing'])('the live tab after Back waits for its f
   snapshot(102, mode === 'missing' ? 'B' : 'A')
   await nextTick()
   expect(pane.scrollTop).toBe(mode === 'return' ? 277 : 0)
+})
+
+const archiveBookmark: ArchivePosition = {
+  page: 2, top: 675, height: 840, search: 'applied', level: 'WARNING', draftSearch: 'typing', draftLevel: 'ERROR',
+}
+
+test.each(['paused', 'live', 'edit live', 'reconnect', 'same scope'])(
+  'the live tab retains the separate archive query, draft and position: %s', async mode => {
+    const ui = liveRows()
+    const { d } = ui
+    d.live.value = mode !== 'paused'
+    d.modelFilter.value = 'fixture'
+    d.historical.value = true
+    await nextTick()
+    const position = mock(() => archiveBookmark)
+    d.panel.value = { position }
+    d.historical.value = false
+    await nextTick()
+    expect(position).toHaveBeenCalledTimes(1)
+    d.panel.value = undefined
+    if (mode === 'edit live') { d.searchInput.value = 'live only'; d.level.value = 'DEBUG' }
+    if (mode === 'same scope') d.modelFilter.value = ' fixture '
+    if (mode === 'reconnect') await d.connectStream()
+    await nextTick()
+    d.historical.value = true
+    await nextTick()
+    jest.advanceTimersByTime(400)
+    expect(d.previous.value).toEqual(archiveBookmark)
+    expect(d.search.value).toBe(mode === 'edit live' ? 'live only' : '')
+  },
+)
+
+test.each(['requestFilter', 'modelFilter', 'accountFilter', 'category', 'linked search'])(
+  'editing %s in live resets only the affected archive controls', async field => {
+    const ui = liveRows(false, {}, slot({ ...backToLive, archive: archiveBookmark }))
+    const { d } = ui
+    expect(d.historical.value).toBe(false)
+    if (field === 'linked search') await ui.navigate({ search: 'linked' })
+    else d[field].value = 'changed'
+    await nextTick()
+    d.historical.value = true
+    await nextTick()
+    const expected = { ...archiveBookmark, page: 1, top: 0, height: 0 }
+    if (field === 'linked search') expected.search = expected.draftSearch = 'linked'
+    expect(d.previous.value).toEqual(expected)
+  },
+)
+
+test.each(['paused', 'waiting', 'ready'])('a %s live history return carries the hidden archive without reading it', async mode => {
+  const saved = slot({ ...backToLive, live: mode !== 'paused', archive: archiveBookmark })
+  const read = spyOn(operationsApi, 'logs')
+  const ui = liveRows(false, {}, saved)
+  const { d } = ui
+  d.logContainer.value = {}
+  d.liveSection.value = { offsetHeight: 720 }
+  if (mode === 'ready') { ui.ready(); ui.snapshot(3, ['row text']); await nextTick() }
+  ui.leave('other')
+  const result = saved.displace.mock.results[0].value
+  expect(result.archive).toEqual(archiveBookmark)
+  expect(result.live).toBe(mode !== 'paused')
+  expect(JSON.stringify(result)).not.toContain('row text')
+  expect(read).not.toHaveBeenCalled()
+})
+
+test('in-place live traversal restores only its own hidden archive; a fresh entry inherits none', async () => {
+  const owner = slot()
+  const take = spyOn(owner, 'take')
+  const ui = liveRows(false, {}, owner)
+  const { d } = ui
+  d.logContainer.value = {}
+  d.liveSection.value = { offsetHeight: 720 }
+  const reuse = take.mock.calls[0]![1]!
+  const target = { ...backToLive, anchor: undefined, archive: archiveBookmark }
+  const next = { ...target, model: 'next', archive: { ...archiveBookmark, top: 325, draftSearch: 'new' } }
+  expect(reuse(target)?.archive).toBeUndefined()
+  await ui.navigate({ model: 'first' })
+  expect(reuse(next)?.archive).toEqual(archiveBookmark)
+  await ui.navigate({ model: 'second' })
+  expect(reuse(target)?.archive).toEqual(next.archive)
+  await ui.navigate({ model: 'first' })
+  expect(reuse(undefined)?.archive).toEqual(archiveBookmark)
+  await ui.navigate({ model: 'first', extra: 'branch' })
+  d.historical.value = true
+  await nextTick()
+  expect(d.previous.value).toBeUndefined()
+})
+
+test('a lost visit starts paused and requires an explicit query in the archive too', async () => {
+  const owner = slot(null)
+  const ui = filters({ search: 'linked' }, false, owner)
+  const { d } = ui
+  expect(d.live.value).toBe(false)
+  d.logContainer.value = {}
+  d.liveSection.value = { offsetHeight: 710 }
+  d.modelFilter.value = 'changed'
+  await nextTick()
+  ui.leave('')
+  expect(owner.displace.mock.results[0].value.archive).toMatchObject({ needsQuery: true, draftSearch: 'linked' })
+})
+
+test.each(['refresh', 'scope', 'linked'])('an unconfirmed archive blocks automatic %s until explicit submission', async mode => {
+  const { d, props, read } = panel({ ...archiveBookmark, needsQuery: true })
+  if (mode === 'scope') props.model = 'other'
+  if (mode === 'linked') props.initialSearch = 'linked'
+  await nextTick()
+  jest.advanceTimersByTime(400)
+  expect(await refreshCurrentPage()).toBe(refreshSuperseded)
+  expect(read).not.toHaveBeenCalled()
+  d.search.value = 'reviewed'
+  expect(d.position()).toMatchObject({ needsQuery: true, draftSearch: 'reviewed', draftLevel: 'ERROR' })
+  await d.submitDraft()
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(Object.fromEntries(read.mock.calls[0]![0])).toMatchObject({
+    page: '1', search: 'reviewed', level: 'ERROR', model: mode === 'scope' ? 'other' : '',
+  })
+  await refreshCurrentPage()
+  expect(read).toHaveBeenCalledTimes(2)
 })
