@@ -195,7 +195,7 @@ function poolFixture() {
     [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot': preset,
     '/api/accounts/A/group': account('A'), '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
   }
-  spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+  const requests = spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
     const path = new URL(String(url), 'http://localhost').pathname
     calls.push(path)
     const gate = gates.get(path)
@@ -214,7 +214,7 @@ function poolFixture() {
     gates.set(path, gate)
     return gate
   }
-  return { calls, directory, pool, hold, fail, preset, data }
+  return { calls, directory, pool, hold, fail, preset, data, requests }
 }
 
 test('account page refresh includes both directories, waits for them, and reports partial failure without clearing data', async () => {
@@ -491,5 +491,87 @@ test.each([true, false])('a row showing enabled=%p sends the intended state inst
     await vm.handleToggleEnabled()
     expect(writes).toEqual([{ enabled: !enabled }])
     expect(reads).toEqual(['/api/accounts', '/api/accounts/active', '/rotation'])
+  } finally { stop() }
+})
+
+const { default: GroupEditor } = await import('account-refresh:components/accounts/AccountGroupEditor')
+async function openGroup(group = 'Blue') {
+  const row = { ...account('A'), group }
+  const mounted = await mount(GroupEditor, { account: row })
+  mounted.vm.store.accounts = [{ ...row }]
+  return mounted
+}
+
+test('an account moving out of a filter keeps the draft; the new group must be acknowledged without auto-saving', async () => {
+  const { vm, stop } = await openGroup()
+  const { calls } = poolFixture()
+  try {
+    vm.draft.value = 'draft'
+    vm.store.accounts = [{ ...account('A'), group: 'Green' }]
+    await vm.save()
+    expect(vm.canSave.value).toBe(false)
+    expect(vm.draft.value).toBe('draft')
+    vm.reviewChange()
+    expect(vm.canSave.value).toBe(true)
+    expect(vm.draft.value).toBe('draft')
+    vm.store.accounts = []
+    await vm.save()
+    expect(vm.canSave.value).toBe(false)
+    expect(calls).toEqual([])
+  } finally { stop() }
+})
+
+test.each(['Blue', '', ' Blue '])('submit the raw group %j once, even when displayed or edited with normalization', async group => {
+  const { vm, stop } = await openGroup(group)
+  const { calls, hold, requests } = poolFixture()
+  const path = '/api/accounts/A/group'
+  try {
+    await vm.save()
+    expect(calls).toEqual([])
+    vm.draft.value = ' 新组 '
+    const pending = hold(path)
+    const saved = vm.save()
+    await vm.save()
+    expect(calls).toEqual([path])
+    const [, init] = requests.mock.calls[0]!
+    expect(init?.method).toBe('PUT')
+    expect(JSON.parse(String(init?.body))).toEqual({ group: '新组', expected_group: group })
+    pending.release()
+    await saved
+  } finally { stop() }
+})
+
+test('IME confirmation and cancellation are not account changes; conflict refresh is not a retry', async () => {
+  const { vm, stop } = await openGroup()
+  const { calls, data, hold } = poolFixture()
+  const path = '/api/accounts/A/group'
+  try {
+    vm.draft.value = '输入中'
+    for (const key of ['Enter', 'Escape']) {
+      const stopPropagation = mock(() => {})
+      vm.onKeydown({ key, isComposing: true, stopPropagation })
+      expect(stopPropagation).toHaveBeenCalledTimes(1)
+    }
+    expect(calls).toEqual([])
+    data['/api/accounts'] = [{ ...account('A'), group: 'other' }]
+    const stale = hold(path)
+    const saving = vm.save()
+    stale.resolve(Response.json({ detail: 'stale' }, { status: 409 }))
+    await saving
+    expect([vm.saving.value, vm.draft.value, vm.current.value, vm.canSave.value]).toEqual([false, '输入中', 'other', false])
+    await vm.save()
+    expect(calls.filter(p => p === path)).toHaveLength(1)
+  } finally { stop() }
+})
+
+test('reviewing an externally changed group does not turn an untouched input into a restore request', async () => {
+  const { vm, stop } = await openGroup()
+  const { calls } = poolFixture()
+  try {
+    vm.store.accounts = [{ ...account('A'), group: 'other' }]
+    vm.reviewChange()
+    expect(vm.draft.value).toBe('other')
+    await vm.save()
+    expect(calls).toEqual([])
   } finally { stop() }
 })

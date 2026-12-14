@@ -15,7 +15,6 @@ import {
   RefreshCw,
   Mail,
   Tag,
-  Check,
   Globe,
   ShieldAlert,
   ExternalLink,
@@ -36,6 +35,7 @@ const emit = defineEmits<{
   activate: []
   delete: []
   editName: []
+  editGroup: []
   clearCooldown: []
   clearModel: [model: string]
   select: []
@@ -67,8 +67,6 @@ const accountsStore = useAccountsStore()
 const detectingEmail = ref(false)
 const detectingTier = ref(false)
 const togglingEnabled = ref(false)
-const editingGroup = ref(false)
-const groupInput = ref('')
 
 const accountTier = computed(() => {
   return props.account.tier || 'Free'
@@ -95,20 +93,6 @@ async function handleToggleEnabled() {
     await accountsStore.toggleAccountEnabled(props.account.id, !isEnabled.value)
   } finally {
     togglingEnabled.value = false
-  }
-}
-
-function startEditGroup() {
-  groupInput.value = props.account.group || 'default'
-  editingGroup.value = true
-}
-
-async function saveGroup() {
-  if (!editingGroup.value) return
-  const target = groupInput.value.trim() || 'default'
-  editingGroup.value = false
-  if (target !== (props.account.group || 'default')) {
-    await accountsStore.updateAccountGroup(props.account.id, target)
   }
 }
 
@@ -240,41 +224,16 @@ async function handleDetectTier() {
               {{ detectingTier ? '探测中…' : accountTier }}
             </button>
 
-            <!-- Group Tag / Inline Editor -->
-            <div class="inline-flex min-w-0 max-w-full items-center">
-              <div
-                v-if="editingGroup"
-                class="flex items-center gap-1"
-              >
-                <input
-                  v-model="groupInput"
-                  type="text"
-                  class="px-1.5 py-0.5 text-[11px] font-mono border border-brand-400 rounded focus:outline-none w-20"
-                  aria-label="账号分组"
-                  placeholder="group"
-                  @keydown.enter="saveGroup"
-                  @blur="saveGroup"
-                >
-                <button
-                  type="button"
-                  class="text-emerald-600 hover:text-emerald-700 cursor-pointer"
-                  aria-label="保存分组"
-                  @click="saveGroup"
-                >
-                  <Check class="w-3 h-3" />
-                </button>
-              </div>
-              <button
-                v-else
-                type="button"
-                class="inline-flex min-w-0 items-center gap-1 rounded border border-slate-200/80 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
-                title="点击修改所属分组"
-                @click="startEditGroup"
-              >
-                <Tag class="size-2.5 shrink-0 text-slate-500" />
-                <span class="min-w-0 max-w-30 truncate">{{ account.group || 'default' }}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              class="inline-flex min-w-0 max-w-full items-center gap-1 rounded border border-slate-200/80 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+              title="点击修改所属分组"
+              aria-haspopup="dialog"
+              @click="emit('editGroup')"
+            >
+              <Tag class="size-2.5 shrink-0 text-slate-500" />
+              <span class="min-w-0 max-w-30 truncate">{{ account.group || 'default' }}</span>
+            </button>
 
             <!-- Per-Account Proxy Badge -->
             <span

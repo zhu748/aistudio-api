@@ -136,6 +136,7 @@ var (
 	ErrCookiesChanged     = errors.New("账号 Cookie 已变化，请重试")
 	ErrAccountProbeStale  = errors.New("探测期间账号已更新，请重新探测")
 	ErrCookieGroupChanged = errors.New("分组账号列表已变化，请刷新后重试")
+	ErrGroupChanged       = errors.New("账号所属分组已变化，请核对后再保存")
 )
 
 // IsValidAccountID validates an account ID and blocks path traversal tokens.
@@ -1167,6 +1168,29 @@ func SessionAnchor(cookies map[string]string) string {
 		}
 	}
 	return ""
+}
+
+// SetGroup compares the original group and changes it under the same lock.
+// A nil expected group preserves the unconditional update used by older clients.
+func (s *Store) SetGroup(id, group string, expected *string) (Meta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.accounts[id]
+	if old == nil {
+		return Meta{}, ErrAccountNotFound
+	}
+	if expected != nil && old.Group != *expected {
+		return Meta{}, ErrGroupChanged
+	}
+	if old.Group == group {
+		return cloneMeta(old), nil
+	}
+	next := *old
+	next.Group = group
+	if err := s.saveMetaLocked(next, old); err != nil {
+		return Meta{}, err
+	}
+	return cloneMeta(&next), nil
 }
 
 // Groups returns the distinct account groups.

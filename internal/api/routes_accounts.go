@@ -465,14 +465,15 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
 	case action == "group" && r.Method == http.MethodPut:
 		var body struct {
-			Group *string `json:"group"`
+			Group         *string `json:"group"`
+			ExpectedGroup *string `json:"expected_group"`
 		}
 		if err := decodeBody(r, &body); err != nil || body.Group == nil {
 			s.writeJSON(w, 400, map[string]any{"detail": "group is required"})
 			return
 		}
-		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Group = *body.Group })
-		if !ok {
+		meta, err := s.Store.SetGroup(id, *body.Group, body.ExpectedGroup)
+		if !s.accountEditOK(w, err) {
 			return
 		}
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
@@ -574,13 +575,19 @@ func (s *Server) commitAccountProbe(w http.ResponseWriter, before accounts.Meta,
 
 func (s *Server) editAccount(w http.ResponseWriter, id string, edit func(*accounts.Meta)) (accounts.Meta, bool) {
 	meta, err := s.Store.Edit(id, edit)
+	return meta, s.accountEditOK(w, err)
+}
+
+func (s *Server) accountEditOK(w http.ResponseWriter, err error) bool {
 	switch {
+	case errors.Is(err, accounts.ErrGroupChanged):
+		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
 	case errors.Is(err, accounts.ErrAccountNotFound):
 		s.writeJSON(w, 404, map[string]any{"detail": err.Error()})
 	case err != nil:
 		s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
 	}
-	return meta, err == nil
+	return err == nil
 }
 
 func validPortString(port string) bool {

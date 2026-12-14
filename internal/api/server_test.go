@@ -390,3 +390,64 @@ func TestAPIFixtureRestoresSnapshotDirectory(t *testing.T) {
 		t.Fatalf("next snapshot would reopen a removed directory: got %q, want %q", got, outerDir)
 	}
 }
+
+func TestAccountGroupChangeChecksOriginalAndKeepsOtherFields(t *testing.T) {
+	srv, _ := newTestServer(t, "pw")
+	if err := srv.Store.Create(accounts.Meta{ID: "row", Group: "Blue", Name: "keep"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	put := func(body string, status int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/accounts/row/group", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer pw")
+		h.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s: got %d %s, want %d", body, rec.Code, rec.Body, status)
+		}
+	}
+	put(`{"group":"蓝/绿","expected_group":"Blue"}`, 200)
+	put(`{"group":"stale","expected_group":"Blue"}`, 409)
+	put(`{"group":"stale","expected_group":""}`, 409)
+	put(`{"expected_group":"蓝/绿"}`, 400)
+	restored, err := accounts.NewStore(srv.Store.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, ok := restored.Get("row"); !ok || row.Group != "蓝/绿" || row.Name != "keep" {
+		t.Fatalf("stale update changed the stored account: %+v", row)
+	}
+	put(`{"group":""}`, 200) // Legacy writers need not send a condition.
+	put(`{"group":"stale","expected_group":"default"}`, 409)
+	put(`{"group":"new","expected_group":""}`, 200)
+}
+
+func TestConcurrentAccountGroupChangeHasOneWinner(t *testing.T) {
+	srv, _ := newTestServer(t, "pw")
+	if err := srv.Store.Create(accounts.Meta{ID: "row", Group: "initial"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	start := make(chan struct{})
+	result := make(chan int, 8)
+	for _, name := range []string{"A", "B", "C", "D", "E", "F", "G", "H"} {
+		go func() {
+			rec := httptest.NewRecorder()
+			body := `{"expected_group":"initial","group":"` + name + `"}`
+			req := httptest.NewRequest(http.MethodPut, "/api/accounts/row/group", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer pw")
+			<-start
+			h.ServeHTTP(rec, req)
+			result <- rec.Code
+		}()
+	}
+	close(start)
+	counts := map[int]int{}
+	for range cap(result) {
+		counts[<-result]++
+	}
+	if counts[200] != 1 || counts[409] != 7 {
+		t.Fatalf("concurrent moves from one source: %v", counts)
+	}
+}

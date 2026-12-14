@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, toRef, onMounted, watch } from 'vue'
+import { ref, shallowRef, computed, toRef, onMounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
 import { accountsApi } from '@/api/accounts.ts'
@@ -18,6 +18,7 @@ import { useCookieGroups } from './useCookieGroups.ts'
 import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
 import AccountRow from './AccountRow.vue'
+import AccountGroupEditor from './AccountGroupEditor.vue'
 import Button from '@/components/ui/Button.vue'
 import { Cookie, Search, SearchX, Layers, Clock, Trash2, Plus, ChevronsUpDown, ListChecks } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
@@ -63,6 +64,14 @@ const statusFilter = ref<StatusKey>('all')
 const selectedIds = ref<Set<string>>(new Set())
 const batchMode = ref(false)
 const batching = ref(false)
+const groupEditor = shallowRef<AccountWithStats>()
+async function closeGroupEditor() {
+  groupEditor.value = undefined
+  await nextTick()
+  // 分组变化可能使原按钮从筛选结果消失。优先让弹窗恢复原焦点。
+  if (document.activeElement === document.body) searchField.value?.focus()
+}
+
 const detailsId = ref(String(route.query.account_id || ''))
 const detailAccount = computed(() => props.accounts.find((account) => account.id === detailsId.value) || null)
 const recentRequests = ref<RequestSummary[]>([])
@@ -521,6 +530,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           :selected="selectedIds.has(acc.id)"
           @select="toggleSelected(acc.id)"
           @details="detailsId = acc.id"
+          @edit-group="groupEditor = acc"
           @activate="accountsStore.activateAccount(acc.id)"
           @delete="handleDeleteAccount(acc)"
           @edit-name="emit('editName', acc)"
@@ -569,6 +579,11 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </Button>
       </div>
     </div>
+    <AccountGroupEditor
+      v-if="groupEditor"
+      :account="groupEditor"
+      @close="closeGroupEditor"
+    />
     <Modal
       :model-value="!!groupDelete"
       title="删除整组 Cookie 凭据"

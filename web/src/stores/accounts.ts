@@ -313,10 +313,11 @@ export const useAccountsStore = defineStore('accounts', () => {
     })
   }
 
-  async function updateAccountGroup(id: string, group: string) {
-    return withAction(() => accountsApi.updateGroup(id, group), {
+  async function updateAccountGroup(id: string, group: string, expectedGroup?: string) {
+    return withAction(() => accountsApi.updateGroup(id, group, expectedGroup), {
       success: '分组已更新',
       failure: '更新分组失败',
+      refreshOnError: true,
       refresh: () => Promise.all([fetchAll(), fetchGroups('fresh')]),
     })
   }

@@ -99,10 +99,10 @@ export const accountsApi = {
     })
   },
 
-  updateGroup(id: string, group: string): Promise<Account> {
+  updateGroup(id: string, group: string, expectedGroup?: string): Promise<Account> {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}/group`, {
       method: 'PUT',
-      body: JSON.stringify({ group }),
+      body: JSON.stringify({ group, expected_group: expectedGroup }),
     })
   },
 
