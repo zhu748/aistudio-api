@@ -3,7 +3,7 @@ import { nextTick, onScopeDispose, ref, useId } from 'vue'
 import { ChevronRight, ListChecks } from 'lucide-vue-next'
 import type { RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import Button from '@/components/ui/Button.vue'
-import { duration, protocolLabels, requestResultClass, requestResultLabel } from '@/utils/requests.ts'
+import { duration, focusRequestButton, protocolLabels, requestResultClass, requestResultLabel } from '@/utils/requests.ts'
 
 defineProps<{
   rows: RequestHistoryRow[]
@@ -20,12 +20,7 @@ const desktop = ref(wide.matches)
 const rowPrefix = `${useId()}-request-`
 defineExpose({
   focusRow(id: string) {
-    const button = document.getElementById(rowPrefix + id)
-    if (!button) return false
-    button.focus({ preventScroll: true })
-    if (document.activeElement !== button) return false
-    button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    return true
+    return focusRequestButton(rowPrefix + id)
   },
 })
 function changeLayout() {

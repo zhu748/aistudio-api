@@ -152,6 +152,16 @@ export function requestResultClass(outcome: RequestOutcome) {
   if (result === 'success' && delivery_state === 'broken') return resultClass('error')
   return resultClass(result)
 }
+
+export function focusRequestButton(id: string) {
+  const button = document.getElementById(id)
+  if (!button) return false
+  button.focus({ preventScroll: true })
+  if (document.activeElement !== button) return false
+  button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  return true
+}
+
 export function downloadJson(value: unknown, filename: string) {
   downloadBlob(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }), filename)
 }

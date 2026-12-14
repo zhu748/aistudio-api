@@ -16,18 +16,20 @@ export const emptyFilters = {
   min_elapsed_ms: undefined as string | undefined,
 }
 
+export type RequestOpener = { id: string; active: boolean }
+
 type Controls = {
   filters: typeof emptyFilters
   shownMinutes: { since: string; until: string }
   advanced: boolean
   autoRefresh: boolean
-  opener: string
+  opener?: RequestOpener
   needsReview: boolean
 }
 
 export function createRequestReturn() {
   return createHistoryReturns<Controls & { top: number; generation: number; needsActive: boolean }>(controls => {
-    let size = controls.opener.length + controls.shownMinutes.since.length + controls.shownMinutes.until.length
+    let size = (controls.opener?.id.length ?? 0) + controls.shownMinutes.since.length + controls.shownMinutes.until.length
     for (const value of Object.values(controls.filters)) size += value?.length ?? 0
     return size
   })

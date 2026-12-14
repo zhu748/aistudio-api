@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Activity, ChevronRight, Download, Ellipsis, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -15,6 +15,7 @@ import { useHistoryExport } from '@/stores/historyExport.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import {
   duration,
+  focusRequestButton,
   resultLabels,
   protocolLabels,
   stageLabels,
@@ -22,7 +23,7 @@ import {
 import { historyNumber, historyPage, historyTimeBound, historyWindow, invalidLocalTime, localHistoryMinute } from '@/utils/requestTimeBounds.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import { errorMessage } from '@/utils/errors.ts'
-import { emptyFilters, useRequestReturn } from '@/composables/requestReturn.ts'
+import { emptyFilters, type RequestOpener, useRequestReturn } from '@/composables/requestReturn.ts'
 import { historyEntry } from '@/composables/historyEntry.ts'
 import { topModal } from '@/composables/modalScroll.ts'
 import { restoreScroll } from '@/composables/scrollReturn.ts'
@@ -38,6 +39,7 @@ const { confirm } = useConfirm()
 // An empty response is a settled layout; before the first response it isn't.
 const active = shallowRef<RequestSummary[]>()
 const activeSection = ref<HTMLElement>()
+const activePrefix = `${useId()}-active-`
 const loading = ref(false)
 const historyExport = useHistoryExport()
 const filtersForm = ref<HTMLFormElement>()
@@ -310,22 +312,22 @@ const formEntry = ref<number>()
 // focused button from another entry, even a different row in the same list.
 const openedHere = ref<number>()
 const detailFocusOwner = computed(() => selectedId.value ? openedHere.value : formEntry.value)
-let historyOpener = ''
-let restoredOpener = ''
+let opener: RequestOpener | undefined
+let restoredOpener: RequestOpener | undefined
 function showingPage(requested = submitted.value) {
   const list = displayed.value
   return list?.scope === requested.scope && list.page === requested.page
 }
-function showDetail(row: Pick<RequestHistoryRow, 'request_id'>, fromRow = false) {
+function showDetail(row: Pick<RequestHistoryRow, 'request_id'>, fromHistory = false) {
   openedHere.value = formEntry.value
-  historyOpener = fromRow && showingPage() ? row.request_id : ''
+  opener = fromHistory && !showingPage() ? undefined : { id: row.request_id, active: !fromHistory }
   const query = { ...route.query }
   query.request_id = row.request_id
   delete query.tab
   void router.replace({ query })
 }
 function closeDetail() {
-  historyOpener = ''
+  opener = undefined
   const query = { ...route.query }
   delete query.request_id
   delete query.tab
@@ -367,7 +369,7 @@ async function clear() {
 watch(() => systemStore.historyGeneration, () => {
   // A call listed by the outstanding active GET may have finished
   // before the DELETE. Only a fresh read can tell which ones survived.
-  historyOpener = restoredOpener = ''
+  opener = restoredOpener = undefined
   activeReads.cancel()
   pendingActive = undefined
   // Don't fall back to deleted data if the next GET fails.
@@ -426,33 +428,42 @@ function activeReady() {
 const enterRequest = useRequestReturn(() => ({
   filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
   advanced: advanced.value, autoRefresh: autoRefresh.value,
-  opener: historyOpener,
+  opener,
   // A partially filled native date can have an empty Vue value.
   needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
 }), () => systemStore.historyGeneration, { needed: needsActiveLayout, ready: activeReady })
 const viewSession = getTokenGeneration()
 watch(() => route.query, (_, previous, cleanup) => {
-  if (!restoredOpener || selectedId.value === restoredOpener) return
-  const id = restoredOpener
-  restoredOpener = ''
+  if (!restoredOpener || selectedId.value === restoredOpener.id) return
+  const { id, active: fromActive } = restoredOpener
+  restoredOpener = undefined
   const entry = historyEntry(route.fullPath)
   if (!entry || entry.position !== formEntry.value || selectedId.value || previous.request_id !== id ||
     viewSession !== getTokenGeneration() || topModal()) return
   // The leaving dialog can still hold focus during its exit transition.
-  const active = document.activeElement
-  if (active !== document.body && !active?.closest('[role="dialog"]')) return
-  if (showingPage() && historyResults.value?.focusRow(id)) return
+  const focused = document.activeElement
+  if (focused !== document.body && !focused?.closest('[role="dialog"]')) return
+  // Never substitute a completed row (or its new neighbour) for a live button.
+  const focusButton = () => fromActive
+    ? !activeError.value && focusRequestButton(activePrefix + id)
+    : showingPage() && historyResults.value?.focusRow(id)
+  if (focusButton()) return
 
   // Give keyboard users a stable destination while the original read finishes.
   // Never let a retry, a later poll or a change of focus claim this handoff.
   historySection.value?.focus({ preventScroll: true })
-  if (!loading.value) return
+  const waiting = fromActive ? pendingActive && !active.value && !activeError.value : loading.value
+  if (!waiting) return
   const read = historyReadVersion
-  const ready = () => loading.value ? undefined : read === historyReadVersion && showingPage()
+  const ready = () => {
+    if (read !== historyReadVersion) return false
+    if (fromActive) return activeReady()
+    return loading.value ? undefined : showingPage()
+  }
   cleanup(restoreScroll({
     ...entry,
     focusRow() {
-      if (!topModal() && historySection.value?.matches(':focus')) historyResults.value?.focusRow(id)
+      if (!topModal() && historySection.value?.matches(':focus')) focusButton()
     },
   }, [ready], () => systemStore.historyGeneration))
 }, { flush: 'post' })
@@ -464,12 +475,15 @@ watch(
     // A matching history snapshot is ready immediately, independent of options.
     const requested = submitted.value
     const entry = enterRequest?.(() => {
+      // Even a warm history snapshot has no active buttons. Don't scroll
+      // it underneath the dialog; closing will reveal the real opener.
+      if (restoredOpener?.active && !active.value) return false
       if (showingPage(requested)) return true
       return loading.value && !selectedId.value ? undefined : false
     })
     if (entry || scope !== previousScope || page !== previousPage) {
       openedHere.value = undefined
-      historyOpener = restoredOpener = ''
+      opener = restoredOpener = undefined
     }
     if (entry) {
       turningFrom = undefined
@@ -489,8 +503,8 @@ watch(
       autoRefresh.value = returned.autoRefresh
       advanced.value = returned.advanced
       needsReview.value = returned.needsReview
-      if (returned.generation === systemStore.historyGeneration && returned.opener && returned.opener === selectedId.value) {
-        restoredOpener = historyOpener = selectedId.value
+      if (returned.generation === systemStore.historyGeneration && returned.opener?.id === selectedId.value) {
+        restoredOpener = opener = returned.opener
       }
     } else if (entry || scope !== previousScope) {
       for (const key of filterKeys) {
@@ -839,6 +853,7 @@ usePageRefresh(refresh)
       </h2>
       <button
         v-for="row in visibleActive"
+        :id="activePrefix + row.request_id"
         :key="row.request_id"
         type="button"
         class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-100 bg-white p-3 text-left hover:border-brand-300"

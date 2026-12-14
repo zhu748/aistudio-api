@@ -1584,3 +1584,108 @@ test.each(['removed', 'new generation', 'stale opener'])('no focus handoff for a
     await flush()
     expect(focus).not.toHaveBeenCalled()
   }))
+
+async function reopenedActive(visit: ReturnType<typeof returnFixture>, linked = false) {
+  const list = { model: 'alpha' }
+  const detail = { ...list, request_id: current.request_id }
+  const first = await visit.enter(linked ? detail : list)
+  first.active[0].reply(running)
+  await flush()
+  first.state.filters.value.search = 'draft'
+  if (!linked) first.state.showDetail(current)
+  visit.history.state.current = stringifyQuery(detail)
+  Object.assign(visit.browser, { scrollY: 1250, innerHeight: 880 })
+  Object.assign(document, { documentElement: { scrollHeight: 4200 } })
+  await nextTick()
+  visit.leave()
+  visit.browser.scrollY = 0
+  const back = visit.back(detail)
+  const anchor = mock(), historyFocus = mock(), reveal = mock()
+  const button = {
+    focus: mock(() => { Object.assign(document, { activeElement: button }) }),
+    scrollIntoView: reveal,
+  }
+  back.state.historySection.value = { focus: anchor, matches: () => anchor.mock.calls.length === 1 }
+  back.state.historyResults.value = { focusRow: historyFocus }
+  Object.assign(document, {
+    getElementById: (id: string) => id.endsWith('-active-' + current.request_id) &&
+      back.state.activeSection.value && back.state.visibleActive.value.some((item: RequestSummary) => item.request_id === current.request_id)
+      ? button : null,
+  })
+  const close = async () => {
+    back.state.closeDetail()
+    visit.history.state.current = stringifyQuery(list)
+    await nextTick()
+  }
+  return { ...back, close, anchor, historyFocus, reveal, focus: button.focus }
+}
+
+test.each(['ready', 'late', 'history pending', 'snapshot', 'tab', 'reordered'])(
+  'the returning active button owns focus once, independently of the history table: %s', kind =>
+    withReturn(async visit => {
+      const ui = await reopenedActive(visit)
+      if (kind === 'snapshot') ui.state.displayed.value = { ...page(1, 60), scope: ui.state.submitted.value.scope }
+      else if (kind !== 'history pending') ui.history[0].reply(page(1, 60))
+      if (kind === 'ready') ui.active[0].reply(running)
+      if (kind === 'tab') {
+        ui.state.selectedTab.value = 'timeline'
+        visit.history.state.current = stringifyQuery({ ...ui.queries(), tab: 'timeline' })
+      }
+      await flush()
+      await ui.close()
+      expect(ui.anchor).toHaveBeenCalledTimes(kind === 'ready' ? 0 : 1)
+      expect(ui.focus).toHaveBeenCalledTimes(kind === 'ready' ? 1 : 0)
+      if (kind !== 'ready') {
+        const items = kind === 'reordered' ? [{ ...current, request_id: 'next' }, current] : [current]
+        ui.active[0].reply({ items, total: items.length })
+        await flush()
+      }
+      expect(ui.focus.mock.calls).toEqual([[{ preventScroll: true }]])
+      expect(ui.reveal.mock.calls).toEqual([[{ block: 'nearest', inline: 'nearest' }]])
+      if (kind === 'snapshot' || kind === 'history pending') ui.history[0].reply(page(1, 60))
+      ui.options[0].reply(opts)
+      await flush()
+      expect(ui.historyFocus).not.toHaveBeenCalled()
+      expect(ui.focus).toHaveBeenCalledTimes(1)
+      expect(visit.stops).toEqual([])
+      expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([1, 1, 1])
+      expect(ui.state.filters.value.search).toBe('draft')
+      ui.state.exportRows()
+      expect(visit.calls).toHaveLength(0)
+    }))
+
+test.each(['link', 'finished', 'filtered', 'gone', 'session', 'cleared', 'failed', 'refresh', 'entry',
+  'new query', 'rerouted', 'wheel', 'blur', 'input', 'focusin', 'scroll', 'unmount'])(
+  'a returned active detail cannot claim another button or a later response: %s', reason =>
+    withReturn(async visit => {
+      const ui = await reopenedActive(visit, reason === 'link')
+      ui.history[0].reply({ ...page(1, 60), items: reason === 'finished' ? [current] : [] })
+      await flush()
+      await ui.close()
+      if (reason === 'session') setToken('')
+      if (reason === 'cleared') visit.system.historyGeneration++
+      if (reason === 'entry') visit.history.state.position++
+      if (reason === 'unmount') visit.leave()
+      if (reason === 'refresh') void ui.state.load()
+      if (reason === 'new query' || reason === 'rerouted') {
+        const query = reason === 'new query' ? { model: 'alpha', page: '2' } : { model: 'alpha', request_id: 'other' }
+        visit.history.state.current = stringifyQuery(query)
+        await ui.navigate(query)
+      }
+      if (reason === 'scroll') visit.browser.scrollY = 8
+      visit.browser.dispatchEvent(new Event(reason))
+      visit.browser.scrollY = 0
+      if (reason === 'failed') ui.active[0].fail(new Error('offline'))
+      else if (reason === 'filtered') ui.active[0].reply({ total: 1, items: [{ ...current, model: 'other' }] })
+      else if (reason === 'gone') ui.active[0].reply({ total: 1, items: [{ ...current, request_id: 'other' }] })
+      else ui.active[0].reply(running)
+      await flush()
+      if (['failed', 'filtered', 'gone', 'finished'].includes(reason)) void ui.state.load()
+      ui.history[1]?.reply(page(1, 60))
+      ui.active[1]?.reply(running)
+      await flush()
+      expect(ui.focus).not.toHaveBeenCalled()
+      expect(ui.historyFocus).not.toHaveBeenCalled()
+      expect(ui.reveal).not.toHaveBeenCalled()
+      if (reason === 'link') expect(ui.anchor).not.toHaveBeenCalled()
+    }))
