@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, reactive, type Ref } from 'vue'
-import { accountsApi, type CookieGroupPreview } from '@/api/accounts.ts'
+import { accountsApi, validProfileRevision, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
   Account,
@@ -26,6 +26,17 @@ export type AccountEdits = Partial<Pick<Account, EditField>>
 
 export const batchLabels = { enable: '启用', disable: '停用', probe: '探测邮箱与等级' }
 export type BatchAction = keyof typeof batchLabels
+
+const toggleUpgrade = '无法核对账号状态，请升级服务并刷新列表。'
+
+function hasToggleCondition(target: ToggleTarget) {
+  return validProfileRevision(target.delete_revision) && typeof target.enabled === 'boolean' &&
+    typeof target.verification_required === 'boolean'
+}
+
+function toggleUnsupported(err: unknown) {
+  return err instanceof ApiError && (err.status === 404 || err.status === 405)
+}
 
 type ReadMode = 'join' | 'fresh'
 type PoolRead = (signal: AbortSignal, current: () => boolean) => Promise<boolean | undefined>
@@ -322,36 +333,63 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function toggleAccountEnabled(id: string, enabled: boolean) {
-    return withAction(() => accountsApi.toggle(id, enabled), {
+  async function toggleAccountEnabled(target: ToggleTarget, enabled: boolean) {
+    return withAction(async () => {
+      if (!listReady.value) throw new Error('账号列表读取失败，请刷新后再操作。')
+      if (!hasToggleCondition(target)) throw new Error(toggleUpgrade)
+      try {
+        return await accountsApi.toggle(target, enabled)
+      } catch (err) {
+        if (toggleUnsupported(err)) throw Object.assign(new Error(toggleUpgrade), { cause: err })
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err
+        throw Object.assign(new Error('未能确认启停结果，请核对最新账号状态。'), { cause: err })
+      }
+    }, {
       success: (updated) => `账号已${updated.enabled ? '启用' : '停用'}`,
       failure: '切换状态失败',
+      refreshOnError: true,
     })
   }
 
   // 已确认的名单不随筛选变动。切换路由仍共用一个批次，切换登录会话则停止后续请求。
-  async function runAccountBatch(action: BatchAction, ids: string[]) {
-    if (!ids.length || batchAction.value) return
+  async function runAccountBatch(action: BatchAction, members: readonly ToggleTarget[]) {
+    if (!members.length || batchAction.value) return
+    const toast = useToastStore()
+    if (action !== 'probe' && (!listReady.value || !members.every(hasToggleCondition))) {
+      toast.error(listReady.value ? toggleUpgrade : '账号列表读取失败，请刷新后再操作。')
+      return
+    }
     const session = getTokenGeneration()
     batchAction.value = action
     const completed: string[] = []
+    let conflicts = 0
+    let unsupported = false
     try {
-      for (let index = 0; index < ids.length; index += 4) {
-        const chunk = ids.slice(index, index + 4)
-        const results = await Promise.allSettled(chunk.map(id =>
-          action === 'probe' ? accountsApi.detectEmail(id) : accountsApi.toggle(id, action === 'enable'),
+      for (let index = 0; index < members.length && !unsupported; index += 4) {
+        const chunk = members.slice(index, index + 4)
+        const results = await Promise.allSettled(chunk.map(member =>
+          action === 'probe' ? accountsApi.detectEmail(member.id) : accountsApi.toggle(member, action === 'enable'),
         ))
         if (session !== getTokenGeneration()) return
         results.forEach((result, i) => {
-          if (result.status === 'fulfilled') completed.push(chunk[i])
+          if (result.status === 'fulfilled') completed.push(chunk[i].id)
+          else if (action !== 'probe') {
+            if (toggleUnsupported(result.reason)) unsupported = true
+            if (result.reason instanceof ApiError && result.reason.code === 'account_toggle_conflict') conflicts++
+          }
         })
       }
-      await fetchAll()
+      await Promise.all([fetchAll(), conflicts ? fetchGroups('fresh') : undefined])
       if (session !== getTokenGeneration()) return
-      const failed = ids.length - completed.length
-      const toast = useToastStore()
-      if (failed) toast.error(`已完成 ${completed.length} 个，${failed} 个请求失败，请核对后重试`)
-      else toast.success(action === 'probe' ? `已探测 ${ids.length} 个账号` : `已${batchLabels[action]} ${ids.length} 个账号`)
+      const failed = members.length - completed.length
+      if (!failed) toast.success(action === 'probe' ? `已探测 ${members.length} 个账号` : `已${batchLabels[action]} ${members.length} 个账号`)
+      else if (action === 'probe') toast.error(`已完成 ${completed.length} 个，${failed} 个请求失败，请核对后重试`)
+      else if (unsupported) toast.error(`已完成 ${completed.length} 个，批次已停止。${toggleUpgrade}`)
+      else {
+        const skipped = conflicts ? `，${conflicts} 个已变化并跳过` : ''
+        const unknown = failed > conflicts ? `，${failed - conflicts} 个未能确认结果` : ''
+        toast.error(`已完成 ${completed.length} 个${skipped}${unknown}，请核对最新账号状态。`)
+      }
       return completed
     } finally {
       if (session === getTokenGeneration()) batchAction.value = null

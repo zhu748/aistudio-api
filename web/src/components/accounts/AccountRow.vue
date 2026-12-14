@@ -90,7 +90,7 @@ const isEnabled = computed(() => {
 async function handleToggleEnabled() {
   togglingEnabled.value = true
   try {
-    await accountsStore.toggleAccountEnabled(props.account.id, !isEnabled.value)
+    await accountsStore.toggleAccountEnabled(props.account, !isEnabled.value)
   } finally {
     togglingEnabled.value = false
   }

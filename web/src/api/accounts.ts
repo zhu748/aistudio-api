@@ -16,6 +16,14 @@ import type {
 
 type TextCondition = string | { revision: string }
 
+// The display flags may be newer or older than the list's profile revision.
+// Send both, never the full account (which can contain proxy credentials).
+export type ToggleTarget = Pick<Account, 'id' | 'delete_revision' | 'enabled' | 'verification_required'>
+
+export function validProfileRevision(revision: unknown): revision is string {
+  return typeof revision === 'string' && /^[0-9a-f]{32}$/.test(revision)
+}
+
 export interface CookieGroupPreview {
   revision: string
   members: Pick<Account, 'id' | 'name'>[]
@@ -134,11 +142,18 @@ export const accountsApi = {
     })
   },
 
-  toggle(id: string, enabled?: boolean): Promise<Account> {
-    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/toggle`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
+  async toggle(target: ToggleTarget, enabled: boolean) {
+    const { id, delete_revision: revision, enabled: previous, verification_required: pending } = target
+    const receipt = await request<{ ok: boolean; id: string; revision: string; enabled: boolean }>('/api/accounts/toggle/checked', {
+      method: 'POST', expectedStatus: 200,
+      body: JSON.stringify({
+        id, enabled, expected_revision: revision, expected_enabled: previous, expected_verification_required: pending,
+      }),
     })
+    if (receipt?.ok !== true || receipt.id !== id || receipt.revision !== revision || receipt.enabled !== enabled) {
+      throw new Error('账号启停回执与确认内容不符')
+    }
+    return receipt
   },
 
   updateGroup(id: string, group: string, expectedGroup?: string): Promise<Account> {

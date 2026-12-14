@@ -91,6 +91,9 @@ type Meta struct {
 // target. Scheduler activity and routine cookie rotation are not profile edits.
 func (m Meta) DeleteRevision() string { return m.deleteRevision }
 
+// ValidProfileRevision checks the token format shared by delete and toggle.
+func ValidProfileRevision(revision string) bool { return hex128Pattern.MatchString(revision) }
+
 // DisplayName identifies an account by email when available.
 func (m Meta) DisplayName() string {
 	if m.Email != nil {
@@ -745,7 +748,7 @@ func (s *Store) Delete(id string) error {
 // already gone, not proof that this caller deleted it. Never replay a delete
 // against a replacement, even if the caller missed the original receipt.
 func (s *Store) DeleteChecked(id, expectedRevision string) (bool, error) {
-	if !hex128Pattern.MatchString(expectedRevision) {
+	if !ValidProfileRevision(expectedRevision) {
 		return false, ErrDeleteInvalidRevision
 	}
 	err := s.deleteAccount(id, expectedRevision)

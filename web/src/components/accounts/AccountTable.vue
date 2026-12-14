@@ -3,6 +3,7 @@ import { ref, shallowRef, computed, toRef, onMounted, watch, nextTick } from 'vu
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
 import { getTokenGeneration } from '@/api/client.ts'
+import { validProfileRevision } from '@/api/accounts.ts'
 import { operationsApi, type RequestSummary } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
@@ -291,7 +292,7 @@ async function handleCleanupGhosts() {
 
 async function handleDeleteAccount(acc: AccountWithStats) {
   const { id, delete_revision: revision } = acc
-  if (typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision)) {
+  if (!validProfileRevision(revision)) {
     toast.error('无法核对子账号资料，请升级服务并刷新后再删除。')
     return
   }
@@ -578,13 +579,19 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         <p v-if="batchPreview.action === 'probe'">
           将向上游查询邮箱和订阅等级，查到的结果会更新到账号资料。
         </p>
+        <p v-else>
+          逐个核对后执行，资料已变更的账号将跳过，不影响其他账号。<span v-if="batchPreview.action === 'enable' && batchPreview.members.some(m => m.verification_required)">启用会清除待验证标记，请先完成验证。</span>
+        </p>
         <ul class="max-h-48 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 px-3">
           <li
             v-for="member in batchPreview.members"
             :key="member.id"
             class="py-1.5 break-all"
           >
-            {{ member.email || member.name }} <span class="font-mono text-xs text-slate-500">ID: {{ member.id }}</span>
+            {{ member.name || member.email || member.id }}
+            <span v-if="member.name && member.email && member.name !== member.email"> · {{ member.email }}</span>
+            <span class="font-mono text-xs text-slate-500"> ID: {{ member.id }}</span>
+            <span> · {{ member.group || 'default' }} · {{ member.enabled ? '已启用' : '已停用' }}</span>
             <span v-if="member.verification_required"> · 待验证</span>
           </li>
         </ul>

@@ -604,13 +604,15 @@ test.each(['/rotation', '/rotation/summary'])('a failed %s cannot undo newer lis
 })
 
 test.each([true, false])('a row showing enabled=%p sends the intended state instead of inverting unseen changes', async enabled => {
-  const { vm, stop } = await mount(Row, { account: { ...account('B'), enabled }, active: false })
+  const revision = 'b'.repeat(32)
+  const { vm, stop } = await mount(Row, { account: { ...account('B'), enabled, verification_required: !enabled, delete_revision: revision }, active: false })
+  vm.accountsStore.listReady = true
   const writes: unknown[] = [], reads: string[] = []
   spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
     const path = String(url)
-    if (path === '/api/accounts/B/toggle') {
+    if (path === '/api/accounts/toggle/checked') {
       writes.push(JSON.parse(String(init?.body)))
-      return Response.json({ ...account('B'), enabled: !enabled })
+      return Response.json({ ok: true, id: 'B', revision, enabled: !enabled })
     }
     reads.push(path)
     if (path === '/api/accounts') return Response.json([account('B')])
@@ -619,10 +621,43 @@ test.each([true, false])('a row showing enabled=%p sends the intended state inst
   })
   try {
     await vm.handleToggleEnabled()
-    expect(writes).toEqual([{ enabled: !enabled }])
+    expect(writes).toEqual([{
+      id: 'B', enabled: !enabled, expected_revision: revision, expected_enabled: enabled, expected_verification_required: !enabled,
+    }])
     expect(reads).toEqual(['/api/accounts', '/api/accounts/active', '/rotation'])
   } finally { stop() }
 })
+
+for (const failure of ['no version', 'stale', 'lost receipt', 'wrong result']) {
+  test('single switch refreshes without replay after ' + failure, async () => {
+    const revision = 'c'.repeat(32)
+    const target = { ...account('B'), delete_revision: failure === 'no version' ? '' : revision, verification_required: false }
+    const { vm, stop } = await mount(Row, { account: target, active: false })
+    vm.accountsStore.listReady = true
+    const paths: string[] = []
+    spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      const path = String(url)
+      paths.push(path)
+      if (path === '/api/accounts/toggle/checked') {
+        if (failure === 'stale') return Response.json({ code: 'account_toggle_conflict' }, { status: 409 })
+        if (failure === 'lost receipt') throw new Error('connection closed')
+        return Response.json({ ok: true, id: 'B', revision, enabled: true })
+      }
+      if (path === '/api/accounts') return Response.json([{ ...target, name: 'Reviewed' }])
+      if (path === '/api/accounts/active') return Response.json(account('B'))
+      return Response.json(rotation)
+    })
+    try {
+      await vm.handleToggleEnabled()
+      expect(paths).toEqual([
+        ...(failure === 'no version' ? [] : ['/api/accounts/toggle/checked']),
+        '/api/accounts', '/api/accounts/active', '/rotation',
+      ])
+      expect(vm.accountsStore.accounts[0].name).toBe('Reviewed')
+      expect(vm.togglingEnabled.value).toBe(false)
+    } finally { stop() }
+  })
+}
 
 const { default: GroupEditor } = await import('account-refresh:components/accounts/AccountGroupEditor')
 async function openGroup(group = 'Blue') {

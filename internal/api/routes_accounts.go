@@ -160,6 +160,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 	case path == "/delete/checked":
 		s.deleteAccountChecked(w, r)
+	case path == "/toggle/checked":
+		s.toggleAccountChecked(w, r)
 	case path == "/import-cookies":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -468,6 +470,68 @@ func (s *Server) finishAccountDelete(id string) {
 	s.syncActiveSession()
 }
 
+// Use a distinct route. Older servers silently ignore extra fields on
+// /{id}/toggle, and a missing enabled there means "invert".
+func (s *Server) toggleAccountChecked(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
+		return
+	}
+	var body struct {
+		ID              string `json:"id"`
+		Enabled         *bool  `json:"enabled"`
+		Revision        string `json:"expected_revision"`
+		ExpectedEnabled *bool  `json:"expected_enabled"`
+		ExpectedPending *bool  `json:"expected_verification_required"`
+	}
+	if err := decodeBodyLimit(r, &body, 1<<20); errors.Is(err, ErrBodyTooLarge) {
+		s.writeJSON(w, 413, map[string]string{"detail": "账号启停请求超过 1 MiB"})
+		return
+	} else if err != nil || !accounts.IsValidAccountID(body.ID) || !accounts.ValidProfileRevision(body.Revision) ||
+		body.Enabled == nil || body.ExpectedEnabled == nil || body.ExpectedPending == nil {
+		s.writeJSON(w, 400, map[string]string{"detail": "invalid request body"})
+		return
+	}
+	meta, changed, err := s.Store.EditIfChanged(body.ID, func(m *accounts.Meta) (bool, error) {
+		// The displayed flags can come from a separate rotation read. Even
+		// with a current list revision they must match the confirmed row.
+		if m.DeleteRevision() != body.Revision || m.Enabled != *body.ExpectedEnabled || m.VerificationRequired != *body.ExpectedPending {
+			return false, errAccountProfileChanged
+		}
+		return setAccountEnabled(m, *body.Enabled), nil
+	})
+	switch {
+	case errors.Is(err, errAccountProfileChanged), errors.Is(err, accounts.ErrAccountNotFound):
+		s.writeJSON(w, 409, map[string]string{"code": "account_toggle_conflict", "detail": "账号已变化，未更改启停状态。请重新核对。"})
+	case err != nil:
+		s.writeJSON(w, 500, map[string]string{"detail": "未能保存账号状态"})
+	default:
+		if changed {
+			s.finishAccountToggle(meta)
+		}
+		s.writeJSON(w, 200, map[string]any{"ok": true, "id": meta.ID, "revision": body.Revision, "enabled": meta.Enabled})
+	}
+}
+
+func setAccountEnabled(m *accounts.Meta, enabled bool) bool {
+	changed := m.Enabled != enabled || enabled && m.VerificationRequired
+	m.Enabled = enabled
+	if enabled {
+		m.VerificationRequired = false
+	}
+	return changed
+}
+
+func (s *Server) finishAccountToggle(meta accounts.Meta) {
+	if !meta.Enabled && s.Rotator != nil && meta.ID == s.Store.ActiveID() {
+		if next := s.Rotator.GetNextAccount("", meta.ID, meta.ID, nil, nil, false); next != nil && s.Rotator.IsAccountAvailable(next.ID, "") {
+			_, _ = s.activateAccount(next.ID)
+		}
+	}
+	s.syncActiveSession()
+}
+
 func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest string) {
 	id, action, _ := strings.Cut(rest, "/")
 	if strings.Contains(action, "/") {
@@ -615,26 +679,16 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			return
 		}
 		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) {
+			enabled := !m.Enabled
 			if body.Enabled != nil {
-				m.Enabled = *body.Enabled
-			} else {
-				m.Enabled = !m.Enabled
+				enabled = *body.Enabled
 			}
-			if m.Enabled {
-				m.VerificationRequired = false
-			}
+			setAccountEnabled(m, enabled)
 		})
 		if !ok {
 			return
 		}
-		if !meta.Enabled && id == s.Store.ActiveID() {
-			if s.Rotator != nil {
-				if next := s.Rotator.GetNextAccount("", id, id, nil, nil, false); next != nil && s.Rotator.IsAccountAvailable(next.ID, "") {
-					_, _ = s.activateAccount(next.ID)
-				}
-			}
-		}
-		s.syncActiveSession()
+		s.finishAccountToggle(meta)
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
 	case action == "group" && r.Method == http.MethodPut:
 		var body struct {

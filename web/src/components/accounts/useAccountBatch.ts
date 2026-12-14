@@ -4,8 +4,8 @@ import { useAccountsStore, type BatchAction } from '@/stores/accounts.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import type { CookieGroup } from './useCookieGroups.ts'
 
-function member({ id, name, email, auth_user, cookie_id, created_at, group, enabled, verification_required }: AccountWithStats) {
-  return { id, name, email, auth_user, cookie_id, created_at, group, enabled, verification_required }
+function member({ id, name, email, auth_user, cookie_id, created_at, group, enabled, verification_required, delete_revision }: AccountWithStats) {
+  return { id, name, email, auth_user, cookie_id, created_at, group, enabled, verification_required, delete_revision }
 }
 type Member = ReturnType<typeof member>
 
@@ -76,7 +76,7 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
     const preview = batchPreview.value
     if (!preview || batchChanged.value || store.batchAction || preview.session !== getTokenGeneration()) return
     batchPreview.value = undefined
-    const completed = await store.runAccountBatch(preview.action, preview.members.map(m => m.id))
+    const completed = await store.runAccountBatch(preview.action, preview.members)
     // 只保留还在显示的失败项；不要因重试而重复执行已完成的操作。
     for (const id of completed ?? []) selectedIds.delete(id)
   }

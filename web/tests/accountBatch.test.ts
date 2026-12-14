@@ -5,7 +5,7 @@ import { createRenderer, defineComponent, h, nextTick, proxyRefs, reactive } fro
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { accountsApi } from '../src/api/accounts.ts'
-import { getToken, setToken } from '../src/api/client.ts'
+import { ApiError, getToken, setToken } from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 
@@ -27,7 +27,9 @@ const { default: Table } = await import('account-batch:Table')
 const row = (i: number) => ({
   id: String(i), name: 'Test ' + i, email: null, auth_user: String(i % 2), cookie_id: 'pair' + Math.floor(i / 2),
   created_at: '', group: 'A', enabled: i % 2 === 1, requests: 0,
+  delete_revision: i.toString(16).padStart(32, '0'), verification_required: false,
 })
+const receipt = (r: ReturnType<typeof row>, enabled: boolean) => ({ ok: true, id: r.id, revision: r.delete_revision, enabled })
 function mount(n = 4) {
   const props = reactive({ accounts: Array.from({ length: n }, (_, i) => row(i)), activeId: '' })
   let ui!: ReturnType<typeof Table.setup>
@@ -42,7 +44,8 @@ function mount(n = 4) {
     return () => h('i')
   } })).use(pinia).use(createRouter({ history: createMemoryHistory(), routes: [] }))
   app.mount({})
-  const writes = spyOn(accountsApi, 'toggle').mockImplementation(async id => row(+id))
+  ui.accountsStore.listReady = true
+  const writes = spyOn(accountsApi, 'toggle').mockImplementation(async (target, enabled) => receipt(row(+target.id), enabled))
   const probes = spyOn(accountsApi, 'detectEmail').mockImplementation(async id => row(+id))
   const refresh = spyOn(accountsApi, 'list').mockResolvedValue([])
   spyOn(accountsApi, 'getActive').mockResolvedValue(null)
@@ -121,7 +124,7 @@ test('a preview is cancelable; only the remaining visible subset can be confirme
   } finally { stop() }
 })
 
-for (const change of ['filtered out', 'renamed', 'changed status', 'moved', 'unrelated counters']) {
+for (const change of ['filtered out', 'renamed', 'changed status', 'moved', 'same visible values but new revision', 'unrelated counters']) {
   test('poll during confirmation: ' + change, async () => {
     const { ui, props, writes, stop } = mount()
     try {
@@ -132,11 +135,12 @@ for (const change of ['filtered out', 'renamed', 'changed status', 'moved', 'unr
       if (change === 'renamed') row.name = 'New'
       if (change === 'changed status') row.enabled = false
       if (change === 'moved') row.group = 'B'
+      if (change === 'same visible values but new revision') row.delete_revision = 'a'.repeat(32)
       if (change === 'unrelated counters') row.requests++
       await nextTick()
       expect(ui.batchChanged).toBe(change !== 'unrelated counters')
       await ui.confirmBatch()
-      expect(writes.mock.calls).toEqual(change === 'unrelated counters' ? [['1', false]] : [])
+      expect(writes.mock.calls.map(([target, enabled]) => [target.id, enabled])).toEqual(change === 'unrelated counters' ? [['1', false]] : [])
     } finally { stop() }
   })
 }
@@ -144,7 +148,7 @@ for (const change of ['filtered out', 'renamed', 'changed status', 'moved', 'unr
 test('one confirmed batch, four at a time, one refresh, retry only failed rows', async () => {
   const { ui, writes, refresh, ids, stop } = mount(6)
   try {
-    let resolve!: (r: ReturnType<typeof row>) => void
+    let resolve!: (r: ReturnType<typeof receipt>) => void
     writes.mockReturnValueOnce(new Promise(r => { resolve = r })).mockRejectedValueOnce(new Error('failed'))
     ui.selectVisible()
     ui.previewBatch('enable')
@@ -156,17 +160,116 @@ test('one confirmed batch, four at a time, one refresh, retry only failed rows',
     expect(writes).toHaveBeenCalledTimes(4)
     expect(ui.batchMode).toBe(true)
     expect(ids()).toHaveLength(6)
-    resolve(row(0))
+    resolve(receipt(row(0), true))
     await saving
-    expect(writes.mock.calls).toEqual(Array.from({ length: 6 }, (_, i) => [String(i), true]))
+    expect(writes.mock.calls.map(([target, enabled]) => [target.id, enabled])).toEqual(Array.from({ length: 6 }, (_, i) => [String(i), true]))
     expect(refresh).toHaveBeenCalledTimes(1)
     expect(ids()).toEqual(['1'])
     ui.previewBatch('enable')
     await ui.confirmBatch()
-    expect(writes.mock.calls.slice(6)).toEqual([['1', true]])
+    expect(writes.mock.calls.slice(6).map(([target, enabled]) => [target.id, enabled])).toEqual([['1', true]])
     expect(ids()).toEqual([])
   } finally { stop() }
 })
+
+test('later chunks keep the reviewed version and flags even if the row is reloaded while saving', async () => {
+  const { ui, props, ids, toast, writes, refresh, stop } = mount(6)
+  const groups = spyOn(accountsApi, 'listGroups').mockResolvedValue(['A', 'B'])
+  try {
+    const original = row(5)
+    const moved = { ...original, group: 'B', enabled: false, verification_required: true, delete_revision: 'e'.repeat(32) }
+    writes.mockImplementation(async (target, enabled) => {
+      if (target.id === '5') throw new ApiError(409, 'changed', 'account_toggle_conflict')
+      return receipt(row(+target.id), enabled)
+    })
+    ui.selectVisible()
+    ui.previewBatch('disable')
+    const saving = ui.confirmBatch()
+    props.accounts[5] = moved
+    await saving
+    expect(writes.mock.calls[5][0]).toMatchObject({
+      id: original.id, enabled: original.enabled, verification_required: false, delete_revision: original.delete_revision,
+    })
+    expect(ids()).toEqual(['5'])
+    expect(toast.toasts.at(-1)?.message).toContain('1 个已变化并跳过')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(groups).toHaveBeenCalledTimes(1)
+    ui.previewBatch('disable')
+    expect(ui.batchPreview.members).toHaveLength(1)
+    expect(ui.batchPreview.members[0].delete_revision).toBe(moved.delete_revision)
+    expect(writes).toHaveBeenCalledTimes(6)
+  } finally { stop() }
+})
+
+for (const invalid of ['list read failed', 'no revision', 'missing flags']) {
+  test('invalid condition prevents the whole batch before the first chunk: ' + invalid, async () => {
+    const { ui, props, writes, toast, stop } = mount(6)
+    try {
+      if (invalid === 'list read failed') ui.accountsStore.listReady = false
+      if (invalid === 'no revision') props.accounts[5].delete_revision = ''
+      if (invalid === 'missing flags') Reflect.deleteProperty(props.accounts[5], 'verification_required')
+      ui.selectVisible()
+      ui.previewBatch('enable')
+      await ui.confirmBatch()
+      expect(writes).not.toHaveBeenCalled()
+      expect(toast.toasts.at(-1)?.type).toBe('error')
+    } finally { stop() }
+  })
+}
+
+for (const status of [404, 405]) {
+  test('old endpoint never gets a fallback request or a second chunk: ' + status, async () => {
+    const { ui, writes, refresh, toast, ids, stop } = mount(6)
+    try {
+      writes.mockRestore()
+      const requests: string[] = []
+      spyOn(globalThis, 'fetch').mockImplementation(async path => {
+        requests.push(String(path))
+        return new Response(null, { status })
+      })
+      ui.selectVisible()
+      ui.previewBatch('disable')
+      await ui.confirmBatch()
+      expect(requests).toEqual(Array(4).fill('/api/accounts/toggle/checked'))
+      expect(ids()).toHaveLength(6)
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(toast.toasts.at(-1)?.message).toContain('升级服务')
+    } finally { stop() }
+  })
+}
+
+for (const fault of ['disconnect', 'empty', 'wrong id', 'wrong state', 'wrong revision', 'wrong code', 'wrong ok']) {
+  test('an unconfirmed toggle is not counted as success or replayed: ' + fault, async () => {
+    const { ui, ids, writes, toast, refresh, stop } = mount(2)
+    try {
+      writes.mockRestore()
+      const requests: unknown[] = []
+      spyOn(globalThis, 'fetch').mockImplementation(async (path, init) => {
+        const body = JSON.parse(String(init?.body))
+        requests.push([String(path), init?.method, body])
+        if (body.id === '0') return Response.json(receipt(row(0), true))
+        const result = receipt(row(1), true)
+        if (fault === 'disconnect') throw new Error('disconnected')
+        if (fault === 'empty') return new Response(null, { status: 200 })
+        if (fault === 'wrong id') result.id = '0'
+        if (fault === 'wrong state') result.enabled = false
+        if (fault === 'wrong revision') result.revision = 'e'.repeat(32)
+        if (fault === 'wrong ok') result.ok = false
+        return Response.json(result, { status: fault === 'wrong code' ? 202 : 200 })
+      })
+      ui.selectVisible()
+      ui.previewBatch('enable')
+      await ui.confirmBatch()
+      expect(requests).toEqual([row(0), row(1)].map(target => ['/api/accounts/toggle/checked', 'POST', {
+        id: target.id, expected_revision: target.delete_revision, enabled: true, expected_enabled: target.enabled,
+        expected_verification_required: false,
+      }]))
+      expect(ids()).toEqual(['1'])
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(toast.toasts.at(-1)?.message).toContain('1 个未能确认结果')
+    } finally { stop() }
+  })
+}
 
 test('an old login cannot authorize a preview or continue a second chunk after re-login', async () => {
   const { ui, writes, refresh, toast, stop } = mount(5)
