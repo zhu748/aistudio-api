@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import { systemApi } from '@/api/system.ts'
 import type { ThinkingLevelModel, ThinkingLevelsConfig } from '@/types/system.ts'
 import { chipLabel, useThinkingLevelDrafts } from './useThinkingLevelDrafts.ts'
@@ -30,6 +31,7 @@ const writes = useThinkingWrites()
 const saving = computed(() => writes.pending?.session === session)
 // The directory and unlisted overrides are one immutable server snapshot, not drafts.
 const snapshot = shallowRef<ThinkingLevelsConfig | null>(null)
+useSettingsCardReady(() => readFailed.value ? false : snapshot.value ? true : undefined)
 const models = computed(() => snapshot.value?.models ?? [])
 // Choosing the displayed baseline is still an edit while that baseline may be stale.
 const drafts = useThinkingLevelDrafts(() => saving.value || !!reading.value || readFailed.value)

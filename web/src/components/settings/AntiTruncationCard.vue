@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, ref } from 'vue'
+import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import type { AntiTruncationConfig, AvailableModelItem } from '@/types/system.ts'
 import { transportPatch, type TransportForm } from './transportDraft.ts'
 import { systemApi } from '@/api/system.ts'
@@ -23,6 +24,7 @@ const draft = ref<TransportForm>({ enabled: false, variants_enabled: false, mode
 const revision = ref<string | null>(null)
 const busy = ref(false)
 const problem = ref('')
+useSettingsCardReady(() => current.value ? true : problem.value ? false : undefined)
 const reconciled = ref(false)
 const availableModels = ref<AvailableModelItem[]>([])
 const searchKeyword = ref('')

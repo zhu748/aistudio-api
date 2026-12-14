@@ -95,6 +95,9 @@ const routes: RouteRecordRaw[] = [
 export const router = createRouter({
   history: createWebHistory(),
   scrollBehavior(to, from, saved) {
+    // The settings view restores its own session- and entry-bound offset
+    // after the category loads, not against a much shorter placeholder.
+    if (to.name === 'settings' && saved) return { top: 0 }
     // Query changes keep the current table and filters in view.
     return saved ?? (to.path !== from.path ? { top: 0 } : false)
   },

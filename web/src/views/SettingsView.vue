@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { inject, onMounted, ref, shallowRef, watch } from 'vue'
-import { settingsTabKey, type SettingsTab } from '@/composables/settingsReturn.ts'
+import { onMounted, ref, shallowRef, watch } from 'vue'
+import { useSettingsReturn, type SettingsTab } from '@/composables/settingsReturn.ts'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
 import { useTransportWrites } from '@/stores/transportWrites.ts'
 import { useThinkingWrites } from '@/stores/thinkingWrites.ts'
@@ -37,9 +37,9 @@ import SettingsOverview from '@/components/settings/SettingsOverview.vue'
 const toast = useToastStore()
 
 const config = ref<SystemConfig | null>(null)
-const loading = ref(false)
+const loading = ref(true)
 
-const activeTab = inject(settingsTabKey, ref<SettingsTab>('general'))
+const activeTab = useSettingsReturn(() => loading.value ? undefined : !!config.value)
 // 懒挂载 + 保活：切回已访问过的 Tab 不再销毁重建组件（原先每个 Tab 用
 // v-if，切走即卸载，未保存的表单草稿丢失且每次回来都重新拉取配置）。
 // 只记录访问过的 Tab，首次访问前不挂载，避免首屏并发拉四份配置。

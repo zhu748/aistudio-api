@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { systemApi } from '@/api/system.ts'
+import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import SettingsCardHeader from './SettingsCardHeader.vue'
 import { Radio } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
@@ -14,6 +15,7 @@ const { current, draft, busy, pending, problem, unread, seconds, canSave, reload
     emit('saved')
     toast.success('断线宽限期已保存，对新请求生效')
   }, () => props.yamlWrites)
+useSettingsCardReady(() => current.value ? true : problem.value ? false : undefined)
 </script>
 
 <template>

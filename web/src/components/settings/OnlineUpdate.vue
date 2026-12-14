@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, ref } from 'vue'
+import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { updatesApi, type Deployment, type UpdateInfo } from '@/api/updates.ts'
@@ -11,6 +12,7 @@ const info = ref<UpdateInfo>()
 const pending = ref<Deployment>()
 const busy = ref('')
 const problem = ref('')
+useSettingsCardReady(() => problem.value ? false : info.value ? true : undefined)
 const notice = ref('')
 const confirmed = ref(false)
 const token = ref('')

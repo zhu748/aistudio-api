@@ -202,11 +202,15 @@ for (const target of ['profile', 'override', 'defaults']) {
 function settingsHistory() {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const history = { state: { position: 1, current: '/settings' } }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history } })
+  const scrolled: number[] = []
+  const viewport = Object.assign(new EventTarget(), {
+    history, scrollY: 0, scrollTo({ top }: { top: number }) { scrolled.push(top) },
+  })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: viewport })
   const route = shallowReactive({ name: 'settings', fullPath: '/settings', query: {} })
   const slot = createSettingsReturn()
   return {
-    route, slot,
+    route, slot, scrolled, viewport,
     async go(position: number, path = '/settings', push = false) {
       slot.commit(position, push ? history.state.position : position)
       history.state = { position, current: path }
@@ -214,6 +218,7 @@ function settingsHistory() {
       route.name = path === '/accounts' ? 'accounts' : 'settings'
       route.query = {}
       await nextTick()
+      viewport.scrollY = 0 // router reset against the loading placeholder
       await settingsTick()
     },
     dispose() {
@@ -348,6 +353,107 @@ test.each(['other path', 'replacement', 'new login', 'evicted'])('%s cannot rest
   } finally {
     if (mode === 'new login') setToken('')
   }
+})
+
+test('the same URL restores independent offsets once, after rendering the right editor', async () => {
+  const nav = settingsHistory()
+  const { tab, read, findCard } = await mount(Page, {}, nav)
+  const rendered: string[] = []
+  nav.viewport.scrollTo = ({ top }) => {
+    rendered.push(top + ':' + findCard('ProfileCard')?.props.profile.name)
+  }
+  tab('models').fire('onClick')
+  await nextTick()
+  nav.viewport.scrollY = 3807
+  await nav.go(2, '/accounts', true)
+  await nav.go(3, '/settings', true)
+  tab('models').fire('onClick')
+  await nextTick()
+  nav.viewport.scrollY = 450
+
+  const first = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(first.promise)
+  await nav.go(1)
+  expect(rendered).toEqual([])
+  first.resolve({ ...updated, yaml_content: 'model_defaults: {profiles: [{name: fresh}]}' })
+  await settingsTick()
+  expect(rendered).toEqual(['3807:fresh'])
+  await refreshCurrentPage()
+  expect(rendered).toHaveLength(1)
+  await nav.go(3)
+  expect(rendered).toEqual(['3807:fresh', '450:undefined'])
+  expect(read).toHaveBeenCalledTimes(5)
+})
+
+async function returningToModels() {
+  const nav = settingsHistory()
+  const { tab, read } = await mount(Page, {}, nav)
+  tab('models').fire('onClick')
+  await nextTick()
+  nav.viewport.scrollY = 5435
+  await nav.go(2, '/accounts', true)
+  const pending = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(pending.promise)
+  await nav.go(1)
+  expect(nav.scrolled).toEqual([])
+  return { ...nav, tab, pending }
+}
+
+test('a rapid Forward and Back retains the intended offset; the displaced read cannot consume it', async () => {
+  const { go, pending, scrolled } = await returningToModels()
+  await go(2, '/accounts')
+  pending.resolve(updated)
+  await settingsTick()
+  expect(scrolled).toEqual([])
+  await go(1)
+  expect(scrolled).toEqual([5435])
+})
+
+test.each(['wheel', 'pointerdown', 'touchstart', 'keydown', 'click', 'scroll', 'tab', 'retry', 'position', 'path', 'session'])(
+  '%s retires a pending scroll before any later render', async mode => {
+    const { tab, pending, scrolled, viewport } = await returningToModels()
+    try {
+      if (mode === 'tab') {
+        tab('updates').fire('onClick')
+        tab('models').fire('onClick')
+      } else if (mode === 'session') setToken('other')
+      else if (mode === 'position') viewport.history.state.position++
+      else if (mode === 'path') viewport.history.state.current = '/settings?other'
+      else if (mode === 'retry') pending.reject(new Error('offline'))
+      else {
+        if (mode === 'scroll') viewport.scrollY = 10
+        viewport.dispatchEvent(new Event(mode))
+        viewport.scrollY = 0
+      }
+      if (mode !== 'retry') pending.resolve(updated)
+      await settingsTick()
+      await refreshCurrentPage()
+      expect(scrolled).toEqual([])
+    } finally {
+      if (mode === 'session') setToken('')
+    }
+  })
+
+test.each([false, true])('key list owns its layout even if the overview fails (key read fails: %p)', async fails => {
+  const nav = settingsHistory()
+  const keys = spyOn(systemApi, 'listApiKeys').mockResolvedValue([])
+  try {
+    const { tab, read } = await mount(Page, {}, nav)
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    nav.viewport.scrollY = 700
+    await nav.go(2, '/accounts', true)
+    const pending = Promise.withResolvers<never[]>()
+    keys.mockReturnValueOnce(pending.promise)
+    read.mockRejectedValueOnce(new Error('overview unavailable'))
+    await nav.go(1)
+    expect(nav.scrolled).toEqual([])
+    if (fails) pending.reject(new Error('keys unavailable'))
+    else pending.resolve([])
+    await settingsTick()
+    await refreshCurrentPage()
+    expect(nav.scrolled).toEqual(fails ? [] : [700])
+  } finally { keys.mockRestore() }
 })
 
 test('manually activated tabs move focus without mounting; focus returns to selected tab stop on exit', async () => {

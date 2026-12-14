@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import SettingsCardHeader from './SettingsCardHeader.vue'
@@ -25,6 +26,7 @@ const { current, draft, comparing, problem, busy, pending, canSave, canKeep, rel
   () => props.yamlRevision,
 )
 
+useSettingsCardReady(() => current.value ? true : problem.value ? false : undefined)
 const editingDisabled = computed(() => !current.value || busy.value)
 const envOverrides = computed(() => current.value?.env_overrides || {})
 const runtimeOverrideActive = computed(() => current.value?.runtime_override_active)

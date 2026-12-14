@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onScopeDispose, watch } from 'vue'
+import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
@@ -33,6 +34,7 @@ const { confirm } = useConfirm()
 const apiKeys = ref<ApiKeyItem[]>([])
 const loading = ref(true)
 const readError = ref(false)
+useSettingsCardReady(() => loading.value ? undefined : !readError.value)
 const reads = useLatest()
 const owner = getTokenGeneration()
 let active = true
