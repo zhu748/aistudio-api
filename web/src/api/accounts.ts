@@ -201,8 +201,21 @@ export const accountsApi = {
     })
   },
 
-  listPresets(signal?: AbortSignal): Promise<AccountPreset[]> {
-    return request<AccountPreset[]>('/api/accounts/presets/list', { signal })
+  async listPresets(signal?: AbortSignal): Promise<AccountPreset[]> {
+    const rows = await request<AccountPreset[]>('/api/accounts/presets/list', { signal, expectedStatus: 200 })
+    const strings = (list: unknown) => Array.isArray(list) && list.every(item => typeof item === 'string')
+    const ids = new Set<string>()
+    if (!Array.isArray(rows)) throw new Error('方案列表不完整')
+    for (const row of rows) {
+      if (typeof row?.id !== 'string' || !row.id || ids.has(row.id) || typeof row.name !== 'string' ||
+        typeof row.is_system !== 'boolean' || typeof row.action !== 'string' ||
+        (row.description !== undefined && typeof row.description !== 'string') ||
+        !strings(row.account_ids) || !strings(row.target_groups) || !strings(row.target_tiers)) {
+        throw new Error('方案列表不完整')
+      }
+      ids.add(row.id)
+    }
+    return rows
   },
 
   createPreset(req: CreatePresetRequest): Promise<AccountPreset> {
@@ -231,14 +244,12 @@ export const accountsApi = {
     return saved
   },
 
-  async deletePreset(id: string): Promise<{ ok: boolean }> {
-    try {
-      const result = await request<{ ok: boolean }>(presetPath(id), { method: 'DELETE', expectedStatus: 200 })
-      if (result?.ok !== true) throw new Error('缺少删除回执')
-      return result
-    } catch (err) {
-      if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err
-      throw Object.assign(new Error('未能确认方案删除结果，请核对方案列表。'), { cause: err })
+  async deletePreset(id: string, revision: string) {
+    const result = await request<{ ok: boolean; preset_id: string; revision: string }>(`${presetPath(id)}/delete/checked`, {
+      method: 'POST', expectedStatus: 200, body: JSON.stringify({ expected_revision: revision }),
+    })
+    if (result?.ok !== true || result.preset_id !== id || result.revision !== revision) {
+      throw new Error('方案删除回执不符')
     }
   },
 

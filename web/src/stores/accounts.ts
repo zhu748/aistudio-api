@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, reactive, type Ref } from 'vue'
+import { ref, shallowRef, computed, reactive, type Ref } from 'vue'
 import { accountsApi, editRevision, validProfileRevision, type ActiveAccount, type EditField, type EditResult, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
@@ -125,7 +125,10 @@ export const useAccountsStore = defineStore('accounts', () => {
   const loading = ref(false)
   const activatingId = ref<string | null>(null)
   const importing = ref(false)
-  const presets = ref<AccountPreset[]>([])
+  // Directory reads replace immutable rows as a unit. A dialog keeps the row
+  // it opened on, not the next poll's version or a proxy per selector.
+  const presets = shallowRef<AccountPreset[]>([])
+  const deletingPresetId = ref<string | null>(null)
   const groups = ref<string[]>([])
   const batchAction = ref<BatchAction | null>(null)
   const applyingPresetId = ref<string | null>(null)
@@ -237,6 +240,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     if (accountSession === session) return
     accountSession = session
     applyingPresetId.value = null
+    deletingPresetId.value = null
     batchAction.value = null
     listReady.value = false
     accounts.value = []
@@ -427,7 +431,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   async function applyPreset(plan: PresetPreview) {
-    if (applyingPresetId.value !== null || plan.blocked || !(plan.enable_ids.length || plan.disable_ids.length)) return false
+    if (deletingPresetId.value !== null || applyingPresetId.value !== null || plan.blocked || !(plan.enable_ids.length || plan.disable_ids.length)) return false
     const session = getTokenGeneration()
     applyingPresetId.value = plan.preset_id
     try {
@@ -474,14 +478,45 @@ export const useAccountsStore = defineStore('accounts', () => {
     })
   }
 
-  async function deletePreset(presetId: string) {
-    const res = await withAction(() => accountsApi.deletePreset(presetId), {
-      success: '方案已删除',
-      failure: '删除方案失败',
-      refreshOnError: true,
-      refresh: () => fetchPresets('fresh'),
-    })
-    return res !== null
+  const presetUpgrade = '无法核对方案版本，请升级服务并刷新列表。'
+  function presetDeleteIssue(target: AccountPreset) {
+    if (target.is_system !== false) return '系统预设不能删除。'
+    if (!validProfileRevision(target.delete_revision)) return presetUpgrade
+    if (presetState.value !== 'ready') return '方案列表未就绪，请刷新后重新核对。'
+    const current = presets.value.find(row => row.id === target.id)
+    if (current?.delete_revision !== target.delete_revision || current.is_system) return '方案已变化或不存在，请关闭窗口后重新核对。'
+    return ''
+  }
+
+  async function deletePreset(target: AccountPreset) {
+    const { id, delete_revision: revision } = target
+    if (deletingPresetId.value !== null || applyingPresetId.value !== null ||
+      presetDeleteIssue(target) || !validProfileRevision(revision)) return false
+    const session = getTokenGeneration()
+    deletingPresetId.value = id
+    try {
+      let failure = ''
+      try {
+        await accountsApi.deletePreset(id, revision)
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'preset_not_found') failure = '方案已不存在。'
+        else if (checkedUnsupported(err)) failure = presetUpgrade
+        else if (err instanceof ApiError && err.status >= 400 && err.status < 500) failure = err.detail || '删除方案失败，请重新核对。'
+        else failure = '未能确认方案删除结果，请核对最新列表。'
+      }
+      if (session !== getTokenGeneration()) return false
+      // A lost reply can still mean a committed delete. Never replay or trust
+      // a poll started before the write, even if the dialog has been closed.
+      const fresh = await fetchPresets('fresh')
+      if (session !== getTokenGeneration()) return false
+      if (failure) throw new Error(failure)
+      if (!fresh) throw new Error('收到删除回执，但未能核对最新列表。请刷新后查看。')
+      if (presets.value.some(row => row.id === id)) throw new Error('列表中仍有相同 ID 的方案，请重新核对。')
+      useToastStore().success(`已删除方案 ${id}`)
+      return true
+    } finally {
+      if (session === getTokenGeneration()) deletingPresetId.value = null
+    }
   }
 
   // Different rows still write one shared selection. Hold it through the fresh
@@ -713,6 +748,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     groups,
     groupState,
     applyingPresetId,
+    deletingPresetId,
+    presetDeleteIssue,
     batchAction,
     runAccountBatch,
     fetchPresets,

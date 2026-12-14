@@ -7,9 +7,10 @@ import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { getTokenGeneration } from '@/api/client.ts'
-import type { SnapshotPresetRequest } from '@/types'
+import type { AccountPreset, SnapshotPresetRequest } from '@/types'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
+import PresetDeleteModal from '@/components/accounts/PresetDeleteModal.vue'
 import PresetApplyModal from '@/components/accounts/PresetApplyModal.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import AccountPoolSummary from '@/components/accounts/AccountPoolSummary.vue'
@@ -189,17 +190,18 @@ async function handleSaveSnapshot() {
   }
 }
 
-async function handleDeletePreset(presetId: string, name: string) {
-  const ok = await confirm({
-    title: '删除预设方案',
-    message: `确定删除自定义账号方案「${name}」吗？`,
-    confirmText: '确认删除',
-    variant: 'danger',
-  })
-  if (ok) {
-    await accountsStore.deletePreset(presetId)
+const presetHeading = ref<HTMLElement | null>(null)
+const presetToDelete = shallowRef<AccountPreset>()
+const presetBusy = computed(() => accountsStore.applyingPresetId !== null || accountsStore.deletingPresetId !== null)
+const duplicateNames = computed(() => {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const { name } of accountsStore.presets) {
+    if (seen.has(name)) duplicates.add(name)
+    else seen.add(name)
   }
-}
+  return duplicates
+})
 </script>
 
 <template>
@@ -283,6 +285,8 @@ async function handleDeletePreset(presetId: string, name: string) {
           <div>
             <h2
               id="account-presets-title"
+              ref="presetHeading"
+              tabindex="-1"
               class="text-sm font-semibold text-slate-900"
             >
               预设池方案
@@ -314,7 +318,7 @@ async function handleDeletePreset(presetId: string, name: string) {
       >
         <div
           v-for="p in accountsStore.presets"
-          :key="p.id"
+          :key="p.id + ':' + (p.delete_revision ?? '')"
           class="inline-flex max-w-full items-center rounded-lg border text-xs font-medium"
           :class="accountsStore.applyingPresetId === p.id
             ? 'border-brand-200 bg-brand-50 text-brand-800'
@@ -322,20 +326,25 @@ async function handleDeletePreset(presetId: string, name: string) {
         >
           <button
             type="button"
-            class="min-h-8 min-w-0 break-words rounded-lg px-2.5 text-left hover:text-brand-700 disabled:cursor-wait"
+            class="min-h-8 min-w-0 wrap-anywhere rounded-lg px-2.5 text-left hover:text-brand-700 disabled:cursor-wait"
             :title="p.description || p.name"
-            :disabled="accountsStore.applyingPresetId !== null"
+            :disabled="presetBusy"
             @click="presetToApply = p.id"
           >
             {{ p.name }}
+            <span
+              v-if="duplicateNames.has(p.name)"
+              class="block font-mono text-[11px] text-slate-500 wrap-anywhere"
+            >{{ p.id }}</span>
           </button>
           <button
             v-if="!p.is_system"
             type="button"
             class="mr-1 flex size-7 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-rose-50 hover:text-rose-700"
-            :aria-label="`删除方案 ${p.name}`"
+            :aria-label="`删除方案 ${p.name}，ID ${p.id}`"
+            :disabled="presetBusy"
             title="删除此方案"
-            @click.stop="handleDeletePreset(p.id, p.name)"
+            @click.stop="presetToDelete = p"
           >
             <Trash2 class="size-3.5" />
           </button>
@@ -383,6 +392,13 @@ async function handleDeletePreset(presetId: string, name: string) {
         </div>
       </template>
     </AccountTable>
+
+    <PresetDeleteModal
+      v-if="presetToDelete"
+      :preset="presetToDelete"
+      :fallback-focus="presetHeading"
+      @close="presetToDelete = undefined"
+    />
 
     <PresetApplyModal
       v-if="presetToApply !== null"

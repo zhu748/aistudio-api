@@ -153,16 +153,26 @@ func (m Meta) DisplayName() string {
 
 // Preset is an account scheduling preset.
 type Preset struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Description  string   `json:"description"`
-	Action       string   `json:"action"`
-	AccountIDs   []string `json:"account_ids"`
-	TargetTiers  []string `json:"target_tiers"`
-	TargetGroups []string `json:"target_groups"`
-	IsSystem     bool     `json:"is_system"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	deleteRevision string   // process-local, never part of the snapshot receipt or disk format
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Description    string   `json:"description"`
+	Action         string   `json:"action"`
+	AccountIDs     []string `json:"account_ids"`
+	TargetTiers    []string `json:"target_tiers"`
+	TargetGroups   []string `json:"target_groups"`
+	IsSystem       bool     `json:"is_system"`
+	CreatedAt      string   `json:"created_at"`
+	UpdatedAt      string   `json:"updated_at"`
+}
+
+// DeleteRevision binds a confirmation to this stored copy. Request IDs,
+// timestamps and even the entire snapshot contents can repeat after deletion.
+func (p *Preset) DeleteRevision() string {
+	if p.IsSystem {
+		return ""
+	}
+	return p.deleteRevision
 }
 
 // Store is the on-disk account store.
@@ -206,6 +216,8 @@ var hex128Pattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 var (
 	ErrPresetNotFound        = errors.New("预设方案不存在")
+	ErrPresetSystem          = errors.New("系统预设不能删除")
+	ErrPresetDeleteConflict  = errors.New("方案已变化，未删除。请重新核对后再操作。")
 	ErrAccountNotFound       = errors.New("账号不存在")
 	ErrDeleteInvalidRevision = errors.New("expected_revision 须为 32 位小写十六进制字符串")
 	ErrDeleteConflict        = errors.New("子账号已变化，未删除。请核对最新资料后重新确认。")
@@ -394,6 +406,7 @@ func (s *Store) loadPresets() error {
 			continue
 		}
 		p := presetFromMap(id, raw)
+		p.deleteRevision = s.nextProfileRevision()
 		s.presets[id] = p
 		s.presetOrder = append(s.presetOrder, id)
 	}
@@ -1611,6 +1624,7 @@ func (s *Store) savePresetLocked(p Preset) (Preset, error) {
 	}
 	p.UpdatedAt = now
 	cp := clonePreset(&p)
+	cp.deleteRevision = s.nextProfileRevision()
 	s.presets[p.ID] = &cp
 	if err := s.savePresetsLocked(); err != nil {
 		if hadPrev {
@@ -1637,14 +1651,29 @@ func (s *Store) SavePreset(p Preset) error {
 
 // DeletePreset removes a non-system preset.
 func (s *Store) DeletePreset(id string) error {
+	return s.deletePreset(id, "")
+}
+
+// DeletePresetChecked holds the same lock through comparison and persistence.
+func (s *Store) DeletePresetChecked(id, revision string) error {
+	if !hex128Pattern.MatchString(revision) {
+		return ErrDeleteInvalidRevision
+	}
+	return s.deletePreset(id, revision)
+}
+
+func (s *Store) deletePreset(id, revision string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existing, ok := s.presets[id]
 	if !ok {
-		return fmt.Errorf("预设方案不存在")
+		return ErrPresetNotFound
 	}
 	if existing.IsSystem {
-		return fmt.Errorf("系统预设不能删除")
+		return ErrPresetSystem
+	}
+	if revision != "" && existing.deleteRevision != revision {
+		return ErrPresetDeleteConflict
 	}
 	delete(s.presets, id)
 	if err := s.savePresetsLocked(); err != nil {

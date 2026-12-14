@@ -42,6 +42,7 @@ export interface AccountPreset {
   target_tiers: string[]
   target_groups: string[]
   is_system: boolean
+  delete_revision?: string
   created_at?: string
   updated_at?: string
 }

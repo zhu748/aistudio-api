@@ -7,20 +7,21 @@ import { accountsApi } from '../src/api/accounts.ts'
 import { getToken, setToken } from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
 import { useToastStore } from '../src/stores/toast.ts'
-import type { PresetPreview } from '../src/types/accounts.ts'
+import type { AccountPreset, PresetPreview } from '../src/types/accounts.ts'
 
-// Run the dialog's setup, real Pinia actions and transport. Only its child UI is stubbed.
-plugin({ name: 'preset-apply-test', setup(build) {
-  build.onLoad({ filter: /.*/, namespace: 'apply-modal' }, async () => {
-    const path = `${import.meta.dir}/../src/components/accounts/PresetApplyModal.vue`
+// Run the dialogs' setup, real Pinia actions and transport. Only its child UI is stubbed.
+plugin({ name: 'preset-confirmation-test', setup(build) {
+  build.onLoad({ filter: /.*/, namespace: 'apply-modal' }, async ({ path: modal }) => {
+    const path = `${import.meta.dir}/../src/components/accounts/Preset${modal}Modal.vue`
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'apply' }).content, loader: 'ts' }
   })
   build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) =>
-    importer === 'apply-modal:Preset' ? { path, namespace: 'apply-child' } : undefined)
+    importer.startsWith('apply-modal:') ? { path, namespace: 'apply-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'apply-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
 } })
-const { default: Modal } = await import('apply-modal:Preset')
+const { default: Modal } = await import('apply-modal:Apply')
+const { default: DeleteModal } = await import('apply-modal:Delete')
 const plan: PresetPreview = {
   preset_id: 'pool@night', preset_name: 'Night', blocked: false, revision: 'a'.repeat(64),
   enabled_account_ids: ['A', 'B'], disabled_account_ids: ['C', 'D'],
@@ -35,9 +36,10 @@ const base = '/api/accounts/presets/pool%40night'
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 const flush = () => new Promise<void>(done => setImmediate(done))
 
-function setup(read: Response | Promise<Response> = response(plan)) {
+function setup(read: Response | Promise<Response> = response(plan), deleting?: AccountPreset) {
   const pinia = createPinia()
-  const fetch = spyOn(globalThis, 'fetch').mockResolvedValueOnce(read).mockRejectedValue(new Error('unexpected request'))
+  const fetch = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
+  if (!deleting) fetch.mockResolvedValueOnce(read)
   const rows = spyOn(accountsApi, 'list').mockResolvedValue([])
   const presets = spyOn(accountsApi, 'listPresets').mockResolvedValue([])
   spyOn(accountsApi, 'getActive').mockResolvedValue(null)
@@ -50,7 +52,11 @@ function setup(read: Response | Promise<Response> = response(plan)) {
     parentNode: () => null, nextSibling: () => null,
   })
   const app = renderer.createApp(defineComponent({ setup() {
-    d = Modal.setup({ presetId: plan.preset_id }, { emit, expose() {} })
+    if (deleting) {
+      d = DeleteModal.setup({ preset: deleting, fallbackFocus: null }, { emit, expose() {} })
+      d.store.presets = [deleting]
+      d.store.presetState = 'ready'
+    } else d = Modal.setup({ presetId: plan.preset_id }, { emit, expose() {} })
     return () => h('i')
   } })).use(pinia)
   app.mount({})
@@ -181,15 +187,115 @@ test('changing sessions discards prior confirmations, pending writes and refresh
   } finally { stop() }
 })
 
-test.each(['dropped', 'empty', 'not found'])('delete with %s receipt rereads presets without replaying DELETE', async kind => {
-  const { d, fetch, presets, success, stop } = setup()
+const target: AccountPreset = {
+  id: plan.preset_id, name: 'Night', description: 'V1', action: 'snapshot', is_system: false,
+  account_ids: ['A', 'unavailable'], target_groups: [], target_tiers: [], delete_revision: '1'.repeat(32),
+}
+const deleted = { ok: true, preset_id: target.id, revision: target.delete_revision }
+const twin = { ...target, id: 'other', delete_revision: '2'.repeat(32) }
+const replacing = { ...target, delete_revision: '3'.repeat(32) }
+
+test('delete pins one reviewed preset, keeps same-name siblings and waits for fresh absence before success', async () => {
+  const { d, fetch, presets, success, emit, stop } = setup(undefined, target)
   try {
+    d.store.presets = [{ ...target }, twin]
+    expect(d.selectors.value).toEqual([{ label: '账号 ID', values: target.account_ids }])
+    const held = Promise.withResolvers<AccountPreset[]>()
+    presets.mockReturnValueOnce(held.promise)
+    fetch.mockResolvedValueOnce(response(deleted))
+    const pending = d.confirm()
+    await d.confirm()
     await flush()
-    if (kind === 'dropped') fetch.mockRejectedValueOnce(new TypeError('connection closed'))
-    else fetch.mockResolvedValueOnce(kind === 'empty' ? new Response('') : response({ detail: '预设方案不存在' }, 404))
-    expect(await d.store.deletePreset(plan.preset_id)).toBe(false)
-    expect(fetch.mock.calls.slice(1)).toEqual([[base, expect.objectContaining({ method: 'DELETE' })]])
-    expect(presets).toHaveBeenCalledTimes(1)
+    expect(d.store.deletingPresetId).toBe(target.id)
     expect(success()).toHaveLength(0)
+    expect(await d.store.deletePreset(twin)).toBe(false)
+    expect(await d.store.applyPreset(plan)).toBe(false)
+    expect(fetch.mock.calls).toEqual([[base + '/delete/checked', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ expected_revision: target.delete_revision }),
+    })]])
+    held.resolve([twin])
+    await pending
+    expect(d.store.presets).toEqual([twin])
+    expect(d.store.deletingPresetId).toBeNull()
+    expect(emit.mock.calls).toEqual([['close']])
+    expect(success()).toHaveLength(1)
   } finally { stop() }
+})
+
+for (const [label, answer] of Object.entries({
+  dropped: () => Promise.reject(new TypeError('connection closed')),
+  empty: () => new Response(''), refused: () => response({ ...deleted, ok: false }),
+  'missing preset': () => response({ code: 'preset_not_found' }, 404),
+  'old server': () => response({}, 405),
+  'wrong status': () => response(deleted, 202),
+  'wrong id': () => response({ ...deleted, preset_id: twin.id }),
+  'wrong revision': () => response({ ...deleted, revision: replacing.delete_revision }),
+  'stale target': () => response({ detail: '请核对' }, 409),
+  'read failed': () => response(deleted), 'same id reappeared': () => response(deleted),
+})) {
+  test(`delete with ${label} rereads presets without replay or false success`, async () => {
+    const { d, fetch, presets, success, emit, stop } = setup(undefined, target)
+    try {
+      fetch.mockImplementationOnce(async () => answer())
+      if (label === 'read failed') presets.mockRejectedValueOnce(new Error('offline'))
+      else if (label === 'same id reappeared') presets.mockResolvedValueOnce([replacing])
+      await d.confirm()
+      expect(d.issue.value).toBeTruthy()
+      await d.confirm()
+      expect(fetch.mock.calls).toEqual([[base + '/delete/checked', expect.objectContaining({ method: 'POST' })]])
+      expect(presets).toHaveBeenCalledTimes(1)
+      expect(success()).toHaveLength(0)
+      expect(emit).not.toHaveBeenCalled()
+      expect(d.store.deletingPresetId).toBeNull()
+    } finally { stop() }
+  })
+}
+
+test.each(['closed', 'prior session', 'legacy', 'invalid', 'system', 'missing', 'replaced', 'read failed'])(
+  'delete: %s cannot submit a confirmation', async kind => {
+    const row = { ...target }
+    if (kind === 'legacy') delete row.delete_revision
+    if (kind === 'invalid') row.delete_revision = 'short'
+    if (kind === 'system') row.is_system = true
+    const { d, fetch, stop } = setup(undefined, row)
+    try {
+      if (kind === 'missing') d.store.presets = [twin]
+      if (kind === 'replaced') d.store.presets = [replacing]
+      if (kind === 'read failed') d.store.presetState = 'error'
+      if (kind === 'prior session') setToken(getToken())
+      if (kind === 'closed') stop()
+      await d.confirm()
+      expect(fetch).not.toHaveBeenCalled()
+    } finally { if (kind !== 'closed') stop() }
+  },
+)
+
+test('a previous session cannot unlock a new delete or publish an old receipt', async () => {
+  const { d, fetch, presets, success, emit, stop } = setup(undefined, target)
+  try {
+    const held = Promise.withResolvers<Response>()
+    fetch.mockReturnValueOnce(held.promise)
+    const pending = d.confirm()
+    setToken(getToken())
+    d.store.syncReadSession()
+    expect(d.store.deletingPresetId).toBeNull()
+    d.store.deletingPresetId = twin.id
+    held.resolve(response(deleted))
+    await pending
+    expect(d.store.deletingPresetId).toBe(twin.id)
+    expect(presets).not.toHaveBeenCalled()
+    expect(success()).toHaveLength(0)
+    expect(emit).not.toHaveBeenCalled()
+  } finally { stop() }
+})
+
+test('preset listing rejects ambiguous IDs, malformed selectors and partial status', async () => {
+  const fetch = spyOn(globalThis, 'fetch')
+  for (const result of [response([target, target]), response([{ ...target, account_ids: [1] }]),
+    response({}), response([target], 206)]) {
+    fetch.mockResolvedValueOnce(result)
+    await expect(accountsApi.listPresets()).rejects.toBeInstanceOf(Error)
+  }
+  fetch.mockResolvedValueOnce(response([{ ...target, delete_revision: undefined }]))
+  expect(await accountsApi.listPresets()).toHaveLength(1)
 })

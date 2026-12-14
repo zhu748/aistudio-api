@@ -89,9 +89,15 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		presets := s.Store.Presets()
-		out := make([]map[string]any, 0, len(presets))
-		for _, p := range presets {
-			out = append(out, presetResponse(p))
+		// The store normalizes all three selectors to arrays on load/save.
+		// Only list reads include the transient confirmation, never receipts.
+		out := make([]struct {
+			*accounts.Preset
+			DeleteRevision string `json:"delete_revision,omitempty"`
+		}, len(presets))
+		for i := range presets {
+			out[i].Preset = &presets[i]
+			out[i].DeleteRevision = presets[i].DeleteRevision()
 		}
 		s.writeJSON(w, 200, out)
 	case path == "/presets":
@@ -124,13 +130,15 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
 			return
 		}
-		s.writeJSON(w, 200, presetResponse(saved))
+		s.writeJSON(w, 200, saved)
 	case path == "/presets/snapshot" || path == "/presets/snapshot/checked" || path == "/presets/snapshot/once":
 		s.createAccountSnapshot(w, r, path)
 	case presetID != "" && presetAction == "preview":
 		s.previewAccountPreset(w, r, presetID)
 	case presetID != "" && presetAction == "apply/checked":
 		s.applyAccountPresetChecked(w, r, presetID)
+	case presetID != "" && presetAction == "delete/checked":
+		s.deleteAccountPresetChecked(w, r, presetID)
 	case presetID != "" && presetAction == "apply":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -258,7 +266,7 @@ func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, p
 	}
 	switch {
 	case err == nil:
-		s.writeJSON(w, 200, presetResponse(saved))
+		s.writeJSON(w, 200, saved)
 	case errors.Is(err, accounts.ErrSnapshotConflict):
 		s.writeJSON(w, 409, map[string]any{"code": "snapshot_conflict", "detail": err.Error()})
 	case errors.Is(err, accounts.ErrSnapshotKeyConflict):
@@ -278,17 +286,15 @@ func (s *Server) previewAccountPreset(w http.ResponseWriter, r *http.Request, id
 	}
 	plan, err := s.Store.PreviewPresetApply(id)
 	if err != nil {
-		s.writePresetApplyError(w, err)
+		s.writePresetError(w, err)
 		return
 	}
 	s.writeJSON(w, 200, plan)
 }
 
-func (s *Server) applyAccountPresetChecked(w http.ResponseWriter, r *http.Request, id string) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		s.writeJSON(w, 405, map[string]string{"detail": "Method not allowed"})
-		return
+func (s *Server) readPresetRevision(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if !s.checkedAccountPost(w, r) {
+		return "", false
 	}
 	var body struct {
 		ExpectedRevision string `json:"expected_revision"`
@@ -296,21 +302,41 @@ func (s *Server) applyAccountPresetChecked(w http.ResponseWriter, r *http.Reques
 	err := decodeBodyLimit(r, &body, 1<<20)
 	switch {
 	case errors.Is(err, ErrBodyTooLarge):
-		s.writeJSON(w, 413, map[string]string{"detail": "预设应用请求超过 1 MiB"})
-		return
+		s.writeJSON(w, 413, map[string]string{"detail": "预设请求超过 1 MiB"})
 	case err != nil:
 		s.writeJSON(w, 400, map[string]string{"detail": "invalid request body"})
+	default:
+		return body.ExpectedRevision, true
+	}
+	return "", false
+}
+
+func (s *Server) deleteAccountPresetChecked(w http.ResponseWriter, r *http.Request, id string) {
+	revision, ok := s.readPresetRevision(w, r)
+	if !ok {
 		return
 	}
-	plan, err := s.Store.ApplyPresetChecked(id, body.ExpectedRevision)
+	if err := s.Store.DeletePresetChecked(id, revision); err != nil {
+		s.writePresetError(w, err)
+		return
+	}
+	s.writeJSON(w, 200, map[string]any{"ok": true, "preset_id": id, "revision": revision})
+}
+
+func (s *Server) applyAccountPresetChecked(w http.ResponseWriter, r *http.Request, id string) {
+	revision, ok := s.readPresetRevision(w, r)
+	if !ok {
+		return
+	}
+	plan, err := s.Store.ApplyPresetChecked(id, revision)
 	if err != nil {
-		s.writePresetApplyError(w, err)
+		s.writePresetError(w, err)
 		return
 	}
 	s.writeAppliedAccountPreset(w, plan.PresetID, plan.PresetName, plan.EnabledAccountIDs, plan.DisabledAccountIDs)
 }
 
-func (s *Server) writePresetApplyError(w http.ResponseWriter, err error) {
+func (s *Server) writePresetError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, accounts.ErrPresetNotFound):
 		s.writeJSON(w, 404, map[string]string{"code": "preset_not_found", "detail": err.Error()})
@@ -318,7 +344,9 @@ func (s *Server) writePresetApplyError(w http.ResponseWriter, err error) {
 		s.writeJSON(w, 409, map[string]string{"code": "preset_conflict", "detail": err.Error()})
 	case errors.Is(err, accounts.ErrPresetNoTargets):
 		s.writeJSON(w, 409, map[string]string{"code": "preset_no_targets", "detail": err.Error()})
-	case errors.Is(err, accounts.ErrPresetInvalidRevision):
+	case errors.Is(err, accounts.ErrPresetDeleteConflict), errors.Is(err, accounts.ErrPresetSystem):
+		s.writeJSON(w, 409, map[string]string{"code": "preset_delete_conflict", "detail": err.Error()})
+	case errors.Is(err, accounts.ErrPresetInvalidRevision), errors.Is(err, accounts.ErrDeleteInvalidRevision):
 		s.writeJSON(w, 400, map[string]string{"detail": err.Error()})
 	default:
 		s.writeJSON(w, 500, map[string]string{"detail": err.Error()})
@@ -422,26 +450,6 @@ func accountProxyRevision(m accounts.Meta) string {
 		return ""
 	}
 	return config.MaskedRevision("account-proxy:" + m.ID + "\x00" + *m.ProxyURL)
-}
-
-func presetResponse(p accounts.Preset) map[string]any {
-	accountIDs := p.AccountIDs
-	if accountIDs == nil {
-		accountIDs = []string{}
-	}
-	targetTiers := p.TargetTiers
-	if targetTiers == nil {
-		targetTiers = []string{}
-	}
-	targetGroups := p.TargetGroups
-	if targetGroups == nil {
-		targetGroups = []string{}
-	}
-	return map[string]any{
-		"id": p.ID, "name": p.Name, "description": p.Description, "action": p.Action,
-		"account_ids": accountIDs, "target_tiers": targetTiers, "target_groups": targetGroups,
-		"is_system": p.IsSystem, "created_at": p.CreatedAt, "updated_at": p.UpdatedAt,
-	}
 }
 
 // Checked operations must use distinct paths. Older servers silently ignore
