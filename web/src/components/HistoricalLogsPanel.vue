@@ -8,6 +8,7 @@ import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { captureArchiveFocus, archiveFocusTarget } from '@/components/logs/archiveFocus.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
 import { unconfirmedArchive, type ArchivePosition } from '@/components/logs/logReturn.ts'
 
@@ -48,13 +49,28 @@ const restoring = shallowRef(props.previous)
 const restoringHeight = computed(() => error.value ? undefined : restoring.value?.height)
 const pane = ref<HTMLElement>()
 const controls = ref<HTMLElement>()
+const rows = ref<HTMLElement>()
 const draft = computed(() => search.value !== displayedFilters.value.search || level.value !== displayedFilters.value.level)
 const turnError = ref(false)
-function position(): ArchivePosition | undefined {
+let pendingFocus: (() => boolean) | undefined
+
+function returnFocus(request: string) {
+  if (!request || !rows.value) return
+  // Forward to the detail before Back has finished reading: the empty
+  // placeholder has no focused link. Carry only a still-unclaimed point.
+  if (restoring.value?.focus) {
+    if (document.activeElement === document.body && pendingFocus?.()) return restoring.value.focus
+    return
+  }
+  return captureArchiveFocus(rows.value, displayed.value, request)
+}
+
+function position(request = ''): ArchivePosition | undefined {
   if (needsQuery.value) return unconfirmedArchive(search.value, level.value)
   if (!panel.value || !pane.value) return
   const { page, filters: { search: applied, level: severity } } = returnTarget()
   return {
+    focus: returnFocus(request),
     page,
     top: restoring.value?.top ?? pane.value.scrollTop,
     height: restoring.value?.height ?? panel.value.offsetHeight,
@@ -138,8 +154,26 @@ usePageRefresh(() => {
   cancelScopeQuery()
   return refresh()
 })
-onMounted(() => {
-  if (!needsQuery.value) void load(props.previous?.page)
+onMounted(async () => {
+  if (needsQuery.value) return
+  const saved = props.previous?.focus
+  pendingFocus = saved && reserveReveal({ top: saved.top })
+  const entry = saved && window.history.state?.position
+  const ok = await load(props.previous?.page)
+  const claim = pendingFocus
+  pendingFocus = undefined
+  if (!claim || !saved) return
+  const page = displayed.value
+  const inner = pane.value?.scrollTop
+  // The first successful response restores the inner offset in the post
+  // watcher above. A later retry or refresh cannot claim this focus.
+  const target = ok && page.page === props.previous?.page && rows.value
+    ? await archiveFocusTarget(saved, rows.value, page) : undefined
+  if (!claim() || !target || displayed.value !== page || loading.value ||
+    window.history.state?.position !== entry || document.activeElement !== document.body ||
+    window.scrollY !== saved.top || pane.value?.scrollTop !== inner) return
+  const hit = document.elementFromPoint(saved.x, saved.y)
+  if (target.contains(hit)) target.focus({ preventScroll: true })
 })
 watch(
   [() => props.initialSearch, () => props.linkedSearchRevision,
@@ -268,6 +302,7 @@ onUnmounted(() => {
       >
         <!-- Archive rows are stateless slots: the API has no unique row ID. -->
         <div
+          ref="rows"
           v-memo="[displayed.items]"
           class="divide-y divide-slate-800 font-mono"
         >

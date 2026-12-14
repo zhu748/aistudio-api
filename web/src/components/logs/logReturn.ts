@@ -1,4 +1,5 @@
 import { provide, ref, watch, type InjectionKey } from 'vue'
+import type { ArchiveFocus } from './archiveFocus.ts'
 import { useRoute } from 'vue-router'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from '@/composables/historyEntry.ts'
 
@@ -11,6 +12,7 @@ export interface ArchivePosition {
   draftSearch: string
   draftLevel: string
   needsQuery?: boolean
+  focus?: ArchiveFocus
 }
 
 // Missing history must not turn a tab switch into a broader query. Retain

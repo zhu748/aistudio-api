@@ -2062,3 +2062,133 @@ test.each(['refresh', 'scope', 'linked'])('an unconfirmed archive blocks automat
   await refreshCurrentPage()
   expect(read).toHaveBeenCalledTimes(2)
 })
+
+const archived = (message: string) => ({
+  ts: 'same', ts_ms: 42, name: 'model', level: 'INFO', message, request_id: 'req-A',
+  sig_meta: { protocol: 'example', direction: 'outbound', client_model_turns: 1 },
+})
+function archivedPage() {
+  return { page: 2, page_size: 3, total: 6, source: 'archive', items: ['first', 'private note', 'third'].map(archived) }
+}
+
+async function archiveVisit(before = archivedPage()) {
+  // Use the same SHA-256 synchronously under the suite's fake timers.
+  spyOn(crypto.subtle, 'digest').mockImplementation(async (_, input) =>
+    new Bun.CryptoHasher('sha256').update(input).digest().buffer)
+  const browser = Object.assign(new EventTarget(), { scrollY: 405, history: { state: { position: 1 } } })
+  const body = {}
+  const link = Object.freeze({
+    getBoundingClientRect: () => ({ left: 120, top: 270, width: 100, height: 20 }),
+    closest: () => link, contains: (v: unknown) => v === link, focus: mock(),
+  })
+  const doc = { body, activeElement: body, hidden: false,
+    elementFromPoint: (x: number, y: number) => x === 170 && y === 280 ? link : null }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  const pane = { scrollTop: 520, querySelector: () => null, contains: () => true, focus: mock() }
+  const rows = Object.freeze({
+    querySelector: () => link, contains: () => true, parentElement: pane,
+    children: before.items.map((_, i) => ({ contains: () => i === 1 })),
+  })
+  const source = panel(undefined, Promise.resolve(before))
+  await flushRefreshFeedback()
+  source.d.panel.value = { offsetHeight: 800 }
+  source.d.pane.value = pane
+  if (source.d.rows) source.d.rows.value = rows
+  expect(source.d.position().focus).toBeUndefined()
+  expect(source.d.position('req-B').focus).toBeUndefined()
+  const saved = source.d.position('req-A')
+  expect(JSON.stringify(saved)).not.toContain('private note')
+  expect(JSON.stringify(saved)).not.toContain('req-A')
+  source.read.mockRestore()
+  stop?.()
+  stop = undefined
+  pane.scrollTop = 0
+  const reply = Promise.withResolvers<ReturnType<typeof archivedPage>>()
+  const { d, read } = panel(saved, reply.promise)
+  d.pane.value = pane
+  if (d.rows) d.rows.value = rows
+  const finish = async (after = archivedPage()) => {
+    reply.resolve(after)
+    await flushRefreshFeedback()
+    await flushRefreshFeedback()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(pane.scrollTop).toBe(520)
+  }
+  return { d, pane, link, saved, browser, doc, finish, reply, read }
+}
+
+test.each(['same', 'other row', 'source duplicate', 'target duplicate', 'metadata', 'request', 'message', 'partial', 'source', 'oversize'])(
+  'archive link return verifies both pages and never guesses from request ID or order: %s', async mode => {
+    const before = archivedPage(), after = archivedPage()
+    if (mode === 'source duplicate') before.items[0] = { ...before.items[1]! }
+    if (mode === 'target duplicate') after.items[2] = { ...after.items[1]! }
+    if (mode === 'metadata') after.items[1]!.sig_meta.client_model_turns++
+    if (mode === 'request') after.items[1]!.request_id = 'req-B'
+    if (mode === 'message') after.items[1]!.message = 'other'
+    if (mode === 'other row') after.items[2]!.message = 'other'
+    if (mode === 'partial') Object.assign(after, { partial: true })
+    if (mode === 'source') after.source = 'memory'
+    if (mode === 'oversize') before.items[1]!.message = after.items[1]!.message = 'A'.repeat(16385)
+    const { finish, pane, link, saved } = await archiveVisit(before)
+    await finish(after)
+    expect(saved.focus).toBeDefined()
+    const exact = mode === 'same' || mode === 'other row'
+    expect(exact ? link.focus : pane.focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(exact ? pane.focus : link.focus).not.toHaveBeenCalled()
+  },
+)
+
+test.each(['gesture', 'round trip', 'focus', 'branch', 'session', 'hidden', 'covered'])(
+  'archive response cannot reclaim keyboard focus after %s', async reason => {
+    const { finish, browser, doc, pane, link } = await archiveVisit()
+    if (reason === 'gesture') browser.dispatchEvent(new Event('keydown'))
+    if (reason === 'round trip') {
+      browser.scrollY = 0
+      browser.dispatchEvent(new Event('scroll'))
+      browser.scrollY = 405
+    }
+    if (reason === 'focus') doc.activeElement = {}
+    if (reason === 'branch') browser.history.state.position++
+    if (reason === 'session') spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+    if (reason === 'hidden') doc.hidden = true
+    if (reason === 'covered') doc.elementFromPoint = () => null
+    await finish()
+    expect(link.focus).not.toHaveBeenCalled()
+    expect(pane.focus).not.toHaveBeenCalled()
+  },
+)
+
+test('a retry may restore the archive offset but not an old request link', async () => {
+  const { read, reply, pane, link } = await archiveVisit()
+  reply.reject(new Error('offline'))
+  await flushRefreshFeedback()
+  read.mockResolvedValue(archivedPage())
+  await refreshCurrentPage()
+  await flushRefreshFeedback()
+  expect(pane.scrollTop).toBe(520)
+  expect(link.focus).not.toHaveBeenCalled()
+  expect(pane.focus).not.toHaveBeenCalled()
+})
+
+test.each(['untouched', 'key', 'other view'])('leaving the archive placeholder: %s', async mode => {
+  const { browser, saved, d } = await archiveVisit()
+  d.panel.value = { offsetHeight: 420 }
+  if (mode === 'key') browser.dispatchEvent(new Event('keydown'))
+  const next = d.position(mode === 'other view' ? '' : 'req-A')
+  expect(next.top).toBe(520)
+  if (mode === 'untouched') expect(next.focus).toBeDefined()
+  expect(next.focus).toEqual(mode === 'untouched' ? saved.focus : undefined)
+})
+
+test('the archive panel only gets the destination request on a committed departure', () => {
+  const owner = slot()
+  const ui = liveRows(false, {}, owner)
+  const position = mock(() => archiveReturn)
+  ui.d.historical.value = true
+  ui.d.panel.value = { position }
+  ui.d.readLogPosition()
+  expect(position).toHaveBeenLastCalledWith('')
+  ui.leave('req-A')
+  expect(position).toHaveBeenLastCalledWith('req-A')
+})

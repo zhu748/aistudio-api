@@ -14,11 +14,11 @@ export function useResultReveal(displayed: WatchSource) {
   // rendering a shorter last page can clamp scrollY even without user input.
   watch(displayed, () => pending?.checkScroll(), { flush: 'sync' })
 
-  return function reserve({ pane, controls }: { pane?: HTMLElement; controls?: HTMLElement }) {
+  // On Back the router may not have applied the saved outer scroll yet.
+  return function reserve({ pane, controls, top = window.scrollY }: { pane?: HTMLElement; controls?: HTMLElement; top?: number }) {
     cancel()
     const session = getTokenGeneration()
     const input = new AbortController()
-    const top = window.scrollY
     const inner = pane?.scrollTop
     const anchor = controls?.getBoundingClientRect().top
     function checkScroll() {

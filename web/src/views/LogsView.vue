@@ -377,7 +377,7 @@ function readLogPosition(request = ''): LogReturn | undefined {
     live: live.value, order: order.value, autoScroll: autoScroll.value, search: searchInput.value, level: level.value,
   }
   if (historical.value) {
-    const archive = panel.value?.position()
+    const archive = panel.value?.position(request)
     if (archive) return { ...scope, ...archive, standby: controls, viewport: live.value ? viewport : undefined }
   } else if (pane && liveSection.value) {
     // Before the first snapshot the empty pane has neither the original
