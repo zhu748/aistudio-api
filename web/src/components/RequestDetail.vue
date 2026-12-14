@@ -4,6 +4,7 @@ import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
 import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
+import RequestJsonPreview from '@/components/RequestJsonPreview.vue'
 import ThoughtSignaturePanel from '@/components/ThoughtSignaturePanel.vue'
 import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
@@ -566,7 +567,10 @@ function value(number: unknown) {
               <summary class="cursor-pointer text-slate-500 text-xs">
                 客户端请求头（鉴权凭据已打码）
               </summary>
-              <pre class="mt-2 rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all">{{ JSON.stringify(clientRequest.headers, null, 2) }}</pre>
+              <RequestJsonPreview
+                class="mt-2 rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all"
+                :value="clientRequest.headers"
+              />
             </details>
             <p
               v-if="!clientRequest.complete"
@@ -592,7 +596,10 @@ function value(number: unknown) {
             <p class="text-amber-700 text-xs">
               此记录只有旧版脱敏正文，没有保留原始格式。
             </p>
-            <pre class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all">{{ JSON.stringify(payload.payload?.body, null, 2) }}</pre>
+            <RequestJsonPreview
+              class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all"
+              :value="payload.payload?.body"
+            />
           </template>
           <router-link
             v-else-if="payload && !payload.available"
@@ -659,13 +666,20 @@ function value(number: unknown) {
               <p class="text-slate-500 mb-1 text-xs">
                 请求头（{{ Object.keys(upstream.upstream.headers).length }} 个，凭据仅保留长度）
               </p>
-              <pre class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all">{{ JSON.stringify(upstream.upstream.headers, null, 2) }}</pre>
+              <RequestJsonPreview
+                class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-48 whitespace-pre-wrap break-all"
+                :value="upstream.upstream.headers"
+              />
             </div>
             <div>
               <p class="text-slate-500 mb-1 text-xs">
                 wire 请求体（{{ upstream.upstream.body_bytes.toLocaleString() }} 字节，证明字段已脱敏）
               </p>
-              <pre class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all">{{ JSON.stringify(upstream.upstream.wire_body, null, 1) }}</pre>
+              <RequestJsonPreview
+                class="rounded-lg bg-slate-950 text-slate-200 p-3 text-xs overflow-auto max-h-96 whitespace-pre-wrap break-all"
+                :value="upstream.upstream.wire_body"
+                :indent="1"
+              />
             </div>
             <div>
               <p class="text-slate-500 mb-1 text-xs">
@@ -691,18 +705,15 @@ function value(number: unknown) {
           </template>
         </details>
         <template v-if="payload?.available">
-          <div
-            v-for="(body, label) in {
-              '返回客户端的响应正文（已脱敏）': payload.payload?.response_body,
-            }"
-            :key="label"
-          >
+          <div>
             <h3 class="font-medium mb-2">
-              {{ label }}
+              返回客户端的响应正文（已脱敏）
             </h3>
-            <pre
+            <RequestJsonPreview
               class="rounded-lg bg-slate-950 text-slate-200 p-4 text-xs overflow-auto max-h-80 whitespace-pre-wrap break-all"
-            >{{ body == null ? '未采集或已省略' : JSON.stringify(body, null, 2) }}</pre>
+              :value="payload.payload?.response_body"
+              missing="未采集或已省略"
+            />
           </div>
           <p
             v-if="payload.payload?.response_body_truncated"
@@ -715,9 +726,10 @@ function value(number: unknown) {
           <summary class="cursor-pointer text-slate-500">
             原始用量元数据
           </summary>
-          <pre class="mt-2 p-3 bg-slate-50 rounded-lg text-xs whitespace-pre-wrap">{{
-            JSON.stringify(record.usage, null, 2)
-          }}</pre>
+          <RequestJsonPreview
+            class="mt-2 p-3 bg-slate-50 rounded-lg text-xs whitespace-pre-wrap"
+            :value="record.usage"
+          />
         </details>
       </div>
       <div

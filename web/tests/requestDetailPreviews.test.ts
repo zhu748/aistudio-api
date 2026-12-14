@@ -21,13 +21,14 @@ plugin({ name: 'request-detail-preview-test', setup(build) {
     contents: await Bun.file(path).text(), loader: 'ts',
   }))
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
-    importer.endsWith('/RequestDetail.vue') ? { path, namespace: 'request-detail-preview-child' } : undefined)
+    importer.endsWith('/RequestDetail.vue') && !path.endsWith('/RequestJsonPreview.vue')
+      ? { path, namespace: 'request-detail-preview-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'request-detail-preview-child' }, ({ path }) => ({
     loader: 'object',
     exports: { default: { setup: (_: unknown, { slots }: { slots: { default?: () => [] } }) =>
       () => h(path.endsWith('/Button.vue') ? 'test-button' : 'test-child', slots.default?.() ?? []) } },
   }))
-  build.onLoad({ filter: /\/RequestDetail\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(RequestDetail|RequestJsonPreview)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'request-detail-preview-test', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -355,6 +356,87 @@ test('tab clicks update the controlled selection; only a new log page resets its
 
 const client = '下载客户端请求'
 const upstream = '下载快照'
+
+function previewText(ui: ReturnType<typeof fixture>) {
+  return ui.root.descendants.filter(node => node.tag === 'pre').map(node => node.label)
+}
+
+test.each(['current', 'legacy'])('%s preview formats each JSON input once across sibling reads and busy states', async mode => {
+  const pinia = createPinia()
+  useAuthStore(pinia).state = 'verified'
+  const headers = [['Example', 'one'], ['Example', 'two']]
+  const legacy = { message: 'one\ntwo' }
+  const payload = mode === 'legacy' ? { body: legacy }
+    : { client_request: { headers, body: '  raw\n', body_bytes: 6, complete: true } }
+  const wire = { rows: Array(128).fill('test') }
+  const ui = fixture(finished, false, pinia)
+  const formatted = spyOn(JSON, 'stringify')
+  const indents = () => formatted.mock.calls.flatMap(([, , space]) => space ? [space] : []).sort()
+  ui.calls[1].respond(Response.json({
+    upstream: { headers: { Example: 'synthetic' }, wire_body: wire, body_bytes: 42 },
+    response: { body: 'sample' },
+  }))
+  await flush()
+  expect(indents()).toEqual([1, 2, 2])
+  ui.calls[0].respond(Response.json({ available: true, payload: { ...payload, response_body: ['text'] } }))
+  await flush()
+  const before = previewText(ui)
+  expect(indents()).toEqual([1, 2, 2, 2, 2])
+  await ui.click(upstream)
+  expect(ui.button(upstream)?.props.loading).toBe(true)
+  ui.calls[2].reply('busy', 429)
+  await flush()
+  expect(ui.button(upstream)?.props.loading).toBe(false)
+  expect(indents()).toEqual([1, 2, 2, 2, 2])
+  expect(previewText(ui)).toEqual(before)
+  expect(before).toEqual([
+    ...(mode === 'legacy' ? [JSON.stringify(legacy, null, 2)] : [JSON.stringify(headers, null, 2), '  raw\n']),
+    '{\n  "Example": "synthetic"\n}', JSON.stringify(wire, null, 1), 'sample', '[\n  "text"\n]', '{}',
+  ])
+})
+
+test.each([
+  [null, 'null', '未采集或已省略'],
+  [undefined, '', '未采集或已省略'],
+  [false, 'false', 'false'],
+  [0, '0', '0'],
+  ['', '""', '""'],
+  ['<b>字</b>', '"<b>字</b>"', '"<b>字</b>"'],
+] as const)('changed previews distinguish JSON %p from an omitted response', async (value, literal, response) => {
+  const ui = fixture()
+  const payload = (body: unknown) => Response.json({ available: true, payload: { body, response_body: body } })
+  const snapshot = (wire_body: unknown) => Response.json({ upstream: { headers: {}, body_bytes: 1, wire_body } })
+  ui.calls[0].respond(payload('old'))
+  ui.calls[1].respond(snapshot('older'))
+  await flush()
+  await ui.click('刷新')
+  ui.calls[2].respond(payload(value))
+  await flush()
+  expect(previewText(ui)).toEqual([literal, '{}', '"older"', '（空）', response, '{}'])
+  ui.calls[3].respond(snapshot(value))
+  await flush()
+  expect(previewText(ui)).toEqual([literal, '{}', literal, '（空）', response, '{}'])
+})
+
+test('switching tabs or records unmounts previews and ignores late replacements', async () => {
+  const ui = fixture()
+  const snapshot = (id: string) => Response.json({ upstream: { headers: {}, body_bytes: 1, wire_body: { id } } })
+  ui.calls[0].reply()
+  ui.calls[1].respond(snapshot('old'))
+  await flush()
+  expect(previewText(ui)).toContain('{\n "id": "old"\n}')
+  await ui.click('调用概览')
+  expect(previewText(ui)).toEqual([])
+  await ui.click('请求与响应')
+  ui.props.requestId = 'B'
+  await flush()
+  expect(previewText(ui)).toEqual(['{}'])
+  ui.calls[5].respond(snapshot('new'))
+  ui.calls[3].respond(snapshot('stale'))
+  await flush()
+  expect(previewText(ui)).toEqual(['{}', '{\n "id": "new"\n}', '（空）', '{}'])
+})
+
 async function previews(pinia: ReturnType<typeof createPinia>, id = 'req_A') {
   const ui = fixture(finished, false, pinia, id)
   ui.calls[0].respond(Response.json({ payload: { client_request: { body_bytes: 0, complete: true } } }))

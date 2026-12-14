@@ -39,6 +39,7 @@ function mountModals() {
     disabled = false
     tabIndex = 0
     matches(selector: string) { return selector === ':disabled' && this.disabled }
+    closest(_selector: string): MockElement | null { return null }
     focus() { document.activeElement = this }
     getClientRects() { return [{}] }
   }
@@ -127,6 +128,39 @@ test('Tab stays in the top dialog when an async action disables the focused cont
   outer.last.focus()
   expect(key('Tab', true).defaultPrevented).toBe(true)
   expect(document.activeElement).toBe(inner.last)
+})
+
+test('a final native disclosure summary participates in both directions of the Tab loop', async () => {
+  const { outer, document, key } = mountModals()
+  const { panel, first, last } = outer
+  panel.querySelectorAll = selector => selector.includes('summary') ? [first, last] : [first]
+  outer.props.modelValue = true
+  await nextTick(); await nextTick()
+  first.focus()
+  expect(key('Tab').defaultPrevented).toBe(false)
+  expect(key('Tab', true).defaultPrevented).toBe(true)
+  expect(document.activeElement).toBe(last)
+  expect(key('Tab').defaultPrevented).toBe(true)
+  expect(document.activeElement).toBe(first)
+})
+
+test('Tab skips folded descendants without measuring them and respects the reopened last action', async () => {
+  const { outer, document, key, opener: summary } = mountModals()
+  const { panel, first, last } = outer
+  panel.querySelectorAll = () => [first, summary, last]
+  let open = false
+  last.closest = selector => !open && selector.includes('details:not([open])') ? last : null
+  const measure = spyOn(last, 'getClientRects')
+  outer.props.modelValue = true
+  await nextTick(); await nextTick()
+  first.focus()
+  key('Tab', true)
+  expect(document.activeElement).toBe(summary)
+  expect(measure).not.toHaveBeenCalled()
+  open = true
+  first.focus()
+  key('Tab', true)
+  expect(document.activeElement).toBe(last)
 })
 
 test('closing a lower modal leaves the top dialog focused and body locked', async () => {

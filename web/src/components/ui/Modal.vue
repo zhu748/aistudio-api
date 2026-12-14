@@ -31,6 +31,13 @@ function closeModal() {
   emit('close')
 }
 
+function isTabStop(node: HTMLElement) {
+  // Measuring controls in a closed disclosure can lay out the entire preview
+  // and even report a rectangle for a control that cannot take focus.
+  return node.tabIndex >= 0 && !node.matches(':disabled') &&
+    !node.closest('details:not([open]) > :not(summary)') && node.getClientRects().length > 0
+}
+
 function handleKeydown(e: KeyboardEvent) {
   if (!props.modelValue || !isTopModal(titleId)) return
   // 输入法候选窗口先处理 Escape 和 Tab，不关闭弹窗或移动焦点。
@@ -42,10 +49,10 @@ function handleKeydown(e: KeyboardEvent) {
     const dialog = panel.value
     const active = document.activeElement
     const nodes = [
-      ...dialog.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]'),
-    ].filter(node => node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length)
-    const first = nodes[0]
-    const last = nodes.at(-1)
+      ...dialog.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, summary, [tabindex]'),
+    ]
+    const first = nodes.find(isTabStop)
+    const last = nodes.reverse().find(isTabStop)
     // A loading button can become disabled while focused, or send focus back to the body.
     const lostFocus = !dialog.contains(active) || active?.matches(':disabled')
     const atEdge = e.shiftKey ? active === first || active === dialog : active === last
