@@ -1098,6 +1098,129 @@ const yamlSnapshot = (key: string) => ({
 })
 const localYaml = '# local\n'
 
+const yamlReceipt = (key: string) => ({ ok: true, message: 'ok', yaml_revision: key.repeat(64) })
+
+async function pendingYaml() {
+  const nav = settingsHistory()
+  const ui = await mountEditor(yamlSnapshot('a').yaml_content, nav)
+  const ack = Promise.withResolvers<ReturnType<typeof yamlReceipt>>()
+  ui.write.mockReturnValueOnce(ack.promise)
+  const field = await ui.openYaml()
+  field.type(yamlSnapshot('b').yaml_content)
+  const submit = () => ui.primary('models').fire('onClick')
+  const task = submit()
+  const toasts = () => useToastStore().toasts.map(t => t.type)
+  return { ...ui, nav, ack, task, submit, toasts }
+}
+
+test.each(['success', 'lost', 'malformed', 'timeout', 'server'])('a previous YAML write (%s) reconciles only the mounted page', async kind => {
+  const { nav, ack, task, openYaml, show, levels, selection, read, write, toasts } = await pendingYaml()
+  await nav.go(2, '/accounts', true)
+  await nav.go(1)
+  const field = await openYaml()
+  expect(field.value).toBe(yamlSnapshot('a').yaml_content)
+  await show('thinking')
+  levels.mockResolvedValue(savedLevels)
+  read.mockResolvedValue(yamlSnapshot('b'))
+  const before = read.mock.calls.length
+  if (kind === 'success') ack.resolve(yamlReceipt('b'))
+  else if (kind === 'malformed') ack.resolve({} as never)
+  else if (kind === 'lost') ack.reject(new Error('offline'))
+  else ack.reject(new ApiError(kind === 'timeout' ? 408 : 503, 'unknown'))
+  await task; await settingsTick()
+  expect([field.value, selection().props.value, toasts()]).toEqual([yamlSnapshot('b').yaml_content, 'HIGH', []])
+  expect(read).toHaveBeenCalledTimes(before + 1)
+  expect(levels).toHaveBeenCalledTimes(2)
+  expect(write).toHaveBeenCalledTimes(1)
+})
+
+test('a replacement editor can edit but not submit over a pending YAML write', async () => {
+  const { nav, ack, task, openYaml, submit, primary, panel, read, write, toasts } = await pendingYaml()
+  await nav.go(3, '/settings', true)
+  const field = await openYaml()
+  field.type(localYaml)
+  const busy = primary('models').props.loading
+  await submit()
+  read.mockResolvedValue(yamlSnapshot('b'))
+  ack.resolve(yamlReceipt('b')); await task; await settingsTick()
+  expect([busy, primary('models').props.loading, field.value, toasts()]).toEqual([true, false, localYaml, ['warning']])
+  expect(panel('models').content).toContain('载入最新配置')
+  await submit()
+  expect(write).toHaveBeenCalledTimes(1)
+  const load = panel('models').find(n => n.props['data-card'] === 'Button.vue' && n.content.includes('载入最新配置'))!
+  const recovery = load.fire('onClick')
+  useConfirm().handleConfirm()
+  await recovery; await nextTick()
+  expect(field.value).toBe(yamlSnapshot('b').yaml_content)
+  field.type('# merged\n')
+  await submit()
+  expect(write.mock.calls).toEqual([[yamlSnapshot('b').yaml_content, 'a'.repeat(64)], ['# merged\n', 'b'.repeat(64)]])
+})
+
+test.each([true, false])('post-write verification supersedes even the return visit initial GET (old first: %p)', async oldFirst => {
+  const { nav, ack, task, read, openYaml, write } = await pendingYaml()
+  const before = Promise.withResolvers<ReturnType<typeof yamlSnapshot>>()
+  const after = Promise.withResolvers<ReturnType<typeof yamlSnapshot>>()
+  read.mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise)
+  await nav.go(2, '/accounts', true)
+  await nav.go(1)
+  const signal = read.mock.calls.at(-1)![0]
+  ack.resolve(yamlReceipt('b')); await task; await settingsTick()
+  if (oldFirst) { before.resolve(yamlSnapshot('a')); await settingsTick() }
+  after.resolve(yamlSnapshot('c')); await settingsTick()
+  if (!oldFirst) { before.resolve(yamlSnapshot('a')); await settingsTick() }
+  expect((await openYaml()).value).toBe(yamlSnapshot('c').yaml_content)
+  expect(signal?.aborted).toBe(true)
+  expect(write).toHaveBeenCalledTimes(1)
+})
+
+test.each([400, 409])('a detached YAML rejection (%i) releases the lock without replacing the current draft', async status => {
+  const { nav, ack, task, read, openYaml, primary, panel, toasts } = await pendingYaml()
+  await nav.go(3, '/settings', true)
+  const field = await openYaml()
+  field.type(localYaml)
+  const before = read.mock.calls.length
+  ack.reject(new ApiError(status, 'old error')); await task; await settingsTick()
+  expect([primary('models').props.loading, field.value, toasts(), read.mock.calls.length]).toEqual([false, localYaml, [], before])
+  expect(panel('models').content).not.toContain('载入最新配置')
+})
+
+test.each(['success', 'failure', 'conflict'])('old YAML receipt (%s) cannot notify, re-read or unlock a new login', async kind => {
+  const { nav, ack, task, openYaml, write, read, primary, submit, toasts } = await pendingYaml()
+  await nav.go(2, '/accounts', true)
+  setToken('next')
+  try {
+    await nav.go(1)
+    const field = await openYaml()
+    field.type(localYaml)
+    const before = read.mock.calls.length
+    const next = Promise.withResolvers<ReturnType<typeof yamlReceipt>>()
+    write.mockReturnValueOnce(next.promise)
+    const saving = submit()
+    if (kind === 'success') ack.resolve(yamlReceipt('b'))
+    else ack.reject(new ApiError(kind === 'conflict' ? 409 : 503, 'obsolete'))
+    await task; await nextTick()
+    const state = [primary('models').props.loading, field.value, toasts(), read.mock.calls.length]
+    read.mockResolvedValue({ ...yamlSnapshot('c'), yaml_content: localYaml })
+    next.resolve(yamlReceipt('c')); await saving; await settingsTick()
+    expect(state).toEqual([true, localYaml, [], before])
+    expect([primary('models').props.loading, toasts(), read.mock.calls.length]).toEqual([false, ['success'], before + 1])
+    expect(write).toHaveBeenCalledTimes(2)
+  } finally { setToken('') }
+})
+
+test('a YAML receipt while away does not read in the background or reload twice on return', async () => {
+  const { nav, ack, task, read, openYaml, toasts } = await pendingYaml()
+  await nav.go(2, '/accounts', true)
+  const before = read.mock.calls.length
+  read.mockResolvedValue(yamlSnapshot('b'))
+  ack.resolve(yamlReceipt('b')); await task; await settingsTick()
+  expect([read.mock.calls.length, toasts()]).toEqual([before, []])
+  await nav.go(1)
+  expect((await openYaml()).value).toBe(yamlSnapshot('b').yaml_content)
+  expect(read).toHaveBeenCalledTimes(before + 1)
+})
+
 async function conflictEditor() {
   const editor = await mountEditor(yamlSnapshot('a').yaml_content)
   const { panel, primary, write } = editor

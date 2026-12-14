@@ -2,6 +2,7 @@
 import { inject, onMounted, ref, shallowRef, watch } from 'vue'
 import { settingsTabKey, type SettingsTab } from '@/composables/settingsReturn.ts'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
+import { useYamlWrites } from '@/stores/yamlWrites.ts'
 import { useLoggingWrites } from '@/stores/loggingWrites.ts'
 import { useSettingsRead } from '@/composables/useSettingsRead.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -99,14 +100,6 @@ function restoreTabStop(event: FocusEvent) {
   }
 }
 
-// These cards have their own effective-value endpoints. Invalidate only on
-// an editor write that may have taken effect, never on the cards' own PUTs.
-const yamlWrites = ref(0)
-function onYamlWrite() {
-  yamlWrites.value++
-  void reconcile()
-}
-
 const reads = useReadOwner()
 const session = getTokenGeneration()
 
@@ -160,7 +153,9 @@ onMounted(() => { void refresh() })
 usePageRefresh(refresh)
 const keyWrites = useApiKeyWrites()
 const loggingWrites = useLoggingWrites()
-watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
+const yamlWrites = useYamlWrites()
+// Only a YAML write also invalidates the mounted cards' effective-value endpoints.
+watch([() => keyWrites.revision, () => loggingWrites.revision, () => yamlWrites.revision], reconcile)
 </script>
 
 <template>
@@ -248,7 +243,7 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
                 v-if="config"
                 :initial-config="config"
                 :visible="activeTab === 'general'"
-                :yaml-writes="yamlWrites"
+                :yaml-writes="yamlWrites.revision"
               />
             </template>
 
@@ -259,7 +254,7 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
                 @saved="reconcile"
               />
               <ReconnectCard
-                :yaml-writes="yamlWrites"
+                :yaml-writes="yamlWrites.revision"
                 :visible="activeTab === 'transport'"
                 @saved="reconcile"
               />
@@ -269,7 +264,7 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
             <ThinkingLevelsCard
               v-else-if="tab.key === 'thinking'"
               :visible="activeTab === 'thinking'"
-              :yaml-writes="yamlWrites"
+              :yaml-writes="yamlWrites.revision"
               @saved="reconcile"
             />
             <ApiKeyManagerCard
@@ -283,7 +278,6 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
               :initial-config="yaml"
               :read-yaml="readYaml"
               :is-visible="modelsVisible"
-              @reconcile="onYamlWrite"
             />
 
             <div

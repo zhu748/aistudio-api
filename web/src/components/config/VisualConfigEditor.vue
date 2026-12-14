@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, onScopeDispose, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { unsupportedModelRules } from './configYamlDraft.ts'
 import { useConfigYamlDraft } from './useConfigYamlDraft.ts'
@@ -15,6 +15,7 @@ import { systemApi } from '@/api/system.ts'
 import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import type { ConfigYamlSource } from '@/types/system.ts'
+import { useYamlWrites } from '@/stores/yamlWrites.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm, type ConfirmOptions } from '@/composables/useConfirm.ts'
 import {
@@ -38,10 +39,6 @@ const props = defineProps<{
   readYaml: (signal: AbortSignal) => Promise<ConfigYamlSource | undefined>
 }>()
 
-const emit = defineEmits<{
-  reconcile: []
-}>()
-
 const toast = useToastStore()
 const { confirm, isOpen } = useConfirm()
 const session = getTokenGeneration()
@@ -56,7 +53,11 @@ const draft = useConfigYamlDraft(
   () => { if (props.isVisible()) toast.warning('服务器配置已变化，已保留本地修改') },
 )
 const { activeTab, editorText, yamlLineCount, external, config: parsedConfig, parseError: yamlParseError } = draft
-const saving = ref(false)
+const writes = useYamlWrites()
+const saving = computed(() => writes.pending === session)
+let active = true
+onScopeDispose(() => { active = false })
+const ownsEditor = () => active && session === getTokenGeneration()
 const fetchingExternal = ref(false)
 const dictModalOpen = ref(false)
 const filterKeyword = ref('')
@@ -316,32 +317,34 @@ function handleResetDefaults() {
 }
 
 async function handleSave() {
-  if (saving.value) return
+  if (!ownsEditor() || saving.value) return
+  let reconcile = false
   try {
     const submitted = draft.prepareSave()
     if (!submitted) {
       toast.info('没有需要保存的修改')
       return
     }
-    saving.value = true
+    writes.pending = session
     const result = await systemApi.updateConfigYaml(submitted.text, submitted.baseRevision)
     if (result?.ok !== true || typeof result.yaml_revision !== 'string' || !/^[0-9a-f]{64}$/.test(result.yaml_revision)) {
       throw new Error('未收到有效的保存回执')
     }
-    draft.saved(submitted, result.yaml_revision)
-    toast.success('配置已保存并完成热重载')
-    emit('reconcile')
-  } catch (err: unknown) {
-    if (err instanceof ApiError && err.status === 409) draft.rejectedStaleSave()
-    // A timeout or lost reply may follow a committed PUT. Re-read, never replay.
-    if (saving.value && (!(err instanceof ApiError) || err.status === 0 || err.status === 408 || err.status >= 500)) {
-      toast.warning('未能确认配置保存结果，请核对最新配置')
-      emit('reconcile')
-    } else {
-      toast.error(errorMessage(err, '保存配置失败'))
+    reconcile = true
+    if (ownsEditor()) {
+      draft.saved(submitted, result.yaml_revision)
+      toast.success('配置已保存并完成热重载')
     }
+  } catch (err: unknown) {
+    // A timeout or lost reply may follow a committed PUT. Re-read, never replay.
+    reconcile = saving.value && (!(err instanceof ApiError) || err.status === 0 || err.status === 408 || err.status >= 500)
+    if (!ownsEditor()) return
+    if (err instanceof ApiError && err.status === 409) draft.rejectedStaleSave()
+    if (reconcile) toast.warning('未能确认配置保存结果，请核对最新配置')
+    else toast.error(errorMessage(err, '保存配置失败'))
   } finally {
-    saving.value = false
+    if (writes.pending === session) writes.pending = null
+    if (reconcile && session === getTokenGeneration()) writes.revision++
   }
 }
 
