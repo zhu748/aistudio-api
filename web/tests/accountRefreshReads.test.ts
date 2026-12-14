@@ -925,3 +925,42 @@ test.each(['success', 'already gone', 'disconnected', 'empty', 'wrong ID', 'wron
     } finally { stop() }
   },
 )
+
+test.each(['stats', 'accounts'])('dashboard feedback retires the old range while %s is still pending', async waiting => {
+  const { calls, hold } = poolFixture()
+  const { vm, stop } = await mount(Dashboard)
+  try {
+    const gate = hold(waiting === 'stats' ? '/api/requests/stats' : '/rotation/summary')
+    const before = refreshCurrentPage()
+    await Bun.sleep(0)
+    expect(vm.systemStore.loading).toBe(waiting === 'stats')
+    // A later switch back to the original range must not revive the old feedback.
+    for (const range of ['7d', '24h']) {
+      vm.systemStore.statsRange = range
+      await nextTick()
+      await vm.systemStore.fetchStats()
+    }
+    gate.release()
+    expect(await before).toBe(refreshSuperseded)
+    expect(calls.filter(path => path === '/api/requests/stats')).toHaveLength(3)
+    expect(vm.systemStore.statsError).toBeNull()
+    expect(vm.systemStore.initialStatsDelay(30000)).toBeGreaterThan(0)
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(calls.filter(path => path === '/api/requests/stats')).toHaveLength(4)
+  } finally { stop() }
+})
+
+test('same-session dashboard failures still report, while a renewed login cannot defer the check', async () => {
+  const { fail } = poolFixture()
+  const { vm, stop } = await mount(Dashboard)
+  try {
+    fail.add('/api/requests/stats')
+    expect(await refreshCurrentPage()).toBe(false)
+    fail.clear()
+    fail.add('/rotation/summary')
+    expect(await refreshCurrentPage()).toBe(false)
+    expect(vm.systemStore.initialStatsDelay(30000)).toBeGreaterThan(0)
+    setToken(getToken())
+    expect(vm.systemStore.initialStatsDelay(30000)).toBe(0)
+  } finally { stop() }
+})

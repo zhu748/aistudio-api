@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { ArrowUpRight, ChevronDown } from 'lucide-vue-next'
+import { computed } from 'vue'
+import { useLink } from 'vue-router'
+import { ArrowUpRight } from 'lucide-vue-next'
 import type { ModelStatItem } from '@/types/stats.ts'
 import { formatMsAsSeconds, formatPercent } from './metricFormat.ts'
 
@@ -18,6 +20,11 @@ function requestLink(failed = false) {
     },
   }
 }
+
+// These links always leave the dashboard. Keep the router's URL encoding and
+// click handling without mounting two RouterLink components per row.
+const { href, navigate } = useLink({ to: computed(() => requestLink()) })
+const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() => requestLink(true)) })
 </script>
 
 <template>
@@ -31,10 +38,22 @@ function requestLink(failed = false) {
         :aria-expanded="expanded"
         @click="emit('toggle', name)"
       >
-        <ChevronDown
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
           class="w-4 h-4 shrink-0 text-slate-500 transition-transform"
           :class="expanded ? '' : '-rotate-90'"
-        /><span class="font-mono text-[13px] whitespace-normal wrap-anywhere">{{ name }}</span>
+        >
+          <path
+            d="M6 9l6 6 6-6"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span class="font-mono text-[13px] whitespace-normal wrap-anywhere">{{ name }}</span>
       </button>
     </td>
     <td class="p-3 text-right tabular-nums">
@@ -42,13 +61,14 @@ function requestLink(failed = false) {
         class="metric-label"
         aria-hidden="true"
       >调用 / 成功率</span>
-      <router-link
-        :to="requestLink()"
+      <a
+        :href="href"
         class="text-brand-700 font-semibold hover:underline"
         :aria-label="`查看 ${name} 的 ${row.requests} 次调用`"
+        @click="navigate"
       >
         {{ row.requests.toLocaleString() }}
-      </router-link>
+      </a>
       <div class="text-xs text-slate-500 mt-1">
         {{ formatPercent(row.success_rate) }}
       </div>
@@ -58,17 +78,18 @@ function requestLink(failed = false) {
         class="metric-label"
         aria-hidden="true"
       >未成功</span>
-      <router-link
-        :to="requestLink(true)"
+      <a
+        :href="failedHref"
         :aria-label="`查看 ${name} 的 ${row.requests - row.success} 次未成功调用`"
         :class="
           row.requests > row.success
             ? 'text-rose-600 hover:underline font-semibold'
             : 'text-slate-400'
         "
+        @click="showFailures"
       >
         {{ row.requests - row.success }}
-      </router-link>
+      </a>
     </td>
     <td class="p-3 text-right tabular-nums">
       <span
@@ -111,12 +132,13 @@ function requestLink(failed = false) {
       class="bg-slate-50 px-4 sm:px-6 py-4 whitespace-normal wrap-anywhere"
     >
       <div class="flex flex-wrap gap-x-6 gap-y-3 text-xs text-slate-600">
-        <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ formatMsAsSeconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ formatMsAsSeconds(row.first_byte_p95_ms) }}</span><router-link
-          :to="requestLink()"
+        <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ formatMsAsSeconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ formatMsAsSeconds(row.first_byte_p95_ms) }}</span><a
+          :href="href"
           class="inline-flex items-center gap-1 text-brand-700"
+          @click="navigate"
         >
           查看调用记录<ArrowUpRight class="w-3.5 h-3.5" />
-        </router-link>
+        </a>
       </div>
       <div class="flex flex-wrap gap-2 mt-3">
         <span

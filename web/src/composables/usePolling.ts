@@ -34,26 +34,16 @@ interface ActiveTask {
 // 用 Set 而非以 key 为键的 Map：以 key 为键时两个同 key 消费者会互相覆盖
 // 注册项，先卸载者还会无条件删掉共享条目，使另一个的计时器不再被页面隐藏冻结。
 const activeTasks = new Set<ActiveTask>()
-let visibilityListenerRegistered = false
 
-function setupGlobalVisibilityListener() {
-  if (visibilityListenerRegistered || typeof window === 'undefined') return
-  visibilityListenerRegistered = true
-
-  document.addEventListener('visibilitychange', () => {
+function onVisibilityChange() {
+  for (const task of activeTasks) {
     if (document.hidden) {
-      for (const task of activeTasks.values()) {
-        stopTaskTimer(task)
-      }
-    } else {
-      for (const task of activeTasks.values()) {
-        if (!task.paused) {
-          task.failureCount = 0
-          void runTask(task)
-        }
-      }
+      stopTaskTimer(task)
+    } else if (!task.paused) {
+      task.failureCount = 0
+      void runTask(task)
     }
-  })
+  }
 }
 
 async function runTask(task: ActiveTask) {
@@ -114,8 +104,6 @@ export function usePolling(
   intervalMs: number,
   options: PollingOptions = {},
 ): PollingHandle {
-  setupGlobalVisibilityListener()
-
   const immediate = options.immediate !== false
   const maxBackoffMs = options.maxBackoffMs || 60000
 
@@ -128,6 +116,8 @@ export function usePolling(
     rerunPending: false,
     failureCount: 0,
   }
+  // One listener for the mounted console, none after the last consumer (e.g. logout).
+  if (!activeTasks.size && typeof window !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
   activeTasks.add(task)
 
   if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
@@ -158,6 +148,7 @@ export function usePolling(
   onUnmounted(() => {
     stopTaskTimer(task)
     activeTasks.delete(task)
+    if (!activeTasks.size && typeof window !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
   })
 
   return handle

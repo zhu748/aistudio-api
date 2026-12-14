@@ -31,7 +31,17 @@ export const useSystemStore = defineStore('system', () => {
   // 轮询只读已提交的范围；预设保留为预设，以便跨过本地午夜时重新计算。
   const appliedStatsRange = ref<AppliedStatsRange>('24h')
   const rotationError = ref<string | null>(null)
-  let pendingStats: { key: string; controller: AbortController; result: Promise<boolean> } | undefined
+  // Keep the identity of the latest check even after it settles. The account
+  // read for the same dashboard refresh may still be in flight.
+  let latestStats: {
+    key: string
+    result: Promise<boolean>
+    isCurrent: () => boolean
+    mayDefer: boolean
+  } | undefined
+  let pendingStats: AbortController | undefined
+  const statsUpdatedAt = ref<number>()
+  let statsReadTick = 0
   // 两类读取共享健康展示的代次；完整详情只与另一次完整读取竞争。
   const healthLatest = useLatest()
   const detailsReads = useReadOwner()
@@ -53,8 +63,10 @@ export const useSystemStore = defineStore('system', () => {
   const completionTokens = computed(() => stats.value?.totals?.completion_tokens ?? 0)
 
   function resetMetrics() {
-    pendingStats?.controller.abort()
+    pendingStats?.abort()
     pendingStats = undefined
+    latestStats = undefined
+    statsUpdatedAt.value = undefined
     stats.value = null
     statsError.value = null
     loading.value = false
@@ -65,6 +77,9 @@ export const useSystemStore = defineStore('system', () => {
   // the currently mounted history or dashboard view reload its own data.
   async function clearRequestHistory() {
     if (clearingHistory.value) return false
+    // A failed DELETE may just be a lost receipt. Keep the last display, but
+    // do not defer the next check based on a read made before or during it.
+    if (latestStats) latestStats.mayDefer = false
     clearingHistory.value = true
     try {
       await operationsApi.clearRequests()
@@ -107,20 +122,43 @@ export const useSystemStore = defineStore('system', () => {
     return new URLSearchParams({ lookback_hours: String(hours) })
   }
 
-  function fetchStats() {
+  function statsKey(params: URLSearchParams, session: number) {
+    return `${session}:${params}`
+  }
+
+  // A short revisit keeps the original deadline, never a new full interval.
+  // Recompute the applied window here: “today” may now start at a different midnight.
+  function initialStatsDelay(intervalMs: number) {
+    if (pendingStats || !stats.value || !latestStats?.mayDefer || statsUpdatedAt.value === undefined ||
+      latestStats.key !== statsKey(statsParams(), getTokenGeneration())) return 0
+    // Wall time may move backwards; monotonic time may pause during sleep.
+    const age = Date.now() - statsUpdatedAt.value
+    if (age < 0) return 0
+    return Math.max(0, intervalMs - Math.max(age, performance.now() - statsReadTick))
+  }
+
+  function beginStatsRead() {
     const params = statsParams()
     const session = getTokenGeneration()
-    const key = `${session}:${params}`
-    if (pendingStats?.key === key) return pendingStats.result
+    const key = statsKey(params, session)
+    if (pendingStats && latestStats?.key === key) return latestStats
 
-    pendingStats?.controller.abort()
+    pendingStats?.abort()
     const controller = new AbortController()
+    pendingStats = controller
     const result = readStats(params, controller.signal, session)
-    pendingStats = { key, controller, result }
-    void result.then(() => {
-      if (pendingStats?.result === result) pendingStats = undefined
+    const isCurrent = () => latestStats?.result === result && getTokenGeneration() === session
+    latestStats = { key, result, isCurrent, mayDefer: !clearingHistory.value }
+    void result.then(ok => {
+      if (pendingStats !== controller) return
+      pendingStats = undefined
+      if (!ok && latestStats) latestStats.mayDefer = false
     })
-    return result
+    return latestStats
+  }
+
+  function fetchStats() {
+    return beginStatsRead().result
   }
 
   async function readStats(params: URLSearchParams, signal: AbortSignal, session: number) {
@@ -130,6 +168,8 @@ export const useSystemStore = defineStore('system', () => {
       const response = await operationsApi.metrics(params, signal)
       if (!isCurrent()) return false
       stats.value = response
+      statsUpdatedAt.value = Date.now()
+      statsReadTick = performance.now()
       statsError.value = null
       return true
     } catch (err: unknown) {
@@ -268,6 +308,9 @@ export const useSystemStore = defineStore('system', () => {
     promptTokens,
     completionTokens,
     statsError,
+    statsUpdatedAt,
+    initialStatsDelay,
+    beginStatsRead,
     applyStatsRange,
     fetchStats,
     fetchRotation,

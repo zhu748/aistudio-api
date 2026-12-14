@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia } from 'pinia'
 import { h, nextTick, reactive } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
@@ -16,14 +17,14 @@ function mount(pinia = createPinia()) {
   leave()
   const props = reactive({ stats: { alpha: item(3, 1), beta: item(6, 6), other: item(8, 8) }, since: 3, until: 5 })
   const root = new Node('root')
-  const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia)
-  app.component('RouterLink', { render() { return h('a', this.$slots.default?.()) } })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
+  const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia).use(router)
   app.mount(root)
   unmount = () => app.unmount()
   const [input] = root.find('input'), [select] = root.find('select')
   const order = () => root.find('button').map(node => node.label)
   const toggle = async () => { (root.find('button')[0].props.onClick as () => void)(); await nextTick() }
-  return { root, props, input, select, order, toggle }
+  return { root, router, props, input, select, order, toggle }
 }
 
 test('drill-down survives returning to the dashboard but not clearing history or changing sessions', async () => {
@@ -64,9 +65,9 @@ test('drill-down survives returning to the dashboard but not clearing history or
 })
 
 test('an expanded row follows changed bounds and a replacement response for the same model', async () => {
-  const { root, props, toggle, input } = mount()
+  const { root, router, props, toggle, input } = mount()
   await toggle()
-  const links = () => root.find('a').map(node => node.props.to as { query: Record<string, string> })
+  const links = () => root.find('a').map(node => router.resolve(String(node.props.href)))
   expect(links()).toHaveLength(7)
   props.until = 8
   await nextTick()
@@ -85,4 +86,36 @@ test('an expanded row follows changed bounds and a replacement response for the 
   expect(root.label).toContain('输入 12')
   await toggle()
   expect(links()).toHaveLength(6)
+})
+
+test.each(['模型 /+?&=%#', '未识别模型'])('model links preserve router navigation and native clicks for %s', async name => {
+  const { root, router, props, toggle } = mount()
+  Object.assign(props.stats, {
+    [name]: { ...item(12, 10), accounts: [{ ...item(12, 10), name: '无账号', account_id: '未调度' }] },
+  })
+  await nextTick()
+  await toggle()
+  props.since = 3.125
+  props.until = 8.875
+  await nextTick()
+  const [all, failed, detail, account] = root.find('a')
+  const query = { model: name === '未识别模型' ? '__unknown__' : name, since: '3.125', until: '8.875' }
+  expect(detail.props.href).toBe(all.props.href)
+  expect(router.resolve(String(account.props.href)).query).toEqual({ ...query, account_id: '__unassigned__' })
+
+  async function click(node: Node, init: object = {}) {
+    const event = Object.assign(new Event('click', { cancelable: true }), init)
+    await (node.props.onClick as (event: Event) => Promise<unknown>)(event)
+    return event.defaultPrevented
+  }
+  for (const modifiers of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+    expect(await click(failed, modifiers)).toBe(false)
+    expect(router.currentRoute.value.path).toBe('/')
+  }
+  for (const link of [all, failed, detail]) {
+    expect(await click(link)).toBe(true)
+    expect(router.currentRoute.value.fullPath).toBe(String(link.props.href))
+    expect(router.currentRoute.value.path).toBe('/requests')
+    expect(router.currentRoute.value.query).toEqual(link === failed ? { ...query, result: 'failed' } : query)
+  }
 })

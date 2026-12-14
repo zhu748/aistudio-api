@@ -13,7 +13,6 @@ const result: RequestMetricsResponse = {
 const start = '2026-03-08T01:15'
 const end = '2026-03-08T07:15'
 const seconds = (value: string) => String(new Date(value).getTime() / 1000)
-const custom = { since: seconds(start), until: seconds(end) }
 
 function setup() {
   const store = useSystemStore(createPinia())
@@ -22,7 +21,7 @@ function setup() {
   store.statsRange = 'custom'
   store.customSince = start
   store.customUntil = end
-  return { store, metrics, queries }
+  return { store, metrics, queries, custom: { since: seconds(start), until: seconds(end) } }
 }
 
 afterEach(() => {
@@ -31,7 +30,7 @@ afterEach(() => {
 })
 
 test('refresh never submits typed dates; retry uses the last submitted, not the last successful range', async () => {
-  const { store, metrics, queries } = setup()
+  const { store, metrics, queries, custom } = setup()
   await store.fetchStats()
   expect(queries()).toEqual([{ lookback_hours: '24' }])
 
@@ -51,7 +50,7 @@ test('refresh never submits typed dates; retry uses the last submitted, not the 
 })
 
 test('invalid explicit Query neither dispatches nor invalidates an already submitted request', async () => {
-  const { store, metrics, queries } = setup()
+  const { store, metrics, queries, custom } = setup()
   let finish!: (response: RequestMetricsResponse) => void
   metrics.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
   const pending = store.applyStatsRange()
@@ -96,7 +95,7 @@ test('a skipped local minute cannot replace the last applied range or enter poll
   }))
 
 test('returning to the custom form keeps refreshing the preset, including a new local midnight', async () => {
-  const { store, queries } = setup()
+  const { store, queries, custom } = setup()
   await store.applyStatsRange()
   store.statsRange = '14d'
   await store.applyStatsRange()
@@ -113,7 +112,7 @@ test('returning to the custom form keeps refreshing the preset, including a new 
 })
 
 test('shares concurrent reads for the same range and aborts a superseded range', async () => {
-  const { store, metrics, queries } = setup()
+  const { store, metrics, queries, custom } = setup()
   let finishOld!: (response: RequestMetricsResponse) => void
   metrics.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
 
@@ -158,4 +157,123 @@ test('only a successful clear drops cached metrics and supersedes an in-flight r
   pending.resolve(result)
   expect(await old).toBe(false)
   expect(store.totalRequests).toBe(0)
+})
+
+test('short dashboard revisits honor the completed read deadline, not the navigation or draft time', async () => {
+  const { store, metrics, queries } = setup()
+  spyOn(performance, 'now').mockReturnValue(0)
+  const now = spyOn(Date, 'now').mockReturnValue(1000)
+  const delay = () => store.initialStatsDelay(30000)
+  const pending = Promise.withResolvers<RequestMetricsResponse>()
+  metrics.mockReturnValueOnce(pending.promise)
+  expect(delay()).toBe(0)
+  const first = store.fetchStats()
+  now.mockReturnValue(5000)
+  expect(delay()).toBe(0)
+  pending.resolve(result)
+  expect(await first).toBe(true)
+  expect([store.statsUpdatedAt, delay()]).toEqual([5000, 30000])
+  now.mockReturnValue(9000)
+  store.customSince = ''
+  expect(await store.applyStatsRange()).toBe(false)
+  expect(delay()).toBe(26000)
+  now.mockReturnValue(34999)
+  expect(delay()).toBe(1)
+  now.mockReturnValue(35000)
+  expect(delay()).toBe(0)
+  now.mockReturnValue(4999)
+  expect(delay()).toBe(0)
+  expect(queries()).toEqual([{ lookback_hours: '24' }])
+})
+
+test('an explicit refresh never waits, revisits join pending reads and retry failures immediately', async () => {
+  const { store, metrics, queries, custom } = setup()
+  spyOn(performance, 'now').mockReturnValue(0)
+  const now = spyOn(Date, 'now').mockReturnValue(1000)
+  const delay = () => store.initialStatsDelay(30000)
+  await store.applyStatsRange()
+  now.mockReturnValue(2000)
+  expect(delay()).toBe(29000)
+  const failed = Promise.withResolvers<RequestMetricsResponse>()
+  metrics.mockReturnValueOnce(failed.promise)
+  const refresh = store.beginStatsRead()
+  expect(delay()).toBe(0)
+  const joined = store.fetchStats()
+  expect(queries()).toEqual([custom, custom])
+  failed.reject(new Error('unavailable'))
+  expect(await Promise.all([refresh.result, joined])).toEqual([false, false])
+  expect(refresh.isCurrent()).toBe(true)
+  expect([store.statsUpdatedAt, delay()]).toEqual([1000, 0])
+  expect(store.stats).toEqual(result)
+  expect(await store.fetchStats()).toBe(true)
+  expect(refresh.isCurrent()).toBe(false)
+  expect([store.statsUpdatedAt, delay()]).toEqual([2000, 30000])
+  expect(queries()).toEqual([custom, custom, custom])
+})
+
+test('a quick revisit across local midnight rechecks today, even if the custom form is open', () =>
+  inTimeZone('America/New_York', async () => {
+    const { store, queries } = setup()
+    setSystemTime(new Date(2026, 2, 8, 23, 59, 59))
+    store.statsRange = 'today'
+    await store.applyStatsRange()
+    store.statsRange = 'custom'
+    expect(store.initialStatsDelay(30000)).toBeGreaterThan(28000)
+    setSystemTime(new Date(2026, 2, 9, 0, 0, 1))
+    expect(store.initialStatsDelay(30000)).toBe(0)
+    await store.fetchStats()
+    expect(queries()).toEqual([{ since: seconds('2026-03-08T00:00') }, { since: seconds('2026-03-09T00:00') }])
+  }))
+
+test('old success cannot re-arm a deadline after supersession, clearing history or session reset', async () => {
+  const { store, metrics } = setup()
+  const old = Promise.withResolvers<RequestMetricsResponse>()
+  metrics.mockReturnValueOnce(old.promise)
+  const check = store.beginStatsRead()
+  spyOn(performance, 'now').mockReturnValue(0)
+  const now = spyOn(Date, 'now').mockReturnValue(1000)
+  expect(await store.applyStatsRange()).toBe(true)
+  now.mockReturnValue(3000)
+  old.resolve(result)
+  expect(await check.result).toBe(false)
+  expect(check.isCurrent()).toBe(false)
+  expect(store.initialStatsDelay(30000)).toBe(28000)
+  spyOn(operationsApi, 'clearRequests').mockResolvedValue({ removed: 1 })
+  await store.clearRequestHistory()
+  expect(store.statsUpdatedAt).toBeUndefined()
+  expect(store.initialStatsDelay(30000)).toBe(0)
+  const next = store.beginStatsRead()
+  expect(await next.result).toBe(true)
+  store.resetSessionSnapshots()
+  expect(next.isCurrent()).toBe(false)
+  expect(store.statsUpdatedAt).toBeUndefined()
+  expect(store.initialStatsDelay(30000)).toBe(0)
+})
+
+test('ambiguous history deletion keeps the display but requires a new check on return', async () => {
+  const { store } = setup()
+  const deletion = Promise.withResolvers<{ removed: number }>()
+  spyOn(operationsApi, 'clearRequests').mockReturnValueOnce(deletion.promise)
+  await store.fetchStats()
+  const cleared = store.clearRequestHistory()
+  expect(store.initialStatsDelay(30000)).toBe(0)
+  await store.fetchStats()
+  deletion.reject(new Error('lost receipt'))
+  await expect(cleared).rejects.toThrow('lost receipt')
+  expect(store.stats).toEqual(result)
+  expect(store.initialStatsDelay(30000)).toBe(0)
+  await store.fetchStats()
+  expect(store.initialStatsDelay(30000)).toBeGreaterThan(0)
+})
+
+test('a partial wall-clock rollback cannot extend the original polling deadline', async () => {
+  const { store } = setup()
+  const wall = spyOn(Date, 'now').mockReturnValue(10_000)
+  const ticks = spyOn(performance, 'now').mockReturnValue(2000)
+  await store.fetchStats()
+  wall.mockReturnValue(15_000)
+  ticks.mockReturnValue(31_000)
+  expect(store.initialStatsDelay(30_000)).toBe(1000)
+  ticks.mockReturnValue(32_000)
+  expect(store.initialStatsDelay(30_000)).toBe(0)
 })

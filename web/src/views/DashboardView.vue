@@ -30,6 +30,8 @@ const period = computed(() => {
   const dateFormat = dashboardTimeFormat()
   return [stats.value.since, stats.value.until].map(time => dateFormat.format(time * 1000)).join(' 至 ')
 })
+const checkedAt = computed(() => systemStore.statsUpdatedAt === undefined
+  ? '' : new Date(systemStore.statsUpdatedAt).toLocaleTimeString('zh-CN', { hourCycle: 'h23' }))
 const successRate = computed(() => {
   const total = systemStore.totalRequests
   return formatPercent(total ? (systemStore.totalSuccess / total) * 100 : null)
@@ -45,13 +47,15 @@ async function handleQuickResetCooldown() {
 
 const readPool = () => accountsStore.fetchDashboard('join')
 async function loadData() {
-  const [accounts, metrics] = await Promise.all([readPool(), systemStore.fetchStats()])
-  return accounts === undefined ? refreshSuperseded : accounts && metrics
+  const read = systemStore.beginStatsRead()
+  const [accounts, metrics] = await Promise.all([readPool(), read.result])
+  return accounts === undefined || !read.isCurrent() ? refreshSuperseded : accounts && metrics
 }
 
 const poolPollInterval = 10000
 usePolling(readPool, poolPollInterval, { initialDelayMs: accountsStore.initialPoolDelay('dashboard', poolPollInterval) })
-usePolling(systemStore.fetchStats, 30000)
+const statsPollInterval = 30000
+usePolling(systemStore.fetchStats, statsPollInterval, { initialDelayMs: systemStore.initialStatsDelay(statsPollInterval) })
 usePageRefresh(loadData)
 watch(() => systemStore.historyGeneration, systemStore.fetchStats)
 watch(
@@ -65,16 +69,24 @@ watch(
 <template>
   <div class="space-y-4 sm:space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-      <h2 class="flex items-center gap-2 text-lg font-semibold">
-        调用概览
-        <span
+      <div>
+        <h2 class="flex items-center gap-2 text-lg font-semibold">
+          调用概览
+          <span
+            v-if="stats"
+            class="inline-flex items-center gap-1.5 rounded-full bg-brand-100/80 px-2.5 py-1 text-xs font-medium text-brand-800"
+          >
+            <Activity class="size-3.5" />
+            {{ stats.active }} 正在执行
+          </span>
+        </h2>
+        <p
           v-if="stats"
-          class="inline-flex items-center gap-1.5 rounded-full bg-brand-100/80 px-2.5 py-1 text-xs font-medium text-brand-800"
+          class="text-xs tabular-nums text-slate-500"
         >
-          <Activity class="size-3.5" />
-          {{ stats.active }} 正在执行
-        </span>
-      </h2>
+          {{ systemStore.loading ? '统计更新中，暂显上次结果' : `统计读取于 ${checkedAt}` }}
+        </p>
+      </div>
       <div
         role="group"
         aria-label="统计时间范围"

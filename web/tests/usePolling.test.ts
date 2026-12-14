@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { createRenderer } from 'vue'
 import { usePolling, type PollingHandle, type PollingOptions } from '../src/composables/usePolling.ts'
 
@@ -59,6 +59,8 @@ test('visibility refresh and queued manual refresh schedule only after they fini
     configurable: true, writable: true, value,
   })
   const visibility = Object.assign(new EventTarget(), { hidden: false })
+  const attach = spyOn(visibility, 'addEventListener')
+  const detach = spyOn(visibility, 'removeEventListener')
   const timers = new Map<number, number>()
   let nextTimer = 0
   const calls: ((result: boolean) => void)[] = []
@@ -74,6 +76,10 @@ test('visibility refresh and queued manual refresh schedule only after they fini
   install('clearTimeout', (id: number) => timers.delete(id))
   const poll = mountPoll(() => new Promise(resolve => calls.push(resolve)), { initialDelayMs: 350 })
   try {
+    const sibling = mountPoll(async () => {})
+    sibling.unmount()
+    expect(attach).toHaveBeenCalledTimes(1)
+    expect(detach).not.toHaveBeenCalled()
     expect(calls).toHaveLength(0)
     expect([...timers.values()]).toEqual([350])
     visibility.hidden = true
@@ -100,4 +106,6 @@ test('visibility refresh and queued manual refresh schedule only after they fini
       else Reflect.deleteProperty(globalThis, key)
     }
   }
+  expect(detach).toHaveBeenCalledTimes(1)
+  expect(detach.mock.calls[0]).toEqual(attach.mock.calls[0])
 })
