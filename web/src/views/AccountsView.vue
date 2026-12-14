@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, shallowRef, computed, watch } from 'vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
@@ -114,12 +114,51 @@ async function handleApplyPreset(presetId: string) {
   await accountsStore.applyPreset(presetId)
 }
 
+// A snapshot covers the entire account pool, not the filtered table. The
+// independently polled rotation report can temporarily disagree with the list.
+const snapshotCurrent = computed(() => {
+  if (!snapshotModalOpen.value || !accountsStore.listReady) return undefined
+  const rows = accountsStore.accountRows
+  const ids = new Set<string>()
+  for (const [index, account] of accountsStore.accounts.entries()) {
+    if (rows[index]?.enabled !== account.enabled) return undefined
+    if (account.enabled) ids.add(account.id)
+  }
+  return ids
+})
+const snapshotBase = shallowRef<Set<string>>()
+watch([snapshotModalOpen, snapshotCurrent], ([open, current]) => {
+  if (!open) snapshotBase.value = undefined
+  else if (!snapshotBase.value) snapshotBase.value = current
+}, { flush: 'sync' })
+
+const snapshotIds = computed(() => [...(snapshotBase.value ?? [])].join('、'))
+const snapshotChanges = computed(() => {
+  const base = snapshotBase.value
+  const current = snapshotCurrent.value
+  if (!base || !current || base === current) return undefined
+  const added = [...current].filter(id => !base.has(id))
+  const removed = [...base].filter(id => !current.has(id))
+  return added.length || removed.length ? { added: added.join('、'), removed: removed.join('、') } : undefined
+})
+
+function reviewSnapshot() {
+  if (!snapshotSaving.value && snapshotChanges.value) snapshotBase.value = snapshotCurrent.value
+}
+
+const canSaveSnapshot = computed(() => !!snapshotCurrent.value && !snapshotChanges.value &&
+  !!snapshotName.value.trim() && !snapshotSaving.value)
+
 async function handleSaveSnapshot() {
-  if (!snapshotModalOpen.value || !snapshotName.value.trim() || snapshotSaving.value) return
+  if (!canSaveSnapshot.value || !snapshotBase.value) return
   const isCurrent = snapshotOwner.begin()
   snapshotSaving.value = true
   try {
-    const created = await accountsStore.createSnapshotPreset(snapshotName.value.trim(), snapshotDesc.value.trim())
+    const created = await accountsStore.createSnapshotPreset({
+      name: snapshotName.value.trim(),
+      description: snapshotDesc.value.trim(),
+      expected_account_ids: [...snapshotBase.value],
+    })
     if (created && isCurrent()) {
       snapshotName.value = ''
       snapshotDesc.value = ''
@@ -330,11 +369,71 @@ async function handleDeletePreset(presetId: string, name: string) {
       v-model="snapshotModalOpen"
       max-width="sm"
       title="保存账号启用快照"
-      subtitle="将当前已启用的账号组合保存为快捷切换预设"
+      subtitle="包含所有分组，不受当前筛选条件影响。"
     >
       <div class="space-y-3.5 text-xs">
-        <div class="p-2.5 bg-brand-50/60 border border-brand-200/70 rounded-lg text-slate-700 tabular-nums">
-          当前快照将记录 <strong class="text-brand-700 font-mono">{{ enabledCount }}</strong> 个已启用账号
+        <div
+          v-if="!snapshotCurrent"
+          class="space-y-2 text-amber-800"
+          role="alert"
+        >
+          <p>{{ accountsStore.loading ? '正在核对启用名单…' : '账号列表未就绪或与调度状态不一致，请刷新后再保存。' }}</p>
+          <Button
+            v-if="!accountsStore.loading"
+            size="xs"
+            @click="readPool"
+          >
+            刷新账号列表
+          </Button>
+        </div>
+        <div
+          v-else-if="snapshotChanges"
+          class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-amber-900"
+        >
+          <p role="alert">
+            启用名单已变化，现有 {{ snapshotCurrent.size }} 个账号。请核对后再保存。
+          </p>
+          <div
+            class="max-h-24 overflow-y-auto leading-5 wrap-anywhere"
+            tabindex="0"
+          >
+            <p v-if="snapshotChanges.added">
+              新增：{{ snapshotChanges.added }}
+            </p>
+            <p v-if="snapshotChanges.removed">
+              移出：{{ snapshotChanges.removed }}
+            </p>
+          </div>
+          <Button
+            size="xs"
+            :disabled="snapshotSaving"
+            @click="reviewSnapshot"
+          >
+            使用最新名单
+          </Button>
+        </div>
+        <div
+          v-else-if="snapshotBase"
+          class="space-y-1.5 p-2.5 bg-brand-50/60 border border-brand-200/70 rounded-lg text-slate-700 tabular-nums"
+        >
+          <p>当前快照将记录 <strong class="text-brand-700 font-mono">{{ snapshotBase.size }}</strong> 个已启用账号</p>
+          <details v-if="snapshotBase.size">
+            <summary class="cursor-pointer text-brand-700">
+              查看账号 ID
+            </summary>
+            <p
+              tabindex="0"
+              class="mt-1 max-h-24 overflow-y-auto leading-5 wrap-anywhere"
+            >
+              {{ snapshotIds }}
+            </p>
+          </details>
+          <p
+            v-else
+            class="text-amber-800"
+          >
+            应用此方案时会停用全部账号。
+          </p>
         </div>
         <div class="space-y-1.5">
           <label
@@ -377,7 +476,7 @@ async function handleDeletePreset(presetId: string, name: string) {
         <Button
           variant="primary"
           size="sm"
-          :disabled="!snapshotName.trim()"
+          :disabled="!canSaveSnapshot"
           :loading="snapshotSaving"
           @click="handleSaveSnapshot"
         >

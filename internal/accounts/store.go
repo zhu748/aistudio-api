@@ -137,6 +137,8 @@ var (
 	ErrAccountProbeStale  = errors.New("探测期间账号已更新，请重新探测")
 	ErrCookieGroupChanged = errors.New("分组账号列表已变化，请刷新后重试")
 	ErrGroupChanged       = errors.New("账号所属分组已变化，请核对后再保存")
+	ErrSnapshotConflict   = errors.New("已启用账号名单已变化，请核对后再保存")
+	ErrSnapshotInvalidIDs = errors.New("预期账号名单须包含有效且不重复的账号 ID")
 )
 
 // IsValidAccountID validates an account ID and blocks path traversal tokens.
@@ -1301,6 +1303,49 @@ func (s *Store) GetPreset(id string) (Preset, bool) {
 
 // CreateOrUpdatePreset stores a preset and returns the saved copy with generated fields.
 func (s *Store) CreateOrUpdatePreset(p Preset) (Preset, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.savePresetLocked(p)
+}
+
+// CreateSnapshotPreset stores the current enabled IDs. A non-nil expected
+// list (including an empty list) must match before anything is written.
+func (s *Store) CreateSnapshotPreset(name, description string, expected []string) (Preset, error) {
+	ids := slices.Clone(expected)
+	checked := ids != nil
+	if checked {
+		slices.Sort(ids)
+		for i, id := range ids {
+			if !IsValidAccountID(id) || (i > 0 && ids[i-1] == id) {
+				return Preset{}, ErrSnapshotInvalidIDs
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Registry order is sorted. Compare the enabled subsequence without
+	// cloning account metadata, then keep the lock through preset persistence.
+	matched := 0
+	for _, id := range s.order {
+		if m := s.accounts[id]; m == nil || !m.Enabled {
+			continue
+		}
+		if !checked {
+			ids = append(ids, id)
+		} else if matched == len(ids) || ids[matched] != id {
+			return Preset{}, ErrSnapshotConflict
+		} else {
+			matched++
+		}
+	}
+	if checked && matched != len(ids) {
+		return Preset{}, ErrSnapshotConflict
+	}
+	return s.savePresetLocked(Preset{Name: name, Description: description, Action: "snapshot", AccountIDs: ids})
+}
+
+func (s *Store) savePresetLocked(p Preset) (Preset, error) {
 	now := time.Now().UTC().Format("2006-01-02 15:04:05")
 	if p.ID == "" {
 		p.ID = fmt.Sprintf("preset_%s", randomHex(8))
@@ -1323,8 +1368,6 @@ func (s *Store) CreateOrUpdatePreset(p Preset) (Preset, error) {
 	if p.TargetGroups == nil {
 		p.TargetGroups = []string{}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	prevPreset, hadPrev := s.presets[p.ID]
 	prevOrder := slices.Clone(s.presetOrder)
 	if hadPrev && p.CreatedAt == "" {

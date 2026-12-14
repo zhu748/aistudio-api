@@ -49,6 +49,7 @@ export interface CreatePresetRequest {
 }
 
 export interface SnapshotPresetRequest {
+  expected_account_ids: string[]
   name: string
   description?: string
 }

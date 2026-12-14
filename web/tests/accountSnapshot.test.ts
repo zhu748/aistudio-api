@@ -3,8 +3,10 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, defineComponent, h } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { ApiError, getToken, setToken } from '../src/api/client.ts'
+import { useToastStore } from '../src/stores/toast.ts'
 import { accountsApi } from '../src/api/accounts.ts'
-import type { AccountPreset } from '../src/types/accounts.ts'
+import type { Account, AccountPreset } from '../src/types/accounts.ts'
 
 // Mount the actual view setup and Pinia actions; control the POST and follow-up GET separately.
 plugin({ name: 'snapshot-view-test', setup(build) {
@@ -24,7 +26,7 @@ function gate<T>() {
   const promise = new Promise<T>((a, b) => { resolve = a; reject = b })
   return { promise, resolve, reject }
 }
-function setup() {
+function setup(ready = true) {
   let d!: ReturnType<typeof View.setup>
   const renderer = createRenderer<object, object>({
     createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
@@ -40,6 +42,7 @@ function setup() {
     account_ids: [], target_groups: [], target_tiers: [], is_system: false }
   const post = spyOn(accountsApi, 'createSnapshotPreset').mockResolvedValue(preset)
   const list = spyOn(accountsApi, 'listPresets').mockResolvedValue([preset])
+  d.accountsStore.listReady = ready
   d.snapshotModalOpen.value = true; d.snapshotName.value = ' A '; d.snapshotDesc.value = ' note '
   return { d, post, list, preset, stop: () => app.unmount() }
 }
@@ -54,7 +57,7 @@ test('failed POST keeps untrimmed fields and can be retried; failed refresh does
     expect(list).not.toHaveBeenCalled()
     list.mockRejectedValueOnce(new Error('GET unavailable'))
     await d.handleSaveSnapshot()
-    expect(post.mock.calls).toEqual(Array(2).fill([{ name: 'A', description: 'note' }]))
+    expect(post.mock.calls).toEqual(Array(2).fill([{ name: 'A', description: 'note', expected_account_ids: [] }]))
     expect([d.snapshotModalOpen.value, d.snapshotName.value, d.snapshotDesc.value]).toEqual([false, '', ''])
     d.snapshotModalOpen.value = true; d.snapshotName.value = '   '
     await d.handleSaveSnapshot()
@@ -89,3 +92,162 @@ for (const stage of ['POST', 'list'] as const) {
       } finally { stop() }
     })
 }
+
+const row = (id: string, enabled = true): Account => ({
+  id, enabled, name: '同名', group: id, auth_user: '0', email: null, created_at: '',
+})
+const conflict = () => new ApiError(409, '启用名单已变化', 'snapshot_conflict')
+
+test('an unread or inconsistent pool cannot stand in for an empty snapshot', async () => {
+  const { d, post, stop } = setup(false)
+  try {
+    const store = d.accountsStore
+    await d.handleSaveSnapshot()
+    store.accounts = [row('A'), row('B', false)]
+    d.systemStore.rotationHealth = { A: { enabled: false }, B: { enabled: true } }
+    store.listReady = true
+    await d.handleSaveSnapshot()
+    expect(post).not.toHaveBeenCalled()
+    d.systemStore.rotationHealth = {}
+    expect(d.canSaveSnapshot.value).toBe(true)
+    store.accounts = [row('A', false), row('B', false)]
+    expect(d.snapshotChanges.value).toEqual({ added: '', removed: 'A' })
+    d.reviewSnapshot()
+    await d.handleSaveSnapshot()
+    expect(post.mock.calls[0]?.[0].expected_account_ids).toEqual([])
+  } finally { stop() }
+})
+
+test('use the full pool irrespective of grouping, order, names and disabled rows', async () => {
+  const { d, post, preset, stop } = setup(false)
+  try {
+    d.accountsStore.accounts = [row('A'), row('B', false), row('C')]
+    d.accountsStore.listReady = true
+    d.selectedGroupKey.value = 'group:A'
+    d.accountsStore.accounts = [{ ...row('C'), name: 'renamed' }, row('A')]
+    post.mockResolvedValueOnce({ ...preset, account_ids: ['C', 'A'] })
+    await d.handleSaveSnapshot()
+    expect(post.mock.calls[0]?.[0].expected_account_ids).toEqual(['A', 'C'])
+    expect(d.snapshotModalOpen.value).toBe(false)
+  } finally { stop() }
+})
+
+test('equal-count swaps before submission and after review each require explicit acknowledgement', async () => {
+  const { d, post, preset, stop } = setup(false)
+  try {
+    d.accountsStore.accounts = [row('A'), row('B')]
+    d.accountsStore.listReady = true
+    for (const [old, current] of [['A', 'C'], ['C', 'D']]) {
+      d.accountsStore.accounts = [row('B'), row(current)]
+      expect(d.snapshotChanges.value).toEqual({ added: current, removed: old })
+      await d.handleSaveSnapshot()
+      expect(d.canSaveSnapshot.value).toBe(false)
+      d.reviewSnapshot()
+      expect(post).not.toHaveBeenCalled()
+      expect(d.canSaveSnapshot.value).toBe(true)
+    }
+    post.mockResolvedValueOnce({ ...preset, account_ids: ['B', 'D'] })
+    await d.handleSaveSnapshot()
+    expect(post.mock.calls).toEqual([[{ name: 'A', description: 'note', expected_account_ids: ['B', 'D'] }]])
+  } finally { stop() }
+})
+
+test('a conflict needs a fresh account read, not a late poll or a successful rotation report', async () => {
+  const { d, post, list, stop } = setup()
+  const old = gate<Account[]>()
+  const accounts = spyOn(accountsApi, 'list').mockReturnValueOnce(old.promise)
+    .mockRejectedValueOnce(new Error('503')).mockResolvedValue([row('C')])
+  spyOn(accountsApi, 'getActive').mockResolvedValue(null)
+  spyOn(d.systemStore, 'fetchRotation').mockResolvedValue(true)
+  try {
+    const stale = d.accountsStore.fetchAll('join')
+    post.mockRejectedValueOnce(conflict())
+    await d.handleSaveSnapshot()
+    expect(accounts).toHaveBeenCalledTimes(2)
+    expect(accounts.mock.calls[0]?.[0]?.aborted).toBe(true)
+    old.resolve([])
+    await stale
+    d.reviewSnapshot()
+    await d.handleSaveSnapshot()
+    expect(d.accountsStore.listReady).toBe(false)
+    expect(list).not.toHaveBeenCalled()
+    expect(post).toHaveBeenCalledTimes(1)
+    await d.readPool()
+    expect(d.snapshotChanges.value).toEqual({ added: 'C', removed: '' })
+    d.reviewSnapshot()
+    expect(d.canSaveSnapshot.value).toBe(true)
+    expect(post).toHaveBeenCalledTimes(1)
+  } finally { stop() }
+})
+
+test('conflict on an earlier note preserves input made in flight, without retrying on refresh', async () => {
+  const { d, post, stop } = setup()
+  const held = gate<AccountPreset>()
+  post.mockReturnValueOnce(held.promise)
+  spyOn(accountsApi, 'list').mockResolvedValue([row('A')])
+  spyOn(accountsApi, 'getActive').mockResolvedValue(null)
+  spyOn(d.systemStore, 'fetchRotation').mockResolvedValue(true)
+  try {
+    const pending = d.handleSaveSnapshot()
+    d.snapshotDesc.value = ' new note '
+    held.reject(conflict())
+    await pending
+    expect([d.snapshotModalOpen.value, d.snapshotName.value, d.snapshotDesc.value]).toEqual([true, ' A ', ' new note '])
+    expect(d.snapshotChanges.value).toEqual({ added: 'A', removed: '' })
+    d.reviewSnapshot()
+    expect(post).toHaveBeenCalledTimes(1)
+  } finally { stop() }
+})
+
+test('an old session conflict must not invalidate or fetch the new account list', async () => {
+  const { d, post, stop } = setup()
+  const held = gate<AccountPreset>()
+  const read = spyOn(accountsApi, 'list')
+  post.mockReturnValueOnce(held.promise)
+  try {
+    const pending = d.handleSaveSnapshot()
+    setToken(getToken())
+    d.accountsStore.syncReadSession()
+    expect(d.accountsStore.listReady).toBe(false)
+    d.accountsStore.listReady = true
+    held.reject(conflict())
+    await pending
+    expect(read).not.toHaveBeenCalled()
+    expect(d.accountsStore.listReady).toBe(true)
+  } finally { stop() }
+})
+
+test.each([404, 405])('an older server (%i) cannot silently accept an unconditional save', async status => {
+  const { d, post, list, stop } = setup()
+  try {
+    post.mockRestore()
+    const fetch = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({}, { status }))
+    await d.handleSaveSnapshot()
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0]?.[0]).toBe('/api/accounts/presets/snapshot/checked')
+    expect(fetch.mock.calls[0]?.[1]?.method).toBe('POST')
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ name: 'A', description: 'note', expected_account_ids: [] })
+    expect(list).not.toHaveBeenCalled()
+    expect(d.snapshotModalOpen.value).toBe(true)
+    expect(useToastStore().toasts.at(-1)?.message).toContain('不支持')
+  } finally { stop() }
+})
+
+test.each([{}, { account_ids: ['A', 'B'] }, { account_ids: ['C', 'C'] }])(
+  'an incomplete or mismatched 200 response is not a successful snapshot: %p', async fields => {
+    const { d, post, list, preset, stop } = setup(false)
+    try {
+      post.mockRestore()
+      d.accountsStore.accounts = [row('A'), row('C')]
+      d.accountsStore.listReady = true
+      const fetch = spyOn(globalThis, 'fetch').mockResolvedValue(
+        'account_ids' in fields ? Response.json({ ...preset, ...fields }) : new Response(''),
+      )
+      await d.handleSaveSnapshot()
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(list).not.toHaveBeenCalled()
+      expect(d.snapshotModalOpen.value).toBe(true)
+      expect(useToastStore().toasts.at(-1)?.message).toContain('未能确认')
+    } finally { stop() }
+  },
+)

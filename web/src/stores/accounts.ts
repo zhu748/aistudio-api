@@ -10,6 +10,7 @@ import type {
   ProbeAndImportRequest,
   ImportBundleRequest,
   AccountPreset,
+  SnapshotPresetRequest,
 } from '@/types'
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -92,6 +93,7 @@ function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise
 
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
+  const listReady = ref(false)
   const activeAccount = ref<Account | null>(null)
   const systemStore = useSystemStore()
   const rotationAccounts = computed<Record<string, AccountRotationStats>>(() => {
@@ -212,6 +214,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     if (accountSession === session) return
     accountSession = session
     batchAction.value = null
+    listReady.value = false
     accounts.value = []
     activeAccount.value = null
     presets.value = []
@@ -247,9 +250,11 @@ export const useAccountsStore = defineStore('accounts', () => {
         }
         if (rotationRes.status !== 'fulfilled' || !rotationRes.value) systemStore.useListedAccountFlags()
         accounts.value = accsRes.value
+        listReady.value = true
         // 恢复后清零去重门：下次故障重新提示
         lastFetchError = ''
       } else {
+        listReady.value = false
         const reasonMsg = accsRes.reason instanceof Error ? accsRes.reason.message : String(accsRes.reason)
         console.warn('获取账号列表失败，保留当前展示数据:', accsRes.reason)
         // 去重门（与 statsError 同款）：服务故障期轮询退避封顶 60s，
@@ -373,8 +378,26 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
-  async function createSnapshotPreset(name: string, description = '') {
-    return withAction(() => accountsApi.createSnapshotPreset({ name, description }), {
+  async function createSnapshotPreset(request: SnapshotPresetRequest) {
+    const session = getTokenGeneration()
+    return withAction(async () => {
+      try {
+        return await accountsApi.createSnapshotPreset(request)
+      } catch (err) {
+        if (session === getTokenGeneration() && err instanceof ApiError) {
+          if (err.status === 404 || err.status === 405) {
+            throw Object.assign(new Error('当前服务不支持核对启用名单，请升级服务后再保存。'), { cause: err })
+          }
+          if (err.code === 'snapshot_conflict') {
+            // Supersede any poll started before the conflict. Only a successful
+            // list read can make this pool usable again, even when it is empty.
+            listReady.value = false
+            await fetchAll()
+          }
+        }
+        throw err
+      }
+    }, {
       success: (created) => `方案「${created.name}」已保存`,
       failure: '保存方案失败',
       refresh: () => fetchPresets('fresh'),
@@ -557,6 +580,7 @@ export const useAccountsStore = defineStore('accounts', () => {
 
   return {
     accounts,
+    listReady,
     activeAccount,
     activeId,
     rotationAccounts,

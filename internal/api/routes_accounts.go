@@ -122,34 +122,8 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeJSON(w, 200, presetResponse(saved))
-	case path == "/presets/snapshot":
-		if r.Method != http.MethodPost {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
-			return
-		}
-		var body struct {
-			Name        *string `json:"name"`
-			Description string  `json:"description"`
-		}
-		if err := decodeBody(r, &body); err != nil || body.Name == nil {
-			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
-			return
-		}
-		p := accounts.Preset{Name: strings.TrimSpace(*body.Name), Description: strings.TrimSpace(body.Description), Action: "snapshot"}
-		if p.Name == "" {
-			p.Name = "自定义快照方案"
-		}
-		for _, m := range s.Store.List() {
-			if m.Enabled {
-				p.AccountIDs = append(p.AccountIDs, m.ID)
-			}
-		}
-		saved, err := s.Store.CreateOrUpdatePreset(p)
-		if err != nil {
-			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
-			return
-		}
-		s.writeJSON(w, 200, presetResponse(saved))
+	case path == "/presets/snapshot" || path == "/presets/snapshot/checked":
+		s.createAccountSnapshot(w, r, path == "/presets/snapshot/checked")
 	case strings.HasPrefix(path, "/presets/") && strings.HasSuffix(path, "/apply"):
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -216,6 +190,61 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.handleGroupMembers(w, r, rest)
 	default:
 		s.handleAccountItem(w, r, strings.TrimPrefix(path, "/"))
+	}
+}
+
+func (s *Server) createAccountSnapshot(w http.ResponseWriter, r *http.Request, checked bool) {
+	if r.Method != http.MethodPost {
+		if checked {
+			w.Header().Set("Allow", http.MethodPost)
+		}
+		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		return
+	}
+	type input struct {
+		Name        *string `json:"name"`
+		Description string  `json:"description"`
+	}
+	var body input
+	var expected []string
+	var err error
+	if checked {
+		var req struct {
+			input
+			ExpectedIDs []string `json:"expected_account_ids"`
+		}
+		err = decodeBody(r, &req)
+		body, expected = req.input, req.ExpectedIDs
+	} else {
+		// Keep the old route unconditional, even if a caller adds fields.
+		err = decodeBody(r, &body)
+	}
+	if checked && errors.Is(err, ErrBodyTooLarge) {
+		s.writeJSON(w, 413, map[string]any{"detail": "账号快照请求超过 1 MiB"})
+		return
+	}
+	if err != nil || body.Name == nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	if checked && expected == nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "expected_account_ids must be an array"})
+		return
+	}
+	name := strings.TrimSpace(*body.Name)
+	if name == "" {
+		name = "自定义快照方案"
+	}
+	saved, err := s.Store.CreateSnapshotPreset(name, strings.TrimSpace(body.Description), expected)
+	switch {
+	case err == nil:
+		s.writeJSON(w, 200, presetResponse(saved))
+	case errors.Is(err, accounts.ErrSnapshotConflict):
+		s.writeJSON(w, 409, map[string]any{"code": "snapshot_conflict", "detail": err.Error()})
+	case errors.Is(err, accounts.ErrSnapshotInvalidIDs):
+		s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+	default:
+		s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
 	}
 }
 

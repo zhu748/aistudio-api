@@ -190,12 +190,12 @@ function poolFixture() {
   const calls: string[] = []
   const gates = new Map<string, { signal?: AbortSignal | null; promise: Promise<Response> }>()
   const fail = new Set<string>()
-  const preset = { id: 'fixture', name: 'latest', action: 'snapshot', is_system: false }
+  const preset = { id: 'fixture', name: 'latest', action: 'snapshot', account_ids: [], is_system: false }
   const directory = ['/api/accounts/presets/list', '/api/accounts/groups/list'] as const
   const pool = ['/api/accounts', '/api/accounts/active', '/rotation'] as const
   const data: Record<string, unknown> = {
     [pool[0]]: [account('B')], [pool[1]]: account('B'), '/rotation': rotation, '/rotation/summary': rotation,
-    [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot': preset,
+    [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot/checked': preset,
     '/api/accounts/A/group': account('A'), '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
   }
   const requests = spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
@@ -376,7 +376,7 @@ test.each(['presets', 'groups'])('late %s poll cannot undo the authoritative rea
     const store = vm.accountsStore
     const old = hold(directory[kind === 'presets' ? 0 : 1])
     const poll = kind === 'presets' ? store.fetchPresets() : store.fetchGroups()
-    if (kind === 'presets') await store.createSnapshotPreset('latest')
+    if (kind === 'presets') await store.createSnapshotPreset({ name: 'latest', expected_account_ids: [] })
     else await store.updateAccountGroup('A', 'latest')
     old.resolve(Response.json([]))
     await poll
@@ -393,7 +393,7 @@ test('overlapping account refreshes share all five GETs; a write supersedes just
     const a = refreshCurrentPage()
     const b = refreshCurrentPage()
     const reads = calls.slice()
-    const saved = vm.accountsStore.createSnapshotPreset('latest')
+    const saved = vm.accountsStore.createSnapshotPreset({ name: 'latest', expected_account_ids: [] })
     await Bun.sleep(0)
     held.forEach(gate => gate.release())
     await saved
