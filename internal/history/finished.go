@@ -12,6 +12,40 @@ const finishedOrder = " ORDER BY started_at DESC, request_id DESC"
 const finishedPage = finishedOrder + " LIMIT ? OFFSET ?"
 const requestDetails = "(SELECT request_id, payload AS detail FROM requests)"
 
+type pageKind int
+
+const (
+	pageDetails pageKind = iota
+	pageSummaries
+)
+
+// For a popular model or exact result, sorting every match to get the
+// first few summaries can dominate the read. Try a bounded prefix of the
+// existing time index. Cap a miss at 1/16 of the matching count and 1,024
+// keys, and don't try if even an all-matching prefix couldn't fill the page.
+func (f QueryFilters) recentSummaries(projection, where string, args []any, total, offset, size int) (string, []any) {
+	limit := min(total/16, 1024)
+	// Leave account/key scans (already ordered) and searches that
+	// would also need to inspect the JSON of nonmatches alone.
+	if offset > limit-size || f.AccountID != "" || f.KeyID != "" ||
+		f.Search != "" || f.Protocol != "" || f.MinElapsed > 0 || (f.Retried != nil && *f.Retried) ||
+		(f.Model == "" && (f.Result == "" || f.Result == "failed")) {
+		return "", nil
+	}
+	keys := "SELECT request_id, started_at" + finishedSource
+	params := make([]any, 0, len(args)+2)
+	if f.Until > 0 {
+		keys += " WHERE started_at <= ?"
+		params = append(params, f.Until)
+	}
+	keys += finishedOrder + " LIMIT ?"
+	params = append(params, limit)
+	// Keep the ordered keys on the outside of the lookup. Reapply all
+	// filters and the same tie-breaker, LIMIT and OFFSET as the full query.
+	return projection + " FROM (" + keys + ") CROSS JOIN finished_requests USING (request_id, started_at)" +
+		where + finishedPage, append(params, args...)
+}
+
 // The model and exact-result indexes lack the page ordering. Keep the
 // direct join for the usual time-, key- and account-ordered scans.
 // column is a fixed SQL expression; filter values remain bound parameters.

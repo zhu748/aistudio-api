@@ -179,6 +179,8 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 		filters QueryFilters
 		total   int
 	}{
+		{"model", QueryFilters{Model: "model"}, n},
+		{"success", QueryFilters{Result: "success"}, n - 100},
 		{"slow", QueryFilters{MinElapsed: 30000}, n - 30000},
 		{"submillisecond", QueryFilters{MinElapsed: 0.5}, n - 1},
 		{"key", QueryFilters{KeyID: "k0"}, (n + 4) / 5},
@@ -195,5 +197,86 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// The smallest ID is off-page but comes first in the model/result indexes.
+// Make touching its summary observable, as well as touching the newest row,
+// which doesn't match any of these filters.
+func TestFilteredSummaryReadsOnlyNeededRows(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 1599)
+				INSERT INTO finished_requests SELECT printf('%04d',i), 1000+i/8,
+					CASE WHEN i=1599 THEN 'other' WHEN i%2=1 THEN 'models/a例' ELSE 'a例' END,
+					'a','k',CASE WHEN i=1599 THEN 'error' ELSE 'success' END,200,
+					json_object('account_name','账号','total_tokens',i) FROM ids;
+				CREATE TEMP VIEW finished_requests AS
+					SELECT request_id, started_at, model, account_id, key_id, result, status_code,
+						CASE WHEN request_id IN ('0000','1599') THEN abs(-9223372036854775808) ELSE payload END AS payload
+					FROM main.finished_requests`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []QueryFilters{
+				{Model: "a例"}, {Result: "success"}, {Model: "models/a例", Result: "success"},
+			} {
+				rows, n, err := s.QuerySummaryPage(t.Context(), 2, 25, f)
+				if err != nil || n != 1599 || len(rows) != 25 {
+					t.Errorf("%+v: page = %d/%d, err=%v", f, len(rows), n, err)
+				} else {
+					for j, row := range rows {
+						i := 1573 - j
+						if row.RequestID != fmt.Sprint(i) || row.AccountName == nil || *row.AccountName != "账号" || fmt.Sprint(row.TotalTokens) != fmt.Sprint(i) {
+							t.Errorf("%+v: row %d = %+v", f, j, row)
+						}
+					}
+				}
+				if _, _, err := s.QuerySummaryPage(t.Context(), 64, 25, f); err == nil {
+					t.Errorf("%+v: missing last page error", f)
+				}
+			}
+			if _, _, err := s.QuerySummaryPage(t.Context(), 1, 25, QueryFilters{}); err == nil {
+				t.Error("missing first row error")
+			}
+		})
+	}
+}
+
+// Newest matches can be sparse even when the overall count is high.
+// A short prefix must not leak into the complete page or advance its offset.
+func TestSummaryPrefixFallsBackWithinFilters(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 2499)
+		INSERT INTO finished_requests SELECT printf('%04d',i),1000+i/10,
+			CASE WHEN i BETWEEN 1600 AND 2359 THEN 'other' WHEN i%2=1 THEN 'm' ELSE 'models/m' END,
+			'a','k','success',200,'{}' FROM ids`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// In [1010,1239] exactly 40 recent matches, then a gap of 760.
+	f := QueryFilters{Model: "m", Since: 1010, Until: 1239}
+	for _, tc := range []struct{ page, first, last int }{
+		{1, 2399, 2375}, {2, 2374, 1590}, {3, 1589, 1565}, {62, 114, 100},
+	} {
+		rows, n, err := s.QuerySummaryPage(t.Context(), tc.page, 25, f)
+		if err != nil || n != 1540 || len(rows) != min(25, n-25*(tc.page-1)) {
+			t.Fatalf("page %d = %d/%d, err=%v", tc.page, len(rows), n, err)
+		}
+		expected := tc.first
+		for _, r := range rows {
+			if expected == 2359 {
+				expected = 1599
+			}
+			if r.RequestID != fmt.Sprintf("%04d", expected) {
+				t.Errorf("page %d got %s, want %04d", tc.page, r.RequestID, expected)
+			}
+			expected--
+		}
+		if expected+1 != tc.last {
+			t.Fatalf("page %d last %d != %d", tc.page, expected+1, tc.last)
+		}
 	}
 }

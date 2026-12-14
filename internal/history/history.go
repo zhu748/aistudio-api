@@ -866,15 +866,10 @@ func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, 
 
 // QueryPage reads full records and the matching total from the same SQLite snapshot.
 func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]Record, int, error) {
-	column := "detail"
-	if s.utf8 {
-		column = "CAST(detail AS BLOB)"
-	}
 	var record Record
 	var valid bool
 	read := pageJSON(func(payload []byte) { record, valid = decodeRecord(payload) })
-	query := func(where string) string { return filters.detailPage(column, where) }
-	return queryPage(ctx, s, page, pageSize, filters, query, func(rows *sql.Rows) (Record, bool, error) {
+	return queryPage(ctx, s, page, pageSize, filters, pageDetails, func(rows *sql.Rows) (Record, bool, error) {
 		err := rows.Scan(read)
 		return record, valid, err
 	})
@@ -916,17 +911,10 @@ func (c *summaryCounter) UnmarshalJSON(raw []byte) error {
 // QuerySummaryPage reads the compact projection, not any captured bodies.
 // The API can resolve labels before encoding the entire page once.
 func (s *Store) QuerySummaryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]RequestSummary, int, error) {
-	const fields = "SELECT request_id, started_at, model, account_id, key_id, result, status_code, "
-	projection := fields + "payload" + finishedSource
-	if s.utf8 {
-		projection = fields + "CAST(payload AS BLOB)" + finishedSource
-	}
-
 	var row RequestSummary
 	var data summaryData
 	var payload sql.RawBytes
-	query := func(where string) string { return projection + where + finishedPage }
-	return queryPage(ctx, s, page, min(pageSize, 200), filters, query, func(rows *sql.Rows) (RequestSummary, bool, error) {
+	return queryPage(ctx, s, page, min(pageSize, 200), filters, pageSummaries, func(rows *sql.Rows) (RequestSummary, bool, error) {
 		if err := rows.Scan(&row.RequestID, &row.StartedAt, &row.Model, &row.AccountID,
 			&row.KeyID, &row.Result, &row.StatusCode, &payload); err != nil {
 			return RequestSummary{}, false, err
@@ -991,7 +979,7 @@ func (read pageJSON) Scan(src any) error {
 	return nil
 }
 
-func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, query func(string) string, scan func(*sql.Rows) (T, bool, error)) ([]T, int, error) {
+func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters QueryFilters, kind pageKind, scan func(*sql.Rows) (T, bool, error)) ([]T, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -1017,23 +1005,57 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return []T{}, total, nil
 	}
 	offset := pageIndex * pageSize
-	rows, err := tx.QueryContext(ctx, query(where), append(args, pageSize, offset)...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
+	args = append(args, pageSize, offset)
 	// Cap preallocation for callers outside the paginated API.
 	items := make([]T, 0, min(total-offset, pageSize, 200))
-	for rows.Next() {
-		item, ok, err := scan(rows)
+	read := func(query string, params []any) error {
+		rows, err := tx.QueryContext(ctx, query, params...)
 		if err != nil {
-			return nil, 0, err
+			return err
 		}
-		if ok {
-			items = append(items, item)
+		defer rows.Close()
+		items = items[:0]
+		for rows.Next() {
+			item, ok, err := scan(rows)
+			if err != nil {
+				return err
+			}
+			if ok {
+				items = append(items, item)
+			}
 		}
+		return rows.Err()
 	}
-	return items, total, rows.Err()
+
+	var query string
+	if kind == pageSummaries {
+		const fields = "SELECT request_id, started_at, model, account_id, key_id, result, status_code, "
+		projection := fields + "payload"
+		if s.utf8 {
+			projection = fields + "CAST(payload AS BLOB)"
+		}
+		if recent, params := filters.recentSummaries(projection, where, args, total, offset, pageSize); recent != "" {
+			if err := read(recent, params); err != nil {
+				return nil, 0, err
+			}
+			// A full page from a prefix is final. Otherwise repeat the
+			// original query in this snapshot, replacing any partial page.
+			if len(items) == pageSize {
+				return items, total, nil
+			}
+		}
+		query = projection + finishedSource + where + finishedPage
+	} else {
+		column := "detail"
+		if s.utf8 {
+			column = "CAST(detail AS BLOB)"
+		}
+		query = filters.detailPage(column, where)
+	}
+	if err := read(query, args); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
 }
 
 // Get returns one stored record by request id.
