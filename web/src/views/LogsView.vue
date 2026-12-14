@@ -319,6 +319,13 @@ function readLogPosition(request = ''): LogReturn | undefined {
     const archive = panel.value?.position()
     if (archive) return { ...scope, ...archive, standby: controls }
   } else if (pane && liveSection.value) {
+    // Before the first snapshot the empty pane has neither the original
+    // link nor a meaningful height. Carry the unclaimed target forward.
+    const pending = restoring.value
+    if (pending) return {
+      ...scope, ...controls, height: pending.height,
+      anchor: document.activeElement === document.body ? pending.anchor : undefined,
+    }
     return {
       ...scope, ...controls, height: liveSection.value.offsetHeight,
       anchor: request ? captureAnchor(pane, request) : undefined,
@@ -330,7 +337,12 @@ function readLogPosition(request = ''): LogReturn | undefined {
 // anchor can also exchange controls in place. Let the connection watcher
 // compare the final server scope once, without reopening for a local edit.
 function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined {
-  if (next === undefined) return readLogPosition()
+  if (next === undefined) {
+    const source = readLogPosition()
+    // This stream may continue, but the new entry must not inherit the old link.
+    restoring.value = undefined
+    return source
+  }
   if (!next || !('live' in next) || !next.live || next.anchor || !live.value || historical.value || restoring.value) return
   const source = readLogPosition()
   if (source) resuming = next

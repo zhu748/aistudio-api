@@ -583,6 +583,68 @@ test.each(['paused', 'oversized'])('%s live return does not request a ticket or 
   expect(new URL(ui.source().url, 'http://local').searchParams.get('ticket')).toBe('fresh')
 })
 
+test.each(['ticket', 'snapshot', 'jump', 'fresh'])('an interrupted live return keeps the old entry’s anchor: %s', async mode => {
+  const pending = Promise.withResolvers<{ ok: boolean; ticket: string }>()
+  const tickets = spyOn(systemApi, 'createLogStreamTicket').mockReturnValue(pending.promise)
+  const saved = slot({ ...backToLive })
+  const take = spyOn(saved, 'take')
+  const ui = liveRows(mode === 'ticket', {}, saved)
+  const measure = mock(() => 360)
+  ui.d.liveSection.value = { get offsetHeight() { return measure() } }
+  ui.d.logContainer.value = {}
+  if (mode !== 'ticket') ui.ready('A', 73)
+  if (mode === 'fresh') {
+    // A push to another log URL may reuse this component and its open stream.
+    const source = ui.source()
+    expect(take.mock.calls[0]![1]!(undefined)).toEqual(backToLive)
+    expect(ui.d.restoring.value).toBeUndefined()
+    await ui.navigate({ extra: 'other' })
+    jest.advanceTimersByTime(500)
+    expect(ui.source()).toBe(source)
+    expect(source.closed).toBe(false)
+  } else {
+    ui.leave(mode === 'jump' ? '' : 'req-A')
+    expect(saved.displace.mock.results[0].value).toEqual(backToLive)
+    if (mode === 'ticket') {
+      expect(tickets.mock.calls[0]![0]?.aborted).toBe(true)
+      pending.resolve({ ok: true, ticket: 'late' })
+      await flushRefreshFeedback()
+      expect(ui.source()).toBeUndefined()
+    } else {
+      expect(ui.source().closed).toBe(true)
+      ui.source().frame('snapshot', { logs: [linkedRow(72)] })
+      expect(ui.shown()).toEqual([])
+    }
+  }
+  expect(measure).not.toHaveBeenCalled()
+})
+
+test.each(['gesture', 'focused', 'pause', 'edit', 'failed', 'missing'])(
+  'a later traversal cannot revive an abandoned live anchor: %s', async mode => {
+    const saved = slot({ ...backToLive })
+    const ui = liveRows(false, {}, saved)
+    const { d } = ui
+    d.liveSection.value = { offsetHeight: 360 }
+    d.logContainer.value = {}
+    if (mode === 'gesture') d.skipAnchor()
+    if (mode === 'focused') Object.assign(document, { activeElement: {} })
+    if (mode === 'pause') d.live.value = false
+    if (mode === 'edit') d.searchInput.value = 'revised'
+    if (mode === 'failed') ui.source().onerror!()
+    if (mode === 'missing') {
+      ui.ready('A', 73)
+      ui.source().frame('snapshot', { logs: [linkedRow(73)] })
+    }
+    await nextTick()
+    ui.leave('req-A')
+    expect(saved.displace.mock.results[0].value).toEqual({
+      ...backToLive, anchor: undefined, live: mode !== 'pause',
+      height: mode === 'gesture' || mode === 'focused' ? backToLive.height : 360,
+      search: mode === 'edit' ? 'revised' : backToLive.search,
+    })
+  },
+)
+
 test.each(['same', 'new ring', 'expired', 'legacy', 'edited', 'gesture', 'other focus', 'replaced', 'closed'])(
   'restore a live link at most once, only on the matching first snapshot: %s', async mode => {
     const ui = liveRows(false, {}, slot({ ...backToLive }))
