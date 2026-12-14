@@ -12,7 +12,8 @@ import ConfigSwitch from './ConfigSwitch.vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 import Button from '@/components/ui/Button.vue'
 import { systemApi } from '@/api/system.ts'
-import { ApiError } from '@/api/client.ts'
+import { ApiError, getTokenGeneration } from '@/api/client.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import type { ConfigYamlSource } from '@/types/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm, type ConfirmOptions } from '@/composables/useConfirm.ts'
@@ -33,6 +34,8 @@ import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 
 const props = defineProps<{
   initialConfig: ConfigYamlSource
+  isVisible: () => boolean
+  readYaml: (signal: AbortSignal) => Promise<ConfigYamlSource | undefined>
 }>()
 
 const emit = defineEmits<{
@@ -40,7 +43,8 @@ const emit = defineEmits<{
 }>()
 
 const toast = useToastStore()
-const { confirm } = useConfirm()
+const { confirm, isOpen } = useConfirm()
+const session = getTokenGeneration()
 
 const editorTabs = [
   { value: 'visual', label: '可视化面板', icon: SlidersHorizontal },
@@ -49,7 +53,7 @@ const editorTabs = [
 
 const draft = useConfigYamlDraft(
   () => props.initialConfig,
-  () => toast.warning('服务器配置已变化，已保留本地修改'),
+  () => { if (props.isVisible()) toast.warning('服务器配置已变化，已保留本地修改') },
 )
 const { activeTab, editorText, yamlLineCount, external, config: parsedConfig, parseError: yamlParseError } = draft
 const saving = ref(false)
@@ -107,26 +111,47 @@ const visibleProfiles = computed(() => {
 // 删除/修改任一覆盖会把未匹配模型的规则全部静默清空（保存即丢失）。
 const allModelOverrides = computed(() => parsedConfig.value.model_defaults?.models || {})
 
+// The editor stays mounted across categories. Retire only the explicit
+// recovery action, never a save or its post-write verification.
+const recovery = useReadOwner()
+function cancelRecovery() {
+  recovery.cancel()
+  fetchingExternal.value = false
+}
+watch(props.isVisible, shown => { if (!shown) cancelRecovery() }, { flush: 'sync' })
+
 async function loadExternalYaml() {
-  if (fetchingExternal.value || external.value === undefined) return
+  if (!props.isVisible() || saving.value || fetchingExternal.value || external.value === undefined || session !== getTokenGeneration()) return
+  const signal = recovery.begin()
+  if (!signal) return
+  const current = () => recovery.owns(signal) && session === getTokenGeneration()
   fetchingExternal.value = true
   try {
     if (external.value === null) {
-      // Refresh only this editor, not the unrelated mounted Logging form.
-      const latest = await systemApi.getConfig()
-      if (!latest.yaml_revision) throw new Error('未能读取最新配置版本，已保留本地修改')
-      if (external.value === null) draft.receive(latest, true)
+      const latest = await props.readYaml(signal)
+      if (!current() || isOpen.value) return
+      if (!latest?.yaml_revision) throw new Error('未能读取最新配置版本，已保留本地修改')
+      draft.receive(latest, true)
     }
-    if (external.value && await confirm({
+    const candidate = external.value
+    const original = draft.rawYaml.value
+    if (!candidate || !await confirm({
       title: '载入最新配置',
       message: '载入服务器版本会替换当前草稿。请先复制要保留的修改。',
       confirmText: '放弃草稿并载入',
       variant: 'warning',
-    }) && external.value) draft.accept(external.value)
+    }) || !current()) return
+    if (draft.rawYaml.value !== original || external.value?.yaml_revision !== candidate.yaml_revision ||
+      external.value.yaml_content !== candidate.yaml_content) {
+      toast.warning('配置已更新，请核对后重新操作')
+      return
+    }
+    draft.accept(candidate)
   } catch (err) {
-    toast.error(errorMessage(err, '获取最新配置失败'))
+    if (current()) toast.error(errorMessage(err, '获取最新配置失败'))
   } finally {
-    fetchingExternal.value = false
+    if (recovery.owns(signal)) fetchingExternal.value = false
+    recovery.finish(signal)
   }
 }
 
@@ -354,6 +379,7 @@ function syncYamlScroll() {
 }
 
 function confirmLeave() {
+  cancelRecovery()
   if (!draft.dirty.value) return true
   return confirm({
     title: '存在未保存的配置修改',
@@ -438,6 +464,7 @@ onBeforeRouteUpdate(confirmLeave)
         variant="secondary"
         size="xs"
         :loading="fetchingExternal"
+        :disabled="saving"
         @click="loadExternalYaml"
       >
         载入最新配置

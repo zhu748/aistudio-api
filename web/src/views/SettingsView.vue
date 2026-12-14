@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { inject, onMounted, ref, watch } from 'vue'
+import { inject, onMounted, ref, shallowRef, watch } from 'vue'
 import { settingsTabKey, type SettingsTab } from '@/composables/settingsReturn.ts'
 import { useApiKeyWrites } from '@/stores/apiKeyWrites.ts'
 import { useLoggingWrites } from '@/stores/loggingWrites.ts'
@@ -8,7 +8,7 @@ import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
-import type { SystemConfig } from '@/types/system.ts'
+import type { ConfigYamlSource, SystemConfig } from '@/types/system.ts'
 import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
@@ -110,6 +110,32 @@ function onYamlWrite() {
 const reads = useReadOwner()
 const session = getTokenGeneration()
 
+// Recovery reads belong only to the editor. A delayed page refresh must
+// still update sibling cards, but cannot roll back a newer YAML snapshot.
+const yaml = shallowRef<ConfigYamlSource>()
+let requested = 0, receivedYaml = 0
+
+async function readConfig(signal: AbortSignal, editorOnly = false) {
+  const order = ++requested
+  const latest = await systemApi.getConfig(signal)
+  if (signal.aborted || session !== getTokenGeneration()) return
+  const revision = latest?.yaml_revision
+  if (typeof latest?.yaml_content !== 'string' ||
+    (revision != null && revision !== '' && (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) {
+    throw new Error('配置原文或版本不完整，请重新读取')
+  }
+  if (!editorOnly) config.value = latest
+  if (order > receivedYaml) {
+    receivedYaml = order
+    yaml.value = latest
+  }
+  return yaml.value
+}
+const readYaml = (signal: AbortSignal) => readConfig(signal, true)
+// A stable getter lets the recovery watcher see each visit without
+// rendering the full profile list or rereading a long textarea on tab changes.
+const modelsVisible = () => activeTab.value === 'models'
+
 async function loadConfig(sameVisit: () => boolean) {
   if (session !== getTokenGeneration()) return refreshSuperseded
   const signal = reads.begin()
@@ -117,11 +143,8 @@ async function loadConfig(sameVisit: () => boolean) {
   const current = () => reads.owns(signal) && session === getTokenGeneration()
   loading.value = true
   try {
-    const latest = await systemApi.getConfig(signal)
-    // A refresh begun before Save must not undo the newer post-save reload.
-    if (!current()) return refreshSuperseded
-    config.value = latest
-    return true
+    await readConfig(signal)
+    return current() ? true : refreshSuperseded
   } catch (err: unknown) {
     if (!current()) return refreshSuperseded
     if (sameVisit()) toast.error(errorMessage(err, '获取系统配置失败'))
@@ -256,8 +279,10 @@ watch([() => keyWrites.revision, () => loggingWrites.revision], reconcile)
             />
             <OnlineUpdate v-else-if="tab.key === 'updates' && activeTab === 'updates'" />
             <VisualConfigEditor
-              v-else-if="tab.key === 'models' && config"
-              :initial-config="config"
+              v-else-if="tab.key === 'models' && yaml"
+              :initial-config="yaml"
+              :read-yaml="readYaml"
+              :is-visible="modelsVisible"
               @reconcile="onYamlWrite"
             />
 

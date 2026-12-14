@@ -165,7 +165,7 @@ for (const target of ['profile', 'override', 'defaults']) {
   test(`a pending ${target} confirmation cannot mutate a document replaced by a sibling save`, async () => {
     const { tab, findCard, root, read } = await mount()
     const doc = (name: string) => ({
-      port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_revision: name,
+      port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false, yaml_revision: (name === 'previous' ? 'a' : 'b').repeat(64),
       yaml_content: `model_defaults: {profiles: [{name: ${name}}], models: {demo: {label: ${name}}}}\n`,
     })
     tab('transport').fire('onClick')
@@ -505,7 +505,7 @@ const grace = (n: number, version: string) => ({
 async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHistory>) {
   siblings.set('ThinkingLevelsCard.vue', (await import('../src/components/settings/ThinkingLevelsCard.vue')).default)
   siblings.set('ReconnectCard.vue', (await import('../src/components/settings/ReconnectCard.vue')).default)
-  const { read, panel, tab, findCard, reports, bar, keydown } = await mount(Page, {}, nav)
+  const { read, panel, tab, findCard, reports, bar, keydown, guards } = await mount(Page, {}, nav)
   const roots = ['Document', 'ShadowRoot'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key] of roots) Object.defineProperty(globalThis, key, { configurable: true, value: class {} })
   const config = { port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false,
@@ -547,7 +547,7 @@ async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHist
     await settingsTick()
     expect(write).toHaveBeenCalledWith(updated, config.yaml_revision)
   }
-  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab }
+  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab, guards }
 }
 
 test.each([true, false])('only the new category owns refresh feedback (old read first: %p)', async oldFirst => {
@@ -1091,6 +1091,185 @@ test('a sibling save updates effective settings without submitting or erasing ei
     await primary('thinking').fire('onClick')
     expect(save.mock.calls).toEqual([[{ models: [{ model: 'demo', level: 'MEDIUM' }] }]])
   } finally { save.mockRestore() }
+})
+
+const yamlSnapshot = (key: string) => ({
+  ...updated, yaml_revision: key.repeat(64), yaml_content: `# ${key}\nnetwork: {disconnect_grace_seconds: 30}\n`,
+})
+const localYaml = '# local\n'
+
+async function conflictEditor() {
+  const editor = await mountEditor(yamlSnapshot('a').yaml_content)
+  const { panel, primary, write } = editor
+  const field = await editor.openYaml()
+  field.type(localYaml)
+  const load = () => panel('models').find(n => n.props['data-card'] === 'Button.vue' && n.content.includes('载入最新配置'))
+  async function conflict() {
+    write.mockRejectedValueOnce(new ApiError(409, 'conflict'))
+    await primary('models').fire('onClick')
+    await settingsTick()
+    expect(load()).toBeDefined()
+  }
+  return { ...editor, field, conflict, load, recover: () => load()!.fire('onClick'), dialog: useConfirm() }
+}
+
+test.each(['hidden', 'return', 'failure', 'session'])('obsolete YAML recovery cannot interrupt another visit (%s)', async mode => {
+  const { conflict, show, read, field, recover, dialog, load, write } = await conflictEditor()
+  await conflict()
+  const pending = Promise.withResolvers<ReturnType<typeof yamlSnapshot>>()
+  read.mockReturnValueOnce(pending.promise)
+  const task = recover()
+  const signal = read.mock.calls.at(-1)![0]
+  if (mode === 'session') setToken('replacement')
+  else await show('general')
+  if (mode === 'return') await show('models')
+  const count = useToastStore().toasts.length
+  if (mode === 'failure') pending.reject(new Error('retired read'))
+  else pending.resolve(yamlSnapshot('b'))
+  await settingsTick()
+  expect(dialog.isOpen.value).toBeFalse()
+  await task
+  expect(useToastStore().toasts).toHaveLength(count)
+  expect(load()!.props.loading).toBeFalse()
+  expect(field.value).toBe(localYaml)
+  expect(write).toHaveBeenCalledTimes(1)
+  if (mode !== 'session') expect(signal?.aborted).toBeTrue()
+})
+
+test.each([true, false])('a new YAML recovery owns its dialog and busy state (retired first: %p)', async retiredFirst => {
+  const { conflict, show, read, recover, load, dialog, field, write } = await conflictEditor()
+  await conflict()
+  const first = Promise.withResolvers<typeof updated>(), second = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+  const old = recover()
+  await show('general')
+  await show('models')
+  expect(load()!.props.loading).toBeFalse()
+  const next = recover()
+  if (retiredFirst) {
+    first.resolve(yamlSnapshot('b'))
+    await old; await settingsTick()
+    expect(load()!.props.loading).toBeTrue()
+    expect(dialog.isOpen.value).toBeFalse()
+  }
+  second.resolve(yamlSnapshot('c'))
+  await settingsTick()
+  expect(dialog.options.value.confirmText).toBe('放弃草稿并载入')
+  dialog.handleConfirm()
+  await next
+  if (!retiredFirst) {
+    first.resolve(yamlSnapshot('b'))
+    await old
+  }
+  await settingsTick()
+  expect(field.value).toBe(yamlSnapshot('c').yaml_content)
+  expect(load()).toBeUndefined()
+  expect(write).toHaveBeenCalledTimes(1)
+})
+
+test('a pending recovery cannot replace the route guard or another open confirmation', async () => {
+  const { conflict, guards, read, dialog, recover, field } = await conflictEditor()
+  await conflict()
+  for (const guard of [...guards.leaveGuards, ...guards.updateGuards, () => dialog.confirm('another action')]) {
+    const slow = Promise.withResolvers<typeof updated>()
+    read.mockReturnValueOnce(slow.promise)
+    const task = recover()
+    const prompt = guard()
+    const original = dialog.options.value
+    slow.resolve(yamlSnapshot('b'))
+    await settingsTick()
+    expect(dialog.options.value).toBe(original)
+    dialog.handleCancel()
+    expect(await prompt).toBeFalse()
+    await task
+    expect(field.value).toBe(localYaml)
+  }
+})
+
+test.each(['before', 'after', 'cancel'])('a pre-conflict page refresh arriving %s confirmation cannot reset YAML or its revision', async order => {
+  const { conflict, read, recover, field, primary, dialog, write, panel } = await conflictEditor()
+  const slow = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(yamlSnapshot('b'))
+  const top = refreshCurrentPage()
+  await conflict()
+  const task = recover()
+  await settingsTick()
+  expect(dialog.isOpen.value).toBeTrue()
+  if (order === 'after') dialog.handleConfirm()
+  if (order === 'cancel') dialog.handleCancel()
+  await nextTick()
+  slow.resolve({ ...yamlSnapshot('a'), log_level: 'WARNING' })
+  expect(await top).toBeTrue()
+  expect(panel('general').find(n => n.props['data-card'] === 'LogConfigCard.vue')!.props['initial-config'].log_level).toBe('WARNING')
+  if (order === 'before') dialog.handleConfirm()
+  await task
+  if (order === 'cancel') {
+    expect(field.value).toBe(localYaml)
+    const retry = recover()
+    dialog.handleConfirm()
+    await retry
+  }
+  await settingsTick()
+  expect(field.value).toBe(yamlSnapshot('b').yaml_content)
+  expect(read).toHaveBeenCalledTimes(4)
+  field.type('# merged\n')
+  await primary('models').fire('onClick')
+  expect(write.mock.calls).toEqual([[localYaml, 'a'.repeat(64)], ['# merged\n', 'b'.repeat(64)]])
+})
+
+test('a newer completed page refresh wins even when the YAML recovery is still pending', async () => {
+  const { conflict, read, recover, field, dialog, write } = await conflictEditor()
+  await conflict()
+  const slow = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(yamlSnapshot('c'))
+  const task = recover()
+  expect(await refreshCurrentPage()).toBeTrue()
+  expect(dialog.isOpen.value).toBeFalse()
+  slow.resolve(yamlSnapshot('b'))
+  await settingsTick()
+  expect(dialog.isOpen.value).toBeTrue()
+  dialog.handleConfirm()
+  await task; await nextTick()
+  expect(field.value).toBe(yamlSnapshot('c').yaml_content)
+  expect(write).toHaveBeenCalledTimes(1)
+})
+
+test.each(['draft', 'server', 'identical'])('discard YAML confirmation checks the same draft and source (%s)', async change => {
+  const { conflict, recover, read, dialog, field, write } = await conflictEditor()
+  await conflict()
+  read.mockResolvedValueOnce(yamlSnapshot('b'))
+  const task = recover()
+  await settingsTick()
+  if (change === 'draft') field.type('# changed\n')
+  else {
+    read.mockResolvedValueOnce(yamlSnapshot(change === 'server' ? 'c' : 'b'))
+    await refreshCurrentPage()
+  }
+  dialog.handleConfirm()
+  await task; await settingsTick()
+  expect(field.value).toBe(change === 'draft' ? '# changed\n' : change === 'server' ? localYaml : yamlSnapshot('b').yaml_content)
+  expect(write).toHaveBeenCalledTimes(1)
+})
+
+test.each(['text', 'revision', 'missing'])('an invalid recovery %s cannot replace the draft, confirm, or trigger a PUT', async kind => {
+  const { conflict, read, recover, field, dialog, primary, write } = await conflictEditor()
+  await conflict()
+  const invalid = yamlSnapshot('b')
+  if (kind === 'text') invalid.yaml_content = undefined as never
+  else invalid.yaml_revision = kind === 'revision' ? 'bad' : ''
+  read.mockResolvedValueOnce(invalid).mockResolvedValueOnce(yamlSnapshot('c'))
+  const task = recover()
+  await settingsTick()
+  expect(dialog.isOpen.value).toBeFalse()
+  await task
+  await primary('models').fire('onClick')
+  expect(field.value).toBe(localYaml)
+  expect(write).toHaveBeenCalledTimes(1)
+  const retry = recover()
+  await settingsTick()
+  dialog.handleConfirm()
+  await retry; await nextTick()
+  expect(field.value).toBe(yamlSnapshot('c').yaml_content)
 })
 
 test.each([400, 409])('a rejected YAML save (%i) does not reload sibling cards or consume their drafts', async status => {
