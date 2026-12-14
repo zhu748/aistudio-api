@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { createPinia } from 'pinia'
 import { createRenderer, ref } from 'vue'
 import { ApiError } from '../src/api/client.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
@@ -29,6 +30,7 @@ function mount() {
     }, () => { saves++ })
     return () => null
   } })
+  app.use(createPinia())
   app.mount({})
   return { form, visible, reads, writes, saves: () => saves, close: () => app.unmount() }
 }

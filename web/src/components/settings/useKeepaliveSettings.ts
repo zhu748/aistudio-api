@@ -1,5 +1,6 @@
-import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { usePageRefresh, refreshSuperseded } from '@/composables/usePageRefresh.ts'
+import { useTransportWrite } from '@/stores/transportWrites.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { ApiError } from '@/api/client.ts'
 import type { systemApi } from '@/api/system.ts'
@@ -20,6 +21,7 @@ export function useKeepaliveSettings(
   saved: (value: KeepaliveConfig) => void,
   sharedRevision: () => string | null | undefined,
 ) {
+  const write = useTransportWrite('keepalive')
   const current = shallowRef<KeepaliveConfig | null>(null)
   const base = shallowRef<KeepaliveConfig | null>(null)
   const draft = ref<Draft>({ url: '', interval: 60, allow_private: false })
@@ -28,17 +30,28 @@ export function useKeepaliveSettings(
   const writeError = shallowRef<{ message: string; needsRead: boolean }>()
   const reading = ref(false), saving = ref(false)
   const busy = computed(() => reading.value || saving.value)
-  const dirty = computed(() => !!base.value && !sameDraft(draft.value, base.value))
+  // A user can deliberately restore the displayed value while an older
+  // page is saving. Include these edits in the normal overlap checks.
+  const keys = ['url', 'interval', 'allow_private'] as const
+  const touched = shallowReactive(new Set<keyof Draft>())
+  for (const key of keys) {
+    watch(() => draft.value[key], () => {
+      if (!busy.value && write.tentative.value) touched.add(key)
+    }, { flush: 'sync' })
+  }
+  watch(write.pending, pending => { if (!pending && !write.unchecked.value) touched.clear() })
+  const edited = (key: keyof Draft) => touched.has(key) || draft.value[key] !== base.value?.[key]
+  const dirty = computed(() => !!base.value && keys.some(edited))
   const conflict = computed(() => {
     const a = base.value, b = current.value, d = draft.value
     if (!a || !b) return ''
     // URL and private-target policy must not be assembled from independent edits.
-    if ((d.url !== a.url && b.allow_private !== a.allow_private && d.url !== b.url) ||
-      (d.allow_private !== a.allow_private && b.url !== a.url && d.allow_private !== b.allow_private)) {
+    if ((edited('url') && b.allow_private !== a.allow_private && d.url !== b.url) ||
+      (edited('allow_private') && b.url !== a.url && d.allow_private !== b.allow_private)) {
       return '保活地址与私网选项被分别修改，不能合并。请载入最新值后重新编辑。'
     }
-    if ((['url', 'interval', 'allow_private'] as const).some(key =>
-      d[key] !== a[key] && b[key] !== a[key] && d[key] !== b[key])) {
+    if (keys.some(key =>
+      edited(key) && b[key] !== a[key] && d[key] !== b[key])) {
       return '同一字段在服务器和草稿中有不同改动。请载入最新值后重新编辑。'
     }
     return ''
@@ -47,19 +60,26 @@ export function useKeepaliveSettings(
     (current.value.yaml_revision !== base.value.yaml_revision || !sameDraft(current.value, base.value)))
   const problem = computed(() => readError.value || conflict.value || writeError.value?.message ||
     (stale.value ? '服务器保活配置有更新' : ''))
-  const canSave = computed(() => !!base.value && !busy.value && !readError.value && !stale.value && !writeError.value?.needsRead)
+  const canSave = computed(() => !!base.value && !busy.value && !write.tentative.value &&
+    !readError.value && !stale.value && !writeError.value?.needsRead)
   const canKeep = computed(() => !!base.value && !conflict.value)
   const reads = useReadOwner()
-  let active = true, visit = 0
+  let visit = 0
   let pendingWrite: Promise<void> | undefined
   let pendingRead: ReturnType<typeof readNow> | undefined
+  function cancelRead() {
+    reads.cancel()
+    pendingRead = undefined
+    reading.value = false
+  }
+  watch(write.revision, () => {
+    cancelRead() // A read started before the write settled cannot verify it.
+    if (visible() && write.active()) void read('observe')
+  })
   watch(visible, shown => {
     visit++
-    if (!shown) {
-      reads.cancel()
-      pendingRead = undefined
-      reading.value = false
-    } else if (!current.value && !readError.value) {
+    if (!shown) cancelRead()
+    else if (write.unchecked.value || (!current.value && !readError.value)) {
       void read('observe') // A visit can cancel the first load before it got any values.
     }
   }, { flush: 'sync' })
@@ -72,11 +92,10 @@ export function useKeepaliveSettings(
     const owner = visit
     if (pendingWrite) await pendingWrite
     if (pendingRead) await pendingRead
-    if (!active || owner !== visit || sharedRevision() !== revision || readError.value) return
+    if (!write.active() || owner !== visit || sharedRevision() !== revision || readError.value) return
     if (current.value && current.value.yaml_revision !== revision) await read('observe')
     if (owner === visit) observedRevision = revision
   })
-  onScopeDispose(() => { active = false })
 
   function receive(next: KeepaliveConfig, intent: Intent) {
     if (!next || typeof next.yaml_revision !== 'string' || !/^[a-f0-9]{64}$/.test(next.yaml_revision) ||
@@ -85,6 +104,9 @@ export function useKeepaliveSettings(
     }
     current.value = next
     readError.value = ''
+    if (intent === 'observe' && !write.pending.value) {
+      for (const key of touched) if (next[key] === base.value?.[key]) touched.delete(key)
+    }
     if (intent === 'observe' && (dirty.value || writeError.value?.needsRead)) return true
     if (intent === 'keep' && conflict.value) return false
 
@@ -93,10 +115,11 @@ export function useKeepaliveSettings(
     const previous = intent === 'keep' ? base.value : null
     const form = draft.value
     draft.value = {
-      url: previous && form.url !== previous.url ? form.url : next.url,
-      interval: previous && form.interval !== previous.interval ? form.interval : next.interval,
-      allow_private: previous && form.allow_private !== previous.allow_private ? form.allow_private : next.allow_private,
+      url: previous && edited('url') ? form.url : next.url,
+      interval: previous && edited('interval') ? form.interval : next.interval,
+      allow_private: previous && edited('allow_private') ? form.allow_private : next.allow_private,
     }
+    touched.clear()
     base.value = next
     comparing.value = !!previous
     writeError.value = undefined
@@ -106,13 +129,17 @@ export function useKeepaliveSettings(
   async function readNow(intent: Intent) {
     const signal = reads.begin()
     if (!signal) return refreshSuperseded
+    const version = write.revision()
+    const owns = () => write.active() && reads.owns(signal) && version === write.revision()
     reading.value = true
     try {
       const value = await api.getKeepaliveConfig(signal)
-      if (!reads.owns(signal)) return refreshSuperseded
-      return receive(value, intent)
+      if (!owns()) return refreshSuperseded
+      const accepted = receive(value, intent)
+      write.verified()
+      return accepted
     } catch (err) {
-      if (!reads.owns(signal)) return refreshSuperseded
+      if (!owns()) return refreshSuperseded
       readError.value = errorMessage(err, '获取保活配置失败')
       return false
     } finally {
@@ -130,36 +157,30 @@ export function useKeepaliveSettings(
   }
 
   function reload(keep = false) {
-    if (visible() && !busy.value && (!keep || canKeep.value)) return read(keep ? 'keep' : 'replace')
+    if (write.active() && visible() && !busy.value && !write.pending.value && (!keep || canKeep.value))
+      return read(keep ? 'keep' : 'replace')
   }
 
-  async function write(revision: string) {
+  function save() {
+    if (!write.active() || !visible() || !canSave.value || !base.value) return
+    const interval = Math.min(86400, Math.max(5, Math.floor(Number(draft.value.interval) || 60)))
+    const payload = { ...draft.value, interval, base_revision: base.value.yaml_revision }
     saving.value = true
-    try {
-      const interval = Math.min(86400, Math.max(5, Math.floor(Number(draft.value.interval) || 60)))
-      const value = await api.updateKeepaliveConfig({ ...draft.value, interval, base_revision: revision })
-      if (!active) return
+    pendingWrite = write.submit(() => api.updateKeepaliveConfig(payload), value => {
       receive(value, 'replace')
       saved(value)
-    } catch (err) {
-      if (!active) return
+    }, err => {
       // The endpoint returns 400 only for validation before committing.
       writeError.value = {
         message: errorMessage(err, '未能确认保活配置保存结果'),
         needsRead: !(err instanceof ApiError && err.status === 400),
       }
       comparing.value = false
-    } finally {
+    }).finally(() => {
       pendingWrite = undefined
       saving.value = false
-    }
-  }
-
-  function save() {
-    if (active && visible() && canSave.value && base.value) {
-      pendingWrite = write(base.value.yaml_revision)
-      return pendingWrite
-    }
+    })
+    return pendingWrite
   }
 
   onMounted(() => { if (visible()) void read('observe') })
@@ -167,9 +188,9 @@ export function useKeepaliveSettings(
     if (!visible()) return
     const owner = visit
     if (pendingWrite) await pendingWrite
-    if (!active || visit !== owner) return refreshSuperseded
+    if (!write.active() || visit !== owner) return refreshSuperseded
     return read('observe')
   })
 
-  return { current, draft, comparing, problem, busy, canSave, canKeep, reload, save }
+  return { current, draft, comparing, problem, busy, pending: write.pending, canSave, canKeep, reload, save }
 }

@@ -17,7 +17,7 @@ import { useKeepaliveSettings } from './useKeepaliveSettings.ts'
 const props = defineProps<{ visible: boolean; yamlRevision?: string | null }>()
 const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
-const { current, draft, comparing, problem, busy, canSave, canKeep, reload, save } = useKeepaliveSettings(
+const { current, draft, comparing, problem, busy, pending, canSave, canKeep, reload, save } = useKeepaliveSettings(
   () => props.visible, systemApi, ({ url }) => {
     emit('saved')
     toast.success(url ? '保活配置已保存并生效' : '保活配置已保存（URL 为空，保活任务已停止）')
@@ -77,6 +77,13 @@ const intervalHint = computed(() => {
       </template>
     </SettingsCardHeader>
 
+    <p
+      v-if="pending && !busy"
+      role="status"
+      class="text-xs text-slate-600"
+    >
+      上次保存尚未结束。可以编辑，核对最新保活配置后再保存。
+    </p>
     <div
       v-if="!busy && (problem || !current || comparing)"
       role="status"
@@ -124,6 +131,7 @@ const intervalHint = computed(() => {
         <Button
           v-if="canKeep && problem && !canSave"
           size="xs"
+          :disabled="pending"
           @click="reload(true)"
         >
           保留草稿并读取最新值
@@ -131,6 +139,7 @@ const intervalHint = computed(() => {
         <Button
           v-if="!canSave"
           size="xs"
+          :disabled="pending"
           @click="reload()"
         >
           {{ yamlValues ? '载入最新表单值并替换草稿' : '重试读取保活配置' }}

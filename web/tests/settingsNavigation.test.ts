@@ -17,7 +17,7 @@ const siblings = new Map<string, Component>()
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
-    /\/(ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|LogConfigCard)\.vue$/.test(importer)
+    /\/(ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
@@ -27,7 +27,7 @@ plugin({ name: 'settings-nav-fixture', setup(build) {
       return card ? h(card) : h('section', { 'data-card': name }, name === 'Button.vue' ? this.$slots.default?.() : this.$slots.actions?.())
     } } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|LogConfigCard)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -1848,3 +1848,177 @@ test('invalid inventory counts do not enable a destructive action; unchanged tab
   expect(await refreshCurrentPage()).toBe(true)
   expect(ui.section().content).toContain('成功 8 条')
 })
+
+const heartbeat = (interval: number, revision: string) => ({
+  url: '', interval, allow_private: false, running: false, yaml_revision: revision.repeat(64),
+})
+
+async function pendingTransport(card: 'reconnect' | 'keepalive') {
+  const nav = settingsHistory()
+  const ui = await mountEditor(yamlSnapshot('a').yaml_content, nav)
+  siblings.set('KeepaliveCard.vue', (await import('../src/components/settings/KeepaliveCard.vue')).default)
+  const keep = spyOn(systemApi, 'getKeepaliveConfig').mockResolvedValue(heartbeat(60, 'a'))
+  const ack = Promise.withResolvers<void>()
+  const gracePut = spyOn(systemApi, 'updateReconnectConfig').mockImplementation(async () => {
+    await ack.promise
+    return grace(87, 'd')
+  })
+  const keepPut = spyOn(systemApi, 'updateKeepaliveConfig').mockImplementation(async () => {
+    await ack.promise
+    return heartbeat(98, 'b')
+  })
+  const before = restore
+  restore = () => { before?.(); keep.mockRestore(); gracePut.mockRestore(); keepPut.mockRestore() }
+  const reconnect = card === 'reconnect'
+  const put = reconnect ? gracePut : keepPut
+  const reads = reconnect ? ui.reconnect : keep
+  const initial = reconnect ? '30' : '60', latest = reconnect ? '87' : '98'
+  const panel = () => ui.panel('transport')
+  const field = () => panel().querySelector(reconnect ? '#disconnect-grace' : '#settings-keepalive-interval')!
+  const button = (text: string) => panel().find(n => n.props['data-card'] === 'Button.vue' && n.content.includes(text))
+  const save = () => button(reconnect ? '保存宽限期' : '保存并生效')!
+  const edit = async (text: string) => { field().type(text); await nextTick() }
+  const submit = () => save().fire('onClick')
+  const toasts = () => useToastStore().toasts.map(t => t.type)
+  await ui.show('transport')
+  await edit(latest)
+  const task = submit()
+  expect(put).toHaveBeenCalledTimes(1)
+  await nav.go(2, '/accounts', true)
+  async function finish(error?: Error) {
+    if (error) ack.reject(error)
+    else ack.resolve()
+    await task
+    await settingsTick()
+  }
+  function update() {
+    ui.read.mockResolvedValue(yamlSnapshot('b'))
+    keep.mockResolvedValue(heartbeat(reconnect ? 60 : 98, 'b'))
+    if (reconnect) ui.reconnect.mockResolvedValue(grace(87, 'd'))
+  }
+  return { ...ui, initial, latest, keep, reads, put, panel, field, button, save, edit, submit, update,
+    toasts, finish, back: () => nav.go(1) }
+}
+
+for (const card of ['reconnect', 'keepalive'] as const) {
+  test.each(['ok', 'lost', 'timeout', 'conflict', 'rejected'])(card + ' checks detached writes after a possible commit or conflict (%s)', async mode => {
+    const u = await pendingTransport(card)
+    await u.back()
+    expect(String(u.field().value)).toBe(u.initial)
+    expect(u.field().props.disabled).toBeFalse()
+    expect(u.panel().content).toContain('上次保存尚未结束')
+    await u.edit('49')
+    expect(u.save().props.disabled).toBeTrue()
+    await u.submit()
+    const before = u.read.mock.calls.length
+    const rejected = mode === 'rejected'
+    if (!rejected) u.update()
+    await u.finish(mode === 'ok' ? undefined : new ApiError(rejected ? 400 : mode === 'lost' ? 503 : mode === 'conflict' ? 409 : 0, 'failed'))
+    expect([u.read.mock.calls.length, u.reads.mock.calls.length]).toEqual([before + (rejected ? 0 : 1), rejected ? 2 : 3])
+    expect([String(u.field().value), u.save().props.disabled, u.toasts()]).toEqual(['49', !rejected, []])
+    if (!rejected) {
+      expect(u.panel().content).toContain(card === 'reconnect' ? '配置值：87 秒' : '98s')
+      await u.submit()
+      expect((await u.openYaml()).value).toBe(yamlSnapshot('b').yaml_content)
+    }
+    expect(u.put).toHaveBeenCalledTimes(1)
+  })
+
+  test(card + ' refresh joins the pending verification instead of reading the same field twice', async () => {
+    const u = await pendingTransport(card)
+    await u.back()
+    const slow = Promise.withResolvers<void>()
+    u.update()
+    if (card === 'reconnect') u.reconnect.mockImplementationOnce(async () => { await slow.promise; return grace(87, 'd') })
+    else u.keep.mockImplementationOnce(async () => { await slow.promise; return heartbeat(98, 'b') })
+    await u.finish()
+    expect(u.save().props.disabled).toBeTrue()
+    const refresh = refreshCurrentPage()
+    slow.resolve()
+    expect(await refresh).toBeTrue()
+    expect(String(u.field().value)).toBe(u.latest)
+    expect(u.reads).toHaveBeenCalledTimes(3)
+    expect(u.put).toHaveBeenCalledTimes(1)
+  })
+
+  test(card + ' a late opening read cannot roll back the committed value or error over it', async () => {
+    const u = await pendingTransport(card)
+    const slow = Promise.withResolvers<never>()
+    u.reads.mockReturnValueOnce(slow.promise)
+    await u.back()
+    const signal = u.reads.mock.calls[1]![0]
+    u.update()
+    await u.finish()
+    expect(signal?.aborted).toBeTrue()
+    slow.reject(new Error('old error')); await settingsTick()
+    expect(String(u.field().value)).toBe(u.latest)
+    expect(u.panel().content).not.toContain('old error')
+    expect(u.reads).toHaveBeenCalledTimes(3)
+    expect(u.put).toHaveBeenCalledTimes(1)
+  })
+
+  test(card + ' no background field reads or duplicate loads for a deferred verification', async () => {
+    const u = await pendingTransport(card)
+    await u.back()
+    await u.show('models')
+    u.update(); await u.finish()
+    expect(u.reads).toHaveBeenCalledTimes(2)
+    await u.show('transport')
+    expect(String(u.field().value)).toBe(u.latest)
+    await u.show('models'); await u.show('transport')
+    expect(u.reads).toHaveBeenCalledTimes(3)
+  })
+
+  test(card + ' an explicit return to the baseline survives a failed verification and a later refresh', async () => {
+    const u = await pendingTransport(card)
+    await u.back()
+    await u.edit('42'); await u.edit(u.initial)
+    u.update()
+    u.reads.mockRejectedValueOnce(new Error('cannot verify'))
+    await u.finish()
+    expect(u.panel().content).toContain('cannot verify')
+    expect(u.save().props.disabled).toBeTrue()
+    expect(await refreshCurrentPage()).toBeTrue()
+    expect([String(u.field().value), u.save().props.disabled]).toEqual([u.initial, true])
+    await u.submit()
+    expect(u.put).toHaveBeenCalledTimes(1)
+    if (card === 'reconnect') {
+      await u.button('读取最新宽限期并保留草稿')!.fire('onClick')
+      await u.submit()
+      expect(u.put.mock.calls[1]).toEqual([30, 'd'.repeat(64)])
+    } else {
+      expect(u.panel().content).toContain('同一字段')
+      expect(u.button('保留草稿并读取最新值')).toBeUndefined()
+      await u.button('载入最新表单值并替换草稿')!.fire('onClick')
+      expect(String(u.field().value)).toBe('98')
+    }
+  })
+
+  test(card + ' a previous login cannot unlock a second save or refresh its page', async () => {
+    const u = await pendingTransport(card)
+    setToken('new-transport-session')
+    await u.back()
+    await u.show('transport')
+    const fresh = Promise.withResolvers<never>()
+    u.put.mockReturnValueOnce(fresh.promise)
+    await u.edit('51')
+    expect(u.save().props.disabled).toBeFalse()
+    const task = u.submit()
+    const before = u.read.mock.calls.length
+    await u.finish()
+    expect([u.save().props.disabled, u.read.mock.calls.length, u.reads.mock.calls.length, u.toasts()]).toEqual([true, before, 2, []])
+    await u.submit()
+    expect(u.put).toHaveBeenCalledTimes(2)
+    fresh.reject(new ApiError(400, 'new error')); await task
+    expect(u.panel().content).toContain('new error')
+  })
+
+  test(card + ' completion off-page performs no reads and returns to a single cold read', async () => {
+    const u = await pendingTransport(card)
+    const before = u.read.mock.calls.length
+    u.update(); await u.finish()
+    expect([u.read.mock.calls.length, u.reads.mock.calls.length, u.toasts()]).toEqual([before, 1, []])
+    await u.back()
+    expect([String(u.field().value), u.read.mock.calls.length, u.reads.mock.calls.length]).toEqual([u.latest, before + 1, 2])
+  })
+}

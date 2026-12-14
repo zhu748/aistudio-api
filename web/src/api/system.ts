@@ -97,8 +97,8 @@ export const systemApi = {
     return request<KeepaliveConfig>('/config/keepalive', { signal })
   },
 
-  getReconnectConfig(): Promise<ReconnectConfig> {
-    return request('/config/reconnect')
+  getReconnectConfig(signal?: AbortSignal): Promise<ReconnectConfig> {
+    return request('/config/reconnect', { signal })
   },
 
   updateReconnectConfig(seconds: number, revision: string): Promise<ReconnectConfig> {

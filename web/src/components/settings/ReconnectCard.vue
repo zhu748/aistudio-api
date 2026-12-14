@@ -9,7 +9,7 @@ import { useReconnectSettings } from './useReconnectSettings.ts'
 const props = defineProps<{ visible: boolean; yamlWrites: number }>()
 const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
-const { current, draft, busy, problem, unread, seconds, canSave, reload, save } =
+const { current, draft, busy, pending, problem, unread, seconds, canSave, reload, save } =
   useReconnectSettings(() => props.visible, systemApi, () => {
     emit('saved')
     toast.success('断线宽限期已保存，对新请求生效')
@@ -47,6 +47,13 @@ const { current, draft, busy, problem, unread, seconds, canSave, reload, save } 
       </Button>
     </div>
     <p
+      v-if="pending && !busy"
+      role="status"
+      class="text-xs text-slate-600"
+    >
+      上次保存尚未结束。可以编辑，核对最新宽限期后再保存。
+    </p>
+    <p
       v-if="current"
       role="status"
       class="text-xs text-slate-600"
@@ -68,7 +75,7 @@ const { current, draft, busy, problem, unread, seconds, canSave, reload, save } 
       <p>{{ problem || '尚未读取断线宽限期。' }}</p>
       <Button
         size="xs"
-        :disabled="busy"
+        :disabled="busy || pending"
         @click="reload"
       >
         {{ current ? '读取最新宽限期并保留草稿' : '重试读取宽限期' }}
