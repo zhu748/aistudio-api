@@ -13,7 +13,10 @@ export interface Account {
   verification_required?: boolean
   group: string
   notes?: string
+  name_revision?: string
+  notes_revision?: string
   proxy_url?: string | null
+  proxy_revision?: string
 }
 
 export type AccountWithStats = Omit<Account, 'last_used' | 'auth_user' | 'email'> &

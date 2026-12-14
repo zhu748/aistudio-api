@@ -13,6 +13,8 @@ import type {
   ApplyPresetResponse,
 } from '@/types'
 
+type TextCondition = string | { revision: string }
+
 export interface CookieGroupPreview {
   revision: string
   members: Pick<Account, 'id' | 'name'>[]
@@ -57,10 +59,12 @@ export const accountsApi = {
     })
   },
 
-  update(id: string, name: string): Promise<Account> {
+  update(id: string, name: string, expected: TextCondition): Promise<Account> {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify({ name }),
+      method: 'PATCH',
+      body: JSON.stringify(typeof expected === 'string'
+        ? { name, expected_name: expected }
+        : { name, expected_name_revision: expected.revision }),
     })
   },
 
@@ -106,17 +110,19 @@ export const accountsApi = {
     })
   },
 
-  updateNotes(id: string, notes: string): Promise<Account> {
+  updateNotes(id: string, notes: string, expected: TextCondition): Promise<Account> {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}/notes`, {
-      method: 'PUT',
-      body: JSON.stringify({ notes }),
+      method: 'PATCH',
+      body: JSON.stringify(typeof expected === 'string'
+        ? { notes, expected_notes: expected }
+        : { notes, expected_notes_revision: expected.revision }),
     })
   },
 
-  updateProxy(id: string, proxyUrl: string | null): Promise<Account> {
+  updateProxy(id: string, proxyUrl: string | null, expected: string): Promise<Account> {
     return request<Account>(`/api/accounts/${encodeURIComponent(id)}/proxy`, {
-      method: 'PUT',
-      body: JSON.stringify({ proxy_url: proxyUrl }),
+      method: 'PATCH',
+      body: JSON.stringify({ proxy_url: proxyUrl, expected_proxy_revision: expected }),
     })
   },
 

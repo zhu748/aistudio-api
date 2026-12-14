@@ -19,7 +19,7 @@ const emit = defineEmits<{
 
 const {
   inputName, inputProxy, inputNotes, proxyError, saving, testing, checks,
-  composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
+  current, waiting, conflict, reviewChange, composing, startComposition, endComposition, resetCheck, testProxy, handleSave,
 } = useAccountEdit(props, () => emit('update:modelValue', false))
 </script>
 
@@ -102,6 +102,44 @@ const {
         placeholder="账号用途、维护说明等"
       />
       </label>
+      <p
+        v-if="!current || waiting"
+        role="alert"
+        class="text-xs text-amber-800"
+      >
+        {{ !current ? '最新列表中没有此账号，无法保存。' : '账号资料已变化，正在等待最新列表。草稿已保留。' }}
+      </p>
+      <div
+        v-else-if="conflict"
+        :key="conflict.field"
+        class="space-y-2 text-xs text-amber-800"
+      >
+        <p role="alert">
+          {{ conflict.label }}已在别处修改。草稿已保留，请核对后再保存。
+        </p>
+        <p
+          v-if="conflict.value !== null"
+          class="max-h-24 overflow-auto whitespace-pre-wrap wrap-anywhere"
+        >
+          最新值：{{ conflict.value }}
+        </p>
+        <div class="flex flex-wrap gap-2">
+          <Button
+            size="xs"
+            :disabled="composing"
+            @click="reviewChange(false)"
+          >
+            按最新值继续编辑
+          </Button>
+          <Button
+            size="xs"
+            :disabled="composing"
+            @click="reviewChange(true)"
+          >
+            使用最新值
+          </Button>
+        </div>
+      </div>
     </div>
 
     <template #footer>
@@ -115,7 +153,7 @@ const {
       <Button
         variant="primary"
         size="sm"
-        :disabled="!inputName.trim() || composing"
+        :disabled="!inputName.trim() || composing || !current || waiting || !!conflict"
         :loading="saving"
         @click="handleSave"
       >

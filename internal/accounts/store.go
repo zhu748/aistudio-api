@@ -644,21 +644,37 @@ func (s *Store) Update(meta Meta) error {
 
 // Edit updates fields against the latest account metadata.
 func (s *Store) Edit(id string, edit func(*Meta)) (Meta, error) {
+	meta, _, err := s.EditIfChanged(id, func(m *Meta) (bool, error) {
+		edit(m)
+		return true, nil
+	})
+	return meta, err
+}
+
+// EditIfChanged evaluates the condition and saves the edit under the same lock.
+// Returning false or an error discards the candidate without touching disk.
+func (s *Store) EditIfChanged(id string, edit func(*Meta) (bool, error)) (Meta, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old, ok := s.accounts[id]
-	if !ok {
-		return Meta{}, ErrAccountNotFound
+	old := s.accounts[id]
+	if old == nil {
+		return Meta{}, false, ErrAccountNotFound
 	}
 	meta := cloneMeta(old)
-	edit(&meta)
+	changed, err := edit(&meta)
+	if err != nil {
+		return Meta{}, false, err
+	}
+	if !changed {
+		return cloneMeta(old), false, nil
+	}
 	meta.ID = id
 	meta.Source = old.Source
 	stored := cloneMeta(&meta)
 	if err := s.saveMetaLocked(stored, old); err != nil {
-		return Meta{}, err
+		return Meta{}, false, err
 	}
-	return cloneMeta(&stored), nil
+	return cloneMeta(&stored), true, nil
 }
 
 func (s *Store) saveMetaLocked(meta Meta, old *Meta) error {
@@ -1173,24 +1189,17 @@ func SessionAnchor(cookies map[string]string) string {
 // SetGroup compares the original group and changes it under the same lock.
 // A nil expected group preserves the unconditional update used by older clients.
 func (s *Store) SetGroup(id, group string, expected *string) (Meta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	old := s.accounts[id]
-	if old == nil {
-		return Meta{}, ErrAccountNotFound
-	}
-	if expected != nil && old.Group != *expected {
-		return Meta{}, ErrGroupChanged
-	}
-	if old.Group == group {
-		return cloneMeta(old), nil
-	}
-	next := *old
-	next.Group = group
-	if err := s.saveMetaLocked(next, old); err != nil {
-		return Meta{}, err
-	}
-	return cloneMeta(&next), nil
+	meta, _, err := s.EditIfChanged(id, func(m *Meta) (bool, error) {
+		if expected != nil && m.Group != *expected {
+			return false, ErrGroupChanged
+		}
+		if m.Group == group {
+			return false, nil
+		}
+		m.Group = group
+		return true, nil
+	})
+	return meta, err
 }
 
 // Groups returns the distinct account groups.

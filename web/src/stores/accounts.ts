@@ -14,10 +14,12 @@ import type {
 import { useToastStore } from './toast.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { applyAccountHealth, summarizeAccountPool, type AccountPoolSummary } from '@/utils/accountHealth.ts'
-import { getTokenGeneration } from '@/api/client.ts'
+import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
-type EditField = 'name' | 'notes' | 'proxy_url'
+export const editOrder = ['proxy_url', 'notes', 'name'] as const
+type EditField = typeof editOrder[number]
+export type EditBase = Pick<Account, 'id' | EditField | 'proxy_revision' | 'name_revision' | 'notes_revision'>
 export type AccountEdits = Partial<Pick<Account, EditField>>
 
 export const batchLabels = { enable: '启用', disable: '停用', probe: '探测邮箱与等级' }
@@ -186,7 +188,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   // fetchAll 错误去重：同一错误文本只弹一次 toast，恢复后重新武装
   let lastFetchError = ''
 
-  // PUT 没有可排序的版本：回执仅参与本账号、本字段的跳写判断，不覆盖列表或编辑框。
+  // 单字段回执没有可排序的版本：回执仅参与本账号、本字段的跳写判断，不覆盖列表或编辑框。
   const receipts = new Map<string, { value: string; version: number }>()
   let receiptVersion = 0
 
@@ -422,19 +424,32 @@ export const useAccountsStore = defineStore('accounts', () => {
     return editing.has(id)
   }
 
-  function editMatches(id: string, field: EditField, value: string) {
-    const listed = accounts.value.find((account) => account.id === id)
+  function hasDifferentReceipt(id: string, field: EditField, value: string) {
     const receipt = receipts.get(`${id}:${field}`)
-    return listed && (listed[field] ?? '') === value && (!receipt || receipt.value === value)
+    return !!receipt && receipt.value !== value
   }
 
-  function writeEdit(id: string, field: EditField, value: string | null) {
-    if (field === 'proxy_url') return accountsApi.updateProxy(id, value)
+  function writeEdit(base: EditBase, field: EditField, value: string | null) {
+    if (field === 'proxy_url') {
+      if (base.proxy_url?.trim() && !base.proxy_revision) throw new Error('无法核对代理版本，请更新服务后重试。')
+      return accountsApi.updateProxy(base.id, value, base.proxy_revision ?? '')
+    }
     if (value === null) throw new Error('账号名称和备注须为文本')
-    return field === 'notes' ? accountsApi.updateNotes(id, value) : accountsApi.update(id, value)
+    const revision = field === 'notes' ? base.notes_revision : base.name_revision
+    const condition = revision ? { revision } : base[field] ?? ''
+    return field === 'notes'
+      ? accountsApi.updateNotes(base.id, value, condition)
+      : accountsApi.update(base.id, value, condition)
   }
 
-  async function saveAccountEdits(id: string, edits: AccountEdits, settled?: (field: EditField) => void) {
+  async function saveAccountEdits(
+    original: EditBase,
+    edits: AccountEdits,
+    settled?: (field: EditField, result: EditBase) => void,
+    conflicted?: () => void,
+  ) {
+    const base = { ...original }
+    const { id } = base
     if (editing.has(id)) return false
     const session = getTokenGeneration()
     const submitted = { ...edits }
@@ -444,19 +459,28 @@ export const useAccountsStore = defineStore('accounts', () => {
     try {
       // 按字段顺序写，遇错停止；已确认的字段不随重试重发。整次保存结束后只刷新一次。
       const saved = await withAction(async () => {
-        for (const field of ['proxy_url', 'notes', 'name'] as const) {
+        for (const field of editOrder) {
           const value = submitted[field]
           if (value === undefined) continue
           if (session !== getTokenGeneration()) return false
-          if (!editMatches(id, field, value ?? '')) {
+          const listed = accounts.value.find(account => account.id === id)
+          if (listed && (listed[field] ?? '') === (value ?? '') && !hasDifferentReceipt(id, field, value ?? '')) {
+            settled?.(field, listed)
+          } else {
             attempted = true
-            const updated = await writeEdit(id, field, value)
+            const updated = await writeEdit(base, field, value).catch((err: unknown) => {
+              if (session === getTokenGeneration() && err instanceof ApiError) {
+                if (err.code === 'account_edit_conflict') conflicted?.()
+                if (err.status === 404 || err.status === 405) throw new Error('账号不存在或服务不支持条件保存，请刷新列表或更新服务。')
+              }
+              throw err
+            })
             if (session !== getTokenGeneration()) return false
             rememberReceipt(id, field, value, updated)
             if (field === 'proxy_url') toast.success(value ? '账号代理已更新' : '已恢复使用全局代理')
             if (field === 'name') toast.success('账号名称已更新')
+            settled?.(field, updated)
           }
-          settled?.(field)
         }
         return true
       }, {
@@ -550,6 +574,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     deleteAccount,
     deleteCookieGroup,
     isSavingAccount,
+    hasDifferentReceipt,
     saveAccountEdits,
     importCookies,
     probeAndImport,

@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import { effectScope, reactive } from 'vue'
 import { accountsApi } from '../src/api/accounts.ts'
-import { getToken, setToken } from '../src/api/client.ts'
+import { ApiError, getToken, setToken } from '../src/api/client.ts'
 import { operationsApi, type ProxyCheck } from '../src/api/operations.ts'
 import { systemApi } from '../src/api/system.ts'
 import { useAccountEdit } from '../src/components/modals/useAccountEdit.ts'
@@ -27,9 +27,11 @@ function setup() {
   const db = { A: row('A'), B: row('B') }
   const snapshots = () => Object.values(db).map(a => ({ ...a }))
   store.accounts = snapshots()
-  const update = (id: string, patch: Partial<Account>) => ({
-    ...Object.assign(db[id as keyof typeof db], patch),
-  })
+  let revision = 0
+  const update = (id: string, patch: Partial<Account>) => {
+    if ('proxy_url' in patch) patch.proxy_revision = patch.proxy_url ? `rev${++revision}` : undefined
+    return { ...Object.assign(db[id as keyof typeof db], patch) }
+  }
   const lists = spyOn(accountsApi, 'list').mockImplementation(async () => snapshots())
   spyOn(accountsApi, 'getActive').mockImplementation(async () => ({ ...db.A }))
   const rotation = spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
@@ -71,14 +73,14 @@ test('save only the clicked account and submitted fields across awaits; another 
   d.inputName.value = 'B new name'
   await d.handleSave()
   expect(writes.notes).not.toHaveBeenCalled()
-  expect(writes.name.mock.calls).toEqual([['B', 'B new name']])
+  expect(writes.name.mock.calls).toEqual([['B', 'B new name', 'B name']])
   d.reopen({ ...db.B })
   d.inputNotes.value = 'B unsaved notes'
   receipt.resolve({ ...db.A })
   await saving
-  expect(writes.name.mock.calls).toEqual([['B', 'B new name'], ['A', 'A submitted name']])
-  expect(writes.notes.mock.calls).toEqual([['A', 'A submitted notes']])
-  expect(writes.proxy.mock.calls).toEqual([['A', 'http://example.test:3128']])
+  expect(writes.name.mock.calls).toEqual([['B', 'B new name', 'B name'], ['A', 'A submitted name', 'A name']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'A submitted notes', 'A notes']])
+  expect(writes.proxy.mock.calls).toEqual([['A', 'http://example.test:3128', '']])
   expect([d.close.mock.calls.length, d.props.modelValue, d.inputNotes.value]).toEqual([1, true, 'B unsaved notes'])
 })
 
@@ -100,14 +102,16 @@ test('same-id lock spans remounts in one Pinia, releases on failure, and never q
   expect(other.saving.value).toBe(false)
   other.inputName.value = 'another instance'
   await other.handleSave()
-  blocked.reject(new Error('PUT failed'))
+  blocked.reject(new Error('PATCH failed'))
   await save
   expect(first.close).not.toHaveBeenCalled()
   expect(next.saving.value).toBe(false)
   expect(next.props.modelValue).toBe(true)
-  expect(writes.name.mock.calls).toEqual([['A', 'first'], ['A', 'another instance']])
+  expect(writes.name.mock.calls).toEqual([['A', 'first', 'A name'], ['A', 'another instance', 'A name']])
+  expect(next.conflict.value?.field).toBe('name')
+  next.reviewChange(false)
   await next.handleSave()
-  expect(writes.name.mock.calls.at(-1)).toEqual(['A', 'second'])
+  expect(writes.name.mock.calls.at(-1)).toEqual(['A', 'second', 'another instance'])
 })
 
 for (const field of ['name', 'notes'] as const) {
@@ -137,7 +141,7 @@ for (const field of ['name', 'notes'] as const) {
     d[input].value = original[field]!
     await d.handleSave()
     expect(db.A[field]).toBe(original[field]!)
-    expect(writes[field].mock.calls).toEqual([['A', 'R'], ['A', original[field]!]])
+    expect(writes[field].mock.calls).toEqual([['A', 'R', original[field]], ['A', original[field]!, original[field]]])
     d.reopen()
     d[input].value = original[field]!
     await d.handleSave() // Now both the list and latest same-field receipt agree.
@@ -165,7 +169,7 @@ for (const field of ['name', 'notes'] as const) {
     expect([store.accountRows[0]![field], d[input].value]).toEqual(['E', 'E'])
     d[input].value = 'R'
     await d.handleSave()
-    expect(writes[field].mock.calls).toEqual([['A', 'R'], ['A', 'R']])
+    expect(writes[field].mock.calls).toEqual([['A', 'R', 'A ' + field], ['A', 'R', 'E']])
     expect(writes[sibling]).not.toHaveBeenCalled()
     expect(db.A[field]).toBe('R')
   })
@@ -175,7 +179,7 @@ test('retire hints only on an accepted accounts list begun after ACK, not on rot
   const { pinia, store, db, lists, rotation, writes } = setup()
   const saved = { ...db.A }
   lists.mockRejectedValue(new Error('GET list failed'))
-  await store.saveAccountEdits('A', { name: 'R' })
+  await store.saveAccountEdits(store.accounts[0]!, { name: 'R' })
   const older = gate<Account[]>()
   lists.mockReturnValueOnce(older.promise)
   const superseded = store.fetchAll()
@@ -183,14 +187,14 @@ test('retire hints only on an accepted accounts list begun after ACK, not on rot
   older.resolve([saved])
   await superseded
   await useSystemStore(pinia).fetchRotation()
-  expect(await store.saveAccountEdits('A', { name: saved.name })).toBe(true)
-  expect(writes.name.mock.calls).toEqual([['A', 'R'], ['A', saved.name]])
-  await store.saveAccountEdits('A', { name: 'another R' })
+  expect(await store.saveAccountEdits(store.accounts[0]!, { name: saved.name })).toBe(true)
+  expect(writes.name.mock.calls).toEqual([['A', 'R', saved.name], ['A', saved.name, saved.name]])
+  await store.saveAccountEdits(store.accounts[0]!, { name: 'another R' })
   db.A.name = saved.name // External write (ABA), not reflected by the receipt.
   lists.mockResolvedValueOnce([{ ...db.A }])
   rotation.mockRejectedValueOnce(new Error('rotation failed'))
   expect(await store.fetchAll()).toBe(false) // The accounts GET itself still succeeded.
-  await store.saveAccountEdits('A', { name: saved.name })
+  await store.saveAccountEdits(store.accounts[0]!, { name: saved.name })
   expect(writes.name).toHaveBeenCalledTimes(3)
 })
 
@@ -211,7 +215,7 @@ test('stale rotation/display and an unchanged open form do not rewrite fields on
   d.props.account = store.accountRows[0]! // render with the same id must not reset an open draft
   d.inputProxy.value = 'http://example.test:3128'
   await d.handleSave()
-  expect(writes.proxy.mock.calls).toEqual([['A', 'http://example.test:3128']])
+  expect(writes.proxy.mock.calls).toEqual([['A', 'http://example.test:3128', '']])
   expect(writes.name).not.toHaveBeenCalled()
   expect(writes.notes).not.toHaveBeenCalled()
   expect(store.accountRows[0]!.proxy_url).toBe('http://example.test:3128')
@@ -228,13 +232,13 @@ test('stale rotation/display and an unchanged open form do not rewrite fields on
   d.inputName.value = db.A.name
   d.inputNotes.value = '' // Empty notes means clear, not missing.
   await d.handleSave()
-  expect(writes.proxy.mock.calls.at(-1)).toEqual(['A', null])
+  expect(writes.proxy.mock.calls.at(-1)).toEqual(['A', null, 'rev1'])
   expect(writes.name).not.toHaveBeenCalled()
-  expect(writes.notes.mock.calls).toEqual([['A', '']])
+  expect(writes.notes.mock.calls).toEqual([['A', '', 'new notes']])
   expect(store.accountRows[0]!.proxy_url).toBeNull()
 })
 
-test('a same-open edit during save stays editable; failed/partial saves remain retryable without unrelated PUTs', async () => {
+test('a same-open edit during save stays editable; failed/partial saves remain retryable without unrelated writes', async () => {
   const { pinia, db, update, writes } = setup()
   const d = editor(pinia, { ...db.A })
   const wait = gate<Account>()
@@ -252,8 +256,8 @@ test('a same-open edit during save stays editable; failed/partial saves remain r
   await d.handleSave()
   expect(d.close).not.toHaveBeenCalled()
   await d.handleSave()
-  expect(writes.name.mock.calls).toEqual([['A', 'frozen'], ['A', 'later'], ['A', 'later']])
-  expect(writes.notes.mock.calls).toEqual([['A', 'initial submit']])
+  expect(writes.name.mock.calls).toEqual([['A', 'frozen', 'A name'], ['A', 'later', 'frozen'], ['A', 'later', 'frozen']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'initial submit', 'A notes']])
   expect(d.close).toHaveBeenCalledTimes(1)
 })
 
@@ -290,17 +294,17 @@ test('late proxy tests cannot overwrite another editor’s result, spinner or to
 test('a different account or mismatched response identity is not evidence for the edited field', async () => {
   const { pinia, store, db, lists, writes } = setup()
   lists.mockRejectedValue(new Error('no confirmation'))
-  await store.saveAccountEdits('A', { name: 'R' })
+  await store.saveAccountEdits(store.accounts[0]!, { name: 'R' })
   const b = editor(pinia, { ...db.B })
   b.inputName.value = db.B.name
   await b.handleSave()
-  expect(writes.name.mock.calls).toEqual([['A', 'R']])
+  expect(writes.name.mock.calls).toEqual([['A', 'R', 'A name']])
   writes.notes.mockResolvedValueOnce({ ...db.B, notes: 'mismatched receipt' })
-  await store.saveAccountEdits('A', { notes: 'not confirmed' })
+  await store.saveAccountEdits(store.accounts[0]!, { notes: 'not confirmed' })
   const a = editor(pinia, { ...db.A })
   a.inputNotes.value = db.A.notes!
   await a.handleSave()
-  expect(writes.notes.mock.calls).toEqual([['A', 'not confirmed']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'not confirmed', 'A notes']])
 })
 
 test('after partial success or an in-flight edit, retry must not replay previously settled fields over newer external values', async () => {
@@ -322,9 +326,9 @@ test('after partial success or an in-flight edit, retry must not replay previous
   db.A.proxy_url = 'http://second.example.test:3128'
   await store.fetchAll()
   await d.handleSave()
-  expect(writes.name.mock.calls).toEqual([['A', 'R']])
-  expect(writes.proxy.mock.calls).toEqual([['A', 'http://example.test:3128']])
-  expect(writes.notes.mock.calls).toEqual([['A', 'later note'], ['A', 'later note']])
+  expect(writes.name.mock.calls).toEqual([['A', 'R', 'A name']])
+  expect(writes.proxy.mock.calls).toEqual([['A', 'http://example.test:3128', '']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'later note', 'A notes'], ['A', 'later note', 'A notes']])
   expect([db.A.name, db.A.proxy_url]).toEqual(['independent E', 'http://second.example.test:3128'])
 })
 
@@ -342,8 +346,10 @@ test('editing the same field again during a save preserves the new intent', asyn
   expect(d.props.modelValue).toBe(true)
   db.A.name = 'independent E'
   await store.fetchAll()
+  expect(d.conflict.value?.field).toBe('name')
+  d.reviewChange(false)
   await d.handleSave()
-  expect(writes.name.mock.calls).toEqual([['A', 'R'], ['A', 'R']])
+  expect(writes.name.mock.calls).toEqual([['A', 'R', 'A name'], ['A', 'R', 'independent E']])
   expect(db.A.name).toBe('R')
 })
 
@@ -362,15 +368,18 @@ for (const withSibling of [false, true]) {
     d.inputProxy.value = P
     if (withSibling) d.inputNotes.value = 'later note'
     db.A.proxy_url = E
+    db.A.proxy_revision = 'external'
     await store.fetchAll()
     wait.resolve(oldReceipt)
     await first
     expect(d.props.modelValue).toBe(true)
     expect(db.A.proxy_url).toBe(E)
+    expect(d.conflict.value?.field).toBe('proxy_url')
+    d.reviewChange(false)
     await d.handleSave()
-    expect(writes.proxy.mock.calls).toEqual([['A', P], ['A', P]])
+    expect(writes.proxy.mock.calls).toEqual([['A', P, ''], ['A', P, 'external']])
     expect(db.A.proxy_url).toBe(P)
-    expect(writes.notes.mock.calls).toEqual(withSibling ? [['A', 'later note']] : [])
+    expect(writes.notes.mock.calls).toEqual(withSibling ? [['A', 'later note', 'A notes']] : [])
   })
 }
 
@@ -378,6 +387,7 @@ test('restoring the trimmed opening mask leaves the proxy untouched and only sub
   const { pinia, store, db, writes } = setup()
   const mask = 'https://***@masked.invalid:8443'
   db.A.proxy_url = '  ' + mask + '  '
+  db.A.proxy_revision = 'original'
   await store.fetchAll()
   const d = editor(pinia, { ...db.A })
   d.inputProxy.value = 'http://discarded.invalid:8123'
@@ -385,7 +395,7 @@ test('restoring the trimmed opening mask leaves the proxy untouched and only sub
   d.inputNotes.value = 'keep this note'
   await d.handleSave()
   expect(writes.proxy.mock.calls).toEqual([])
-  expect(writes.notes.mock.calls).toEqual([['A', 'keep this note']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'keep this note', 'A notes']])
   expect(db.A.proxy_url).toBe('  ' + mask + '  ')
   expect(d.close).toHaveBeenCalledTimes(1)
 })
@@ -403,6 +413,7 @@ test.each([
 ])('reject a retained or pasted mask before any field writes or test (%j)', async (before, masked) => {
   const { pinia, store, db, writes } = setup()
   db.A.proxy_url = before
+  db.A.proxy_revision = before ? 'original' : undefined
   await store.fetchAll()
   const d = editor(pinia, { ...db.A })
   const check = spyOn(operationsApi, 'testProxy').mockResolvedValue({ proxy: '', checks: [] })
@@ -423,7 +434,7 @@ test.each([
   expect(check.mock.calls).toEqual([[{ proxy_url: complete }]])
   await d.handleSave()
   expect([writes.proxy.mock.calls, writes.notes.mock.calls, writes.name.mock.calls]).toEqual([
-    [['A', complete]], [['A', 'not lost']], [['A', 'also a draft']],
+    [['A', complete, before ? 'original' : '']], [['A', 'not lost', 'A notes']], [['A', 'also a draft', 'A name']],
   ])
 })
 
@@ -431,6 +442,7 @@ test('an unchanged mask is not sent by diagnostics but does not stop a notes-onl
   const { pinia, store, db, writes } = setup()
   const original = 'https://***@masked.invalid:8443'
   db.A.proxy_url = original
+  db.A.proxy_revision = 'original'
   await store.fetchAll()
   const d = editor(pinia, { ...db.A })
   const check = spyOn(operationsApi, 'testProxy').mockResolvedValue({ proxy: '', checks: [] })
@@ -440,13 +452,13 @@ test('an unchanged mask is not sent by diagnostics but does not stop a notes-onl
   d.inputNotes.value = 'notes only'
   await d.handleSave()
   expect(writes.proxy.mock.calls).toEqual([])
-  expect(writes.notes.mock.calls).toEqual([['A', 'notes only']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'notes only', 'A notes']])
   d.reopen()
   d.inputProxy.value = ''
   await d.testProxy()
   expect(check.mock.calls).toEqual([[{}]])
   await d.handleSave()
-  expect(writes.proxy.mock.calls).toEqual([['A', null]])
+  expect(writes.proxy.mock.calls).toEqual([['A', null, 'original']])
 })
 
 test('an opening mask is not a restorable value after a replacement settles in the same editor', async () => {
@@ -454,6 +466,7 @@ test('an opening mask is not a restorable value after a replacement settles in t
   const opening = 'http://***@previous.invalid:8080'
   const replacement = 'http://complete.invalid:8081'
   db.A.proxy_url = opening
+  db.A.proxy_revision = 'original'
   await store.fetchAll()
   const d = editor(pinia, { ...db.A })
   const receipt = gate<Account>()
@@ -468,12 +481,12 @@ test('an opening mask is not a restorable value after a replacement settles in t
   await d.handleSave()
   expect(d.proxyError.value).toContain('代理凭据已隐藏')
   expect([writes.proxy.mock.calls, writes.notes.mock.calls, db.A.proxy_url]).toEqual([
-    [['A', replacement]], [], replacement,
+    [['A', replacement, 'original']], [], replacement,
   ])
   d.inputProxy.value = ''
   await d.handleSave()
-  expect(writes.proxy.mock.calls).toEqual([['A', replacement], ['A', null]])
-  expect(writes.notes.mock.calls).toEqual([['A', 'later note']])
+  expect(writes.proxy.mock.calls).toEqual([['A', replacement, 'original'], ['A', null, 'rev1']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'later note', 'A notes']])
 })
 
 test('a failed replacement does not retire the opening mask; after restore a note can be saved', async () => {
@@ -481,6 +494,7 @@ test('a failed replacement does not retire the opening mask; after restore a not
   const opening = 'http://***@previous.invalid:8080'
   const attempt = 'http://replacement.invalid:8081'
   db.A.proxy_url = opening
+  db.A.proxy_revision = 'original'
   await store.fetchAll()
   const d = editor(pinia, { ...db.A })
   writes.proxy.mockRejectedValueOnce(new Error('fixture failure'))
@@ -490,16 +504,18 @@ test('a failed replacement does not retire the opening mask; after restore a not
   d.inputProxy.value = opening
   d.inputNotes.value = 'note after failure'
   await d.handleSave()
-  expect(writes.proxy.mock.calls).toEqual([['A', attempt]])
-  expect(writes.notes.mock.calls).toEqual([['A', 'note after failure']])
+  expect(writes.proxy.mock.calls).toEqual([['A', attempt, 'original']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'note after failure', 'A notes']])
   expect(db.A.proxy_url).toBe(opening)
 })
 
 test('switching owners discards the mask error; preserve real partial asterisks and non-credential stars', async () => {
   const { pinia, store, db, writes } = setup()
   db.A.proxy_url = 'https://***@masked.invalid:8080'
+  db.A.proxy_revision = 'original'
   // An unmasked response with a literal password and a bridge fragment with stars.
   db.B.proxy_url = 'http://known:***@raw.invalid:8080'
+  db.B.proxy_revision = 'original'
   await store.fetchAll()
   const d = editor(pinia, { ...db.A })
   d.inputProxy.value = 'https://***@masked.invalid:8081'
@@ -513,15 +529,15 @@ test('switching owners discards the mask error; preserve real partial asterisks 
   const literalFragment = 'turn://relay.invalid:3478#password=***'
   d.inputProxy.value = literalFragment
   await d.handleSave()
-  expect(writes.proxy.mock.calls).toEqual([['B', 'http://known:***@raw.invalid:8081'], ['B', literalFragment]])
+  expect(writes.proxy.mock.calls).toEqual([['B', 'http://known:***@raw.invalid:8081', 'original'], ['B', literalFragment, 'rev1']])
 })
 
-test.each(['PUT', 'list'])('a composition started during %s keeps the editor and protects the uncommitted input', async stage => {
+test.each(['PATCH', 'list'])('a composition started during %s keeps the editor and protects the uncommitted input', async stage => {
   const { pinia, db, writes, lists, update } = setup()
   const d = editor(pinia, { ...db.A })
   const pending = gate<void>(), started = gate<void>()
   const hold = async () => { started.resolve(); await pending.promise }
-  if (stage === 'PUT') writes.notes.mockImplementationOnce(async (id, notes) => {
+  if (stage === 'PATCH') writes.notes.mockImplementationOnce(async (id, notes) => {
     await hold()
     return update(id, { notes })
   })
@@ -535,12 +551,12 @@ test.each(['PUT', 'list'])('a composition started during %s keeps the editor and
   expect(d.props.modelValue).toBe(true)
   await d.handleSave()
   expect(d.close).not.toHaveBeenCalled()
-  expect(writes.notes.mock.calls).toEqual([['A', 'first']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'first', 'A notes']])
   d.inputNotes.value = 'first 最新'
   d.endComposition()
   expect(writes.notes).toHaveBeenCalledTimes(1)
   await d.handleSave()
-  expect(writes.notes.mock.calls).toEqual([['A', 'first'], ['A', 'first 最新']])
+  expect(writes.notes.mock.calls).toEqual([['A', 'first', 'A notes'], ['A', 'first 最新', 'first']])
   expect(d.close).toHaveBeenCalledTimes(1)
 })
 
@@ -573,7 +589,7 @@ test('closing while composing does not lock the next editor or send an unfinishe
   d.reopen({ ...db.B })
   d.inputNotes.value = 'B edit'
   await d.handleSave()
-  expect(writes.notes.mock.calls).toEqual([['B', 'B edit']])
+  expect(writes.notes.mock.calls).toEqual([['B', 'B edit', 'B notes']])
   expect(d.close).toHaveBeenCalledTimes(1)
 })
 
@@ -582,10 +598,10 @@ test('three edits share one trailing refresh, no-ops need none and success messa
   const proxy = 'http://example.invalid:3128'
   const edits = { name: 'name', notes: 'notes', proxy_url: proxy }
   const settled: string[] = []
-  expect(await store.saveAccountEdits('A', edits, field => settled.push(field))).toBe(true)
+  expect(await store.saveAccountEdits(store.accounts[0]!, edits, field => settled.push(field))).toBe(true)
   expect(settled).toEqual(['proxy_url', 'notes', 'name'])
   expect(store.accounts[0]).toEqual({ ...db.A, ...edits })
-  expect(await store.saveAccountEdits('A', edits)).toBe(true)
+  expect(await store.saveAccountEdits(store.accounts[0]!, edits)).toBe(true)
   expect([lists.mock.calls.length, rotation.mock.calls.length]).toEqual([1, 1])
   expect(useToastStore(pinia).toasts.some(t => t.message.includes(proxy))).toBe(false)
 })
@@ -626,7 +642,7 @@ test.each(['identity', 'value'])('an unexpected %s in a write receipt cannot dis
   expect(lists).toHaveBeenCalledTimes(1)
   await d.handleSave()
   expect(writes.notes).toHaveBeenCalledTimes(2)
-  expect(writes.name.mock.calls).toEqual([['A', 'later']])
+  expect(writes.name.mock.calls).toEqual([['A', 'later', 'A name']])
   expect(d.close).toHaveBeenCalledTimes(1)
 })
 
@@ -634,15 +650,16 @@ test('a masked proxy receipt is valid, but a different plain address or an uncon
   const { db, store, writes } = setup()
   const proxy = 'http://example.invalid:8123'
   writes.proxy.mockResolvedValueOnce({ ...db.A, proxy_url: 'http://elsewhere.invalid:8123' })
-  expect(await store.saveAccountEdits('A', { proxy_url: proxy })).toBe(false)
-  const masked = { ...db.A, proxy_url: 'http://***@example.invalid:8123' }
+  expect(await store.saveAccountEdits(store.accounts[0]!, { proxy_url: proxy })).toBe(false)
+  const masked = { proxy_revision: 'original', ...db.A, proxy_url: 'http://***@example.invalid:8123' }
   writes.proxy.mockResolvedValueOnce(masked)
-  expect(await store.saveAccountEdits('A', { proxy_url: 'http://user:fixture@example.invalid:8123' })).toBe(true)
+  expect(await store.saveAccountEdits(store.accounts[0]!, { proxy_url: 'http://user:fixture@example.invalid:8123' })).toBe(true)
   db.A.proxy_url = masked.proxy_url
+  db.A.proxy_revision = 'original'
   await store.fetchAll()
   writes.proxy.mockResolvedValueOnce(masked)
-  expect(await store.saveAccountEdits('A', { proxy_url: null })).toBe(false)
-  expect(await store.saveAccountEdits('A', { proxy_url: null })).toBe(true)
+  expect(await store.saveAccountEdits(store.accounts[0]!, { proxy_url: null })).toBe(false)
+  expect(await store.saveAccountEdits(store.accounts[0]!, { proxy_url: null })).toBe(true)
 })
 
 test('a lost receipt triggers a read; retry after a confirmed write does not replay it', async () => {
@@ -670,7 +687,7 @@ test('a login change during the first write stops the remaining writes, toasts a
   const pending = gate<Account>()
   writes.proxy.mockReturnValueOnce(pending.promise)
   const edits = { proxy_url: 'http://example.invalid:8123', notes: 'later' }
-  const first = store.saveAccountEdits('A', edits)
+  const first = store.saveAccountEdits(store.accounts[0]!, edits)
   setToken(token)
   store.syncReadSession()
   pending.resolve({ ...db.A, ...edits })
@@ -679,4 +696,247 @@ test('a login change during the first write stops the remaining writes, toasts a
   expect(lists).not.toHaveBeenCalled()
   expect(useToastStore(pinia).toasts).toEqual([])
   expect(store.isSavingAccount('A')).toBe(false)
+})
+
+test.each(['name', 'notes'] as const)('%s conflict preserves the draft until an explicit review; the review itself does not write', async field => {
+  const { pinia, db, store, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  const input = field === 'name' ? d.inputName : d.inputNotes
+  input.value = 'mine'
+  db.A[field] = 'new value'
+  writes[field].mockRejectedValueOnce(new ApiError(409, 'changed', 'account_edit_conflict'))
+  await d.handleSave()
+  expect([d.props.modelValue, input.value, d.conflict.value?.field]).toEqual([true, 'mine', field])
+  expect(writes[field].mock.calls).toEqual([['A', 'mine', 'A ' + field]])
+  await d.handleSave()
+  d.reviewChange(false)
+  expect(input.value).toBe('mine')
+  expect(writes[field]).toHaveBeenCalledTimes(1)
+  db.A[field] = 'changed again'
+  await store.fetchAll()
+  expect(d.conflict.value?.field).toBe(field)
+  d.reviewChange(false)
+  await d.handleSave()
+  expect(writes[field].mock.calls.at(-1)).toEqual(['A', 'mine', 'changed again'])
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test('accepting a new remote note keeps the name draft and conditions it on the opening name', async () => {
+  const { pinia, db, store, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  d.inputNotes.value = 'draft'
+  d.inputName.value = 'renamed'
+  db.A.notes = ''
+  await store.fetchAll()
+  await d.handleSave()
+  expect(writes.notes).not.toHaveBeenCalled()
+  expect(writes.name).not.toHaveBeenCalled()
+  expect(d.conflict.value?.field).toBe('notes')
+  d.reviewChange(true)
+  expect(d.inputNotes.value).toBe('')
+  expect(d.inputName.value).toBe('renamed')
+  await d.handleSave()
+  expect(writes.name.mock.calls).toEqual([['A', 'renamed', 'A name']])
+  expect(writes.notes).not.toHaveBeenCalled()
+})
+
+test('a failed conflict refresh cannot advance the condition or retry an earlier field', async () => {
+  const { pinia, db, store, lists, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  d.inputProxy.value = 'http://fixture.invalid:8080'
+  d.inputNotes.value = 'draft'
+  d.inputName.value = 'later'
+  db.A.notes = 'elsewhere'
+  const changed = new ApiError(409, 'changed', 'account_edit_conflict')
+  writes.notes.mockRejectedValueOnce(changed)
+  lists.mockRejectedValueOnce(new Error('offline'))
+  await d.handleSave()
+  expect(d.props.modelValue).toBe(true)
+  await d.handleSave()
+  expect(writes.notes.mock.calls).toEqual([['A', 'draft', 'A notes']])
+  expect(d.waiting.value).toBe(true)
+  await store.fetchAll()
+  expect(d.waiting.value).toBe(false)
+  expect(writes.proxy).toHaveBeenCalledTimes(1)
+  expect(writes.name).not.toHaveBeenCalled()
+  expect(d.conflict.value?.field).toBe('notes')
+  d.reviewChange(false)
+  await d.handleSave()
+  expect(writes.proxy).toHaveBeenCalledTimes(1)
+  expect(writes.notes.mock.calls.at(-1)).toEqual(['A', 'draft', 'elsewhere'])
+  expect(writes.name.mock.calls).toEqual([['A', 'later', 'A name']])
+})
+
+test('a replacement hidden behind an identical proxy mask requires review without exposing it or the revision', async () => {
+  const { pinia, db, store, writes } = setup()
+  db.A.proxy_url = 'http://***@masked.invalid:8123'
+  db.A.proxy_revision = 'first'
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  d.inputProxy.value = ''
+  db.A.proxy_revision = 'second'
+  await store.fetchAll()
+  await d.handleSave()
+  expect(writes.proxy).not.toHaveBeenCalled()
+  expect(d.conflict.value?.field).toBe('proxy_url')
+  expect(d.inputProxy.value).toBe('')
+  d.reviewChange(false)
+  await d.handleSave()
+  expect(writes.proxy.mock.calls).toEqual([['A', null, 'second']])
+})
+
+test('a missing account and an in-progress composition cannot be reviewed or saved', async () => {
+  const { pinia, db, store, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  d.inputName.value = 'draft'
+  db.A.name = 'elsewhere'
+  await store.fetchAll()
+  d.startComposition({ target: { value: 'draft' } } as CompositionEvent)
+  d.reviewChange(true)
+  d.endComposition()
+  expect(d.inputName.value).toBe('draft')
+  expect(d.conflict.value?.field).toBe('name')
+  store.accounts = []
+  d.reviewChange(false)
+  await d.handleSave()
+  expect(writes.name).not.toHaveBeenCalled()
+  expect(d.props.modelValue).toBe(true)
+  d.reopen({ ...db.B })
+  expect(d.conflict.value).toBeUndefined()
+})
+
+test('clearing a note uses its raw opening line endings; a newly accepted value needs no write', async () => {
+  const { pinia, db, store, writes } = setup()
+  db.A.notes = 'a\r\nb '
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  d.inputNotes.value = ''
+  await d.handleSave()
+  expect(writes.notes.mock.calls).toEqual([['A', '', 'a\r\nb ']])
+  d.reopen()
+  d.inputNotes.value = 'same as remote'
+  db.A.notes = d.inputNotes.value
+  await store.fetchAll()
+  expect(d.conflict.value).toBeUndefined()
+  await d.handleSave()
+  expect(writes.notes).toHaveBeenCalledTimes(1)
+  expect(d.close).toHaveBeenCalledTimes(2)
+})
+
+test('conditional edits use PATCH only, even when an older server rejects the method', async () => {
+  const send = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ detail: 'not found' }, { status: 404 }))
+  await expect(accountsApi.update('A', 'next', ' raw ')).rejects.toBeInstanceOf(ApiError)
+  await expect(accountsApi.updateNotes('A', 'note', '')).rejects.toBeInstanceOf(ApiError)
+  await expect(accountsApi.updateProxy('A', null, 'revision')).rejects.toBeInstanceOf(ApiError)
+  expect(send.mock.calls.map(([path, init]) => [path, init?.method, JSON.parse(String(init?.body))])).toEqual([
+    ['/api/accounts/A', 'PATCH', { name: 'next', expected_name: ' raw ' }],
+    ['/api/accounts/A/notes', 'PATCH', { notes: 'note', expected_notes: '' }],
+    ['/api/accounts/A/proxy', 'PATCH', { proxy_url: null, expected_proxy_revision: 'revision' }],
+  ])
+})
+
+test('restoring an opening value or the textarea display only changes the sibling field', async () => {
+  const { pinia, db, store, writes } = setup()
+  db.A.notes = 'x\r\ny\rz\n'
+  db.A.proxy_url = ' http://old.invalid:1234 '
+  db.A.proxy_revision = 'original'
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  d.inputNotes.value = 'temporary'
+  d.inputNotes.value = 'x\ny\nz\n'
+  d.inputProxy.value = ''
+  d.inputProxy.value = 'http://old.invalid:1234'
+  d.inputName.value = 'renamed'
+  db.A.notes = 'newer'
+  db.A.proxy_url = null
+  db.A.proxy_revision = undefined
+  await store.fetchAll()
+  expect(d.conflict.value).toBeUndefined()
+  await d.handleSave()
+  expect(writes.name.mock.calls).toEqual([['A', 'renamed', 'A name']])
+  expect(writes.notes).not.toHaveBeenCalled()
+  expect(writes.proxy).not.toHaveBeenCalled()
+  expect(db.A.notes).toBe('newer')
+  expect(db.A.proxy_url).toBeNull()
+})
+
+test('a missing proxy revision on a nonempty address is not the no-proxy condition', async () => {
+  const { pinia, db, store, writes } = setup()
+  db.A.proxy_url = 'http://existing.invalid:8181'
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  d.inputProxy.value = ''
+  d.inputNotes.value = 'pending'
+  await d.handleSave()
+  expect([d.props.modelValue, d.inputNotes.value]).toEqual([true, 'pending'])
+  expect(writes.proxy).not.toHaveBeenCalled()
+  expect(writes.notes).not.toHaveBeenCalled()
+})
+
+test('a concurrent change to a later field in a full receipt is not the condition for this submission', async () => {
+  const { pinia, db, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  d.inputName.value = 'renamed'
+  d.inputNotes.value = 'saved'
+  writes.notes.mockImplementationOnce(async (_id, notes) => {
+    db.A.notes = notes
+    db.A.name = 'changed elsewhere'
+    return { ...db.A }
+  })
+  writes.name.mockRejectedValueOnce(new ApiError(409, 'changed', 'account_edit_conflict'))
+  await d.handleSave()
+  expect(writes.name.mock.calls).toEqual([['A', 'renamed', 'A name']])
+  expect(d.conflict.value?.field).toBe('name')
+  expect([db.A.notes, db.A.name, d.inputName.value]).toEqual(['saved', 'changed elsewhere', 'renamed'])
+})
+
+test('a non-edit 409 does not demand a conflict review when the refresh also fails', async () => {
+  const { pinia, db, lists, writes } = setup()
+  const d = editor(pinia, { ...db.A })
+  d.inputNotes.value = 'draft'
+  writes.notes.mockRejectedValueOnce(new ApiError(409, 'not ready'))
+  lists.mockRejectedValueOnce(new Error('offline'))
+  await d.handleSave()
+  expect(d.waiting.value).toBe(false)
+  expect(d.conflict.value).toBeUndefined()
+  expect(d.props.modelValue).toBe(true)
+  await d.handleSave()
+  expect(d.close).toHaveBeenCalledTimes(1)
+})
+
+test.each(['notes', 'name'] as const)('long %s carries the compact condition across a review and later same-field save', async field => {
+  const { pinia, db, store, writes } = setup()
+  const key = field === 'notes' ? 'notes_revision' : 'name_revision'
+  db.A[field] = 'a'.repeat(512 * 1024)
+  db.A[key] = 'first'
+  await store.fetchAll()
+  const d = editor(pinia, { ...db.A })
+  const input = field === 'notes' ? d.inputNotes : d.inputName
+  input.value = 'b'.repeat(512 * 1024)
+  db.A[field] = 'c'.repeat(512 * 1024)
+  db.A[key] = 'second'
+  await store.fetchAll()
+  d.reviewChange(false)
+  const pending = gate<Account>()
+  writes[field].mockReturnValueOnce(pending.promise)
+  const save = d.handleSave()
+  db.A[field] = input.value
+  db.A[key] = 'third'
+  input.value = 'after'
+  pending.resolve({ ...db.A })
+  await save
+  await d.handleSave()
+  expect(writes[field].mock.calls.map(call => typeof call[2] === 'string' ? 'raw' : call[2])).toEqual([
+    { revision: 'second' }, { revision: 'third' },
+  ])
+})
+
+test('compact large-text updates do not send the old text alongside the revision', async () => {
+  const send = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(row('A')))
+  await accountsApi.update('A', 'new name', { revision: 'n' })
+  await accountsApi.updateNotes('A', '', { revision: 'r' })
+  expect(send.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    { name: 'new name', expected_name_revision: 'n' },
+    { notes: '', expected_notes_revision: 'r' },
+  ])
 })

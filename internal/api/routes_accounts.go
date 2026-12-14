@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/config"
 	"aistudioapi/internal/logging"
 )
 
@@ -266,12 +268,32 @@ func accountResponse(m accounts.Meta, revealProxy bool) map[string]any {
 	if m.LastUsed != nil {
 		lastUsed = *m.LastUsed
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id": m.ID, "name": m.Name, "email": email, "created_at": m.CreatedAt,
 		"last_used": lastUsed, "auth_user": m.AuthUser, "cookie_id": cookieID,
 		"tier": m.Tier, "enabled": m.Enabled, "group": m.Group, "notes": m.Notes,
 		"proxy_url": proxy, "verification_required": m.VerificationRequired,
 	}
+	if rev := largeTextRevision(m.Name); rev != "" {
+		out["name_revision"] = rev
+	}
+	if rev := largeTextRevision(m.Notes); rev != "" {
+		out["notes_revision"] = rev
+	}
+	if revision := accountProxyRevision(m); revision != "" {
+		out["proxy_revision"] = revision
+	}
+	return out
+}
+
+// The masked display is not an edit condition: two credentials on the same
+// proxy can display identically. Bind the opaque, process-local tag to both
+// the account and the raw value, without publishing a checksum of credentials.
+func accountProxyRevision(m accounts.Meta) string {
+	if m.ProxyURL == nil || strings.TrimSpace(*m.ProxyURL) == "" {
+		return ""
+	}
+	return config.MaskedRevision("account-proxy:" + m.ID + "\x00" + *m.ProxyURL)
 }
 
 func presetResponse(p accounts.Preset) map[string]any {
@@ -310,6 +332,8 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		return
 	}
 	switch {
+	case r.Method == http.MethodPatch:
+		s.patchAccountProfile(w, r, id, action)
 	case action == "" && r.Method == http.MethodDelete:
 		if err := s.Store.Delete(id); err != nil {
 			s.writeJSON(w, 500, map[string]any{"detail": err.Error()})
@@ -498,16 +522,10 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 			return
 		}
-		var nextProxy *string
-		if body.ProxyURL != nil {
-			proxy := strings.TrimSpace(*body.ProxyURL)
-			if proxy != "" {
-				if !validProxy(proxy) {
-					s.writeJSON(w, 400, map[string]any{"detail": "代理地址无效：需为 http(s):// / socks5:// / turn: / sstp:// 完整地址或 host:port 形式"})
-					return
-				}
-				nextProxy = &proxy
-			}
+		nextProxy, err := normalizedAccountProxy(body.ProxyURL)
+		if err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+			return
 		}
 		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.ProxyURL = nextProxy })
 		if !ok {
@@ -547,6 +565,118 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 	}
 }
 
+var errAccountProfileChanged = errors.New("账号资料已变化，请核对后再保存")
+
+// Avoid sending two large strings in the same 1 MiB management request.
+// These fields are already displayed verbatim. Unlike the masked proxy, the
+// content tag may stay stable across process restarts.
+func largeTextRevision(text string) string {
+	if len(text) <= 4096 {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+}
+
+func (s *Server) patchAccountProfile(w http.ResponseWriter, r *http.Request, id, action string) {
+	var body struct {
+		Name                  *string         `json:"name"`
+		ExpectedName          *string         `json:"expected_name"`
+		NameRevision          *string         `json:"expected_name_revision"`
+		Notes                 *string         `json:"notes"`
+		ExpectedNotes         *string         `json:"expected_notes"`
+		NotesRevision         *string         `json:"expected_notes_revision"`
+		ProxyURL              json.RawMessage `json:"proxy_url"`
+		ExpectedProxyRevision *string         `json:"expected_proxy_revision"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			s.writeJSON(w, 413, map[string]any{"detail": "账号资料请求超过 1 MiB，请缩短内容后再保存"})
+		} else {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		}
+		return
+	}
+	var edit func(*accounts.Meta) (bool, error)
+	switch action {
+	case "", "notes":
+		next, expected, revision := body.Notes, body.ExpectedNotes, body.NotesRevision
+		if action == "" {
+			next, expected, revision = body.Name, body.ExpectedName, body.NameRevision
+		}
+		if next == nil || (expected == nil) == (revision == nil) || (revision != nil && *revision == "") {
+			s.writeJSON(w, 400, map[string]any{"detail": "请提供新值及该字段的原值或版本"})
+			return
+		}
+		if action == "" {
+			*next = strings.TrimSpace(*next)
+			if *next == "" {
+				s.writeJSON(w, 400, map[string]any{"detail": "账号名称不能为空"})
+				return
+			}
+		}
+		edit = func(m *accounts.Meta) (bool, error) {
+			field := &m.Notes
+			if action == "" {
+				field = &m.Name
+			}
+			if expected != nil && *field != *expected || revision != nil && largeTextRevision(*field) != *revision {
+				return false, errAccountProfileChanged
+			}
+			if *field == *next {
+				return false, nil
+			}
+			*field = *next
+			return true, nil
+		}
+	case "proxy":
+		var raw *string
+		if body.ExpectedProxyRevision == nil || json.Unmarshal(body.ProxyURL, &raw) != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "proxy_url and expected_proxy_revision are required"})
+			return
+		}
+		proxy, err := normalizedAccountProxy(raw)
+		if err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+			return
+		}
+		edit = func(m *accounts.Meta) (bool, error) {
+			if accountProxyRevision(*m) != *body.ExpectedProxyRevision {
+				return false, errAccountProfileChanged
+			}
+			if m.ProxyURL == nil && proxy == nil || m.ProxyURL != nil && proxy != nil && *m.ProxyURL == *proxy {
+				return false, nil
+			}
+			m.ProxyURL = proxy
+			return true, nil
+		}
+	default:
+		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+		return
+	}
+	meta, changed, err := s.Store.EditIfChanged(id, edit)
+	if !s.accountEditOK(w, err) {
+		return
+	}
+	if changed && action == "proxy" && id == s.Store.ActiveID() {
+		s.syncActiveSession()
+	}
+	s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
+}
+
+func normalizedAccountProxy(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	proxy := strings.TrimSpace(*raw)
+	if proxy == "" {
+		return nil, nil
+	}
+	if !validProxy(proxy) {
+		return nil, errors.New("代理地址无效：需为 http(s):// / socks5:// / turn: / sstp:// 完整地址或 host:port 形式")
+	}
+	return &proxy, nil
+}
+
 func (s *Server) readProbeCredentials(w http.ResponseWriter, id string) (accounts.Meta, map[string]string, bool) {
 	meta, cookies, err := s.Store.LoadCredentials(id)
 	switch {
@@ -580,6 +710,8 @@ func (s *Server) editAccount(w http.ResponseWriter, id string, edit func(*accoun
 
 func (s *Server) accountEditOK(w http.ResponseWriter, err error) bool {
 	switch {
+	case errors.Is(err, errAccountProfileChanged):
+		s.writeJSON(w, 409, map[string]any{"detail": err.Error(), "code": "account_edit_conflict"})
 	case errors.Is(err, accounts.ErrGroupChanged):
 		s.writeJSON(w, 409, map[string]any{"detail": err.Error()})
 	case errors.Is(err, accounts.ErrAccountNotFound):
