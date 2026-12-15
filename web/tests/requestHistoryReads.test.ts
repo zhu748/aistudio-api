@@ -170,6 +170,60 @@ test('reset clears unsubmitted filter controls even on the unfiltered route', as
   await reset
 })
 
+// Model browser-owned incomplete dates: the Vue value is empty, but native
+// validation dispatches invalid to each field instead of submitting the form.
+test.each(['开始', '结束', '两端'])('invalid %s time reveals one editable field, without sending a query', which =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const pinia = createPinia()
+    const ui = setup({ model: 'saved' }, pinia, undefined, root)
+    const form = root.find('form')[0]!
+    const times = form.find('input').filter(node => node.props.type === 'datetime-local')
+    const invalid = which === '两端' ? times : [times[which === '开始' ? 0 : 1]!]
+    const panel = form.find('div').find(node => node.props.id === 'request-advanced-filters')
+    const focused: Node[] = []
+    Object.assign(form, { querySelector: (selector: string) => selector === ':invalid' ? invalid[0] : null })
+    expect(panel?.style.display).toBe('none')
+    for (const input of invalid) {
+      Object.assign(input, { name: input.props.name, validity: { badInput: true }, focus() {
+        expect(panel?.style.display).not.toBe('none')
+        focused.push(input)
+      } })
+      const event = new Event('invalid', { cancelable: true })
+      input.addEventListener('invalid', input.props.onInvalid as EventListener)
+      input.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(true)
+    }
+    await nextTick()
+    expect(focused).toHaveLength(1)
+    expect(focused[0] === invalid[0]).toBe(true)
+    const hints = useToastStore(pinia).toasts
+    expect(hints).toHaveLength(1)
+    expect(hints[0]?.message).toContain(which === '结束' ? '结束时间' : '开始时间')
+    expect(ui.queries()).toEqual({ model: 'saved' })
+    expect(ui.history).toHaveLength(1)
+    expect(ui.history[0].signal?.aborted).toBe(false)
+  }))
+
+test('reset clears native edits and Vue filters with just one read', () =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({ retried: 'true' }, createPinia(), undefined, root)
+    const form = root.find('form')[0]!
+    const button = form.find('button').find(node => node.label.trim() === '重置')
+    expect(button?.props.type).toBe('reset')
+    expect(button?.props.onClick).toBeUndefined()
+    const event = new Event('reset', { cancelable: true })
+    const reset = form.props.onReset as (event: Event) => void
+    reset(event)
+    expect(event.defaultPrevented).toBe(false)
+    await nextTick()
+    expect(ui.queries()).toEqual({})
+    expect(ui.history).toHaveLength(2)
+    expect(ui.history[0].signal?.aborted).toBe(true)
+    expect(ui.historyParams[1]?.has('retried')).toBe(false)
+  }))
+
 test('a skipped local filter minute neither changes the history URL nor supersedes a pending read', () =>
   inTimeZone('America/New_York', async () => {
     const applied = { model: 'saved', page: '2' }
@@ -1300,7 +1354,7 @@ test('exact instants, numeric aliases and untouched spaces survive export after 
 test('a partial native time input with an empty model must not export all rows', async () => {
   const { ready, calls } = exportFixture()
   const { state } = await ready()
-  state.filtersForm.value = { querySelector: (key: string) => key === ':invalid' ? {} : null }
+  state.filtersForm.value = invalidDates('since')
   state.exportRows()
   expect(calls).toHaveLength(0)
   expect(state.advanced.value).toBe(true)
@@ -1467,11 +1521,61 @@ test('a new link further ahead never borrows or discards the original Back desti
     expect((await visit.enter()).state.filters.value.search).toBe('revised')
   }))
 
+function invalidDates(...fields: string[]) {
+  const inputs = fields.map(name => ({ name, validity: { badInput: true }, focus: mock() }))
+  return {
+    querySelector: (q: string) => q === ':invalid' ? inputs[0] : null,
+    querySelectorAll: (q: string) => q === ':invalid' ? inputs : [],
+  }
+}
+
+test.each(['since', 'until', 'both'])(
+  'Back keeps the exact applied bound for partial %p, but honors an explicit clear on the other side', mode =>
+    inTimeZone('UTC', () => withReturn(async visit => {
+      const fields = mode === 'both' ? ['since', 'until'] : [mode]
+      const raw = { since: '1793510137.500000', until: '1793513737.500001' }
+      const first = await visit.enter(raw)
+      Object.assign(first.state.filters.value, { since: '', until: '', search: 'draft' })
+      first.state.filtersForm.value = invalidDates(...fields)
+      visit.leave()
+      process.env.TZ = 'America/New_York'
+      const { state, history, queries } = await visit.enter(raw)
+      expect(state.exportHint.value).toContain('未能恢复')
+      state.exportRows()
+      expect(visit.calls).toHaveLength(0)
+      const expected: LocationQuery = { search: 'draft' }
+      for (const key of ['since', 'until'] as const) {
+        if (fields.includes(key)) expected[key] = raw[key]
+        expect(state.filters.value[key]).toBe(fields.includes(key) ? '2026-11-01T01:15' : '')
+      }
+      await state.apply()
+      expect(queries()).toEqual(expected)
+      expect(state.exportHint.value).toContain('未能恢复')
+      history.at(-1)!.reply(page(1, 0))
+      await flush()
+      expect(state.exportHint.value).toBe('')
+    })))
+
+test('a native minute-step error is still an editable draft on Back', () =>
+  withReturn(async visit => {
+    const raw = { since: '1793510137.500000' }
+    const first = await visit.enter(raw)
+    const draft = '2026-11-14T13:11:24'
+    first.state.filters.value.since = draft
+    first.state.filtersForm.value = invalidDates('since')
+    visit.leave()
+    const { state } = await visit.enter(raw)
+    expect(state.filters.value.since).toBe(draft)
+    expect(state.exportHint.value).toContain('未能恢复')
+    state.exportRows()
+    expect(visit.calls).toHaveLength(0)
+  }))
+
 test.each(['partial time', 'large draft', 'large URL'])('%s on exit blocks export until explicit review, even across another trip',
   reason => withReturn(async visit => {
     const query = reason === 'large URL' ? { extra: 'x'.repeat(8193) } : {}
     const first = await visit.enter(query)
-    if (reason === 'partial time') first.state.filtersForm.value = { querySelector: (q: string) => q === ':invalid' ? {} : null }
+    if (reason === 'partial time') first.state.filtersForm.value = invalidDates('since')
     if (reason === 'large draft') first.state.filters.value.search = '🌍'.repeat(4097)
     visit.leave()
     const back = await visit.enter(query)
@@ -1590,11 +1694,11 @@ test.each(['partial', 'oversize', 'long address'])('a %s review survives direct 
   withReturn(async visit => {
     const query = reason === 'long address' ? { other: 'y'.repeat(8200) } : {}
     const first = await visit.enter(query)
-    if (reason === 'partial') first.state.filtersForm.value = { querySelector: () => ({}) }
+    if (reason === 'partial') first.state.filtersForm.value = invalidDates('since')
     if (reason === 'oversize') first.state.filters.value.model = 'x'.repeat(8200)
     visit.leave()
     const ui = await visit.enter({}, 3, '')
-    ui.state.filtersForm.value = { querySelector: () => ({}) }
+    ui.state.filtersForm.value = invalidDates('since')
     visit.history.state = { position: 1, current: stringifyQuery(query), forward: '/accounts' }
     await ui.navigate({ ...query }, true)
     ui.state.filtersForm.value = undefined
@@ -1670,7 +1774,7 @@ test.each(['partial date', 'oversized draft', 'draft', 'submitted'])('nested req
     const query = { model: ['ignored', 'alpha'], since: '1793510137.500000', key_id: 'k1', retried: 'YES' }
     const first = await visit.enter(query)
     first.state.autoRefresh.value = false
-    if (reason === 'partial date') first.state.filtersForm.value = { querySelector: () => ({}) }
+    if (reason === 'partial date') first.state.filtersForm.value = invalidDates('since')
     if (reason === 'oversized draft') first.state.filters.value.model = 'X'.repeat(8193)
     if (reason === 'draft') first.state.filters.value.model = 'draft A'
     visit.leave(2)

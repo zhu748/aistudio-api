@@ -338,6 +338,18 @@ const hasDraft = computed(() => filterKeys.some(key => {
   return submittedText(filters.value[key], raw) !== (raw ?? '')
 }))
 
+// Native validation runs before submit, even inside the collapsed panel.
+// Keep the partial edit and direct a single correction to the first invalid field.
+function revealInvalidTime(event?: Event) {
+  const input = filtersForm.value?.querySelector<HTMLInputElement>(':invalid')
+  if (!input || (event && input !== event.currentTarget)) return false
+  advanced.value = true
+  const label = input.name === 'since' ? '开始' : '结束'
+  toast.error(input.validity.badInput ? `请补全或清除${label}时间后再查询` : input.validationMessage)
+  void nextTick(() => input.focus())
+  return true
+}
+
 async function apply() {
   const query: Record<string, string> = {}
   for (const key of filterKeys) {
@@ -429,13 +441,8 @@ const exportHint = computed(() => {
 })
 
 function exportRows() {
-  if (exportHint.value) return
-  // An incomplete datetime-local field may still have an empty model.
-  if (filtersForm.value?.querySelector(':invalid')) {
-    advanced.value = true
-    toast.error('请先补全或清除时间，再查询并导出。')
-    return
-  }
+  // Even an empty model can hide a partial native time.
+  if (exportHint.value || revealInvalidTime()) return
   return historyExport.start(params())
 }
 
@@ -503,14 +510,22 @@ function activeReady() {
 }
 const detail = ref<InstanceType<typeof RequestDetail>>()
 const logVisit = shallowRef<LogPosition>()
-const enterRequest = useRequestReturn(() => ({
-  logs: detail.value?.logPosition(),
-  filters: { ...filters.value }, shownMinutes: { ...shownMinutes },
-  advanced: advanced.value, autoRefresh: autoRefresh.value,
-  opener,
-  // A partially filled native date can have an empty Vue value.
-  needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
-}), () => systemStore.historyGeneration, {
+const enterRequest = useRequestReturn(() => {
+  // A partial date cannot survive a remount. Keep its applied bound for
+  // review instead of treating an empty native value as an explicit clear.
+  const draft = { ...filters.value }
+  const invalid = filtersForm.value?.querySelectorAll<HTMLInputElement>(':invalid') ?? []
+  for (const { name } of invalid) {
+    if ((name === 'since' || name === 'until') && !draft[name]) draft[name] = shownMinutes[name]
+  }
+  return {
+    logs: detail.value?.logPosition(),
+    filters: draft, shownMinutes: { ...shownMinutes },
+    advanced: advanced.value, autoRefresh: autoRefresh.value,
+    opener,
+    needsReview: needsReview.value || invalid.length > 0,
+  }
+}, () => systemStore.historyGeneration, {
   hasActive: () => !!activeSection.value,
   activeReady,
   historyTop: () => historySection.value?.getBoundingClientRect().top,
@@ -875,6 +890,7 @@ usePageRefresh(refresh)
       class="surface-card space-y-4 rounded-2xl p-4 sm:p-5"
       aria-labelledby="request-filters-title"
       @submit.prevent="apply"
+      @reset="reset"
     >
       <div class="flex flex-wrap items-center gap-2">
         <SlidersHorizontal
@@ -952,12 +968,16 @@ usePageRefresh(refresh)
       >
         <label class="field-label">开始时间<input
           v-model="filters.since"
+          name="since"
           type="datetime-local"
-          class="field-input"
+          class="field-input invalid:scroll-mb-44"
+          @invalid.prevent="revealInvalidTime"
         ></label><label class="field-label">结束时间<input
           v-model="filters.until"
+          name="until"
           type="datetime-local"
-          class="field-input"
+          class="field-input invalid:scroll-mb-44"
+          @invalid.prevent="revealInvalidTime"
         ></label><label class="field-label">协议<select
           v-model="filters.protocol"
           class="field-input"
@@ -1012,7 +1032,7 @@ usePageRefresh(refresh)
           </button>
         </div>
         <div class="flex gap-2">
-          <Button @click="reset">
+          <Button type="reset">
             重置
           </Button><Button
             type="submit"
