@@ -7,6 +7,8 @@ export interface PollingOptions {
   initialDelayMs?: number
   /** 最大错误退避间隔（毫秒，默认 60000ms） */
   maxBackoffMs?: number
+  /** 仅标记本轮结果作废，不改变在途任务的串行补跑。 */
+  onHidden?: () => void
 }
 
 export interface PollingHandle {
@@ -22,6 +24,7 @@ interface ActiveTask {
   fn: () => unknown | Promise<unknown>
   intervalMs: number
   maxBackoffMs: number
+  onHidden?: () => void
   timer?: number
   paused: boolean
   running: boolean
@@ -39,6 +42,7 @@ function onVisibilityChange() {
   for (const task of activeTasks) {
     if (document.hidden) {
       stopTaskTimer(task)
+      if (task.running) task.onHidden?.()
     } else if (!task.paused) {
       task.failureCount = 0
       void runTask(task)
@@ -111,6 +115,7 @@ export function usePolling(
     fn,
     intervalMs,
     maxBackoffMs,
+    onHidden: options.onHidden,
     paused: false,
     running: false,
     rerunPending: false,

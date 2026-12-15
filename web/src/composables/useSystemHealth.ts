@@ -1,5 +1,5 @@
-import { ref } from 'vue'
-import { request } from '@/api/client.ts'
+import { onScopeDispose, ref } from 'vue'
+import { getTokenGeneration, request } from '@/api/client.ts'
 import type { HealthCheckResponse } from '@/types'
 import { usePolling } from './usePolling.ts'
 
@@ -22,32 +22,50 @@ export function useSystemHealth(intervalMs = 15000) {
   const state = ref<SystemHealthState>('checking')
   const readiness = ref<Readiness | null>(null)
 
+  const session = getTokenGeneration()
+  const lifetime = new AbortController()
+  const { signal } = lifetime
+  onScopeDispose(() => lifetime.abort())
+
+  // 串行轮询：隐藏后旧读即使在恢复可见后才返回，也只等下一轮，不再补查或更新。
+  let retired = false
+  const current = () => !retired && !signal.aborted && session === getTokenGeneration() && !document.hidden
+
   async function check() {
+    retired = false
+    if (!current()) return
+    let result: Readiness | undefined
     try {
-      const result = await request<Readiness>('/api/ready', {
+      result = await request<Readiness>('/api/ready', {
+        signal,
         timeoutMs: 6000,
         acceptableStatuses: [503],
       })
-      // A reverse proxy may serve its own 503 JSON without the gateway's readiness fields.
-      if (typeof result?.ready === 'boolean') {
-        readiness.value = result
-        state.value = result.ready ? 'online' : 'degraded'
-        return true
-      }
     } catch {
       // Use liveness as a fallback if readiness failed or timed out.
     }
-    readiness.value = null
-    try {
-      await request<HealthCheckResponse>('/health', { timeoutMs: 8000 })
-      state.value = 'degraded'
-    } catch {
-      state.value = 'offline'
+    if (!current()) return
+    // A reverse proxy may serve its own 503 JSON without the gateway's readiness fields.
+    if (typeof result?.ready === 'boolean') {
+      readiness.value = result
+      state.value = result.ready ? 'online' : 'degraded'
+      return true
     }
+    readiness.value = null
+    state.value = 'checking'
+    let status: SystemHealthState
+    try {
+      await request<HealthCheckResponse>('/health', { signal, timeoutMs: 8000 })
+      status = 'degraded'
+    } catch {
+      status = 'offline'
+    }
+    if (!current()) return
+    state.value = status
     return false
   }
 
-  usePolling(check, intervalMs, { immediate: true })
+  usePolling(check, intervalMs, { onHidden: () => { retired = true } })
 
   return { state, readiness }
 }
