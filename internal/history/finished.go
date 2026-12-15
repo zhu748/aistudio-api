@@ -10,6 +10,9 @@ import (
 const finishedSource = " FROM finished_requests"
 const finishedOrder = " ORDER BY started_at DESC, request_id DESC"
 const finishedPage = finishedOrder + " LIMIT ? OFFSET ?"
+const hasOrderIndex = `EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='finished_requests' AND name='finished_requests_order'
+	)`
 const requestDetails = "(SELECT request_id, payload AS detail FROM requests)"
 
 type pageKind int
@@ -38,20 +41,18 @@ func (f QueryFilters) narrowWindow(ctx context.Context, tx *sql.Tx) (bool, error
 	// LIMIT bounds matches, not visits. On an older journal without the
 	// order index a small (or empty) window can still cost a full scan.
 	// CASE skips that probe without a second round trip or a required index.
-	query := `SELECT CASE WHEN EXISTS (
-		SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='finished_requests' AND name='finished_requests_order'
-	) THEN NOT EXISTS (SELECT 1` + finishedSource + where + " LIMIT 1 OFFSET ?) ELSE 0 END"
+	query := "SELECT CASE WHEN " + hasOrderIndex + " THEN NOT EXISTS (SELECT 1" + finishedSource + where + " LIMIT 1 OFFSET ?) ELSE 0 END"
 	var narrow bool
 	err := tx.QueryRowContext(ctx, query, append(args, maxSummaryPageSize)...).Scan(&narrow)
 	return narrow, err
 }
 
 // For a popular model or exact result, sorting every match to get the
-// first few summaries can dominate the read. Try a bounded prefix of the
-// existing time index. Cap a miss at 1/16 of the matching count and 1,024
+// first few rows can dominate the read. Try a bounded prefix of the
+// existing time index. Cap a miss at 1/16 of the matching count and maxKeys
 // keys, and don't try if even an all-matching prefix couldn't fill the page.
-func (f QueryFilters) recentSummaries(projection, where string, args []any, total, offset, size int) (string, []any) {
-	limit := min(total/16, 1024)
+func (f QueryFilters) recentPage(projection, where string, args []any, total, offset, size, maxKeys int) (string, []any) {
+	limit := min(total/16, maxKeys)
 	// The total already counts only rows passing search and JSON filters.
 	// A miss can still inspect JSON for nonmatches within this prefix.
 	if offset > limit-size || !f.hasUnorderedFilter() {
@@ -69,6 +70,27 @@ func (f QueryFilters) recentSummaries(projection, where string, args []any, tota
 	// filters and the same tie-breaker, LIMIT and OFFSET as the full query.
 	return projection + " FROM (" + keys + ") CROSS JOIN finished_requests USING (request_id, started_at)" +
 		where + finishedPage, append(params, args...)
+}
+
+// Use the same prefix for shallow detail pages, but don't fetch any
+// captured bodies until we know the prefix contains the entire page.
+func (f QueryFilters) recentDetails(ctx context.Context, tx *sql.Tx, column, where string, args []any, total, offset, size int) (string, []any, error) {
+	recent, params := f.recentPage("SELECT request_id, started_at", where, args, total, offset, size, maxSummaryPageSize)
+	if recent == "" {
+		return "", nil, nil
+	}
+	// Without the order index finding the prefix may scan the entire
+	// table. With ANALYZE SQLite can already favor an ordered lookup.
+	var probe bool
+	const check = "SELECT " + hasOrderIndex + ` AND NOT EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'
+	)`
+	err := tx.QueryRowContext(ctx, check).Scan(&probe)
+	if err != nil || !probe {
+		return "", nil, err
+	}
+	keys := "WITH recent AS MATERIALIZED (" + recent + ") SELECT * FROM recent WHERE (SELECT COUNT(*) FROM recent) = ?"
+	return detailsByKey(column, keys), append(params, size), nil
 }
 
 // SQLite can seek the summary or detail table before skipping each row.
@@ -101,12 +123,15 @@ func (f QueryFilters) detailPage(column, where string, offset, size int) string 
 	if f.Model == "" && (f.Result == "" || f.Result == "failed") && !f.deepIndexedPage(offset, size) {
 		return "SELECT " + column + finishedSource + " LEFT JOIN " + requestDetails + " USING (request_id)" + where + finishedPage
 	}
+	return detailsByKey(column, "SELECT request_id, started_at"+finishedSource+where+finishedPage)
+}
+
+func detailsByKey(column, keys string) string {
 	// Sort and page keys, not captured documents. The outer ORDER BY is
 	// still required. GROUP BY on the same unique keys lets SQLite finish
 	// that sort before the scalar lookup (NULL for a missing document).
 	return "SELECT (SELECT " + column + " FROM " + requestDetails + " AS d WHERE page.request_id = d.request_id)" +
-		" FROM (SELECT request_id, started_at" + finishedSource + where + finishedPage +
-		") AS page GROUP BY started_at, request_id" + finishedOrder
+		" FROM (" + keys + ") AS page GROUP BY started_at, request_id" + finishedOrder
 }
 
 // initFinishedIndex keeps frequently queried fields on small SQLite pages.

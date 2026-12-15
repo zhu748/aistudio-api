@@ -1059,6 +1059,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 	args = append(args, pageSize, offset)
 	// Cap preallocation for callers outside the paginated API.
 	items := make([]T, 0, min(total-offset, pageSize, 200))
+	scanned := 0
 	read := func(query string, params []any) error {
 		rows, err := tx.QueryContext(ctx, query, params...)
 		if err != nil {
@@ -1066,7 +1067,9 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		}
 		defer rows.Close()
 		items = items[:0]
+		scanned = 0
 		for rows.Next() {
+			scanned++
 			item, ok, err := scan(rows)
 			if err != nil {
 				return err
@@ -1083,7 +1086,8 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return ctx.Err()
 	}
 
-	var query string
+	var query, recent string
+	var params []any
 	if kind == pageSummaries {
 		const fields = "SELECT request_id, started_at, model, account_id, key_id, result, status_code, "
 		projection := fields + "payload"
@@ -1091,16 +1095,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 			projection = fields + "CAST(payload AS BLOB)"
 		}
 		if !narrow {
-			if recent, params := filters.recentSummaries(projection, where, args, total, offset, pageSize); recent != "" {
-				if err := read(recent, params); err != nil {
-					return nil, 0, err
-				}
-				// A full page from a prefix is final. Otherwise repeat the
-				// original query in this snapshot, replacing any partial page.
-				if len(items) == pageSize {
-					return items, total, nil
-				}
-			}
+			recent, params = filters.recentPage(projection, where, args, total, offset, pageSize, 1024)
 		}
 		query = filters.summaryPage(projection, where, offset, pageSize)
 	} else {
@@ -1108,7 +1103,23 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		if s.utf8 {
 			column = "CAST(detail AS BLOB)"
 		}
+		if !narrow {
+			recent, params, err = filters.recentDetails(ctx, tx, column, where, args, total, offset, pageSize)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
 		query = filters.detailPage(column, where, offset, pageSize)
+	}
+	if recent != "" {
+		if err := read(recent, params); err != nil {
+			return nil, 0, err
+		}
+		// Only a full SQL page from the prefix is final. Malformed legacy
+		// documents still occupy their slots, even if none decode.
+		if scanned == pageSize {
+			return items, total, nil
+		}
 	}
 	if err := read(query, args); err != nil {
 		return nil, 0, err

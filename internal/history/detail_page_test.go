@@ -369,3 +369,81 @@ func BenchmarkDeepDetailPage(b *testing.B) {
 		})
 	}
 }
+
+// Counting a model or protocol doesn't need the oldest ID. An unordered
+// key sort would touch it even when the newest keys fill the page.
+func TestRecentDetailPage(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i<2099)
+				INSERT INTO requests SELECT printf('%04d',i),1000.25+i/8,
+					CASE WHEN i=1999 THEN 'other' WHEN i%2=0 THEN 'm' ELSE 'models/m' END,'a','k',
+					CASE WHEN i=1998 THEN 'timeout' ELSE 'success' END,200,
+					json_object('request_id',printf('%04d',i),'protocol',CASE WHEN i=1997 THEN 'other' ELSE 'openai' END)
+					FROM ids;
+				CREATE TEMP VIEW finished_requests AS SELECT
+					CASE WHEN request_id='0000' THEN abs(-9223372036854775808) ELSE request_id END AS request_id,
+					started_at,model,account_id,key_id,result,status_code,payload FROM main.finished_requests`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := QueryFilters{Model: "models/m", Until: 1249.25, Protocol: "openai", Result: "success"}
+			rows, n, err := s.QueryPage(t.Context(), 2, 50, f)
+			if err != nil || n != 1997 || len(rows) != 50 {
+				t.Fatalf("page = %d/%d: %v", len(rows), n, err)
+			}
+			for i, row := range rows {
+				if row.RequestID != fmt.Sprint(1946-i) {
+					t.Fatalf("row %d: %s", i, row.RequestID)
+				}
+			}
+
+			// A full page of undecodable details must not trigger a second
+			// query. A missing document, by contrast, is still an error.
+			_, err = s.db.Exec(`CREATE TEMP VIEW requests AS SELECT request_id,
+				CASE WHEN request_id BETWEEN '1897' AND '1946' THEN 'null' ELSE payload END AS payload FROM main.requests`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, n, err := s.QueryPage(t.Context(), 2, 50, f); err != nil || n != 1997 || len(rows) != 0 {
+				t.Fatalf("null page = %d/%d: %v", len(rows), n, err)
+			}
+			if _, err = s.db.Exec(`DROP VIEW temp.requests;
+				CREATE TEMP VIEW requests AS SELECT * FROM main.requests WHERE request_id!='1897'`); err != nil {
+				t.Fatal(err)
+			}
+			if rows, n, err := s.QueryPage(t.Context(), 2, 50, f); err == nil || !strings.Contains(err.Error(), "missing request history document") || rows != nil || n != 0 {
+				t.Fatalf("missing detail = %d/%d: %v", len(rows), n, err)
+			}
+
+			// A gap after 54 matches leaves four page keys in the prefix.
+			// Read no partial details: the fallback should scan exactly 50.
+			_, err = s.db.Exec(`DROP VIEW temp.requests; DROP VIEW temp.finished_requests;
+				UPDATE finished_requests SET payload='{}' WHERE request_id BETWEEN '1800' AND '1942'`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scanned := 0
+			body, n, err := queryPage(t.Context(), s, 2, 50, f, pageDetails, func(r *sql.Rows) (string, bool, error) {
+				scanned++
+				var doc string
+				err := r.Scan(&doc)
+				return doc, true, err
+			})
+			if err != nil || n != 1854 || scanned != 50 || len(body) != 50 {
+				t.Fatalf("fallback = %d/%d, scanned %d: %v", len(body), n, scanned, err)
+			}
+			for i, doc := range body {
+				want := 1946 - i
+				if i >= 4 {
+					want -= 143
+				}
+				if !strings.Contains(doc, fmt.Sprintf(`"request_id":"%d"`, want)) {
+					t.Fatalf("fallback row %d: %s", i, doc)
+				}
+			}
+		})
+	}
+}
