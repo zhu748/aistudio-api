@@ -17,22 +17,24 @@ const receipt = (seconds: number, version: string, source: ReconnectConfig['sour
 function mount() {
   const reads: PromiseWithResolvers<ReconnectConfig>[] = []
   const writes: { value: number; revision: string; ack: PromiseWithResolvers<ReconnectConfig> }[] = []
-  const visible = ref(true)
+  const visible = ref(true), yamlWrites = ref(0)
+  const signals: (AbortSignal | undefined)[] = []
   let form!: ReturnType<typeof useReconnectSettings>, saves = 0
   const app = renderer.createApp({ setup() {
     form = useReconnectSettings(() => visible.value, {
-      getReconnectConfig() {
+      getReconnectConfig(signal) {
+        signals.push(signal)
         const r = Promise.withResolvers<ReconnectConfig>(); reads.push(r); return r.promise
       },
       updateReconnectConfig(value, revision) {
         const ack = Promise.withResolvers<ReconnectConfig>(); writes.push({ value, revision, ack }); return ack.promise
       },
-    }, () => { saves++ })
+    }, () => { saves++ }, () => yamlWrites.value)
     return () => null
   } })
   app.use(createPinia())
   app.mount({})
-  return { form, visible, reads, writes, saves: () => saves, close: () => app.unmount() }
+  return { form, visible, reads, writes, signals, yamlWrites, saves: () => saves, close: () => app.unmount() }
 }
 const initial = receipt(30, 'a', 'default'), latest = receipt(87, 'b')
 const settled = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -159,4 +161,62 @@ test('refresh queues behind a write, but not after the originating tab or mount 
       expect(saves()).toBe(next === 'unmount' ? 0 : 1)
     } finally { if (next !== 'unmount') close() }
   }
+})
+
+test('leaving retires a toolbar read immediately, even if it ignores cancellation during the next save', async () => {
+  for (const fail of [false, true]) {
+    const { form, visible, reads, writes, signals, close } = mount()
+    try {
+      reads[0]!.resolve(initial); await settled()
+      form.draft.value = '0051'
+      const old = refreshCurrentPage()
+      expect(form.busy.value).toBeTrue()
+      visible.value = false; visible.value = true
+      expect(signals[1]?.aborted).toBeTrue()
+      expect([form.busy.value, form.draft.value, form.canSave.value]).toEqual([false, '0051', true])
+      const saving = form.save()
+      expect([writes[0]?.value, writes[0]?.revision]).toEqual([51, initial.base_revision])
+      if (fail) reads[1]!.reject(new Error('late failure')); else reads[1]!.resolve(latest)
+      expect(await old).toBe(refreshSuperseded)
+      expect([form.busy.value, form.current.value, form.problem.value]).toEqual([true, initial, ''])
+      writes[0]!.ack.resolve(receipt(51, 'c')); await saving
+      expect([form.draft.value, reads.length, writes.length]).toEqual(['51', 2, 1])
+    } finally { close() }
+  }
+})
+
+test('a cancelled refresh cannot unlock a newer read; explicit recovery follows the card', async () => {
+  const { form, visible, reads, signals, close } = mount()
+  try {
+    reads[0]!.resolve(initial); await settled()
+    form.draft.value = '42'
+    const old = refreshCurrentPage()
+    visible.value = false; visible.value = true
+    expect(form.busy.value).toBeFalse()
+    const fresh = refreshCurrentPage()
+    reads[1]!.resolve(latest); expect(await old).toBe(refreshSuperseded)
+    expect(form.busy.value).toBeTrue()
+    reads[2]!.reject(new Error('failed')); expect(await fresh).toBeFalse()
+    expect([form.canSave.value, form.problem.value]).toEqual([false, 'failed'])
+    const retry = form.reload()
+    visible.value = false; visible.value = true
+    expect([signals[3]?.aborted, form.busy.value]).toEqual([false, true])
+    reads[3]!.resolve(latest); await retry
+    expect([form.current.value, form.draft.value, form.canSave.value]).toEqual([latest, '42', true])
+  } finally { close() }
+})
+
+test('opening and post-YAML reads survive category changes, including a joined toolbar refresh', async () => {
+  const { form, visible, reads, signals, yamlWrites, close } = mount()
+  try {
+    visible.value = false; visible.value = true
+    expect([signals[0]?.aborted, form.busy.value]).toEqual([false, true])
+    reads[0]!.resolve(initial); await settled()
+    yamlWrites.value++; await settled()
+    const joined = refreshCurrentPage()
+    visible.value = false; visible.value = true
+    expect([reads.length, signals[1]?.aborted, form.busy.value]).toEqual([2, false, true])
+    reads[1]!.resolve(latest); expect(await joined).toBe(refreshSuperseded)
+    expect([form.current.value, form.draft.value, form.busy.value]).toEqual([latest, '87', false])
+  } finally { close() }
 })

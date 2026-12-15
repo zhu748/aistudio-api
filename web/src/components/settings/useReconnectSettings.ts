@@ -19,9 +19,9 @@ export function useReconnectSettings(
   const draft = ref(''), revision = ref<string | null>(null)
   const readError = ref(''), writeError = ref('')
   let baseText = ''
-  const reading = ref(false)
+  const reading = ref<'card' | 'visit'>()
   const action = shallowRef<Promise<unknown> | null>(null)
-  const busy = computed(() => reading.value || action.value !== null)
+  const busy = computed(() => !!reading.value || action.value !== null)
   const seconds = computed(() => disconnectGraceInput(draft.value))
   const canSave = computed(() => !!current.value?.base_revision && !!revision.value && !readError.value &&
     !busy.value && !write.tentative.value && seconds.value !== null &&
@@ -63,7 +63,15 @@ export function useReconnectSettings(
 
   const reads = useReadOwner()
   let visit = 0
-  watch(visible, () => { visit++ }, { flush: 'sync' })
+  watch(visible, shown => {
+    visit++
+    // Only a toolbar read expires here. Opening, explicit recovery and
+    // verification reads still own the card across category changes.
+    if (!shown && reading.value === 'visit') {
+      reads.cancel()
+      reading.value = undefined
+    }
+  }, { flush: 'sync' })
 
   async function read(intent: Receipt, owner?: number) {
     const signal = reads.begin()
@@ -71,7 +79,7 @@ export function useReconnectSettings(
     const version = write.revision()
     const ownsReceipt = () => write.active() && reads.owns(signal) && version === write.revision() &&
       (owner === undefined || owner === visit)
-    reading.value = true
+    reading.value = owner === undefined ? 'card' : 'visit'
     try {
       const data = await api.getReconnectConfig(signal)
       if (!ownsReceipt()) return refreshSuperseded
@@ -83,7 +91,7 @@ export function useReconnectSettings(
       readError.value = errorMessage(err, '未能读取断线宽限期')
       return false
     } finally {
-      if (reads.owns(signal)) reading.value = false
+      if (reads.owns(signal)) reading.value = undefined
       reads.finish(signal)
     }
   }
