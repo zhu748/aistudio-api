@@ -2,6 +2,7 @@
 import { CircleCheck, Layers3, UsersRound } from 'lucide-vue-next'
 
 defineProps<{
+  available: boolean
   total: number
   ready: number
   enabled: number
@@ -30,7 +31,7 @@ defineProps<{
           {{ metric.label }}
         </dt>
         <dd class="mt-0.5 text-xl font-semibold leading-tight tracking-tight text-slate-900 tabular-nums sm:text-2xl">
-          {{ metric.value.toLocaleString() }}
+          {{ available ? metric.value.toLocaleString() : '—' }}
         </dd>
       </div>
     </div>

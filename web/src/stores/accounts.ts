@@ -152,6 +152,16 @@ function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
   const listReady = ref(false)
+  // undefined：首读未完成；false：未取得名单；true：本会话有快照（包括空名单）。
+  // 后续刷新失败仍保留快照，但不能替代写操作要求的 listReady。
+  const hasList = ref<boolean>()
+  const listNotice = computed(() => {
+    if (listReady.value) return ''
+    if (hasList.value === undefined) return '正在加载账号…'
+    if (!hasList.value) return '账号列表加载失败，请点击顶部刷新按钮重试。'
+    const previous = accounts.value.length ? '显示上次读取的账号' : '上次读取时没有账号'
+    return `暂时无法确认最新名单，${previous}。请刷新核对。`
+  })
   const activeAccount = ref<ActiveAccount | null>(null)
   const activeRead = ref<boolean>()
   const activeStatus = computed(() => {
@@ -290,6 +300,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     deletingPresetId.value = null
     batchAction.value = null
     listReady.value = false
+    hasList.value = undefined
     accounts.value = []
     activeAccount.value = null
     activeRead.value = undefined
@@ -336,10 +347,12 @@ export const useAccountsStore = defineStore('accounts', () => {
         }
         if (!update) systemStore.useListedAccountFlags()
         accounts.value = accsRes.value
+        hasList.value = true
         listReady.value = true
         // 恢复后清零去重门：下次故障重新提示
         lastFetchError = ''
       } else {
+        hasList.value ??= false
         listReady.value = false
         const reasonMsg = accsRes.reason instanceof Error ? accsRes.reason.message : String(accsRes.reason)
         console.warn('获取账号列表失败，保留当前展示数据:', accsRes.reason)
@@ -364,7 +377,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         update === scope
       )
     } finally {
-      if (!signal.aborted) loading.value = false
+      if (isLatest()) loading.value = false
     }
   }
 
@@ -772,6 +785,8 @@ export const useAccountsStore = defineStore('accounts', () => {
   return {
     accounts,
     listReady,
+    hasList,
+    listNotice,
     activeAccount,
     activeStatus,
     activeReady: () => loading.value ? undefined : activeRead.value === true,

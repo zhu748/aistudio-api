@@ -195,7 +195,7 @@ const statusOptions = computed(() =>
   (Object.keys(statusLabels) as StatusKey[]).map((key) => ({
     value: key,
     label: statusLabels[key],
-    count: statusCounts.value[key],
+    count: accountsStore.hasList ? statusCounts.value[key] : undefined,
   })),
 )
 const hasFilters = computed(() =>
@@ -416,13 +416,20 @@ async function handleClearModelCooldown(accountId: string, model: string) {
     <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-100 px-4 py-2.5 sm:px-6">
       <div class="flex items-center gap-2">
         <p
+          v-if="accountsStore.hasList"
           role="status"
           class="text-xs font-medium text-slate-600 tabular-nums"
         >
-          显示 {{ filteredAccounts.length }} / {{ accounts.length }} 个账号
+          {{ accountsStore.listReady ? '' : '上次名单 · ' }}显示 {{ filteredAccounts.length }} / {{ accounts.length }} 个账号
+        </p>
+        <p
+          v-else
+          class="text-xs text-slate-600"
+        >
+          {{ accountsStore.listNotice }}
         </p>
         <Button
-          v-if="hasFilters && filteredAccounts.length"
+          v-if="hasFilters"
           size="xs"
           variant="ghost"
           class="text-brand-700"
@@ -558,7 +565,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       </CookieGroupBlock>
 
       <div
-        v-if="!filteredAccounts.length"
+        v-if="accountsStore.listReady && !filteredAccounts.length"
         class="space-y-3 px-5 py-10 text-center sm:py-14"
       >
         <div class="mx-auto flex size-12 items-center justify-center rounded-2xl border border-brand-100 bg-brand-50 text-brand-700">
@@ -577,15 +584,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           </p>
         </div>
         <Button
-          v-if="hasFilters"
-          variant="outline"
-          size="sm"
-          @click="clearFilters"
-        >
-          清空筛选
-        </Button>
-        <Button
-          v-else
+          v-if="!hasFilters"
           variant="brand"
           size="sm"
           @click="emit('openImport')"

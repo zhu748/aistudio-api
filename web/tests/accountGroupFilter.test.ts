@@ -34,7 +34,6 @@ test('account group tabs have distinct scopes and preserve the selected name acr
   })
   const pinia = createPinia(), store = useAccountsStore(pinia)
   const row = (id: string, group: string) => ({ id, group, name: id, email: null, created_at: '', auth_user: '0', enabled: true })
-  store.accounts = [row('one', 'ALL'), row('two', 'Blue'), row('three', 'all'), row('four', 'group:ALL'), row('five', '')]
   store.groups = ['ALL', 'default', 'Empty']
   const app = renderer.createApp(View).use(pinia)
   app.mount({})
@@ -48,6 +47,13 @@ test('account group tabs have distinct scopes and preserve the selected name acr
       await nextTick()
       expect(control.modelValue).toBe(value)
     }
+    const summary = elements.get('AccountPoolSummary')!
+    expect(options()[0].count).toBeUndefined()
+    expect(summary.available).toBe(false)
+    store.accounts = [row('one', 'ALL'), row('two', 'Blue'), row('three', 'all'), row('four', 'group:ALL'), row('five', '')]
+    store.hasList = store.listReady = true
+    await nextTick()
+    expect(summary.available).toBe(true)
     expect(options().map(o => o.label)).toEqual(['全部分组', 'ALL', 'Blue', 'Empty', 'all', 'default', 'group:ALL'])
     expect(options()[0]).toMatchObject({ value: control.modelValue, count: 5 })
     expect(new Set(options().map(o => o.value)).size).toBe(options().length)

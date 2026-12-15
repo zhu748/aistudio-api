@@ -355,6 +355,76 @@ function poolFixture() {
   return { calls, directory, pool, hold, fail, preset, data, requests }
 }
 
+test.each(['', 'missing'])('directory distinguishes unread data from an empty result (keyword "%s")', async keyword => {
+  const { default: Directory } = await import('account-refresh:components/accounts/AccountTable?render')
+  const { calls, hold, pool } = poolFixture()
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/accounts', component: {} }] })
+  await router.push('/accounts')
+  const filters = createDirectoryFilters()
+  filters.searchKeyword.value = keyword
+  const root = new Node('root'), pinia = createPinia(), store = useAccountsStore(pinia)
+  const app = tableRenderer.createApp({ render: () => h(Directory, { accounts: store.accountRows, activeId: '' }) })
+    .use(pinia).use(router).provide(directoryFiltersKey, filters)
+  app.mount(root)
+  try {
+    const first = hold(pool[0])
+    const pending = store.fetchAll('join')
+    const joined = store.fetchAll('join')
+    await nextTick()
+    expect(root.label).toContain('正在加载账号')
+    expect(root.label).not.toMatch(/凭据池为空|未找到匹配|0 \/ 0/)
+    first.resolve(Response.json({}, { status: 503 }))
+    expect(await Promise.all([pending, joined])).toEqual([false, false])
+    expect(calls).toEqual([...pool])
+    expect(root.label).toContain('账号列表加载失败')
+    expect(root.label).not.toMatch(/凭据池为空|未找到匹配|0 \/ 0/)
+    const retry = hold(pool[0])
+    const loaded = store.fetchAll()
+    retry.resolve(Response.json(keyword ? [account('B')] : []))
+    await loaded
+    expect(root.label).toContain(keyword ? '未找到匹配的账号' : '凭据池为空')
+    expect(root.label).toContain(keyword ? '显示 0 / 1' : '显示 0 / 0')
+    expect(root.label).not.toContain('加载失败')
+    expect(filters.searchKeyword.value).toBe(keyword)
+  } finally { app.unmount() }
+})
+
+for (const [status, payload] of [[204, null], [206, []], [200, null], [200, {}], [200, [null]], [200, [{ id: ' ' }]]] as const) {
+  test(`unusable account list (${status} ${JSON.stringify(payload)}) cannot replace the previous rows`, async () => {
+    const { hold, pool } = poolFixture()
+    const store = useAccountsStore(createPinia())
+    expect(await store.fetchAll()).toBe(true)
+    const rows = store.accounts
+    const gate = hold(pool[0])
+    const read = store.fetchAll()
+    gate.resolve(status === 204 ? new Response(null, { status }) : Response.json(payload, { status }))
+    expect(await read).toBe(false)
+    expect(store.accounts).toBe(rows)
+    expect(store.listReady).toBe(false)
+    expect(store.listNotice).toContain('上次读取')
+  })
+}
+
+test('a late account list cannot mark the next view or session as known', async () => {
+  const { hold, pool } = poolFixture()
+  const store = useAccountsStore(createPinia())
+  const original = hold(pool[0])
+  const full = store.fetchAll()
+  const current = hold(pool[0])
+  const summary = store.fetchDashboard()
+  original.release()
+  expect(await full).toBeUndefined()
+  expect(store.loading).toBe(true)
+  expect(store.listNotice).toContain('正在加载')
+  setToken(getToken())
+  store.syncReadSession()
+  current.release()
+  expect(await summary).toBeUndefined()
+  expect(store.loading).toBe(false)
+  expect(store.listNotice).toContain('正在加载')
+  expect(store.accounts).toEqual([])
+})
+
 function directoryFixture(pinia = createPinia()) {
   const layout = { pinia, filters: createDirectoryFilters() }
   const rows = [

@@ -51,6 +51,13 @@ const statuses = computed(() => [
       状态刷新失败，数据可能已过期。{{ system.rotationError }}
     </p>
     <template v-if="pool.all">
+      <p
+        v-if="accounts.listNotice"
+        role="status"
+        class="mt-3 text-xs text-amber-800"
+      >
+        {{ accounts.listNotice }}
+      </p>
       <div class="my-5 flex items-baseline gap-2">
         <span class="text-2xl font-semibold tabular-nums">{{ pool.ready }} / {{ pool.all }}</span>
         <span class="text-xs text-slate-500">当前就绪</span>
@@ -87,10 +94,11 @@ const statuses = computed(() => [
     </template>
     <div
       v-else
+      role="status"
       class="my-auto grid justify-items-center gap-2 py-6 text-sm text-slate-500"
     >
       <UsersRound class="size-10 rounded-xl bg-brand-50 p-2.5 text-brand-600" />
-      {{ accounts.loading ? '正在加载账号…' : '账号池暂无数据' }}
+      {{ accounts.listNotice || '账号池暂无数据' }}
     </div>
 
     <div class="mt-auto rounded-xl bg-slate-50 px-4 py-3">
@@ -133,7 +141,7 @@ const statuses = computed(() => [
         @click.capture="enable.activate"
         @blur="enable.clear"
       >
-        前往账号凭据池导入或启用账号
+        {{ accounts.listReady ? '前往账号凭据池导入或启用账号' : '前往账号凭据池核对' }}
       </router-link>
     </div>
   </section>

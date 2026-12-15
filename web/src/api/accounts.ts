@@ -69,8 +69,12 @@ function sameIDs(ids: string[], expected: string[]) {
 }
 
 export const accountsApi = {
-  list(signal?: AbortSignal): Promise<Account[]> {
-    return request<Account[]>('/api/accounts', { signal })
+  async list(signal?: AbortSignal): Promise<Account[]> {
+    const rows = await request<Account[]>('/api/accounts', { signal, expectedStatus: 200 })
+    if (!Array.isArray(rows) || !rows.every(row => typeof row?.id === 'string' && row.id.trim())) {
+      throw new Error('账号列表响应不完整')
+    }
+    return rows
   },
 
   async getActive(signal?: AbortSignal): Promise<ActiveAccount | null> {

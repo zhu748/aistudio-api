@@ -51,6 +51,7 @@ const navGroups = groups.map(({ id, label }) => ({
 }))
 
 const accountCountBadge = computed(() => {
+  if (!accountsStore.listReady) return ''
   const total = accountsStore.poolHealth.all
   return total ? `${accountsStore.sidebarReady}/${total}` : ''
 })

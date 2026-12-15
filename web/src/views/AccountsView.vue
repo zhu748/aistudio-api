@@ -80,7 +80,7 @@ const groupOptions = computed(() => [
   {
     value: ALL_GROUPS_KEY,
     label: '全部分组',
-    count: accountsStore.accounts.length,
+    count: accountsStore.hasList ? accountsStore.accounts.length : undefined,
   },
   ...allGroups.value.map((grp) => ({
     value: NAMED_GROUP_PREFIX + grp,
@@ -261,10 +261,19 @@ const duplicateNames = computed(() => {
       </div>
       <div class="bg-slate-50/60 px-4 py-4 sm:px-6">
         <AccountPoolSummary
+          :available="!!accountsStore.hasList"
           :total="accountsStore.poolHealth.all"
           :enabled="enabledCount"
           :ready="accountsStore.poolHealth.ready"
         />
+        <p
+          v-if="accountsStore.listNotice"
+          role="status"
+          class="mt-3 text-xs"
+          :class="accountsStore.hasList === undefined ? 'text-slate-600' : 'text-amber-800'"
+        >
+          {{ accountsStore.listNotice }}
+        </p>
         <p
           v-if="accountsStore.activeStatus === 'unknown'"
           role="status"
