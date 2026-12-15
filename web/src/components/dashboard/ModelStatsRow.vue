@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { stringifyQuery, useLink, useRouter } from 'vue-router'
 import { ArrowUpRight } from 'lucide-vue-next'
 import type { ModelStatItem } from '@/types/stats.ts'
+import UsageBreakdownLink from './UsageBreakdownLink.vue'
 import { formatCount, formatMsAsSeconds, formatPercent } from './metricFormat.ts'
 
 const props = defineProps<{
@@ -212,20 +213,12 @@ const failedHref = custom ? failed : computed(() => history.createHref(fullPath.
               :key="account.account_id"
             >
               <td class="p-3">
-                <router-link
-                  :data-stats-link="`account:${account.account_id}`"
-                  :to="{
-                    path: '/requests',
-                    query: {
-                      ...requestLink().query,
-                      account_id:
-                        account.account_id === '未调度' ? '__unassigned__' : account.account_id,
-                    },
-                  }"
-                  class="text-brand-700 hover:underline"
-                >
-                  {{ account.name }}
-                </router-link>
+                <UsageBreakdownLink
+                  :id="account.account_id"
+                  by="model"
+                  :name="account.name"
+                  :query="to.query"
+                />
               </td>
               <td class="p-3 text-right">
                 {{ account.requests }}

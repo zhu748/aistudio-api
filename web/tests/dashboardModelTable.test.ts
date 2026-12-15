@@ -262,3 +262,93 @@ test('summary totals can use the left gutter without changing the header or nest
   expect(nested.props.class).not.toContain('md:pl-0')
   expect(nested.label).toBe((total - 1).toLocaleString())
 })
+
+const account = (id: string, name = id) => ({ ...item(8, 8), account_id: id, name })
+
+test('expanded account links skip rematching when snapshots, metrics or bounds change', async () => {
+  const { props, root, toggle, router } = mount()
+  const snapshot = () => ({ ...item(8, 8), accounts: [account('a'), account('b')] })
+  props.stats.other = snapshot()
+  await toggle()
+  const table = () => root.find('table')[0].find('table')[0]
+  const [a, b] = table().find('a')
+  const resolve = spyOn(router, 'resolve')
+  const createHref = spyOn(router.options.history, 'createHref')
+  props.stats.other = snapshot()
+  await nextTick()
+  expect(resolve).not.toHaveBeenCalled()
+  expect(createHref).not.toHaveBeenCalled()
+
+  const changed = {
+    ...snapshot(),
+    accounts: [
+      { ...account('b', '改名'), requests: 5, success_rate: 60, latency_p95_ms: 1250, total_tokens: 123456 },
+      account('a'),
+    ],
+  }
+  props.stats.other = changed
+  await nextTick()
+  expect(createHref).not.toHaveBeenCalled()
+  expect(table().find('a')[0]).toBe(b)
+  expect(table().find('tr')[1].find('td').map(cell => cell.label))
+    .toEqual(['改名', '5', '60.0%', '1.25s', (123456).toLocaleString()])
+  props.since = 0
+  props.until = 12.875
+  await nextTick()
+  expect(resolve).not.toHaveBeenCalled()
+  expect(table().find('a')[1]).toBe(a)
+  expect(a.props.href).toBe('/requests?model=other&since=0&until=12.875&account_id=a')
+  expect(b.props.href).toBe('/requests?model=other&since=0&until=12.875&account_id=b')
+
+  const empty = { ...snapshot(), accounts: [] }
+  props.stats.other = empty
+  await nextTick()
+  expect(table()).toBeUndefined()
+  await toggle()
+  props.stats.other = snapshot()
+  props.until = 18
+  await toggle()
+  expect(table().find('a')[0].props.href).toBe('/requests?model=other&since=0&until=18&account_id=a')
+})
+
+test.each(['/console/', '/ui/#/admin', '/custom'])('expanded links and clicks retain both filters under %s', async base => {
+  const { props, root, toggle, router } = mount(createPinia(), {
+    history: createMemoryHistory(base),
+    ...(base === '/custom' ? {
+      stringifyQuery: (query: LocationQueryRaw) => stringifyQuery(Object.fromEntries(Object.entries(query).reverse())),
+    } : {}),
+  })
+  const ids = ['未调度', '匿名', 'a /?+📌%2F#&model=other', 'other']
+  const model = '🌐 ?+&account_id=x'
+  Object.assign(props.stats, { [model]: { ...item(12, 12), accounts: ids.map(id => account(id, '同名')) } })
+  await nextTick()
+  await toggle()
+  const links = root.find('table')[0].find('table')[0].find('a')
+  expect(links).toHaveLength(ids.length)
+  for (const [since, until] of [[1.5, undefined], [undefined, 8.25], [undefined, undefined], [3.25, 9]]) {
+    Object.assign(props, { since, until })
+    await nextTick()
+    for (const [i, link] of links.entries()) {
+      const id = ids[i]
+      const query = {
+        model,
+        ...(since == null ? {} : { since: String(since) }),
+        ...(until == null ? {} : { until: String(until) }),
+        account_id: id === '未调度' ? '__unassigned__' : id,
+      }
+      expect(link.props['data-stats-link']).toBe('account:' + id)
+      expect(link.props.href).toBe(router.resolve({ path: '/requests', query }).href)
+      const click = async (init: object) => {
+        const ev = Object.assign(new Event('click', { cancelable: true }), init)
+        await (link.props.onClick as (event: Event) => Promise<unknown>)(ev)
+        return ev.defaultPrevented
+      }
+      for (const mod of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+        expect(await click(mod)).toBe(false)
+      }
+      expect(await click({ detail: 0 })).toBe(true)
+      expect(router.currentRoute.value.href).toBe(String(link.props.href))
+      expect(router.currentRoute.value.query).toEqual(query)
+    }
+  }
+})
