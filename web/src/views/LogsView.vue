@@ -18,6 +18,7 @@ import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import Button from '@/components/ui/Button.vue'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import LogRow from '@/components/logs/LogRow.vue'
+import { validLogFields } from '@/components/logs/validLogPage.ts'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -75,6 +76,7 @@ const entries = shallowRef<LiveEntry[]>([])
 const total = ref(0)
 const capacity = ref(0)
 const loadError = ref('')
+const snapshotState = ref<'waiting' | 'ready' | 'incomplete'>('waiting')
 const level = ref(previousLive?.level ?? 'INFO')
 const linkedSearchRevision = ref(0)
 const searchInput = ref(previousLive?.search ?? linked.value.search ?? '')
@@ -82,8 +84,19 @@ const search = ref(searchInput.value)
 const order = ref(previousLive?.order ?? 'desc')
 const live = ref(returned !== null && (previousLive?.live ?? true))
 const autoScroll = ref(previousLive?.autoScroll ?? false)
-const pausedEmpty = computed(() => !live.value && !entries.value.length)
 const connState = ref<'idle' | 'connecting' | 'open' | 'retrying'>('idle')
+
+const emptyOutput = computed(() => {
+  if (!live.value && !entries.value.length) {
+    return { title: '实时订阅已暂停', hint: '点击「已暂停」恢复订阅，读取最新日志。' }
+  }
+  if (snapshotState.value === 'incomplete' || loadError.value) return { title: '暂时无法确认筛选结果' }
+  if (snapshotState.value === 'waiting' || connState.value === 'connecting') return { title: '正在接入实时日志流…' }
+  return {
+    title: '当前过滤条件下暂无日志',
+    hint: '尝试调整过滤条件或切换至 DEBUG+。输出级别可在「系统与协议配置 → 日志与调试」中调整。',
+  }
+})
 
 const MAX_LOCAL_ENTRIES = 1000
 const SNAPSHOT_LIMIT = 500
@@ -259,6 +272,32 @@ function survivesClear(row: LiveEntry) {
   const position = row.ring_seq ?? row.snapshot_seq
   return row.ring_id === undefined || position === undefined
     || position > (clearedThrough.get(row.ring_id) ?? -1)
+}
+
+type Snapshot = { logs: LiveEntry[]; count?: number; ring_seq?: number }
+
+// count describes the filtered slice on the wire, before a concurrent
+// clear or any local limits. ready.total is the unfiltered ring size.
+// Legacy streams can omit counts, row positions or the level (INFO).
+function snapshotRows(data: Snapshot) {
+  const { logs, count, ring_seq: mark } = data
+  if (!Array.isArray(logs) || (count !== undefined && count !== logs.length)
+    || (mark !== undefined && (!Number.isSafeInteger(mark) || mark < 0))) return
+  const rows = logs.length > MAX_LOCAL_ENTRIES ? logs.slice(-MAX_LOCAL_ENTRIES) : logs
+  let previous = 0
+  for (const row of rows) {
+    if (typeof row?.ts !== 'string' || typeof row.message !== 'string'
+      || (row.level !== undefined && typeof row.level !== 'string')
+      || (row.name != null && typeof row.name !== 'string')
+      || (row.stage != null && typeof row.stage !== 'string')
+      || (row.category != null && typeof row.category !== 'string')
+      || !validLogFields(row)) return
+    const pos = row.ring_seq
+    if (pos === undefined) continue
+    if (!Number.isSafeInteger(pos) || pos <= previous || (mark !== undefined && pos > mark)) return
+    previous = pos
+  }
+  return rows
 }
 
 // The ring is append-only. A position identifies one immutable row only
@@ -653,9 +692,19 @@ async function openStream(seq: number) {
   })
   source.addEventListener('snapshot', (ev) => {
     if (!isCurrent(seq)) return
-    const data = parseEventData<{ logs?: LiveEntry[]; ring_seq?: number }>(ev)
-    if (!Array.isArray(data?.logs)) return
-    const logs = data.logs.length > MAX_LOCAL_ENTRIES ? data.logs.slice(-MAX_LOCAL_ENTRIES) : data.logs
+    const data = parseEventData<Snapshot>(ev)
+    const logs = data && snapshotRows(data)
+    if (!logs) {
+      // Keep the last view and any arriving events, but never merge rows
+      // or overrun counts across processes after a restart.
+      if (entries.value.length && entries.value[0]!.ring_id !== ring) entries.value = []
+      if (logGap.value?.ring !== ring) logGap.value = undefined
+      discardPosition()
+      snapshotState.value = 'incomplete'
+      finishRefresh?.(false)
+      return
+    }
+    snapshotState.value = 'ready'
     // Check actual scroll before patching the DOM. A scrollbar drag may
     // have moved the viewport without any wheel or key event.
     if (pendingViewport && logContainer.value?.scrollTop !== pendingViewport.top) pendingViewport = undefined
@@ -791,7 +840,12 @@ const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
   open: openStream,
   close: closeStream,
   idle: () => { connState.value = 'idle' },
-  clearScope: () => { entries.value = []; logGap.value = undefined; loadError.value = '' },
+  clearScope: () => {
+    entries.value = []
+    logGap.value = undefined
+    loadError.value = ''
+    snapshotState.value = 'waiting'
+  },
 })
 
 watch([searchInput, historical], ([text, archive], _, onCleanup) => {
@@ -1093,7 +1147,13 @@ usePageRefresh(() => {
             {{ connLabel[connState] }}
           </span>
           <span class="text-slate-400 tabular-nums">
-            缓冲 {{ total }} / {{ capacity }} · 视图 <span class="font-semibold text-slate-200">{{ visibleLogs.length }}</span> 条
+            <span
+              v-if="snapshotState === 'incomplete'"
+              role="alert"
+              class="text-amber-300"
+            >快照不完整{{ live && connState === 'open' ? '，可重连' : '' }}</span>
+            <template v-else>缓冲 {{ total }} / {{ capacity }}</template>
+            · 视图 <span class="font-semibold text-slate-200">{{ visibleLogs.length }}</span> 条
           </span>
         </LogConsoleHeader>
         <div
@@ -1116,18 +1176,13 @@ usePageRefresh(() => {
               />
             </span>
             <p class="text-sm font-semibold text-slate-200">
-              {{ pausedEmpty ? '实时订阅已暂停' : connState === 'connecting' ? '正在接入实时日志流…' : '当前过滤条件下暂无日志' }}
+              {{ emptyOutput.title }}
             </p>
             <p
-              v-if="connState !== 'connecting'"
+              v-if="emptyOutput.hint"
               class="max-w-md text-xs leading-relaxed text-slate-400"
             >
-              <template v-if="pausedEmpty">
-                点击「已暂停」恢复订阅，读取最新日志。
-              </template>
-              <template v-else>
-                尝试调整过滤条件或切换至 DEBUG+。输出级别可在「系统与协议配置 → 日志与调试」中调整。
-              </template>
+              {{ emptyOutput.hint }}
             </p>
           </div>
 

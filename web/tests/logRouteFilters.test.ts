@@ -619,7 +619,7 @@ function liveRows(protectedLogs = false, query: Record<string, unknown> = {}, sl
     source().frame('log', { ts: 'fixed', ts_ms: 1000, level: 'INFO', name: 'test', message, ring_seq })
   }
   const snapshot = (ring_seq: number, messages: string[]) => source().frame('snapshot', {
-    ring_seq, logs: messages.map(message => ({ ts_ms: 1000, message })),
+    ring_seq, logs: messages.map(message => ({ ts: 'fixed', ts_ms: 1000, level: 'INFO', message })),
   })
   const shown = () => ui.d.entries.value.map((x: { message: string }) => x.message)
   return { ...ui, source, ready, row, snapshot, shown, flush: () => jest.advanceTimersByTime(100) }
@@ -631,7 +631,7 @@ const backToLive = {
   height: 710, anchor: { ring: 'A', seq: 72, offset: 55, top: 310 },
 }
 const linkedRow = (ring_seq: number) => ({
-  level: 'WARNING', request_id: 'req-A', ring_seq, message: 'match',
+  ts: 'fixed', level: 'WARNING', request_id: 'req-A', ring_seq, message: 'match',
 })
 function slot(saved?: ReturnType<ReturnSlot['take']>) {
   return { commit: mock(), take: () => saved, displace: mock((read: () => unknown) => read()), jump: mock() }
@@ -985,7 +985,7 @@ test('clearing while a scroll batch is waiting only drops rows before the cut', 
 test('paused minimum level filters the retained snapshot and just-flushed rows without discarding either', async () => {
   const ui = liveRows(); ui.ready('A', 4)
   const old = ui.source()
-  const logs = ['INFO', 'WARNING', 'ERROR', 'CRITICAL'].map((level, i) => ({ level, ring_seq: i + 1, message: level }))
+  const logs = ['INFO', 'WARNING', 'ERROR', 'CRITICAL'].map((level, i) => ({ ts: 'fixed', level, ring_seq: i + 1, message: level }))
   old.frame('snapshot', { logs })
   ui.row(5, 'queued')
   old.frame('log', { level: 'ERROR', ring_seq: 6, message: 'late error' })
@@ -1009,7 +1009,7 @@ test('paused minimum level filters the retained snapshot and just-flushed rows w
 test('a stricter level applies through debounce, ready and interruption, until a new snapshot takes over', async () => {
   const ui = liveRows(); ui.ready()
   const old = ui.source()
-  old.frame('snapshot', { logs: [{ level: 'INFO' }, { level: 'ERROR' }] })
+  old.frame('snapshot', { logs: ['INFO', 'ERROR'].map(level => ({ ts: 'fixed', level, message: level })) })
   ui.d.level.value = 'ERROR'
   await nextTick()
   jest.advanceTimersByTime(299)
@@ -1023,7 +1023,7 @@ test('a stricter level applies through debounce, ready and interruption, until a
   ui.flush()
   expect(ui.d.visibleLogs.value).toHaveLength(1)
   ui.ready('B')
-  ui.source().frame('snapshot', { logs: [{ level: 'CRITICAL', message: 'replacement' }] })
+  ui.source().frame('snapshot', { logs: [{ ts: 'fixed', level: 'CRITICAL', message: 'replacement' }] })
   expect(ui.shown()).toEqual(['replacement'])
   ui.d.level.value = 'DEBUG'
   expect(ui.d.visibleLogs.value).toEqual(ui.d.entries.value)
@@ -1033,7 +1033,7 @@ test('legacy rows preserve level aliases and the INFO fallback when filtering lo
   const ui = liveRows()
   ui.source().frame('ready', { total: 8 })
   const levels = ['DEBUG', undefined, 'unknown', 'INFO', 'warn', ' WARNING ', 'Error', 'fatal']
-  ui.source().frame('snapshot', { logs: levels.map(level => ({ level })) })
+  ui.source().frame('snapshot', { logs: levels.map(level => ({ ts: 'fixed', level, message: '' })) })
   ui.d.live.value = false
   await nextTick()
   for (const [minimum, count] of [['ERROR', 2], ['WARNING', 4], ['INFO', 7], ['DEBUG', 8]] as const) {
@@ -1044,7 +1044,7 @@ test('legacy rows preserve level aliases and the INFO fallback when filtering lo
 
 test('the fast path rechecks the level of a new batch even after an all-critical snapshot', () => {
   const ui = liveRows(); ui.ready()
-  ui.source().frame('snapshot', { logs: [{ level: 'CRITICAL', message: 'first' }] })
+  ui.source().frame('snapshot', { logs: [{ ts: 'fixed', level: 'CRITICAL', message: 'first' }] })
   ui.source().frame('log', { level: 'DEBUG', message: 'lower' })
   ui.row(3, 'info'); ui.flush()
   expect(ui.shown()).toEqual(['first', 'lower', 'info'])
@@ -1078,7 +1078,7 @@ test('same-position reconnect stays stable but replacement rings and cursorless 
   const ui = liveRows(false, { search: 'hit' })
   const snapshot = (ring_id?: string) => {
     ui.source().frame('ready', { ring_id, ring_seq: 1 })
-    ui.source().frame('snapshot', { logs: [{ ring_seq: 1, level: 'INFO', message: 'hit' }] })
+    ui.source().frame('snapshot', { logs: [{ ts: 'fixed', ring_seq: 1, level: 'INFO', message: 'hit' }] })
     return ui.d.visibleLogs.value
   }
   const first = snapshot('A')
@@ -1184,7 +1184,6 @@ test('topbar live refresh times out when there is no snapshot and leaves the str
   const ui = liveRows()
   const completed = mock(() => {})
   const refresh = refreshCurrentPage().then(result => { completed(); return result })
-  ui.source().frame('snapshot', { malformed: true })
   jest.advanceTimersByTime(14999); await flushRefreshFeedback()
   expect(completed).not.toHaveBeenCalled()
   jest.advanceTimersByTime(1)
@@ -1194,6 +1193,145 @@ test('topbar live refresh times out when there is no snapshot and leaves the str
   ui.snapshot(1, ['late but usable'])
   expect(ui.d.loadError.value).toBe('')
   expect(ui.shown()).toEqual(['late but usable'])
+})
+
+test('opening the socket and receiving ready do not confirm an empty view', async () => {
+  const ui = liveRows()
+  ui.source().onopen!()
+  ui.ready('A', 100)
+  expect(ui.d.emptyOutput.value.title).toContain('接入')
+  ui.source().frame('snapshot', { count: 0, logs: [] })
+  expect(ui.d.emptyOutput.value.title).toContain('暂无日志')
+  await ui.navigate({ model: 'other' })
+  jest.advanceTimersByTime(300)
+  ui.ready('A', 110)
+  expect(ui.d.emptyOutput.value.title).toContain('接入')
+  ui.source().frame('snapshot', { count: 1, logs: [] })
+  expect(ui.d.emptyOutput.value.title).toContain('无法确认')
+})
+
+test('a broken snapshot fails refresh promptly without losing the retained rows or their gap', async () => {
+  const ui = liveRows()
+  ui.ready('A', 5); ui.snapshot(5, ['old'])
+  ui.source().frame('gap', gap(6, 7))
+  ui.row(108, 'pending')
+  const refresh = refreshCurrentPage()
+  ui.ready('A', 140)
+  const retained = ui.d.visibleLogs.value
+  ui.source().frame('snapshot', { count: 1, logs: [] })
+  await flushRefreshFeedback()
+  expect(await Promise.race([refresh, 'pending'])).toBe(false)
+  expect(ui.d.snapshotState.value).toBe('incomplete')
+  expect(ui.d.visibleLogs.value).toBe(retained)
+  expect(ui.shown()).toEqual(['old', 'pending'])
+  expect(ui.d.logGap.value.count).toBe(2)
+  expect(ui.source().closed).toBe(false)
+  ui.row(141, 'live'); ui.flush()
+  jest.advanceTimersByTime(15000)
+  expect(ui.shown()).toEqual(['old', 'pending', 'live'])
+  expect(ui.d.loadError.value).toBe('')
+  ui.source().onerror!()
+  ui.ready('A', 160)
+  expect(ui.d.snapshotState.value).toBe('incomplete')
+  ui.source().frame('snapshot', { count: 0, logs: [], ring_seq: 160 })
+  expect(ui.d.snapshotState.value).toBe('ready')
+  expect(ui.d.logGap.value).toBeUndefined()
+  expect(ui.shown()).toEqual([])
+})
+
+test('check a snapshot as one result before reconciling positions or searching its fields', () => {
+  const ui = liveRows(false, { search: 'missing' })
+  ui.ready('A', 7); ui.snapshot(7, ['old'])
+  const first = linkedRow(8)
+  const bad = [
+    null, {}, { logs: null }, { logs: [{}] }, { logs: [], count: null }, { logs: [first], count: '1' },
+    { logs: [first], count: 0 }, { logs: [first], count: 2 }, { logs: [first], ring_seq: 7 },
+    { logs: [first], ring_seq: -1 }, { logs: [first, first] }, { logs: [first, linkedRow(7)] },
+    ...[null, { ts: null }, { level: 1 }, { message: undefined }, { request_id: 9 }, { model: [] },
+      { account_id: 3 }, { category: {} }, { name: 1 }, { stage: true }, { sig_meta: { fingerprints: 'fp' } },
+      { ring_seq: 8.5 }].map(row => ({ logs: [first, row === null ? null : { ...linkedRow(9), ...row }], count: 2 })),
+  ]
+  for (const frame of bad) {
+    ui.source().frame('snapshot', frame)
+    expect(ui.shown()).toEqual(['old'])
+    expect(ui.d.visibleLogs.value).toEqual([])
+  }
+  ui.source().dispatchEvent(new MessageEvent('snapshot', { data: '{' }))
+  expect(ui.shown()).toEqual(['old'])
+  expect(ui.d.snapshotState.value).toBe('incomplete')
+})
+
+test('count describes the wire rows, not the ring, displayed matches or survivors of a clear', async () => {
+  const ui = liveRows(false, { search: 'missing' })
+  const refresh = refreshCurrentPage()
+  ui.ready('A', 80)
+  ui.source().frame('clear', cleared(5))
+  const meta = { fingerprints: null }
+  const logs = [linkedRow(2), linkedRow(6), { ...linkedRow(40), sig_meta: meta }]
+  ui.source().frame('snapshot', { logs, count: 3, ring_seq: 80 })
+  expect(await refresh).toBe(true)
+  expect(ui.d.visibleLogs.value).toEqual([])
+  expect(ui.shown()).toEqual(['match', 'match'])
+  ui.source().frame('snapshot', { logs: [linkedRow(41)], count: 0 })
+  ui.row(81, 'late')
+  ui.source().frame('clear', cleared(80))
+  ui.flush()
+  expect(ui.shown()).toEqual(['late'])
+  ui.source().frame('ready', { total: 900 })
+  ui.source().frame('snapshot', { logs: [{ ...linkedRow(2), ring_seq: undefined }] })
+  expect(ui.shown()).toEqual(['match'])
+})
+
+test('an incomplete replacement ring cannot combine its arrivals with the previous process', () => {
+  const ui = liveRows()
+  ui.ready('A', 9); ui.snapshot(9, ['old'])
+  ui.source().frame('gap', gap(10, 12))
+  ui.row(113, 'pending')
+  ui.ready('B', 1)
+  ui.source().frame('snapshot', { count: 1, logs: [] })
+  ui.source().frame('gap', gap(2, 3, 'B'))
+  ui.row(104, 'new'); ui.flush()
+  expect(ui.shown()).toEqual(['new'])
+  expect(ui.d.logGap.value.count).toBe(2)
+  expect(ui.d.snapshotState.value).toBe('incomplete')
+})
+
+test('pause keeps a failed snapshot visible; a new filter retires it and any late events', async () => {
+  const ui = liveRows()
+  ui.ready(); ui.snapshot(1, ['old'])
+  const stream = ui.source()
+  stream.frame('snapshot', { logs: [], count: 1 })
+  ui.d.live.value = false; await nextTick()
+  stream.frame('snapshot', { logs: [] })
+  expect(ui.shown()).toEqual(['old'])
+  expect(ui.d.snapshotState.value).toBe('incomplete')
+  await ui.navigate({ model: 'other' })
+  stream.frame('snapshot', { count: 2, logs: [] })
+  expect(ui.d.snapshotState.value).toBe('waiting')
+  expect(ui.shown()).toEqual([])
+})
+
+test('an obsolete ticket or snapshot cannot decide a newer protected refresh', async () => {
+  const late = Promise.withResolvers<{ ok: boolean; ticket: string }>()
+  const tickets = spyOn(systemApi, 'createLogStreamTicket')
+    .mockResolvedValueOnce({ ok: true, ticket: 'first' })
+    .mockReturnValueOnce(late.promise)
+    .mockResolvedValueOnce({ ok: true, ticket: 'current' })
+  const ui = liveRows(true)
+  await flushRefreshFeedback()
+  const old = ui.source()
+  const earlier = refreshCurrentPage()
+  const current = refreshCurrentPage()
+  expect(await earlier).toBe(refreshSuperseded)
+  const active = ui.source()
+  late.resolve({ ok: true, ticket: 'late' })
+  await flushRefreshFeedback()
+  expect(ui.source()).toBe(active)
+  expect(active.url).toContain('ticket=current')
+  old.frame('snapshot', { count: 1, logs: [] })
+  ui.ready(); active.frame('snapshot', { logs: [], count: 0 })
+  expect(await current).toBe(true)
+  expect(tickets).toHaveBeenCalledTimes(3)
 })
 
 test('changing scope cancels refresh feedback; paused live refresh does not start another stream', async () => {
@@ -1495,7 +1633,7 @@ test('replacing or leaving a protected stream aborts its unfinished ticket reque
 test('a reconnect reuses only surviving positions in the same ring, including incremental rows', () => {
   const ui = liveRows(); ui.ready('A', 4)
   const snapshot = (ring_seq: number, ...positions: number[]) => ui.source().frame('snapshot', {
-    ring_seq, logs: positions.map(seq => ({ ts_ms: 1000, message: 'same', ring_seq: seq })),
+    ring_seq, logs: positions.map(seq => ({ ts: 'fixed', ts_ms: 1000, level: 'INFO', message: 'same', ring_seq: seq })),
   })
   snapshot(4, 1, 3)
   ui.row(5, 'same'); ui.flush()
@@ -1521,7 +1659,7 @@ test('a legacy snapshot watermark is never used as a row identity', () => {
   const ui = liveRows(); ui.ready('A', 3)
   ui.snapshot(3, ['one', 'two'])
   ui.ready('A', 4)
-  ui.source().frame('snapshot', { ring_seq: 4, logs: [{ ring_seq: 3, message: 'three' }] })
+  ui.source().frame('snapshot', { ring_seq: 4, logs: [{ ts: 'fixed', level: 'INFO', ring_seq: 3, message: 'three' }] })
   expect(ui.shown()).toEqual(['three'])
   ui.snapshot(5, ['four', 'five'])
   ui.source().frame('clear', cleared(5))

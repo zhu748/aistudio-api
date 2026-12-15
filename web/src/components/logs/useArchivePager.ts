@@ -1,23 +1,10 @@
 import { computed, ref, shallowRef } from 'vue'
 import type { LogPage } from '@/api/operations.ts'
-import type { LogEntry } from '@/types'
-import { validLogPage } from './validLogPage.ts'
+import { validLogFields, validLogPage } from './validLogPage.ts'
 import { refreshSuperseded } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 type ReadResult = boolean | typeof refreshSuperseded
-
-// The archive can mix system and model logs. A request link is optional,
-// and Go encodes an empty fingerprint list as null on some signature rows.
-function archiveRow(row: LogEntry) {
-  const meta = row.sig_meta
-  const fingerprints = meta?.fingerprints
-  return (row.request_id == null || typeof row.request_id === 'string')
-    && (row.model == null || typeof row.model === 'string')
-    && (row.account_id == null || typeof row.account_id === 'string')
-    && (meta == null || (typeof meta === 'object' && !Array.isArray(meta)))
-    && (fingerprints == null || (Array.isArray(fingerprints) && fingerprints.every(fp => typeof fp === 'string')))
-}
 
 // Rows have no stable ID. Reuse a complete unchanged page only after a
 // shallow comparison of every JSON field. Nested metadata is read afresh.
@@ -68,7 +55,7 @@ export function useArchivePager<Filters>(
       for (;;) {
         const result = await readPage(page, filters, signal)
         if (signal.aborted) return refreshSuperseded
-        if (!validLogPage(result, page, archiveRow)) {
+        if (!validLogPage(result, page, validLogFields)) {
           error.value = '历史日志数据不完整，请刷新重试'
           return false
         }

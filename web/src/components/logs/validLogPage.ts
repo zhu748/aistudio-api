@@ -1,6 +1,18 @@
 import type { LogPage } from '@/api/operations.ts'
 import type { LogEntry } from '@/types'
 
+// Both log views can mix system and model logs. A request link is optional,
+// and Go encodes an empty fingerprint list as null on some signature rows.
+export function validLogFields(row: LogEntry) {
+  const meta = row.sig_meta
+  const fingerprints = meta?.fingerprints
+  return (row.request_id == null || typeof row.request_id === 'string')
+    && (row.model == null || typeof row.model === 'string')
+    && (row.account_id == null || typeof row.account_id === 'string')
+    && (meta == null || (typeof meta === 'object' && !Array.isArray(meta)))
+    && (fingerprints == null || (Array.isArray(fingerprints) && fingerprints.every(fp => typeof fp === 'string')))
+}
+
 // Archive and memory both count the matches in the snapshot they can read.
 // A partial archive omits unavailable files *before* counting. A short last
 // page, an empty page past the end and repeated identical rows are valid.
