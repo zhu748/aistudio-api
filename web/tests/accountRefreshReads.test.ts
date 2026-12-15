@@ -10,12 +10,13 @@ import { useConfirm } from '../src/composables/useConfirm.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
 import { createDetailReturn, detailReturnKey } from '../src/components/accounts/detailReturn.ts'
 import { createDirectoryFilters, directoryFiltersKey } from '../src/components/accounts/directoryFilters.ts'
+import { Node, renderer as tableRenderer } from './dashboardRenderer.ts'
 
 plugin({ name: 'account-refresh-tests', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'account-refresh' }, async ({ path }) => {
-    const filename = `${import.meta.dir}/../src/${path}.vue`
+    const filename = `${import.meta.dir}/../src/${path.replace('?render', '')}.vue`
     const { descriptor } = parse(await Bun.file(filename).text(), { filename })
-    return { contents: compileScript(descriptor, { id: 'account-refresh' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'account-refresh', inlineTemplate: path.endsWith('?render') }).content, loader: 'ts' }
   })
   build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) => {
     if (importer.startsWith('account-refresh:')) return { path, namespace: 'account-refresh-child' }
@@ -26,7 +27,12 @@ plugin({ name: 'account-refresh-tests', setup(build) {
       return { path: new URL(path, `file://${import.meta.dir}/../src/${filename}`).pathname }
     }
   })
-  build.onLoad({ filter: /.*/, namespace: 'account-refresh-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
+  build.onLoad({ filter: /.*/, namespace: 'account-refresh-child' }, ({ path }) => ({
+    contents: path.endsWith('/Modal.vue')
+      ? 'export default { inheritAttrs: false, render() { return this.$slots.default?.() } }'
+      : 'export default { render() { return null } }',
+    loader: 'js',
+  }))
 } })
 
 const { default: Dashboard } = await import('account-refresh:views/DashboardView')
@@ -110,6 +116,37 @@ test('accounts switch still refreshes the full report once after either success 
       'POST /rotation/next', 'GET /api/accounts', 'GET /api/accounts/active', 'GET /rotation',
     ]).flat())
   } finally { stop() }
+})
+
+test('recent request links distinguish generation from delivery using the history list labels', async () => {
+  const { default: RenderedTable } = await import('account-refresh:components/accounts/AccountTable?render')
+  const items = [
+    { result: 'success', delivery_state: 'awaiting_delivery' },
+    { result: 'awaiting_delivery' },
+    { result: 'cancelled', delivery_state: 'broken' },
+    { result: 'success', delivery_state: 'delivered' },
+    { result: 'error', delivery_state: null },
+  ].map((outcome, i) => ({ ...outcome, request_id: 'r' + i, model: 'M', started_at: 1, elapsed_ms: 3 }))
+  const reads = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items }))
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/accounts', component: {} }, { path: '/requests', component: {} },
+  ] })
+  await router.push('/accounts?account_id=A')
+  const pinia = createPinia(), accounts = [account('A')]
+  useAccountsStore(pinia).accounts = accounts
+  const root = new Node('root')
+  const app = tableRenderer.createApp(RenderedTable, { accounts, activeId: 'A' }).use(pinia).use(router)
+  app.mount(root)
+  try {
+    await Bun.sleep(0)
+    const links = root.find('a').filter(link => String(link.props.href).includes('request_id='))
+    expect(links.map(link => link.props.href)).toEqual(items.map(row => '/requests?request_id=' + row.request_id))
+    expect(links.map(link => link.label)).toEqual(
+      ['生成成功 · 等待交付', '等待交付', '已取消 · 交付中断', '成功', '失败']
+        .map(label => 'M' + label + ' · 3ms · ' + new Date(1000).toLocaleString()),
+    )
+    expect(reads).toHaveBeenCalledTimes(1)
+  } finally { app.unmount() }
 })
 
 test('an A → B → A detail transition cancels old recent-request reads and ignores their late responses', async () => {

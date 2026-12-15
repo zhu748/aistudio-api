@@ -7,7 +7,7 @@ import { validProfileRevision } from '@/api/accounts.ts'
 import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
-import { duration, resultLabels } from '@/utils/requests.ts'
+import { duration, requestResultLabel } from '@/utils/requests.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { accountHealth, countAccountHealth } from '@/utils/accountHealth.ts'
@@ -815,7 +815,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           >
             <span class="font-mono break-all">{{ request.model || '未解析模型' }}</span><span
               class="text-slate-500"
-            >{{ resultLabels[request.result] }} · {{ duration(request.elapsed_ms) }} ·
+            >{{ requestResultLabel(request) }} · {{ duration(request.elapsed_ms) }} ·
               {{ new Date(request.started_at * 1000).toLocaleString() }}</span>
           </router-link>
           <p
