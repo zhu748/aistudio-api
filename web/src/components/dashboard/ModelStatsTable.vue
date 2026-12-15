@@ -96,12 +96,21 @@ function toggle(name: string) {
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100">
+          <!-- Compare only visible values across snapshots. Pass the full,
+               current breakdown to the expanded row, never to hidden rows. -->
           <ModelStatsRow
             v-for="[name, row] in rows"
             :key="name"
-            :row="row"
             :name="name"
-            :expanded="expanded === name"
+            :details="expanded === name ? row : undefined"
+            :requests="row.requests"
+            :success="row.success"
+            :success-rate="row.success_rate"
+            :attempts="row.attempts"
+            :retry-rate="row.retry_rate"
+            :first-byte-p50-ms="row.first_byte_p50_ms"
+            :latency-p95-ms="row.latency_p95_ms"
+            :total-tokens="row.total_tokens"
             :since="since"
             :until="until"
             @toggle="toggle"

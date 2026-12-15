@@ -19,12 +19,16 @@ function mount(pinia = createPinia()) {
   const root = new Node('root')
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
   const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia).use(router)
+  const updates: string[] = []
+  app.mixin({ updated() {
+    if (typeof this.$props.name === 'string') updates.push(this.$props.name)
+  } })
   app.mount(root)
   unmount = () => app.unmount()
   const [input] = root.find('input'), [select] = root.find('select')
   const order = () => root.find('button').map(node => node.label)
   const toggle = async () => { (root.find('button')[0].props.onClick as () => void)(); await nextTick() }
-  return { root, router, props, input, select, order, toggle }
+  return { root, router, props, input, select, order, toggle, updates }
 }
 
 test('drill-down survives returning to the dashboard but not clearing history or changing sessions', async () => {
@@ -117,5 +121,79 @@ test.each(['模型 /+?&=%#', '未识别模型'])('model links preserve router na
     expect(router.currentRoute.value.fullPath).toBe(String(link.props.href))
     expect(router.currentRoute.value.path).toBe('/requests')
     expect(router.currentRoute.value.query).toEqual(link === failed ? { ...query, result: 'failed' } : query)
+  }
+})
+
+test('replacement snapshots update only changed summaries, not fresh but hidden breakdowns', async () => {
+  const { props, root, updates, toggle } = mount()
+  const breakdown = (name: string) => ({
+    ...item(8, 8), finish_reasons: { [name]: 8 }, accounts: [{ ...item(8, 8), account_id: name, name }],
+  })
+  props.stats = { alpha: item(3, 1), beta: item(6, 6), other: breakdown('fresh') }
+  await nextTick()
+  expect(updates).toEqual([])
+  props.stats = { alpha: item(4, 2), beta: item(6, 6), other: breakdown('newer') }
+  await nextTick()
+  expect(updates.splice(0)).toEqual(['alpha'])
+  await toggle()
+  expect(root.label).toContain('newer · 8')
+  expect(root.find('a')[3].label).toBe('newer')
+  expect(updates.splice(0)).toEqual(['other'])
+  props.stats = { alpha: item(4, 2), beta: item(6, 6), other: breakdown('current') }
+  await nextTick()
+  expect(updates).toEqual(['other'])
+  expect(root.label).not.toContain('newer')
+  expect(root.label).toContain('current · 8')
+  expect(root.find('a')[3].props.href).toContain('account_id=current')
+})
+
+test.each([
+  ['requests', 12345, 1, (12345).toLocaleString()],
+  ['success', 2, 2, '6'],
+  ['success_rate', 62.5, 1, '62.5%'],
+  ['attempts', 15, 3, '15'],
+  ['retry_rate', 37.5, 3, '37.5%'],
+  ['first_byte_p50_ms', 875, 4, '0.88s'],
+  ['latency_p95_ms', 2500, 5, '2.50s'],
+  ['total_tokens', 1234567, 6, (1234567).toLocaleString()],
+] as const)('refresh shows a standalone change to %s and its reset', async (key, value, col, expected) => {
+  const { root, props } = mount()
+  const row = root.find('tr')[1]
+  const cell = row.find('td')[col]
+  const initial = cell.label
+  props.stats = { ...props.stats, other: { ...item(8, 8), [key]: value } }
+  await nextTick()
+  expect(cell.label).not.toBe(initial)
+  expect(cell.label).toContain(expected)
+  if (key === 'success') {
+    const failed = row.find('a')[1]
+    expect(failed.props['aria-label']).toContain('6 次未成功')
+    expect(failed.props.class).toContain('text-rose-600')
+  }
+  props.stats.other = item(8, 8)
+  await nextTick()
+  expect(cell.label).toBe(initial)
+})
+
+test('existing anchors and handlers follow moving bounds even for unchanged summaries', async () => {
+  const { root, props, router } = mount()
+  const anchors = root.find('a')
+  for (const [since, until] of [[1.5, 9], [1.5, 12.25], [3, 12.25], [3, 5]]) {
+    props.stats = { alpha: item(3, 1), beta: item(6, 6), other: item(8, 8) }
+    Object.assign(props, { since, until })
+    await nextTick()
+    const current = root.find('a')
+    for (const [i, a] of anchors.entries()) {
+      expect(current[i]).toBe(a)
+      const query = router.resolve(String(a.props.href)).query
+      expect(query.since).toBe(String(since))
+      expect(query.until).toBe(String(until))
+      expect(query.result).toBe(i % 2 ? 'failed' : undefined)
+    }
+    const failed = anchors[1]
+    const event = new Event('click', { cancelable: true })
+    await (failed.props.onClick as (event: Event) => Promise<unknown>)(event)
+    expect(event.defaultPrevented).toBe(true)
+    expect(router.currentRoute.value.fullPath).toBe(String(failed.props.href))
   }
 })

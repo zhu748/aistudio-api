@@ -3,9 +3,22 @@ import { computed } from 'vue'
 import { useLink } from 'vue-router'
 import { ArrowUpRight } from 'lucide-vue-next'
 import type { ModelStatItem } from '@/types/stats.ts'
-import { formatMsAsSeconds, formatPercent } from './metricFormat.ts'
+import { formatCount, formatMsAsSeconds, formatPercent } from './metricFormat.ts'
 
-const props = defineProps<{ row: ModelStatItem; name: string; expanded: boolean; since?: number; until?: number }>()
+const props = defineProps<{
+  name: string
+  since?: number
+  until?: number
+  details?: ModelStatItem
+  requests: number
+  success: number
+  successRate?: number | null
+  attempts?: number
+  retryRate?: number | null
+  firstByteP50Ms?: number | null
+  latencyP95Ms?: number | null
+  totalTokens: number
+}>()
 const emit = defineEmits<{ toggle: [name: string] }>()
 
 function requestLink(failed = false) {
@@ -31,20 +44,20 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
   <tr
     :data-stats-row="name"
     class="model-summary hover:bg-slate-50/70"
-    :class="{ 'bg-brand-50': expanded }"
+    :class="{ 'bg-brand-50': !!details }"
   >
     <td class="p-4">
       <button
         class="inline-flex max-w-full items-center gap-2 text-left font-medium text-slate-900 hover:text-brand-700"
         data-stats-toggle
-        :aria-expanded="expanded"
+        :aria-expanded="!!details"
         @click="emit('toggle', name)"
       >
         <svg
           aria-hidden="true"
           viewBox="0 0 24 24"
           class="w-4 h-4 shrink-0 text-slate-500 transition-transform"
-          :class="expanded ? '' : '-rotate-90'"
+          :class="details ? '' : '-rotate-90'"
         >
           <path
             d="M6 9l6 6 6-6"
@@ -67,13 +80,13 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
         :href="href"
         data-stats-link="all"
         class="text-brand-700 font-semibold hover:underline"
-        :aria-label="`查看 ${name} 的 ${row.requests} 次调用`"
+        :aria-label="`查看 ${name} 的 ${requests} 次调用`"
         @click="navigate"
       >
-        {{ row.requests.toLocaleString() }}
+        {{ formatCount(requests) }}
       </a>
       <div class="text-xs text-slate-500 mt-1">
-        {{ formatPercent(row.success_rate) }}
+        {{ formatPercent(successRate) }}
       </div>
     </td>
     <td class="p-3 text-right">
@@ -84,15 +97,15 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       <a
         :href="failedHref"
         data-stats-link="failed"
-        :aria-label="`查看 ${name} 的 ${row.requests - row.success} 次未成功调用`"
+        :aria-label="`查看 ${name} 的 ${requests - success} 次未成功调用`"
         :class="
-          row.requests > row.success
+          requests > success
             ? 'text-rose-600 hover:underline font-semibold'
             : 'text-slate-400'
         "
         @click="showFailures"
       >
-        {{ row.requests - row.success }}
+        {{ requests - success }}
       </a>
     </td>
     <td class="p-3 text-right tabular-nums">
@@ -100,9 +113,9 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
         class="metric-label"
         aria-hidden="true"
       >尝试 / 重试率</span>
-      {{ row.attempts || 0 }}
+      {{ attempts || 0 }}
       <div class="text-xs text-slate-500 mt-1">
-        {{ formatPercent(row.retry_rate) }}
+        {{ formatPercent(retryRate) }}
       </div>
     </td>
     <td class="p-3 text-right tabular-nums">
@@ -110,25 +123,25 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
         class="metric-label"
         aria-hidden="true"
       >首包 P50</span>
-      {{ formatMsAsSeconds(row.first_byte_p50_ms) }}
+      {{ formatMsAsSeconds(firstByteP50Ms) }}
     </td>
     <td class="p-3 text-right tabular-nums">
       <span
         class="metric-label"
         aria-hidden="true"
       >耗时 P95</span>
-      {{ formatMsAsSeconds(row.latency_p95_ms) }}
+      {{ formatMsAsSeconds(latencyP95Ms) }}
     </td>
     <td class="p-4 text-right tabular-nums">
       <span
         class="metric-label"
         aria-hidden="true"
       >Token</span>
-      {{ row.total_tokens.toLocaleString() }}
+      {{ formatCount(totalTokens) }}
     </td>
   </tr>
   <tr
-    v-if="expanded"
+    v-if="details"
     :data-stats-row="name"
     class="model-details"
   >
@@ -137,7 +150,13 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       class="bg-slate-50 px-4 sm:px-6 py-4 whitespace-normal wrap-anywhere"
     >
       <div class="flex flex-wrap gap-x-6 gap-y-3 text-xs text-slate-600">
-        <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ formatMsAsSeconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ formatMsAsSeconds(row.first_byte_p95_ms) }}</span><a
+        <span>输入 {{ formatCount(details.prompt_tokens) }}</span>
+        <span>输出 {{ formatCount(details.completion_tokens) }}</span>
+        <span>思考 {{ formatCount(details.reasoning_tokens || 0) }}</span>
+        <span>缓存 {{ formatCount(details.cached_tokens || 0) }}</span>
+        <span>总耗时 P50 {{ formatMsAsSeconds(details.latency_p50_ms) }}</span>
+        <span>首包 P95 {{ formatMsAsSeconds(details.first_byte_p95_ms) }}</span>
+        <a
           :href="href"
           data-stats-link="detail"
           class="inline-flex items-center gap-1 text-brand-700"
@@ -148,13 +167,13 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       </div>
       <div class="flex flex-wrap gap-2 mt-3">
         <span
-          v-for="(count, reason) in row.finish_reasons"
+          v-for="(count, reason) in details.finish_reasons"
           :key="reason"
           class="px-2 py-1 rounded bg-white border border-slate-200 text-xs"
         >{{ reason }} · {{ count }}</span>
       </div>
       <div
-        v-if="row.accounts?.length"
+        v-if="details.accounts?.length"
         class="mt-4 overflow-x-auto rounded-lg border border-slate-200 bg-white"
       >
         <table class="w-full text-xs whitespace-nowrap">
@@ -179,7 +198,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
           </thead>
           <tbody class="divide-y divide-slate-100">
             <tr
-              v-for="account in row.accounts"
+              v-for="account in details.accounts"
               :key="account.account_id"
             >
               <td class="p-3">
@@ -208,7 +227,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
                 {{ formatMsAsSeconds(account.latency_p95_ms) }}
               </td>
               <td class="p-3 text-right">
-                {{ account.total_tokens.toLocaleString() }}
+                {{ formatCount(account.total_tokens) }}
               </td>
             </tr>
           </tbody>
