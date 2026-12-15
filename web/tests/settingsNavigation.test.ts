@@ -45,6 +45,18 @@ class Host extends EventTarget {
   constructor(readonly tag: string, private focused: (el: Host) => void) { super() }
   top = 0
   getBoundingClientRect() { return { top: this.top } }
+  headerBottom = 0
+  get scrollPadding() { return this.headerBottom ? 96 : 0 }
+  get ownerDocument() {
+    return {
+      querySelector: (selector: string) => selector === 'header.sticky' && this.headerBottom
+        ? { getBoundingClientRect: () => ({ bottom: this.headerBottom }) } : null,
+      defaultView: {
+        getComputedStyle: () => ({ scrollPaddingTop: this.scrollPadding ? this.scrollPadding + 'px' : 'auto' }),
+        scrollBy: ({ top }: { top: number }) => { this.top -= top },
+      },
+    }
+  }
   value = ''
   selectionStart = 0
   selectionEnd = 0
@@ -63,7 +75,7 @@ class Host extends EventTarget {
     this.value = value
     this.dispatchEvent(new Event('input'))
   }
-  scrollIntoView() { this.top = 0 }
+  scrollIntoView() { this.top = this.scrollPadding }
   focus() {
     this.focused(this)
     this.fire('onFocus', new Event('focus'))
@@ -478,6 +490,30 @@ test('manually activated tabs move focus without mounting; focus returns to sele
   await nextTick()
   expect(models.props.tabindex).toBe(-1)
   expect(general.props.tabindex).toBe(0)
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+test.each([
+  [-12, 77, 96],
+  [0, 77, 96],
+  [12, 77, 96],
+  [76.5, 77, 96.5],
+  [77, 77, 77],
+  [90, 77, 90],
+  [90, 121.5, 122],
+])('activating a new category reveals a covered panel (top %p, header %p)', async (top, bottom, expected) => {
+  const { tab, panel, keydown, focus, read } = await mount()
+  const content = panel('general').parent!
+  content.top = top
+  content.headerBottom = bottom
+  tab('general').fire('onClick')
+  await keydown(tab('general'), 'ArrowDown')
+  expect(content.top).toBe(top)
+  tab('transport').fire('onClick')
+  await nextTick()
+  expect(content.top).toBe(expected)
+  expect(focus()).toBe(tab('transport'))
+  expect(tab('transport').props['aria-selected']).toBeTrue()
   expect(read).toHaveBeenCalledTimes(1)
 })
 

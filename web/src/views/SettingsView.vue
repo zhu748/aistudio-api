@@ -59,10 +59,18 @@ const tablist = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
 
 function switchTab(tab: SettingsTab) {
-  // Sticky desktop tabs can be used far down a long form.
   const panel = content.value
-  if (tab !== activeTab.value && panel && panel.getBoundingClientRect().top < 0) {
-    panel.scrollIntoView({ block: 'start' })
+  if (tab !== activeTab.value && panel) {
+    // The sticky header can cover a positive top. Its actual edge
+    // decides visibility; the root's extra spacing is only for landing.
+    const doc = panel.ownerDocument
+    const view = doc.defaultView
+    const top = panel.getBoundingClientRect().top
+    const edge = doc.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
+    if (top < edge && view) {
+      const inset = parseFloat(view.getComputedStyle(doc.documentElement).scrollPaddingTop) || 0
+      view.scrollBy({ top: Math.floor(top - Math.max(edge, inset)) })
+    }
   }
   activeTab.value = tab
   focusedTab.value = tab
