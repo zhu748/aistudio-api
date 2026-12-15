@@ -4,12 +4,16 @@ import { integerInput } from './integerInput.ts'
 
 type LoggingConfig = Partial<UpdateLoggingConfigResponse>
 
+// Match Go's strings.TrimSpace for blank input; leave nonblank paths to the server.
+const blankDirectory = (text: string) => /^\p{White_Space}*$/u.test(text)
+
 function formValues(cfg: LoggingConfig) {
   return {
     level: cfg.log_level || 'INFO',
     dump_requests: Boolean(cfg.dump_requests),
     dump_to_file: Boolean(cfg.dump_to_file),
-    dump_dir: cfg.dump_dir || 'dumps',
+    // Unset on the server is valid and distinct from an unfinished edit ('').
+    dump_dir: cfg.dump_dir && !blankDirectory(cfg.dump_dir) ? cfg.dump_dir : undefined,
     upstream_snapshot_keep: String(cfg.upstream_snapshot_keep ?? 10),
   }
 }
@@ -25,6 +29,10 @@ export function useLoggingDraft(initial: LoggingConfig) {
   const local = shallowReactive<Partial<Form>>({})
   const afterSubmit = shallowReactive<Partial<Form>>({})
   const form = computed<Readonly<Form>>(() => ({ ...accepted.value, ...local, ...afterSubmit }))
+  const directoryInvalid = computed(() => {
+    const dir = form.value.dump_dir
+    return dir !== undefined && blankDirectory(dir)
+  })
   const debugEnvActive = ref(Boolean(initial.debug_env_active))
   // Keep the numeric comparison in the normal per-field merge, but don't
   // feed its canonical value back to the browser between keystrokes.
@@ -38,6 +46,10 @@ export function useLoggingDraft(initial: LoggingConfig) {
     const base = (changedByRead ? local[key] : undefined) ?? accepted.value[key]
     if (value === base) delete target[key]
     else target[key] = value
+  }
+
+  function undoDirectory() {
+    if (!changedByRead) delete local.dump_dir
   }
 
   function inputSnapshotKeep(value: string | number | null) {
@@ -83,6 +95,7 @@ export function useLoggingDraft(initial: LoggingConfig) {
   }
 
   function beginSave(): UpdateLoggingConfigRequest | undefined {
+    if (directoryInvalid.value) throw new Error('请输入附加日志文件目录')
     if (!Object.keys(local).length) return
     // GET includes effective environment values and the resolved directory.
     // Only the pending edits belong in the write, never the whole display form.
@@ -109,5 +122,8 @@ export function useLoggingDraft(initial: LoggingConfig) {
     }
   }
 
-  return { form, debugEnvActive, edit, editSnapshotKeep, snapshotEdit, inputSnapshotKeep, receive, beginSave, endSave }
+  return {
+    form, debugEnvActive, edit, directoryInvalid, undoDirectory,
+    editSnapshotKeep, snapshotEdit, inputSnapshotKeep, receive, beginSave, endSave,
+  }
 }

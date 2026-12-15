@@ -216,3 +216,16 @@ test('exact retention equivalents stay clean, including during a save; clearing 
   d.editSnapshotKeep(null) // Only a genuinely empty native input emits null.
   expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 10 })
 })
+
+test('a blank directory draft is never serialized or confirmed by an unset directory', () => {
+  const d = useLoggingDraft({ ...initial, dump_dir: '' })
+  d.edit('dump_requests', true)
+  for (const text of ['', ' ', '\u0085', '　\t']) {
+    d.edit('dump_dir', text)
+    d.receive({ ...initial, dump_dir: '' })
+    expect(() => d.beginSave()).toThrow('目录')
+    expect(d.form.value.dump_dir).toBe(text)
+  }
+  d.edit('dump_dir', 'dumps')
+  expect(d.beginSave()).toEqual({ dump_requests: true, dump_dir: 'dumps' })
+})

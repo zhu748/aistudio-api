@@ -1890,13 +1890,97 @@ async function mountLogging() {
   const section = () => ui.panel('general')
   const select = () => ui.findCard('ConfigSelect')!
   const keep = () => section().find(n => n.props.label === '成功快照保留条数')!
+  const directory = () => section().find(n => n.props.label === '相对或绝对目录路径')!
   const button = (label: string) => section().find(n => n.props['data-card'] === 'Button.vue' && n.content.includes(label))!
   const submit = () => button('保存日志配置').fire('onClick')
   const remove = () => button('全部清理').fire('onClick')
   const edit = () => select().fire('onUpdate:modelValue', 'WARNING')
   const toasts = () => useToastStore().toasts.map(t => t.type)
-  return { ...ui, inventory, save, clear, section, select, keep, button, submit, remove, edit, toasts }
+  return { ...ui, inventory, save, clear, section, select, keep, directory, button, submit, remove, edit, toasts }
 }
+
+test('erasing the directory does not prepend the template value to the next keystroke', async () => {
+  const ui = await mountLogging()
+  ui.read.mockResolvedValue(updated)
+  await refreshCurrentPage()
+  for (const part of ['dump', 'dum', 'du', 'd', null, 'x']) {
+    ui.directory().fire('onUpdate:modelValue', part)
+    await nextTick()
+    expect(ui.directory().props['model-value']).toBe(part ?? '')
+    expect(ui.button('保存日志配置').props.disabled).toBe(part === null)
+  }
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ dump_dir: 'x' }]])
+})
+
+test('an unfinished directory blocks all fields through a late read and category switch', async () => {
+  const ui = await mountLogging()
+  ui.edit()
+  const cfg = Promise.withResolvers<typeof updated>()
+  ui.read.mockReturnValueOnce(cfg.promise)
+  const loading = refreshCurrentPage()
+  ui.directory().fire('onUpdate:modelValue', null)
+  ui.tab('transport').fire('onClick'); await settingsTick()
+  cfg.resolve({ ...updated, log_level: 'INFO', dump_dir: 'fixture-a' })
+  await loading
+  ui.tab('general').fire('onClick'); await settingsTick()
+  for (const text of ['', ' ', '　', '\u0085']) {
+    if (text) ui.directory().fire('onUpdate:modelValue', text)
+    await nextTick()
+    expect(ui.directory().props['model-value']).toBe(text)
+    expect(ui.directory().props['aria-invalid']).toBeTrue()
+    expect(ui.button('保存日志配置').props.disabled).toBeTrue()
+    await ui.submit()
+  }
+  ui.button('填入 dumps').fire('onClick')
+  await nextTick()
+  expect(ui.directory().props['model-value']).toBe('dumps')
+  expect(ui.button('保存日志配置').props.disabled).toBeFalse()
+  expect(ui.save).not.toHaveBeenCalled()
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ level: 'WARNING', dump_dir: 'dumps' }]])
+  expect(ui.clear).not.toHaveBeenCalled()
+})
+
+test('an unset directory is not a blank edit; undo preserves both it and other edits', async () => {
+  const ui = await mountLogging()
+  ui.read.mockResolvedValue({ ...updated, dump_dir: '' })
+  await refreshCurrentPage()
+  ui.keep().fire('onUpdate:modelValue', '009')
+  await nextTick()
+  expect(ui.directory().props['model-value']).toBe('')
+  expect(ui.directory().props['aria-invalid']).toBeFalse()
+  expect(ui.button('保存日志配置').props.disabled).toBeFalse()
+  ui.directory().fire('onUpdate:modelValue', 'temporary')
+  ui.directory().fire('onUpdate:modelValue', null)
+  await refreshCurrentPage(); await nextTick()
+  expect(ui.button('保存日志配置').props.disabled).toBeTrue()
+  ui.button('撤销').fire('onClick')
+  await nextTick()
+  expect(ui.directory().props['aria-invalid']).toBeFalse()
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ upstream_snapshot_keep: 9 }]])
+})
+
+test.each([true, false])('a late logging reply (accepted: %p) cannot replace a newer empty directory', async accepted => {
+  const ui = await mountLogging()
+  const ack = Promise.withResolvers<typeof logged>()
+  ui.save.mockReturnValueOnce(ack.promise)
+  ui.directory().fire('onUpdate:modelValue', 'fixture-a')
+  const saving = ui.submit()
+  ui.directory().fire('onUpdate:modelValue', null)
+  ui.read.mockResolvedValue({ ...updated, dump_dir: 'fixture-a' })
+  if (accepted) ack.resolve({ ...logged, dump_dir: 'fixture-a' })
+  else ack.reject(new ApiError(400, 'invalid'))
+  await saving; await settingsTick()
+  expect(ui.directory().props['model-value']).toBe('')
+  expect(ui.button('保存日志配置').props.disabled).toBeTrue()
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ dump_dir: 'fixture-a' }]])
+  ui.directory().fire('onUpdate:modelValue', 'fixture-b')
+  await ui.submit()
+  expect(ui.save.mock.calls.at(-1)).toEqual([{ dump_dir: 'fixture-b' }])
+})
 
 test('deleting the last digit does not insert 10; default and save require separate clicks', async () => {
   const ui = await mountLogging()

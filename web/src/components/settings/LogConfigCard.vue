@@ -37,7 +37,7 @@ const props = defineProps<{
 
 const toast = useToastStore()
 const draft = useLoggingDraft(props.initialConfig ?? {})
-const { form, debugEnvActive, snapshotEdit } = draft
+const { form, debugEnvActive, directoryInvalid, snapshotEdit } = draft
 watch(() => props.initialConfig, cfg => { if (cfg) draft.receive(cfg) })
 
 const session = getTokenGeneration()
@@ -106,7 +106,7 @@ const logLevels = [
 
 function disabled(action: LoggingAction) {
   if (!props.initialConfig || pending.value) return true
-  if (action === 'save') return !!snapshotEdit.value?.invalid
+  if (action === 'save') return directoryInvalid.value || !!snapshotEdit.value?.invalid
   const stats = snapshotStats.value
   return !(stats?.success || (action === 'all' && stats?.error))
 }
@@ -262,11 +262,42 @@ async function handleWrite(action: LoggingAction) {
           <span>附加日志文件目录</span>
         </div>
         <ConfigInput
-          :model-value="form.dump_dir"
+          id="settings-dump-dir"
+          :model-value="form.dump_dir ?? ''"
           label="相对或绝对目录路径"
-          placeholder="dumps"
-          @update:model-value="draft.edit('dump_dir', String($event || 'dumps'))"
+          :required="form.dump_dir !== undefined"
+          :aria-invalid="directoryInvalid"
+          aria-describedby="settings-dump-dir-hint"
+          @update:model-value="draft.edit('dump_dir', String($event ?? ''))"
         />
+        <div
+          id="settings-dump-dir-hint"
+          role="status"
+          class="flex flex-wrap items-center gap-x-2 text-xs min-h-7"
+          :class="directoryInvalid ? 'text-amber-800' : 'text-slate-600'"
+        >
+          <template v-if="directoryInvalid || form.dump_dir === undefined">
+            {{ directoryInvalid ? '请输入目录' : '未设置' }}
+            <Button
+              size="xs"
+              @click="draft.edit('dump_dir', 'dumps')"
+            >
+              填入 dumps
+            </Button>
+            <Button
+              v-if="directoryInvalid"
+              size="xs"
+              aria-label="撤销目录修改"
+              :disabled="pending === 'save'"
+              @click="draft.undoDirectory"
+            >
+              撤销
+            </Button>
+          </template>
+          <template v-else>
+            模板默认值：dumps
+          </template>
+        </div>
       </div>
     </div>
 
