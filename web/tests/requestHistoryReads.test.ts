@@ -47,7 +47,10 @@ function staged<T>() {
   return {
     calls,
     read: (signal?: AbortSignal) => new Promise<Response>((resolve, fail) => {
-      calls.push({ signal, fail, reply: (value, status = 200) => resolve(Response.json(value, { status })) })
+      calls.push({
+        signal, fail, reply: (value, status = 200) =>
+          resolve(status === 204 ? new Response(null, { status }) : Response.json(value, { status })),
+      })
       signal?.addEventListener('abort', () => fail(signal.reason), { once: true })
     }),
   }
@@ -265,10 +268,17 @@ test.each([true, false])('a previous session cannot announce a late clear result
   expect(ui.history).toHaveLength(ok ? 2 : 1)
 })
 
+const current: RequestSummary = {
+  request_id: 'req_a', model: 'models/alpha', requested_model: null,
+  account_id: 'a1', account_name: 'Eve Smith', key_id: 'k1', protocol: 'openai',
+  started_at: 100.25, elapsed_ms: 30000, attempt_count: 2, result: 'running',
+  stage: null, status_code: 0, is_stream: false, first_byte_ms: null, total_tokens: null,
+}
+
 test.each(['active', 'history'])('a request finishing between snapshots is shown only once (%s replies first)', async first => {
   const ui = setup()
-  const finished = { request_id: 'finished', result: 'success', started_at: 1 } as RequestSummary
-  const pending = { request_id: 'pending', result: 'running', started_at: 1 } as RequestSummary
+  const finished = { ...current, request_id: 'finished', result: 'success', started_at: 1 }
+  const pending = { ...current, request_id: 'pending', started_at: 1 }
   const history = () => ui.history[0].reply({ ...page(1, 64), items: [finished] })
   const active = () => ui.active[0].reply({
     total: 2, items: [{ ...finished, result: 'running' }, pending],
@@ -300,7 +310,7 @@ test.each(['active', 'history'])('a request finishing between snapshots is shown
 
 test('a slow shared active read cannot revive a completed request after leaving its page', async () => {
   const ui = setup()
-  const finished = { request_id: 'done', result: 'success' } as RequestSummary
+  const finished = { ...current, request_id: 'done', result: 'success' }
   ui.history[0].reply({ ...page(1, 64), items: [finished] })
   await flush()
   await ui.state.turn(1)
@@ -325,17 +335,17 @@ test('clearing finished rows also supersedes the pre-clear active snapshot', asy
   await clearing
   ui.history[1].reply(page(1, 0))
   ui.options[1].reply(opts)
-  ui.active[0].reply({ total: 1, items: [{ request_id: 'already-cleared', result: 'running' } as RequestSummary] })
+  ui.active[0].reply({ total: 1, items: [{ ...current, request_id: 'already-cleared' }] })
   await flush()
   expect(ui.state.visibleActive.value).toEqual([])
   expect(ui.active[0].signal?.aborted).toBe(true)
   await ui.navigate({ model: 'm' })
   // A late cleanup from the old read must not discard the shared replacement.
   expect(ui.active).toHaveLength(2)
-  const current = { request_id: 'still-running', model: 'm', result: 'running' } as RequestSummary
-  ui.active[1].reply({ total: 1, items: [current] })
+  const survivor = { ...current, request_id: 'still-running', model: 'm' }
+  ui.active[1].reply({ total: 1, items: [survivor] })
   await flush()
-  expect(ui.state.visibleActive.value).toEqual([current])
+  expect(ui.state.visibleActive.value).toEqual([survivor])
 })
 
 test('a search after changing time zone keeps both exact instants of a repeated minute', () =>
@@ -366,7 +376,7 @@ test('an edit that matches the new zone projection still replaces the old second
 test('active rows and filter submissions use the same inclusive decimal window as stored history', async () => {
   const raw = { since: '1_0.5', until: '2_0' }
   const ui = setup(raw)
-  const items = [10, 10.5, 20, 21].map(started_at => ({ request_id: String(started_at), started_at } as RequestSummary))
+  const items = [10, 10.5, 20, 21].map(started_at => ({ ...current, request_id: String(started_at), started_at }))
   ui.active[0].reply({ items, total: items.length })
   await flush()
   expect(ui.state.visibleActive.value).toEqual(items.slice(1, 3))
@@ -380,7 +390,7 @@ test('active rows and filter submissions use the same inclusive decimal window a
 test('slow requests use the same decimal threshold for the checkbox and active rows without rewriting deep links', async () => {
   const ui = setup({ min_elapsed_ms: '3_0_000' })
   const items = [null, 0, 29999.999, 30000, 30000.25].map((elapsed_ms, i) =>
-    ({ request_id: String(i), elapsed_ms } as RequestSummary))
+    ({ ...current, request_id: String(i), elapsed_ms }))
   ui.active[0].reply({ items, total: items.length })
   await flush()
   for (const raw of ['3_0_000', '3e+4', '30000']) {
@@ -407,7 +417,7 @@ test('slow requests use the same decimal threshold for the checkbox and active r
 })
 
 const activeAttempts = [0, 1, 2, 3].map(attempt_count =>
-  ({ request_id: String(attempt_count), attempt_count } as RequestSummary))
+  ({ ...current, request_id: String(attempt_count), attempt_count }))
 
 test('truthy retry deep links filter active rows and survive an unrelated query unchanged', async () => {
   const ui = setup({ retried: 'True' })
@@ -486,13 +496,6 @@ test('invalid retry deep links are neither normalized nor silently turned into a
   expect(ui.queries()).toEqual({ retried: 'true', search: '2' })
   expect(ui.state.visibleActive.value).toEqual(activeAttempts.slice(2, 3))
 })
-
-const current: RequestSummary = {
-  request_id: 'req_a', model: 'models/alpha', requested_model: null,
-  account_id: 'a1', account_name: 'Eve Smith', key_id: 'k1', protocol: 'openai',
-  started_at: 100.25, elapsed_ms: 30000, attempt_count: 2, result: 'running',
-  stage: null, status_code: 0, is_stream: false, first_byte_ms: null, total_tokens: null,
-}
 
 test('deep links use one effective value per filter for list, download, drafts and active rows', async () => {
   const selected = {
@@ -605,11 +608,106 @@ test('normalizing a repeated link still retries exactly once and shares the outs
   expect(ui.history).toHaveLength(2)
   expect(ui.active).toHaveLength(1)
   ui.history[1].reply(page(1, 0))
-  ui.active[0].reply({ items: [current, { ...current, elapsed_ms: 29999 }], total: 2 })
+  ui.active[0].reply({ items: [current, { ...current, request_id: 'fast', elapsed_ms: 29999 }], total: 2 })
   await retry
   expect(ui.state.error.value).toBe('')
   expect(ui.state.visibleActive.value).toEqual([current])
 })
+
+test('a missing first active list is not a settled empty list; history and a later retry still work', async () => {
+  const ui = setup()
+  ui.active[0].reply(empty, 204)
+  ui.history[0].reply(page(1, 2))
+  await flush()
+  expect(ui.state.active.value).toBeUndefined()
+  expect(ui.state.activeError.value).not.toBe('')
+  expect(ui.state.total.value).toBe(2)
+  expect(ui.state.error.value).toBe('')
+  const retry = refreshCurrentPage()
+  ui.active[1].reply(empty)
+  ui.history[1].fail(new Error('history offline'))
+  ui.options[1].reply(opts)
+  expect(await retry).toBe(false)
+  expect(ui.state.active.value).toEqual([])
+  expect(ui.state.activeError.value).toBe('')
+  expect(ui.state.error.value).toBe('history offline')
+})
+
+test.each(['success', 'incomplete', 'failure'])('a late active %s cannot update another session', async mode => {
+  const ui = setup()
+  setToken('')
+  if (mode === 'failure') ui.active[0].fail(new Error('offline'))
+  else ui.active[0].reply(mode === 'success' ? { items: [current], total: 1 } : { items: [], total: 1 })
+  await flush()
+  expect(ui.state.active.value).toBeUndefined()
+  expect(ui.state.activeError.value).toBe('')
+})
+
+test('a broken active list never replaces the previous snapshot, even across local filters', async () => {
+  const ui = setup()
+  const first = { ...current, request_id: 'before', started_at: 99 }
+  const other = { ...current, request_id: 'different', account_id: 'a2' }
+  ui.active[0].reply({ items: [first, other, current], total: 3 })
+  ui.history[0].reply(page(1, 0))
+  await flush()
+  const saved = ui.state.active.value
+  await ui.navigate({ since: '100.25', account_id: 'a1', search: 'eve' })
+  const failures = [
+    null, {}, { items: [] }, { items: null, total: 0 }, { items: [], total: 1 },
+    ...[null, current, { ...other, request_id: '' }, { ...other, model: 1 },
+      { ...other, started_at: null }, { ...other, account_name: {} }, { ...other, attempt_count: -1 },
+      { ...other, account_id: null }, { ...other, key_id: 0 }, { ...other, requested_model: [] },
+      { ...other, elapsed_ms: '5' }, { ...other, result: 'success' },
+    ].map(row => ({ items: [first, current, row], total: 3 })),
+  ]
+  for (const [i, value] of failures.entries()) {
+    const pending = refreshCurrentPage()
+    ui.active[i + 1].reply(value as typeof empty)
+    ui.history.at(-1)!.reply({ ...page(1, 1), items: [{ ...current, request_id: 'finished', result: 'success' }] })
+    ui.options.at(-1)!.reply(opts)
+    expect(await pending).toBe(false)
+    expect(ui.state.activeError.value).not.toBe('')
+    expect(ui.state.active.value === saved).toBe(true)
+    expect(ui.state.visibleActive.value).toEqual([current])
+  }
+  expect(ui.active).toHaveLength(1 + failures.length)
+  const retry = refreshCurrentPage()
+  ui.active.at(-1)!.reply(empty)
+  ui.history.at(-1)!.reply(page(1, 0))
+  ui.options.at(-1)!.reply(opts)
+  expect(await retry).toBe(true)
+  expect(ui.state.activeError.value).toBe('')
+  expect(ui.state.visibleActive.value).toEqual([])
+})
+
+test.each(['refresh', 'poll'])('a failed active %s labels old rows, removes completed IDs and keeps the right detail', mode =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    const other = { ...current, request_id: 'retired', model: 'original' }
+    ui.active[0].reply({ total: 2, items: [other, current] })
+    ui.history[0].reply(page(1, 0))
+    ui.options[0].reply(opts)
+    await flush()
+    const live = () => root.find('section').find(n => n.props['aria-labelledby'] === 'active-requests-title')!
+    const button = live().find('button')[1]
+    if (mode === 'poll') document.dispatchEvent(new Event('visibilitychange'))
+    else void refreshCurrentPage()
+    ui.active[1].reply({ items: [], total: 2 })
+    ui.history[1].reply({ ...page(1, 1), items: [{ ...other, result: 'success' }] })
+    ui.options[1]?.reply(opts)
+    await flush()
+    expect(root.label).toContain('执行中状态暂不可用')
+    expect(live().find('h2')[0].label).toContain('上次读取')
+    expect(live().find('button')).toHaveLength(1)
+    expect(live().find('button')[0] === button).toBe(true)
+    expect(button.label).toContain('上次')
+    const open = button.props.onClick as () => void
+    open()
+    await nextTick()
+    expect(ui.queries().request_id).toBe(current.request_id)
+    expect(ui.active).toHaveLength(2)
+  }))
 
 test.each(['refresh', 'poll'])('a %s preserves a confirmed empty page through failure and retry', mode =>
   withReturn(async () => {
@@ -1607,7 +1705,7 @@ test.each(['history', 'active', 'snapshot', 'empty', 'finished', 'rapid', 'filte
     expect([ui.history.length, ui.options.length, ui.active.length]).toEqual([1, 1, 1])
   }))
 
-test.each(['active failure', 'history failure', 'snapshot failure', 'wheel', 'edit', 'focusin', 'blur', 'entry', 'clear', 'session', 'leave', 'detail'])(
+test.each(['active failure', 'incomplete failure', 'history failure', 'snapshot failure', 'wheel', 'edit', 'focusin', 'blur', 'entry', 'clear', 'session', 'leave', 'detail'])(
   'do not reclaim scroll while waiting for active after %s', kind => withReturn(async visit => {
     const ui = await fromActive(visit)
     if (kind === 'snapshot failure') {
@@ -1625,6 +1723,7 @@ test.each(['active failure', 'history failure', 'snapshot failure', 'wheel', 'ed
     if (kind === 'focusin') Object.assign(document, { activeElement: { closest: (s: string) => s === 'main' } })
     if (['wheel', 'edit', 'focusin', 'blur'].includes(kind)) visit.browser.dispatchEvent(new Event(kind === 'edit' ? 'input' : kind))
     if (kind === 'active failure') ui.active[0].fail(new Error('offline'))
+    else if (kind === 'incomplete failure') ui.active[0].reply({ items: [], total: 1 })
     else ui.active[0].reply(running)
     await flush()
     if (kind.includes('failure')) {

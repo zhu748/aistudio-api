@@ -135,13 +135,39 @@ const optionReads = useReadOwner()
 const activeReads = useReadOwner()
 let pendingActive: { result: Promise<boolean>; finished: Set<string> } | undefined
 
+// The live endpoint returns the whole list, not a page. Check what the
+// buttons and local filters use before replacing any part of a good snapshot.
+const optionalText = (value: string | null) => value == null || typeof value === 'string'
+function validActive(response: Awaited<ReturnType<typeof operationsApi.active>>) {
+  if (!Array.isArray(response?.items) || response.total !== response.items.length) return false
+  if (!response.items.length) return true
+  const ids = new Set<string>()
+  for (const row of response.items) {
+    if (typeof row?.request_id !== 'string' || !row.request_id || ids.has(row.request_id)
+      || row.result !== 'running' || !Number.isFinite(row.started_at)
+      || !Number.isSafeInteger(row.attempt_count) || row.attempt_count < 0
+      || (row.elapsed_ms != null && !Number.isFinite(row.elapsed_ms))
+      || typeof row.account_id !== 'string' || typeof row.key_id !== 'string' || typeof row.model !== 'string'
+      || !optionalText(row.account_name) || !optionalText(row.requested_model)
+      || !optionalText(row.protocol) || !optionalText(row.stage)) return false
+    ids.add(row.request_id)
+  }
+  return true
+}
+
+// An unrelated history page should not invalidate the filtered live list.
+function unfinished(items: RequestSummary[], finished: Set<string>) {
+  if (!finished.size || !items.some(row => finished.has(row.request_id))) return items
+  return items.filter(row => !finished.has(row.request_id))
+}
+
 // 两份快照可能跨过同一请求的完成点。已完成的 ID 不再显示为执行中；
 // 慢查询跨页复用时，只保留这次读取期间见过的 ID，读取结束即释放。
 watch(rows, items => {
   if (!items.length || (!pendingActive && !active.value?.length)) return
   const finished = pendingActive?.finished ?? new Set<string>()
   for (const row of items) finished.add(row.request_id)
-  if (active.value?.length) active.value = active.value.filter(row => !finished.has(row.request_id))
+  if (active.value?.length) active.value = unfinished(active.value, finished)
 }, { flush: 'sync' })
 
 // Active rows are filtered locally, so changing the history URL does not require another GET.
@@ -150,14 +176,19 @@ async function readActive(): Promise<boolean> {
   const signal = activeReads.begin()
   if (!signal) return false
   const finished = new Set(rows.value.map(row => row.request_id))
+  const current = () => activeReads.owns(signal) && viewSession === getTokenGeneration()
   const result = operationsApi.active(signal)
     .then(response => {
-      if (!activeReads.owns(signal)) return false
-      active.value = response.items.filter(row => !finished.has(row.request_id))
+      if (!current()) return false
+      if (!validActive(response)) {
+        activeError.value = '请求列表不完整，请刷新重试'
+        return false
+      }
+      active.value = unfinished(response.items, finished)
       activeError.value = ''
       return true
     }, err => {
-      if (activeReads.owns(signal)) activeError.value = errorMessage(err, '执行状态加载失败')
+      if (current()) activeError.value = errorMessage(err, '执行状态加载失败')
       return false
     })
     .finally(() => {
@@ -922,7 +953,7 @@ usePageRefresh(refresh)
           aria-hidden="true"
           class="size-4"
         />
-        正在执行
+        {{ activeError ? '上次读取时正在执行' : '正在执行' }}
         <span class="rounded-full bg-white px-2 py-0.5 text-xs tabular-nums">{{ visibleActive.length }}</span>
       </h2>
       <button
@@ -937,7 +968,7 @@ usePageRefresh(refresh)
         }}<span class="text-slate-400 font-normal text-xs ml-2">{{
           row.account_name || row.account_id || '等待调度'
         }}</span></span><span class="flex flex-wrap items-center gap-1.5 text-xs text-brand-700">
-          {{ stageLabels[row.stage || ''] || row.stage }} · {{ duration(row.elapsed_ms) }} · {{ row.attempt_count }} 次尝试
+          {{ activeError ? '上次状态：' : '' }}{{ stageLabels[row.stage || ''] || row.stage || '—' }} · {{ duration(row.elapsed_ms) }} · {{ row.attempt_count }} 次尝试
           <ChevronRight
             aria-hidden="true"
             class="size-3.5"
