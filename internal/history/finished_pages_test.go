@@ -2,7 +2,10 @@ package history
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -418,5 +421,118 @@ func TestSummaryWindowCountsKeysBeforeFiltering(t *testing.T) {
 	}
 	if narrow, err := f.narrowWindow(t.Context(), tx); err != nil || !narrow {
 		t.Fatalf("200 keys: narrow=%t err=%v", narrow, err)
+	}
+}
+
+// Deep pages must keep SQL's ID tie-breaker and apply the whole filter
+// before skipping. Missing optional indexes may require a key sort, but
+// never reading the status of an off-page row to perform that sort.
+func TestDeepSummaryPage(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 1803)
+				INSERT INTO finished_requests SELECT printf('请求%04d',i), 1000.25+i/600, 'm',
+					CASE WHEN i%2=0 THEN '账号' ELSE '' END, CASE WHEN i%2=0 THEN '' ELSE 'k' END,
+					'success',200,json_object('total_tokens',i) FROM ids`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func() {
+				t.Helper()
+				for _, tc := range []struct {
+					f                              QueryFilters
+					page, size, total, first, step int
+				}{
+					{QueryFilters{}, 9, 200, 1804, 203, 1},
+					{QueryFilters{Since: 1001.25, Until: 1001.25}, 9, 50, 600, 799, 1},
+					{QueryFilters{AccountID: "账号", Until: 1002.25}, 9, 50, 900, 998, 2},
+					{QueryFilters{KeyID: "k", Since: 1001.25}, 13, 50, 602, 603, 2},
+					{QueryFilters{KeyID: "__anonymous__"}, 9, 50, 902, 1002, 2},
+					{QueryFilters{AccountID: "__unassigned__"}, 9, 50, 902, 1003, 2},
+				} {
+					rows, n, err := s.QuerySummaryPage(t.Context(), tc.page, tc.size, tc.f)
+					if err != nil || n != tc.total || len(rows) != min(tc.size, n-(tc.page-1)*tc.size) {
+						t.Fatalf("%+v: got %d/%d, err=%v", tc, len(rows), n, err)
+					}
+					for j, r := range rows {
+						i := tc.first - j*tc.step
+						if r.RequestID != fmt.Sprintf("请求%04d", i) || fmt.Sprint(r.TotalTokens) != fmt.Sprint(i) {
+							t.Fatalf("%+v: row %d = %+v", tc, j, r)
+						}
+					}
+				}
+			}
+			check()
+			_, err = s.db.Exec(`DROP INDEX finished_requests_order;
+				DROP INDEX finished_requests_account_time;
+				DROP INDEX finished_requests_key_time;
+				CREATE TEMP VIEW finished_requests AS SELECT request_id, started_at, model, account_id, key_id, result,
+					CASE WHEN request_id IN ('请求0003','请求1803') THEN abs(-9223372036854775808) ELSE status_code END AS status_code,
+					payload FROM main.finished_requests`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check()
+			if _, _, err := s.QuerySummaryPage(t.Context(), 10, 200, QueryFilters{}); err == nil {
+				t.Fatal("missing error on the page containing the bad row")
+			}
+		})
+	}
+}
+
+func TestSummaryCancelledDuringLastRow(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 400)
+		INSERT INTO finished_requests SELECT i, 1000, 'm', 'a', 'k', 'success', 200, '{}' FROM ids`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rows, total, err := queryPage(ctx, s, 401, 1, QueryFilters{}, pageSummaries, func(*sql.Rows) (bool, bool, error) {
+		cancel()
+		return true, true, nil
+	})
+	if !errors.Is(err, context.Canceled) || rows != nil || total != 0 {
+		t.Fatalf("cancelled page = %v/%d, err=%v", rows, total, err)
+	}
+}
+
+func BenchmarkDeepSummaryPage(b *testing.B) {
+	const n = 8192
+	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 7, n)
+	b.Cleanup(s.Close)
+	if s.db == nil {
+		b.Fatal("history unavailable")
+	}
+	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1 < ?)
+		INSERT INTO requests SELECT printf('req_%032x',(i*131)%?), 1000.25+i/4, 'm',
+			'a'||(i%2), 'k'||(i%4), 'success', 200, '{"protocol":"openai"}' FROM ids`, n, n)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		f                 QueryFilters
+		page, size, total int
+	}{
+		{"first", QueryFilters{}, 1, 50, n},
+		{"time", QueryFilters{}, 100, 50, n},
+		{"window", QueryFilters{Since: 1000.25, Until: 3000.25}, 100, 50, 8004},
+		{"account", QueryFilters{AccountID: "a0"}, 70, 50, n / 2},
+		{"key", QueryFilters{KeyID: "k3"}, 39, 50, n / 4},
+		{"maxPageSize", QueryFilters{}, 40, 200, n},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				items, total, err := s.QuerySummaryPage(b.Context(), tc.page, tc.size, tc.f)
+				if err != nil || total != tc.total || len(items) != tc.size {
+					b.Fatalf("got %d/%d err=%v", len(items), total, err)
+				}
+			}
+		})
 	}
 }

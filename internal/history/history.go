@@ -1046,6 +1046,9 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	pageSize = max(1, pageSize)
 	pageIndex := max(page, 1) - 1
 	if total == 0 || pageIndex > (total-1)/pageSize {
@@ -1071,7 +1074,12 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 				items = append(items, item)
 			}
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// EOF can win the race with database/sql observing cancellation
+		// during the last row. Don't report that page as successful.
+		return ctx.Err()
 	}
 
 	var query string
@@ -1093,7 +1101,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 				}
 			}
 		}
-		query = projection + finishedSource + where + finishedPage
+		query = filters.summaryPage(projection, where, offset, pageSize)
 	} else {
 		column := "detail"
 		if s.utf8 {

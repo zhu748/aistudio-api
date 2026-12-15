@@ -66,6 +66,23 @@ func (f QueryFilters) recentSummaries(projection, where string, args []any, tota
 		where + finishedPage, append(params, args...)
 }
 
+// On a WITHOUT ROWID table SQLite can seek the primary key for every
+// skipped row, even with an index in page order. For deep pages covered
+// by the time, account/time or key/time indexes, skip on keys alone.
+// Keep the direct scan for shallow pages: the join has to sort the
+// returned summaries again. Require at least eight pages of skipped
+// keys, with a floor of two full-size pages even for tiny reads.
+func (f QueryFilters) summaryPage(projection, where string, offset, size int) string {
+	if offset < max(2*maxSummaryPageSize, 8*size) ||
+		f.Model != "" || f.Result != "" || f.Search != "" || f.Protocol != "" ||
+		(f.Retried != nil && *f.Retried) || f.MinElapsed > 0 ||
+		(f.KeyID != "" && f.AccountID != "") {
+		return projection + finishedSource + where + finishedPage
+	}
+	return projection + " FROM (SELECT request_id, started_at" + finishedSource + where + finishedPage +
+		") CROSS JOIN finished_requests USING (request_id, started_at)" + finishedOrder
+}
+
 // The model and exact-result indexes lack the page ordering. Keep the
 // direct join for the usual time-, key- and account-ordered scans.
 // column is a fixed SQL expression; filter values remain bound parameters.
