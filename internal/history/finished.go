@@ -21,7 +21,7 @@ const (
 
 // The model and exact-result indexes are not in page order. Leave
 // time-ordered account/key lookups and unindexed filters alone.
-func (f QueryFilters) hasUnorderedSummaryFilter() bool {
+func (f QueryFilters) hasUnorderedFilter() bool {
 	return f.AccountID == "" && f.KeyID == "" &&
 		(f.Model != "" || (f.Result != "" && f.Result != "failed"))
 }
@@ -31,11 +31,16 @@ func (f QueryFilters) hasUnorderedSummaryFilter() bool {
 // Only favor that range if it fits in one maximum-size summary page.
 // A short duration alone says nothing about the number of rows.
 func (f QueryFilters) narrowWindow(ctx context.Context, tx *sql.Tx) (bool, error) {
-	if !f.hasUnorderedSummaryFilter() || !(f.Since > 0 || f.Until > 0) {
+	if !f.hasUnorderedFilter() || !(f.Since > 0 || f.Until > 0) {
 		return false, nil
 	}
 	where, args := (QueryFilters{Since: f.Since, Until: f.Until}).conditions(false)
-	query := "SELECT NOT EXISTS (SELECT 1" + finishedSource + where + " LIMIT 1 OFFSET ?)"
+	// LIMIT bounds matches, not visits. On an older journal without the
+	// order index a small (or empty) window can still cost a full scan.
+	// CASE skips that probe without a second round trip or a required index.
+	query := `SELECT CASE WHEN EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='finished_requests' AND name='finished_requests_order'
+	) THEN NOT EXISTS (SELECT 1` + finishedSource + where + " LIMIT 1 OFFSET ?) ELSE 0 END"
 	var narrow bool
 	err := tx.QueryRowContext(ctx, query, append(args, maxSummaryPageSize)...).Scan(&narrow)
 	return narrow, err
@@ -49,7 +54,7 @@ func (f QueryFilters) recentSummaries(projection, where string, args []any, tota
 	limit := min(total/16, 1024)
 	// The total already counts only rows passing search and JSON filters.
 	// A miss can still inspect JSON for nonmatches within this prefix.
-	if offset > limit-size || !f.hasUnorderedSummaryFilter() {
+	if offset > limit-size || !f.hasUnorderedFilter() {
 		return "", nil
 	}
 	keys := "SELECT request_id, started_at" + finishedSource

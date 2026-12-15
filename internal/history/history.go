@@ -645,12 +645,16 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		return result, err
 	}
 	if db != nil {
-		where, params := opts.conditions(false)
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return result, err
 		}
 		defer tx.Rollback()
+		narrow, err := opts.narrowWindow(ctx, tx)
+		if err != nil {
+			return result, err
+		}
+		where, params := opts.conditions(narrow)
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, params...).Scan(&result.Total); err != nil {
 			return result, err
 		}
@@ -1034,12 +1038,9 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return nil, 0, err
 	}
 	defer tx.Rollback()
-	var narrow bool
-	if kind == pageSummaries {
-		narrow, err = filters.narrowWindow(ctx, tx)
-		if err != nil {
-			return nil, 0, err
-		}
+	narrow, err := filters.narrowWindow(ctx, tx)
+	if err != nil {
+		return nil, 0, err
 	}
 	where, args := filters.conditions(narrow)
 	var total int

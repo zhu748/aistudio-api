@@ -397,6 +397,92 @@ func TestNarrowSummaryWindow(t *testing.T) {
 	}
 }
 
+// Make a visit to a key outside the window observable, not just the
+// projection of its document. A model/result index walk hits that key
+// even if all of the requested documents are near the end of the index.
+func TestNarrowDetailWindow(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 399)
+				INSERT INTO requests SELECT printf('%04d',i), 1000.25+i/4,
+					CASE WHEN i%2=0 THEN 'm' ELSE 'models/m' END, 'a', 'k', 'success', 200,
+					json_object('request_id',printf('%04d',i),'protocol','openai') FROM ids;
+				CREATE TEMP VIEW finished_requests AS SELECT * FROM main.finished_requests
+					WHERE CASE WHEN request_id='0000' THEN abs(-9223372036854775808) ELSE 1 END`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(f QueryFilters, rows []Record, first, count int) {
+				t.Helper()
+				if len(rows) != count {
+					t.Fatalf("%+v: got %d rows, want %d", f, len(rows), count)
+				}
+				for j, row := range rows {
+					if want := fmt.Sprintf("%04d", first-j); row.RequestID != want {
+						t.Fatalf("%+v: row %d = %s, want %s", f, j, row.RequestID, want)
+					}
+				}
+			}
+			for _, f := range []QueryFilters{
+				{Model: "models/m", Protocol: "openai", Since: 1050.25, Until: 1099.25},
+				{Result: "success", Since: 1050.25},
+			} {
+				rows, n, err := s.QueryPage(t.Context(), 4, 50, f)
+				if err != nil || n != 200 {
+					t.Errorf("%+v: total=%d err=%v", f, n, err)
+				} else {
+					check(f, rows, 249, 50)
+				}
+
+				var dst bytes.Buffer
+				result, err := s.Export(t.Context(), &dst, f, true, 1<<20)
+				if err != nil || result.Count != 200 || result.Total != 200 || result.Truncated {
+					t.Errorf("%+v: export=%+v err=%v", f, result, err)
+					continue
+				}
+				var items []Record
+				if err := json.Unmarshal(dst.Bytes(), &items); err != nil {
+					t.Fatal(err)
+				}
+				check(f, items, 399, 200)
+			}
+			bad := QueryFilters{Model: "m", Until: 1000.25}
+			if _, _, err := s.QueryPage(t.Context(), 1, 50, bad); err == nil {
+				t.Fatal("missing in-window error")
+			}
+			var dst bytes.Buffer
+			if _, err := s.Export(t.Context(), &dst, bad, true, 1<<20); err == nil {
+				t.Fatal("missing export error")
+			}
+		})
+	}
+}
+
+// A journal without the time index must not scan the whole projection
+// just to decide whether to hint a query for a model that doesn't exist.
+func TestWindowProbeWithoutTimeIndex(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	s.db.SetMaxOpenConns(1)
+	_, err := s.db.Exec(`DROP INDEX finished_requests_order;
+		INSERT INTO finished_requests VALUES ('id',1000,'m','a','k','success',200,'{}');
+		CREATE TEMP VIEW finished_requests AS SELECT * FROM main.finished_requests
+			WHERE abs(-9223372036854775808)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	f := QueryFilters{Model: "missing", Since: 999}
+	if narrow, err := f.narrowWindow(t.Context(), tx); err != nil || narrow {
+		t.Fatalf("narrow=%v err=%v", narrow, err)
+	}
+}
+
 // A single timestamp can contain more than a page of keys, even if the
 // selected model only matches once. Don't steer those scans by time.
 func TestSummaryWindowCountsKeysBeforeFiltering(t *testing.T) {
