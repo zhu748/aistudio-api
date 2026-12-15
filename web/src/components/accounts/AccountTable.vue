@@ -20,6 +20,7 @@ import { useDetailReturn } from './detailReturn.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
+import { quotaResetCountdown } from './quotaReset.ts'
 import { useAccountBatch } from './useAccountBatch.ts'
 import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
@@ -268,25 +269,7 @@ function toggleAllModels() {
   forceExpandAllModels.value = !forceExpandAllModels.value
 }
 
-// PST midnight countdown
-const hoursUntilPacificMidnight = computed(() => {
-  const now = new Date(clock.value)
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Los_Angeles',
-      hour: 'numeric',
-      minute: 'numeric',
-      hour12: false,
-    }).formatToParts(now)
-    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24
-    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0)
-    return `${23 - h}h ${59 - m}m`
-  } catch {
-    const utcNow = now.getTime() + now.getTimezoneOffset() * 60000
-    const pacificNow = new Date(utcNow - 8 * 3600000)
-    return `${23 - pacificNow.getHours()}h ${59 - pacificNow.getMinutes()}m`
-  }
-})
+const resetCountdown = computed(() => quotaResetCountdown(clock.value))
 
 const cleaningGhosts = ref(false)
 
@@ -367,10 +350,10 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       </div>
       <span
         class="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600"
-        title="美西时间 00:00 (PST/PDT) 自动重置每日模型配额计数"
+        title="美西时间 00:00 (PST/PDT) 重置每日模型配额计数，按浏览器时钟显示剩余整分钟"
       >
         <Clock class="size-3.5 text-brand-600" />
-        配额重置 <strong class="font-mono font-medium tabular-nums">{{ hoursUntilPacificMidnight }}</strong>
+        配额重置 <strong class="font-mono font-medium tabular-nums">{{ resetCountdown }}</strong>
       </span>
     </div>
 
