@@ -666,7 +666,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		if s.utf8 {
 			column = "CASE WHEN octet_length(detail) <= ? THEN CAST(detail AS BLOB) END"
 		}
-		rows, err := tx.QueryContext(ctx, opts.detailPage(column, where), append(args, maxExportRows, 0)...)
+		rows, err := tx.QueryContext(ctx, opts.detailPage(column, where, 0, maxExportRows), append(args, maxExportRows, 0)...)
 		if err != nil {
 			return result, err
 		}
@@ -1107,7 +1107,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		if s.utf8 {
 			column = "CAST(detail AS BLOB)"
 		}
-		query = filters.detailPage(column, where)
+		query = filters.detailPage(column, where, offset, pageSize)
 	}
 	if err := read(query, args); err != nil {
 		return nil, 0, err

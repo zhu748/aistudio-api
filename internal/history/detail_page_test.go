@@ -269,3 +269,103 @@ func TestNullDetailIsNotAnEmptyRecord(t *testing.T) {
 		t.Errorf("page with null detail: %d/%d err=%v", len(rows), n, err)
 	}
 }
+
+// Without a time index, sorting documents instead of keys would read
+// off-page bodies and even the last body before returning the first.
+func TestDeepDetailPage(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 1803)
+				INSERT INTO requests SELECT printf('请求%04d',i), 1000.25+i/600,'m',
+				 CASE WHEN i%2=0 THEN '账号' ELSE '' END, CASE WHEN i%2=0 THEN '' ELSE 'k' END,
+				 'success',200,CASE i WHEN 202 THEN 'null' WHEN 201 THEN '{' WHEN 200 THEN ''
+				  ELSE json_object('request_id',printf('请求%04d',i),'payload',json('{"n":9007199254740993}')) END FROM ids;
+				CREATE TEMP VIEW requests AS SELECT request_id,
+				 CASE WHEN request_id IN ('请求1803','请求0002') THEN abs(-9223372036854775808) ELSE payload END AS payload
+				 FROM main.requests WHERE request_id != '请求0000'`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func() {
+				t.Helper()
+				for _, tc := range []struct {
+					f                        QueryFilters
+					size, total, first, step int
+				}{
+					{QueryFilters{}, 200, 1804, 203, 1},
+					{QueryFilters{Since: 1001.25, Until: 1001.25}, 50, 600, 799, 1},
+					{QueryFilters{AccountID: "账号"}, 50, 902, 1002, 2},
+					{QueryFilters{KeyID: "k"}, 50, 902, 1003, 2},
+				} {
+					rows, n, err := s.QueryPage(t.Context(), 9, tc.size, tc.f)
+					if err != nil || n != tc.total {
+						t.Fatalf("%+v: total=%d err=%v", tc, n, err)
+					}
+					j := 0
+					for k := range tc.size {
+						i := tc.first - k*tc.step
+						if i >= 200 && i <= 202 {
+							continue // Bad documents occupy their slots.
+						}
+						if j >= len(rows) || rows[j].RequestID != fmt.Sprintf("请求%04d", i) || string(rows[j].Payload) != `{"n":9007199254740993}` {
+							t.Fatalf("%+v: missing or wrong row %d at %d/%d", tc, i, j, len(rows))
+						}
+						j++
+					}
+					if len(rows) != j {
+						t.Fatalf("%+v: got %d rows, want %d", tc, len(rows), j)
+					}
+				}
+			}
+			check()
+			if _, err := s.db.Exec("DROP INDEX finished_requests_order; DROP INDEX finished_requests_account_time; DROP INDEX finished_requests_key_time"); err != nil {
+				t.Fatal(err)
+			}
+			check()
+
+			// Page 10 starts with 0003; the read of 0002 must fail only after
+			// that row, and must discard the partial result.
+			scanned := 0
+			rows, n, err := queryPage(t.Context(), s, 10, 200, QueryFilters{}, pageDetails, func(r *sql.Rows) (string, bool, error) {
+				scanned++
+				var body string
+				err := r.Scan(&body)
+				return body, true, err
+			})
+			if scanned != 1 || err == nil || rows != nil || n != 0 {
+				t.Fatalf("scanned=%d result=%v/%d err=%v", scanned, rows, n, err)
+			}
+			if rows, n, err := s.QueryPage(t.Context(), 1804, 1, QueryFilters{}); err == nil || rows != nil || n != 0 {
+				t.Fatalf("missing document: got %d/%d err=%v", len(rows), n, err)
+			}
+		})
+	}
+}
+
+func BenchmarkDeepDetailPage(b *testing.B) {
+	const n = 8192
+	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 7, n)
+	b.Cleanup(s.Close)
+	if s.db == nil {
+		b.Fatal("history unavailable")
+	}
+	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1 < ?)
+		INSERT INTO requests SELECT printf('req_%032x',(i*131)%?),1000.25+i/4,'m','a','k','success',200,
+			json_object('request_id',printf('req_%032x',(i*131)%?),'protocol','openai') FROM ids`, n, n, n)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct{ page, size int }{{1, 50}, {9, 50}, {100, 50}, {40, 200}} {
+		b.Run(fmt.Sprintf("page%d-size%d", tc.page, tc.size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				items, count, err := s.QueryPage(b.Context(), tc.page, tc.size, QueryFilters{})
+				if err != nil || count != n || len(items) != tc.size {
+					b.Fatalf("got %d/%d err=%v", len(items), count, err)
+				}
+			}
+		})
+	}
+}
