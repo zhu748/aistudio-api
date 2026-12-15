@@ -5,25 +5,25 @@ import {
   createMemoryHistory, createRouter, routeLocationKey, RouterLink, routerKey, type RouteLocationNormalizedLoaded,
 } from 'vue-router'
 import { getToken, setToken } from '../src/api/client.ts'
-import { createModelReturn, modelReturnKey } from '../src/composables/modelReturn.ts'
+import { createStatsReturn, statsReturnKey } from '../src/composables/statsReturn.ts'
 import { useSystemStore } from '../src/stores/system.ts'
 import { Node, renderer } from './dashboardRenderer.ts'
 
-const { default: Table } = await import('../src/components/dashboard/ModelStatsTable.vue')
+const { default: Table } = await import('../src/components/dashboard/StatsTables.vue')
 const first = { search: 'alpha', sort: 'errors', expanded: 'alpha' }
 const second = { search: 'beta', sort: 'latency', expanded: 'beta' }
 const empty = { search: '', sort: 'requests', expanded: '' }
 let dispose: () => void
 afterEach(() => dispose())
 
-// Render the real table with router links. Drive the committed route change
+// Render the real tables with router links. Drive the committed route change
 // independently of the click so a failed, replaced or unrelated push can be tested.
 async function visit() {
   const pinia = createPinia()
   const system = useSystemStore(pinia)
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
   const route = shallowReactive({ name: 'dashboard', fullPath: '/', query: {}, matched: [], params: {} })
-  const slot = createModelReturn()
+  const slot = createStatsReturn()
   const history = { state: { current: '/', position: 1 } }
   const win = Object.assign(new EventTarget(), { history, scrollY: 0 })
   const body = {}
@@ -44,19 +44,26 @@ async function visit() {
   dispose = () => { unmount?.(); restore.forEach(fn => fn()) }
   const item = { requests: 5, success: 3, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
   const accounts = ['one', 'two'].map(account_id => ({ ...item, account_id, name: 'same' }))
-  const props = reactive({ stats: { alpha: { ...item, accounts }, beta: { ...item, accounts } }, since: 1, until: 2 })
+  const props = reactive({ stats: {
+    models: { alpha: { ...item, accounts }, beta: { ...item, accounts } },
+    accounts: {
+      one: { ...item, name: 'same' }, two: { ...item, name: 'same' }, 未调度: { ...item, name: '未调度' },
+    },
+    keys: { one: { ...item }, two: { ...item }, 匿名: { ...item } },
+    since: 1, until: 2,
+  } })
   const focused: number[] = []
-  let table: Node
-  const links = () => table.find('a')
+  let tables: Node
+  const links = () => tables.find('a')
   function wire() {
     // Only the two data attributes are relevant to identity, never the URL or count.
     const candidates = links().map((el, index) => {
       let row = el.parent
-      while (row && !row.props['data-model']) row = row.parent
-      const model = row?.props['data-model']
-      const modelLink = el.props['data-model-link']
+      while (row && row.props['data-stats-row'] === undefined) row = row.parent
+      const statsRow = row?.props['data-stats-row']
+      const statsLink = el.props['data-stats-link']
       Object.assign(el, {
-        dataset: { modelLink }, closest: () => ({ dataset: { model } }),
+        dataset: { statsLink }, closest: () => ({ dataset: { statsRow } }),
         getAttribute: (key: string) => el.props[key],
         contains: (node: Node) => el === node,
         getBoundingClientRect: () => ({ left: 4, top: 11, width: 35, height: 20 }),
@@ -66,11 +73,11 @@ async function visit() {
           focused.push(index)
           win.dispatchEvent(new Event('focusin'))
         },
-        blur() { doc.activeElement = body; (table.props.onBlurCapture as () => void)?.() },
+        blur() { doc.activeElement = body; (tables.props.onBlurCapture as () => void)?.() },
       })
-      return { el, selector: `tr[data-model="${model}"] a[data-model-link="${modelLink}"]` }
+      return { el, selector: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
     })
-    Object.assign(table, {
+    Object.assign(tables, {
       contains: (node: Node) => links().includes(node),
       querySelectorAll: (query: string) => candidates.filter(x => x.selector === query).map(x => x.el),
     })
@@ -78,13 +85,13 @@ async function visit() {
   function mount() {
     const parent = new Node('root')
     const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia)
-    app.provide(modelReturnKey, slot)
+    app.provide(statsReturnKey, slot)
     app.provide(routerKey, router)
     app.provide(routeLocationKey, route as unknown as RouteLocationNormalizedLoaded)
     app.component('RouterLink', RouterLink)
     app.mount(parent)
     unmount = () => app.unmount()
-    table = parent.find('table')[0]
+    tables = parent.find('div')[0]
     Object.assign(parent.find('input')[0], { getRootNode: () => doc })
   }
   Object.assign(system.modelTable, first)
@@ -97,8 +104,8 @@ async function visit() {
       wire()
       hit = links()[index]
       doc.activeElement = hit
-      const activate = table.props.onClickCapture as ((event: object) => void) | undefined
-      activate?.({ isTrusted: true, button: 0, detail: 0, target: hit, currentTarget: table, ...extra })
+      const activate = tables.props.onClickCapture as ((event: object) => void) | undefined
+      activate?.({ isTrusted: true, button: 0, detail: 0, target: hit, currentTarget: tables, ...extra })
       return String(hit.props.href)
     },
     async go(position: number, path = '/', push = false) {
@@ -130,9 +137,9 @@ test.each([0, 1, 2, 3, 4])('return to original model link %i despite updated bou
   const ui = await visit()
   expect(ui.links()[0].props.href).toBe(ui.links()[2].props.href)
   await ui.go(2, ui.open(index), true)
-  ui.props.until++
-  ui.props.stats.alpha.requests++
-  ui.props.stats.alpha.accounts.reverse()
+  ui.props.stats.until++
+  ui.props.stats.models.alpha.requests++
+  ui.props.stats.models.alpha.accounts.reverse()
   await ui.go(1)
   expect(ui.focused).toEqual([])
   const target = index < 3 ? index : 7 - index
@@ -186,7 +193,7 @@ test.each(['script', 'modifier', 'pointer', 'unfocused', 'traversal', 'wrong pat
     const path = ui.open(3, { isTrusted: mode !== 'script', detail: mode === 'pointer' ? 1 : 0, ctrlKey: mode === 'modifier' })
     if (mode === 'unfocused') ui.doc.activeElement = ui.doc.body
     await ui.go(mode === 'wrong position' ? 4 : 2, mode === 'wrong path' ? '/requests' : path, mode !== 'traversal')
-    if (mode === 'missing') ui.props.stats.alpha.accounts.shift()
+    if (mode === 'missing') ui.props.stats.models.alpha.accounts.shift()
     ui.system.loading = true
     await ui.go(1)
     await ui.paint(mode === 'covered' ? 2 : 3)
@@ -204,3 +211,110 @@ test.each(['script', 'modifier', 'pointer', 'unfocused', 'traversal', 'wrong pat
     expect(ui.focused).toEqual(mode === 'pending' || mode === 'quick forward' ? [3] : [])
   },
 )
+
+// One expanded model has five links. The next three are accounts, then keys.
+// 'one' and 'two' appear in all three tables, with identical account labels.
+test.each([
+  [5, 'account_id=one', 6], [6, 'account_id=two', 5], [7, 'account_id=__unassigned__', 7],
+  [8, 'key_id=one', 9], [9, 'key_id=two', 8], [10, 'key_id=__anonymous__', 10],
+] as const)('usage link %i survives rename, resort and new time bounds', async (index, filter, target) => {
+  const ui = await visit()
+  const path = ui.open(index)
+  expect(path).toBe('/requests?since=1&until=2&' + filter)
+  await ui.go(2, path, true)
+  const stats = ui.props.stats
+  stats.accounts.one.name = 'renamed'
+  stats.accounts.two.requests++
+  stats.keys.two.requests++
+  stats.until++
+  ui.system.loading = true
+  await ui.go(1)
+  await ui.paint(target)
+  expect(ui.focused).toEqual([])
+  ui.system.loading = false
+  await nextTick()
+  expect(ui.focused).toEqual([target])
+  expect(ui.links()[target].props.href).toBe('/requests?since=1&until=3&' + filter)
+})
+
+test('account, key and model origins stay separate across visits to the same dashboard', async () => {
+  const ui = await visit()
+  await ui.go(2, ui.open(5), true)
+  await ui.go(3, '/', true)
+  Object.assign(ui.system.modelTable, second)
+  await nextTick()
+  await ui.go(4, ui.open(8), true)
+  await ui.go(5, '/', true)
+  await ui.go(6, ui.open(3), true)
+  await ui.go(5); await ui.paint(3)
+  await ui.go(3); await ui.paint(8)
+  await ui.go(1); await ui.paint(5)
+  expect(ui.system.modelTable).toEqual(first)
+  await ui.go(3); await ui.paint(8)
+  expect(ui.system.modelTable).toEqual(second)
+  await ui.go(5); await ui.paint(3)
+  expect(ui.focused).toEqual([3, 8, 5, 8, 3])
+})
+
+test.each(['renamed ID', 'alias', 'hidden', 'covered', 'unfocused', 'pointer', 'script', 'shift', 'different URL',
+  'session', 'clear', 'failed', 'focusin', 'touchstart', 'wheel', 'keydown', 'retry', 'abandoned'])(
+  'usage return: %s', async mode => {
+    const ui = await visit()
+    const original = mode === 'alias' ? 10 : 5
+    const path = ui.open(original, {
+      isTrusted: mode !== 'script', detail: mode === 'pointer' ? 1 : 0, shiftKey: mode === 'shift',
+    })
+    if (mode === 'unfocused') ui.doc.activeElement = ui.doc.body
+    if (mode === 'hidden') await ui.paint(4)
+    await ui.go(2, mode === 'different URL' ? path + '&extra=1' : path, true)
+    const stats = ui.props.stats
+    if (mode === 'renamed ID') {
+      const { one, ...remaining } = stats.accounts
+      Object.assign(stats, { accounts: { other: one, ...remaining } })
+    }
+    if (mode === 'alias') {
+      const { 匿名, ...remaining } = stats.keys
+      Object.assign(stats, { keys: { ...remaining, __anonymous__: 匿名 } })
+    }
+    const token = getToken()
+    try {
+      ui.system.loading = true
+      await ui.go(1); await ui.paint(mode === 'covered' ? 3 : original)
+      if (mode === 'session') setToken(token)
+      if (mode === 'clear') ui.system.historyGeneration++
+      if (mode === 'failed') ui.system.statsError = 'failed'
+      ui.win.dispatchEvent(new Event(mode === 'abandoned' ? 'click' : mode))
+      if (mode === 'retry' || mode === 'abandoned') {
+        await ui.go(2, path); await ui.go(1); await ui.paint(original)
+      }
+      ui.system.loading = false
+      await nextTick()
+      ui.system.statsError = null
+      await nextTick()
+      expect(ui.focused).toEqual(mode === 'retry' ? [original] : [])
+    } finally { if (mode === 'session') setToken(token) }
+  },
+)
+
+test.each([0, 3, 5, 8])('a refresh changes the URL of link %i before the original push commits', async index => {
+  const ui = await visit()
+  const path = ui.open(index)
+  ui.props.stats.until++
+  await nextTick()
+  const updated = ui.links()[index].props.href
+  expect(updated).not.toBe(path)
+  await ui.go(2, path, true)
+  await ui.go(1); await ui.paint(index)
+  expect(ui.focused).toEqual([index])
+  expect(ui.links()[index].props.href).toBe(updated)
+})
+
+test('a push to the newer URL is not the original keyboard activation', async () => {
+  const ui = await visit()
+  ui.open(5)
+  ui.props.stats.until++
+  await nextTick()
+  await ui.go(2, String(ui.links()[5].props.href), true)
+  await ui.go(1); await ui.paint(5)
+  expect(ui.focused).toEqual([])
+})

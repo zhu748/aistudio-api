@@ -5,36 +5,49 @@ import { keyboardActivation, visibleLink } from './accountLink.ts'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from './historyEntry.ts'
 import { restoreScroll, type ScrollTarget } from './scrollReturn.ts'
 
-type Origin = { model: string; link: string }
+type Origin = { row: string; link: string }
 type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin }
 
-export function createModelReturn() {
+export function createStatsReturn() {
   return createHistoryReturns<Visit>(({ controls, origin }) =>
     controls.search.length + controls.sort.length + controls.expanded.length +
-    (origin ? origin.model.length + origin.link.length : 0))
+    (origin ? origin.row.length + origin.link.length : 0))
 }
 
-export const modelReturnKey: InjectionKey<ReturnType<typeof createModelReturn>> = Symbol()
+export const statsReturnKey: InjectionKey<ReturnType<typeof createStatsReturn>> = Symbol()
 
-// The total and the expanded detail share a URL. A polling update can also
-// change the order, counts and URL bounds. Match the original control, not
-// the first link with that URL, label or screen position.
-function findLink(table: HTMLTableElement, { model, link }: Origin) {
-  if (model.includes('\0') || link.includes('\0')) return
-  const selector = `tr[data-model="${CSS.escape(model)}"] a[data-model-link="${CSS.escape(link)}"]`
+// Match the raw row ID and control together. Model totals and details
+// share a URL; the account and key tables can share names or even IDs.
+// Neither the display order nor the URL bounds survive a refresh.
+function findLink(table: HTMLDivElement, { row, link }: Origin) {
+  if (row.includes('\0') || link.includes('\0')) return
+  const selector = `tr[data-stats-row="${CSS.escape(row)}"] a[data-stats-link="${CSS.escape(link)}"]`
   const matches = table.querySelectorAll<HTMLAnchorElement>(selector)
   if (matches.length === 1) return matches[0]
 }
 
-export function useModelReturn(system: ReturnType<typeof useSystemStore>) {
-  const table = shallowRef<HTMLTableElement>()
-  const slot = inject(modelReturnKey, null)
-  let intent: 'open' | 'restored' | undefined
+function originOf(el: HTMLAnchorElement): Origin | undefined {
+  const row = el.closest<HTMLElement>('tr[data-stats-row]')?.dataset.statsRow
+  const link = el.dataset.statsLink
+  if (row !== undefined && link) return { row, link }
+}
+
+export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
+  const tables = shallowRef<HTMLDivElement>()
+  const slot = inject(statsReturnKey, null)
+  let intent: (Origin & { href: string }) | 'restored' | undefined
   function clear() { intent = undefined }
   function activate(event: MouseEvent) {
-    intent = event.target instanceof HTMLAnchorElement && keyboardActivation(event, event.target) ? 'open' : undefined
+    clear()
+    const el = event.target
+    if (!(el instanceof HTMLAnchorElement) || !keyboardActivation(event, el)) return
+    // The first requests chunk can still be loading when a poll updates
+    // the URL. Check the push against the URL activated, not the new one.
+    const origin = originOf(el)
+    const href = el.getAttribute('href')
+    if (origin && href) intent = { ...origin, href }
   }
-  const bindings = { table, activate, clear }
+  const bindings = { tables, activate, clear }
   if (!slot) return bindings
   const route = useRoute()
   const generation = () => system.historyGeneration
@@ -44,15 +57,13 @@ export function useModelReturn(system: ReturnType<typeof useSystemStore>) {
   function leaving(to: HistoryEntry | undefined, traversal: boolean) {
     if (traversal && pending?.target.focus) return pending.origin
     const el = document.activeElement
-    if (!intent || !(el instanceof HTMLAnchorElement) || !table.value?.contains(el)) return
+    if (!intent || !(el instanceof HTMLAnchorElement) || !tables.value?.contains(el)) return
+    const origin = originOf(el)
+    if (!origin) return
     const opened = traversal ? intent === 'restored'
-      : intent === 'open' && to && source && to.position === source.position + 1 && to.path === el.getAttribute('href')
-    if (!opened) return
-    const model = el.closest<HTMLElement>('tr[data-model]')?.dataset.model
-    const link = el.dataset.modelLink
-    if (model === undefined || !link || !visibleLink(el)) return
-    const origin = { model, link }
-    if (findLink(table.value, origin) === el) return origin
+      : intent !== 'restored' && to && source && to.position === source.position + 1 &&
+        to.path === intent.href && origin.row === intent.row && origin.link === intent.link
+    if (opened && visibleLink(el) && findLink(tables.value, origin) === el) return origin
   }
 
   const leave = () => {
@@ -63,9 +74,9 @@ export function useModelReturn(system: ReturnType<typeof useSystemStore>) {
     })
     pending?.cancel()
     pending = undefined
-    // The table can be reused between two visits with an identical URL.
+    // The tables can be reused between two visits with an identical URL.
     const active = document.activeElement
-    if (intent === 'restored' && active instanceof HTMLAnchorElement && table.value?.contains(active)) active.blur()
+    if (intent === 'restored' && active instanceof HTMLAnchorElement && tables.value?.contains(active)) active.blur()
     clear()
   }
   onBeforeUnmount(leave)
@@ -84,7 +95,7 @@ export function useModelReturn(system: ReturnType<typeof useSystemStore>) {
     if (!origin) return
 
     const focus = () => {
-      const el = table.value && findLink(table.value, origin)
+      const el = tables.value && findLink(tables.value, origin)
       if (el && document.activeElement === document.body && visibleLink(el)) {
         el.focus({ preventScroll: true })
         if (document.activeElement === el) intent = 'restored'

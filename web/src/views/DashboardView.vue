@@ -7,8 +7,7 @@ import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { dashboardTimeFormat, formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
 import AccountHealth from '@/components/dashboard/AccountHealth.vue'
-import UsageBreakdown from '@/components/dashboard/UsageBreakdown.vue'
-import ModelStatsTable from '@/components/dashboard/ModelStatsTable.vue'
+import StatsTables from '@/components/dashboard/StatsTables.vue'
 import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
 import RequestTrend from '@/components/dashboard/RequestTrend.vue'
 import StatCard from '@/components/ui/StatCard.vue'
@@ -248,21 +247,7 @@ watch(
       <AccountHealth @switch="handleQuickSwitch" />
     </div>
     <template v-if="stats">
-      <ModelStatsTable
-        :stats="stats.models"
-        :since="stats.since"
-        :until="stats.until"
-      />
-      <div class="grid gap-5 xl:grid-cols-2">
-        <UsageBreakdown
-          :stats="stats"
-          by="accounts"
-        />
-        <UsageBreakdown
-          :stats="stats"
-          by="keys"
-        />
-      </div>
+      <StatsTables :stats="stats" />
       <p class="text-xs leading-relaxed text-slate-500">
         统计来自保留期内已有最终结果的请求（最多 {{ stats.history_days || 14 }} 天）。等待交付的调用及其用量暂不计入统计，点击查看记录时仍可看到这些调用。清空历史也会清除相应统计。
       </p>

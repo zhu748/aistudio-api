@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, toRefs } from 'vue'
-import { useModelReturn } from '@/composables/modelReturn.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import type { ModelStatItem } from '@/types/stats.ts'
 import { Search } from 'lucide-vue-next'
@@ -8,7 +7,6 @@ import ModelStatsRow from './ModelStatsRow.vue'
 
 const props = defineProps<{ stats: Record<string, ModelStatItem>; since?: number; until?: number }>()
 const system = useSystemStore()
-const { table, activate, clear } = useModelReturn(system)
 const { search, expanded, sort } = toRefs(system.modelTable)
 const term = computed(() => search.value.trim().toLowerCase())
 const rows = computed(() =>
@@ -71,12 +69,7 @@ function toggle(name: string) {
       tabindex="0"
       aria-label="模型调用统计表"
     >
-      <table
-        ref="table"
-        class="model-table w-full text-sm text-left whitespace-nowrap"
-        @click.capture="activate"
-        @blur.capture="clear"
-      >
+      <table class="model-table w-full text-sm text-left whitespace-nowrap">
         <thead class="bg-slate-50 text-xs text-slate-500">
           <tr>
             <th class="p-4">

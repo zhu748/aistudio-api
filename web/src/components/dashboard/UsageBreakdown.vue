@@ -51,13 +51,15 @@ const rows = computed(() => {
           <tr
             v-for="row in rows"
             :key="row.id"
+            :data-stats-row="row.id"
             class="hover:bg-slate-50"
           >
             <td class="max-w-24 sm:max-w-48 truncate px-2 py-4 sm:px-5">
               <router-link
                 :to="{ path: '/requests', query: row.query }"
                 :title="row.name"
-                class="font-medium text-brand-700 hover:underline"
+                :data-stats-link="by"
+                class="inline-block max-w-full truncate align-top font-medium text-brand-700 hover:underline"
               >
                 {{ row.name }}
               </router-link>
