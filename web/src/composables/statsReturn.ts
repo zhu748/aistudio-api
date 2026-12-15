@@ -1,7 +1,6 @@
 import { inject, onBeforeUnmount, onBeforeUpdate, onUpdated, shallowRef, watch, type InjectionKey } from 'vue'
 import { useRoute } from 'vue-router'
 import { emptyModelTable, type useSystemStore } from '@/stores/system.ts'
-import { visibleLink } from './accountLink.ts'
 import { topModal } from './modalScroll.ts'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from './historyEntry.ts'
 import { restoreScroll, type ScrollTarget } from './scrollReturn.ts'
@@ -9,7 +8,8 @@ import { restoreScroll, type ScrollTarget } from './scrollReturn.ts'
 type Link = { row: string; link: string }
 type Control = HTMLAnchorElement | HTMLButtonElement
 type Locator = Link | { row: string; link: null }
-type Origin = Link & { top: number; keyboard: boolean; range: string }
+type Position = { top: number; left: number }
+type Origin = Link & Position & { keyboard: boolean; range: string }
 type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin }
 
 export function createStatsReturn() {
@@ -38,26 +38,70 @@ function originOf(el: Control): Locator | undefined {
   if (link) return { row, link }
 }
 
+// At narrow widths the detail grid scrolls; in table layout a long name
+// expands its parent and the outer model table scrolls instead. Keep only
+// the signed offset, never a DOM node or an index into the old rows.
+function tableViewport(el: Control) {
+  let table = el.closest('table')
+  while (table?.parentElement) {
+    const box = table.parentElement
+    if (box.clientWidth && box.scrollWidth > box.clientWidth) {
+      // Client and scroll offsets are unscaled even under CSS zoom.
+      const rect = box.getBoundingClientRect()
+      const scale = rect.width / box.offsetWidth
+      const left = rect.left + box.clientLeft * scale
+      return { box, scale, left, right: left + box.clientWidth * scale }
+    }
+    table = box.closest('table')
+  }
+}
+
+// A wide link can fill the grid with its centre outside it. Hit-test
+// the visible slice, retaining the vertical centre and overlay checks.
+function visiblePosition(el: Control, bounds = tableViewport(el)) {
+  if (document.hidden || topModal()) return
+  const r = el.getBoundingClientRect()
+  const left = Math.max(r.left, bounds?.left ?? 0, 0)
+  const right = Math.min(r.left + r.width, bounds?.right ?? window.innerWidth, window.innerWidth)
+  if (right > left && el.contains(document.elementFromPoint((left + right) / 2, r.top + r.height / 2))) {
+    return { top: r.top, left: bounds?.box.scrollLeft ?? 0 }
+  }
+}
+
 // Preserve the viewport position of the control, not the absolute document
 // offset of the row it used to occupy. Respect the actual sticky header
 // and a shorter viewport if the layout changed while away.
-function align(el: Control, top: number, live = false) {
+function align(el: Control, { top, left }: Position, mode: 'live' | 'mount' | 'reuse') {
+  const live = mode === 'live'
   const active = document.activeElement
   if (active !== document.body && !(live && active === el)) return false
   if (document.hidden || topModal()) return false
   const r = el.getBoundingClientRect()
+  if (!r.width || !r.height || getComputedStyle(el).visibility !== 'visible') return false
+  const bounds = tableViewport(el)
+  if (bounds) {
+    const { box, scale } = bounds
+    // A fresh grid starts at zero. A scrollbar move may have happened
+    // before its scroll event; a reused grid can have another visit's offset.
+    if (mode === 'mount' && box.scrollLeft) return false
+    // A shorter name may have left the saved slice. Project the new
+    // position first so only one horizontal write is needed.
+    const shift = (left - box.scrollLeft) * scale
+    if (r.right - shift < bounds.left + 1 || r.left - shift > bounds.right - 1) {
+      left = box.scrollLeft + (r.left + r.width / 2 - (bounds.left + bounds.right) / 2) / scale
+    }
+    if (box.scrollLeft !== left) box.scrollLeft = left
+  }
   // A reader may have left a sliver under the header. No change in
   // position needs no correction; on a move, use the nearest clear edge.
-  if (live && Math.abs(r.top - top) <= 0.5) return visibleLink(el)
-  const x = r.left + r.width / 2
-  if (!r.width || !r.height || x < 0 || x >= window.innerWidth || getComputedStyle(el).visibility !== 'visible') return false
+  if (live && Math.abs(r.top - top) <= 0.5) return !!visiblePosition(el, bounds)
   const header = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
   const last = window.innerHeight - r.height
   if (last < header) return false
   const y = live ? Math.max(header, Math.min(top, last))
     : top < header || top > last ? (header + last) / 2 : top
   if (Math.abs(r.top - y) > 0.5) window.scrollBy({ top: r.top - y })
-  return visibleLink(el)
+  return !!visiblePosition(el, bounds)
 }
 
 export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
@@ -93,15 +137,17 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
   // same link or toggle. Sample focus at render, not at request start:
   // a reader can move or scroll away while the GET runs. Toggles only
   // participate here, never as navigation or history origins.
-  let live: (Locator & { el: Control; top: number; activation: typeof intent }) | undefined
+  let live: (Locator & Position & { el: Control; activation: typeof intent }) | undefined
   onBeforeUpdate(() => {
     live = undefined
     const el = document.activeElement
     if (!(el instanceof HTMLAnchorElement || el instanceof HTMLButtonElement) || !tables.value?.contains(el) ||
-      !document.hasFocus() || !visibleLink(el)) return
+      !document.hasFocus()) return
+    const position = visiblePosition(el)
+    if (!position) return
     const origin = originOf(el)
     if (origin && findControl(tables.value, origin) === el) {
-      live = { ...origin, el, top: el.getBoundingClientRect().top, activation: intent?.el === el ? intent : undefined }
+      live = { ...origin, el, ...position, activation: intent?.el === el ? intent : undefined }
     }
   })
   onUpdated(() => {
@@ -109,8 +155,8 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     live = undefined
     if (!saved || !source || !slot.owns() || historyEntry(source.path)?.position !== source.position ||
       !document.hasFocus() || !tables.value || findControl(tables.value, saved) !== saved.el) return
-    const { el, top, activation } = saved
-    if (!align(el, top, true)) return
+    const { el, activation } = saved
+    if (!align(el, saved, 'live')) return
     if (document.activeElement === document.body) el.focus({ preventScroll: true })
     // A transient blur must not drop an already activated URL while
     // loading the requests chunk. Focus alone never creates an intent.
@@ -127,8 +173,9 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     if (!origin || origin.row !== intent.row || origin.link !== intent.link) return
     const opened = traversal ? !href : href && to && source &&
       to.position === source.position + 1 && to.path === href
-    if (opened && visibleLink(el) && findControl(tables.value, origin) === el) {
-      return { ...origin, keyboard, top: el.getBoundingClientRect().top, range: intent.range }
+    const position = opened && visiblePosition(el)
+    if (position && findControl(tables.value, origin) === el) {
+      return { ...origin, keyboard, ...position, range: intent.range }
     }
   }
 
@@ -151,6 +198,7 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     if (route.name !== 'dashboard') return
     const next = historyEntry(route.fullPath)
     const visit = next && source?.position !== next.position ? slot.take(next) : undefined
+    const mode = source ? 'reuse' : 'mount'
     leave()
     source = next
     // Keep the last selection on ordinary sidebar visits, not on a lost
@@ -163,14 +211,14 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
 
     const focus = () => {
       const el = tables.value && findControl(tables.value, origin)
-      if (!(el instanceof HTMLAnchorElement) || !align(el, origin.top)) return
+      if (!(el instanceof HTMLAnchorElement) || !align(el, origin, mode)) return
       if (origin.keyboard) el.focus({ preventScroll: true })
       if (!origin.keyboard || document.activeElement === el) intent = { ...origin, el }
     }
     const target = { ...next, afterRouter: true, focus }
     const ready = () => system.loading ? undefined : system.statsError === null
     const controls = () => [generation(), range(), ...Object.values(system.modelTable)]
-    const layout = { loading: () => system.loading, anchor: () => tables.value?.getBoundingClientRect().top }
+    const layout = { loading: () => system.loading, anchor: () => tables.value }
     pending = { target, origin, cancel: restoreScroll(target, [ready], controls, layout) }
   }, { immediate: true })
   return bindings

@@ -600,3 +600,146 @@ test.each(['blur', 'hidden', 'covered', 'outside', 'other focus', 'removed', 'di
     expect(ui.focused).toEqual([])
   },
 )
+
+// Model details scroll inside the accounts table on narrow screens, but
+// the enclosing model table can own the overflow at desktop widths.
+function overflow(ui: Awaited<ReturnType<typeof visit>>) {
+  const box = (width: number) => ({
+    clientWidth: width, clientLeft: 0, offsetWidth: width, scrollWidth: 1044, scrollLeft: 0,
+    getBoundingClientRect() { return { left: 34, right: 34 + this.clientWidth, width: this.clientWidth } },
+    closest: (): unknown => null,
+  })
+  const inner = box(322)
+  const outer = box(1044)
+  let offset = 0
+  Object.defineProperty(outer, 'scrollLeft', {
+    get: () => offset,
+    set: x => { offset = Math.max(0, Math.min(x, outer.scrollWidth - outer.clientWidth)) },
+  })
+  inner.closest = () => ({ parentElement: outer })
+  const attach = (index: number, width = 768, left = 46) => {
+    const el = ui.links()[index]
+    const { closest, getBoundingClientRect } = el as unknown as HTMLAnchorElement
+    Object.assign(el, {
+      closest: (query: string) => query === 'table' ? { parentElement: inner } : closest(query),
+      getBoundingClientRect() {
+        const x = left - inner.scrollLeft - outer.scrollLeft
+        return { ...getBoundingClientRect(), left: x, width, right: x + width }
+      },
+    })
+    const hit = ui.doc.elementFromPoint
+    ui.doc.elementFromPoint = (x, y) => x < 34 || x >= 34 + Math.min(inner.clientWidth, outer.clientWidth)
+      ? undefined : hit(x, y)
+  }
+  return { attach, inner, outer }
+}
+
+test.each([0, 155, 650, -650])('restore the visible slice of a wide link (scrollLeft %i)', async left => {
+  const ui = await visit()
+  const { attach, inner } = overflow(ui)
+  const path = ui.open(3)
+  const start = left < 0 ? 344 - 768 : 46
+  inner.scrollLeft = left
+  attach(3, 768, start)
+  await ui.go(2, path, true)
+  inner.scrollLeft = 0
+  ui.props.stats.models.alpha.accounts.reverse()
+  ui.props.stats.until++
+  await ui.go(1)
+  attach(4, 768, start)
+  await ui.paint(4)
+  expect(inner.scrollLeft).toBe(left)
+  expect(ui.focused).toEqual([4])
+  expect(ui.links()[4].props.href).toBe('/requests?model=alpha&since=1&until=3&account_id=one')
+  expect(ui.moves).toEqual([])
+})
+
+test.each(['keyboard', 'pointer', 'tap', 'rename'])('on %s return use only the current overflowing table', async mode => {
+  const ui = await visit()
+  const { attach, inner, outer } = overflow(ui)
+  const pointer = mode === 'pointer' || mode === 'tap'
+  const path = ui.open(3, { detail: pointer ? 1 : 0 })
+  if (mode === 'tap') ui.doc.activeElement = ui.doc.body
+  inner.scrollLeft = 155
+  attach(3)
+  await ui.go(2, path, true)
+  inner.scrollLeft = 0
+  inner.clientWidth = inner.offsetWidth = 1044
+  outer.clientWidth = outer.offsetWidth = 790
+  ui.win.innerWidth = 900
+  await ui.go(1)
+  attach(3, mode === 'rename' ? 24 : 768)
+  ui.layout.top += 100
+  await ui.paint(3)
+  expect(ui.moves).toEqual([100])
+  expect(inner.scrollLeft).toBe(0)
+  if (mode === 'rename') expect(outer.scrollLeft).toBe(0)
+  else expect(outer.scrollLeft).toBe(155)
+  expect(ui.focused).toEqual(pointer ? [] : [3])
+})
+
+test.each(['scrolled out', 'covered', 'wheel', 'touchstart', 'keydown', 'scroll', 'scroll back', 'failed', 'other'])(
+  'leave a horizontal table alone after %s', async mode => {
+    const ui = await visit()
+    const { attach, inner } = overflow(ui)
+    const path = ui.open(3)
+    inner.scrollLeft = 155
+    attach(3, mode === 'scrolled out' ? 48 : 768)
+    if (mode === 'covered') await ui.paint(4)
+    await ui.go(2, path, true)
+    ui.system.loading = true
+    inner.scrollLeft = 0
+    if (mode === 'other') ui.props.stats.models.alpha.accounts.shift()
+    await ui.go(1)
+    attach(3)
+    await ui.paint(3)
+    ui.layout.top += 80
+    if (mode === 'failed') ui.system.statsError = 'error'
+    if (mode === 'scroll') inner.scrollLeft = 30
+    if (mode === 'scroll back') {
+      // Simulate a captured descendant scroll with the final offset back at zero.
+      ui.win.dispatchEvent(Object.defineProperty(new Event('scroll'), 'target', { value: ui.links()[3] }))
+    } else ui.win.dispatchEvent(new Event(mode))
+    ui.system.loading = false
+    await nextTick()
+    expect(ui.focused).toEqual([])
+    expect(inner.scrollLeft).toBe(mode === 'scroll' ? 30 : 0)
+    expect(ui.moves).toEqual([])
+  },
+)
+
+test('same URL visits keep independent offsets for the same model account', async () => {
+  const ui = await visit()
+  const { inner, attach } = overflow(ui)
+  for (const [position, offset] of [[1, 155], [3, 650]]) {
+    if (position !== 1) await ui.go(position, '/', true)
+    const path = ui.open(3)
+    inner.scrollLeft = offset
+    attach(3)
+    await ui.go(position + 1, path, true)
+    inner.scrollLeft = 0
+  }
+  for (const [position, offset] of [[3, 650], [1, 155], [3, 650]]) {
+    await ui.go(position)
+    attach(3)
+    await ui.paint(3)
+    expect(inner.scrollLeft).toBe(offset)
+  }
+  expect(ui.focused).toEqual([3, 3, 3])
+})
+
+test('refresh of a partly clipped live row uses the latest visible slice', async () => {
+  const ui = await visit()
+  const { inner, attach } = overflow(ui)
+  const el = ui.focus(3)
+  inner.scrollLeft = 650
+  attach(3)
+  await ui.refresh(() => {
+    ui.blur()
+    ui.layout.top -= 215
+    inner.scrollLeft = 0
+  })
+  expect(ui.moves).toEqual([-215])
+  expect(inner.scrollLeft).toBe(650)
+  expect(ui.doc.activeElement === el).toBe(true)
+})

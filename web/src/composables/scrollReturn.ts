@@ -4,7 +4,7 @@ import { historyEntry, type HistoryEntry } from './historyEntry.ts'
 
 // undefined = still loading; false = failed (a later retry is a new action).
 export type Ready = () => boolean | undefined
-type Layout = { loading: WatchSource<boolean>; anchor: () => number | undefined }
+type Layout = { loading: WatchSource<boolean>; anchor: () => HTMLElement | undefined }
 export type ScrollTarget = HistoryEntry & { top?: number; guardPageFocus?: boolean; afterRouter?: boolean; focus?: () => void }
 
 // A closed detail reveals its opener without an offset. A returning page
@@ -15,17 +15,18 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   // the router and check focus from the first frame at the restored offset.
   let start = 0
   let anchor: number | undefined
+  const anchorTop = () => layout?.anchor()?.getBoundingClientRect().top
   const settled = target.afterRouter && ref(false)
   const frame = settled && requestAnimationFrame(() => {
     start = window.scrollY
-    anchor = layout?.anchor()
+    anchor = anchorTop()
     settled.value = true
   })
   function moved() {
     if ((settled && !settled.value) || window.scrollY === start) return false
     // Another panel above the table can grow while waiting. If the table
     // itself stayed fixed in the viewport, the browser adjusted the offset.
-    if (anchor === undefined || layout?.anchor() !== anchor) return true
+    if (anchor === undefined || anchorTop() !== anchor) return true
     start = window.scrollY
     return false
   }
@@ -83,7 +84,10 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown', 'click', 'input']) {
     window.addEventListener(event, cancel, { capture: true, passive: true, signal: input.signal })
   }
-  // Ignore the router's own reset to the top.
-  window.addEventListener('scroll', () => { if (moved()) cancel() }, { signal: input.signal })
+  // A scroll inside the table doesn't bubble or change scrollY. Observe
+  // it during capture, even if the reader later returns to the same offset.
+  window.addEventListener('scroll', event => {
+    if (moved() || (event.target !== window && layout?.anchor()?.contains(event.target as Node))) cancel()
+  }, { capture: !!layout, signal: input.signal })
   return cancel
 }
