@@ -339,6 +339,84 @@ test('moving a row out of the selected group keeps its live detail and does not 
   } finally { stop() }
 })
 
+test.each(['displayed', 'error', 'late', 'late error', 'created', 'legacy', 'lost instance', 'partial'])(
+  'the open detail belongs to an account instance, not just its reusable ID: %s', async mode => {
+    const { calls, data, hold, fail } = poolFixture()
+    const original = { ...account('A'), created_at: 'first', edit_instance: mode === 'legacy' ? undefined : 'a'.repeat(32) }
+    const replacement = {
+      ...original,
+      created_at: mode === 'created' || mode === 'legacy' ? 'second' : original.created_at,
+      edit_instance: mode === 'created' || mode === 'legacy' ? original.edit_instance :
+        mode === 'lost instance' ? undefined : 'b'.repeat(32),
+    }
+    const pending = mode.startsWith('late') ? hold('/api/requests') : undefined
+    const linked = mode === 'late error' || mode === 'legacy' || mode === 'displayed'
+    data['/api/requests'] = { items: [{ request_id: 'old' }] }
+    if (mode === 'error') fail.add('/api/requests')
+    const { vm, router, stop } = await mount(Table, { accounts: [original], activeId: 'A' },
+      linked ? '/accounts?x=1&account_id=A&x=2#keep' : '/accounts?x=1&x=2#keep')
+    try {
+      if (!linked) vm.openDetails('A')
+      await Bun.sleep(0)
+      if (pending) expect(pending.signal?.aborted).toBe(false)
+      else if (mode === 'error') expect(vm.recentError.value).not.toBe('')
+      else expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
+      data['/api/accounts'] = [replacement]
+      if (mode === 'partial') fail.add('/rotation')
+      expect(await vm.accountsStore.fetchAll()).toBe(mode !== 'partial')
+      await Bun.sleep(0)
+      expect(vm.detailAccount.value).toBeNull()
+      expect(vm.recentRequests.value).toEqual([])
+      expect(vm.recentError.value).toBe('')
+      expect(vm.recentLoading.value).toBe(false)
+      expect(vm.toast.toasts.at(-1)?.type).toBe('warning')
+      expect(router.currentRoute.value.fullPath).toBe('/accounts?x=1&x=2#keep')
+      if (pending) expect(pending.signal?.aborted).toBe(true)
+      expect(calls.filter(path => path === '/api/requests')).toHaveLength(1)
+
+      // An explicit reopen gets a new read. Resolve the old one last.
+      fail.clear()
+      data['/api/requests'] = { items: [{ request_id: 'fresh' }] }
+      vm.openDetails('A')
+      await Bun.sleep(0)
+      pending?.resolve(Response.json({ items: [{ request_id: 'late' }] }, { status: mode === 'late error' ? 503 : 200 }))
+      await Bun.sleep(0)
+      expect(vm.detailAccount.value.created_at).toBe(replacement.created_at)
+      expect(vm.detailAccount.value.edit_instance).toBe(replacement.edit_instance)
+      expect(vm.recentRequests.value).toEqual([{ request_id: 'fresh' }])
+      expect(vm.recentError.value).toBe('')
+      expect(calls.filter(path => path === '/api/requests')).toHaveLength(2)
+    } finally { stop() }
+  },
+)
+
+test.each([false, true])('metadata edits keep the current instance and recent read (pending=%p)', async pending => {
+  const { calls, data, hold, fail } = poolFixture()
+  const original = { ...account('A'), edit_instance: 'a'.repeat(32), created_at: 'first' }
+  const recent = pending ? hold('/api/requests') : undefined
+  data['/api/requests'] = { items: [{ request_id: 'kept' }] }
+  const { vm, router, stop } = await mount(Table, { accounts: [original], activeId: '' }, '/accounts?account_id=A')
+  try {
+    await Bun.sleep(0)
+    fail.add('/api/accounts')
+    expect(await vm.accountsStore.fetchAll()).toBe(false)
+    expect(vm.detailAccount.value).toMatchObject(original)
+    fail.clear()
+    const changed = { ...original, name: 'renamed', notes: 'updated', group: 'new', name_edit: 'b'.repeat(32) }
+    data['/api/accounts'] = [account('B'), changed]
+    expect(await vm.accountsStore.fetchAll()).toBe(true)
+    expect(vm.detailAccount.value).toMatchObject(changed)
+    if (recent) {
+      expect(recent.signal?.aborted).toBe(false)
+      recent.release()
+      await Bun.sleep(0)
+    }
+    expect(vm.recentRequests.value).toEqual([{ request_id: 'kept' }])
+    expect(calls.filter(path => path === '/api/requests')).toHaveLength(1)
+    expect(router.currentRoute.value.fullPath).toBe('/accounts?account_id=A')
+  } finally { stop() }
+})
+
 test.each([true, false])('removing the last account retires the detail even if the ID reappears (link=%p)', async linked => {
   const { calls, hold } = poolFixture()
   const recent = hold('/api/requests')

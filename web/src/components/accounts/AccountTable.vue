@@ -67,7 +67,7 @@ async function closeGroupEditor() {
   if (document.activeElement === document.body) searchField.value?.focus()
 }
 
-// 目录按组筛选，详情按完整账号池跟随同一 ID。移组不等于删除。
+// 目录按组筛选，详情按完整账号池跟随同一实例。移组不等于删除。
 const linkedId = computed(() => lastQueryValue(route.query.account_id) ?? '')
 const detailsId = ref(linkedId.value)
 const detailAccount = computed(() => {
@@ -97,12 +97,18 @@ watch(linkedId, (id, previous) => {
   if (id || detailsId.value === previous) detailsId.value = id
 })
 
-// 账号页挂载期间，只有当前会话成功读取完整名单才替换 accounts。
-// 不凭首帧缓存或读取失败判定删除；成功返回空数组也能确认最后一项已移除。
-watch(() => accountsStore.accounts, () => {
-  if (!detailsId.value || detailAccount.value) return
-  closeDetails()
-  toast.warning('最新账号列表中没有此账号。')
+// 只在完整名单更新后核对，不凭首帧缓存或读取失败判定删除。
+// 最近调用只能按 ID 查询。同 ID 换实例时结束旧详情，不把预览或在途响应转给新账号。
+watch([() => accountsStore.accounts, detailAccount], ([list, row], [oldList, oldRow]) => {
+  if (list === oldList || !detailsId.value) return
+  if (!row) {
+    closeDetails()
+    toast.warning('最新账号列表中没有此账号。')
+  } else if (oldRow?.id === row.id &&
+    (oldRow.edit_instance !== row.edit_instance || oldRow.created_at !== row.created_at)) {
+    closeDetails()
+    toast.warning('账号实例已变化，请重新打开详情核对。')
+  }
 })
 
 const recentRequests = ref<RequestHistoryRow[]>([])
