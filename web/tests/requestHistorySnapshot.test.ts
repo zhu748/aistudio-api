@@ -31,14 +31,34 @@ test('a completed snapshot is one page and contains only its specified display f
   expect(snapshot.restore(page, 2, 5, now + 120_000)).toBeUndefined()
 })
 
-test('replacement and successful empty results discard the previous snapshot', () => {
+test('a confirmed zero first page replaces old rows only for that exact position', () => {
   snapshot.remember(page, 2, 5, now)
   const second = { ...page, page: 2 }
   snapshot.remember(second, 2, 5, now)
   expect(snapshot.restore(page, 2, 5, now)).toBeUndefined()
   expect(snapshot.restore(second, 2, 5, now)).toBeDefined()
-  snapshot.remember({ ...page, items: [], total: 0 }, 2, 5, now)
+  const zero = { ...page, items: [], total: 0 }
+  snapshot.remember(zero, 2, 5, now)
   expect(snapshot.restore(second, 2, 5, now)).toBeUndefined()
+  expect(snapshot.restore({ ...zero, scope: '{}' }, 2, 5, now)).toBeUndefined()
+  expect(snapshot.restore(page, 2, 5, now + 119_999)?.page).toEqual(zero)
+  expect(snapshot.restore(page, 2, 5, now + 120_000)).toBeUndefined()
+})
+
+test.each([
+  { ...page, items: [] },
+  { ...page, items: [], total: 0, page: 2 },
+  { ...page, items: [], total: 0, page_size: 0 },
+  { ...page, items: [], total: 0, scope: 'x'.repeat(65_537) },
+])('does not cache a partial, out-of-range or oversized empty page', invalid => {
+  snapshot.remember(invalid, 2, 5, now)
+  expect(snapshot.restore(invalid, 2, 5, now)).toBeUndefined()
+})
+
+test('clock rollback invalidates rather than extends the previous read', () => {
+  snapshot.remember(page, 2, 5, now)
+  expect(snapshot.restore(page, 2, 5, now - 1)).toBeUndefined()
+  expect(snapshot.restore(page, 2, 5, now)).toBeUndefined()
 })
 
 test.each([
@@ -95,6 +115,23 @@ test('the console purges the snapshot and a reader from an earlier session canno
   }
 })
 
+test.each(['login', 'logout', 'clear', 'access'])('empty history cannot cross a %s change', mode => {
+  const { app, reader, state } = provideReader()
+  try {
+    const zero = { ...page, items: [], total: 0, scope: '{"account_id":"fixture","model":"sample"}' }
+    const readAt = Date.now()
+    reader.remember(zero, 0, readAt)
+    expect(reader.restore(zero, 0)?.readAt).toBe(readAt)
+    expect(reader.recent('fixture', 0, readAt)).toBeUndefined()
+    if (mode === 'login') state.token = 'other'
+    if (mode === 'logout') setToken('')
+    if (mode === 'clear') state.generation++
+    if (mode === 'access') { state.access = false; state.access = true }
+    expect(reader.restore(zero, 0)).toBeUndefined()
+    expect(reader.restore(zero, state.generation)).toBeUndefined()
+  } finally { app.unmount() }
+})
+
 test.each(['matching', 'empty', 'too old', 'expired', 'wrong ID', 'other filter', 'other page', 'short page',
   'oversized', 'cleared', 'logged out'])('recent calls use only the matching first page: %s', mode => {
   const { app, reader, state } = provideReader()
@@ -108,7 +145,7 @@ test.each(['matching', 'empty', 'too old', 'expired', 'wrong ID', 'other filter'
   const list = { ...page, items, total: empty ? 0 : 7, scope, page: mode === 'other page' ? 2 : 1 }
   const readAt = mode === 'too old' ? leftAt - 1 : mode === 'expired' ? leftAt - 120001 : leftAt
   try {
-    reader.remember(list, 0, readAt, 'fixture')
+    reader.remember(list, 0, readAt)
     if (mode === 'cleared') state.generation++
     if (mode === 'logged out') state.access = false
     const recent = reader.recent('fixture', 0, mode === 'expired' ? readAt : leftAt)
@@ -118,7 +155,7 @@ test.each(['matching', 'empty', 'too old', 'expired', 'wrong ID', 'other filter'
       expect(recent?.[0]).not.toHaveProperty('payload')
     } else if (empty) {
       expect(recent).toEqual([])
-      expect(reader.restore(list, 0)).toBeUndefined()
+      expect(reader.restore(list, 0)?.page.items).toEqual([])
     } else expect(recent).toBeUndefined()
   } finally { app.unmount() }
 })

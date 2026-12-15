@@ -8,7 +8,7 @@ import { duration, focusRequestButton, protocolLabels, requestResultClass, reque
 defineProps<{
   rows: RequestHistoryRow[]
   loading: boolean
-  sameFilters: boolean
+  confirmedEmpty: boolean
   showingSnapshot: boolean
 }>()
 
@@ -48,9 +48,9 @@ function shortId(id: string) {
       class="mt-1 text-xs text-slate-600"
       aria-live="polite"
     >
-      {{ showingSnapshot
-        ? (loading ? '已显示上次记录，正在更新…' : '当前显示上次读取的记录')
-        : '等待交付的记录也会显示在这里，暂不计入看板统计。' }}
+      {{ showingSnapshot && (rows.length || confirmedEmpty)
+        ? (loading ? '正在更新，暂时显示上次读取的结果。' : '当前显示上次读取的结果。')
+        : '等待交付的记录会显示，但暂不计入看板。' }}
     </p>
   </div>
   <div
@@ -219,10 +219,10 @@ function shortId(id: string) {
       />
     </div>
     <p class="text-sm font-semibold text-slate-800">
-      {{ loading ? '正在加载请求记录…' : !sameFilters ? '尚未取得当前筛选的请求记录' : '当前筛选条件下暂无历史请求' }}
+      {{ confirmedEmpty ? '当前筛选条件下暂无历史请求' : loading ? '正在加载请求记录…' : '尚未取得当前筛选的请求记录' }}
     </p>
     <p
-      v-if="!loading && sameFilters"
+      v-if="confirmedEmpty"
       class="mt-1.5 text-xs leading-relaxed text-slate-600"
     >
       尝试调整筛选条件，或在新的调用结束后刷新。

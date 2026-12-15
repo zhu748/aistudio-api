@@ -28,7 +28,7 @@ import { emptyFilters, type LogPosition, type RequestOpener, useRequestReturn } 
 import { historyEntry } from '@/composables/historyEntry.ts'
 import { topModal } from '@/composables/modalScroll.ts'
 import { restoreScroll } from '@/composables/scrollReturn.ts'
-import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
+import { isEmptyHistoryPage, useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
 
@@ -116,6 +116,9 @@ if (previous) {
 }
 const rows = computed(() => displayed.value?.items ?? [])
 const total = computed(() => displayed.value?.total ?? 0)
+// Keep a settled empty page in place only while rechecking that exact query.
+const confirmedEmpty = computed(() => !!displayed.value && isEmptyHistoryPage(displayed.value) && showingPage())
+const previousResult = computed(() => showingSnapshot.value || (confirmedEmpty.value && !!error.value))
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
 const selectedTab = computed({
   get: () => typeof route.query.tab === 'string' ? route.query.tab : '',
@@ -250,7 +253,7 @@ async function readHistory(feedback?: AbortSignal) {
       }
       updatedAt.value = new Date(readAt).toLocaleTimeString()
       showingSnapshot.value = false
-      if (displayed.value) snapshot.remember(displayed.value, generation, readAt, appliedFilters.value.account_id)
+      if (displayed.value) snapshot.remember(displayed.value, generation, readAt)
     }
     return ok
   } catch (err) {
@@ -614,7 +617,7 @@ usePageRefresh(refresh)
           </h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
             每次调用一条最终记录 · 保留 {{ options?.history_days || 14 }} 天<span v-if="updatedAt">
-              · {{ showingSnapshot ? '上次读取' : '本次读取' }} {{ updatedAt }}</span>
+              · {{ previousResult ? '上次读取' : '本次读取' }} {{ updatedAt }}</span>
           </p>
         </div>
         <div
@@ -915,9 +918,9 @@ usePageRefresh(refresh)
       <RequestHistoryResults
         ref="historyResults"
         :rows="rows"
-        :loading="loading && (!rows.length || showingSnapshot)"
-        :same-filters="sameFilters"
-        :showing-snapshot="showingSnapshot"
+        :loading="loading && (previousResult || (!rows.length && !confirmedEmpty))"
+        :confirmed-empty="confirmedEmpty"
+        :showing-snapshot="previousResult"
         @show="showDetail($event, true)"
       />
       <div

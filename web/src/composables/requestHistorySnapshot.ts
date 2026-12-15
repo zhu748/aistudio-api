@@ -21,6 +21,12 @@ const maxAgeMs = 120_000
 const maxRows = 50
 const maxTextLength = 64 * 1024
 
+// A missing page or a short read with a positive total is not an empty result.
+export function isEmptyHistoryPage({ page, page_size, total, items }: HistoryPage) {
+  return page === 1 && Number.isSafeInteger(page_size) && page_size > 0 &&
+    total === 0 && Array.isArray(items) && items.length === 0
+}
+
 function displayRow({
   request_id, started_at, model, protocol, is_stream, account_name, account_id,
   result, status_code, delivery_state, first_byte_ms, elapsed_ms, attempt_count, total_tokens,
@@ -43,13 +49,11 @@ export function createRequestHistorySnapshot() {
   }
   return {
     clear,
-    remember(page: HistoryPage, session: number, generation: number, readAt: number, account?: string) {
+    remember(page: HistoryPage, session: number, generation: number, readAt: number) {
       clear()
       const { items, scope, total, page: number, page_size } = page
-      // An empty account-only first page can answer the recent-calls
-      // preview too. Never present it as a saved list in the requests view.
-      if (scope.length > maxTextLength || items.length > maxRows) return
-      if (!items.length && (!account || number !== 1 || total !== 0 || scope !== JSON.stringify({ account_id: account }))) return
+      if (scope.length > maxTextLength || !Array.isArray(items) || items.length > maxRows) return
+      if (!items.length && !isEmptyHistoryPage(page)) return
       const rows = items.map(displayRow)
       let textLength = scope.length
       for (const row of rows) {
@@ -64,7 +68,8 @@ export function createRequestHistorySnapshot() {
     },
     restore(position: Position, session: number, generation: number, now = Date.now()) {
       if (!current) return
-      if (current.session !== session || current.generation !== generation || now - current.readAt >= maxAgeMs) {
+      const age = now - current.readAt
+      if (current.session !== session || current.generation !== generation || age < 0 || age >= maxAgeMs) {
         clear()
         return
       }
@@ -95,8 +100,7 @@ export function useRequestHistorySnapshot() {
   return {
     restore(position: Position, generation: number) {
       if (!owns(generation)) return
-      const saved = snapshot?.restore(position, session, generation)
-      if (saved?.page.items.length) return saved
+      return snapshot?.restore(position, session, generation)
     },
     recent(id: string, generation: number, leftAt: number) {
       if (!owns(generation)) return
@@ -107,8 +111,8 @@ export function useRequestHistorySnapshot() {
       const rows = items.slice(0, 5)
       if (rows.length === Math.min(total, 5) && rows.every(row => row.account_id === id)) return rows
     },
-    remember(page: HistoryPage, generation: number, readAt: number, account?: string) {
-      if (owns(generation)) snapshot?.remember(page, session, generation, readAt, account)
+    remember(page: HistoryPage, generation: number, readAt: number) {
+      if (owns(generation)) snapshot?.remember(page, session, generation, readAt)
     },
   }
 }

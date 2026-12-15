@@ -24,7 +24,7 @@ plugin({ name: 'request-history-fixture', setup(build) {
     return { contents: content.replace('./useRequestListPager.ts', '@/views/useRequestListPager.ts'), loader: 'ts' }
   })
   build.onResolve({ filter: /\.vue$/ }, (_args) =>
-    _args.importer.startsWith('requests-fixture:') && !_args.path.endsWith('/Button.vue')
+    _args.importer.startsWith('requests-fixture:') && !/\/(Button|RequestHistoryResults)\.vue$/.test(_args.path)
       ? { path: _args.path, namespace: 'requests-fixture-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'requests-fixture-child' }, () => ({
     contents: 'export default { render() { return null } }', loader: 'js',
@@ -608,6 +608,66 @@ test('normalizing a repeated link still retries exactly once and shares the outs
   expect(ui.state.visibleActive.value).toEqual([current])
 })
 
+test.each(['refresh', 'poll'])('a %s preserves a confirmed empty page through failure and retry', mode =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({ model: 'saved' }, createPinia(), undefined, root)
+    const loading = '正在加载请求记录'
+    const zero = '当前筛选条件下暂无历史请求'
+    expect(root.label).toContain(loading)
+    expect(root.label).not.toContain(zero)
+    ui.history[0].reply(page(1, 0))
+    ui.active[0].reply(empty)
+    ui.options[0].reply(opts)
+    await flush()
+    const hint = () => root.find('p').find(node => node.label.includes('尝试调整筛选条件'))
+    const original = hint()
+    expect(original).toBeDefined()
+    const caption = () => root.find('p').find(p => p.props['aria-live'] === 'polite')!.label
+    const before = caption()
+    if (mode === 'poll') document.dispatchEvent(new Event('visibilitychange'))
+    else void refreshCurrentPage()
+    await nextTick()
+    expect(root.label).toContain(zero)
+    expect(root.label).not.toContain(loading)
+    expect(caption()).toBe(before) // polling should not announce a new state twice every ten seconds
+    expect(hint() === original).toBe(true)
+    expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, mode === 'poll' ? 1 : 2])
+    ui.history[1].fail(new Error('history offline'))
+    ui.active[1].fail(new Error('active offline'))
+    ui.options[1]?.reply(opts)
+    await flush()
+    expect(root.label).toContain('history offline')
+    expect(root.label).toContain('active offline')
+    expect(caption()).toContain('上次读取')
+    expect(hint() === original).toBe(true)
+    const retry = refreshCurrentPage()
+    await nextTick()
+    expect(hint() === original).toBe(true)
+    ui.history[2].reply({ ...page(1, 1), items: [{ ...current, model: 'saved', result: 'success' }] })
+    ui.active[2].reply(empty)
+    ui.options.at(-1)!.reply(opts)
+    expect(await retry).toBe(true)
+    expect(root.label).not.toContain(zero)
+    expect(root.label).not.toContain('offline')
+    expect(root.label).toContain(current.request_id)
+  }))
+
+test.each([{ model: 'one', retried: 'true' }, { model: 'one', page: '2' }])(
+  'a different query cannot claim the last empty result (%p)', query => withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({ model: 'one' }, createPinia(), undefined, root)
+    ui.history[0].reply(page(1, 0))
+    await flush()
+    expect(root.label).toContain('当前筛选条件下暂无历史请求')
+    await ui.navigate(query)
+    expect(root.label).toContain('正在加载请求记录')
+    ui.history[1].fail(new Error('offline'))
+    await flush()
+    expect(root.label).not.toContain('当前筛选条件下暂无历史请求')
+    expect(root.label).toContain('尚未取得当前筛选的请求记录')
+  }))
+
 // Render the view and real Button: either loading or disabled would drop focus.
 async function listControls() {
   const root = new Node('root')
@@ -993,6 +1053,7 @@ function returnFixture() {
   const stops: number[] = []
   const browser = Object.assign(new EventTarget(), {
     history, location: { protocol: 'test:' }, scrollY: 0,
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
     scrollTo({ top }: { top: number }) { this.scrollY = top; stops.push(top) },
   })
   return {

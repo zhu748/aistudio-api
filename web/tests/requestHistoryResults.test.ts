@@ -1,19 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
-import { plugin } from 'bun'
 import { h, nextTick } from 'vue'
-import { compileScript, parse } from 'vue/compiler-sfc'
 import { Node, renderer } from './dashboardRenderer.ts'
 
-plugin({ name: 'history-results', setup(build) {
-  const compile = async ({ path }: { path: string }) => {
-    const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
-    return { contents: compileScript(descriptor, { id: 'history-results', inlineTemplate: true }).content, loader: 'ts' as const }
-  }
-  build.onLoad({ filter: /\/RequestHistoryResults\.vue$/ }, compile)
-  build.onResolve({ filter: /\/Button\.vue$/ }, ({ importer }) => importer.endsWith('/RequestHistoryResults.vue')
-    ? { path: `${import.meta.dir}/../src/components/ui/Button.vue`, namespace: 'history-results-button' } : undefined)
-  build.onLoad({ filter: /.*/, namespace: 'history-results-button' }, compile)
-} })
 const { default: Results } = await import('../src/components/logs/RequestHistoryResults.vue')
 
 test('only the visible layout mounts row actions, retaining one focus target per request', async () => {
@@ -30,7 +18,7 @@ test('only the visible layout mounts row actions, retaining one focus target per
   const rows = ['A', 'B'].map(request_id => ({ request_id, result: 'success', started_at: 1 }))
   const opened: string[] = []
   const app = renderer.createApp({ render: () => h(Results, {
-    rows, sameFilters: true, showingSnapshot: false, loading: false,
+    rows, confirmedEmpty: false, showingSnapshot: false, loading: false,
     onShow: (row: typeof rows[number]) => opened.push(row.request_id),
   }) })
   try {
