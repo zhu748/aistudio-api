@@ -34,7 +34,8 @@
   :root { --bg-canvas: var(--color-slate-50); }
 
   html {
-    scroll-padding-top: 6rem;
+    --topbar-clearance: 6rem;
+    scroll-padding-top: var(--topbar-clearance);
     accent-color: var(--color-brand-600);
   }
 

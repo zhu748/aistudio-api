@@ -140,6 +140,9 @@ const activeNode = computed(() => {
 
 <style scoped>
 .toolbar-button {
+  /* The sticky controls already occupy the reserved strip. Cancel the
+     root inset for their focus scroll, not for targets in the page. */
+  scroll-margin-top: calc(-1 * var(--topbar-clearance));
   min-height: 44px;
   align-items: center;
   justify-content: center;

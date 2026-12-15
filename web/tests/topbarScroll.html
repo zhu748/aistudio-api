@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- Run bun run dev in web/, then open /tests/topbarScroll.html in a fresh tab.
+     Native focus scrolling needs a browser, not the Bun component renderer. -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Topbar scroll</title>
+<div id="app"></div>
+<output style="position:fixed;bottom:0"></output>
+<script type="module">
+  import { createApp, h } from 'vue'
+  import { createPinia } from 'pinia'
+  import { useAuthStore } from '../src/stores/auth.ts'
+  import Topbar from '../src/components/layout/Topbar.vue'
+  import '../src/assets/main.css'
+
+  const pinia = createPinia()
+  useAuthStore(pinia).state = 'verified'
+  createApp({
+    render: () => [
+      h(Topbar, { title: '请求记录', navigationOpen: false }),
+      h('main', { style: { paddingBlock: '150vh' } }, h('button', '正文')),
+    ],
+  }).use(pinia).component('RouterLink', { render: () => null }).mount('#app')
+
+  const refresh = document.querySelector('[aria-label="刷新当前页面"]')
+  const session = document.querySelector('[aria-label="登录会话管理"]')
+  const target = document.querySelector('main button')
+  const bottom = document.querySelector('header').getBoundingClientRect().bottom
+  const failures = []
+  scrollTo(0, innerHeight * 2)
+  const start = scrollY
+  refresh.focus({ preventScroll: true })
+  for (const button of [session, refresh]) {
+    button.focus()
+    if (document.activeElement !== button || !start || scrollY !== start) {
+      failures.push(button.ariaLabel + ': ' + start + ' → ' + scrollY)
+    }
+  }
+  // A body jump still needs clearance, even while the top bar owns focus.
+  target.scrollIntoView({ block: 'start' })
+  if (target.getBoundingClientRect().top < bottom) failures.push('正文被顶栏遮挡')
+  document.title = document.querySelector('output').textContent =
+    failures.length ? 'FAIL: ' + failures.join(', ') : 'PASS'
+</script>
+</html>
