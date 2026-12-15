@@ -11,6 +11,7 @@ import { historyTimeBound, invalidLocalTime } from '@/utils/requestTimeBounds.ts
 import { useLatest } from '@/composables/useLatest.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
+type RotationUpdate = 'full' | 'details' | 'summary' | false
 type StatsPreset = 'today' | '24h' | '7d' | '14d'
 type AppliedStatsRange = StatsPreset | { since: string; until: string }
 
@@ -184,39 +185,57 @@ export const useSystemStore = defineStore('system', () => {
     }
   }
 
-  async function readRotation(scope: 'full' | 'summary') {
+  // 账号池的三个 GET 并行，但在同一次更新中发布。避免先到的新报告暂时挂在旧名单上。
+  // 单读直接提交；组合读等待期间，其他读取、换实例或退出仍可撤销提交权。
+  async function prepareRotation(scope: 'full' | 'summary'): Promise<() => RotationUpdate> {
     const session = getTokenGeneration()
     const owner = scope === 'full' ? detailsReads : summaryReads
     const signal = owner.begin()
-    if (!signal) return false
+    if (!signal) return () => false
     if (scope === 'full') summaryReads.cancel()
     const latestHealth = healthLatest.begin()
-    const current = () => owner.owns(signal) && session === getTokenGeneration()
-    try {
-      let response: RotationSummaryResponse
-      if (scope === 'full') {
-        const full = await systemApi.getRotation(signal)
-        if (!current()) return false
-        rotation.value = full
-        // 新摘要只接管健康展示，不取消仍有效的详情读取。
-        if (!latestHealth()) return true
-        response = full
-      } else {
-        response = await systemApi.getRotationSummary(signal)
-        if (!current()) return false
-      }
-      rotationHealth.value = response?.accounts || {}
-      rotationError.value = null
-      return true
-    } catch (err: unknown) {
-      const msg = errorMessage(err, '获取轮换状态失败')
-      if (current() && latestHealth()) {
-        if (rotationError.value === null) useToastStore().error(msg)
-        rotationError.value = msg
-      }
-      return false
-    } finally {
+    const commit = (apply: () => RotationUpdate) => (): RotationUpdate => {
+      if (!owner.owns(signal)) return false
       owner.finish(signal)
+      return session === getTokenGeneration() && apply()
+    }
+    try {
+      const full = scope === 'full' ? await systemApi.getRotation(signal) : null
+      const response = scope === 'summary' ? await systemApi.getRotationSummary(signal) : full
+      return commit(() => {
+        if (scope === 'full') {
+          rotation.value = full
+          // 新摘要只接管健康展示，不取消仍有效的详情读取。
+          if (!latestHealth()) return 'details'
+        }
+        rotationHealth.value = response?.accounts || {}
+        rotationError.value = null
+        return scope
+      })
+    } catch (err: unknown) {
+      return commit(() => {
+        if (latestHealth()) {
+          const msg = errorMessage(err, '获取轮换状态失败')
+          if (rotationError.value === null) useToastStore().error(msg)
+          rotationError.value = msg
+        }
+        return false
+      })
+    }
+  }
+
+  // 只淘汰未被同轮报告覆盖的旧实例数据。其他账号继续复用缓存。
+  function discardRotation(ids: string[], update: RotationUpdate) {
+    if (update === 'summary' || !update) {
+      detailsReads.cancel()
+      const details = rotation.value?.accounts
+      if (details) {
+        for (const id of ids) delete details[id]
+      }
+    }
+    if (update === 'details' || !update) {
+      summaryReads.cancel()
+      for (const id of ids) delete rotationHealth.value[id]
     }
   }
 
@@ -243,12 +262,14 @@ export const useSystemStore = defineStore('system', () => {
     rotationError.value = null
   }
 
-  function fetchRotation() {
-    return readRotation('full')
+  async function fetchRotation() {
+    const commit = await prepareRotation('full')
+    return Boolean(commit())
   }
 
-  function fetchRotationSummary() {
-    return readRotation('summary')
+  async function fetchRotationSummary() {
+    const commit = await prepareRotation('summary')
+    return Boolean(commit())
   }
 
   async function rotationAction(
@@ -313,6 +334,8 @@ export const useSystemStore = defineStore('system', () => {
     beginStatsRead,
     applyStatsRange,
     fetchStats,
+    prepareRotation,
+    discardRotation,
     fetchRotation,
     resetSessionSnapshots,
     useListedAccountFlags,

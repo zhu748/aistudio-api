@@ -5,6 +5,7 @@ import { createRenderer, defineComponent, h } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { ApiError, getToken, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
+import { systemApi } from '../src/api/system.ts'
 import { accountsApi } from '../src/api/accounts.ts'
 import type { Account, AccountPreset } from '../src/types/accounts.ts'
 
@@ -176,7 +177,7 @@ test('a conflict needs a fresh account read, not a late poll or a successful rot
   const accounts = spyOn(accountsApi, 'list').mockReturnValueOnce(old.promise)
     .mockRejectedValueOnce(new Error('503')).mockResolvedValue([row('C')])
   spyOn(accountsApi, 'getActive').mockResolvedValue(null)
-  spyOn(d.systemStore, 'fetchRotation').mockResolvedValue(true)
+  spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   try {
     const stale = d.accountsStore.fetchAll('join')
     post.mockRejectedValueOnce(conflict())
@@ -204,7 +205,7 @@ test('conflict on an earlier note preserves input made in flight, without retryi
   post.mockReturnValueOnce(held.promise)
   spyOn(accountsApi, 'list').mockResolvedValue([row('A')])
   spyOn(accountsApi, 'getActive').mockResolvedValue(null)
-  spyOn(d.systemStore, 'fetchRotation').mockResolvedValue(true)
+  spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   try {
     const pending = d.handleSaveSnapshot()
     d.snapshotDesc.value = ' new note '

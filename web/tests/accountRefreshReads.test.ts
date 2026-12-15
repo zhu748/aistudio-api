@@ -1029,6 +1029,171 @@ test.each(['/rotation', '/rotation/summary'])('a failed %s cannot undo newer lis
   } finally { stop() }
 })
 
+async function usageFixture() {
+  const fixture = poolFixture()
+  const { data } = fixture
+  const original = { ...account('A'), created_at: 'first', edit_instance: 'a'.repeat(32), last_used: null }
+  const replacement = { ...original, edit_instance: 'b'.repeat(32) }
+  const keep = account('B')
+  const stats = { model_requests: { before: 7 }, today_total_requests: 7, last_used: 'old', session_expired: true }
+  data['/api/accounts'] = [original, keep]
+  data['/rotation'] = { ...rotation, accounts: { A: stats, B: { model_requests: { kept: 3 } } } }
+  const { vm, stop } = await mount(Accounts)
+  const store = vm.accountsStore
+  expect(await store.fetchAll('join')).toBe(true)
+  const [prior, second] = store.accountRows
+  return { ...fixture, original, replacement, keep, store, system: vm.systemStore, stop, prior, second }
+}
+
+test.each(['full', 'summary', 'failed summary', 'created', 'lost tag', 'reappear'])(
+  'unpaired usage and runtime health are not reused after an instance change: %s', async mode => {
+    const { store, data, fail, stop, original, replacement, keep, second, system } = await usageFixture()
+    try {
+      const summary = mode.includes('summary')
+      const target = mode === 'created' ? { ...original, created_at: 'new' } :
+        mode === 'lost tag' ? { ...original, edit_instance: undefined } : replacement
+      if (mode === 'reappear') {
+        data['/api/accounts'] = [keep]
+        await store.fetchDashboard('join')
+        expect(store.rotationAccounts.A).toBeUndefined()
+      }
+      data['/api/accounts'] = [keep, target]
+      data['/rotation/summary'] = { ...rotation, accounts: { A: { availability: 'partial' } } }
+      if (mode !== 'summary') fail.add(summary ? '/rotation/summary' : '/rotation')
+      const read = summary ? store.fetchDashboard : store.fetchAll
+      expect(await read('join')).toBe(mode === 'summary')
+      expect(store.accountRows[0]).toBe(second)
+      const row = store.accountRows[1]
+      expect([row.model_requests, row.today_total_requests, row.session_expired, row.last_used]).toEqual([
+        undefined, undefined, undefined, null,
+      ])
+      expect(store.poolHealth.expired).toBe(0)
+      expect(store.poolHealth.limited).toBe(mode === 'summary' ? 1 : 0)
+      expect(system.rotation.accounts.A).toBeUndefined()
+      expect(store.initialPoolDelay('full', 8000)).toBe(0)
+      if (mode === 'summary') {
+        expect(store.initialPoolDelay('dashboard', 10000)).toBeGreaterThan(0)
+        await read('join')
+        expect(store.initialPoolDelay('full', 8000)).toBe(0)
+      }
+      // A current report may legitimately repeat counts keyed by account ID.
+      fail.clear()
+      expect(await store.fetchAll('join')).toBe(true)
+      expect(store.accountRows[1].model_requests).toEqual({ before: 7 })
+      expect(store.initialPoolDelay('full', 8000)).toBeGreaterThan(0)
+    } finally { stop() }
+  },
+)
+
+test.each(['/api/accounts', '/api/accounts/active', '/rotation'])(
+  'publish the new list and successful full report together when waiting for %s', async path => {
+    const { store, data, hold, stop, prior, replacement, keep } = await usageFixture()
+    try {
+      const gate = hold(path)
+      data['/api/accounts'] = [replacement, keep]
+      data['/rotation'] = { ...rotation, accounts: { A: { model_requests: { after: 2 }, last_used: 'new' } } }
+      const pending = store.fetchAll('join')
+      await Bun.sleep(0)
+      const before = store.accountRows[0]
+      gate.release()
+      expect(await pending).toBe(true)
+      expect(before).toBe(prior)
+      expect(store.accountRows[0]).toMatchObject({ edit_instance: replacement.edit_instance, model_requests: { after: 2 }, last_used: 'new' })
+      expect(store.poolHealth.expired).toBe(0)
+    } finally { stop() }
+  },
+)
+
+test.each(['pool', 'direct', 'prepared', 'same', 'list failed', 'session'])(
+  'late full report across a dashboard refresh: %s', async mode => {
+    const { store, system, data, fail, hold, stop, keep, original, replacement } = await usageFixture()
+    const token = getToken()
+    try {
+      const gate = hold(mode === 'prepared' ? '/api/accounts/active' : '/rotation')
+      data['/rotation'] = { ...rotation, accounts: { A: { model_requests: { late: 9 }, session_expired: true } } }
+      const pending = mode === 'direct' ? system.fetchRotation() : store.fetchAll('join')
+      await Bun.sleep(0)
+      if (mode === 'session') {
+        setToken(token)
+        store.syncReadSession()
+      }
+      if (mode === 'list failed') fail.add('/api/accounts')
+      const target = mode === 'same' ? { ...original, name: 'renamed', tier: 'Pro' } : replacement
+      data['/api/accounts'] = [keep, target]
+      data['/rotation/summary'] = { ...rotation, accounts: { A: { availability: 'partial' } } }
+      expect(await store.fetchDashboard('join')).toBe(mode !== 'list failed')
+      gate.release()
+      await pending
+      const row = store.accountRows.find((r: { id: string }) => r.id === 'A')
+      expect(row.model_requests).toEqual(mode === 'same' || mode === 'list failed' ? { late: 9 } : undefined)
+      expect(store.poolHealth.limited).toBe(1)
+      expect(store.poolHealth.expired).toBe(0)
+    } finally {
+      if (mode === 'session') setToken(token)
+      stop()
+    }
+  },
+)
+
+test.each(['full', 'summary'])('a separate %s read cannot reattach stale fields while the account list is pending', async scope => {
+  const { store, system, data, hold, stop, replacement, keep } = await usageFixture()
+  try {
+    const list = hold('/api/accounts')
+    data['/api/accounts'] = [replacement, keep]
+    data['/rotation'] = { ...rotation, accounts: { A: { model_requests: { current: 2 } } } }
+    const pool = store.fetchAll('join')
+    await Bun.sleep(0)
+    const standalone = hold(scope === 'full' ? '/rotation' : '/rotation/summary')
+    const other = scope === 'full' ? system.fetchRotation() : system.fetchRotationSummary()
+    list.release()
+    expect(await pool).toBe(false)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    standalone.resolve(Response.json({ ...rotation, accounts: { A: { session_expired: true, model_requests: { stale: 9 } } } }))
+    expect(await other).toBe(false)
+    expect(store.accountRows[0].model_requests).toEqual(scope === 'summary' ? { current: 2 } : undefined)
+    expect(store.poolHealth.expired).toBe(0)
+  } finally { stop() }
+})
+
+test.each([true, false])('a separate full read racing failed pool rotation (committed=%p)', async committed => {
+  const { store, system, data, hold, fail, stop, replacement, keep } = await usageFixture()
+  try {
+    const active = hold('/api/accounts/active')
+    data['/api/accounts'] = [replacement, keep]
+    fail.add('/rotation')
+    const pool = store.fetchAll('join')
+    await Bun.sleep(0)
+    const standalone = hold('/rotation')
+    const other = system.fetchRotation()
+    if (committed) {
+      standalone.release()
+      expect(await other).toBe(true)
+    }
+    active.release()
+    expect(await pool).toBe(false)
+    if (!committed) {
+      expect(standalone.signal?.aborted).toBe(true)
+      standalone.release()
+      expect(await other).toBe(false)
+    }
+    expect(store.accountRows[0].model_requests).toBeUndefined()
+    expect(store.accountRows[1].model_requests).toEqual({ kept: 3 })
+    expect(store.poolHealth.expired).toBe(0)
+  } finally { stop() }
+})
+
+test('a newly listed account cannot inherit an orphan report from before it joined the list', async () => {
+  const { store, data, stop, replacement, keep } = await usageFixture()
+  try {
+    data['/api/accounts'] = [keep]
+    expect(await store.fetchAll('join')).toBe(true)
+    data['/api/accounts'] = [replacement, keep]
+    expect(await store.fetchDashboard('join')).toBe(true)
+    expect(store.accountRows[0].model_requests).toBeUndefined()
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+  } finally { stop() }
+})
+
 test.each([true, false])('a row showing enabled=%p sends the intended state instead of inverting unseen changes', async enabled => {
   const revision = 'b'.repeat(32)
   const { vm, stop } = await mount(Row, { account: { ...account('B'), enabled, verification_required: !enabled, delete_revision: revision }, active: false })

@@ -161,7 +161,7 @@ const modelRows = computed(() => {
       v-else
       class="py-1 text-[11px] text-slate-600"
     >
-      今日暂无模型调用记录
+      {{ account.model_requests ? '今日暂无模型调用记录' : '模型用量暂不可用' }}
     </div>
   </div>
 </template>

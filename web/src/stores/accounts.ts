@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, shallowRef, computed, reactive, type Ref } from 'vue'
+import { ref, shallowRef, computed, reactive, toRaw, type Ref } from 'vue'
 import { accountsApi, editRevision, validProfileRevision, type ActiveAccount, type EditField, type EditResult, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
 import { useSystemStore } from './system.ts'
 import type {
@@ -102,7 +102,25 @@ function usePoolRead() {
     if (age < 0) return 0
     return Math.max(0, intervalMs - Math.max(age, performance.now() - last.tick))
   }
-  return { run, remaining, invalidate }
+  return { run, remaining, invalidate, expire: (read: PoolRead) => succeeded.delete(read) }
+}
+
+export function sameAccountInstance(a: Account, b: Account) {
+  return a.id === b.id && a.edit_instance === b.edit_instance && a.created_at === b.created_at
+}
+
+// 调度统计按 ID 返回。只有名单确认还是同一实例，才能复用上轮报告。
+// 正常同序刷新不建索引；增删、替换或重排时按 ID 比较，不能按行号淘汰。
+function changedInstances(previous: Account[], next: Account[]) {
+  if (previous.length === next.length && next.every((row, i) => sameAccountInstance(row, previous[i]))) return []
+  const old = new Map(previous.map(row => [row.id, row]))
+  const changed: string[] = []
+  for (const row of next) {
+    const prior = old.get(row.id)
+    if (!prior || !sameAccountInstance(prior, row)) changed.push(row.id)
+    old.delete(row.id)
+  }
+  return [...changed, ...old.keys()]
 }
 
 function useDirectory<T>(items: Ref<T[]>, list: (signal: AbortSignal) => Promise<T[]>) {
@@ -226,7 +244,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   const poolHealth = computed(() => summary.value.counts)
   const sidebarReady = computed(() => summary.value.sidebarReady)
 
-  const { run: runPool, remaining: remainingPool, invalidate: invalidatePool } = usePoolRead()
+  const { run: runPool, remaining: remainingPool, invalidate: invalidatePool, expire } = usePoolRead()
   const presetReads = useDirectory(presets, signal => accountsApi.listPresets(signal))
   const groupReads = useDirectory(groups, signal => accountsApi.listGroups(signal))
   const { state: presetState, refresh: fetchPresets } = presetReads
@@ -247,8 +265,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     receipts.set(`${base.edit_instance}:${field}`, { value: value ?? '', version: ++receiptVersion })
   }
 
-  const full: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotation, signal, current)
-  const summaryOnly: PoolRead = (signal, current) => fetchAccounts(systemStore.fetchRotationSummary, signal, current)
+  const full: PoolRead = (signal, current) => fetchAccounts('full', signal, current)
+  const summaryOnly: PoolRead = (signal, current) => fetchAccounts('summary', signal, current)
   const fetchAll = (mode: ReadMode = 'fresh') => runPool(full, mode)
   const fetchDashboard = (mode: ReadMode = 'fresh') => runPool(summaryOnly, mode)
 
@@ -284,15 +302,17 @@ export const useAccountsStore = defineStore('accounts', () => {
     return remainingPool(view === 'full' ? full : summaryOnly, intervalMs)
   }
 
-  async function fetchAccounts(readRotation: () => Promise<boolean>, signal: AbortSignal, isLatest: () => boolean) {
+  async function fetchAccounts(scope: 'full' | 'summary', signal: AbortSignal, isLatest: () => boolean) {
     const receiptsAtStart = receiptVersion
     loading.value = true
     try {
       const [accsRes, activeRes, rotationRes] = await Promise.allSettled([
         accountsApi.list(signal),
         accountsApi.getActive(signal),
-        readRotation(),
+        systemStore.prepareRotation(scope),
       ])
+      // 独立的报告代次允许切到面板后仍收下详情，但不接管新摘要或账号名单。
+      const update = rotationRes.status === 'fulfilled' && rotationRes.value()
       if (!isLatest()) return
 
       if (accsRes.status === 'fulfilled') {
@@ -300,7 +320,14 @@ export const useAccountsStore = defineStore('accounts', () => {
         for (const [key, receipt] of receipts) {
           if (receipt.version <= receiptsAtStart) receipts.delete(key)
         }
-        if (rotationRes.status !== 'fulfilled' || !rotationRes.value) systemStore.useListedAccountFlags()
+        if (update !== 'full') {
+          const changed = changedInstances(toRaw(accounts.value), accsRes.value)
+          if (changed.length) {
+            systemStore.discardRotation(changed, update)
+            if (update === 'summary') expire(full)
+          }
+        }
+        if (!update) systemStore.useListedAccountFlags()
         accounts.value = accsRes.value
         listReady.value = true
         // 恢复后清零去重门：下次故障重新提示
@@ -327,8 +354,7 @@ export const useAccountsStore = defineStore('accounts', () => {
       return (
         accsRes.status === 'fulfilled' &&
         activeRes.status === 'fulfilled' &&
-        rotationRes.status === 'fulfilled' &&
-        rotationRes.value
+        update === scope
       )
     } finally {
       if (!signal.aborted) loading.value = false

@@ -76,9 +76,9 @@ const panelId = useId()
 
       <div class="flex shrink-0 items-center gap-2 sm:gap-3">
         <div class="hidden items-center gap-2.5 text-xs tabular-nums md:flex">
-          <span class="text-slate-600">累计调用 <strong class="text-slate-800">{{ group.totalRequests }}</strong></span>
-          <span :class="group.totalRateLimited > 0 ? 'font-semibold text-amber-700' : 'text-slate-600'">
-            429: {{ group.totalRateLimited }}
+          <span class="text-slate-600">累计调用 <strong class="text-slate-800">{{ group.totalRequests ?? '—' }}</strong></span>
+          <span :class="(group.totalRateLimited ?? 0) > 0 ? 'font-semibold text-amber-700' : 'text-slate-600'">
+            429: {{ group.totalRateLimited ?? '—' }}
           </span>
         </div>
         <button

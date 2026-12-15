@@ -11,7 +11,7 @@ import { duration, resultLabels } from '@/utils/requests.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { accountHealth, countAccountHealth } from '@/utils/accountHealth.ts'
-import { batchLabels, useAccountsStore } from '@/stores/accounts.ts'
+import { batchLabels, sameAccountInstance, useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
@@ -104,8 +104,7 @@ watch([() => accountsStore.accounts, detailAccount], ([list, row], [oldList, old
   if (!row) {
     closeDetails()
     toast.warning('最新账号列表中没有此账号。')
-  } else if (oldRow?.id === row.id &&
-    (oldRow.edit_instance !== row.edit_instance || oldRow.created_at !== row.created_at)) {
+  } else if (oldRow?.id === row.id && !sameAccountInstance(oldRow, row)) {
     closeDetails()
     toast.warning('账号实例已变化，请重新打开详情核对。')
   }
@@ -778,7 +777,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
               今日调度调用
             </p>
             <p class="mt-1 tabular-nums">
-              {{ detailAccount.today_total_requests || 0 }}
+              {{ detailAccount.today_total_requests ?? '—' }}
             </p>
           </div>
           <div class="bg-slate-50 p-3 rounded-lg">
@@ -786,7 +785,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
               今日 Token
             </p>
             <p class="mt-1 tabular-nums">
-              {{ (detailAccount.today_total_tokens || 0).toLocaleString() }}
+              {{ detailAccount.today_total_tokens?.toLocaleString() ?? '—' }}
             </p>
           </div>
           <div class="bg-slate-50 p-3 rounded-lg">
@@ -794,7 +793,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
               累计 429
             </p>
             <p class="mt-1 tabular-nums">
-              {{ detailAccount.rate_limited || 0 }}
+              {{ detailAccount.rate_limited ?? '—' }}
             </p>
           </div>
         </div>

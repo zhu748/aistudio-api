@@ -53,7 +53,8 @@ watch(
 )
 
 const todayRequests = computed(() => {
-  const reqs = props.account.model_requests || {}
+  const reqs = props.account.model_requests
+  if (!reqs) return '—'
   return Object.values(reqs).reduce((sum, count) => sum + (Number(count) || 0), 0)
 })
 
@@ -274,18 +275,18 @@ async function handleDetectTier() {
         >
           <span class="text-slate-600">今日 <strong class="text-slate-900">{{ todayRequests }}</strong></span>
           <span class="text-slate-300">·</span>
-          <span class="text-slate-500">累计 <strong class="text-slate-700">{{ account.requests || 0 }}</strong></span>
+          <span class="text-slate-500">累计 <strong class="text-slate-700">{{ account.requests ?? '—' }}</strong></span>
           <Badge
             variant="green"
             size="sm"
           >
-            成功 {{ account.success || 0 }}
+            成功 {{ account.success ?? '—' }}
           </Badge>
           <Badge
             :variant="(account.rate_limited || 0) > 0 ? 'amber' : 'gray'"
             size="sm"
           >
-            429: {{ account.rate_limited || 0 }}
+            429: {{ account.rate_limited ?? '—' }}
           </Badge>
         </div>
 

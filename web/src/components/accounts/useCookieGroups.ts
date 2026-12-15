@@ -6,10 +6,14 @@ export interface CookieGroup {
   name: string
   createdAt: string
   accounts: AccountWithStats[]
-  totalRequests: number
-  totalSuccess: number
-  totalRateLimited: number
+  totalRequests: number | null
+  totalRateLimited: number | null
   hasActive: boolean
+}
+
+// A missing member's counter is unknown, not a zero contribution to the group.
+function addKnown(sum: number | null, value?: number) {
+  return sum === null || value == null ? null : sum + value
 }
 
 export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref<string>) {
@@ -33,15 +37,13 @@ export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref
     const result: CookieGroup[] = []
 
     for (const [cid, accList] of groups) {
-      let totalRequests = 0
-      let totalSuccess = 0
-      let totalRateLimited = 0
+      let totalRequests: number | null = 0
+      let totalRateLimited: number | null = 0
       let hasActive = false
       for (let j = 0; j < accList.length; j++) {
         const a = accList[j]
-        totalRequests += a.requests || 0
-        totalSuccess += a.success || 0
-        totalRateLimited += a.rate_limited || 0
+        totalRequests = addKnown(totalRequests, a.requests)
+        totalRateLimited = addKnown(totalRateLimited, a.rate_limited)
         if (a.id === currentActiveId) {
           hasActive = true
         }
@@ -62,7 +64,6 @@ export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref
         createdAt: earliestCreatedAt,
         accounts: accList,
         totalRequests,
-        totalSuccess,
         totalRateLimited,
         hasActive,
       })
