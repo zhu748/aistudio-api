@@ -1,9 +1,11 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { createPinia, disposePinia } from 'pinia'
 import { h, nextTick, reactive } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Node, renderer } from './dashboardRenderer.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
+import { useSystemStore } from '../src/stores/system.ts'
+import { systemApi } from '../src/api/system.ts'
 
 const { default: Row } = await import('../src/components/accounts/AccountRow.vue')
 const titles = [
@@ -90,4 +92,32 @@ test('row counters distinguish unavailable, zero and positive totals and clear s
     check('17', '0', 'text-slate-600')
     expect(stat('429:').props.class).not.toContain('text-amber-700')
   } finally { stop() }
+})
+
+test('a summary can restore account readiness but cannot certify old model data', async () => {
+  const { root, account, controls, stop } = mount()
+  const system = useSystemStore()
+  const full = spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
+  const summary = spyOn(systemApi, 'getRotationSummary').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
+  try {
+    Object.assign(account, { enabled: true, model_requests: { fixture: 2 } })
+    const quota = controls()[2]
+    const expand = quota.props.onClick as () => void
+    expand()
+    await nextTick()
+    const ready = () => root.label.match(/就绪/g)?.length ?? 0
+    expect(ready()).toBe(2)
+    full.mockRejectedValueOnce(new Error('unavailable'))
+    expect(await system.fetchRotation()).toBe(false)
+    expect(ready()).toBe(0)
+    expect(root.label).toContain('未知')
+    expect(root.label).toContain('fixture')
+    expect(await system.fetchRotationSummary()).toBe(true)
+    expect(ready()).toBe(1)
+    expect(root.label).toContain('未知')
+    expect(await system.fetchRotation()).toBe(true)
+    expect(ready()).toBe(2)
+    expect(root.label).not.toContain('未知')
+    expect(controls()[2]).toBe(quota)
+  } finally { full.mockRestore(); summary.mockRestore(); stop() }
 })

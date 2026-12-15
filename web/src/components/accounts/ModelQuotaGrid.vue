@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useAccountsStore } from '@/stores/accounts.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { formatAccountTime } from '@/utils/format.ts'
 import { Flame, RotateCcw, Brain, Database } from 'lucide-vue-next'
@@ -11,6 +12,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   clearModel: [model: string]
 }>()
+
+const accounts = useAccountsStore()
 
 const modelRows = computed(() => {
   const today = props.account.today_models || {}
@@ -27,7 +30,7 @@ const modelRows = computed(() => {
     <div class="flex flex-wrap items-center justify-between gap-y-1.5 text-xs font-semibold text-slate-700">
       <span class="flex items-center gap-1.5">
         <Flame class="w-3.5 h-3.5 text-brand-600" />
-        <span>模型今日用量 · 本地参考额度</span>
+        <span>{{ accounts.quotaUnconfirmed && account.model_requests ? '用量待核实' : '模型今日用量' }} · 本地参考额度</span>
       </span>
       <span class="font-mono text-[11px] font-normal text-slate-600 tabular-nums">
         最近活跃: {{ formatAccountTime(account.last_used) }}
@@ -79,6 +82,10 @@ const modelRows = computed(() => {
               >
                 429: {{ account.model_rate_limited[modelKey] }}
               </span>
+              <span
+                v-else-if="accounts.quotaUnconfirmed"
+                class="text-xs text-slate-600"
+              >未知</span>
               <span
                 v-else
                 class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
@@ -161,7 +168,7 @@ const modelRows = computed(() => {
       v-else
       class="py-1 text-[11px] text-slate-600"
     >
-      {{ account.model_requests ? '今日暂无模型调用记录' : '模型用量暂不可用' }}
+      {{ account.model_requests && !accounts.quotaUnconfirmed ? '今日暂无模型调用记录' : '模型用量暂不可用' }}
     </div>
   </div>
 </template>

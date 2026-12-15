@@ -266,3 +266,23 @@ test('dashboard labels the scheduler count, not a check of local credentials', a
   expect(ui.card().find('dt').map(node => node.label.trim())).toEqual(['调度就绪', '模型冷却', '待验证', '停用或失效'])
   expect(ui.card().find('dd').map(node => node.label)).toEqual(['1', '1', '0', '0'])
 })
+
+test.each([false, true])('failed rotation summary cannot certify a ready account (warm: %s)', async warm => {
+  const ui = await visit()
+  ui.list.mockResolvedValue([{ id: 'A', enabled: true }, { id: 'B', enabled: false }] as ActiveAccount[])
+  const summary = spyOn(systemApi, 'getRotationSummary').mockResolvedValue({
+    enabled: true, mode: '', accounts: { A: { availability: 'ready' } },
+  })
+  if (warm) expect(await ui.pool.fetchDashboard()).toBe(true)
+  summary.mockRejectedValueOnce(new Error('unavailable'))
+  expect(await ui.pool.fetchDashboard()).toBe(false)
+  const card = ui.card()
+  expect(card.label).toContain('— / 2')
+  expect(card.find('dd').map(node => node.label)).toEqual(['—', '0', '0', '1'])
+  expect(card.label).toContain('状态刷新失败')
+  expect(ui.pool.sidebarReady).toBeNull()
+  expect(await ui.pool.fetchDashboard()).toBe(true)
+  expect(card.label).toContain('1 / 2')
+  expect(card.find('dd')[0].label).toBe('1')
+  expect(ui.pool.sidebarReady).toBe(1)
+})

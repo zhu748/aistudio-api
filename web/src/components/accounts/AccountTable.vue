@@ -195,7 +195,8 @@ const statusLabels: Record<StatusKey, string> = {
 const statusOptions = computed(() =>
   (Object.keys(statusLabels) as StatusKey[]).map((key) => ({
     value: key,
-    label: statusLabels[key],
+    // 保留筛选、焦点和已显示的行，不把待核实的账号数标作就绪数。
+    label: key === 'ready' && accountsStore.scheduleUnconfirmed ? '调度未知' : statusLabels[key],
     count: accountsStore.hasList ? statusCounts.value[key] : undefined,
   })),
 )
@@ -422,6 +423,13 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           @update:model-value="setStatusFilter"
         />
       </div>
+      <p
+        v-if="statusFilter === 'ready' && accountsStore.scheduleUnconfirmed && accountsStore.hasList"
+        role="status"
+        class="text-xs text-amber-800"
+      >
+        暂时显示未发现异常的账号。刷新成功后继续筛选调度就绪的账号。
+      </p>
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-100 px-4 py-2.5 sm:px-6">
@@ -799,7 +807,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
                       ? '凭据失效'
                       : detailAccount.availability === 'partial'
                         ? '部分模型冷却'
-                        : '调度就绪'
+                        : accountsStore.scheduleUnconfirmed ? '调度未知' : '调度就绪'
               }}
             </p>
           </div>

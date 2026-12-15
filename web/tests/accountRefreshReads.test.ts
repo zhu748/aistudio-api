@@ -2073,3 +2073,66 @@ test.each(['position', 'instance', 'timestamp', 'ordinary refresh'])('manual quo
     expect(vm.modelsExpanded.value).toBe(true)
   } finally { stop() }
 })
+
+test.each(['cold', 'warm', 'list', 'active', 'empty', 'disabled'])(
+  'schedule evidence is independent of activation and directory availability: %s', async mode => {
+    const { data, fail, calls, pool, hold } = poolFixture()
+    const store = useAccountsStore(createPinia())
+    const enabled = mode !== 'disabled'
+    data[pool[0]] = mode === 'empty' ? [] : [{ ...account('B'), enabled }]
+    function noActive() {
+      if (!enabled || mode === 'empty') hold(pool[1]).resolve(Response.json({ detail: '没有活跃账号' }, { status: 404 }))
+    }
+    noActive()
+    data[pool[2]] = { ...rotation, accounts: { B: { enabled, model_requests: { kept: 2 } } } }
+    if (mode === 'warm' || mode === 'list') {
+      expect(await store.fetchAll()).toBe(true)
+      expect(store.poolHealth.ready).toBe(1)
+    }
+    calls.length = 0
+    const prior = store.accountRows[0]
+    fail.add(mode === 'list' ? pool[0] : mode === 'active' ? pool[1] : pool[2])
+    expect(await store.fetchAll('join')).toBe(false)
+    expect(calls).toEqual([...pool])
+    expect(store.listReady).toBe(mode !== 'list')
+    expect(store.poolHealth.ready).toBe(mode === 'active' ? 1 : enabled && mode !== 'empty' ? null : 0)
+    expect(store.sidebarReady).toBe(mode === 'active' ? 1 : null)
+    if (prior) expect(store.accountRows[0]).toBe(prior)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    fail.clear()
+    const gate = hold(pool[2])
+    noActive()
+    const retry = store.fetchAll('join')
+    await Bun.sleep(0)
+    if (mode === 'warm') expect(store.poolHealth.ready).toBeNull()
+    gate.release()
+    expect(await retry).toBe(true)
+    expect(store.poolHealth.ready).toBe(enabled && mode !== 'empty' ? 1 : 0)
+    expect(store.sidebarReady).toBe(store.poolHealth.ready)
+    expect(calls).toEqual([...pool, ...pool])
+  },
+)
+
+test('an unconfirmed schedule keeps the chosen filter and its rows while clearly relabelling the count', async () => {
+  const { fail, pool } = poolFixture()
+  const pinia = createPinia(), store = useAccountsStore(pinia)
+  const filters = createDirectoryFilters()
+  const { vm, stop } = await mount(Table, {
+    get accounts() { return store.accountRows }, activeId: '',
+  }, '/accounts', { pinia, filters })
+  try {
+    expect(await store.fetchAll()).toBe(true)
+    vm.setStatusFilter('ready')
+    const row = vm.filteredAccounts.value[0]
+    const chosen = () => vm.statusOptions.value.find((o: { value: string }) => o.value === filters.statusFilter.value)
+    expect(chosen()).toMatchObject({ label: '调度就绪', count: 1 })
+    fail.add(pool[2])
+    expect(await store.fetchAll()).toBe(false)
+    expect(chosen()).toMatchObject({ label: '调度未知', count: 1 })
+    expect(vm.filteredAccounts.value[0]).toBe(row)
+    fail.clear()
+    expect(await store.fetchAll()).toBe(true)
+    expect(chosen()).toMatchObject({ label: '调度就绪', count: 1 })
+    expect(vm.filteredAccounts.value[0]).toBe(row)
+  } finally { stop() }
+})

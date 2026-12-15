@@ -59,7 +59,7 @@ const statuses = computed(() => [
         {{ accounts.listNotice }}
       </p>
       <div class="mt-4 flex items-baseline gap-2">
-        <span class="text-2xl font-semibold tabular-nums">{{ pool.ready }} / {{ pool.all }}</span>
+        <span class="text-2xl font-semibold tabular-nums">{{ pool.ready ?? '—' }} / {{ pool.all }}</span>
         <span class="text-xs text-slate-500">调度就绪</span>
       </div>
       <p class="mt-1 mb-4 text-xs leading-relaxed text-slate-600">
@@ -73,7 +73,7 @@ const statuses = computed(() => [
           v-for="status in statuses"
           :key="status.text"
           :class="status.color"
-          :style="{ width: status.count / pool.all * 100 + '%' }"
+          :style="{ width: (status.count ?? 0) / pool.all * 100 + '%' }"
         />
       </div>
       <dl class="my-5 grid grid-cols-2 gap-x-5 gap-y-3 text-xs">
@@ -90,7 +90,7 @@ const statuses = computed(() => [
             {{ status.text }}
           </dt>
           <dd class="font-semibold tabular-nums">
-            {{ status.count }}
+            {{ status.count ?? '—' }}
           </dd>
         </div>
       </dl>

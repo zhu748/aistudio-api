@@ -34,6 +34,8 @@ export const useSystemStore = defineStore('system', () => {
   // 轮询只读已提交的范围；预设保留为预设，以便跨过本地午夜时重新计算。
   const appliedStatsRange = ref<AppliedStatsRange>('24h')
   const rotationError = ref<string | null>(null)
+  // 摘要可以恢复账号调度展示，不能确认上次完整读取失败的模型用量。
+  const rotationDetailsFailed = ref(false)
   // Keep the identity of the latest check even after it settles. The account
   // read for the same dashboard refresh may still be in flight.
   let latestStats: {
@@ -207,6 +209,7 @@ export const useSystemStore = defineStore('system', () => {
       const response = scope === 'summary' ? await systemApi.getRotationSummary(signal) : full
       return commit(() => {
         if (scope === 'full') {
+          rotationDetailsFailed.value = false
           rotation.value = full
           // 新摘要只接管健康展示，不取消仍有效的详情读取。
           if (!latestHealth()) return 'details'
@@ -217,6 +220,7 @@ export const useSystemStore = defineStore('system', () => {
       })
     } catch (err: unknown) {
       return commit(() => {
+        if (scope === 'full') rotationDetailsFailed.value = true
         if (latestHealth()) {
           const msg = errorMessage(err, '获取轮换状态失败')
           if (rotationError.value === null) useToastStore().error(msg)
@@ -260,6 +264,7 @@ export const useSystemStore = defineStore('system', () => {
     healthLatest.invalidate()
     detailsReads.cancel()
     summaryReads.cancel()
+    rotationDetailsFailed.value = false
     rotation.value = null
     rotationHealth.value = {}
     rotationError.value = null
@@ -319,6 +324,7 @@ export const useSystemStore = defineStore('system', () => {
     statsRangeError,
     appliedStatsRange,
     rotationError,
+    rotationDetailsFailed,
     rotation,
     rotationHealth,
     loading,

@@ -258,8 +258,18 @@ export const useAccountsStore = defineStore('accounts', () => {
   const summary = computed<AccountPoolSummary>((previous) =>
     summarizeAccountPool(accounts.value, systemStore.rotationHealth, previous),
   )
-  const poolHealth = computed(() => summary.value.counts)
-  const sidebarReady = computed(() => summary.value.sidebarReady)
+  // 旧快照仍供查看和筛选，但不能把「没读到异常」当成「已确认就绪」。
+  // 名单全是停用或待验证时，单凭名单就能确认没有就绪账号。
+  const scheduleUnconfirmed = computed(() =>
+    systemStore.rotationError !== null || (hasList.value === true && !listReady.value),
+  )
+  const quotaUnconfirmed = computed(() => scheduleUnconfirmed.value || systemStore.rotationDetailsFailed)
+  const poolHealth = computed(() => {
+    const counts = summary.value.counts
+    return scheduleUnconfirmed.value && counts.all > counts.disabled + counts.verification
+      ? { ...counts, ready: null } : counts
+  })
+  const sidebarReady = computed(() => scheduleUnconfirmed.value ? null : summary.value.sidebarReady)
 
   const { run: runPool, remaining: remainingPool, invalidate: invalidatePool, expire } = usePoolRead()
   const presetReads = useDirectory(presets, signal => accountsApi.listPresets(signal))
@@ -794,6 +804,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     rotationAccounts,
     accountRows,
     poolHealth,
+    scheduleUnconfirmed,
+    quotaUnconfirmed,
     sidebarReady,
     loading,
     activatingId,
