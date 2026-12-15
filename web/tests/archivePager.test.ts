@@ -6,10 +6,10 @@ import { useArchivePager } from '../src/components/logs/useArchivePager.ts'
 
 const initial = { search: '', level: 'INFO', model: 'model-A' }
 function fixture() {
-  const calls: { page: number; filters: typeof initial; signal: AbortSignal; ok: (total?: number, size?: number) => void; fail: () => void }[] = []
+  const calls: { page: number; filters: typeof initial; signal: AbortSignal; reply: (value: unknown) => void; ok: (total?: number, size?: number) => void; fail: () => void }[] = []
   const pager = useArchivePager(initial, (page, filters, signal) => new Promise<Page<LogEntry>>((resolve, reject) => {
     calls.push({
-      page, filters, signal,
+      page, filters, signal, reply: value => resolve(value as Page<LogEntry>),
       ok(total = 237, size = 100) {
         const offset = (page - 1) * size
         const items = Array.from({ length: Math.max(0, Math.min(size, total - offset)) }, (_, i) => {
@@ -270,4 +270,92 @@ test('archive refresh reuses identical rows but still updates notices, link iden
     await pager.refresh()
     expect(pager.displayed.value.items).toEqual([row])
   }
+})
+
+const row = { ts: 'now', level: 'INFO', message: 'repeat', ts_ms: 1, name: 'fixture' }
+const first = { page: 1, page_size: 100, items: [row], total: 1 }
+
+test('incomplete archive queries cannot replace the page, filters, notices or retry target', async () => {
+  const { pager, request, calls } = fixture()
+  const current = pager.load(2)
+  request(2).reply({ ...first, page: 2, total: 101, source: 'archive', partial: true, dropped: 7 })
+  expect(await current).toBe(true)
+  const previous = pager.displayed.value
+  const filters = { ...initial, search: 'new' }
+  for (const data of [
+    null, {}, { ...first, items: null }, { ...first, page: 2, total: 101 },
+    { ...first, total: 0 }, { ...first, total: 2 }, { ...first, total: -1, items: [] },
+    { ...first, page_size: 0 }, { ...first, page_size: 501 }, { ...first, page_size: 1.5 },
+    { ...first, count: 2 }, { ...first, total_truncated: true }, { ...first, ok: false },
+    { ...first, source: 'memory', partial: true }, { ...first, dropped: -1 },
+    ...[null, {}, { ...row, request_id: 8 }, { ...row, message: {} },
+      { ...row, sig_meta: { fingerprints: {} } }].map(item => ({ ...first, items: [row, item], total: 2 })),
+  ]) {
+    const query = pager.load(1, filters)
+    request(1, filters).reply(data)
+    expect(await query).toBe(false)
+    expect(pager.error.value).toContain('数据不完整')
+    expect(pager.displayed.value).toBe(previous)
+    expect(pager.returnTarget()).toEqual({ page: 2, filters: initial })
+  }
+  const retry = pager.refresh()
+  request(1, filters).reply({})
+  expect(await retry).toBe(false)
+  const turn = pager.turn(-1)
+  request(1).ok()
+  expect(await turn).toBe(true)
+  expect(pager.error.value).toBe('')
+  expect(calls).toHaveLength(0)
+})
+
+test('archive pages accept mixed categories, duplicate rows and missing request IDs', async () => {
+  const { pager, request } = fixture()
+  const items = [row, row, { ...row, category: 'system', request_id: 'one' },
+    { ...row, category: 'model', sig_meta: { fingerprints: null } }]
+  const filters = { ...initial, model: '', category: 'all' }
+  const target = pager.load(1, filters)
+  request(1, filters).reply({ ...first, items, total: 4, source: 'memory', dropped: 0 })
+  expect(await target).toBe(true)
+  expect(pager.displayed.value.items).toEqual(items)
+  const retry = pager.refresh()
+  request(1, filters).reply({ ...first, items, total: 4, partial: true })
+  expect(await retry).toBe(true)
+  expect(pager.displayed.value.items).toBe(items)
+  expect(pager.displayed.value.partial).toBe(true)
+})
+
+test('a contradictory out-of-range page cannot start a correction or claim zero matches', async () => {
+  const { pager, request, show, calls } = fixture()
+  await show(2)
+  const before = pager.displayed.value
+  for (const total of [0, 50]) {
+    const pending = pager.refresh()
+    request(2).reply({ ...first, page: 2, total })
+    await Promise.resolve()
+    expect(calls).toHaveLength(0)
+    expect(await pending).toBe(false)
+    expect(pager.displayed.value).toBe(before)
+  }
+})
+
+test('a malformed correction cannot consume the submitted page or publish a partial result', async () => {
+  const { pager, request, show, calls } = fixture()
+  await show(2)
+  const before = pager.displayed.value
+  const filters = { ...initial, search: 'other' }
+  const pending = pager.load(3, filters)
+  request(3, filters).ok(50)
+  await Promise.resolve()
+  const joined = pager.refresh()
+  request(1, filters).reply({ ...first, page: 2, total: 101 })
+  expect(await Promise.all([pending, joined])).toEqual([false, false])
+  expect(pager.displayed.value).toBe(before)
+  expect(pager.displayedFilters.value).toEqual(initial)
+  const retry = pager.refresh()
+  request(3, filters).ok(50)
+  await Promise.resolve()
+  request(1, filters).ok(11)
+  expect(await retry).toBe(true)
+  expect(pager.returnTarget()).toEqual({ page: 1, filters })
+  expect(calls).toHaveLength(0)
 })

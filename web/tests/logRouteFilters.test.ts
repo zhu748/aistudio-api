@@ -149,7 +149,8 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   jest.advanceTimersByTime(300); await nextTick()
   expect(sent()).toEqual({ page: '1', search: 'first', level: 'WARNING', model: ' B ', category: 'model', request_id: '', account_id: '' })
   d.search.value = 'draft'; d.level.value = 'ERROR'
-  await d.turn(1)
+  read.mockResolvedValueOnce(archiveResult(2)).mockResolvedValueOnce(archiveResult(2))
+  expect(await d.turn(1)).toBe(true)
   expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
   await d.load()
   expect(sent()).toMatchObject({ page: '2', search: 'first', level: 'WARNING' })
@@ -174,7 +175,7 @@ async function archiveFocus() {
   const pane = { scrollTop: 600, focus: mock(), scrollIntoView: mock(), querySelector: () => null }
   d.pane.value = pane
   let controlsFocused = false
-  d.controls.value = { focus: () => { controlsFocused = true }, matches: () => controlsFocused }
+  d.controls.value = { focus: () => { controlsFocused = true }, matches: () => controlsFocused, scrollIntoView: mock() }
   return { d, read, pane, browser, doc, blur: () => { controlsFocused = false } }
 }
 
@@ -198,6 +199,30 @@ test('archive turns reset only a newly displayed page, never a failure or same-p
   expect(pane.scrollTop).toBe(0)
   expect(pane.focus).toHaveBeenCalledTimes(1)
   expect(pane.scrollIntoView).toHaveBeenCalledTimes(1)
+})
+
+test('a failed query alert stays in place until its replacement turn finishes', async () => {
+  const { d, read, pane } = await archiveFocus()
+  read.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('turn failed'))
+  expect(await d.submitDraft()).toBe(false)
+  const pending = d.turnPage(1)
+  expect(d.turnError.value).toBe(false)
+  await pending
+  expect(d.turnError.value).toBe(true)
+  expect(d.controls.value.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+  expect(pane.scrollTop).toBe(600)
+})
+
+test.each(['untouched', 'wheel', 'blur'])('a failed turn keeps only an unclaimed archive pager in view: %s', async mode => {
+  const { d, read, pane, browser, blur } = await archiveFocus()
+  read.mockRejectedValueOnce(new Error('archive unavailable'))
+  const pending = d.turnPage(1)
+  if (mode === 'wheel') browser.dispatchEvent(new Event('wheel'))
+  if (mode === 'blur') blur()
+  await pending
+  expect(d.controls.value.scrollIntoView.mock.calls).toEqual(mode === 'untouched' ? [[{ block: 'nearest' }]] : [])
+  expect(pane.scrollIntoView).not.toHaveBeenCalled()
+  expect(pane.scrollTop).toBe(600)
 })
 
 test.each(['wheel', 'touchmove', 'pointerdown', 'keydown', 'click', 'focusin', 'blur', 'hidden', 'session', 'offset', 'inner', 'round trip'])(
@@ -256,16 +281,18 @@ test('late superseded archive turn cannot cancel the new reveal', async () => {
   expect(pane.focus).toHaveBeenCalledTimes(1)
 })
 
-test('archive draft notice and return position keep the displayed query separate from a failed submission', async () => {
+test.each(['offline', 'incomplete'])('archive draft and return position stay separate from a failed submission: %s', async mode => {
   const { d, read } = panel()
   await flushRefreshFeedback()
-  read.mockResolvedValueOnce(archiveResult(2)).mockRejectedValueOnce(new Error('offline'))
+  read.mockResolvedValueOnce(archiveResult(2))
+  if (mode === 'offline') read.mockRejectedValueOnce(new Error('offline'))
+  else read.mockResolvedValueOnce({ ...archiveResult(1), items: [] })
   await d.load(2)
   d.panel.value = { offsetHeight: 800 }
   d.pane.value = { scrollTop: 121, querySelector: () => null }
   d.search.value = 'draft'
   d.level.value = 'WARNING'
-  await d.submitDraft()
+  expect(await d.submitDraft()).toBe(false)
   expect(d.draft.value).toBe(true)
   expect(d.position()).toEqual({
     search: '', level: 'INFO', draftSearch: 'draft', draftLevel: 'WARNING', page: 2, top: 121, height: 800,
@@ -279,7 +306,7 @@ test('archive draft notice and return position keep the displayed query separate
 test('archive return reads the displayed page once, not the separate unsubmitted input', async () => {
   const { d, read } = panel({
     search: 'applied', level: 'WARNING', draftSearch: 'edited', draftLevel: 'ERROR', page: 2, top: 250, height: 800,
-  })
+  }, Promise.resolve(archiveResult(2)))
   await flushRefreshFeedback()
   expect(read).toHaveBeenCalledTimes(1)
   expect(Object.fromEntries(read.mock.calls[0]![0])).toMatchObject({ search: 'applied', level: 'WARNING', page: '2' })
@@ -511,6 +538,21 @@ test('archive notice follows the displayed rows through failed reads, empty page
   await refresh()
   expect(text()).not.toMatch(/重启|内存|文件归档|写入失败/)
   expect(read).toHaveBeenCalledTimes(5)
+})
+
+test('an incomplete first archive page is not a confirmed empty page', async () => {
+  jest.useFakeTimers()
+  const page = { page: 1, total: 1, page_size: 100, items: [] }
+  spyOn(operationsApi, 'logs').mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({ ...page, total: 0 }).mockResolvedValueOnce(page)
+  const { text } = await renderArchive()
+  await flushRefreshFeedback()
+  expect(text()).toContain('暂时无法读取归档')
+  expect(text()).not.toMatch(/第 1|暂无历史日志|上次/)
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(text()).toContain('暂无历史日志')
+  expect(await refreshCurrentPage()).toBe(false)
+  expect(text()).toContain('上次')
 })
 
 test('partial archive reads warn independently of write failures until the displayed page recovers', async () => {
@@ -1379,7 +1421,7 @@ test('topbar refresh shares a slow archive page turn and its first-page correcti
   next.resolve(emptyPage)
   await Promise.resolve()
   const duringCorrection = refreshCurrentPage()
-  correction.resolve({ ...emptyPage, page: 1 })
+  correction.resolve({ ...emptyPage, page: 1, total: 0 })
   const results = await Promise.all([turn, refresh, duringCorrection])
   expect(read.mock.calls.map(([params, signal]) => [params.get('page'), signal?.aborted]))
     .toEqual([['2', false], ['1', false]])
@@ -2156,7 +2198,7 @@ async function archiveVisit(before = archivedPage()) {
     querySelector: () => link, contains: () => true, parentElement: pane,
     children: before.items.map((_, i) => ({ contains: () => i === 1 })),
   })
-  const source = panel(undefined, Promise.resolve(before))
+  const source = panel(archiveBookmark, Promise.resolve(before))
   await flushRefreshFeedback()
   source.d.panel.value = { offsetHeight: 800 }
   source.d.pane.value = pane

@@ -39,7 +39,7 @@ if (props.previous) {
   initial.search = props.previous.search
   initial.level = props.previous.level
 }
-const { displayed, displayedFilters, loading, error, load, refresh, turn, clear, invalidate, returnTarget } = useArchivePager(
+const { displayed, displayedFilters, ready, loading, error, load, refresh, turn, clear, invalidate, returnTarget } = useArchivePager(
   initial,
   (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
 )
@@ -52,6 +52,7 @@ const controls = ref<HTMLElement>()
 const rows = ref<HTMLElement>()
 const draft = computed(() => search.value !== displayedFilters.value.search || level.value !== displayedFilters.value.level)
 const turnError = ref(false)
+const failure = computed(() => ready.value ? `${error.value}（仍显示上次读取的第 ${displayed.value.page} 页）` : error.value)
 let pendingFocus: (() => boolean) | undefined
 
 function returnFocus(request: string) {
@@ -110,10 +111,18 @@ function revealResults() {
 async function turnPage(delta: -1 | 1) {
   const page = displayed.value.page
   controls.value?.focus({ preventScroll: true })
-  turnError.value = true
+  // Moving an old query error now would scroll the page and cancel this turn.
+  if (!error.value) turnError.value = true
   const claim = reserveReveal({ pane: pane.value })
   const ok = await turn(delta)
-  if (claim() && ok && page !== displayed.value.page && controls.value?.matches(':focus')) revealResults()
+  if (!claim() || !controls.value?.matches(':focus')) return
+  if (ok && page !== displayed.value.page) revealResults()
+  // A wrapped error can push the still-focused pager below the viewport.
+  else if (!ok && error.value) {
+    turnError.value = true
+    await nextTick()
+    controls.value?.scrollIntoView({ block: 'nearest' })
+  }
 }
 
 async function submitForm(event: SubmitEvent) {
@@ -265,7 +274,7 @@ onUnmounted(() => {
       role="alert"
       class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 [overflow-wrap:anywhere]"
     >
-      {{ error }}
+      {{ failure }}
     </p>
     <ArchiveNotice :page="displayed" />
     <p
@@ -282,14 +291,17 @@ onUnmounted(() => {
     >
       <LogConsoleHeader
         id="archive-log-title"
-        title="查询结果"
+        :title="error && ready ? '上次查询结果' : '查询结果'"
       >
         <span
           v-if="draft"
           class="text-amber-300"
           role="status"
         >筛选尚未应用</span>
-        <span class="text-slate-400 tabular-nums">
+        <span
+          v-if="ready"
+          class="text-slate-400 tabular-nums"
+        >
           <strong class="text-slate-200">{{ displayed.total.toLocaleString() }}</strong> 条匹配
         </span>
       </LogConsoleHeader>
@@ -299,6 +311,7 @@ onUnmounted(() => {
         tabindex="0"
         role="region"
         aria-label="归档日志内容"
+        :aria-busy="loading"
       >
         <!-- Archive rows are stateless slots: the API has no unique row ID. -->
         <div
@@ -325,7 +338,7 @@ onUnmounted(() => {
             />
           </span>
           <p class="text-sm font-semibold text-slate-200">
-            <template v-if="loading">
+            <template v-if="loading || (!ready && !error)">
               正在查询归档…
             </template>
             <template v-else-if="error">
@@ -336,7 +349,7 @@ onUnmounted(() => {
             </template>
           </p>
           <p
-            v-if="!loading && !error && !displayed.partial"
+            v-if="ready && !loading && !error && !displayed.partial"
             class="max-w-md text-xs leading-relaxed text-slate-400"
           >
             尝试更换关键词或降低日志级别。
@@ -348,9 +361,10 @@ onUnmounted(() => {
         role="alert"
         class="px-4 pt-2 text-sm text-rose-300 [overflow-wrap:anywhere]"
       >
-        {{ error }}
+        {{ failure }}
       </p>
       <div
+        v-if="ready"
         ref="controls"
         tabindex="-1"
         role="group"

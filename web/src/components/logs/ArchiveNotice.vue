@@ -11,7 +11,7 @@ defineProps<{ page: LogPage }>()
     class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-relaxed text-amber-900"
   >
     <template v-if="page.source === 'memory'">
-      文件归档不可用，本次查询仅读取内存中的实时日志。清空实时日志或重启服务后，这些记录将无法再查到。
+      文件归档不可用，当前结果仅读取内存中的实时日志。清空实时日志或重启服务后，这些记录将无法再查到。
     </template>
     <template v-else>
       <template v-if="page.partial">
@@ -26,6 +26,6 @@ defineProps<{ page: LogPage }>()
     v-else-if="page.source === 'archive'"
     class="text-xs leading-relaxed text-slate-600"
   >
-    本次查询读取文件归档。较早的日志可能已被轮转清理。
+    当前结果来自文件归档。较早的日志可能已被轮转清理。
   </p>
 </template>

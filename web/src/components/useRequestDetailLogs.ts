@@ -2,32 +2,12 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
 import type { LogPage } from '@/api/operations.ts'
 import type { LogPosition } from '@/composables/requestReturn.ts'
+import { validLogPage } from '@/components/logs/validLogPage.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
 const pageSize = 100
 const lastPage = (total: number) => Math.max(1, Math.ceil(total / pageSize))
-
-// Archive and memory both count the matches in the snapshot they can read.
-// A partial archive omits unavailable files *before* counting. A short last
-// page, an empty page past the end and repeated identical rows are valid.
-function validLogPage(result: LogPage, id: string, page: number) {
-  if (result?.page !== page || result.page_size !== pageSize) return false
-  const { items, total, source, partial, dropped, sampled_running } = result
-  if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(items)) return false
-  const expected = Math.min(pageSize, Math.max(0, total - (page - 1) * pageSize))
-  return items.length === expected
-    && (!('count' in result) || result.count === expected)
-    && (!('ok' in result) || result.ok === true)
-    && (!('total_truncated' in result) || result.total_truncated === false)
-    && (source === undefined || source === 'archive' || source === 'memory')
-    && (partial === undefined || typeof partial === 'boolean')
-    && (dropped === undefined || (Number.isSafeInteger(dropped) && dropped >= 0))
-    && (source !== 'memory' || (!partial && !dropped))
-    && (sampled_running === undefined || typeof sampled_running === 'boolean')
-    && items.every(row => row?.request_id === id && row.category === 'model'
-      && typeof row.ts === 'string' && typeof row.level === 'string' && typeof row.message === 'string')
-}
 
 export function useRequestDetailLogs(
   requestId: () => string,
@@ -115,7 +95,8 @@ export function useRequestDetailLogs(
           page: String(page), page_size: String(pageSize),
         }), signal)
         if (!current()) return
-        if (!validLogPage(result, id, page)) {
+        if (result?.page_size !== pageSize ||
+          !validLogPage(result, page, row => row.request_id === id && row.category === 'model')) {
           error.value = '关联日志数据不完整，请刷新重试'
           return
         }
