@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"aistudioapi/internal/logging"
 )
@@ -13,6 +14,7 @@ const finishedPage = finishedOrder + " LIMIT ? OFFSET ?"
 const hasOrderIndex = `EXISTS (
 		SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='finished_requests' AND name='finished_requests_order'
 	)`
+const noStatistics = `NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')`
 const requestDetails = "(SELECT request_id, payload AS detail FROM requests)"
 
 type pageKind int
@@ -27,6 +29,51 @@ const (
 func (f QueryFilters) hasUnorderedFilter() bool {
 	return f.AccountID == "" && f.KeyID == "" &&
 		(f.Model != "" || (f.Result != "" && f.Result != "failed"))
+}
+
+// With one equality index and a payload filter, counting a common model
+// or result can mean a primary-key lookup for almost every row. Only test
+// density for that case. Leave competing indexes and ANALYZE plans alone.
+func (f QueryFilters) denseCount(ctx context.Context, tx *sql.Tx) (bool, error) {
+	needsPayload := f.Protocol != "" || f.Search != "" || f.MinElapsed > 0 || (f.Retried != nil && *f.Retried)
+	if !needsPayload || !f.hasUnorderedFilter() || (f.Model != "" && f.Result != "") || f.Since > 0 || f.Until > 0 {
+		return false, nil
+	}
+	index := "finished_requests_model"
+	if f.Model == "" {
+		index = "finished_requests_result"
+	}
+	// Count candidates on the covering index, including both model aliases.
+	filter, args := (QueryFilters{Model: f.Model, Result: f.Result}).conditions(false)
+	query := `SELECT CASE WHEN EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='finished_requests' AND name=?
+	) AND ` + noStatistics + " THEN (SELECT COUNT(*)" + finishedSource + filter + ") ELSE 0 END"
+	var candidates int64
+	err := tx.QueryRowContext(ctx, query, append([]any{index}, args...)...).Scan(&candidates)
+	if err != nil || candidates <= maxSummaryPageSize {
+		return false, err
+	}
+	// Require a strict majority. Stop at the 2N-th key instead of counting
+	// the entire journal for a sparse filter.
+	var dense bool
+	err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS (SELECT 1"+finishedSource+" LIMIT 1 OFFSET ?)", 2*candidates-1).Scan(&dense)
+	return dense, err
+}
+
+func (f QueryFilters) countMatches(ctx context.Context, tx *sql.Tx, where string, args []any) (int, error) {
+	dense, err := f.denseCount(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if dense {
+		// Keep the full predicate and bindings, but don't present the
+		// equality as an index constraint. NOT INDEXED alone doesn't do
+		// that for the WITHOUT ROWID projection.
+		where = " WHERE CASE WHEN " + strings.TrimPrefix(where, " WHERE ") + " THEN 1 ELSE 0 END"
+	}
+	var total int
+	err = tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, args...).Scan(&total)
+	return total, err
 }
 
 // SQLite can walk the entire model/result index twice even for a tiny
@@ -82,9 +129,7 @@ func (f QueryFilters) recentDetails(ctx context.Context, tx *sql.Tx, column, whe
 	// Without the order index finding the prefix may scan the entire
 	// table. With ANALYZE SQLite can already favor an ordered lookup.
 	var probe bool
-	const check = "SELECT " + hasOrderIndex + ` AND NOT EXISTS (
-		SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'
-	)`
+	const check = "SELECT " + hasOrderIndex + " AND " + noStatistics
 	err := tx.QueryRowContext(ctx, check).Scan(&probe)
 	if err != nil || !probe {
 		return "", nil, err

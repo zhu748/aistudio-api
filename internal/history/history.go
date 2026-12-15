@@ -655,7 +655,8 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 			return result, err
 		}
 		where, params := opts.conditions(narrow)
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, params...).Scan(&result.Total); err != nil {
+		result.Total, err = opts.countMatches(ctx, tx, where, params)
+		if err != nil {
 			return result, err
 		}
 		// octet_length can reject large rows without reading their bodies.
@@ -1043,8 +1044,8 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return nil, 0, err
 	}
 	where, args := filters.conditions(narrow)
-	var total int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, args...).Scan(&total); err != nil {
+	total, err := filters.countMatches(ctx, tx, where, args)
+	if err != nil {
 		return nil, 0, err
 	}
 	if err := ctx.Err(); err != nil {

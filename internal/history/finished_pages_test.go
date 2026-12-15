@@ -622,3 +622,92 @@ func BenchmarkDeepSummaryPage(b *testing.B) {
 		})
 	}
 }
+
+func TestCountDensityRequiresLargeMajorityOnOneIndex(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	exec := func(q string) {
+		t.Helper()
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(f QueryFilters, want bool) {
+		t.Helper()
+		tx, err := s.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if got, err := f.denseCount(t.Context(), tx); err != nil || got != want {
+			t.Errorf("%+v: dense=%v want %v, err=%v", f, got, want, err)
+		}
+	}
+	exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i<401)
+		INSERT INTO finished_requests SELECT i, i, CASE WHEN i>200 THEN 'other'
+			WHEN i%2=0 THEN 'm' ELSE 'models/m' END, 'a','k','success',200,'{}' FROM ids`)
+	model := QueryFilters{Model: "models/m", Protocol: "openai"}
+	result := QueryFilters{Result: "success", Search: "a"}
+	check(model, false) // Exactly half.
+	exec("DELETE FROM finished_requests WHERE request_id = '401'")
+	check(model, true)
+	check(result, true)
+	for _, f := range []QueryFilters{
+		{Model: "m"}, {Model: "m", Retried: new(false)}, {Model: "m", Result: "success", Search: "a"},
+		{Result: "failed", Protocol: "openai"}, {Model: "m", MinElapsed: 1, Since: 1},
+		{Model: "m", KeyID: "k", Search: "a"}, {AccountID: "a", Result: "success", MinElapsed: 1},
+	} {
+		check(f, false)
+	}
+	exec("DELETE FROM finished_requests WHERE started_at >= 200")
+	check(model, false) // All match, but only 200 candidates.
+	exec("INSERT INTO finished_requests VALUES ('extra', 201,'m','a','k','success',200,'{}')")
+	check(model, true)
+	exec("DROP INDEX finished_requests_model")
+	check(model, false)
+	check(result, true)
+	exec("ANALYZE")
+	check(result, false)
+}
+
+func TestDenseCountsKeepPayloadFiltersAndReadErrorsInScope(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			// Only the oldest two match. A bad payload outside the candidate
+			// set must never reach json_extract, even in a sequential scan.
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i<300)
+				INSERT INTO requests SELECT printf('%03d',i), i,
+					CASE WHEN i=300 THEN 'other' WHEN i%2=0 THEN 'm' ELSE 'models/m' END,
+					'a','k',CASE WHEN i=300 THEN 'error' ELSE 'success' END,200,
+					json_object('request_id',printf('%03d',i),'protocol','openai','elapsed_ms',301-i) FROM ids;
+				UPDATE finished_requests SET payload='{' WHERE request_id='300'`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []QueryFilters{
+				{Model: "m", Protocol: "openai", MinElapsed: 300},
+				{Result: "success", Search: "live", SearchAccountIDs: []string{"a"}, MinElapsed: 300},
+			} {
+				short, n, err := s.QuerySummaryPage(t.Context(), 2, 1, f)
+				if err != nil || n != 2 || len(short) != 1 || short[0].RequestID != "000" {
+					t.Fatalf("%+v summary: %v/%d, %v", f, short, n, err)
+				}
+				full, n, err := s.QueryPage(t.Context(), 1, 1, f)
+				if err != nil || n != 2 || len(full) != 1 || full[0].RequestID != "001" {
+					t.Fatalf("%+v details: %v/%d, %v", f, full, n, err)
+				}
+				var buf bytes.Buffer
+				out, err := s.Export(t.Context(), &buf, f, true, 4096)
+				if err != nil || out.Total != 2 || out.Count != 2 || out.Truncated {
+					t.Fatalf("%+v export: %+v, %v", f, out, err)
+				}
+			}
+			if _, err := s.db.Exec("UPDATE finished_requests SET payload='{' WHERE request_id='002'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := s.QuerySummaryPage(t.Context(), 1, 1, QueryFilters{Model: "m", Protocol: "missing"}); err == nil {
+				t.Fatal("matching model's malformed payload was ignored")
+			}
+		})
+	}
+}
