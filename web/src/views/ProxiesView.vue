@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpRight, Cable, Network, RefreshCw, Save, Users } from 'lucide-vue-next'
 import { operationsApi, type ProxyStatus, type ProxyCheck, type ProxyAccount } from '@/api/operations.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -7,8 +7,8 @@ import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
 import SettingsCardHeader from '@/components/settings/SettingsCardHeader.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
-import { getTokenGeneration } from '@/api/client.ts'
-import { proxyOverviewKey, useProxyScroll } from '@/composables/proxyOverview.ts'
+import { ApiError, getTokenGeneration } from '@/api/client.ts'
+import { proxyOverviewKey, proxyWritePhase, useProxyScroll } from '@/composables/proxyOverview.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -18,7 +18,6 @@ const toast = useToastStore()
 const status = shallowRef<ProxyStatus>()
 const proxy = ref('')
 const loading = ref(true)
-const saving = ref(false)
 const testing = ref('')
 const checks = ref<ProxyCheck[]>([])
 const checkedProxy = ref('')
@@ -68,6 +67,10 @@ const reads = useLatest()
 const slot = inject(proxyOverviewKey, null)
 useProxyScroll(slot?.scroll, () => loading.value ? undefined : !!status.value && !error.value)
 const session = getTokenGeneration()
+const phase = proxyWritePhase(slot, session)
+const saving = computed(() => phase.value !== 'idle')
+let attached = true
+const active = () => attached && session === getTokenGeneration()
 const last = slot?.last
 const age = last ? Date.now() - last.readAt : Infinity
 const previous = last?.session === session && age >= 0 && age < 120_000 ? last : undefined
@@ -76,6 +79,8 @@ let readAt = 0
 
 // Save only on departure: a late response from a closed view cannot repopulate the slot.
 onBeforeUnmount(() => {
+  attached = false
+  submittedFields = undefined
   reads.invalidate()
   if (!slot || !status.value || session !== getTokenGeneration()) return
   slot.last = {
@@ -108,7 +113,9 @@ function groupSourceLabel(group: ExitGroup) {
 }
 
 async function load(): Promise<boolean | typeof refreshSuperseded> {
-  const current = reads.begin()
+  if (!active() || phase.value === 'writing') return refreshSuperseded
+  const latest = reads.begin()
+  const current = () => active() && latest()
   loading.value = true
   error.value = ''
   try {
@@ -124,10 +131,12 @@ async function load(): Promise<boolean | typeof refreshSuperseded> {
     }
     readAt = Date.now()
     status.value = next
+    phase.value = 'idle'
     return true
   } catch (err) {
     if (!current()) return refreshSuperseded
     error.value = errorMessage(err, '加载失败')
+    if (saving.value) error.value += ' 请先刷新核对当前配置，再手动保存。'
     return false
   } finally {
     if (current()) loading.value = false
@@ -146,21 +155,38 @@ function onDraftEdit({ target }: Event) {
 }
 
 async function save({ currentTarget }: SubmitEvent) {
+  if (!active() || saving.value) return
   const fields = (currentTarget as HTMLFormElement).querySelectorAll<DraftField>('input, select')
-  const submitted = new Map(Array.from(fields, field => [field, field.value] as const))
-  submittedFields = submitted
-  saving.value = true
+  submittedFields = new Map(Array.from(fields, field => [field, field.value] as const))
+  const known = !!status.value && !loading.value && !error.value
+  reads.invalidate()
+  phase.value = 'writing'
+  loading.value = true
+  error.value = ''
   try {
     const result = await operationsApi.saveProxy(proxy.value.trim())
-    toast.success(result.note)
-    if (submittedFields === submitted) proxy.value = ''
-    await load()
+    if (typeof result?.note !== 'string' || !result.note.trim() || ('ok' in result && result.ok !== true))
+      throw new Error('未能确认保存结果')
+    if (active()) {
+      toast.success(result.note)
+      if (submittedFields) proxy.value = ''
+    }
   } catch (err) {
-    toast.error(errorMessage(err, '保存失败'))
+    if (active()) {
+      toast.error(errorMessage(err, '保存失败'))
+      // Only a definite input rejection can keep this form's known snapshot.
+      if (known && err instanceof ApiError && err.status === 400) {
+        phase.value = 'idle'
+        loading.value = false
+        return
+      }
+    }
   } finally {
-    if (submittedFields === submitted) submittedFields = undefined
-    saving.value = false
+    submittedFields = undefined
   }
+  if (session !== getTokenGeneration()) return
+  phase.value = 'verify'
+  if (attached) await load()
 }
 
 async function test(accountId = '', draft = false) {
@@ -200,8 +226,17 @@ async function testGroup(group: ExitGroup) {
     testing.value = ''
   }
 }
-onMounted(load)
-usePageRefresh(load)
+
+onMounted(() => {
+  // When returning during a PUT, wait for its outcome instead of reading
+  // pre-write data. Only the mounted page verifies, even after another trip.
+  if (phase.value === 'writing') watch(phase, load, { once: true })
+  else void load()
+})
+function refresh() {
+  return saving.value && loading.value ? refreshSuperseded : load()
+}
+usePageRefresh(refresh)
 </script>
 
 <template>
@@ -233,7 +268,7 @@ usePageRefresh(load)
         </div>
         <Button
           :loading="loading"
-          @click="load"
+          @click="refresh"
         >
           <RefreshCw
             class="size-3.5"
@@ -270,13 +305,14 @@ usePageRefresh(load)
             <Button
               type="submit"
               variant="primary"
-              :loading="saving"
+              :disabled="saving"
+              :loading="saving && loading"
             >
               <Save
                 class="size-3.5"
                 aria-hidden="true"
               />
-              保存
+              {{ phase === 'writing' ? '保存中' : saving && loading ? '核对中' : '保存' }}
             </Button>
           </div>
         </fieldset>

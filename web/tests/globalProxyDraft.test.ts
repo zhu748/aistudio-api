@@ -5,7 +5,7 @@ import { createRenderer, h, nextTick, shallowReactive } from 'vue'
 import { routeLocationKey, type RouteLocationNormalizedLoaded } from 'vue-router'
 import { createHistoryReturns } from '../src/composables/historyEntry.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { getTokenGeneration, setToken } from '../src/api/client.ts'
+import { ApiError, getTokenGeneration, setToken } from '../src/api/client.ts'
 import { proxyOverviewKey, type ProxyOverviewSlot } from '../src/composables/proxyOverview.ts'
 import { operationsApi, type ProxyStatus } from '../src/api/operations.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -55,13 +55,16 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
     setText(node, text) { node.text = text }, setElementText(node, text) { node.text = text },
   })
   const read = spyOn(operationsApi, 'proxies').mockResolvedValue(status)
+  read.mockClear()
   if (initial) read.mockReturnValueOnce(initial)
   const app = renderer.createApp(Page)
   if (slot) app.provide(proxyOverviewKey, slot)
   if (route) app.provide(routeLocationKey, route as RouteLocationNormalizedLoaded)
   app.use(createPinia()); app.component('RouterLink', { render: () => null }); app.mount(new Host('root'))
   unmount = () => { app.unmount(); unmount = undefined }
-  await nextTick(); read.mockClear() // Ignore the normal initial read.
+  await nextTick()
+  const initialReads = read.mock.calls.length
+  read.mockClear()
   const form = nodes.find(n => n.tag === 'form')!, field = nodes.find(n => n.tag === 'proxy-field')!
   const button = nodes.find(n => n.tag === 'button' && n.props.type === 'submit')!
   const edit = async (raw: string, type = 'http', composed = raw.trim()) => {
@@ -72,7 +75,8 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
   const refresh = nodes.find(n => n.tag === 'button' && 'loading' in n.props)!
   const displayed = nodes.find(n => n.tag === 'code')!
   await edit(a)
-  return { read, edit, model: () => field.props.modelValue, saving: () => button.props.loading,
+  return { read, edit, initialReads, locked: () => !!(button.props.disabled || button.props.loading),
+    model: () => field.props.modelValue, saving: () => button.props.loading,
     localRefresh: () => refresh.fire('onClick', {}), busy: () => refresh.props.loading,
     displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
     facts: () => nodes.filter(n => n.attached && n.tag === 'dd').map(n => n.text.trim()),
@@ -109,16 +113,203 @@ test.each(['unchanged', 'B', 'A-B-A', 'spaces', 'type', 'noop', 'direct', 'compo
   },
 )
 
-test.each([false, true])('failed write leaves the current draft and skips the refresh (new edit: %p)', async changed => {
+test.each([false, true])('a rejected input leaves the current draft and skips the refresh (new edit: %p)', async changed => {
   const ui = await form()
   const write = Promise.withResolvers<{ note: string }>()
   spyOn(operationsApi, 'saveProxy').mockReturnValue(write.promise)
   const pending = ui.submit()
   if (changed) await ui.edit(b, 'https')
-  write.reject(new Error('save rejected')); await pending; await nextTick()
+  write.reject(new ApiError(400, 'save rejected')); await pending; await nextTick()
   expect([ui.model(), ui.saving()]).toEqual([changed ? b : a, false])
   expect(ui.read).not.toHaveBeenCalled()
   expect(useToastStore().toasts.map(t => [t.type, t.message])).toEqual([['error', 'save rejected']])
+})
+
+const accepted = { note: 'saved' }
+const updated = { ...status, global_proxy: b }
+
+async function leaveDuringSave() {
+  const slot: ProxyOverviewSlot = {}
+  const first = await form(undefined, slot)
+  const oldToasts = useToastStore()
+  const receipt = Promise.withResolvers<typeof accepted>()
+  const put = spyOn(operationsApi, 'saveProxy').mockReturnValueOnce(receipt.promise).mockResolvedValue(accepted)
+  const done = first.submit()
+  unmount?.()
+  return { slot, first, oldToasts, receipt, put, done }
+}
+
+test.each(['saved', 'rejected', 'lost', 'invalid'])('the replacement waits, verifies once and keeps its own edit: %s', async mode => {
+  const { slot, first, receipt, oldToasts, put, done } = await leaveDuringSave()
+  const ui = await form(undefined, slot)
+  await ui.edit(b)
+  const check = Promise.withResolvers<ProxyStatus>()
+  ui.read.mockReturnValueOnce(check.promise)
+  expect([ui.initialReads, ui.locked(), ui.busy()]).toEqual([0, true, true])
+  expect(await refreshCurrentPage()).toBe(refreshSuperseded)
+  expect(await ui.localRefresh()).toBe(refreshSuperseded)
+  await ui.submit()
+  expect(ui.read).not.toHaveBeenCalled()
+  if (mode === 'rejected') receipt.reject(new ApiError(400, 'invalid'))
+  else if (mode === 'lost') receipt.reject(new Error('offline'))
+  else receipt.resolve(mode === 'saved' ? accepted : { note: '' })
+  await done; await nextTick()
+  expect([ui.locked(), ui.busy(), ui.model()]).toEqual([true, true, b])
+  expect(await refreshCurrentPage()).toBe(refreshSuperseded)
+  await ui.submit()
+  expect(ui.read).toHaveBeenCalledTimes(1)
+  expect(put.mock.calls).toEqual([[a]])
+  expect([oldToasts.toasts, useToastStore().toasts, first.model()]).toEqual([[], [], a])
+  check.resolve(status); await check.promise; await nextTick()
+  expect([ui.locked(), ui.displayed(), ui.model()]).toEqual([false, a, b])
+  await ui.submit()
+  expect(put.mock.calls).toEqual([[a], [b]])
+})
+
+test.each(['resolved', 'failed'])('no reads or notices in the gap between visits: %s', async mode => {
+  const { slot, first, receipt, put, done, oldToasts } = await leaveDuringSave()
+  if (mode === 'resolved') receipt.resolve(accepted)
+  else receipt.reject(new Error('connection closed'))
+  await done
+  expect([first.read.mock.calls.length, oldToasts.toasts.length]).toEqual([0, 0])
+  expect(Object.keys(slot.write!).sort()).toEqual(['phase', 'session'])
+  expect(slot.write!.phase.value).toBe('verify')
+  const check = Promise.withResolvers<ProxyStatus>()
+  const ui = await form(check.promise, slot)
+  await ui.submit()
+  expect([ui.initialReads, ui.locked()]).toEqual([1, true])
+  check.resolve(updated); await check.promise; await nextTick()
+  expect([ui.locked(), ui.displayed(), ui.model()]).toEqual([false, b, a])
+  expect(put.mock.calls).toEqual([[a]])
+})
+
+test.each(['failure', 'invalid', 'return'])('unverified save stays locked until a valid read (%s)', async mode => {
+  const { slot, receipt, put, done } = await leaveDuringSave()
+  const ui = await form(undefined, slot)
+  await ui.edit(b)
+  if (mode === 'invalid') ui.read.mockResolvedValueOnce({} as ProxyStatus)
+  else ui.read.mockRejectedValueOnce(new Error('offline'))
+  receipt.resolve(accepted); await done; await nextTick(); await nextTick()
+  expect([ui.locked(), ui.busy(), ui.saving(), ui.model()]).toEqual([true, false, false, b])
+  expect(ui.alert()).toContain('刷新')
+  await ui.submit()
+  expect(ui.read).toHaveBeenCalledTimes(1)
+  const check = Promise.withResolvers<ProxyStatus>()
+  let here = ui
+  if (mode === 'return') {
+    unmount?.()
+    here = await form(check.promise, slot)
+    expect(here.initialReads).toBe(1)
+  } else {
+    ui.read.mockReturnValueOnce(check.promise)
+    if (mode === 'invalid') void ui.localRefresh()
+    else void refreshCurrentPage()
+    await nextTick()
+    expect(ui.read).toHaveBeenCalledTimes(2)
+  }
+  await here.submit()
+  expect([here.locked(), here.busy()]).toEqual([true, true])
+  check.resolve(status); await check.promise; await nextTick()
+  expect([here.locked(), here.alert(), here.model()]).toEqual([false, undefined, mode === 'return' ? a : b])
+  expect(put.mock.calls).toEqual([[a]])
+})
+
+test.each([true, false])('leaving during verification transfers only the lock, not the read (older first: %p)', async oldFirst => {
+  const slot: ProxyOverviewSlot = {}
+  const first = await form(undefined, slot)
+  const put = spyOn(operationsApi, 'saveProxy').mockResolvedValue(accepted)
+  const old = Promise.withResolvers<ProxyStatus>()
+  first.read.mockReturnValueOnce(old.promise)
+  const done = first.submit()
+  await nextTick()
+  expect(first.read).toHaveBeenCalledTimes(1)
+  unmount?.()
+  const latest = Promise.withResolvers<ProxyStatus>()
+  const ui = await form(latest.promise, slot)
+  if (oldFirst) { old.resolve(status); await done; await nextTick() }
+  expect([ui.locked(), ui.initialReads]).toEqual([true, 1])
+  await ui.submit()
+  latest.resolve(updated); await latest.promise; await nextTick()
+  if (!oldFirst) { old.reject(new Error('stale')); await done; await nextTick() }
+  expect([ui.displayed(), ui.locked(), ui.alert()]).toEqual([b, false, undefined])
+  expect(put.mock.calls).toEqual([[a]])
+})
+
+test.each(['lost', 'timeout', 'invalid', 'empty', 'failed receipt'])('same page keeps the draft and verifies an uncertain write: %s', async mode => {
+  const ui = await form()
+  const put = spyOn(operationsApi, 'saveProxy')
+  if (mode === 'invalid') put.mockResolvedValueOnce({} as typeof accepted)
+  else if (mode === 'failed receipt') put.mockResolvedValueOnce({ note: 'not saved', ok: false })
+  else if (mode === 'empty') put.mockResolvedValueOnce({ note: ' ' })
+  else put.mockRejectedValueOnce(mode === 'timeout' ? new ApiError(0, 'late') : new TypeError('network'))
+  ui.read.mockResolvedValueOnce(updated)
+  await ui.submit(); await nextTick()
+  expect([ui.displayed(), ui.locked(), ui.model()]).toEqual([b, false, a])
+  expect(useToastStore().toasts.map(t => t.type)).toEqual(['error'])
+  expect(put.mock.calls).toEqual([[a]])
+  expect(ui.read).toHaveBeenCalledTimes(1)
+})
+
+test('a second synchronous submit, an overlapping read and stale controls cannot bypass the lock', async () => {
+  const ui = await form()
+  const hold = Promise.withResolvers<typeof accepted>()
+  const put = spyOn(operationsApi, 'saveProxy').mockReturnValueOnce(hold.promise).mockResolvedValue(accepted)
+  const old = Promise.withResolvers<ProxyStatus>()
+  ui.read.mockReturnValueOnce(old.promise)
+  const refresh = refreshCurrentPage()
+  const saved = ui.submit()
+  await ui.submit()
+  old.resolve(updated)
+  expect(await refresh).toBe(refreshSuperseded)
+  expect([ui.displayed(), ui.locked()]).toEqual([a, true])
+  hold.resolve(accepted); await saved
+  unmount?.()
+  await ui.submit()
+  expect(put.mock.calls).toEqual([[a]])
+})
+
+test('only the last return verifies after repeated navigation during a write', async () => {
+  const { slot, receipt, done, put } = await leaveDuringSave()
+  for (let i = 0; i < 4; i++) {
+    const closed = await form(undefined, slot)
+    expect([closed.locked(), closed.initialReads]).toEqual([true, 0])
+    unmount?.()
+  }
+  const ui = await form(undefined, slot)
+  await ui.edit(b)
+  receipt.resolve(accepted); await done; await nextTick(); await nextTick()
+  expect([ui.read.mock.calls.length, ui.locked(), ui.model(), ui.displayed()]).toEqual([1, false, b, a])
+  expect(put.mock.calls).toEqual([[a]])
+})
+
+test('rejected input does not strand a first read invalidated by the submission', async () => {
+  const first = Promise.withResolvers<ProxyStatus>()
+  const ui = await form(first.promise)
+  spyOn(operationsApi, 'saveProxy').mockRejectedValueOnce(new ApiError(400, 'rejected'))
+  ui.read.mockResolvedValueOnce(updated)
+  await ui.submit()
+  first.resolve(status); await first.promise; await nextTick()
+  expect([ui.read.mock.calls.length, ui.locked(), ui.busy(), ui.model(), ui.displayed()]).toEqual([1, false, false, a, b])
+})
+
+test.each(['success', 'failure'])('a late %s cannot notify, fetch or release a new session’s write', async mode => {
+  const { slot, receipt, oldToasts, done, put } = await leaveDuringSave()
+  setToken('next-session')
+  try {
+    const ui = await form(undefined, slot)
+    expect([ui.locked(), ui.initialReads]).toEqual([false, 1])
+    await ui.edit(b)
+    const next = Promise.withResolvers<typeof accepted>()
+    put.mockReturnValueOnce(next.promise)
+    const saving = ui.submit()
+    if (mode === 'success') receipt.resolve(accepted)
+    else receipt.reject(new Error('not current'))
+    await done; await nextTick()
+    expect([ui.locked(), ui.model(), ui.read.mock.calls.length, oldToasts.toasts.length]).toEqual([true, b, 0, 0])
+    next.resolve(accepted); await saving; await nextTick()
+    expect([ui.locked(), ui.model(), ui.read.mock.calls.length]).toEqual([false, '', 1])
+    expect(put.mock.calls).toEqual([[a], [b]])
+  } finally { setToken('') }
 })
 
 for (const oldFirst of [true, false]) {
