@@ -68,6 +68,17 @@ test('drill-down survives returning to the dashboard but not clearing history or
   expect(signedInAgain.root.label).not.toContain('查看调用记录')
 })
 
+test('an expanded model distinguishes missing optional counts from zero', async () => {
+  const { root, props, toggle } = mount()
+  await toggle()
+  expect(root.label).toContain('思考 —')
+  expect(root.label).toContain('缓存 —')
+  Object.assign(props.stats.other, { reasoning_tokens: 0, cached_tokens: 0 })
+  await nextTick()
+  expect(root.label).toContain('思考 0')
+  expect(root.label).toContain('缓存 0')
+})
+
 test('an expanded row follows changed bounds and a replacement response for the same model', async () => {
   const { root, router, props, toggle, input } = mount()
   await toggle()

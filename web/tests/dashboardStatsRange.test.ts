@@ -3,6 +3,7 @@ import { inTimeZone } from './inTimeZone.ts'
 import { createPinia } from 'pinia'
 import { operationsApi } from '../src/api/operations.ts'
 import { useSystemStore } from '../src/stores/system.ts'
+import { useToastStore } from '../src/stores/toast.ts'
 import type { RequestMetricsResponse } from '../src/types/stats.ts'
 
 const result: RequestMetricsResponse = {
@@ -276,4 +277,41 @@ test('a partial wall-clock rollback cannot extend the original polling deadline'
   expect(store.initialStatsDelay(30_000)).toBe(1000)
   ticks.mockReturnValue(32_000)
   expect(store.initialStatsDelay(30_000)).toBe(0)
+})
+
+test.each(['', '  ', 'null', '{}', '{"totals":{"requests":0}}'])('first unusable 200 response (%j) never becomes a snapshot', async body => {
+  const store = useSystemStore(createPinia())
+  const read = spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(body))
+  expect(await store.fetchStats()).toBe(false)
+  expect(store.statsError).toContain('统计')
+  expect([store.stats, store.statsUpdatedAt, store.loading]).toEqual([null, undefined, false])
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+test('a partial dashboard cannot replace a good read, extend its deadline or trigger repeated toasts', async () => {
+  const { store, metrics } = setup()
+  const toast = useToastStore()
+  const now = spyOn(Date, 'now').mockReturnValue(1000)
+  const row = result.totals
+  expect(await store.fetchStats()).toBe(true)
+  now.mockReturnValue(2000)
+  for (const changes of [
+    ...Object.keys(row).map(key => ({ totals: { ...row, [key]: null } })),
+    { totals: { ...row, retry_rate: '0' } }, { active: undefined }, { since: undefined }, { until: 9e12 },
+    { series: {} }, { series: [row] }, { series: [null] }, { keys: [] }, { accounts: null },
+    { models: { alpha: null } }, { models: { alpha: { ...row, accounts: [null] } } },
+    { keys: { key: {} } }, { accounts: { a: { ...row, name: 'A', success_rate: '0' } } },
+  ]) {
+    metrics.mockResolvedValueOnce({ ...result, ...changes } as RequestMetricsResponse)
+    expect(await store.fetchStats()).toBe(false)
+    expect(store.stats).toBe(result)
+    expect([store.statsUpdatedAt, store.initialStatsDelay(30000)]).toEqual([1000, 0])
+  }
+  expect(toast.toasts).toHaveLength(1)
+  toast.clear()
+  metrics.mockResolvedValueOnce({ ...result, history_enabled: false, history_days: 0,
+    totals: { ...row, requests: 0, success: 0, retry_rate: null, latency_p95_ms: null, attempts: 0 } })
+  expect(await store.fetchStats()).toBe(true)
+  expect([store.statsError, store.statsUpdatedAt, store.totalRequests]).toEqual([null, 2000, 0])
+  expect(store.initialStatsDelay(30000)).toBeGreaterThan(0)
 })

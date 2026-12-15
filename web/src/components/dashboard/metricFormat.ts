@@ -1,5 +1,9 @@
 // Same defaults as Number.toLocaleString(), shared by all model rows.
-export const formatCount = new Intl.NumberFormat().format
+const count = new Intl.NumberFormat().format
+
+export function formatCount(value?: number | null) {
+  return value == null ? '—' : count(value)
+}
 
 export function formatMsAsSeconds(ms?: number | null) {
   return ms == null ? '—' : `${(ms / 1000).toFixed(2)}s`

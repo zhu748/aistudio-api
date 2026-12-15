@@ -321,6 +321,11 @@ test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent ca
 })
 
 const snapshotRequest = { request_id: '1'.repeat(32), name: 'latest', expected_account_ids: [] }
+const emptyStats = {
+  since: 1, until: 2, interval_seconds: 3600, history_enabled: true, history_days: 14,
+  active: 0, accounts: {}, models: {}, keys: {}, series: [],
+  totals: { requests: 0, success: 0, errors: 0, rate_limited: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+}
 const movePath = '/api/accounts/move/checked'
 const groupRevision = 'a'.repeat(32)
 const moved = { id: 'A', revision: groupRevision, group: 'latest', ok: true }
@@ -336,7 +341,7 @@ function poolFixture() {
   const data: Record<string, unknown> = {
     [pool[0]]: [account('B')], [pool[1]]: account('B'), '/rotation': rotation, '/rotation/summary': rotation,
     [directory[0]]: [preset], [directory[1]]: ['latest'], '/api/accounts/presets/snapshot/once': preset,
-    [movePath]: moved, '/api/requests/stats': {}, '/rotation/next': { account: account('B') },
+    [movePath]: moved, '/api/requests/stats': emptyStats, '/rotation/next': { account: account('B') },
   }
   const requests = spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
     const path = new URL(String(url), 'http://localhost').pathname
@@ -1101,7 +1106,7 @@ test('a new session does not defer polling or render saved account and rotation 
     expect(store.groups).toEqual(['latest'])
     expect(vm.systemStore.rotation).toEqual(rotation)
     await vm.systemStore.fetchStats()
-    expect(vm.systemStore.stats).toEqual({})
+    expect(vm.systemStore.stats).toEqual(emptyStats)
     const slow = hold(directory[1])
     const oldStats = hold('/api/requests/stats')
     const prior = store.fetchGroups()
@@ -1739,6 +1744,27 @@ test('same-session dashboard failures still report, while a renewed login cannot
     expect(vm.systemStore.initialStatsDelay(30000)).toBeGreaterThan(0)
     setToken(getToken())
     expect(vm.systemStore.initialStatsDelay(30000)).toBe(0)
+  } finally { stop() }
+})
+
+test('dashboard refresh reports unusable statistics but still publishes the new account health', async () => {
+  const { data, hold, calls } = poolFixture()
+  const { vm, stop } = await mount(Dashboard)
+  try {
+    expect(await refreshCurrentPage()).toBe(true)
+    const stats = vm.systemStore.stats
+    data['/rotation/summary'] = { ...rotation, accounts: { B: { enabled: true, availability: 'ready' } } }
+    const gate = hold('/api/requests/stats')
+    const refresh = refreshCurrentPage()
+    gate.resolve(new Response(null, { status: 204 }))
+    expect(await refresh).toBe(false)
+    expect(vm.systemStore.rotationHealth.B.availability).toBe('ready')
+    expect(vm.systemStore.stats).toBe(stats)
+    expect(vm.systemStore.statsError).toBeTruthy()
+    expect(vm.systemStore.initialStatsDelay(30000)).toBe(0)
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(vm.systemStore.statsError).toBeNull()
+    expect(calls.filter(path => path === '/api/requests/stats')).toHaveLength(3)
   } finally { stop() }
 })
 

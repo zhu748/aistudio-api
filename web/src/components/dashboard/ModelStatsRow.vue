@@ -122,7 +122,7 @@ const failedHref = custom ? failed : computed(() => history.createHref(fullPath.
         class="metric-label"
         aria-hidden="true"
       >尝试 / 重试率</span>
-      {{ attempts || 0 }}
+      {{ attempts ?? '—' }}
       <div class="text-xs text-slate-500 mt-1">
         {{ formatPercent(retryRate) }}
       </div>
@@ -163,8 +163,8 @@ const failedHref = custom ? failed : computed(() => history.createHref(fullPath.
       <div class="flex flex-wrap gap-x-6 gap-y-3 text-xs text-slate-600">
         <span>输入 {{ formatCount(details.prompt_tokens) }}</span>
         <span>输出 {{ formatCount(details.completion_tokens) }}</span>
-        <span>思考 {{ formatCount(details.reasoning_tokens || 0) }}</span>
-        <span>缓存 {{ formatCount(details.cached_tokens || 0) }}</span>
+        <span>思考 {{ formatCount(details.reasoning_tokens) }}</span>
+        <span>缓存 {{ formatCount(details.cached_tokens) }}</span>
         <span>总耗时 P50 {{ formatMsAsSeconds(details.latency_p50_ms) }}</span>
         <span>首包 P95 {{ formatMsAsSeconds(details.first_byte_p95_ms) }}</span>
         <a

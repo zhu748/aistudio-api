@@ -5,7 +5,7 @@ import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
-import { dashboardTimeFormat, formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
+import { dashboardTimeFormat, formatCount, formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
 import AccountHealth from '@/components/dashboard/AccountHealth.vue'
 import StatsTables from '@/components/dashboard/StatsTables.vue'
 import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
@@ -175,10 +175,10 @@ watch(
           label="总调用数"
           :icon="ChartNoAxesCombined"
           tone="violet"
-          :value="stats.totals.requests.toLocaleString()"
+          :value="formatCount(stats.totals.requests)"
         >
           <span>重试占比 {{ formatPercent(stats.totals.retry_rate) }}</span>
-          <span>上游尝试 {{ (stats.totals.attempts || 0).toLocaleString() }} 次</span>
+          <span>上游尝试 {{ formatCount(stats.totals.attempts) }} 次</span>
         </StatCard>
         <StatCard
           label="调用成功率"
@@ -186,18 +186,18 @@ watch(
           tone="green"
           :value="successRate"
         >
-          <span class="text-emerald-700">成功 {{ stats.totals.success.toLocaleString() }}</span>
-          <span :class="{ 'text-rose-700': stats.totals.errors }">异常 {{ stats.totals.errors.toLocaleString() }}</span>
-          <span :class="{ 'text-amber-700': stats.totals.rate_limited }">429 限流 {{ stats.totals.rate_limited.toLocaleString() }}</span>
+          <span class="text-emerald-700">成功 {{ formatCount(stats.totals.success) }}</span>
+          <span :class="{ 'text-rose-700': stats.totals.errors }">异常 {{ formatCount(stats.totals.errors) }}</span>
+          <span :class="{ 'text-amber-700': stats.totals.rate_limited }">429 限流 {{ formatCount(stats.totals.rate_limited) }}</span>
         </StatCard>
         <StatCard
           label="Token 总量"
           :icon="Cpu"
           tone="blue"
-          :value="stats.totals.total_tokens.toLocaleString()"
+          :value="formatCount(stats.totals.total_tokens)"
         >
-          <span>输入 {{ stats.totals.prompt_tokens.toLocaleString() }}</span>
-          <span>输出 {{ stats.totals.completion_tokens.toLocaleString() }}</span>
+          <span>输入 {{ formatCount(stats.totals.prompt_tokens) }}</span>
+          <span>输出 {{ formatCount(stats.totals.completion_tokens) }}</span>
         </StatCard>
         <StatCard
           label="总耗时 P95"
@@ -214,8 +214,8 @@ watch(
           {{ period }}
         </p>
         <p class="flex gap-3 tabular-nums">
-          <span>思考 Token {{ (stats.totals.reasoning_tokens || 0).toLocaleString() }}</span>
-          <span>缓存 Token {{ (stats.totals.cached_tokens || 0).toLocaleString() }}</span>
+          <span>思考 Token {{ formatCount(stats.totals.reasoning_tokens) }}</span>
+          <span>缓存 Token {{ formatCount(stats.totals.cached_tokens) }}</span>
         </p>
         <Button
           v-if="stats.totals.rate_limited > 0"
@@ -249,7 +249,7 @@ watch(
     <template v-if="stats">
       <StatsTables :stats="stats" />
       <p class="text-xs leading-relaxed text-slate-500">
-        统计来自保留期内已有最终结果的请求（最多 {{ stats.history_days || 14 }} 天）。等待交付的调用及其用量暂不计入统计，点击查看记录时仍可看到这些调用。清空历史也会清除相应统计。
+        统计来自保留期内已有最终结果的请求（最多 {{ stats.history_days }} 天）。等待交付的调用及其用量暂不计入统计，点击查看记录时仍可看到这些调用。清空历史也会清除相应统计。
       </p>
     </template>
     <details class="surface-card group p-5">

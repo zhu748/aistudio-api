@@ -7,6 +7,7 @@ import { operationsApi } from '@/api/operations.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useToastStore } from './toast.ts'
 import { watchStore } from './watchStore.ts'
+import { hasDashboardStats } from '@/utils/dashboardStats.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { historyTimeBound, invalidLocalTime } from '@/utils/requestTimeBounds.ts'
 import { useLatest } from '@/composables/useLatest.ts'
@@ -169,6 +170,7 @@ export const useSystemStore = defineStore('system', () => {
     try {
       const response = await operationsApi.metrics(params, signal)
       if (!isCurrent()) return false
+      if (!hasDashboardStats(response)) throw new Error('调用统计数据不完整或格式异常')
       stats.value = response
       statsUpdatedAt.value = Date.now()
       statsReadTick = performance.now()
