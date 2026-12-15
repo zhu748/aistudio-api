@@ -105,7 +105,9 @@ function usePoolRead() {
   return { run, remaining, invalidate, expire: (read: PoolRead) => succeeded.delete(read) }
 }
 
-export function sameAccountInstance(a: Account, b: Account) {
+export type AccountInstance = Pick<Account, 'id' | 'edit_instance' | 'created_at'>
+
+export function sameAccountInstance(a: AccountInstance, b: AccountInstance) {
   return a.id === b.id && a.edit_instance === b.edit_instance && a.created_at === b.created_at
 }
 

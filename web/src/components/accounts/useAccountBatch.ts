@@ -1,6 +1,7 @@
-import { computed, reactive, ref, shallowRef, watch, type Ref } from 'vue'
+import { computed, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
-import { useAccountsStore, type BatchAction } from '@/stores/accounts.ts'
+import { sameAccountInstance, useAccountsStore, type AccountInstance, type BatchAction } from '@/stores/accounts.ts'
+import { useToastStore } from '@/stores/toast.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import type { CookieGroup } from './useCookieGroups.ts'
 
@@ -9,10 +10,21 @@ function member({ id, name, email, auth_user, cookie_id, created_at, group, enab
 }
 type Member = ReturnType<typeof member>
 
+function sameScope(rows: Map<string, AccountWithStats>, previous: Map<string, AccountWithStats>) {
+  if (rows.size !== previous.size) return false
+  for (const [id, row] of rows) {
+    const before = previous.get(id)
+    if (!before || (before !== row && !sameAccountInstance(before, row))) return false
+  }
+  return true
+}
+
 export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<string>>) {
   const store = useAccountsStore()
+  const toast = useToastStore()
   const batchMode = ref(false)
-  const selectedIds = reactive(new Set<string>())
+  // 只记勾选时的实例标识，不保留旧资料和模型统计，也不因同一实例改名而丢掉勾选。
+  const selectedIds = shallowReactive(new Map<string, AccountInstance>())
   const batchPreview = shallowRef<{ action: BatchAction; members: Member[]; session: number }>()
 
   // 与实际渲染的账号行保持一致。非批量模式不跟踪目录，也无需在轮询后复制选中集合。
@@ -27,9 +39,30 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
     return rows
   })
   const visibleCount = computed(() => visible.value.size)
-  watch(visible, rows => {
-    for (const id of selectedIds) if (!rows.has(id)) selectedIds.delete(id)
+  // 全选范围变化时让按到一半的点击失效，避免松手时「取消全选」已经变成「全选」。
+  const selectAllKey = ref(0)
+  watch(visible, (rows, previous) => {
+    let replaced = 0
+    for (const [id, before] of selectedIds) {
+      const row = rows.get(id)
+      if (row && sameAccountInstance(before, row)) continue
+      selectedIds.delete(id)
+      if (row) replaced++
+    }
+    if (replaced || !sameScope(rows, previous)) selectAllKey.value++
+    if (replaced) toast.warning(`${replaced} 个账号的实例已变化，已取消勾选。请重新核对。`)
   })
+
+  function select({ id, edit_instance, created_at }: AccountInstance) {
+    selectedIds.set(id, { id, edit_instance, created_at })
+  }
+
+  // 列表已经更新、上面的清理还没运行时，也不能用新行代替旧勾选。
+  function selectedRow(id: string) {
+    const before = selectedIds.get(id)
+    const row = visible.value.get(id)
+    return before && row && sameAccountInstance(before, row) ? row : undefined
+  }
 
   function toggleBatchMode() {
     if (store.batchAction || batchPreview.value) return
@@ -38,8 +71,9 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   }
 
   function toggleSelected(id: string) {
-    if (store.batchAction || batchPreview.value || !visible.value.has(id)) return
-    if (!selectedIds.delete(id)) selectedIds.add(id)
+    if (store.batchAction || batchPreview.value) return
+    const row = visible.value.get(id)
+    if (row && !selectedIds.delete(id)) select(row)
   }
 
   function selectVisible() {
@@ -47,15 +81,15 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
     if (selectedIds.size === visibleCount.value) {
       selectedIds.clear()
     } else {
-      for (const id of visible.value.keys()) selectedIds.add(id)
+      for (const row of visible.value.values()) if (!selectedIds.has(row.id)) select(row)
     }
   }
 
   function previewBatch(action: BatchAction) {
     if (store.batchAction || batchPreview.value || !selectedIds.size) return
     const members: Member[] = []
-    for (const id of selectedIds) {
-      const row = visible.value.get(id)
+    for (const id of selectedIds.keys()) {
+      const row = selectedRow(id)
       if (!row) return
       members.push(member(row))
     }
@@ -66,8 +100,8 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   const batchChanged = computed(() => {
     const preview = batchPreview.value
     return !preview || preview.members.length !== selectedIds.size || preview.members.some(before => {
-      const row = visible.value.get(before.id)
-      return !row || !selectedIds.has(before.id)
+      const row = selectedRow(before.id)
+      return !row
         || (Object.keys(before) as (keyof Member)[]).some(k => row[k] !== before[k])
     })
   })
@@ -82,7 +116,7 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   }
 
   return {
-    batchMode, selectedIds, visibleCount, toggleBatchMode, toggleSelected, selectVisible,
+    batchMode, selectedIds, visibleCount, toggleBatchMode, toggleSelected, selectAllKey, selectVisible,
     batchPreview, batchChanged, previewBatch, confirmBatch,
   }
 }

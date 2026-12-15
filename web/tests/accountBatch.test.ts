@@ -56,7 +56,7 @@ function mount(n = 4) {
   spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   ui.toggleBatchMode()
   return {
-    ui, props, firstCollapsed, writes, probes, refresh, toast: useToastStore(pinia), ids: () => [...ui.selectedIds],
+    ui, props, firstCollapsed, writes, probes, refresh, toast: useToastStore(pinia), ids: () => [...ui.selectedIds.keys()],
     stop() { app.unmount(); disposePinia(pinia) },
   }
 }
@@ -328,5 +328,121 @@ test('an old login cannot authorize a preview or continue a second chunk after r
     expect(writes).toHaveBeenCalledTimes(4)
     expect(refresh).not.toHaveBeenCalled()
     expect(toast.toasts).toEqual([])
+  } finally { stop() }
+})
+
+const first = 'a'.repeat(32)
+const second = 'b'.repeat(32)
+
+test.each([
+  { change: 'only the instance', start: first, end: second, created: '1' },
+  { change: 'only the creation time', start: first, end: first, created: '2' },
+  { change: 'legacy creation time', start: undefined, end: undefined, created: '2' },
+  { change: 'instance disappears', start: first, end: undefined, created: '1' },
+  { change: 'instance appears', start: undefined, end: second, created: '1' },
+])('batch selection: a refresh changes $change but reuses the ID', async ({ start, end, created }) => {
+  const { ui, props, ids, toast, writes, probes, refresh, stop } = mount(2)
+  try {
+    const old = { ...row(0), edit_instance: start, created_at: '1' }
+    const next = { ...old, edit_instance: end, created_at: created }
+    props.accounts[0] = old
+    ui.toggleSelected('0')
+    ui.toggleSelected('1')
+    await nextTick()
+    const key = ui.selectAllKey
+    props.accounts[0] = next
+    await nextTick()
+    expect(ids()).toEqual(['1'])
+    expect(ui.visibleCount).toBe(2)
+    expect(ui.selectAllKey).not.toBe(key)
+    expect(toast.toasts).toHaveLength(1)
+    expect(toast.toasts[0].type).toBe('warning')
+    expect(toast.toasts[0].message).toContain('1 个账号')
+    // Reappearances of either version cannot silently restore a check.
+    for (const item of [old, next]) {
+      props.accounts[0] = item
+      await nextTick()
+      expect(ids()).toEqual(['1'])
+    }
+    ui.toggleSelected('0')
+    props.accounts[0] = { ...next, name: 'Renamed' }
+    await nextTick()
+    expect(ids()).toEqual(['1', '0'])
+    expect(toast.toasts).toHaveLength(1)
+    expect(ui.batchPreview).toBeUndefined()
+    for (const request of [refresh, writes, probes]) expect(request).not.toHaveBeenCalled()
+  } finally { stop() }
+})
+
+test.each([
+  { change: 'new name', patch: { name: 'Renamed' } },
+  { change: 'different group', patch: { group: 'B', cookie_id: 'different' } },
+  { change: 'usage counters', patch: { requests: 120 } },
+  { change: 'new revision', patch: { delete_revision: second } },
+  { change: 'disabled', patch: { enabled: false } },
+])('batch selection: retain the same instances after a reorder and $change', async ({ patch }) => {
+  const { ui, props, ids, toast, stop } = mount(2)
+  try {
+    const old = { ...row(1), edit_instance: first }
+    props.accounts[1] = old
+    ui.selectVisible()
+    await nextTick()
+    const key = ui.selectAllKey
+    props.accounts = [{ ...old, ...patch }, { ...row(0), name: 'Legacy changed too' }]
+    await nextTick()
+    expect(ids()).toEqual(['0', '1'])
+    expect(ui.selectAllKey).toBe(key)
+    expect(toast.toasts).toHaveLength(0)
+    ui.selectVisible()
+    expect(ids()).toEqual([])
+  } finally { stop() }
+})
+
+test('batch selection: aggregate replacements without counting removed or unselected rows', async () => {
+  const { ui, props, ids, toast, stop } = mount(5)
+  try {
+    ui.selectVisible()
+    ui.toggleSelected('3')
+    // Even a replacement before the first directory watcher flush must be compared with the click.
+    props.accounts = [row(4), ...[0, 1, 3].map(i => ({ ...row(i), edit_instance: first }))]
+    await nextTick()
+    expect(ids()).toEqual(['4'])
+    expect(toast.toasts).toHaveLength(1)
+    expect(toast.toasts[0].type).toBe('warning')
+    expect(toast.toasts[0].message).toContain('2 个账号')
+    ui.selectVisible()
+    expect(ids()).toEqual(['4', '0', '1', '3'])
+    ui.toggleBatchMode()
+    ui.toggleBatchMode()
+    expect(ids()).toEqual([])
+  } finally { stop() }
+})
+
+test('batch selection: prune hidden checks even if both watcher snapshots are empty', async () => {
+  const { ui, ids, toast, stop } = mount()
+  try {
+    ui.selectVisible()
+    ui.searchKeyword = 'missing'
+    await nextTick()
+    expect(ui.visibleCount).toBe(0)
+    expect(ids()).toEqual([])
+    expect(toast.toasts).toHaveLength(0)
+  } finally { stop() }
+})
+
+test.each(['replace', 'remove', 'add', 'fold'])('batch selection: an unselected row can change the select-all scope: %s', async change => {
+  const { ui, props, ids, toast, stop } = mount(3)
+  try {
+    ui.toggleSelected('1')
+    await nextTick()
+    const key = ui.selectAllKey
+    if (change === 'replace') props.accounts[2] = { ...row(2), created_at: 'new' }
+    if (change === 'remove') props.accounts.pop()
+    if (change === 'add') props.accounts.push(row(3))
+    if (change === 'fold') ui.toggleCookieGroup('pair1')
+    await nextTick()
+    expect(ui.selectAllKey).not.toBe(key)
+    expect(ids()).toEqual(['1'])
+    expect(toast.toasts).toHaveLength(0)
   } finally { stop() }
 })

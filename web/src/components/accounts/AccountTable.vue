@@ -257,7 +257,7 @@ function toggleAllGroups() {
 }
 
 const {
-  batchMode, selectedIds, visibleCount, toggleBatchMode, toggleSelected, selectVisible,
+  batchMode, selectedIds, visibleCount, toggleBatchMode, toggleSelected, selectAllKey, selectVisible,
   batchPreview, batchChanged, previewBatch, confirmBatch,
 } = useAccountBatch(cookieGroups, collapsedCookieIds)
 
@@ -491,6 +491,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       class="flex flex-wrap items-center gap-2.5 border-b border-brand-100 bg-brand-50 px-4 py-3 text-xs sm:px-6"
     >
       <Button
+        :key="selectAllKey"
         size="xs"
         variant="outline"
         :disabled="!visibleCount || !!accountsStore.batchAction"
