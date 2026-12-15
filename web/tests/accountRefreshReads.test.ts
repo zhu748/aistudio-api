@@ -1,13 +1,14 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, defineComponent, nextTick, reactive } from 'vue'
+import { createRenderer, defineComponent, h, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { getToken, setToken } from '../src/api/client.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
+import { createDetailReturn, detailReturnKey } from '../src/components/accounts/detailReturn.ts'
 import { createDirectoryFilters, directoryFiltersKey } from '../src/components/accounts/directoryFilters.ts'
 
 plugin({ name: 'account-refresh-tests', setup(build) {
@@ -42,20 +43,25 @@ const rotation = { enabled: true, mode: '', accounts: {} }
 
 async function mount(
   view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' },
-  url = '/accounts', layout?: { pinia: ReturnType<typeof createPinia>; filters: ReturnType<typeof createDirectoryFilters> },
+  url = '/accounts', layout?: { pinia: ReturnType<typeof createPinia>; filters: ReturnType<typeof createDirectoryFilters>; detail?: ReturnType<typeof createDetailReturn> },
 ) {
   let vm!: ReturnType<typeof view.setup>
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/accounts', component: {} }] })
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { name: 'accounts', path: '/accounts', component: {} }, { name: 'requests', path: '/requests', component: {} },
+  ] })
   await router.push(url)
   const pinia = layout?.pinia ?? createPinia()
   if (view === Table && !layout) useAccountsStore(pinia).accounts = (props as { accounts: ReturnType<typeof account>[] }).accounts
-  const app = renderer.createApp(defineComponent({
+  const child = defineComponent({
     setup() {
       vm = view.setup(reactive(props), { expose() {}, emit() {} })
       return () => null
     },
-  })).use(pinia).use(router)
+  })
+  const app = renderer.createApp({ render: () => router.currentRoute.value.name === 'requests' ? null : h(child) })
+    .use(pinia).use(router)
   if (layout) app.provide(directoryFiltersKey, layout.filters)
+  if (layout?.detail) app.provide(detailReturnKey, layout.detail)
   app.mount({})
   return { vm, router, stop: () => app.unmount() }
 }
@@ -1299,3 +1305,140 @@ test('same-session dashboard failures still report, while a renewed login cannot
     expect(vm.systemStore.initialStatsDelay(30000)).toBe(0)
   } finally { stop() }
 })
+
+// Exercise the real account table setup, including the recent-calls watcher.
+// Advance history and frames separately to model a delayed router or pool.
+test.each(['all', 'model', 'request', 'covered', 'missing link', 'ambiguous link', 'pointer', 'script', 'modified',
+  'other push', 'blur', 'changed before push', 'unrelated visit', 'removed', 'duplicate ID', 'replacement',
+  'cleared', 'session', 'loading', 'user tab', 'closed', 'reopened', 'over budget', 'filtered'])(
+  'return from the manual account detail: %s', async mode => {
+    const token = getToken()
+    const slot = createDetailReturn()
+    const layout = { pinia: createPinia(), filters: createDirectoryFilters(), detail: slot }
+    const pool = useAccountsStore(layout.pinia)
+    pool.listReady = true
+    const record = { ...account('A'), edit_instance: 'a'.repeat(32), group: '' }
+    pool.accounts = [record]
+    const history = { state: { current: '/accounts', position: 1 } }
+    const win = Object.assign(new EventTarget(), { history, scrollY: 430, location: { protocol: 'test:' } })
+    const href = '/requests?' + (mode === 'model' ? 'model=z&account_id=A' :
+      mode === 'request' ? 'request_id=recent' : mode === 'over budget' ? 'model=' + 'x'.repeat(8192) : 'account_id=A')
+    const body = {}, panel = {}
+    const doc = Object.assign(new EventTarget(), {
+      body, activeElement: body,
+      getElementById: (id: string) => id === 'account-detail-A' && mode !== 'filtered' ? button : null,
+      elementFromPoint: () => hit,
+    })
+    class Link {
+      getAttribute(name: string) { return name === 'href' ? href : undefined }
+      getBoundingClientRect() { return { left: 0, top: 0, width: 12, height: 8 } }
+      contains(node: unknown) { return this === node }
+      focus(opts: FocusOptions) {
+        expect(opts.preventScroll).toBe(true)
+        doc.activeElement = this
+        win.dispatchEvent(new Event('focusin'))
+      }
+    }
+    const button = new Link(), original = new Link(), returned = new Link()
+    let hit = original, frame: (() => void) | undefined
+    const content = (link: Link) => ({
+      parentElement: { scrollTop: link === original ? 622 : 0 },
+      querySelectorAll: (selector: string) => {
+        expect(selector).toBe('a[href="' + href + '"]')
+        if (link === returned && mode === 'missing link') return []
+        if (link === returned && mode === 'ambiguous link') return [returned, new Link()]
+        return [link]
+      },
+    })
+    const environment = {
+      window: win, document: doc, HTMLAnchorElement: Link, CSS: { escape: String },
+      requestAnimationFrame(fn: () => void) { frame = fn; return 0 },
+      cancelAnimationFrame() { frame = undefined },
+    }
+    const restore = Object.entries(environment).map(([key, value]) => {
+      const prev = Object.getOwnPropertyDescriptor(globalThis, key)
+      Object.defineProperty(globalThis, key, { configurable: true, value })
+      return () => prev ? Object.defineProperty(globalThis, key, prev) : Reflect.deleteProperty(globalThis, key)
+    })
+    async function paint() {
+      const fn = frame
+      frame = undefined
+      fn?.()
+      await nextTick()
+    }
+    const read = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items: [] }))
+    let stop: (() => void) | undefined
+    try {
+      const first = await mount(Table, undefined, '/accounts', layout)
+      stop = first.stop
+      first.vm.openDetails('A')
+      await Bun.sleep(0)
+      first.vm.detailContent.value = content(original)
+      doc.activeElement = original
+      first.vm.activate({ target: original, isTrusted: mode !== 'script', detail: mode === 'pointer' ? 1 : 0,
+        button: 0, shiftKey: mode === 'modified' })
+      if (mode === 'blur') first.vm.clear()
+      if (mode === 'changed before push') pool.accounts = [{ ...record, edit_instance: 'b'.repeat(32) }]
+      const path = mode === 'other push' ? '/requests' : href
+      slot.commit(2, 1)
+      history.state = { current: path, position: 2 }
+      await first.router.push(path)
+      first.stop()
+      stop = undefined
+      expect(read).toHaveBeenCalledTimes(1)
+      if (mode === 'cleared') first.vm.systemStore.historyGeneration++
+      if (mode === 'session') setToken(token)
+      if (mode === 'replacement') pool.accounts = [{ ...record, edit_instance: 'b'.repeat(32) }]
+      if (mode === 'removed') pool.accounts = []
+      if (mode === 'duplicate ID') pool.accounts = [record, record]
+      const delayed = mode === 'loading' || mode === 'user tab'
+      pool.loading = delayed
+      doc.activeElement = body
+      hit = mode === 'covered' ? original : returned
+      slot.commit(1, mode === 'unrelated visit' ? 0 : 1)
+      history.state = { current: '/accounts', position: 1 }
+      const second = await mount(Table, undefined, '/accounts', layout)
+      stop = second.stop
+      const { vm } = second
+      expect(vm.detailsId.value).toBe('')
+      await paint()
+      if (delayed) {
+        expect(vm.detailsId.value).toBe('')
+        if (mode === 'user tab') win.dispatchEvent(new Event('keydown'))
+        pool.loading = false
+        await nextTick()
+      }
+      await Bun.sleep(0)
+      const open = ['all', 'model', 'request', 'covered', 'missing link', 'ambiguous link', 'loading', 'closed', 'reopened', 'filtered'].includes(mode)
+      expect(vm.detailsId.value).toBe(open ? 'A' : '')
+      expect(read).toHaveBeenCalledTimes(open ? 2 : 1)
+      expect(doc.activeElement).toBe(open && mode !== 'filtered' ? button : body)
+      if (!open) return
+      const root = content(returned)
+      vm.detailContent.value = root
+      doc.activeElement = panel
+      vm.opened(panel)
+      if (mode === 'closed' || mode === 'reopened') {
+        vm.closeDetails()
+        await nextTick()
+        expect(vm.returning()).toBeUndefined()
+        if (mode === 'reopened') {
+          vm.openDetails('A')
+          await Bun.sleep(0)
+          vm.opened(panel)
+        }
+        await paint()
+        expect(root.parentElement.scrollTop).toBe(0)
+        expect(doc.activeElement).toBe(panel)
+        return
+      }
+      await paint()
+      expect(root.parentElement.scrollTop).toBe(622)
+      expect(doc.activeElement).toBe(['covered', 'missing link', 'ambiguous link'].includes(mode) ? panel : returned)
+    } finally {
+      stop?.()
+      restore.forEach(fn => fn())
+      if (mode === 'session') setToken(token)
+    }
+  },
+)

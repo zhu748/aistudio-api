@@ -245,7 +245,7 @@ async function readHistory(feedback?: AbortSignal) {
       }
       updatedAt.value = new Date(readAt).toLocaleTimeString()
       showingSnapshot.value = false
-      if (displayed.value) snapshot.remember(displayed.value, generation, readAt)
+      if (displayed.value) snapshot.remember(displayed.value, generation, readAt, appliedFilters.value.account_id)
     }
     return ok
   } catch (err) {

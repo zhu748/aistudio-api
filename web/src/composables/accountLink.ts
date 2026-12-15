@@ -8,7 +8,11 @@ export function keyboardActivation(event: MouseEvent, target = event.currentTarg
 }
 
 export function visibleLink(link: HTMLAnchorElement) {
-  if (document.hidden || topModal()) return false
+  return !topModal() && linkHit(link)
+}
+
+export function linkHit(link: HTMLAnchorElement) {
+  if (document.hidden) return false
   const { left, top, width, height } = link.getBoundingClientRect()
   return link.contains(document.elementFromPoint(left + width / 2, top + height / 2))
 }

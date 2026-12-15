@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { validProfileRevision } from '@/api/accounts.ts'
-import { operationsApi, type RequestSummary } from '@/api/operations.ts'
+import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import { duration, resultLabels } from '@/utils/requests.ts'
@@ -16,6 +16,8 @@ import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
+import { useDetailReturn } from './detailReturn.ts'
+import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
 import { useAccountBatch } from './useAccountBatch.ts'
@@ -103,9 +105,12 @@ watch(() => accountsStore.accounts, () => {
   toast.warning('最新账号列表中没有此账号。')
 })
 
-const recentRequests = ref<RequestSummary[]>([])
+const recentRequests = ref<RequestHistoryRow[]>([])
+const snapshot = useRequestHistorySnapshot()
 const recentError = ref('')
 const recentLoading = ref(false)
+const { content: detailContent, owner: detailOwner, activate, clear, returning, opened } =
+  useDetailReturn(accountsStore, detailsId, recentLoading, () => systemStore.historyGeneration)
 watch(
   // 清空请求历史的回执可能在切换到账号详情后才到达。
   [() => detailAccount.value?.id, () => systemStore.historyGeneration],
@@ -114,6 +119,13 @@ watch(
     recentError.value = ''
     recentLoading.value = !!id
     if (!id) return
+    const leftAt = returning()
+    const preview = leftAt !== undefined && snapshot.recent(id, systemStore.historyGeneration, leftAt)
+    if (preview) {
+      recentRequests.value = preview
+      recentLoading.value = false
+      return
+    }
     const controller = new AbortController()
     const { signal } = controller
     onCleanup(() => controller.abort())
@@ -683,13 +695,18 @@ async function handleClearModelCooldown(accountId: string, model: string) {
       :model-value="!!detailAccount"
       title="账号详情"
       :subtitle="detailAccount?.id"
+      :focus-owner="detailOwner"
       :fallback-focus="searchField"
       max-width="4xl"
+      @opened="opened"
       @update:model-value="closeDetails"
     >
       <div
         v-if="detailAccount"
+        ref="detailContent"
         class="space-y-5"
+        @click.capture="activate"
+        @blur.capture="clear"
       >
         <div class="flex flex-wrap justify-between gap-3">
           <div>

@@ -56,7 +56,7 @@ test.each([[3, 5], [2, 6]])('clears saved data when session or history generatio
   expect(snapshot.restore(page, 2, 5, now)).toBeUndefined()
 })
 
-test('the console purges the snapshot and a reader from an earlier session cannot repopulate it', () => {
+function provideReader() {
   const renderer = createRenderer<object, object>({
     createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
     remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
@@ -71,6 +71,11 @@ test('the console purges the snapshot and a reader from an earlier session canno
     },
   })
   app.mount({})
+  return { app, reader, state }
+}
+
+test('the console purges the snapshot and a reader from an earlier session cannot repopulate it', () => {
+  const { app, reader, state } = provideReader()
   try {
     reader.remember(page, 0, Date.now())
     expect(reader.restore(page, 0)).toBeDefined()
@@ -88,4 +93,32 @@ test('the console purges the snapshot and a reader from an earlier session canno
   } finally {
     app.unmount()
   }
+})
+
+test.each(['matching', 'empty', 'too old', 'expired', 'wrong ID', 'other filter', 'other page', 'short page',
+  'oversized', 'cleared', 'logged out'])('recent calls use only the matching first page: %s', mode => {
+  const { app, reader, state } = provideReader()
+  const leftAt = Date.now()
+  const empty = mode === 'empty'
+  const scope = mode === 'other filter' ? '{"account_id":"fixture","model":"sample"}' : '{"account_id":"fixture"}'
+  const id = mode === 'wrong ID' ? 'other' : 'fixture'
+  const items = Array.from({ length: empty ? 0 : mode === 'short page' ? 3 : 7 }, (_, i) =>
+    ({ ...page.items[0], account_id: id, request_id: 'row' + i }))
+  if (mode === 'oversized') items[0].model = 'm'.repeat(65537)
+  const list = { ...page, items, total: empty ? 0 : 7, scope, page: mode === 'other page' ? 2 : 1 }
+  const readAt = mode === 'too old' ? leftAt - 1 : mode === 'expired' ? leftAt - 120001 : leftAt
+  try {
+    reader.remember(list, 0, readAt, 'fixture')
+    if (mode === 'cleared') state.generation++
+    if (mode === 'logged out') state.access = false
+    const recent = reader.recent('fixture', 0, mode === 'expired' ? readAt : leftAt)
+    if (mode === 'matching') {
+      expect(recent?.map(row => row.request_id)).toEqual(items.slice(0, 5).map(row => row.request_id))
+      expect(recent?.[0]).toBe(reader.restore(list, 0)?.page.items[0])
+      expect(recent?.[0]).not.toHaveProperty('payload')
+    } else if (empty) {
+      expect(recent).toEqual([])
+      expect(reader.restore(list, 0)).toBeUndefined()
+    } else expect(recent).toBeUndefined()
+  } finally { app.unmount() }
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, provide, watch, onMounted, onBeforeUnmount, useId } from 'vue'
+import { createDetailReturn, detailReturnKey } from '@/components/accounts/detailReturn.ts'
 import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
 import { dashboardReturnKey, type DashboardOpener } from '@/composables/dashboardReturn.ts'
 import { createStatsReturn, statsReturnKey } from '@/composables/statsReturn.ts'
@@ -31,6 +32,8 @@ accountsStore.syncReadSession()
 const toast = useToastStore()
 const systemStore = useSystemStore()
 provide(directoryFiltersKey, createDirectoryFilters())
+const accountDetail = createDetailReturn()
+provide(detailReturnKey, accountDetail)
 const dashboardReturn = createHistoryReturns<DashboardOpener>(origin => origin.length)
 provide(dashboardReturnKey, dashboardReturn)
 const stats = createStatsReturn()
@@ -40,7 +43,7 @@ provide(proxyOverviewKey, { scroll: proxyScroll })
 const logReturn = createLogReturn()
 const requestReturn = createRequestReturn()
 const settingsReturn = createSettingsReturn()
-trackHistoryBranches(router, logReturn, requestReturn, settingsReturn, proxyScroll, dashboardReturn, stats)
+trackHistoryBranches(router, logReturn, requestReturn, settingsReturn, proxyScroll, dashboardReturn, stats, accountDetail)
 const logViewKey = provideLogReturn(logReturn)
 provide(requestReturnKey, requestReturn)
 const { key: settingsViewKey, active: settingsTab } = provideSettingsReturn(settingsReturn)

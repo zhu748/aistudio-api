@@ -23,6 +23,7 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   close: []
+  opened: [panel: HTMLElement]
 }>()
 const titleId = useId()
 const noticeHost = ref<HTMLElement | null>(null)
@@ -102,7 +103,10 @@ watch(
       previousOwner = props.focusOwner
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       void nextTick(() => {
-        if (isTopModal(titleId)) panel.value?.focus()
+        if (isTopModal(titleId) && panel.value) {
+          panel.value.focus()
+          emit('opened', panel.value)
+        }
       })
     } else {
       releaseModal()

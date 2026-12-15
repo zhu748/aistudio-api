@@ -43,10 +43,13 @@ export function createRequestHistorySnapshot() {
   }
   return {
     clear,
-    remember(page: HistoryPage, session: number, generation: number, readAt: number) {
+    remember(page: HistoryPage, session: number, generation: number, readAt: number, account?: string) {
       clear()
       const { items, scope, total, page: number, page_size } = page
-      if (items.length === 0 || items.length > maxRows) return
+      // An empty account-only first page can answer the recent-calls
+      // preview too. Never present it as a saved list in the requests view.
+      if (scope.length > maxTextLength || items.length > maxRows) return
+      if (!items.length && (!account || number !== 1 || total !== 0 || scope !== JSON.stringify({ account_id: account }))) return
       const rows = items.map(displayRow)
       let textLength = scope.length
       for (const row of rows) {
@@ -91,10 +94,21 @@ export function useRequestHistorySnapshot() {
   }
   return {
     restore(position: Position, generation: number) {
-      if (owns(generation)) return snapshot?.restore(position, session, generation)
+      if (!owns(generation)) return
+      const saved = snapshot?.restore(position, session, generation)
+      if (saved?.page.items.length) return saved
     },
-    remember(page: HistoryPage, generation: number, readAt: number) {
-      if (owns(generation)) snapshot?.remember(page, session, generation, readAt)
+    recent(id: string, generation: number, leftAt: number) {
+      if (!owns(generation)) return
+      const position = { scope: JSON.stringify({ account_id: id }), page: 1 }
+      const saved = snapshot?.restore(position, session, generation)
+      if (!saved || saved.readAt < leftAt) return
+      const { items, total } = saved.page
+      const rows = items.slice(0, 5)
+      if (rows.length === Math.min(total, 5) && rows.every(row => row.account_id === id)) return rows
+    },
+    remember(page: HistoryPage, generation: number, readAt: number, account?: string) {
+      if (owns(generation)) snapshot?.remember(page, session, generation, readAt, account)
     },
   }
 }
