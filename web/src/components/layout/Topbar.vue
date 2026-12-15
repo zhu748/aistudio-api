@@ -104,12 +104,12 @@ const activeNode = computed(() => {
 
         <button
           type="button"
-          :disabled="refreshing"
+          :aria-disabled="refreshing"
           :aria-busy="refreshing"
           aria-label="刷新当前页面"
           title="刷新当前页面"
           class="toolbar-button inline-flex w-11 sm:w-auto"
-          @click="emit('refresh')"
+          @click="!refreshing && emit('refresh')"
         >
           <RefreshCw
             class="h-4 w-4 shrink-0"
@@ -154,7 +154,7 @@ const activeNode = computed(() => {
   cursor: pointer;
   transition: background-color 140ms, border-color 140ms;
 }
-.toolbar-button:hover:not(:disabled) {
+.toolbar-button:hover:not([aria-disabled="true"]) {
   border-color: #c9c1ed;
   background: var(--color-brand-50);
   color: var(--color-brand-700);
@@ -163,7 +163,7 @@ const activeNode = computed(() => {
   outline: 2px solid var(--color-brand-600);
   outline-offset: 2px;
 }
-.toolbar-button:disabled { cursor: wait; opacity: .65; }
+.toolbar-button[aria-disabled="true"] { cursor: wait; opacity: .65; }
 .toolbar-session {
   border-color: #e6e0fc;
   background: var(--color-brand-50);

@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import Button from '@/components/ui/Button.vue'
+import { usePageRefresh } from '@/composables/usePageRefresh.ts'
+
+// Refreshing data cannot restore a missing page bundle. Keep reload explicit.
+usePageRefresh(() => false)
 
 function reload() {
   window.location.reload()
