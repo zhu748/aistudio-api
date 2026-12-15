@@ -69,3 +69,25 @@ test('row actions keep their buttons across updates and still toggle the quota p
     expect(events).toEqual(['edit', 'group', 'quota', 'quota', 'delete'])
   } finally { stop() }
 })
+
+test('row counters distinguish unavailable, zero and positive totals and clear stale 429 emphasis', async () => {
+  const { root, account, stop } = mount()
+  try {
+    const stat = (prefix: string) => root.find('span').find(node => node.label.trim().startsWith(prefix))!
+    const check = (success: string, limited: string, color: string) => {
+      expect(stat('成功').label.trim()).toBe('成功 ' + success)
+      expect(stat('成功').props.class).toContain('text-emerald-700')
+      const badge = stat('429:')
+      expect(badge.label.trim()).toBe('429: ' + limited)
+      expect(badge.props.class).toContain(color)
+    }
+    check('—', '—', 'text-slate-600')
+    Object.assign(account, { success: 0, rate_limited: 3 })
+    await nextTick()
+    check('0', '3', 'text-amber-700')
+    Object.assign(account, { success: 17, rate_limited: 0 })
+    await nextTick()
+    check('17', '0', 'text-slate-600')
+    expect(stat('429:').props.class).not.toContain('text-amber-700')
+  } finally { stop() }
+})

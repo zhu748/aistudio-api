@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
-import Badge from '@/components/ui/Badge.vue'
 import AccountActivateButton from './AccountActivateButton.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import {
@@ -284,18 +283,17 @@ async function handleDetectTier() {
           <span class="text-slate-600">今日 <strong class="text-slate-900">{{ todayRequests }}</strong></span>
           <span class="text-slate-300">·</span>
           <span class="text-slate-500">累计 <strong class="text-slate-700">{{ account.requests ?? '—' }}</strong></span>
-          <Badge
-            variant="green"
-            size="sm"
-          >
+          <span class="inline-flex items-center justify-center rounded-md border border-emerald-200/70 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 tabular-nums transition-colors">
             成功 {{ account.success ?? '—' }}
-          </Badge>
-          <Badge
-            :variant="(account.rate_limited || 0) > 0 ? 'amber' : 'gray'"
-            size="sm"
+          </span>
+          <span
+            class="inline-flex items-center justify-center rounded-md border px-1.5 py-0.5 text-[11px] font-medium tabular-nums transition-colors"
+            :class="(account.rate_limited || 0) > 0
+              ? 'border-amber-200/70 bg-amber-50 text-amber-700'
+              : 'border-slate-200/70 bg-slate-100 text-slate-600'"
           >
             429: {{ account.rate_limited ?? '—' }}
-          </Badge>
+          </span>
         </div>
 
         <!-- Status Pill -->
