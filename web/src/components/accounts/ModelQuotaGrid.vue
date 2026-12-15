@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, shallowRef } from 'vue'
+import { stringifyQuery, useLink, useRouter, type RouteLocationRaw } from 'vue-router'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { formatAccountTime } from '@/utils/format.ts'
@@ -14,6 +15,28 @@ const emit = defineEmits<{
 }>()
 
 const accounts = useAccountsStore()
+
+// This grid is only shown on /accounts. Its links always point to
+// /requests, with no params, active state or hash. Keep a real href for
+// each model, but share the router's click handling across the grid.
+const router = useRouter()
+const destination = shallowRef<RouteLocationRaw>('/requests')
+const { navigate } = useLink({ to: destination })
+
+function requestLink(model: string) {
+  return { path: '/requests', query: { model, account_id: props.account.id } }
+}
+
+function requestHref(model: string) {
+  const to = requestLink(model)
+  return router.options.stringifyQuery ? router.resolve(to).href
+    : router.options.history.createHref(to.path + '?' + stringifyQuery(to.query))
+}
+
+function openRequests(event: MouseEvent, model: string) {
+  destination.value = requestLink(model)
+  return navigate(event)
+}
 
 const modelRows = computed(() => {
   const today = props.account.today_models || {}
@@ -133,12 +156,13 @@ const modelRows = computed(() => {
           v-if="detail"
           class="text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1"
         >
-          <span>成功 {{ detail.success }}</span><span>今日 429 {{ detail.rate_limited }}</span><span>错误 {{ detail.errors }}</span><router-link
-            :to="{ path: '/requests', query: { model: modelKey, account_id: account.id } }"
+          <span>成功 {{ detail.success }}</span><span>今日 429 {{ detail.rate_limited }}</span><span>错误 {{ detail.errors }}</span><a
+            :href="requestHref(modelKey)"
             class="text-brand-700 hover:underline"
+            @click="openRequests($event, modelKey)"
           >
             请求记录 ↗
-          </router-link>
+          </a>
         </div>
         <!-- Token breakdown pills if available -->
         <div

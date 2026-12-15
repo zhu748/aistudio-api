@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import { createPinia, disposePinia } from 'pinia'
 import { h, nextTick, reactive } from 'vue'
-import { RouterLink } from 'vue-router'
+import { createMemoryHistory, createRouter, stringifyQuery, type LocationQueryRaw } from 'vue-router'
 import { Node, renderer } from './dashboardRenderer.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
 import { useSystemStore } from '../src/stores/system.ts'
@@ -13,7 +13,14 @@ const titles = [
   '探测真实邮箱与订阅等级', '删除此子账号',
 ]
 
-function mount() {
+function mount(base = '') {
+  const router = createRouter({
+    history: createMemoryHistory(base),
+    routes: [{ path: '/requests', component: {} }],
+    ...(base === '/custom' ? {
+      stringifyQuery: (query: LocationQueryRaw) => stringifyQuery(Object.fromEntries(Object.entries(query).reverse())),
+    } : {}),
+  })
   const pinia = createPinia()
   const store = useAccountsStore(pinia)
   const root = new Node('root')
@@ -23,10 +30,10 @@ function mount() {
     account, active: false,
     onEditName: () => events.push('edit'), onEditGroup: () => events.push('group'),
     onToggleQuota: () => events.push('quota'), onDelete: () => events.push('delete'),
-  }) }).use(pinia).component('RouterLink', RouterLink)
+  }) }).use(pinia).use(router)
   app.mount(root)
   const controls = () => titles.map(title => root.find('button').find(node => node.props.title === title)!)
-  return { store, root, events, account, controls, stop() { app.unmount(); disposePinia(pinia) } }
+  return { store, router, root, events, account, controls, stop() { app.unmount(); disposePinia(pinia) } }
 }
 
 test('each permanent row action has a distinct, single-path decorative icon and a separate name', () => {
@@ -120,4 +127,64 @@ test('a summary can restore account readiness but cannot certify old model data'
     expect(root.label).not.toContain('未知')
     expect(controls()[2]).toBe(quota)
   } finally { full.mockRestore(); summary.mockRestore(); stop() }
+})
+
+const models = ['models/简 + /?&=%#^|{}[`]"\t', 'x&result=failed', '🌐 e\u0301', 'a%2Fb']
+function populate(account: { id: string }) {
+  Object.assign(account, {
+    id: '账号 + # /%',
+    model_requests: Object.fromEntries([...models, 'no-detail'].map(model => [model, 1])),
+    today_models: Object.fromEntries(models.map(model => [model, { success: 1, configured_quota: 10 }])),
+  })
+}
+
+test('mounting and refreshing quota counts do not match /requests for every model', async () => {
+  const { root, account, controls, router, stop } = mount()
+  const resolve = spyOn(router, 'resolve')
+  try {
+    populate(account)
+    const expand = controls()[2].props.onClick as () => void
+    expand()
+    await nextTick()
+    const links = root.find('a')
+    expect(links).toHaveLength(models.length)
+    expect(resolve).not.toHaveBeenCalled()
+    Object.assign(account, { model_requests: Object.fromEntries(models.map(model => [model, 7])) })
+    await nextTick()
+    expect(root.label).toContain('调度调用 7')
+    expect(root.find('a').every((link, i) => link === links[i])).toBe(true)
+    expect(resolve).not.toHaveBeenCalled()
+  } finally { resolve.mockRestore(); stop() }
+})
+
+test.each(['/console/', '/ui/#/admin', '/custom'])('quota href and successive clicks use the current model and account under %s', async base => {
+  const { root, account, controls, router, stop } = mount(base)
+  try {
+    populate(account)
+    const expand = controls()[2].props.onClick as () => void
+    expand()
+    await nextTick()
+    for (const id of [account.id, 'next + &']) {
+      account.id = id
+      await nextTick()
+      const links = root.find('a')
+      expect(links).toHaveLength(models.length)
+      for (const [i, link] of links.entries()) {
+        const query = { model: models[i], account_id: id }
+        expect(link.props.href).toBe(router.resolve({ path: '/requests', query }).href)
+        const click = link.props.onClick as (event: object) => Promise<unknown>
+        const before = router.currentRoute.value
+        for (const event of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
+          { button: 1 }, { defaultPrevented: true }, { currentTarget: { getAttribute: () => '_blank' } }]) {
+          await click({ ...event, preventDefault() { throw new Error('native click intercepted') } })
+          expect(router.currentRoute.value).toBe(before)
+        }
+        let prevented = false
+        await click({ button: 0, preventDefault() { prevented = true } })
+        expect(prevented).toBe(true)
+        expect(router.currentRoute.value.path).toBe('/requests')
+        expect(router.currentRoute.value.query).toEqual(query)
+      }
+    }
+  } finally { stop() }
 })
