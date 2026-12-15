@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ArrowRight, ArrowRightLeft, UsersRound } from 'lucide-vue-next'
+import { useDashboardReturn } from '@/composables/dashboardReturn.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import Button from '@/components/ui/Button.vue'
@@ -8,6 +9,9 @@ import Button from '@/components/ui/Button.vue'
 defineEmits<{ switch: [] }>()
 const accounts = useAccountsStore()
 const system = useSystemStore()
+const { manage, enable } = useDashboardReturn(accounts.activeReady)
+const manageLink = manage.link
+const enableLink = enable.link
 const active = computed(() => accounts.activeAccount)
 const label = computed(() => active.value?.email || active.value?.name || active.value?.id)
 const pool = computed(() => accounts.poolHealth)
@@ -26,8 +30,11 @@ const statuses = computed(() => [
         账号状态
       </h2>
       <router-link
+        ref="manageLink"
         to="/accounts"
         class="inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline"
+        @click.capture="manage.activate"
+        @blur="manage.clear"
       >
         管理账号 <ArrowRight class="size-3.5" />
       </router-link>
@@ -113,8 +120,11 @@ const statuses = computed(() => [
       </p>
       <router-link
         v-else
+        ref="enableLink"
         to="/accounts"
         class="mt-1 inline-flex items-center gap-1 text-xs text-brand-700 hover:underline"
+        @click.capture="enable.activate"
+        @blur="enable.clear"
       >
         前往账号凭据池导入或启用账号
       </router-link>

@@ -740,6 +740,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     accounts,
     listReady,
     activeAccount,
+    activeReady: () => loading.value ? undefined : activeRead,
     activeId,
     rotationAccounts,
     accountRows,

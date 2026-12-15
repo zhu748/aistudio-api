@@ -1,7 +1,7 @@
-import { onBeforeUnmount, ref, shallowRef, watch, type InjectionKey, type Ref } from 'vue'
+import { onBeforeUnmount, ref, watch, type InjectionKey, type Ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { historyEntry, type createHistoryReturns, type HistoryEntry } from './historyEntry.ts'
-import { topModal } from './modalScroll.ts'
+import { accountLink } from './accountLink.ts'
 import { restoreScroll, type Ready, type ScrollTarget } from './scrollReturn.ts'
 
 // Only primitive display facts in the signed-in layout. Never keep addresses,
@@ -32,47 +32,19 @@ export function proxyWritePhase(slot: ProxyOverviewSlot | null, session: number)
   return phase
 }
 
-function visible(link: HTMLAnchorElement) {
-  if (document.hidden || topModal()) return false
-  const { left, top, width, height } = link.getBoundingClientRect()
-  return link.contains(document.elementFromPoint(left + width / 2, top + height / 2))
-}
-
 export function useProxyScroll(slot: ProxyOverviewSlot['scroll'], ready: Ready) {
-  const editor = shallowRef<{ $el: HTMLAnchorElement }>()
-  let intent: 'open' | 'restored' | undefined
-  const bindings = {
-    editor,
-    activateEditor(event: MouseEvent) {
-      intent = event.isTrusted && event.detail === 0 && event.button === 0 && !event.defaultPrevented &&
-        !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
-        event.currentTarget === document.activeElement ? 'open' : undefined
-    },
-    clearEditor() { intent = undefined },
-  }
+  const opener = accountLink()
+  const bindings = { editor: opener.link, activateEditor: opener.activate, clearEditor: opener.clear }
   if (!slot) return bindings
   const route = useRoute()
   let source: HistoryEntry | undefined
   let pending: { target: ScrollTarget; cancel: () => void } | undefined
 
-  function focusEditor() {
-    const link = editor.value?.$el
-    if (link && document.activeElement === document.body && visible(link)) {
-      link.focus({ preventScroll: true })
-      if (document.activeElement === link) intent = 'restored'
-    }
-  }
-
   const leave = () => {
     slot.leave(source, () => {
-      // A new keyboard activation must have committed the link's own push.
-      // A quick traversal can carry an unused or still focused return.
-      const link = editor.value?.$el
       const to = historyEntry(route.fullPath)
-      const traversal = to && slot.traversing(to)
-      const opened = traversal ? intent === 'restored'
-        : intent === 'open' && to?.path === '/accounts' && source && to.position === source.position + 1
-      const focused = opened && link && link === document.activeElement && visible(link)
+      const traversal = !!to && slot.traversing(to)
+      const focused = opener.leaving(source, to, traversal)
       return { top: pending?.target.top ?? window.scrollY, editor: !!(focused || (traversal && pending?.target.focus)) }
     })
     pending?.cancel()
@@ -89,13 +61,11 @@ export function useProxyScroll(slot: ProxyOverviewSlot['scroll'], ready: Ready) 
       : undefined
     const reused = !!source
     leave()
-    // A direct jump can keep the same anchor node for two unrelated visits.
-    if (intent === 'restored') editor.value?.$el.blur()
-    intent = undefined
+    opener.reset()
     source = next
     if (!next || !saved) return
     const { top } = saved
-    const focus = saved.editor ? focusEditor : undefined
+    const focus = saved.editor ? opener.focus : undefined
 
     // A direct jump between identical URLs keeps the existing list and
     // editor. No second read, no remount, and no deferred scroll if ready.
