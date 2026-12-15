@@ -585,6 +585,24 @@ func ProjectList[T any](s *Store, project func(Meta) T) []T {
 	return out
 }
 
+// HealthMeta contains just the account flags used by the dashboard and
+// readiness probes, without copying profile and credential metadata.
+type HealthMeta struct {
+	ID                   string
+	Enabled              bool
+	VerificationRequired bool
+}
+
+// HealthMeta extracts the same flags from a full account report.
+func (m *Meta) HealthMeta() HealthMeta {
+	return HealthMeta{ID: m.ID, Enabled: m.Enabled, VerificationRequired: m.VerificationRequired}
+}
+
+// HealthList snapshots health inputs in registry order.
+func (s *Store) HealthList() []HealthMeta {
+	return listAccounts(s, (*Meta).HealthMeta)
+}
+
 // Label is the account identity shown in request filters.
 type Label struct {
 	ID   string `json:"id"`

@@ -199,21 +199,15 @@ func (s *Server) globalProxyURL() string {
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	available := 0
 	enabled, credentialErrors := 0, 0
-	var health map[string]map[string]any
-	if s.Rotator != nil {
-		health = s.Rotator.HealthSummary()
-	}
-	for _, m := range s.Store.List() {
+	all := s.Store.HealthList()
+	health := s.Rotator.HealthSummary(all)
+	for _, m := range all {
 		if !m.Enabled || m.VerificationRequired {
 			continue
 		}
 		enabled++
-		if health != nil {
-			if h, ok := health[m.ID]; ok {
-				if expired, _ := h["session_expired"].(bool); expired {
-					continue
-				}
-			}
+		if health[m.ID].SessionExpired {
+			continue
 		}
 		if !s.Store.CredentialsReady(m.ID) {
 			credentialErrors++

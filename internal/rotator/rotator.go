@@ -1021,7 +1021,7 @@ func (r *Rotator) CleanupGhosts() (int, []string) {
 	return len(removed), removed
 }
 
-func accountAvailability(m accounts.Meta, s *Stats, hasCooldown bool) (string, bool) {
+func accountAvailability(m accounts.HealthMeta, s *Stats, hasCooldown bool) (string, bool) {
 	if !m.Enabled || m.VerificationRequired {
 		return "disabled", false
 	}
@@ -1034,16 +1034,37 @@ func accountAvailability(m accounts.Meta, s *Stats, hasCooldown bool) (string, b
 	return "ready", true
 }
 
-// HealthSummary returns a compact health view.
-func (r *Rotator) HealthSummary() map[string]map[string]any {
-	all := r.store.List()
+// AccountHealth preserves the six fields and sorted key order of the
+// dashboard summary. Availability does not check credentials on disk.
+type AccountHealth struct {
+	Availability         string `json:"availability"`
+	Enabled              bool   `json:"enabled"`
+	ID                   string `json:"id"`
+	IsAvailable          bool   `json:"is_available"`
+	SessionExpired       bool   `json:"session_expired"`
+	VerificationRequired bool   `json:"verification_required"`
+}
+
+// HealthSummary uses the caller's account snapshot, or the scheduler's
+// registry if none is provided. Without a scheduler no sessions are marked expired.
+func (r *Rotator) HealthSummary(all []accounts.HealthMeta) map[string]AccountHealth {
+	if r == nil {
+		return nil
+	}
+	if all == nil {
+		all = r.store.HealthList()
+	}
+	out := make(map[string]AccountHealth, len(all))
+	if len(all) == 0 {
+		return out
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	nowUnix := float64(time.Now().Unix())
-	out := map[string]map[string]any{}
+	now := time.Now()
+	nowUnix, today := float64(now.Unix()), pacificDateKey(now)
 	for _, m := range all {
 		s := r.ensure(m.ID)
-		r.resetIfStaleDayLocked(s)
+		resetIfStaleDay(s, today)
 		hasCooldown := false
 		for _, d := range s.DailyModels {
 			if d != nil && d.CooldownUntil > nowUnix {
@@ -1052,9 +1073,9 @@ func (r *Rotator) HealthSummary() map[string]map[string]any {
 			}
 		}
 		availability, isAvail := accountAvailability(m, s, hasCooldown)
-		out[m.ID] = map[string]any{
-			"id": m.ID, "enabled": m.Enabled, "verification_required": m.VerificationRequired,
-			"availability": availability, "is_available": isAvail, "session_expired": s.SessionExpired,
+		out[m.ID] = AccountHealth{
+			ID: m.ID, Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
+			Availability: availability, IsAvailable: isAvail, SessionExpired: s.SessionExpired,
 		}
 	}
 	return out
@@ -1233,7 +1254,7 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			todayTokens += d.TotalTokens
 			todayReasoningTokens += d.ReasoningTokens
 		}
-		availability, isAvail := accountAvailability(m, s, len(modelCooldowns) > 0)
+		availability, isAvail := accountAvailability(m.HealthMeta(), s, len(modelCooldowns) > 0)
 		report.Accounts[m.ID] = map[string]any{
 			"name": m.Name, "email": m.Email, "auth_user": m.AuthUser, "tier": m.Tier,
 			"enabled": m.Enabled, "verification_required": m.VerificationRequired,

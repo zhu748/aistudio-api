@@ -196,7 +196,7 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": s.Rotator.Strategy(), "accounts": s.Rotator.HealthSummary(), "upstream_keepalive": transport.H2PingStatus()})
+		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": s.Rotator.Strategy(), "accounts": s.Rotator.HealthSummary(nil), "upstream_keepalive": transport.H2PingStatus()})
 	case "clear-cooldown":
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})

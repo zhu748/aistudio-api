@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/rotator"
+	"aistudioapi/internal/waa"
 )
 
 func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
@@ -267,7 +269,80 @@ func TestStatsUnseenModelInSharedCooldown(t *testing.T) {
 	}
 }
 
-// Exercise the complete authenticated stats entry point; response bytes stay
+func TestDashboardHealthAndReadiness(t *testing.T) {
+	const token = "dashboard"
+	srv, _ := newTestServer(t, token)
+	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer signer.Close()
+	srv.Signer = waa.NewSigner(signer.URL, "")
+	h := srv.Handler()
+
+	checkSummary := func(want map[string]map[string]any) {
+		t.Helper()
+		w := historyV2Request(h, "/rotation/summary", token)
+		var body struct{ Accounts map[string]map[string]any }
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || !reflect.DeepEqual(body.Accounts, want) {
+			t.Fatalf("summary: %d %v %s", w.Code, err, w.Body)
+		}
+	}
+	checkSummary(map[string]map[string]any{})
+
+	want := map[string]map[string]any{}
+	for _, tc := range []struct {
+		id, state                           string
+		enabled, verify, expired, available bool
+	}{
+		{"disabled", "disabled", false, false, true, false},
+		{"pending", "disabled", true, true, true, false},
+		{"expired", "expired", true, false, true, false},
+		{"cooling", "partial", true, false, false, true},
+		{"missing", "ready", true, false, false, true},
+	} {
+		m := accounts.Meta{ID: tc.id, Enabled: tc.enabled, VerificationRequired: tc.verify, Notes: "not in a summary"}
+		var cookies map[string]string
+		if tc.id == "cooling" {
+			cookies = map[string]string{"SID": "fixture"}
+		}
+		if err := srv.Store.Create(m, cookies); err != nil {
+			t.Fatal(err)
+		}
+		if tc.expired {
+			srv.Rotator.RecordSessionExpired(m.ID, true)
+		}
+		if tc.id == "cooling" || tc.id == "expired" {
+			srv.Rotator.RecordRateLimited(m.ID, "fixture")
+		}
+		want[tc.id] = map[string]any{
+			"id": tc.id, "enabled": tc.enabled, "verification_required": tc.verify,
+			"availability": tc.state, "is_available": tc.available, "session_expired": tc.expired,
+		}
+	}
+	checkSummary(want)
+
+	// A partial model cooldown doesn't block the whole account. Expired
+	// sessions still count as enabled, but don't count as credential errors.
+	checkReady := func(wantStatus, wantAvailable, wantErrors int) {
+		t.Helper()
+		w := historyV2Request(h, "/api/ready", token)
+		var got struct {
+			Enabled   int `json:"enabled_accounts"`
+			Available int `json:"available_accounts"`
+			Errors    int `json:"credential_errors"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != wantStatus || got.Enabled != 3 || got.Available != wantAvailable || got.Errors != wantErrors {
+			t.Fatalf("readiness: %d %v %s", w.Code, err, w.Body)
+		}
+	}
+	checkReady(http.StatusOK, 1, 1)
+	srv.Rotator.RecordSessionExpired("cooling", true)
+	checkReady(http.StatusServiceUnavailable, 0, 1)
+	srv.Rotator = nil
+	checkReady(http.StatusOK, 1, 2)
+}
+
+// Exercise authenticated account report entry points; response bytes stay
 // in memory so network speed doesn't obscure backend CPU or allocations.
 func BenchmarkPopulatedAccountReports(b *testing.B) {
 	previousLevel := logging.Level()
@@ -304,7 +379,7 @@ func BenchmarkPopulatedAccountReports(b *testing.B) {
 			rot.SetQuotaSiblingsProvider(func(model string) []string { return groups[model] })
 			srv := NewServer(&config.Settings{WebPassword: "dashboard"}, store, rot, nil, nil, nil, nil, nil, stats, nil)
 			handler := srv.Handler()
-			for _, path := range []string{"/rotation", "/stats"} {
+			for _, path := range []string{"/rotation", "/rotation/summary", "/stats"} {
 				b.Run(path[1:], func(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
