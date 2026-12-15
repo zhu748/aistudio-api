@@ -181,6 +181,8 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 	}{
 		{"model", QueryFilters{Model: "model"}, n},
 		{"success", QueryFilters{Result: "success"}, n - 100},
+		{"modelProtocol", QueryFilters{Model: "model", Protocol: "openai"}, n},
+		{"resultSlowOlder", QueryFilters{Result: "success", MinElapsed: 30000}, n - 30000},
 		{"slow", QueryFilters{MinElapsed: 30000}, n - 30000},
 		{"submillisecond", QueryFilters{MinElapsed: 0.5}, n - 1},
 		{"key", QueryFilters{KeyID: "k0"}, (n + 4) / 5},
@@ -278,5 +280,69 @@ func TestSummaryPrefixFallsBackWithinFilters(t *testing.T) {
 		if expected+1 != tc.last {
 			t.Fatalf("page %d last %d != %d", tc.page, expected+1, tc.last)
 		}
+	}
+}
+
+// The count must inspect JSON, but the page needn't read the status of
+// the oldest match. Each of the newest six in range fails one predicate.
+func TestCompoundSummaryPrefix(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 2099)
+				INSERT INTO finished_requests SELECT printf('%04d',i), 1000.25+i/8,
+					CASE WHEN i=1994 THEN 'other' WHEN i%2=1 THEN 'models/m' ELSE 'm' END,
+					CASE WHEN i%2=1 THEN 'current' ELSE 'a' END, 'k',
+					CASE WHEN i=1995 THEN 'interrupted' ELSE 'success' END, 200,
+					json_object('account_name', CASE WHEN i=1996 OR i%2=1 THEN 'other!' ELSE '旧%_!' END,
+						'elapsed_ms', CASE WHEN i=1997 THEN '30000' ELSE 30000 END,
+						'attempt_count', CASE WHEN i=1998 THEN 1 ELSE 2 END,
+						'protocol', CASE WHEN i=1999 THEN 'other' ELSE 'openai' END) FROM ids;
+				CREATE TEMP VIEW finished_requests AS
+					SELECT request_id, started_at, model, account_id, key_id, result,
+						CASE WHEN request_id='0000' THEN abs(-9223372036854775808) ELSE status_code END AS status_code,
+						payload FROM main.finished_requests`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := true
+			f := QueryFilters{Model: "models/m", Result: "success", Since: 1000.25, Until: 1249.25,
+				Protocol: "openai", MinElapsed: 30000, Retried: &retry, Search: "%_!", SearchAccountIDs: []string{"current"}}
+			rows, total, err := s.QuerySummaryPage(t.Context(), 2, 50, f)
+			if err != nil || total != 1994 || len(rows) != 50 {
+				t.Fatalf("page = %d/%d, err=%v", len(rows), total, err)
+			}
+			for j, row := range rows {
+				if row.RequestID != fmt.Sprint(1943-j) {
+					t.Fatalf("row %d = %s", j, row.RequestID)
+				}
+			}
+			if _, _, err := s.QuerySummaryPage(t.Context(), 40, 50, f); err == nil {
+				t.Fatal("missing last page error")
+			}
+
+			// Leave just four matches for page two in the prefix. The retry
+			// must replace them, not append a second copy or skip four.
+			_, err = s.db.Exec(`DROP VIEW temp.finished_requests;
+				UPDATE finished_requests SET payload=json_set(payload, '$.protocol','other')
+				WHERE request_id BETWEEN '1800' AND '1939'`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, total, err = s.QuerySummaryPage(t.Context(), 2, 50, f)
+			if err != nil || total != 1854 || len(rows) != 50 {
+				t.Fatalf("fallback page = %d/%d, err=%v", len(rows), total, err)
+			}
+			for j, row := range rows {
+				want := 1943 - j
+				if j >= 4 {
+					want -= 140
+				}
+				if row.RequestID != fmt.Sprint(want) {
+					t.Fatalf("fallback row %d = %s, want %d", j, row.RequestID, want)
+				}
+			}
+		})
 	}
 }

@@ -25,10 +25,10 @@ const (
 // keys, and don't try if even an all-matching prefix couldn't fill the page.
 func (f QueryFilters) recentSummaries(projection, where string, args []any, total, offset, size int) (string, []any) {
 	limit := min(total/16, 1024)
-	// Leave account/key scans (already ordered) and searches that
-	// would also need to inspect the JSON of nonmatches alone.
+	// Leave ordered account/key scans alone. For additional search and
+	// JSON filters, total already counts only rows passing every filter.
+	// A miss can still inspect JSON for nonmatches within this prefix.
 	if offset > limit-size || f.AccountID != "" || f.KeyID != "" ||
-		f.Search != "" || f.Protocol != "" || f.MinElapsed > 0 || (f.Retried != nil && *f.Retried) ||
 		(f.Model == "" && (f.Result == "" || f.Result == "failed")) {
 		return "", nil
 	}
