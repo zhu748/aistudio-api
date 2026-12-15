@@ -10,16 +10,22 @@ function fixture() {
   const active = ref(true)
   const finished = ref(false)
   const scope = effectScope()
-  const calls: { params: URLSearchParams; signal: AbortSignal; ok: (total?: number, running?: boolean) => void; fail: () => void }[] = []
+  const calls: {
+    params: URLSearchParams; signal: AbortSignal
+    reply: (value: unknown) => void; ok: (total?: number, running?: boolean) => void; fail: () => void
+  }[] = []
   const logs = scope.run(() => useRequestDetailLogs(() => id.value, () => active.value, (params, signal) =>
     new Promise<LogPage>((resolve, reject) => {
       const page = Number(params.get('page'))
       calls.push({
-        params, signal, fail: () => reject(new Error('temporary error')),
+        params, signal, reply: value => resolve(value as LogPage), fail: () => reject(new Error('temporary error')),
         ok(total = 251, running = false) {
           const start = (page - 1) * 100
           const items = Array.from({ length: Math.max(0, Math.min(100, total - start)) }, (_, i) =>
-            ({ ts: '', ts_ms: start + i + 1, level: 'INFO', name: 'fixture', message: params.get('request_id')! }))
+            ({
+              request_id: params.get('request_id')!, category: 'model' as const, ts: '', ts_ms: start + i + 1,
+              level: 'INFO', name: 'fixture', message: params.get('request_id')!,
+            }))
           resolve({ page, items, total, page_size: 100, ...(running && { sampled_running: true }) })
         },
       })
@@ -344,5 +350,84 @@ test('a session replacement also fences an unconsumed return position', () => {
     expect(logs.position()).toEqual({ page: 2, top: 650 })
     setToken(getToken())
     expect(logs.position()).toBeUndefined()
+  } finally { scope.stop() }
+})
+
+const row = { ts: '', ts_ms: 0, name: 'log', request_id: A, category: 'model', level: 'INFO', message: '' }
+const tail = { page: 2, page_size: 100, items: [row, row], total: 102 }
+
+test('reject incomplete or unrelated pages before rotation or running-sample rechecks; retry the submitted page', async () => {
+  const { logs, scope, calls, show, take, finished } = fixture()
+  try {
+    await show(1)
+    const visible = logs.displayed.value
+    for (const data of [
+      {}, null, { ...tail, page: 1 }, { ...tail, page_size: 10 }, { ...tail, total: -1 }, { ...tail, total: '102' },
+      { ...tail, total: 102.5 }, { ...tail, items: [] }, { ...tail, items: [row], partial: true },
+      { ...tail, items: {} }, { ...tail, items: [row, null] }, { ...tail, total: 101 }, { ...tail, count: 1 },
+      { ...tail, ok: false }, { ...tail, total_truncated: true }, { ...tail, partial: 'true' },
+      { ...tail, source: 'unknown' }, { ...tail, dropped: {} }, { ...tail, sampled_running: 1 },
+      { ...tail, source: 'memory', partial: true }, { ...tail, sampled_running: true, items: [] },
+      { ...tail, total: 9 }, // Out of range with rows must not start another read.
+      ...[{ request_id: A.trim() }, { category: 'system' }, { level: {} }, { ts: 0 }, { message: null }]
+        .map(fields => ({ ...tail, items: [row, { ...row, ...fields }] })),
+    ]) {
+      const read = logs.turn(1)
+      take(2).reply(data)
+      await nextTick()
+      expect(calls).toHaveLength(0)
+      await read
+      expect(logs.displayed.value).toBe(visible)
+      expect(logs.error.value).toContain('关联日志数据不完整')
+      expect(logs.loading.value).toBe(false)
+    }
+    finished.value = true
+    await nextTick()
+    expect(calls).toHaveLength(0)
+    const retry = logs.load()
+    take(2).reply(tail)
+    await retry
+    expect(logs.displayed.value).toBe(tail)
+    expect(logs.error.value).toBe('')
+  } finally { scope.stop() }
+})
+
+test('a partial scan and memory can return short final pages with repeated rows, or zero matches', async () => {
+  const { logs, scope, take, calls } = fixture()
+  try {
+    for (const meta of [{ source: 'archive', partial: true, dropped: 3 }, { source: 'memory', dropped: 0 }]) {
+      const read = logs.load(3)
+      take(3).reply({ ...tail, page: 3, items: [], ...meta })
+      await nextTick()
+      const data = { ...tail, ...meta, ok: true, count: 2, total_truncated: false, extra: 7 }
+      take(2).reply(data)
+      await read
+      expect(logs.displayed.value).toBe(data)
+      const refresh = logs.load()
+      take(2).reply({ ...tail, ...meta, items: [], total: 0 })
+      await refresh
+      expect(logs.displayed.value).toMatchObject({ ...meta, items: [], total: 0, page: 1 })
+      expect(calls).toHaveLength(0)
+    }
+  } finally { scope.stop() }
+})
+
+test('a failed rotation correction keeps the visible page and retries just the corrected target', async () => {
+  const { logs, scope, take, show, calls } = fixture()
+  try {
+    await show(3)
+    const page = logs.displayed.value
+    const read = logs.load()
+    take(3).ok(102)
+    await nextTick()
+    take(2).reply({ ...tail, items: [] })
+    await read
+    expect(logs.displayed.value).toBe(page)
+    expect(logs.position()?.page).toBe(3)
+    const retry = logs.load()
+    take(2).reply(tail)
+    await retry
+    expect(logs.displayed.value).toBe(tail)
+    expect(calls).toHaveLength(0)
   } finally { scope.stop() }
 })

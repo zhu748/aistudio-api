@@ -671,10 +671,77 @@ test('failed clear preserves the snapshot; successful clear rereads a surviving 
   expect(ui.calls).toHaveLength(6)
 })
 
-test('tab clicks update the controlled selection; only a new log page resets its scroll', async () => {
-  const logs = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
-    items: [], page_size: 100, total: 212, page: Number(params.get('page')),
+function logResult(page: number, total: number, request_id = 'req_A') {
+  const length = Math.min(100, Math.max(0, total - (page - 1) * 100))
+  const items = Array.from({ length }, (_, i) => ({
+    ts: '', ts_ms: i, level: 'INFO', message: String(i), name: 'fixture', request_id, category: 'model' as const,
   }))
+  return { page, page_size: 100, total, items }
+}
+
+function logReader(total: number) {
+  return async (params: URLSearchParams) => logResult(Number(params.get('page')), total, params.get('request_id')!)
+}
+
+test('unknown logs never claim zero; a valid empty page clears the error and record changes reset the count', async () => {
+  const read = spyOn(operationsApi, 'logs').mockResolvedValue({ ...logResult(1, 0), total: 1 })
+  const ui = fixture(finished, false, createPinia(), 'req_A', 'logs')
+  await flush()
+  expect(ui.root.label).toContain('关联日志数据不完整')
+  expect(ui.root.label).not.toContain('暂无关联日志')
+  expect(ui.root.label).not.toContain(' · 1 条')
+  expect(ui.button('下一页')).toBeUndefined()
+  read.mockResolvedValueOnce(logResult(1, 0))
+  await ui.click('刷新')
+  await flush()
+  expect(ui.root.label).toContain('暂无关联日志')
+  expect(ui.root.label).toContain(' · 0 条')
+  await ui.click('刷新')
+  await flush()
+  expect(ui.root.label).toContain('仍显示上次读取')
+  expect(ui.root.label).not.toContain('暂无关联日志')
+  ui.props.requestId = 'req_B'
+  await flush()
+  expect(ui.root.label).not.toContain('仍显示上次读取')
+  expect(ui.root.label).not.toContain(' · 0 条')
+  expect(read).toHaveBeenCalledTimes(4)
+})
+
+test('while turning logs, repeated refresh does not abort or duplicate the scan; a failed turn is retryable', async () => {
+  const read = spyOn(operationsApi, 'logs').mockImplementation(logReader(101))
+  const ui = fixture(finished, false, createPinia(), 'req_A', 'logs')
+  await flush()
+  const pane = logPane(ui)
+  pane.scrollTop = 640
+  const next = ui.button('下一页')!
+  let release!: () => void
+  read.mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ ...logResult(2, 101), items: [] })
+  }))
+  await ui.click('下一页')
+  for (const label of ['下一页', '刷新', '刷新']) { await ui.click(label); await flush() }
+  expect(next.props['aria-disabled']).toBe(true)
+  expect(pane.props['aria-busy']).toBe(true)
+  expect(read.mock.calls[1][1]?.aborted).toBe(false)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(ui.recordReads()).toBe(3)
+  release()
+  await flush()
+  expect(ui.root.label).toContain('仍显示上次读取的第 1 页')
+  expect(ui.button('下一页')).toBe(next)
+  expect(next.props['aria-disabled']).toBe(false)
+  expect(pane.scrollTop).toBe(640)
+  await ui.click('刷新')
+  await flush()
+  expect(ui.root.label).toContain('第 2 / 2 页')
+  expect(ui.root.label).not.toContain('仍显示上次读取')
+  expect(pane.scrollTop).toBe(0)
+  await ui.click('下一页')
+  expect(read.mock.calls.map(([params]) => params.get('page'))).toEqual(['1', '2', '2'])
+})
+
+test('tab clicks update the controlled selection; only a new log page resets its scroll', async () => {
+  const logs = spyOn(operationsApi, 'logs').mockImplementation(logReader(212))
   const ui = fixture()
   await flush()
   await ui.click('关联日志')
@@ -705,9 +772,7 @@ function logPane(ui: ReturnType<typeof fixture>) {
 }
 
 test.each([1, 2])('a return to tab page %i restores once, before slow refresh, without stealing subsequent scroll', async page => {
-  const read = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
-    items: [], page_size: 100, total: 204, page: Number(params.get('page')),
-  }))
+  const read = spyOn(operationsApi, 'logs').mockImplementation(logReader(204))
   const ui = fixture(finished, false, createPinia(), 'req_A', 'logs')
   await flush()
   if (page === 2) { await ui.click('下一页'); await flush() }
@@ -716,7 +781,7 @@ test.each([1, 2])('a return to tab page %i restores once, before slow refresh, w
   await ui.click('执行过程')
   let release!: () => void
   read.mockImplementationOnce(() => new Promise(resolve => {
-    release = () => resolve({ page, page_size: 100, total: 205, items: [] })
+    release = () => resolve(logResult(page, 205))
   }))
   await ui.click('关联日志')
   const pane = logPane(ui)
@@ -731,9 +796,7 @@ test.each([1, 2])('a return to tab page %i restores once, before slow refresh, w
 
 test.each(['first', 'logs', 'detail', 'rotate', 'error', 'change', 'clear', 'empty'])(
   'the log visit owns the next page, not the placeholder or a later refresh: %s', async kind => {
-    const read = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
-      items: [], page_size: 100, total: 210, page: Number(params.get('page')),
-    }))
+    const read = spyOn(operationsApi, 'logs').mockImplementation(logReader(210))
     const ui = fixture(finished, true, createPinia(), 'req_A', 'timeline')
     ui.props.logVisit = { page: kind === 'first' ? 1 : 2, top: 680 }
     await nextTick()
@@ -776,9 +839,7 @@ test.each(['first', 'logs', 'detail', 'rotate', 'error', 'change', 'clear', 'emp
   })
 
 test('same id, tab and URL in a different entry cancel the outgoing page, not the detail or new scroll', async () => {
-  const read = spyOn(operationsApi, 'logs').mockImplementation(async params => ({
-    items: [], page_size: 100, total: 247, page: Number(params.get('page')),
-  }))
+  const read = spyOn(operationsApi, 'logs').mockImplementation(logReader(247))
   const ui = fixture(finished, false, createPinia(), 'req_A', 'logs')
   await flush()
   let release!: () => void
@@ -1043,7 +1104,7 @@ test.each(['direct', 'refresh'])('%s logs and detail stay parallel and reconcile
 })
 
 test('a different hidden log visit does not refetch the visible previews', async () => {
-  const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 3, page_size: 100, total: 250, items: [] })
+  const read = spyOn(operationsApi, 'logs').mockImplementation(logReader(250))
   const ui = fixture()
   ui.calls.forEach(call => call.reply())
   await flush()

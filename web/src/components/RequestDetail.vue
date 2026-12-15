@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch, type Ref } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch, type Ref } from 'vue'
 import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-vue-next'
 import { getTokenGeneration } from '@/api/client.ts'
 import { operationsApi } from '@/api/operations.ts'
@@ -9,6 +9,7 @@ import RequestJsonPreview from '@/components/RequestJsonPreview.vue'
 import ThoughtSignaturePanel from '@/components/ThoughtSignaturePanel.vue'
 import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
+import { linkHit } from '@/composables/accountLink.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import {
@@ -64,15 +65,29 @@ const tab = defineModel<string>('tab', {
   get: value => validTabIds.has(value) ? value : 'overview',
 })
 const tabRequestId = computed(() => requireFreshRecord.value && !record.value ? '' : props.requestId)
+const logDirections = [-1, 1] as const
+const focusedLogDirection = ref<-1 | 1>()
 const {
   region: logRegion, position: logPosition, enter: enterLogs,
-  displayed: logPage, pages: logPages, loading: logsLoading, error: logsError, load: loadLogs, turn: turnLogs,
+  displayed: logPage, ready: logsReady, pages: logPages, loading: logsLoading, error: logsError,
+  load: loadLogs, canTurn: canTurnLogs, turn: turnLogs,
 } = useRequestDetailLogs(
   () => tabRequestId.value,
   () => tab.value === 'logs',
   operationsApi.logs,
   () => !!record.value?.result && record.value.request_id === tabRequestId.value && record.value.result !== 'running',
 )
+// The footer can unmount without firing blur.
+watch([logRegion, logsReady], () => { focusedLogDirection.value = undefined })
+// On a narrow screen the new alert can push the pager out of the dialog.
+// Only keep an already visible button in view; never follow a reader who moved away.
+watch(logsError, async message => {
+  if (!message || !focusedLogDirection.value) return
+  const button = document.activeElement
+  if (!(button instanceof HTMLButtonElement) || !linkHit(button)) return
+  await nextTick()
+  if (button === document.activeElement) button.scrollIntoView({ block: 'nearest' })
+})
 defineExpose({ logPosition })
 const payloadError = ref('')
 const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
@@ -191,7 +206,9 @@ async function updatePreview<T extends { available?: boolean; sampled_running?: 
 function loadCurrentTab() {
   const id = tabRequestId.value
   if (!id) return
-  if (tab.value === 'logs') return loadLogs()
+  // The active log read already targets this visit and page. Don't abort a
+  // slow archive scan on every refresh; completion samples recheck themselves.
+  if (tab.value === 'logs') return logsLoading.value ? undefined : loadLogs()
   if (tab.value !== 'payload' || previewSession !== getTokenGeneration()) return
   if (pendingPreviews) return pendingPreviews
   const signal = previewReads.begin()
@@ -830,7 +847,7 @@ function value(number: unknown) {
         class="space-y-3"
       >
         <div class="flex flex-wrap justify-between gap-2 text-xs text-slate-500">
-          <span>按时间正序 · {{ logPage.total }} 条</span><router-link
+          <span>按时间正序<template v-if="logsReady"> · {{ logPage.total }} 条</template></span><router-link
             :to="{ path: '/logs', query: { request_id: requestId } }"
             class="text-brand-700"
           >
@@ -839,9 +856,10 @@ function value(number: unknown) {
         </div>
         <p
           v-if="logsError"
+          role="alert"
           class="text-sm text-rose-600"
         >
-          {{ logsError }}
+          {{ logsError }}{{ logsReady ? `（仍显示上次读取的第 ${logPage.page} 页）` : '' }}
         </p>
         <ArchiveNotice :page="logPage" />
         <div
@@ -850,6 +868,7 @@ function value(number: unknown) {
           tabindex="0"
           role="region"
           aria-label="关联日志内容"
+          :aria-busy="logsLoading"
         >
           <LogRow
             v-for="(log, logIndex) in logPage.items"
@@ -858,27 +877,40 @@ function value(number: unknown) {
             compact
           />
           <p
-            v-if="!logPage.items.length && !logsError"
+            v-if="!logPage.items.length"
             class="text-slate-400 py-8 text-center"
           >
-            {{ logsLoading ? '加载中…' : logPage.partial ? '可读的归档中没有关联日志。' : '暂无关联日志。' }}
+            <template v-if="logsLoading">
+              加载中…
+            </template>
+            <template v-else-if="logsError || !logsReady">
+              暂时无法确认关联日志。
+            </template>
+            <template v-else>
+              {{ logPage.partial ? '可读的归档中没有关联日志。' : '暂无关联日志。' }}
+            </template>
           </p>
         </div>
-        <div class="flex justify-between items-center text-xs text-slate-500">
+        <div
+          v-if="logsReady"
+          class="flex justify-between items-center text-xs text-slate-500"
+        >
           <span>第 {{ logPage.page }} / {{ logPages }} 页</span>
           <div class="flex gap-2">
+            <!-- Native disabling would drop keyboard focus during a slow or failed turn. -->
             <Button
+              v-for="delta in logDirections"
+              :key="delta"
               size="xs"
-              :disabled="logPage.page <= 1 || logsLoading"
-              @click="turnLogs(-1)"
+              :disabled="!canTurnLogs(delta) && focusedLogDirection !== delta"
+              :aria-disabled="logsLoading || !canTurnLogs(delta)"
+              :aria-busy="logsLoading"
+              class="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              @focus="focusedLogDirection = delta"
+              @blur="focusedLogDirection = undefined"
+              @click="turnLogs(delta)"
             >
-              上一页
-            </Button><Button
-              size="xs"
-              :disabled="logPage.page >= logPages || logsLoading"
-              @click="turnLogs(1)"
-            >
-              下一页
+              {{ delta === -1 ? '上一页' : '下一页' }}
             </Button>
           </div>
         </div>

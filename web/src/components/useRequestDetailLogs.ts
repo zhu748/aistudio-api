@@ -7,7 +7,27 @@ import { errorMessage } from '@/utils/errors.ts'
 
 const pageSize = 100
 const lastPage = (total: number) => Math.max(1, Math.ceil(total / pageSize))
-const emptyPage = (): LogPage => ({ items: [], total: 0, page: 1, page_size: pageSize })
+
+// Archive and memory both count the matches in the snapshot they can read.
+// A partial archive omits unavailable files *before* counting. A short last
+// page, an empty page past the end and repeated identical rows are valid.
+function validLogPage(result: LogPage, id: string, page: number) {
+  if (result?.page !== page || result.page_size !== pageSize) return false
+  const { items, total, source, partial, dropped, sampled_running } = result
+  if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(items)) return false
+  const expected = Math.min(pageSize, Math.max(0, total - (page - 1) * pageSize))
+  return items.length === expected
+    && (!('count' in result) || result.count === expected)
+    && (!('ok' in result) || result.ok === true)
+    && (!('total_truncated' in result) || result.total_truncated === false)
+    && (source === undefined || source === 'archive' || source === 'memory')
+    && (partial === undefined || typeof partial === 'boolean')
+    && (dropped === undefined || (Number.isSafeInteger(dropped) && dropped >= 0))
+    && (source !== 'memory' || (!partial && !dropped))
+    && (sampled_running === undefined || typeof sampled_running === 'boolean')
+    && items.every(row => row?.request_id === id && row.category === 'model'
+      && typeof row.ts === 'string' && typeof row.level === 'string' && typeof row.message === 'string')
+}
 
 export function useRequestDetailLogs(
   requestId: () => string,
@@ -16,7 +36,9 @@ export function useRequestDetailLogs(
   finished: () => boolean = () => false,
 ) {
   // Pages are replaced as a whole. Keep the individual rows immutable.
-  const displayed = shallowRef(emptyPage())
+  const placeholder: LogPage = { items: [], total: 0, page: 1, page_size: pageSize }
+  const displayed = shallowRef(placeholder)
+  const ready = computed(() => displayed.value !== placeholder)
   const region = ref<HTMLElement>()
   const pages = computed(() => lastPage(displayed.value.total))
   const error = ref('')
@@ -47,7 +69,7 @@ export function useRequestDetailLogs(
     cancel()
     pending = saved && (saved.page > 1 || saved.top > 0) ? saved : undefined
     submittedPage = saved?.page ?? 1
-    displayed.value = emptyPage()
+    displayed.value = placeholder
     error.value = ''
   }
 
@@ -93,6 +115,10 @@ export function useRequestDetailLogs(
           page: String(page), page_size: String(pageSize),
         }), signal)
         if (!current()) return
+        if (!validLogPage(result, id, page)) {
+          error.value = '关联日志数据不完整，请刷新重试'
+          return
+        }
         if (afterFinish && result.sampled_running === true) {
           error.value = '关联日志仍是执行中快照，请刷新重试'
           return
@@ -120,11 +146,15 @@ export function useRequestDetailLogs(
     }
   }
 
-  function turn(delta: -1 | 1) {
-    // 翻页以可见行所属的页为准；刷新则重试最后一次提交的目标。
+  function canTurn(delta: -1 | 1) {
     const next = displayed.value.page + delta
-    if (!loading.value && next >= 1 && next <= pages.value) return load(next)
+    return next >= 1 && next <= pages.value
   }
 
-  return { displayed, pages, loading, error, load, turn, region, position, enter }
+  function turn(delta: -1 | 1) {
+    // 翻页以可见行所属的页为准；刷新则重试最后一次提交的目标。
+    if (!loading.value && canTurn(delta)) return load(displayed.value.page + delta)
+  }
+
+  return { displayed, ready, pages, loading, error, load, canTurn, turn, region, position, enter }
 }
