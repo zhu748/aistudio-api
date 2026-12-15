@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, shallowRef, watch, onMounted, onUnmounted } from 'vue'
 import { Archive, Search } from 'lucide-vue-next'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
-import { operationsApi } from '@/api/operations.ts'
+import { operationsApi, type LogPage } from '@/api/operations.ts'
 import Button from '@/components/ui/Button.vue'
 import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
@@ -14,6 +14,7 @@ import { unconfirmedArchive, type ArchivePosition } from '@/components/logs/logR
 
 const props = defineProps<{
   previous?: ArchivePosition
+  takePreview?: () => { page: LogPage; filters: Record<string, string> } | undefined
   category: string
   requestId: string
   model: string
@@ -78,10 +79,33 @@ function position(request = ''): ArchivePosition | undefined {
     search: applied, level: severity, draftSearch: search.value, draftLevel: level.value,
   }
 }
-defineExpose({ position })
+
+// Offer only an already checked, ordinary file page. Don't hold on to the
+// response envelope, unknown fields, nested signature data or unbounded messages.
+const previewFields = [
+  'time', 'ts', 'ts_ms', 'level', 'name', 'category', 'message', 'request_id', 'model', 'account_id', 'stage', 'ring_seq',
+]
+let readAt = 0
+function preview() {
+  const { page, page_size, items, source, total, partial, dropped } = displayed.value
+  if (loading.value || error.value || draft.value || source !== 'archive' || partial || dropped
+    || !items.length || items.length > 100) return
+  let remaining = 32 * 1024
+  for (const row of items) {
+    for (const key in row) {
+      const value = row[key as keyof typeof row]
+      if (!previewFields.includes(key) || (value != null && typeof value === 'object')) return
+      remaining -= key.length + (typeof value === 'string' ? value.length : 1)
+      if (remaining < 0) return
+    }
+  }
+  return { page: { page, page_size, items, source, total }, filters: displayedFilters.value, readAt }
+}
+defineExpose({ position, preview })
 
 // A reused row slot must never silently retarget a focused request link.
 watch(displayed, (page, previous) => {
+  readAt = Date.now()
   turnError.value = false
   if (page.items === previous.items) return
   const link = pane.value?.querySelector<HTMLAnchorElement>('a:focus')
@@ -166,6 +190,12 @@ usePageRefresh(() => {
 onMounted(async () => {
   if (needsQuery.value) return
   const saved = props.previous?.focus
+  const last = props.takePreview?.()
+  // Use the ordinary post-patch restoration now. A later response must not
+  // apply the same offset again after the reader has moved.
+  if (last && !saved && !draft.value && last.page.page === props.previous?.page
+    && Object.entries(initial).every(([key, value]) => last.filters[key] === value))
+    displayed.value = last.page
   pendingFocus = saved && reserveReveal({ top: saved.top })
   const entry = saved && window.history.state?.position
   const ok = await load(props.previous?.page)
@@ -291,8 +321,12 @@ onUnmounted(() => {
     >
       <LogConsoleHeader
         id="archive-log-title"
-        :title="error && ready ? '上次查询结果' : '查询结果'"
+        :title="(loading || error) && ready ? '上次查询结果' : '查询结果'"
       >
+        <span
+          v-if="loading && ready"
+          role="status"
+        >刷新中</span>
         <span
           v-if="draft"
           class="text-amber-300"

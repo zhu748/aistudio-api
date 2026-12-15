@@ -2,6 +2,7 @@
 import { ref, shallowRef, computed, inject, nextTick, watch, onBeforeUnmount, onUnmounted } from 'vue'
 import { RefreshCw, Trash2, Search, Archive, ArrowDownToLine, Radio, Pause, Logs, Terminal } from 'lucide-vue-next'
 import HistoricalLogsPanel from '@/components/HistoricalLogsPanel.vue'
+import { getTokenGeneration } from '@/api/client.ts'
 import { authApi } from '@/api/auth.ts'
 import { systemApi } from '@/api/system.ts'
 import { useAuthStore } from '@/stores/auth.ts'
@@ -325,6 +326,7 @@ function reconcileSnapshot(logs: LiveEntry[], ring: string | undefined, watermar
 function applyStats(data: StreamStats | null, ring: string | undefined) {
   if (!data) return
   if (statsRing !== ring) {
+    dropPreview()
     statsRing = ring
     statsSeq = -1
   }
@@ -391,12 +393,40 @@ function alignViewport(pane: HTMLElement, target: LogAnchor) {
   return true
 }
 
+// A single handoff between sibling tabs, never part of LogReturn. Expire
+// from the last read, not the time spent looking at the archive.
+const session = getTokenGeneration()
+let preview: ReturnType<InstanceType<typeof HistoricalLogsPanel>['preview']>
+let expiry: ReturnType<typeof setTimeout> | undefined
+function dropPreview() {
+  preview = undefined
+  clearTimeout(expiry)
+  expiry = undefined
+}
+function previewTTL() {
+  const age = preview ? Date.now() - preview.readAt : -1
+  return age >= 0 && session === getTokenGeneration() ? 30_000 - age : 0
+}
+function takePreview() {
+  const page = previewTTL() > 0 ? preview : undefined
+  dropPreview()
+  return page
+}
+watch([() => route.fullPath, () => authStore.token, () => authStore.canAccess], dropPreview)
+onBeforeUnmount(dropPreview)
+
 let viewport = archiveVisit?.viewport
 let pendingViewport: { target: LogAnchor; top: number } | undefined
 watch(historical, archive => {
   finishRestore()
   if (archive) viewport = captureViewport()
-  else previous.value = panel.value?.position()
+  else {
+    previous.value = panel.value?.position()
+    preview = previous.value && panel.value?.preview?.()
+    const ttl = previewTTL()
+    if (ttl > 0) expiry = setTimeout(dropPreview, ttl)
+    else dropPreview()
+  }
 })
 // Show retained rows immediately, even when paused. After an archive history
 // return there are no retained rows: only the normal subscription can supply them.
@@ -439,6 +469,7 @@ function readLogPosition(request = ''): LogReturn | undefined {
 // anchor can also exchange controls in place. Let the connection watcher
 // compare the final server scope once, without reopening for a local edit.
 function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined {
+  dropPreview()
   if (next === undefined) {
     const source = readLogPosition()
     // The stream may continue, but the new entry owns neither position.
@@ -481,6 +512,7 @@ watch(linked, (next, old) => {
 // A new history entry brings its own bookmark and scope together.
 watch([previous, linkedSearchRevision, category, requestId, model, accountId], ([saved, revision], [prior, old]) => {
   if (historical.value || !saved || saved !== prior) return
+  dropPreview()
   const reset = { ...saved, page: 1, top: 0, height: 0 }
   if (revision !== old) reset.search = reset.draftSearch = searchInput.value
   previous.value = reset
@@ -787,6 +819,7 @@ function scheduleReconnect(seq: number, probeSession = false) {
 }
 
 function applyClear(data: StreamStats | null, position?: { ring: string; cut: number }) {
+  dropPreview()
   if (position) {
     const { ring, cut } = position
     // The server cut owns both rendered and queued rows, even for out-of-order receipts.
@@ -808,6 +841,7 @@ function applyClear(data: StreamStats | null, position?: { ring: string; cut: nu
 }
 
 async function handleClear() {
+  dropPreview()
   try {
     const res = await systemApi.clearLogs()
     if (disposed) return
@@ -999,6 +1033,7 @@ usePageRefresh(() => {
       v-if="historical"
       ref="panel"
       :previous="previous"
+      :take-preview="takePreview"
       :category="category"
       :request-id="requestId"
       :model="model"

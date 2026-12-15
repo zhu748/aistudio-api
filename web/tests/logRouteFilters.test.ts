@@ -116,9 +116,9 @@ test('CLOSED reconnect probes the current session without delaying the next stre
   }
 })
 
-function panel(previous?: ArchivePosition, first?: ReturnType<typeof operationsApi.logs>) {
+function panel(previous?: ArchivePosition, first?: ReturnType<typeof operationsApi.logs>, takePreview?: () => unknown) {
   jest.useFakeTimers()
-  const props = reactive({ previous, category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
+  const props = reactive({ previous, takePreview, category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
   const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 1, total: 0, page_size: 100, items: [] })
   if (first) read.mockReturnValueOnce(first)
   let d!: ReturnType<typeof Archive.setup>
@@ -2438,3 +2438,112 @@ test('the archive panel only gets the destination request on a committed departu
   ui.leave('req-A')
   expect(position).toHaveBeenLastCalledWith('req-A')
 })
+
+const bookmark = { ...archiveBookmark, draftSearch: archiveBookmark.search, draftLevel: archiveBookmark.level }
+const applied = { ...defaults, search: bookmark.search, level: bookmark.level }
+const previewPage = () => ({ ...archiveResult(2), source: 'archive' as const })
+
+test('only a small settled file page can pass to the live tab; never a draft, partial page or response envelope', async () => {
+  const page = previewPage()
+  const { d, read } = panel(bookmark, Promise.resolve({ ...page, alias: ['ignored'] }))
+  await flushRefreshFeedback()
+  expect(d.preview()).toMatchObject({ page, filters: applied })
+  expect(d.preview().page).not.toHaveProperty('alias')
+  d.search.value = 'unsent'; expect(d.preview()).toBeUndefined()
+  d.search.value = bookmark.search
+  for (const change of [
+    { partial: true }, { dropped: 1 }, { source: 'memory' }, { source: undefined },
+    { items: [{ ...page.items[0], extra: 'ignored' }] }, { items: [{ ...page.items[0], message: 'a'.repeat(32768) }] },
+    { items: [{ ...page.items[0], sig_meta: { fingerprints: ['fp'] } }] },
+    { page_size: 101, total: 202, items: Array(101).fill(page.items[0]) },
+  ]) {
+    read.mockResolvedValueOnce({ ...page, ...change })
+    expect(await d.load(2)).toBe(true)
+    expect(d.preview()).toBeUndefined()
+  }
+})
+
+test.each(['same', 'changed', 'offline', 'short', 'rolled'])(
+  'a returned tab reads once and consumes its offset on preview, not after the user scrolls: %s', async mode => {
+    const reply = Promise.withResolvers<ReturnType<typeof archiveResult>>()
+    const page = previewPage()
+    const { d, read } = panel(bookmark, reply.promise, () => ({ page, filters: applied }))
+    const pane = { scrollTop: 0, querySelector: () => null }
+    d.pane.value = pane
+    await nextTick()
+    expect(d.loading.value).toBe(true)
+    expect(d.displayed.value).toBe(page)
+    expect(d.preview()).toBeUndefined()
+    expect(pane.scrollTop).toBe(bookmark.top)
+    pane.scrollTop = 321
+    const refresh = refreshCurrentPage()
+    if (mode === 'offline') reply.reject(new Error('unavailable'))
+    else if (mode === 'short') reply.resolve({ ...page, items: [] })
+    else if (mode === 'rolled') {
+      read.mockResolvedValueOnce(archiveResult(1))
+      reply.resolve({ ...page, total: 1, items: [] })
+    } else if (mode === 'changed') reply.resolve({ ...page, items: [{ ...page.items[0]!, message: 'new' }] })
+    else reply.resolve(previewPage())
+    const failed = mode === 'offline' || mode === 'short'
+    expect(await refresh).toBe(!failed)
+    expect(read.mock.calls.map(([query]) => query.get('page'))).toEqual(mode === 'rolled' ? ['2', '1'] : ['2'])
+    expect(pane.scrollTop).toBe(mode === 'rolled' ? 0 : 321)
+    expect(!!d.error.value).toBe(failed)
+    if (failed) expect(d.preview()).toBeUndefined()
+    if (mode === 'changed') expect(d.displayed.value.items[0].message).toBe('new')
+    else if (mode !== 'rolled') expect(d.displayed.value.items).toBe(page.items)
+  },
+)
+
+test.each(['page', 'category', 'request_id', 'model', 'account_id', 'level', 'search'])(
+  'refuse a preview with a different %s', async field => {
+    const page = previewPage(), filters = { ...applied }
+    if (field === 'page') page.page = 1
+    else Object.assign(filters, { [field]: 'different' })
+    const { d } = panel(bookmark, new Promise(() => {}), () => ({ page, filters }))
+    await nextTick()
+    expect(d.ready.value).toBe(false)
+  },
+)
+
+test.each(['once', 'expired', 'session', 'filter', 'clear', 'command', 'ring', 'jump', 'leave'])(
+  'only the same live tab can hand a recent preview back: %s', async mode => {
+    const owner = slot()
+    const take = spyOn(owner, 'take')
+    const ui = liveRows(false, {}, owner)
+    const { d } = ui
+    ui.ready()
+    d.historical.value = true
+    await nextTick()
+    d.panel.value = { position: () => bookmark, preview: () => ({ page: previewPage(), filters: applied, readAt: Date.now() - 10000 }) }
+    d.historical.value = false
+    await nextTick()
+    d.panel.value = undefined
+    d.logContainer.value = {}
+    d.liveSection.value = { offsetHeight: 200 }
+    if (mode === 'expired') jest.advanceTimersByTime(20001)
+    if (mode === 'session') spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+    if (mode === 'filter') {
+      d.accountFilter.value = 'other'; await nextTick()
+      d.accountFilter.value = ''; await nextTick()
+    }
+    if (mode === 'clear') ui.source().frame('clear', cleared(2))
+    if (mode === 'command') {
+      spyOn(systemApi, 'clearLogs').mockResolvedValue(cleared(2))
+      await d.handleClear()
+    }
+    if (mode === 'ring') ui.ready('new')
+    if (mode === 'jump') take.mock.calls[0]![1]!(undefined)
+    if (mode === 'leave') {
+      ui.leave('')
+      expect(owner.displace.mock.results[0].value.archive).toEqual(bookmark)
+      expect(JSON.stringify(owner.displace.mock.results[0].value)).not.toContain('repeat')
+    }
+    if (mode === 'once') {
+      ui.ready()
+      jest.advanceTimersByTime(19000)
+      expect(d.takePreview()?.page).toEqual(previewPage())
+    }
+    expect(d.takePreview()).toBeUndefined()
+  },
+)
