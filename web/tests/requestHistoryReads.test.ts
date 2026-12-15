@@ -2066,6 +2066,113 @@ test('two visits to one URL reuse rows but have independent offsets as the activ
     expect([ui.history.length, ui.options.length, ui.active.length]).toEqual([1, 1, 1])
   }))
 
+function historyTable(scrollLeft = 0) {
+  return Object.assign(new EventTarget(), { scrollLeft })
+}
+
+test.each(['deep', 'top', 'snapshot', 'rapid', 'rtl', 'cards', 'empty'])(
+  'restore a table offset once on the matching request history visit: %s', kind => withReturn(async visit => {
+    const first = await visit.enter()
+    const left = kind === 'rtl' ? -29.5 : 101
+    first.state.historyResults.value = { table: historyTable(left) }
+    first.state.historySection.value = { getBoundingClientRect: () => ({ top: -2000.5 }) }
+    visit.browser.scrollY = kind === 'top' || kind === 'rapid' ? 0 : 2700
+    const top = visit.browser.scrollY
+    visit.leave()
+    visit.browser.scrollY = 0
+    if (kind === 'rapid') {
+      const ui = visit.back()
+      await nextTick()
+      visit.leave()
+      expect(ui.history[0].signal?.aborted).toBe(true)
+    }
+    const ui = visit.back()
+    const table = historyTable()
+    ui.state.historySection.value = { getBoundingClientRect: () => ({ top: 500.5 }) }
+    ui.state.historyResults.value = { table: kind === 'cards' || kind === 'empty' ? undefined : table }
+    if (kind === 'snapshot') {
+      ui.state.displayed.value = { ...page(1, 50), scope: ui.state.submitted.value.scope }
+      await nextTick()
+      expect(table.scrollLeft).toBe(left)
+      table.scrollLeft = 15
+    }
+    ui.history[0].reply(page(1, kind === 'empty' ? 0 : 50))
+    await flush()
+    expect(table.scrollLeft).toBe(kind === 'snapshot' ? 15 : ['cards', 'empty'].includes(kind) ? 0 : left)
+    expect(visit.stops).toEqual(top ? [2501] : [])
+    ui.state.historyResults.value = { table }
+    table.scrollLeft = 7
+    ui.active[0].reply(running)
+    ui.options[0].reply(opts)
+    await flush()
+    expect(table.scrollLeft).toBe(7)
+  }))
+
+test.each(['moved', 'back to zero', 'focus', 'session', 'clear', 'failure', 'filters', 'pending page'])(
+  'do not apply a delayed table offset after %s', kind => withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.historyResults.value = { table: historyTable(82) }
+    first.active[0].reply(running)
+    await flush()
+    const query = kind === 'pending page' ? { page: '2' } : {}
+    if (kind === 'pending page') {
+      visit.history.state.current = stringifyQuery(query)
+      await first.navigate(query)
+    }
+    visit.browser.scrollY = 330
+    visit.leave()
+    visit.browser.scrollY = 0
+    const ui = visit.back(query)
+    const table = historyTable()
+    ui.state.historyResults.value = { table }
+    if (kind === 'failure') {
+      ui.history[0].fail(new Error('offline'))
+      await flush()
+      void ui.state.load()
+    }
+    if (kind === 'filters') {
+      visit.history.state.current = 'model=new'
+      await ui.navigate({ model: 'new' })
+    }
+    if (kind === 'session') setToken('')
+    if (kind === 'clear') visit.system.historyGeneration++
+    await nextTick()
+    ui.history.at(-1)?.reply(page(Number(query.page ?? 1), 75))
+    await flush()
+    expect(table.scrollLeft).toBe(0)
+    if (kind === 'focus') {
+      Object.assign(document, { activeElement: { closest: () => ({}) } })
+      visit.browser.dispatchEvent(new Event('focusin'))
+    }
+    if (kind === 'moved') table.scrollLeft = 57
+    if (kind === 'back to zero') {
+      table.scrollLeft = 57
+      table.dispatchEvent(new Event('scroll'))
+      table.scrollLeft = 0
+    }
+    ui.active.at(-1)?.reply(running)
+    await flush()
+    expect(table.scrollLeft).toBe(kind === 'moved' ? 57 : 0)
+    expect(visit.stops).toEqual([])
+  }))
+
+test.each([0, 71])('direct traversals keep two offsets for the same table, including %i', left =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.state.historyResults.value = { table: historyTable(left) }
+    visit.leave()
+    const ui = await visit.enter({}, 3, '')
+    const table = historyTable(35)
+    ui.state.historyResults.value = { table }
+    for (const position of [1, 3, 1, 3]) {
+      visit.history.state = { position, current: '', forward: position === 1 ? '/accounts' : '' }
+      await ui.navigate({}, true)
+      expect(table.scrollLeft).toBe(position === 1 ? left : 35)
+    }
+    expect([ui.history.length, ui.options.length, ui.active.length]).toEqual([1, 1, 1])
+    expect(visit.stops).toEqual([])
+  }))
+
 async function coldDetail(visit: ReturnType<typeof returnFixture>, list: LocationQuery = { model: 'alpha' }) {
   const first = await visit.enter(list)
   const detail = { ...list, request_id: 'req_a' }

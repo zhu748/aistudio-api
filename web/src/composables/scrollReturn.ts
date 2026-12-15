@@ -8,6 +8,7 @@ type Layout = { loading: WatchSource<boolean>; anchor: () => HTMLElement | undef
 export type ScrollTarget = HistoryEntry & {
   top?: number
   resolveTop?: () => number
+  horizontal?: { box: () => HTMLElement | undefined; left: number }
   guardPageFocus?: boolean
   afterRouter?: boolean
   focus?: () => void
@@ -40,6 +41,7 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
     if (input.signal.aborted) return
     target.top = undefined
     target.resolveTop = undefined
+    target.horizontal = undefined
     target.focus = undefined
     checks.length = 0
     stop()
@@ -63,16 +65,26 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
     if (moved()) cancel()
     else checked = !loading && !!settled && settled.value
   }, { flush: 'sync' })
+  // A reused table may still dispatch its reset to zero. Only listen
+  // inside the table while waiting, never during normal scrolling.
+  const movedTable = (event: Event) => {
+    if ((event.target as HTMLElement).scrollLeft) cancel()
+  }
   const stop = watchPostEffect(() => {
     if (settled && !settled.value) return
     const states = checks.map(check => check())
     if (!states.includes(false) && states.includes(undefined)) {
+      target.horizontal?.box()?.addEventListener('scroll', movedTable, { signal: input.signal })
       checked = false
       return
     }
     if (states.every(Boolean) && performance.now() < deadline &&
       session === getTokenGeneration() && historyEntry(target.path)?.position === target.position &&
       (checked || !moved())) {
+      const table = target.horizontal?.box()
+      // The reader may have moved before the scroll event was delivered.
+      if (table?.scrollLeft) return cancel()
+      if (table && target.horizontal) table.scrollLeft = target.horizontal.left
       if (target.top) window.scrollTo({ top: target.resolveTop?.() ?? target.top })
       target.focus?.()
     }

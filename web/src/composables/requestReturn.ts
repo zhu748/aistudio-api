@@ -20,7 +20,7 @@ export type RequestOpener = { id: string; active: boolean }
 
 export type LogPosition = { page: number; top: number }
 
-type Position = { top: number; needsActive: boolean; historyTop?: number }
+type Position = { top: number; left: number; needsActive: boolean; historyTop?: number }
 
 type Controls = {
   filters: typeof emptyFilters
@@ -45,7 +45,12 @@ export const requestReturnKey: InjectionKey<ReturnType<typeof createRequestRetur
 export function useRequestReturn(
   read: () => Controls,
   generation: () => number,
-  layout: { hasActive: () => boolean; activeReady: Ready; historyTop: () => number | undefined },
+  layout: {
+    hasActive: () => boolean
+    activeReady: Ready
+    historyTop: () => number | undefined
+    table: () => HTMLElement | undefined
+  },
 ) {
   const slot = inject(requestReturnKey, null)
   if (!slot) return
@@ -57,16 +62,18 @@ export function useRequestReturn(
   // A failed or unfinished page turn still shows the previous page. Never
   // attach its offset to the new URL, or lose a pending target on quick Forward.
   function position(): Position {
-    if (pending?.target.top) return pending.position
-    const top = displayed?.() ? window.scrollY : 0
-    if (!top) return { top, needsActive: false }
+    if (pending?.target.top !== undefined) return pending.position
+    if (!displayed?.()) return { top: 0, left: 0, needsActive: false }
+    const top = window.scrollY
+    const left = layout.table()?.scrollLeft ?? 0
+    if (!top) return { top, left, needsActive: false }
     // Use the outgoing DOM, not the destination filters. A deep history
     // visit is independent of the live panel, even if there was none on
     // this visit and another entry now shows one above the same rows.
     const historyTop = layout.historyTop()
     return historyTop !== undefined && historyTop <= 0
-      ? { top, needsActive: false, historyTop }
-      : { top, needsActive: layout.hasActive() }
+      ? { top, left, needsActive: false, historyTop }
+      : { top, left, needsActive: layout.hasActive() }
   }
   const capture = () => ({ ...read(), generation: generation(), position: position() })
   onBeforeUnmount(() => {
@@ -90,9 +97,14 @@ export function useRequestReturn(
 
     if (slot.traversing(next)) {
       if (window.scrollY) window.scrollTo({ top: 0 })
-      if (controls && controls.position.top > 0 && controls.generation === generation()) {
-        const { top, needsActive, historyTop } = controls.position
-        const target: ScrollTarget = { ...next, top, guardPageFocus: needsActive || historyTop !== undefined }
+      // Two visits can share the same table. Never inherit the outgoing
+      // offset while waiting for a different page or a lost entry.
+      const table = layout.table()
+      if (table?.scrollLeft) table.scrollLeft = 0
+      if (controls && (controls.position.top > 0 || controls.position.left) && controls.generation === generation()) {
+        const { top, left, needsActive, historyTop } = controls.position
+        const target: ScrollTarget = { ...next, top, guardPageFocus: needsActive || historyTop !== undefined || !!left }
+        if (left) target.horizontal = { box: layout.table, left }
         // Rebase once, against the actual rendered section. A later live
         // response can then use native anchoring without a second scroll.
         if (historyTop !== undefined) target.resolveTop = () => {

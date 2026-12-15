@@ -512,6 +512,7 @@ const enterRequest = useRequestReturn(() => ({
   hasActive: () => !!activeSection.value,
   activeReady,
   historyTop: () => historySection.value?.getBoundingClientRect().top,
+  table: () => historyResults.value?.table,
 })
 const viewSession = getTokenGeneration()
 

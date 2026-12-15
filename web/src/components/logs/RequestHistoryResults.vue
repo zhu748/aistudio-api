@@ -18,8 +18,10 @@ const emit = defineEmits<{ show: [row: RequestHistoryRow] }>()
 const wide = window.matchMedia('(min-width: 80rem)')
 const desktop = ref(wide.matches)
 const rowPrefix = `${useId()}-request-`
+const table = ref<HTMLElement>()
 defineExpose({
   rowPrefix,
+  table,
   focusRow(id: string) {
     return focusRequestButton(rowPrefix + id)
   },
@@ -56,6 +58,7 @@ function shortId(id: string) {
   </div>
   <div
     v-if="rows.length && desktop"
+    ref="table"
     class="relative overflow-x-auto"
     tabindex="0"
     role="region"
