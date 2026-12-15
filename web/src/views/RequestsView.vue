@@ -171,21 +171,26 @@ function params() {
   })
 }
 // 这个信号只决定是否反馈本次刷新，不取消共享数据的独立读取。
-let currentRefresh: AbortController | null = null
+const currentRefresh = shallowRef<AbortController>()
+const refreshing = computed(() => loading.value || !!currentRefresh.value)
 function abandonRefresh() {
-  currentRefresh?.abort()
-  currentRefresh = null
+  currentRefresh.value?.abort()
+  currentRefresh.value = undefined
 }
 
 async function load(feedback?: AbortSignal): Promise<boolean> {
   if (feedback?.aborted) return false
-  if (feedback !== currentRefresh?.signal) abandonRefresh()
+  if (feedback !== currentRefresh.value?.signal) abandonRefresh()
   const [historyOk, activeOk] = await Promise.all([readHistory(feedback), readActive()])
   return historyOk && activeOk
 }
 
 const historySection = ref<HTMLElement>()
 const pageControls = ref<HTMLElement>()
+// If retention removes the focused target, defer native disabling until
+// blur. The direction is already inert via aria-disabled and turnPage.
+const directions = [-1, 1] as const
+const focusedDirection = ref<-1 | 1>()
 const reserveReveal = useResultReveal(displayed)
 let pendingTurn: { page: number; claim: () => boolean } | undefined
 function finishTurn() {
@@ -194,9 +199,9 @@ function finishTurn() {
   return owner?.claim() ? owner.page : undefined
 }
 async function turnPage(delta: -1 | 1) {
-  if (!displayed.value || target(delta) === null) return
-  // The clicked button becomes disabled during the read. Keep a stable focus
-  // owner so slow responses never move someone back from a filter or dialog.
+  if (loading.value || !displayed.value || target(delta) === null) return
+  // An explicit turn can make the clicked direction unavailable. Keep a
+  // stable focus owner unless the reader moves to a filter or dialog.
   pageControls.value?.focus({ preventScroll: true })
   const owner = { page: displayed.value.page, claim: reserveReveal({ controls: pageControls.value }) }
   pendingTurn = owner
@@ -557,10 +562,16 @@ async function loadOptions(feedback?: AbortSignal): Promise<boolean> {
   }
 }
 
+// The local button waits for all three reads. Page refresh and clear must
+// still be able to supersede an older read, and paging only needs history.
+function refreshHere() {
+  if (!refreshing.value) return refresh()
+}
+
 async function refresh(): Promise<boolean | typeof refreshSuperseded> {
   abandonRefresh()
   const owner = new AbortController()
-  currentRefresh = owner
+  currentRefresh.value = owner
   const { signal } = owner
   const abandoned = new Promise<typeof refreshSuperseded>(resolve =>
     signal.addEventListener('abort', () => resolve(refreshSuperseded), { once: true }),
@@ -571,7 +582,7 @@ async function refresh(): Promise<boolean | typeof refreshSuperseded> {
       Promise.all([load(signal), loadOptions(signal)]).then(([requestsOk, optionsOk]) => requestsOk && optionsOk),
     ])
   } finally {
-    if (currentRefresh === owner) currentRefresh = null
+    if (currentRefresh.value === owner) currentRefresh.value = undefined
   }
 }
 
@@ -581,7 +592,7 @@ onMounted(() => {
 onUnmounted(abandonRefresh)
 usePolling(
   () => {
-    if (autoRefresh.value && !loading.value && !currentRefresh) return load()
+    if (autoRefresh.value && !refreshing.value) return load()
   },
   10000,
   { immediate: false },
@@ -612,12 +623,15 @@ usePageRefresh(refresh)
           aria-label="请求记录操作"
         >
           <Button
-            :loading="loading"
-            @click="refresh"
+            :aria-disabled="refreshing"
+            :aria-busy="refreshing"
+            class="aria-disabled:cursor-wait aria-disabled:opacity-50"
+            @click="refreshHere"
           >
             <RefreshCw
               aria-hidden="true"
               class="size-3.5"
+              :class="{ 'animate-spin': refreshing }"
             />刷新
           </Button>
           <Button
@@ -921,15 +935,17 @@ usePageRefresh(refresh)
         >翻页失败，仍显示原页。请重试。</span>
         <div class="flex gap-2">
           <Button
-            :disabled="loading || target(-1) === null"
-            @click="turnPage(-1)"
+            v-for="delta in directions"
+            :key="delta"
+            :disabled="target(delta) === null && focusedDirection !== delta"
+            :aria-disabled="loading || target(delta) === null"
+            :aria-busy="loading"
+            class="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+            @focus="focusedDirection = delta"
+            @blur="focusedDirection = undefined"
+            @click="turnPage(delta)"
           >
-            上一页
-          </Button><Button
-            :disabled="loading || target(1) === null"
-            @click="turnPage(1)"
-          >
-            下一页
+            {{ delta === -1 ? '上一页' : '下一页' }}
           </Button>
         </div>
       </div>

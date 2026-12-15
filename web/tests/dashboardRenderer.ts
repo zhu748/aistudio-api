@@ -15,6 +15,7 @@ export class Node extends EventTarget {
   parent: Node | null = null
   children: Node[] = []
   props: Record<string, unknown> = {}
+  style = { display: '' } // v-show
   selected = false
   selectedIndex = -1
   value = ''

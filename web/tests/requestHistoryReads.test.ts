@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { Node, renderer as controlRenderer } from './dashboardRenderer.ts'
 import { inTimeZone } from './inTimeZone.ts'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
@@ -16,18 +17,21 @@ import { operationsApi, type Page, type RequestSummary } from '../src/api/operat
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 
 plugin({ name: 'request-history-fixture', setup(build) {
-  build.onLoad({ filter: /.*/, namespace: 'requests-fixture' }, async () => {
+  build.onLoad({ filter: /.*/, namespace: 'requests-fixture' }, async ({ path }) => {
     const file = `${import.meta.dir}/../src/views/RequestsView.vue`
     const { descriptor } = parse(await Bun.file(file).text(), { filename: file })
-    return { contents: compileScript(descriptor, { id: 'requests-fixture' }).content.replace('./useRequestListPager.ts', '@/views/useRequestListPager.ts'), loader: 'ts' }
+    const { content } = compileScript(descriptor, { id: 'requests-fixture', inlineTemplate: path === 'Controls' })
+    return { contents: content.replace('./useRequestListPager.ts', '@/views/useRequestListPager.ts'), loader: 'ts' }
   })
   build.onResolve({ filter: /\.vue$/ }, (_args) =>
-    _args.importer.startsWith('requests-fixture:') ? { path: _args.path, namespace: 'requests-fixture-child' } : undefined)
+    _args.importer.startsWith('requests-fixture:') && !_args.path.endsWith('/Button.vue')
+      ? { path: _args.path, namespace: 'requests-fixture-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'requests-fixture-child' }, () => ({
     contents: 'export default { render() { return null } }', loader: 'js',
   }))
 } })
 const { default: View } = await import('requests-fixture:View')
+const { default: Controls } = await import('requests-fixture:Controls')
 const renderer = createRenderer<object, object>({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
   remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
@@ -50,7 +54,7 @@ const empty = { items: [], total: 0 }
 const page = (number: number, total: number) => ({ ...empty, total, page: number, page_size: 50 })
 const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
-function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnType<typeof createRequestReturn>) {
+function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnType<typeof createRequestReturn>, root?: Node) {
   const history = staged<Page<RequestSummary>>()
   const active = staged<{ items: RequestSummary[]; total: number }>()
   const options = staged<Awaited<ReturnType<typeof operationsApi.options>>>()
@@ -72,15 +76,16 @@ function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnTy
   const route = reactive({ name: 'requests', query, get fullPath() { return stringifyQuery(this.query) } })
   const router = { replace: async ({ query }: { query: typeof route.query }) => { route.query = query } }
   let state!: ReturnType<typeof View.setup>
-  const app = renderer.createApp({ setup() {
+  const app = root ? controlRenderer.createApp(Controls) : renderer.createApp({ setup() {
     state = View.setup({}, { expose() {} })
     // Only the rendered, filtered section can affect a return's geometry.
     return () => slot && state.visibleActive.value.length ? h('section', { ref: state.activeSection }) : null
-  } }).use(pinia)
+  } })
+  app.use(pinia)
   if (slot) app.provide(requestReturnKey, slot)
   app.provide(routeLocationKey, route as never)
   app.provide(routerKey, router as never)
-  app.mount({})
+  app.mount(root ?? new Node('root'))
   stop = () => app.unmount()
   return { router, deletions: deletions.calls, history: history.calls, historyParams, active: active.calls, options: options.calls, queries: () => route.query,
     state, navigate: async (query: typeof route.query, traversal = false) => {
@@ -602,6 +607,96 @@ test('normalizing a repeated link still retries exactly once and shares the outs
   expect(ui.state.error.value).toBe('')
   expect(ui.state.visibleActive.value).toEqual([current])
 })
+
+// Render the view and real Button: either loading or disabled would drop focus.
+async function listControls() {
+  const root = new Node('root')
+  const ui = setup({ page: '2' }, createPinia(), undefined, root)
+  ui.history[0].reply(page(2, 125))
+  ui.active[0].reply(empty)
+  ui.options[0].reply(opts)
+  await flush()
+  const button = (name: string) => root.find('button').find(b => b.label.trim() === name)!
+  const click = (node: Node) => (node.props.onClick as () => void)()
+  return { ...ui, button, click }
+}
+
+test.each(['刷新', '上一页', '下一页'])('history reads retain the %s button without accepting duplicate actions', name =>
+  withReturn(async () => {
+    const ui = await listControls()
+    const button = ui.button(name)
+    const refresh = ui.button('刷新')
+    // Becoming visible triggers the same reads as the ten-second poll.
+    document.dispatchEvent(new Event('visibilitychange'))
+    await nextTick()
+    expect(ui.button(name) === button).toBe(true)
+    expect(button.props.disabled).toBe(false)
+    expect(button.props['aria-disabled']).toBe(true)
+    expect(button.props['aria-busy']).toBe(true)
+    expect(refresh.find('svg')).toHaveLength(1)
+    ui.click(button)
+    await nextTick()
+    expect(ui.queries()).toEqual({ page: '2' })
+    expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, 1])
+    ui.history[1].fail(new Error('offline'))
+    ui.active[1].reply(empty)
+    await flush()
+    expect(ui.button(name) === button).toBe(true)
+    expect(button.props.disabled).toBe(false)
+    expect(button.props['aria-disabled']).toBeFalsy()
+    expect(button.props['aria-busy']).toBe(false)
+  }))
+
+test.each(['上一页', '下一页'])('losing the focused %s target disables activation immediately but defers blur', name =>
+  withReturn(async () => {
+    const ui = await listControls()
+    const button = ui.button(name)
+    const { onFocus, onBlur } = button.props as { onFocus?(): void; onBlur?(): void }
+    onFocus?.()
+    document.dispatchEvent(new Event('visibilitychange'))
+    ui.history[1].reply(page(2, 25))
+    await flush()
+    ui.history[2].reply(page(1, 25))
+    ui.active[1].reply(empty)
+    await flush()
+    expect(ui.button(name) === button).toBe(true)
+    expect(button.props.disabled).toBe(false)
+    expect(button.props['aria-disabled']).toBe(true)
+    expect(button.props['aria-busy']).toBe(false)
+    ui.click(button)
+    expect(ui.queries()).toEqual({ page: '1' })
+    expect(ui.history).toHaveLength(3)
+    onBlur?.()
+    await nextTick()
+    expect(button.props.disabled).toBe(true)
+  }))
+
+test.each(['options', 'active'])('slow %s blocks only the local refresh, not paging or a new page refresh', slow =>
+  withReturn(async () => {
+    const ui = await listControls()
+    const refresh = ui.button('刷新')
+    ui.click(refresh)
+    ui.click(refresh)
+    ui.history[1].reply(page(2, 100))
+    if (slow === 'active') ui.options[1].reply(opts)
+    else ui.active[1].reply(empty)
+    await flush()
+    expect(refresh.props['aria-busy']).toBe(true)
+    expect(ui.button('下一页').props.disabled).toBe(true)
+    expect(ui.button('上一页').props.disabled).toBe(false)
+    expect(ui.button('上一页').props['aria-disabled']).toBeFalsy()
+    ui.click(refresh)
+    expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, 2])
+    const later = refreshCurrentPage()
+    expect(ui.history).toHaveLength(3)
+    ui.history[2].reply(page(2, 125))
+    ui.active.at(-1)?.reply(empty)
+    ui.options[2].reply(opts)
+    expect(await later).toBe(true)
+    await nextTick()
+    expect(refresh.props['aria-busy']).toBe(false)
+    expect(ui.button('下一页').props.disabled).toBe(false)
+  }))
 
 function pagingFocus(ui: ReturnType<typeof setup>) {
   const events: string[] = []
