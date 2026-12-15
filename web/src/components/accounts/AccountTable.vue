@@ -2,6 +2,7 @@
 import { ref, shallowRef, computed, toRef, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { validProfileRevision } from '@/api/accounts.ts'
 import { operationsApi } from '@/api/operations.ts'
@@ -111,38 +112,63 @@ watch([() => accountsStore.accounts, detailAccount], ([list, row], [oldList, old
   }
 })
 
-const recentRequests = ref<RequestHistoryRow[]>([])
+const recentRequests = shallowRef<RequestHistoryRow[]>([])
+const recentReads = useReadOwner()
+const recentSession = getTokenGeneration()
 const snapshot = useRequestHistorySnapshot()
 const recentError = ref('')
 const recentLoading = ref(false)
+const recentButton = ref<HTMLButtonElement>()
 const { content: detailContent, owner: detailOwner, activate, clear, returning, opened } =
   useDetailReturn(accountsStore, detailsId, recentLoading, () => systemStore.historyGeneration)
+
+async function refreshRecent() {
+  const account = detailAccount.value
+  if (!account || recentLoading.value || recentSession !== getTokenGeneration()) return
+  const signal = recentReads.begin()
+  if (!signal) return
+  const generation = systemStore.historyGeneration
+  const current = () => recentReads.owns(signal) && recentSession === getTokenGeneration() &&
+    generation === systemStore.historyGeneration && detailAccount.value && sameAccountInstance(account, detailAccount.value)
+  recentLoading.value = true
+  recentError.value = ''
+  try {
+    const params = new URLSearchParams({ account_id: account.id, page_size: '5' })
+    const { items } = await operationsApi.requests(params, signal)
+    if (!current()) return
+    if (!Array.isArray(items)) throw new Error('缺少最近调用列表')
+    // 等待时用户可能已 Tab 到旧链接。只有它被挤出前五条时才回到刷新按钮。
+    const focused = recentButton.value?.ownerDocument?.activeElement
+    const id = focused?.getAttribute('data-recent-id')
+    if (focused && id && detailContent.value?.contains(focused) && !items.some(row => row.request_id === id)) {
+      recentButton.value?.focus({ preventScroll: true })
+    }
+    recentRequests.value = items
+  } catch {
+    if (current()) recentError.value = recentRequests.value.length
+      ? '刷新失败，仍显示上次读取的结果。'
+      : '最近调用加载失败，请重试。'
+  } finally {
+    if (recentReads.owns(signal)) {
+      recentReads.finish(signal)
+      recentLoading.value = false
+      if (recentSession !== getTokenGeneration()) recentRequests.value = []
+    }
+  }
+}
+
 watch(
   // 清空请求历史的回执可能在切换到账号详情后才到达。
   [() => detailAccount.value?.id, () => systemStore.historyGeneration],
-  async ([id], _, onCleanup) => {
-    recentRequests.value = []
+  ([id, generation]) => {
+    recentReads.cancel()
+    recentLoading.value = false
     recentError.value = ''
-    recentLoading.value = !!id
-    if (!id) return
+    // 只有后退时复用列表快照（包括空列表），手动刷新始终重新查询。
     const leftAt = returning()
-    const preview = leftAt !== undefined && snapshot.recent(id, systemStore.historyGeneration, leftAt)
-    if (preview) {
-      recentRequests.value = preview
-      recentLoading.value = false
-      return
-    }
-    const controller = new AbortController()
-    const { signal } = controller
-    onCleanup(() => controller.abort())
-    try {
-      const response = await operationsApi.requests(new URLSearchParams({ account_id: id, page_size: '5' }), signal)
-      if (!signal.aborted) recentRequests.value = response.items
-    } catch {
-      if (!signal.aborted) recentError.value = '最近调用加载失败，可前往请求记录查询。'
-    } finally {
-      if (!signal.aborted) recentLoading.value = false
-    }
+    const preview = id && leftAt !== undefined ? snapshot.recent(id, generation, leftAt) : undefined
+    recentRequests.value = preview ?? []
+    if (id && !preview) void refreshRecent()
   },
   { immediate: true },
 )
@@ -789,27 +815,41 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           :account="detailAccount"
           @clear-model="handleClearModelCooldown(detailAccount.id, $event)"
         />
-        <div class="flex justify-between items-center">
-          <h3 class="text-sm font-semibold">
-            最近调用
-          </h3>
-          <router-link
-            :to="{ path: '/requests', query: { account_id: detailAccount.id } }"
-            class="text-xs text-brand-700 hover:underline"
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold">
+              最近调用
+            </h3>
+            <button
+              ref="recentButton"
+              type="button"
+              aria-label="刷新最近调用"
+              :aria-disabled="recentLoading"
+              class="min-h-8 cursor-pointer rounded-lg px-2 text-xs font-medium text-brand-700 hover:bg-brand-50"
+              @click="refreshRecent"
+            >
+              刷新
+            </button>
+            <router-link
+              :to="{ path: '/requests', query: { account_id: detailAccount.id } }"
+              class="ml-auto text-xs text-brand-700 hover:underline"
+            >
+              查看全部请求 ↗
+            </router-link>
+          </div>
+          <p
+            role="status"
+            class="text-xs"
+            :class="recentError ? 'text-rose-600' : 'text-slate-600'"
           >
-            查看全部请求 ↗
-          </router-link>
+            {{ recentError || (recentLoading ? '正在读取最近调用…' : '最多显示 5 条，不会自动更新。') }}
+          </p>
         </div>
-        <p
-          v-if="recentError"
-          class="text-sm text-rose-600"
-        >
-          {{ recentError }}
-        </p>
-        <div class="divide-y divide-slate-100">
+        <div class="min-h-10 divide-y divide-slate-100">
           <router-link
             v-for="request in recentRequests"
             :key="request.request_id"
+            :data-recent-id="request.request_id"
             :to="{ path: '/requests', query: { request_id: request.request_id } }"
             class="flex flex-wrap justify-between gap-2 py-3 text-xs hover:text-brand-700"
           >
@@ -819,10 +859,10 @@ async function handleClearModelCooldown(accountId: string, model: string) {
               {{ new Date(request.started_at * 1000).toLocaleString() }}</span>
           </router-link>
           <p
-            v-if="!recentRequests.length && !recentError"
-            class="py-6 text-center text-sm text-slate-400"
+            v-if="!recentRequests.length && !recentError && !recentLoading"
+            class="py-2.5 text-center text-sm text-slate-400"
           >
-            {{ recentLoading ? '正在加载最近调用…' : '暂无保留期内的请求' }}
+            暂无保留期内的请求
           </p>
         </div>
       </div>

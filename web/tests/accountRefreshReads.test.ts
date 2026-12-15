@@ -118,16 +118,8 @@ test('accounts switch still refreshes the full report once after either success 
   } finally { stop() }
 })
 
-test('recent request links distinguish generation from delivery using the history list labels', async () => {
+async function renderRecent() {
   const { default: RenderedTable } = await import('account-refresh:components/accounts/AccountTable?render')
-  const items = [
-    { result: 'success', delivery_state: 'awaiting_delivery' },
-    { result: 'awaiting_delivery' },
-    { result: 'cancelled', delivery_state: 'broken' },
-    { result: 'success', delivery_state: 'delivered' },
-    { result: 'error', delivery_state: null },
-  ].map((outcome, i) => ({ ...outcome, request_id: 'r' + i, model: 'M', started_at: 1, elapsed_ms: 3 }))
-  const reads = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items }))
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/accounts', component: {} }, { path: '/requests', component: {} },
   ] })
@@ -137,6 +129,19 @@ test('recent request links distinguish generation from delivery using the histor
   const root = new Node('root')
   const app = tableRenderer.createApp(RenderedTable, { accounts, activeId: 'A' }).use(pinia).use(router)
   app.mount(root)
+  return { root, app }
+}
+
+test('recent request links distinguish generation from delivery using the history list labels', async () => {
+  const items = [
+    { result: 'success', delivery_state: 'awaiting_delivery' },
+    { result: 'awaiting_delivery' },
+    { result: 'cancelled', delivery_state: 'broken' },
+    { result: 'success', delivery_state: 'delivered' },
+    { result: 'error', delivery_state: null },
+  ].map((outcome, i) => ({ ...outcome, request_id: 'r' + i, model: 'M', started_at: 1, elapsed_ms: 3 }))
+  const reads = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items }))
+  const { root, app } = await renderRecent()
   try {
     await Bun.sleep(0)
     const links = root.find('a').filter(link => String(link.props.href).includes('request_id='))
@@ -147,6 +152,81 @@ test('recent request links distinguish generation from delivery using the histor
     )
     expect(reads).toHaveBeenCalledTimes(1)
   } finally { app.unmount() }
+})
+
+test('refresh recent calls in place, retaining the last result during one read and on failure', async () => {
+  const { calls, requests, data, hold } = poolFixture()
+  const row = { request_id: 'r', model: 'M', started_at: 1, result: 'success', delivery_state: 'awaiting_delivery' }
+  data['/api/requests'] = { items: [row] }
+  const { root, app } = await renderRecent()
+  try {
+    await Bun.sleep(0)
+    const control = () => root.find('button').find(node => node.props['aria-label'] === '刷新最近调用')
+    const link = () => root.find('a').find(node => node.props.href === '/requests?request_id=r')
+    const button = control(), before = link()
+    expect(before?.label).toContain('等待交付')
+    expect(root.label).toContain('不会自动更新')
+    expect(button).toBeDefined()
+    const click = button!.props.onClick as () => void
+    const slow = hold('/api/requests')
+    click()
+    await nextTick()
+    click()
+    expect(calls).toHaveLength(2)
+    expect(link()).toBe(before)
+    expect(button!.props['aria-disabled']).toBe(true)
+    expect(button!.props.disabled).toBeFalsy()
+    slow.resolve(Response.json({}, { status: 503 }))
+    await Bun.sleep(0)
+    expect(link()).toBe(before)
+    expect(root.label).toContain('刷新失败，仍显示上次读取的结果')
+    expect(control()).toBe(button)
+    expect(button!.props['aria-disabled']).toBe(false)
+    data['/api/requests'] = {}
+    click()
+    await Bun.sleep(0)
+    expect(link()).toBe(before)
+    expect(root.label).toContain('刷新失败，仍显示上次读取的结果')
+    data['/api/requests'] = { items: [{ ...row, delivery_state: 'broken' }] }
+    click()
+    await Bun.sleep(0)
+    expect(link()).toBe(before)
+    expect(link()?.label).toContain('交付中断')
+    expect(root.label).not.toContain('刷新失败')
+    data['/api/requests'] = { items: [] }
+    click()
+    await Bun.sleep(0)
+    expect(link()).toBeUndefined()
+    expect(root.label).toContain('暂无保留期内的请求')
+    expect(requests.mock.calls.map(([url]) => String(url))).toEqual(Array(5).fill('/api/requests?account_id=A&page_size=5&summary=true'))
+  } finally { app.unmount() }
+})
+
+test.each(['clear', 'replace', 'close', 'session'])('a manual recent read cannot outlive its detail: %s', async mode => {
+  const { data, hold, calls } = poolFixture()
+  const token = getToken()
+  data['/api/requests'] = { items: [{ request_id: 'before' }] }
+  const { vm, stop } = await mount(Table, undefined, '/accounts?account_id=A')
+  try {
+    await Bun.sleep(0)
+    const late = hold('/api/requests')
+    const read = vm.refreshRecent()
+    expect(late.signal?.aborted).toBe(false)
+    data['/api/requests'] = { items: [{ request_id: 'after' }] }
+    if (mode === 'clear') vm.systemStore.historyGeneration++
+    if (mode === 'replace') vm.accountsStore.accounts = [{ ...account('A'), created_at: 'replacement' }]
+    if (mode === 'close') vm.closeDetails()
+    if (mode === 'session') setToken(token)
+    await Bun.sleep(0)
+    if (mode !== 'session') expect(late.signal?.aborted).toBe(true)
+    late.resolve(Response.json({ items: [{ request_id: 'late' }] }))
+    await read
+    if (mode === 'session') await vm.refreshRecent()
+    expect(calls).toHaveLength(mode === 'clear' ? 3 : 2)
+    expect(vm.recentRequests.value).toEqual(mode === 'clear' ? [{ request_id: 'after' }] : [])
+    expect(vm.recentError.value).toBe('')
+    expect(vm.recentLoading.value).toBe(false)
+  } finally { stop() }
 })
 
 test('an A → B → A detail transition cancels old recent-request reads and ignores their late responses', async () => {
