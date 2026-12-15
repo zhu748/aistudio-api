@@ -44,7 +44,9 @@ async function visit() {
   }
   let frame: (() => void) | undefined
   const globals = {
-    window: win, document: doc, Document: Object, HTMLAnchorElement: Node, CSS: { escape: String },
+    window: win, document: doc, Document: Object, CSS: { escape: String },
+    HTMLAnchorElement: { [Symbol.hasInstance]: (el: Node) => el?.tag === 'a' },
+    HTMLButtonElement: { [Symbol.hasInstance]: (el: Node) => el?.tag === 'button' },
     getComputedStyle: () => ({ visibility: 'visible' }),
     requestAnimationFrame(fn: () => void) { frame = fn; return 0 },
     cancelAnimationFrame() { frame = undefined },
@@ -69,17 +71,22 @@ async function visit() {
   const focused: number[] = []
   let tables: Node
   const links = () => tables.find('a')
+  const buttons = () => tables.find('button')
+  const controls = () => [...links(), ...buttons()]
   function blur() { doc.activeElement = body; (tables.props.onBlurCapture as () => void)?.() }
   function wire() {
-    // Only the two data attributes are relevant to identity, never the URL or count.
+    // Identify model controls by raw row and role, never URL or count.
     const selector = (el: Node) => {
       let row = el.parent
       while (row && row.props['data-stats-row'] === undefined) row = row.parent
       const statsRow = row?.props['data-stats-row']
       const statsLink = el.props['data-stats-link']
+      if (el.tag === 'button' && 'data-stats-toggle' in el.props) {
+        return { statsLink, statsRow, query: `tr[data-stats-row="${statsRow}"] button[data-stats-toggle]` }
+      }
       return { statsLink, statsRow, query: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
     }
-    links().forEach((el, index) => {
+    controls().forEach((el, index) => {
       const { statsLink, statsRow } = selector(el)
       Object.assign(el, {
         dataset: { statsLink }, closest: () => ({ dataset: { statsRow } }),
@@ -97,8 +104,8 @@ async function visit() {
     })
     Object.assign(tables, {
       getBoundingClientRect: () => ({ top: layout.table - win.scrollY }),
-      contains: (node: Node) => links().includes(node),
-      querySelectorAll: (query: string) => links().filter(el => selector(el).query === query),
+      contains: (node: Node) => controls().includes(node),
+      querySelectorAll: (query: string) => controls().filter(el => selector(el).query === query),
     })
   }
   let patch: (() => void) | undefined
@@ -128,6 +135,13 @@ async function visit() {
       await nextTick()
       patch = undefined
       wire()
+    },
+    buttons,
+    focusToggle(index = 0) {
+      wire()
+      hit = buttons()[index]
+      doc.activeElement = hit
+      return hit
     },
     focus(index: number) {
       wire()
@@ -537,3 +551,52 @@ test.each([74, 785])('leave partially visible live link at %i alone until it mov
   expect(ui.layout.top).toBe(top === 74 ? ui.layout.header : ui.win.innerHeight - 20)
   expect(ui.focused).toEqual([])
 })
+
+test.each(['expanded', 'collapsed'])('keep the same model toggle on live reorder: %s', async state => {
+  const expanded = state === 'expanded'
+  const ui = await visit()
+  Object.assign(ui.system.modelTable, { ...empty, expanded: expanded ? 'alpha' : '' })
+  await nextTick()
+  const button = ui.focusToggle()
+  const calls = ui.links()[0]
+  const href = calls.props.href
+  ui.props.stats.models.beta.requests++
+  await ui.refresh(() => {
+    ui.blur()
+    ui.layout.top += 65
+  })
+  expect(ui.buttons()[1] === button && ui.doc.activeElement === button).toBe(true)
+  expect(button.props['aria-expanded']).toBe(expanded)
+  expect(ui.links()[2] === calls).toBe(true)
+  expect(calls.props.href).not.toBe(href)
+  expect(ui.moves).toEqual([65])
+  expect(ui.focused).toHaveLength(1)
+  await ui.refresh(() => {})
+  expect(ui.moves).toEqual([65])
+  expect(ui.focused).toHaveLength(1)
+  // A refocused toggle is not an activation of the model's request link.
+  await ui.go(2, String(calls.props.href), true)
+  await ui.go(1); await ui.paint(2)
+  expect(ui.focused).toHaveLength(1)
+})
+
+test.each(['blur', 'hidden', 'covered', 'outside', 'other focus', 'removed', 'different row', 'other role'])(
+  'leave a model toggle alone after %s', async mode => {
+    const ui = await visit()
+    const button = ui.focusToggle()
+    if (mode === 'blur') ui.blur()
+    if (mode === 'hidden') ui.doc.hidden = true
+    if (mode === 'covered') ui.layout.top = 40
+    if (mode === 'outside') ui.layout.top = 1000
+    if (mode === 'removed') ui.system.modelTable.search = 'beta'
+    if (mode === 'other role') delete button.props['data-stats-toggle']
+    await ui.refresh(() => {
+      ui.blur()
+      if (mode === 'other focus') ui.doc.activeElement = ui.links()[0]
+      if (mode === 'different row') button.parent!.parent!.props['data-stats-row'] = 'beta'
+      ui.layout.top = -300
+    })
+    expect(ui.moves).toEqual([])
+    expect(ui.focused).toEqual([])
+  },
+)

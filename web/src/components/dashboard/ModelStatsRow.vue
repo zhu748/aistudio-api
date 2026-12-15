@@ -36,6 +36,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
     <td class="p-4">
       <button
         class="inline-flex max-w-full items-center gap-2 text-left font-medium text-slate-900 hover:text-brand-700"
+        data-stats-toggle
         :aria-expanded="expanded"
         @click="emit('toggle', name)"
       >

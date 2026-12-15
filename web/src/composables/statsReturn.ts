@@ -7,6 +7,8 @@ import { createHistoryReturns, historyEntry, type HistoryEntry } from './history
 import { restoreScroll, type ScrollTarget } from './scrollReturn.ts'
 
 type Link = { row: string; link: string }
+type Control = HTMLAnchorElement | HTMLButtonElement
+type Locator = Link | { row: string; link: null }
 type Origin = Link & { top: number; keyboard: boolean; range: string }
 type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin }
 
@@ -21,23 +23,25 @@ export const statsReturnKey: InjectionKey<ReturnType<typeof createStatsReturn>> 
 // Match the raw row ID and control together. Model totals and details
 // share a URL; the account and key tables can share names or even IDs.
 // Neither the display order nor the URL bounds survive a refresh.
-function findLink(table: HTMLDivElement, { row, link }: Link) {
-  if (row.includes('\0') || link.includes('\0')) return
-  const selector = `tr[data-stats-row="${CSS.escape(row)}"] a[data-stats-link="${CSS.escape(link)}"]`
-  const matches = table.querySelectorAll<HTMLAnchorElement>(selector)
+function findControl(table: HTMLDivElement, { row, link }: Locator) {
+  if (row.includes('\0') || link?.includes('\0')) return
+  const control = link === null ? 'button[data-stats-toggle]' : `a[data-stats-link="${CSS.escape(link)}"]`
+  const matches = table.querySelectorAll<Control>(`tr[data-stats-row="${CSS.escape(row)}"] ${control}`)
   if (matches.length === 1) return matches[0]
 }
 
-function originOf(el: HTMLAnchorElement): Link | undefined {
+function originOf(el: Control): Locator | undefined {
   const row = el.closest<HTMLElement>('tr[data-stats-row]')?.dataset.statsRow
+  if (row === undefined) return
+  if (el instanceof HTMLButtonElement) return { row, link: null }
   const link = el.dataset.statsLink
-  if (row !== undefined && link) return { row, link }
+  if (link) return { row, link }
 }
 
-// Preserve the viewport position of the link, not the absolute document
+// Preserve the viewport position of the control, not the absolute document
 // offset of the row it used to occupy. Respect the actual sticky header
 // and a shorter viewport if the layout changed while away.
-function align(el: HTMLAnchorElement, top: number, live = false) {
+function align(el: Control, top: number, live = false) {
   const active = document.activeElement
   if (active !== document.body && !(live && active === el)) return false
   if (document.hidden || topModal()) return false
@@ -76,7 +80,7 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     // the URL. Check the push against the URL activated, not the new one.
     const origin = originOf(el)
     const href = el.getAttribute('href')
-    if (origin && href) intent = { ...origin, href, el, keyboard, range: range() }
+    if (origin?.link && href) intent = { ...origin, href, el, keyboard, range: range() }
   }
   const bindings = { tables, activate, clear }
   if (!slot) return bindings
@@ -86,16 +90,17 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
   let pending: { target: ScrollTarget; origin: Origin; cancel: () => void } | undefined
 
   // Vue can move a keyed row by detaching it, blurring even the exact
-  // same link. Sample the live focus just around the stats patch, not at
-  // request start: a reader can move or scroll away while the GET runs.
-  let live: (Link & { el: HTMLAnchorElement; top: number; activation: typeof intent }) | undefined
+  // same link or toggle. Sample focus at render, not at request start:
+  // a reader can move or scroll away while the GET runs. Toggles only
+  // participate here, never as navigation or history origins.
+  let live: (Locator & { el: Control; top: number; activation: typeof intent }) | undefined
   onBeforeUpdate(() => {
     live = undefined
     const el = document.activeElement
-    if (!(el instanceof HTMLAnchorElement) || !tables.value?.contains(el) ||
+    if (!(el instanceof HTMLAnchorElement || el instanceof HTMLButtonElement) || !tables.value?.contains(el) ||
       !document.hasFocus() || !visibleLink(el)) return
     const origin = originOf(el)
-    if (origin && findLink(tables.value, origin) === el) {
+    if (origin && findControl(tables.value, origin) === el) {
       live = { ...origin, el, top: el.getBoundingClientRect().top, activation: intent?.el === el ? intent : undefined }
     }
   })
@@ -103,7 +108,7 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     const saved = live
     live = undefined
     if (!saved || !source || !slot.owns() || historyEntry(source.path)?.position !== source.position ||
-      !document.hasFocus() || !tables.value || findLink(tables.value, saved) !== saved.el) return
+      !document.hasFocus() || !tables.value || findControl(tables.value, saved) !== saved.el) return
     const { el, top, activation } = saved
     if (!align(el, top, true)) return
     if (document.activeElement === document.body) el.focus({ preventScroll: true })
@@ -122,7 +127,7 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     if (!origin || origin.row !== intent.row || origin.link !== intent.link) return
     const opened = traversal ? !href : href && to && source &&
       to.position === source.position + 1 && to.path === href
-    if (opened && visibleLink(el) && findLink(tables.value, origin) === el) {
+    if (opened && visibleLink(el) && findControl(tables.value, origin) === el) {
       return { ...origin, keyboard, top: el.getBoundingClientRect().top, range: intent.range }
     }
   }
@@ -157,8 +162,8 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     if (!origin || origin.range !== range()) return
 
     const focus = () => {
-      const el = tables.value && findLink(tables.value, origin)
-      if (!el || !align(el, origin.top)) return
+      const el = tables.value && findControl(tables.value, origin)
+      if (!(el instanceof HTMLAnchorElement) || !align(el, origin.top)) return
       if (origin.keyboard) el.focus({ preventScroll: true })
       if (!origin.keyboard || document.activeElement === el) intent = { ...origin, el }
     }

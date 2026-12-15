@@ -7,11 +7,11 @@ export function keyboardActivation(event: MouseEvent, target = event.currentTarg
     !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && target === document.activeElement
 }
 
-export function visibleLink(link: HTMLAnchorElement) {
+export function visibleLink(link: HTMLAnchorElement | HTMLButtonElement) {
   return !topModal() && linkHit(link)
 }
 
-export function linkHit(link: HTMLAnchorElement) {
+export function linkHit(link: HTMLAnchorElement | HTMLButtonElement) {
   if (document.hidden) return false
   const { left, top, width, height } = link.getBoundingClientRect()
   return link.contains(document.elementFromPoint(left + width / 2, top + height / 2))
