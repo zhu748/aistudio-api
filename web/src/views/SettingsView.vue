@@ -356,10 +356,6 @@ watch([
   .settings-workspace {
     grid-template-columns: 13.25rem minmax(0, 1fr);
   }
-  .settings-nav {
-    position: sticky;
-    top: 6rem;
-  }
   .settings-tabs {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -374,6 +370,17 @@ watch([
   }
   .settings-tab[aria-selected='true'] .settings-tab-chevron {
     display: block;
+  }
+}
+/* Only pin when one focused tab fits below the header. Keep the rest
+   reachable without scrolling the form, including the 4px focus outline. */
+@media (min-width: 80rem) and (min-height: 10rem) {
+  .settings-nav {
+    position: sticky;
+    top: var(--topbar-clearance);
+    max-height: calc(100dvh - var(--topbar-clearance));
+    overflow-y: auto;
+    scroll-padding-block: 4px;
   }
 }
 </style>

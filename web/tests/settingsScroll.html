@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- Run bun run dev in web/, then open /tests/settingsScroll.html at
+     1300 × 360 and 1300 × 640. Native focus scrolling needs a browser. -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings scroll</title>
+<style>[role="tabpanel"] { min-height: 2000px }</style>
+<div id="app"></div>
+<output style="position:fixed;bottom:0;right:0"></output>
+<script type="module">
+  import { createApp, h, nextTick } from 'vue'
+  import { createPinia } from 'pinia'
+  import { systemApi } from '../src/api/system.ts'
+  import Topbar from '../src/components/layout/Topbar.vue'
+  import SettingsView from '../src/views/SettingsView.vue'
+  import '../src/assets/main.css'
+
+  // A long panel without reading any configuration.
+  systemApi.getConfig = () => new Promise(() => {})
+  createApp({
+    render: () => [
+      h(Topbar, { title: '系统配置', navigationOpen: false }),
+      h(SettingsView),
+    ],
+  }).use(createPinia()).component('RouterLink', { render: () => null }).mount('#app')
+
+  const tab = key => document.getElementById('settings-tab-' + key)
+  const nav = document.querySelector('.settings-nav')
+  const failures = []
+  scrollTo(0, 400)
+  tab('general').focus({ preventScroll: true })
+  for (const [key, target] of [
+    ['End', 'models'], ['Home', 'general'], ['ArrowUp', 'models'],
+    ['ArrowDown', 'general'], ['ArrowRight', 'transport'], ['ArrowLeft', 'general'],
+  ]) {
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }))
+    await nextTick()
+    const button = tab(target)
+    const { top, bottom } = button.getBoundingClientRect()
+    const box = nav.getBoundingClientRect()
+    const edge = document.querySelector('header').getBoundingClientRect().bottom
+    if (document.activeElement !== button || tab('general').ariaSelected !== 'true' ||
+        scrollY !== 400 || top - 4 < Math.max(edge, box.top) || bottom + 4 > Math.min(innerHeight, box.bottom)) {
+      failures.push(key + ': ' + top + '–' + bottom + ', scrollY=' + scrollY)
+    }
+  }
+  document.title = document.querySelector('output').textContent =
+    failures.length ? 'FAIL: ' + failures.join(', ') : 'PASS'
+</script>
+</html>
