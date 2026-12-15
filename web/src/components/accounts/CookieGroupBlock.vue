@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useId } from 'vue'
 import type { CookieGroup } from './useCookieGroups.ts'
-import { formatDate } from '@/utils/format.ts'
+import { formatAccountTime } from '@/utils/format.ts'
 import { ChevronRight, Cookie, FolderMinus } from 'lucide-vue-next'
 
 defineProps<{
@@ -66,7 +66,7 @@ const panelId = useId()
             </span>
           </span>
           <span class="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600 tabular-nums">
-            <span class="whitespace-nowrap">导入 {{ formatDate(group.createdAt) }}</span>
+            <span class="whitespace-nowrap">导入 {{ formatAccountTime(group.createdAt) }}</span>
             <span
               class="min-w-0 max-w-full truncate font-mono sm:max-w-56"
               :title="group.id"

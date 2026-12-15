@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
-import { formatDate } from '@/utils/format.ts'
+import { formatAccountTime } from '@/utils/format.ts'
 import { Flame, RotateCcw, Brain, Database } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -30,7 +30,7 @@ const modelRows = computed(() => {
         <span>模型今日用量 · 本地参考额度</span>
       </span>
       <span class="font-mono text-[11px] font-normal text-slate-600 tabular-nums">
-        最近活跃: {{ formatDate(account.last_used) }}
+        最近活跃: {{ formatAccountTime(account.last_used) }}
       </span>
     </div>
 
