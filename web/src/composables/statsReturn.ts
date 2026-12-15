@@ -1,4 +1,4 @@
-import { inject, onBeforeUnmount, shallowRef, watch, type InjectionKey } from 'vue'
+import { inject, onBeforeUnmount, onBeforeUpdate, onUpdated, shallowRef, watch, type InjectionKey } from 'vue'
 import { useRoute } from 'vue-router'
 import { emptyModelTable, type useSystemStore } from '@/stores/system.ts'
 import { visibleLink } from './accountLink.ts'
@@ -37,15 +37,21 @@ function originOf(el: HTMLAnchorElement): Link | undefined {
 // Preserve the viewport position of the link, not the absolute document
 // offset of the row it used to occupy. Respect the actual sticky header
 // and a shorter viewport if the layout changed while away.
-function align(el: HTMLAnchorElement, top: number) {
-  if (document.activeElement !== document.body || document.hidden || topModal()) return false
+function align(el: HTMLAnchorElement, top: number, live = false) {
+  const active = document.activeElement
+  if (active !== document.body && !(live && active === el)) return false
+  if (document.hidden || topModal()) return false
   const r = el.getBoundingClientRect()
+  // A reader may have left a sliver under the header. No change in
+  // position needs no correction; on a move, use the nearest clear edge.
+  if (live && Math.abs(r.top - top) <= 0.5) return visibleLink(el)
   const x = r.left + r.width / 2
   if (!r.width || !r.height || x < 0 || x >= window.innerWidth || getComputedStyle(el).visibility !== 'visible') return false
   const header = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
   const last = window.innerHeight - r.height
   if (last < header) return false
-  const y = top < header || top > last ? (header + last) / 2 : top
+  const y = live ? Math.max(header, Math.min(top, last))
+    : top < header || top > last ? (header + last) / 2 : top
   if (Math.abs(r.top - y) > 0.5) window.scrollBy({ top: r.top - y })
   return visibleLink(el)
 }
@@ -79,6 +85,33 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
   let source: HistoryEntry | undefined
   let pending: { target: ScrollTarget; origin: Origin; cancel: () => void } | undefined
 
+  // Vue can move a keyed row by detaching it, blurring even the exact
+  // same link. Sample the live focus just around the stats patch, not at
+  // request start: a reader can move or scroll away while the GET runs.
+  let live: (Link & { el: HTMLAnchorElement; top: number; activation: typeof intent }) | undefined
+  onBeforeUpdate(() => {
+    live = undefined
+    const el = document.activeElement
+    if (!(el instanceof HTMLAnchorElement) || !tables.value?.contains(el) ||
+      !document.hasFocus() || !visibleLink(el)) return
+    const origin = originOf(el)
+    if (origin && findLink(tables.value, origin) === el) {
+      live = { ...origin, el, top: el.getBoundingClientRect().top, activation: intent?.el === el ? intent : undefined }
+    }
+  })
+  onUpdated(() => {
+    const saved = live
+    live = undefined
+    if (!saved || !source || !slot.owns() || historyEntry(source.path)?.position !== source.position ||
+      !document.hasFocus() || !tables.value || findLink(tables.value, saved) !== saved.el) return
+    const { el, top, activation } = saved
+    if (!align(el, top, true)) return
+    if (document.activeElement === document.body) el.focus({ preventScroll: true })
+    // A transient blur must not drop an already activated URL while
+    // loading the requests chunk. Focus alone never creates an intent.
+    if (activation && document.activeElement === el) intent = activation
+  })
+
   function leaving(to: HistoryEntry | undefined, traversal: boolean) {
     if (traversal && pending?.target.focus) return pending.origin
     if (!intent || intent.range !== range()) return
@@ -95,6 +128,7 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
   }
 
   const leave = () => {
+    live = undefined
     slot.leave(source, () => {
       const to = historyEntry(route.fullPath)
       const origin = leaving(to, !!to && slot.traversing(to))

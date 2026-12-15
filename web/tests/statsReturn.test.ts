@@ -38,7 +38,7 @@ async function visit() {
   const body = {}
   let hit: Node | undefined
   const doc = {
-    body, activeElement: body, hidden: false,
+    body, activeElement: body, hidden: false, hasFocus: () => true,
     elementFromPoint: (_x: number, y: number) => y < layout.header || y >= win.innerHeight ? undefined : hit,
     querySelector: () => ({ getBoundingClientRect: () => ({ bottom: layout.header }) }),
   }
@@ -69,13 +69,18 @@ async function visit() {
   const focused: number[] = []
   let tables: Node
   const links = () => tables.find('a')
+  function blur() { doc.activeElement = body; (tables.props.onBlurCapture as () => void)?.() }
   function wire() {
     // Only the two data attributes are relevant to identity, never the URL or count.
-    const candidates = links().map((el, index) => {
+    const selector = (el: Node) => {
       let row = el.parent
       while (row && row.props['data-stats-row'] === undefined) row = row.parent
       const statsRow = row?.props['data-stats-row']
       const statsLink = el.props['data-stats-link']
+      return { statsLink, statsRow, query: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
+    }
+    links().forEach((el, index) => {
+      const { statsLink, statsRow } = selector(el)
       Object.assign(el, {
         dataset: { statsLink }, closest: () => ({ dataset: { statsRow } }),
         getAttribute: (key: string) => el.props[key],
@@ -87,19 +92,19 @@ async function visit() {
           focused.push(index)
           win.dispatchEvent(new Event('focusin'))
         },
-        blur() { doc.activeElement = body; (tables.props.onBlurCapture as () => void)?.() },
+        blur,
       })
-      return { el, selector: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
     })
     Object.assign(tables, {
       getBoundingClientRect: () => ({ top: layout.table - win.scrollY }),
       contains: (node: Node) => links().includes(node),
-      querySelectorAll: (query: string) => candidates.filter(x => x.selector === query).map(x => x.el),
+      querySelectorAll: (query: string) => links().filter(el => selector(el).query === query),
     })
   }
+  let patch: (() => void) | undefined
   function mount() {
     const parent = new Node('root')
-    const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia)
+    const app = renderer.createApp({ render: () => h(Table, { ...props, onVnodeBeforeUpdate: () => patch?.() }) }).use(pinia)
     app.provide(statsReturnKey, slot)
     app.provide(routerKey, router)
     app.provide(routeLocationKey, route as unknown as RouteLocationNormalizedLoaded)
@@ -114,7 +119,22 @@ async function visit() {
   await nextTick()
   wire()
   return {
-    win, doc, props, focused, system, links, moves, layout,
+    win, doc, props, focused, system, links, moves, layout, blur,
+    // The test renderer moves keyed nodes like Vue but has no native blur
+    // or layout. Apply those effects inside the same update, not on fetch.
+    async refresh(change: () => void) {
+      patch = change
+      props.stats = { ...props.stats, until: props.stats.until + 1 }
+      await nextTick()
+      patch = undefined
+      wire()
+    },
+    focus(index: number) {
+      wire()
+      hit = links()[index]
+      doc.activeElement = hit
+      return hit
+    },
     open(index: number, extra = {}) {
       wire()
       hit = links()[index]
@@ -438,5 +458,82 @@ test.each(['opening', 'away', 'after pointer'])('do not carry a link to another 
   await ui.paint(1)
   expect(ui.system.appliedStatsRange).toBe('today')
   expect(ui.moves).toEqual([])
+  expect(ui.focused).toEqual([])
+})
+
+test.each([0, 1, 2, 3, 5, 8])('keep the exact live link %i when the stats render blurs a moved node', async index => {
+  const ui = await visit()
+  const target = ui.focus(index)
+  const href = target.props.href
+  await ui.refresh(() => {
+    ui.blur()
+    ui.layout.top = -900
+  })
+  expect(ui.doc.activeElement === target).toBe(true)
+  expect(ui.focused).toEqual([index])
+  expect(ui.moves).toEqual([-1060])
+  expect(target.props.href).not.toBe(href)
+  await ui.refresh(() => { ui.layout.top += 65 })
+  expect(ui.doc.activeElement === target).toBe(true)
+  expect(ui.focused).toEqual([index])
+  expect(ui.moves).toEqual([-1060, 65])
+  await ui.refresh(() => {})
+  expect(ui.moves).toHaveLength(2)
+  expect(ui.focused).toHaveLength(1)
+})
+
+test.each(['lost', 'outside', 'covered', 'background', 'hidden', 'redirect', 'session', 'traversal', 'removed', 'duplicate'])(
+  'stats replacement leaves the reader alone: %s', async mode => {
+    const ui = await visit()
+    const token = getToken()
+    try {
+      ui.focus(3)
+      if (mode === 'lost') ui.doc.activeElement = ui.doc.body
+      if (mode === 'outside') ui.layout.top = -40
+      if (mode === 'covered') ui.layout.top = 59
+      if (mode === 'background') ui.doc.hasFocus = () => false
+      if (mode === 'hidden') ui.doc.hidden = true
+      if (mode === 'traversal') ui.win.history.state.position++
+      const accounts = ui.props.stats.models.alpha.accounts
+      if (mode === 'removed') accounts.shift()
+      if (mode === 'duplicate') accounts.push({ ...accounts[0] })
+      await ui.refresh(() => {
+        ui.doc.activeElement = mode === 'redirect' ? ui.links()[1] : ui.doc.body
+        ui.layout.top = -800
+        if (mode === 'session') setToken(token)
+      })
+      expect(ui.focused).toEqual([])
+      expect(ui.moves).toEqual([])
+      await ui.refresh(() => {})
+      expect(ui.focused).toEqual([])
+      expect(ui.moves).toEqual([])
+    } finally { if (mode === 'session') setToken(token) }
+  },
+)
+
+test('a blur within a refresh does not drop a pending activation or invent a new one', async () => {
+  const ui = await visit()
+  const path = ui.open(0)
+  await ui.refresh(ui.blur)
+  expect(ui.links()[0].props.href).not.toBe(path)
+  await ui.go(2, path, true)
+  await ui.go(1); await ui.paint(0)
+  expect(ui.focused).toEqual([0, 0])
+  ui.focus(1)
+  await ui.refresh(ui.blur)
+  await ui.go(2, String(ui.links()[1].props.href), true)
+  await ui.go(1); await ui.paint(1)
+  expect(ui.focused).toEqual([0, 0, 1])
+})
+
+test.each([74, 785])('leave partially visible live link at %i alone until it moves', async top => {
+  const ui = await visit()
+  ui.layout.top = top
+  ui.focus(0)
+  await ui.refresh(() => {})
+  expect(ui.moves).toEqual([])
+  await ui.refresh(() => { ui.layout.top -= 600 })
+  expect(ui.moves).toHaveLength(1)
+  expect(ui.layout.top).toBe(top === 74 ? ui.layout.header : ui.win.innerHeight - 20)
   expect(ui.focused).toEqual([])
 })
