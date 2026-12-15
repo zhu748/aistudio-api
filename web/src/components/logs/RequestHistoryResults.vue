@@ -31,17 +31,52 @@ defineExpose({
 
 // By the time the media query fires the old table can already be clipped
 // to phone width. Observe only the focused action, not every row or scroll.
-let tracked: { button: HTMLButtonElement; observer: IntersectionObserver; ratio?: number } | undefined
+let tracked: {
+  button: HTMLButtonElement
+  observer: IntersectionObserver
+  input?: AbortController
+  ratio?: number
+} | undefined
 function stopTracking() {
+  tracked?.input?.abort()
   tracked?.observer.disconnect()
   tracked = undefined
 }
+function priorRatio(button: Element | null) {
+  if (!tracked || tracked.button !== button) return
+  const entry = tracked.observer.takeRecords().at(-1)
+  if (entry) tracked.ratio = entry.intersectionRatio
+  return tracked.ratio
+}
+
+// Only arm correction once the action has actually been seen. A wheel
+// event can precede its offscreen record, so give up on input until the
+// next focus. Leave the breakpoint observer alone.
+function followWidth(button: HTMLButtonElement) {
+  let width = window.innerWidth
+  const input = new AbortController()
+  const options = { signal: input.signal, capture: true, passive: true }
+  const cancel = () => input.abort()
+  for (const event of ['wheel', 'pointerdown', 'keydown']) window.addEventListener(event, cancel, options)
+  window.addEventListener('resize', () => {
+    if (width === window.innerWidth) return
+    width = window.innerWidth
+    if (desktop.value !== wide.matches || button !== document.activeElement || !button.matches(':focus') ||
+      document.hidden || topModal() || (window.visualViewport?.scale ?? 1) !== 1 || (priorRatio(button) ?? 0) < 0.5) return
+    settlePadding(button)
+    if (!linkHit(button)) button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, { signal: input.signal })
+  return input
+}
+
 function trackFocus({ target }: FocusEvent) {
   stopTracking()
   if (!(target instanceof HTMLButtonElement) || !target.id.startsWith(rowPrefix) || !window.IntersectionObserver) return
   const inset = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
   const observer = new IntersectionObserver(entries => {
-    if (tracked?.observer === observer) tracked.ratio = entries[entries.length - 1].intersectionRatio
+    if (tracked?.observer !== observer) return
+    tracked.ratio = entries[entries.length - 1].intersectionRatio
+    if (tracked.ratio >= 0.5) tracked.input ??= followWidth(target)
   }, { rootMargin: `${-inset}px 0px 0px`, threshold: 0.5 })
   tracked = { button: target, observer }
   observer.observe(target)
@@ -51,8 +86,8 @@ onUpdated(() => {
 })
 
 // The reduced-motion rule gives even unanimated padding a tiny transition.
-// On a large resize, native focus can scroll to an intermediate column
-// width. Settle just this handoff's layout padding, outer box first.
+// On a large resize, the browser can scroll to an intermediate column
+// width. Settle just the layout padding, outer box first.
 function settlePadding(button: HTMLElement) {
   if (typeof CSSTransition === 'undefined' || !window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
   const main = button.closest('main')
@@ -65,8 +100,7 @@ function settlePadding(button: HTMLElement) {
 
 function changeLayout() {
   const button = document.activeElement
-  const ratio = tracked && tracked.button === button
-    ? tracked.observer.takeRecords().at(-1)?.intersectionRatio ?? tracked.ratio : undefined
+  const ratio = priorRatio(button)
   stopTracking()
   desktop.value = wide.matches
   if (!(button instanceof HTMLButtonElement) || !button.id.startsWith(rowPrefix) ||
@@ -221,6 +255,7 @@ function shortId(id: string) {
           <td class="p-4">
             <Button
               :id="rowPrefix + row.request_id"
+              class="scroll-m-1"
               size="xs"
               :aria-label="`查看请求 ${row.request_id}`"
               @click="emit('show', row)"
@@ -246,7 +281,7 @@ function shortId(id: string) {
       :id="rowPrefix + row.request_id"
       :key="row.request_id"
       type="button"
-      class="w-full cursor-pointer space-y-2.5 p-4 text-left hover:bg-brand-50/55"
+      class="w-full scroll-m-1 cursor-pointer space-y-2.5 p-4 text-left hover:bg-brand-50/55"
       @click="emit('show', row)"
     >
       <div class="flex justify-between items-start gap-3">

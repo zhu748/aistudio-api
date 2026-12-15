@@ -23,6 +23,7 @@ async function layout(wide: boolean, run: (ctx: ReturnType<typeof fixture>) => P
   }
   expect(ctx.remove).toHaveBeenCalledTimes(1)
   expect(ctx.observers.every(o => !o.target)).toBe(true)
+  expect(ctx.added.mock.calls.every(([, , options]) => typeof options === 'object' && options.signal?.aborted)).toBe(true)
 }
 
 function fixture(wide: boolean) {
@@ -52,6 +53,9 @@ function fixture(wide: boolean) {
       { transitionProperty: 'padding-left', finish() { finished.push('not CSS') } }],
   })
   class Action {
+    measures = 0
+    scrolls: object[] = []
+    scrollIntoView(options: object) { this.scrolls.push(options) }
     constructor(readonly id: string) {}
     focus({ preventScroll = false } = {}) {
       focus.push({ id: this.id, preventScroll })
@@ -61,7 +65,7 @@ function fixture(wide: boolean) {
       return selector === 'main' ? { ...box('inner'), parentElement: box('outer') } : null
     }
     matches(s: string) { return s === ':focus' && doc.activeElement === this }
-    getBoundingClientRect() { return { left: 10, top: 80, width: 80, height: 20 } }
+    getBoundingClientRect() { this.measures++; return { left: 10, top: 80, width: 80, height: 20 } }
     contains(node: unknown) { return node === this }
   }
   const doc = {
@@ -70,9 +74,19 @@ function fixture(wide: boolean) {
     querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 77 }) }),
     elementFromPoint: () => doc.hit ? doc.activeElement : null,
   }
+  const viewport = { scale: 1 }
+  const win = Object.assign(new EventTarget(), {
+    matchMedia: (q: string) => q.includes('prefers-reduced-motion') ? reduced : media,
+    IntersectionObserver: Observer, visualViewport: viewport, innerWidth: 900,
+  })
+  const added = spyOn(win, 'addEventListener')
+  function resize(width: number) {
+    win.innerWidth = width
+    win.dispatchEvent(new Event('resize'))
+  }
   const globals = {
     document: doc, HTMLButtonElement: Action, IntersectionObserver: Observer, CSSTransition: Transition,
-    window: { matchMedia: (q: string) => q.includes('prefers-reduced-motion') ? reduced : media, IntersectionObserver: Observer },
+    window: win,
   }
   const rows = ['A', 'B'].map(request_id => ({ request_id, result: 'success', started_at: 1 }))
   const opened: string[] = []
@@ -94,7 +108,10 @@ function fixture(wide: boolean) {
     doc.activeElement = next
     await nextTick(); await nextTick()
   }
-  return { root, app, remove, actions, focus, opened, region, doc, hold, cross, observers, globals, finished, reduced }
+  return {
+    root, app, remove, actions, focus, opened, region, doc, hold, cross, observers, globals,
+    finished, reduced, media, viewport, resize, added, win,
+  }
 }
 
 test('only the visible layout mounts row actions, retaining one focus target per request', async () => {
@@ -186,3 +203,134 @@ for (const pref of [true, false]) {
     })
   })
 }
+
+for (const wide of [true, false]) {
+  const from = wide ? 'table' : 'cards'
+  test(from + ': expose the same action only if resizing took its center offscreen', async () => {
+    await layout(wide, async ({ hold, observers, resize, doc, focus }) => {
+      const button = hold(1)
+      observers[0].report(0.5)
+      resize(900) // only the height changed
+      expect(button.measures).toBe(0)
+      resize(800)
+      expect(button.scrolls).toEqual([]) // native anchoring worked
+      doc.hit = false
+      resize(700)
+      expect(button.scrolls).toEqual([{ block: 'nearest', inline: 'nearest' }])
+      expect(doc.activeElement).toBe(button)
+      expect(focus).toEqual([])
+    })
+  })
+
+  test(from + ': respect a scroll away, including an undelivered observation', async () => {
+    await layout(wide, async ({ hold, observers, resize, doc }) => {
+      const button = hold(0)
+      doc.hit = false
+      resize(850) // unknown visibility
+      observers[0].report(1)
+      observers[0].queued.push({ intersectionRatio: 0.49 })
+      resize(800)
+      resize(700)
+      expect(button.measures).toBe(0)
+      expect(button.scrolls).toEqual([])
+      observers[0].report(1)
+      resize(750)
+      expect(button.scrolls).toHaveLength(1)
+    })
+  })
+
+  test(from + ': ignore a resize during zoom, blur, hidden state or a pending layout change', async () => {
+    await layout(wide, async ({ hold, observers, resize, doc, media, viewport }) => {
+      const button = hold(0)
+      observers[0].report(1)
+      doc.hit = false
+      viewport.scale = 1.5
+      resize(800)
+      viewport.scale = 1
+      doc.activeElement = doc.body
+      resize(700)
+      doc.activeElement = button
+      doc.hidden = true
+      resize(600)
+      doc.hidden = false
+      media.matches = !wide
+      resize(500)
+      expect(button.scrolls).toEqual([])
+      expect(button.measures).toBe(0)
+    })
+  })
+
+  test(from + ': only the current action responds, never after focusout', async () => {
+    await layout(wide, async ({ hold, observers, resize, doc, region }) => {
+      const button = hold(0)
+      observers[0].report(1)
+      const next = hold(1)
+      observers[1].report(1)
+      doc.hit = false
+      resize(700)
+      ;(region().onFocusout as () => void)()
+      resize(600)
+      expect(button.scrolls).toEqual([])
+      expect(next.scrolls).toHaveLength(1)
+    })
+  })
+}
+
+for (const event of ['wheel', 'pointerdown', 'keydown']) {
+  test(event + ': yield immediately, without waiting for visibility to change', async () => {
+    await layout(true, async ({ hold, observers, resize, doc, win }) => {
+      const button = hold(0)
+      observers[0].report(1)
+      win.dispatchEvent(new Event(event))
+      doc.hit = false
+      resize(800)
+      expect(button.measures).toBe(0)
+      expect(button.scrolls).toEqual([])
+      const next = hold(1)
+      observers[1].report(1)
+      resize(700)
+      expect(next.scrolls).toHaveLength(1)
+    })
+  })
+}
+
+test('yielding same-layout correction does not discard visibility at the breakpoint', async () => {
+  await layout(false, async ({ hold, observers, cross, win, focus }) => {
+    const { id } = hold(1)
+    observers[0].report(1)
+    win.dispatchEvent(new Event('wheel'))
+    observers[0].report(0)
+    await cross()
+    expect(focus).toEqual([{ id, preventScroll: true }])
+  })
+})
+
+test('finish only the reduced-motion padding on a visible width change', async () => {
+  await layout(false, async ({ hold, observers, resize, reduced, finished }) => {
+    reduced.matches = true
+    hold(1)
+    observers[0].report(0)
+    resize(800)
+    expect(finished).toEqual([])
+    observers[0].report(1)
+    resize(700)
+    expect(finished).toEqual(['outer padding-left', 'inner padding-left'])
+  })
+})
+
+test('passing focus and a non-visible action do not arm window listeners', async () => {
+  await layout(false, async ({ hold, observers, added, win }) => {
+    hold(0)
+    hold(1)
+    observers[0].report(1) // detached
+    observers[1].report(0)
+    expect(added.mock.calls).toHaveLength(0)
+    observers[1].report(1)
+    const count = added.mock.calls.length
+    expect(count).toBeGreaterThan(0)
+    win.dispatchEvent(new Event('wheel'))
+    observers[1].report(0)
+    observers[1].report(1)
+    expect(added.mock.calls).toHaveLength(count)
+  })
+})
