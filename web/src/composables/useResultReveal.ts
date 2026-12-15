@@ -1,7 +1,7 @@
 import { onScopeDispose, watch, type WatchSource } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
 
-type Origin = { pane?: HTMLElement; controls?: HTMLElement; top?: number | (() => number) }
+type Origin = { pane?: HTMLElement; horizontal?: HTMLElement; controls?: HTMLElement; top?: number | (() => number) }
 
 // Keep the read, but give up its one-shot focus/scroll if the reader takes over.
 export function useResultReveal(displayed: WatchSource) {
@@ -17,24 +17,26 @@ export function useResultReveal(displayed: WatchSource) {
   watch(displayed, () => pending?.checkScroll(), { flush: 'sync' })
 
   // On Back the router may not have applied the saved outer scroll yet.
-  return function reserve({ pane, controls, top = window.scrollY }: Origin) {
+  return function reserve({ pane, horizontal, controls, top = window.scrollY }: Origin) {
     cancel()
     const session = getTokenGeneration()
     const input = new AbortController()
     const inner = pane?.scrollTop
+    const left = horizontal?.scrollLeft
     const anchor = controls?.getBoundingClientRect().top
     function checkScroll() {
       // The active requests above the list can disappear mid-turn. Browser
       // anchoring changes scrollY but leaves the pager in exactly the same spot.
       const expected = typeof top === 'function' ? top() : top
       const moved = window.scrollY !== expected && (!controls || controls.getBoundingClientRect().top !== anchor)
-      if (moved || pane?.scrollTop !== inner) cancel()
+      if (moved || pane?.scrollTop !== inner || horizontal?.scrollLeft !== left) cancel()
     }
     pending = { input, checkScroll }
     const { signal } = input
     for (const event of ['wheel', 'pointerdown', 'touchmove', 'keydown', 'click', 'input', 'focusin']) {
       window.addEventListener(event, cancel, { capture: true, passive: true, signal })
     }
+    horizontal?.addEventListener('scroll', cancel, { signal })
     window.addEventListener('scroll', checkScroll, { signal })
     window.addEventListener('blur', cancel, { signal })
     return function claim() {

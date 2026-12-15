@@ -2279,6 +2279,67 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 's
     expect(ui.focus).not.toHaveBeenCalled()
   }))
 
+test.each(['right', 'left', 'zoom', 'partial', 'visible', 'clipped', 'covered', 'below', 'other', 'replaced', 'unfocused',
+  'blur', 'wheel', 'touchmove', 'focusin', 'scroll', 'offset', 'new visit', 'new filter', 'dialog', 'failure'])(
+  'a wider refresh keeps only the same visible action in view: %s', kind => withReturn(async visit => {
+    const ui = await visit.enter()
+    const { state } = ui
+    const { browser } = visit
+    Object.assign(browser, { innerHeight: 800, scrollY: kind === 'new visit' ? 0 : 3000 })
+    let rendered = false
+    const release = watch(state.displayed, () => {
+      rendered = true
+      if (kind === 'replaced') Object.assign(document, { activeElement: { ...button } })
+    }, { flush: 'post' })
+
+    const table = Object.assign(historyTable(), {
+      offsetWidth: kind === 'zoom' ? 800 : 1000,
+      getBoundingClientRect: () => ({ top: -2400, left: 100, right: 1100, width: 1000 }),
+      contains: (element: unknown) => element === button,
+    })
+    const button = {
+      id: 'history-row_41', tagName: 'BUTTON',
+      matches: (selector: string) => selector === ':focus' && kind !== 'unfocused',
+      contains: (element: unknown) => element === button,
+      getBoundingClientRect: mock(() => {
+        const top = kind === 'below' ? 850 : 340
+        const left = rendered
+          ? kind === 'left' ? 0 : kind === 'partial' ? 1060 : kind === 'visible' ? 960 : 1120
+          : kind === 'clipped' ? 1040 : 1000
+        return { top, bottom: top + 28, height: 28, left, right: left + 80, width: 80 }
+      }),
+    }
+    Object.assign(document, {
+      activeElement: kind === 'other' ? { id: 'search' } : button,
+      elementFromPoint: (_x: number, y: number) => y < 800 && kind !== 'covered' ? button : null,
+    })
+    state.historyResults.value = { table, rowPrefix: 'history-' }
+    state.historySection.value = { getBoundingClientRect: table.getBoundingClientRect }
+    document.dispatchEvent(new Event('visibilitychange'))
+    if (kind === 'scroll') {
+      table.scrollLeft = 16
+      table.dispatchEvent(new Event('scroll'))
+      table.scrollLeft = 0
+    }
+    if (kind === 'offset') table.scrollLeft = 14
+    if (['wheel', 'touchmove', 'blur', 'focusin'].includes(kind)) browser.dispatchEvent(new Event(kind))
+    if (kind === 'dialog') await ui.navigate({ request_id: 'row_41' })
+    if (kind === 'new visit') {
+      visit.history.state.position++
+      await ui.navigate({}, true)
+    }
+    if (kind === 'new filter') await ui.navigate({ model: 'beta' })
+    if (kind === 'failure') ui.history[1].reply({ detail: 'failed' }, 503)
+    else ui.history.at(-1)!.reply(page(1, 64, [{ ...saved, model: 'wider' }]))
+    await flush()
+    release()
+    const expected: Record<string, number> = { right: 104, left: -104, zoom: 84, partial: 44, offset: 14 }
+    expect(table.scrollLeft).toBe(expected[kind] ?? 0)
+    expect(browser.scrollY).toBe(kind === 'new visit' ? 0 : 3000)
+    expect(visit.stops).toEqual([])
+    expect(button.getBoundingClientRect.mock.calls.length).toBeLessThanOrEqual(kind === 'other' ? 0 : 2)
+  }))
+
 test.each(['replaced', 'empty', 'retained', 'moved focus', 'dialog', 'hidden', 'page', 'filter', 'failure', 'short page'])(
   'refresh of a focused history row: %s', kind => withReturn(async () => {
     const root = new Node('root')

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, useId, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Activity, ChevronRight, Download, Ellipsis, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -281,6 +281,7 @@ async function readHistory(feedback?: AbortSignal) {
   const signal = historyReads.begin()
   if (!signal) return false
   historyReadVersion++
+  const keepRow = reserveFocusedRow()
   const session = getTokenGeneration()
   const generation = systemStore.historyGeneration
   const isLatest = () => historyReads.owns(signal) && getTokenGeneration() === session && systemStore.historyGeneration === generation
@@ -320,6 +321,7 @@ async function readHistory(feedback?: AbortSignal) {
       historyReads.finish(signal)
       loading.value = false
     }
+    keepRow?.()
   }
 }
 
@@ -515,6 +517,44 @@ const enterRequest = useRequestReturn(() => ({
   table: () => historyResults.value?.table,
 })
 const viewSession = getTokenGeneration()
+
+// A wider model or status can push the surviving action outside the
+// horizontal scroller. Don't expose an action the reader had scrolled away.
+function reserveFocusedRow() {
+  const results = historyResults.value
+  const table = results?.table
+  if (!table || pendingTurn || !showingPage() || selectedId.value || topModal() || document.hidden) return
+  const button = document.activeElement
+  if (button?.tagName !== 'BUTTON' || !button.id.startsWith(results.rowPrefix) || !table.contains(button)) return
+
+  const read = historyReadVersion
+  const query = route.query
+  const prior = displayed.value
+  const claim = reserveReveal({ horizontal: table, controls: table })
+  const current = () => read === historyReadVersion && query === route.query && showingPage()
+    && !document.hidden && !topModal() && viewSession === getTokenGeneration()
+    && table === historyResults.value?.table && button === document.activeElement && button.matches(':focus')
+
+  return () => {
+    if (!claim() || prior === displayed.value || !current()) return
+    // A normal accepted read patches the DOM once, after its finally block.
+    const old = button.getBoundingClientRect()
+    const frame = table.getBoundingClientRect()
+    if (old.left < frame.left || old.right > frame.right ||
+      !button.contains(document.elementFromPoint(old.left + old.width / 2, old.top + old.height / 2))) return
+
+    void nextTick(() => {
+      if (!current()) return
+      const action = button.getBoundingClientRect()
+      const box = table.getBoundingClientRect()
+      if (action.bottom <= 0 || action.top >= window.innerHeight || !box.width) return
+      // Move only this box, not the page. Account for CSS zoom, either
+      // writing direction and the 2px focus outline with its 2px offset.
+      const shift = Math.min(0, action.left - box.left) || Math.max(0, action.right - box.right)
+      if (shift) table.scrollLeft += shift * table.offsetWidth / box.width + Math.sign(shift) * 4
+    })
+  }
+}
 
 // Move focus before removal, while the exact button still owns it. Only
 // the focused section opts out of anchoring; surviving rows keep native
