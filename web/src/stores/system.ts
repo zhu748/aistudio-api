@@ -1,11 +1,12 @@
 import { defineStore } from 'pinia'
-import { ref, reactive, shallowRef, computed, watch, type Ref } from 'vue'
+import { ref, reactive, shallowRef, computed, type Ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
 import { operationsApi } from '@/api/operations.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useToastStore } from './toast.ts'
+import { watchStore } from './watchStore.ts'
 import { errorMessage } from '@/utils/errors.ts'
 import { historyTimeBound, invalidLocalTime } from '@/utils/requestTimeBounds.ts'
 import { useLatest } from '@/composables/useLatest.ts'
@@ -28,7 +29,7 @@ export const useSystemStore = defineStore('system', () => {
   const customSince = ref('')
   const customUntil = ref('')
   const statsRangeError = ref<string | null>(null)
-  watch([customSince, customUntil], () => { statsRangeError.value = null }, { flush: 'sync' })
+  watchStore([customSince, customUntil], () => { statsRangeError.value = null })
   // 轮询只读已提交的范围；预设保留为预设，以便跨过本地午夜时重新计算。
   const appliedStatsRange = ref<AppliedStatsRange>('24h')
   const rotationError = ref<string | null>(null)

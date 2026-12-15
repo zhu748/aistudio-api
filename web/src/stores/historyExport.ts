@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
 import { operationsApi } from '@/api/operations.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -7,6 +7,7 @@ import { errorMessage } from '@/utils/errors.ts'
 import { downloadBlob } from '@/utils/requests.ts'
 import { useAuthStore } from './auth.ts'
 import { useToastStore } from './toast.ts'
+import { watchStore } from './watchStore.ts'
 
 // Navigation doesn't cancel a requested file. Keep one independent slot per
 // action, never a queue of downloads or a cache of the last response.
@@ -15,10 +16,10 @@ function useDownloadSlot() {
   const toast = useToastStore()
   const reads = useReadOwner()
   const active = ref('')
-  watch([() => auth.token, () => auth.canAccess], () => {
+  watchStore([() => auth.token, () => auth.canAccess], () => {
     reads.cancel()
     active.value = ''
-  }, { flush: 'sync' })
+  })
 
   async function run<T>(
     id: string, read: (signal: AbortSignal) => Promise<T>, save: (response: T) => void, failure: string,
