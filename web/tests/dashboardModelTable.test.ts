@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createMemoryHistory, createRouter, stringifyQuery, type LocationQueryRaw, type RouterOptions } from 'vue-router'
 import { createPinia } from 'pinia'
 import { h, nextTick, reactive } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
@@ -13,11 +13,11 @@ function leave() { unmount?.(); unmount = undefined }
 afterEach(() => { leave(); mock.restore() })
 
 const item = (requests: number, success: number) => ({ requests, success, total_tokens: requests, prompt_tokens: requests, completion_tokens: 0 })
-function mount(pinia = createPinia()) {
+function mount(pinia = createPinia(), options: Partial<RouterOptions> = {}) {
   leave()
   const props = reactive({ stats: { alpha: item(3, 1), beta: item(6, 6), other: item(8, 8) }, since: 3, until: 5 })
   const root = new Node('root')
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
+  const router = createRouter({ history: createMemoryHistory(), ...options, routes: [{ path: '/requests', component: {} }] })
   const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia).use(router)
   const updates: string[] = []
   app.mixin({ updated() {
@@ -121,6 +121,47 @@ test.each(['模型 /+?&=%#', '未识别模型'])('model links preserve router na
     expect(router.currentRoute.value.fullPath).toBe(String(link.props.href))
     expect(router.currentRoute.value.path).toBe('/requests')
     expect(router.currentRoute.value.query).toEqual(link === failed ? { ...query, result: 'failed' } : query)
+  }
+})
+
+test('rolling bounds update the native links without matching the same route for every row', async () => {
+  const { root, router, props } = mount()
+  const links = root.find('a')
+  const before = links.map(link => link.props.href)
+  const resolve = spyOn(router, 'resolve')
+  props.since = 1740053427.125
+  props.until = 1740057027.875
+  await nextTick()
+  expect(resolve).not.toHaveBeenCalled()
+  expect(links).toHaveLength(6)
+  expect(links.every((link, i) => link.props.href !== before[i])).toBe(true)
+})
+
+test.each(['/console/', '/ui/#/admin', '/custom'])('stats links match router resolution under %s', async base => {
+  const { root, props, router } = mount(createPinia(), {
+    history: createMemoryHistory(base),
+    ...(base === '/custom' ? {
+      stringifyQuery: (query: LocationQueryRaw) => stringifyQuery(Object.fromEntries(Object.entries(query).reverse())),
+    } : {}),
+  })
+  const models = ['未识别模型', '模型 + /?&=%#^|{}[`]"\t', 'x&result=failed', '🌐 e\u0301', 'a%2Fb', '__unknown__']
+  Object.assign(props.stats, Object.fromEntries(models.map(model => [model, item(12, 9)])))
+  for (const [since, until] of [[0, 1.25], [undefined, 92.875], [1e-8, undefined], [undefined, undefined]]) {
+    Object.assign(props, { since, until })
+    await nextTick()
+    const rows = root.find('tr').slice(1)
+    expect(rows.length).toBe(models.length + 3)
+    for (const row of rows) {
+      const name = row.props['data-stats-row']
+      const query = {
+        model: name === '未识别模型' ? '__unknown__' : String(name),
+        ...(since == null ? {} : { since: String(since) }),
+        ...(until == null ? {} : { until: String(until) }),
+      }
+      const [all, failed] = row.find('a')
+      expect(all.props.href).toBe(router.resolve({ path: '/requests', query }).href)
+      expect(failed.props.href).toBe(router.resolve({ path: '/requests', query: { ...query, result: 'failed' } }).href)
+    }
   }
 })
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useLink } from 'vue-router'
+import { stringifyQuery, useLink, useRouter } from 'vue-router'
 import { ArrowUpRight } from 'lucide-vue-next'
 import type { ModelStatItem } from '@/types/stats.ts'
 import { formatCount, formatMsAsSeconds, formatPercent } from './metricFormat.ts'
@@ -21,6 +21,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ toggle: [name: string] }>()
 
+const failureFilter = { result: 'failed' }
 function requestLink(failed = false) {
   const model = props.name
   return {
@@ -29,15 +30,22 @@ function requestLink(failed = false) {
       model: model === '未识别模型' ? '__unknown__' : model,
       ...(props.since != null ? { since: String(props.since) } : {}),
       ...(props.until != null ? { until: String(props.until) } : {}),
-      ...(failed ? { result: 'failed' } : {}),
+      ...(failed ? failureFilter : {}),
     },
   }
 }
 
-// These links always leave the dashboard. Keep the router's URL encoding and
-// click handling without mounting two RouterLink components per row.
-const { href, navigate } = useLink({ to: computed(() => requestLink()) })
-const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() => requestLink(true)) })
+// Both targets use the same absolute path, no hash, and a model query.
+// Encode the common part once without matching /requests twice per row
+// on each poll. Keep useLink for clicks and for custom query serializers.
+const { history, stringifyQuery: custom } = useRouter().options
+const to = computed(() => requestLink())
+const { href: all, navigate } = useLink({ to })
+const { href: failed, navigate: showFailures } = useLink({ to: computed(() => requestLink(true)) })
+const failureSuffix = '&' + stringifyQuery(failureFilter)
+const fullPath = computed(() => to.value.path + '?' + stringifyQuery(to.value.query))
+const href = custom ? all : computed(() => history.createHref(fullPath.value))
+const failedHref = custom ? failed : computed(() => history.createHref(fullPath.value + failureSuffix))
 </script>
 
 <template>
