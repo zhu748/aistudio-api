@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onScopeDispose, ref, useId } from 'vue'
+import { nextTick, onScopeDispose, onUpdated, ref, useId } from 'vue'
 import { ChevronRight, ListChecks } from 'lucide-vue-next'
 import type { RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
+import { linkHit } from '@/composables/accountLink.ts'
+import { topModal } from '@/composables/modalScroll.ts'
 import Button from '@/components/ui/Button.vue'
 import { duration, focusRequestButton, protocolLabels, requestResultClass, requestResultLabel } from '@/utils/requests.ts'
 
@@ -26,13 +28,66 @@ defineExpose({
     return focusRequestButton(rowPrefix + id)
   },
 })
+
+// By the time the media query fires the old table can already be clipped
+// to phone width. Observe only the focused action, not every row or scroll.
+let tracked: { button: HTMLButtonElement; observer: IntersectionObserver; ratio?: number } | undefined
+function stopTracking() {
+  tracked?.observer.disconnect()
+  tracked = undefined
+}
+function trackFocus({ target }: FocusEvent) {
+  stopTracking()
+  if (!(target instanceof HTMLButtonElement) || !target.id.startsWith(rowPrefix) || !window.IntersectionObserver) return
+  const inset = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
+  const observer = new IntersectionObserver(entries => {
+    if (tracked?.observer === observer) tracked.ratio = entries[entries.length - 1].intersectionRatio
+  }, { rootMargin: `${-inset}px 0px 0px`, threshold: 0.5 })
+  tracked = { button: target, observer }
+  observer.observe(target)
+}
+onUpdated(() => {
+  if (tracked && tracked.button !== document.activeElement) stopTracking()
+})
+
+// The reduced-motion rule gives even unanimated padding a tiny transition.
+// On a large resize, native focus can scroll to an intermediate column
+// width. Settle just this handoff's layout padding, outer box first.
+function settlePadding(button: HTMLElement) {
+  if (typeof CSSTransition === 'undefined' || !window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const main = button.closest('main')
+  for (const box of [main?.parentElement, main]) {
+    for (const animation of box?.getAnimations() ?? []) {
+      if (animation instanceof CSSTransition && animation.transitionProperty.startsWith('padding-')) animation.finish()
+    }
+  }
+}
+
 function changeLayout() {
-  const id = document.activeElement?.id
+  const button = document.activeElement
+  const ratio = tracked && tracked.button === button
+    ? tracked.observer.takeRecords().at(-1)?.intersectionRatio ?? tracked.ratio : undefined
+  stopTracking()
   desktop.value = wide.matches
-  if (id?.startsWith(rowPrefix)) void nextTick(() => document.getElementById(id)?.focus())
+  if (!(button instanceof HTMLButtonElement) || !button.id.startsWith(rowPrefix) ||
+    !button.matches(':focus') || document.hidden || topModal()) return
+
+  // Keep the same Tab sequence even when the reader has scrolled away.
+  const id = button.id
+  const preventScroll = ratio === undefined ? !linkHit(button) : ratio < 0.5
+  void nextTick(() => {
+    if (document.activeElement !== document.body || document.hidden || topModal()) return
+    const next = document.getElementById(id)
+    if (!next) return
+    if (!preventScroll) settlePadding(next)
+    next.focus({ preventScroll })
+  })
 }
 wide.addEventListener('change', changeLayout)
-onScopeDispose(() => wide.removeEventListener('change', changeLayout))
+onScopeDispose(() => {
+  wide.removeEventListener('change', changeLayout)
+  stopTracking()
+})
 
 function shortId(id: string) {
   return id.length > 16 ? `${id.slice(0, 16)}…` : id
@@ -63,6 +118,8 @@ function shortId(id: string) {
     tabindex="0"
     role="region"
     aria-label="历史请求列表"
+    @focusin="trackFocus"
+    @focusout="stopTracking"
   >
     <table class="w-full text-sm text-left whitespace-nowrap">
       <thead class="border-y border-slate-100 bg-slate-50/90 text-xs text-slate-600">
@@ -181,6 +238,8 @@ function shortId(id: string) {
   <div
     v-else-if="rows.length"
     class="divide-y divide-slate-100 border-t border-slate-100"
+    @focusin="trackFocus"
+    @focusout="stopTracking"
   >
     <button
       v-for="row in rows"
