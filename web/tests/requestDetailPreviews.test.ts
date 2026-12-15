@@ -37,6 +37,7 @@ const { default: Detail } = await import('../src/components/RequestDetail.vue')
 
 class Node {
   constructor(readonly tag: string, public text = '') {}
+  moved = false
   parent: Node | null = null
   children: Node[] = []
   props: Record<string, unknown> = {}
@@ -52,6 +53,7 @@ const renderer = createRenderer<Node, Node>({
   createText: text => new Node('#text', text),
   createComment: () => new Node('#comment'),
   insert(node, parent, anchor) {
+    if (node.parent) node.moved = true
     detach(node)
     node.parent = parent
     const index = anchor ? parent.children.indexOf(anchor) : -1
@@ -367,20 +369,21 @@ test('previews from the same refresh can finish before the record: replace a mis
   expect(ui.calls).toHaveLength(6)
 })
 
-test('a superseded final record and transient failure do not restart previews; only the accepted completion does', async () => {
+test('a duplicate refresh cannot supersede a running read; only the successful retry restarts previews', async () => {
   const ui = fixture(running, true)
   ui.history[0].reply(ui.response())
   ui.calls[1].reply('执行中读取错误', 500)
   await flush()
   await ui.click('刷新')
   await ui.click('刷新')
-  ui.history[1].reply(ui.response(finished))
-  ui.history[2].reply(Response.json({ detail: '稍后重试' }, { status: 503 }))
+  expect(ui.history).toHaveLength(2)
+  expect(ui.history[1].signal?.aborted).toBe(false)
+  ui.history[1].reply(Response.json({ detail: '稍后重试' }, { status: 503 }))
   await flush()
   expect(ui.calls).toHaveLength(2)
   expect(ui.root.label).toContain('执行中读取错误')
   await ui.click('刷新')
-  ui.history[3].reply(ui.response(finished))
+  ui.history[2].reply(ui.response(finished))
   await flush()
   expect(ui.root.label).not.toContain('执行中读取错误')
   expect(ui.calls).toHaveLength(4)
@@ -429,6 +432,71 @@ test.each(['404', 'session', 'close', 'switch', 'clear'])('obsolete completion (
   expect(ui.root.label).not.toContain('上一代')
 })
 
+function expectRefreshState(ui: ReturnType<typeof fixture>, button: Node, busy: boolean, label = '刷新') {
+  expect(ui.button(label) === button).toBe(true)
+  // Re-inserting even an ancestor of the same button blurs it in Chromium.
+  for (let node: Node | null = button; node; node = node.parent) expect(node.moved).toBe(false)
+  // Button's native disabled and loading props both remove the tab stop.
+  expect(button.props.disabled || button.props.loading).toBeFalsy()
+  expect(button.props['aria-disabled']).toBe(busy)
+  expect(button.props['aria-busy']).toBe(busy)
+}
+
+test.each([404, 503])('retry keeps its tab stop through a %i and a successful read', async status => {
+  const ui = fixture(finished, true)
+  if (status === 404) {
+    ui.history[0].reply(ui.response())
+    await flush()
+    await ui.click('刷新')
+  }
+  const refresh = ui.button('刷新')
+  ui.history.at(-1)!.reply(Response.json({ detail: '不可用' }, { status }))
+  await flush()
+  const retry = ui.button('重试')!
+  if (status === 404) expect(retry === refresh).toBe(true)
+  expectRefreshState(ui, retry, false, '重试')
+  expect(ui.button('导出记录')).toBeUndefined()
+  const count = ui.history.length
+  await ui.click('重试')
+  expectRefreshState(ui, retry, true, '重试')
+  await ui.click('重试')
+  expect(ui.history).toHaveLength(count + 1)
+  expect(ui.calls).toHaveLength(4)
+  ui.history[count].reply(ui.response())
+  await flush()
+  expectRefreshState(ui, retry, false)
+  expect(ui.button('导出记录')).toBeDefined()
+})
+
+test.each(['overview', 'logs', 'payload'])('refresh stays focusable and guards both reads until detail settles: %s', async tab => {
+  const logs = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 1, page_size: 100, items: [], total: 0 })
+  const ui = fixture(finished, true, createPinia(), 'req_A', tab)
+  ui.history[0].reply(ui.response())
+  ui.calls.forEach(call => call.reply())
+  await flush()
+  const button = ui.button('刷新')!
+  expectRefreshState(ui, button, false)
+  // The second activation can precede the DOM update.
+  await Promise.all([ui.click('刷新'), ui.click('刷新')])
+  expectRefreshState(ui, button, true)
+  ui.calls.slice(2).forEach(call => call.reply())
+  await flush()
+  await ui.click('刷新')
+  expect(ui.history).toHaveLength(2)
+  expect(logs).toHaveBeenCalledTimes(tab === 'logs' ? 2 : 0)
+  expect(ui.calls).toHaveLength(tab === 'payload' ? 4 : 0)
+  ui.history[1].reply(Response.json({ detail: '暂时不可用' }, { status: 503 }))
+  await flush()
+  expectRefreshState(ui, button, false)
+  expect(ui.root.label).toContain('暂时不可用')
+  await ui.click('刷新')
+  expect(ui.history).toHaveLength(3)
+  ui.history[2].reply(ui.response())
+  await flush()
+  expectRefreshState(ui, button, false)
+  expect(ui.root.label).not.toContain('暂时不可用')
+})
+
 for (const outcome of ['delivered', 'expired'] as const) {
   test(`receipt-only polling updates a finished record after ${outcome} and then stops reading`, async () => {
     const saved = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -443,8 +511,11 @@ for (const outcome of ['delivered', 'expired'] as const) {
     }
     const record = { result: 'success', status_code: 0, delivery_state: 'awaiting_delivery' }
     try {
-      const ui = fixture(record)
+      const ui = fixture(record, true)
+      ui.history[0].reply(ui.response())
       await tick(0)
+      const button = ui.button('刷新')!
+      expectRefreshState(ui, button, false)
       expect(ui.recordReads()).toBe(1)
       expect(ui.root.label).toContain('等待交付')
       expect(ui.calls).toHaveLength(2)
@@ -455,7 +526,13 @@ for (const outcome of ['delivered', 'expired'] as const) {
         delivery_state: outcome,
       })
       await tick(5000)
+      expectRefreshState(ui, button, true)
+      await ui.click('刷新')
       expect(ui.recordReads()).toBe(2)
+      expect(ui.history[1].signal?.aborted).toBe(false)
+      ui.history[1].reply(ui.response())
+      await tick(0)
+      expectRefreshState(ui, button, false)
       expect(ui.root.label).toContain(outcome === 'delivered' ? '已交付' : '交付已过期')
       expect(ui.root.label).not.toContain('等待交付')
       await tick(15000)

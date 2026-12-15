@@ -208,6 +208,8 @@ function loadCurrentTab() {
 }
 
 async function refresh() {
+  // Keep the tab stop during polling. aria-disabled alone doesn't block activation.
+  if (loading.value) return
   // A retry must not join previews bound to a failed detail read.
   if (!record.value) {
     cancelPreviews()
@@ -266,41 +268,31 @@ function value(number: unknown) {
     max-width="4xl"
     @update:model-value="emit('close')"
   >
+    <!-- Keep this sibling in place: moving the action row on a 404 drops focus. -->
     <p
-      v-if="error"
+      :hidden="!error"
       role="alert"
       class="rounded-lg bg-rose-50 text-rose-700 p-3 text-sm"
     >
       {{ error }}
     </p>
-    <Button
-      v-if="error && !record"
-      size="xs"
-      :loading="loading"
-      @click="refresh"
-    >
-      <RefreshCw class="w-3.5 h-3.5" />重试
-    </Button>
-    <p
-      v-if="!record && loading"
-      class="py-12 text-center text-slate-500 text-sm"
-    >
-      正在加载调用详情…
-    </p>
+    <!-- Keep the same button when a missing record turns refresh into retry and back. -->
     <div
-      v-if="record"
-      class="space-y-5"
+      v-if="record || error"
+      class="flex flex-wrap items-center justify-between gap-3"
+      :class="record ? 'mb-5 rounded-xl border border-slate-200 bg-slate-50/65 p-3' : 'mt-2'"
     >
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/65 p-3">
-        <span
-          class="status-pill"
-          :class="requestResultClass(record)"
-        >{{ requestResultLabel(record, true)
-        }}<span
-          v-if="record.result === 'running'"
-          class="ml-2"
-        >{{ stageLabels[record.stage || ''] || record.stage }}</span></span>
-        <div class="flex flex-wrap gap-2">
+      <span
+        v-if="record"
+        class="status-pill"
+        :class="requestResultClass(record)"
+      >{{ requestResultLabel(record, true)
+      }}<span
+        v-if="record.result === 'running'"
+        class="ml-2"
+      >{{ stageLabels[record.stage || ''] || record.stage }}</span></span>
+      <div class="flex flex-wrap gap-2">
+        <template v-if="record">
           <Button
             size="xs"
             @click="copy(requestId, 'id')"
@@ -316,15 +308,32 @@ function value(number: unknown) {
             @click="downloadJson(record, `${requestId}.json`)"
           >
             <Download class="w-3.5 h-3.5" />导出记录
-          </Button><Button
-            size="xs"
-            :loading="loading"
-            @click="refresh"
-          >
-            <RefreshCw class="w-3.5 h-3.5" />刷新
           </Button>
-        </div>
+        </template>
+        <Button
+          size="xs"
+          :aria-disabled="loading"
+          :aria-busy="loading"
+          class="aria-disabled:cursor-wait aria-disabled:opacity-50"
+          @click="refresh"
+        >
+          <RefreshCw
+            class="w-3.5 h-3.5"
+            :class="{ 'animate-spin': loading }"
+          />{{ record ? '刷新' : '重试' }}
+        </Button>
       </div>
+    </div>
+    <p
+      v-if="!record && loading"
+      class="py-12 text-center text-slate-500 text-sm"
+    >
+      正在加载调用详情…
+    </p>
+    <div
+      v-if="record"
+      class="space-y-5"
+    >
       <div
         v-if="record.error"
         class="rounded-lg bg-rose-50 border border-rose-100 p-3 text-sm text-rose-700 break-words"
