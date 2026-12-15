@@ -7,7 +7,7 @@ interface Props {
   modelValue: boolean
   title?: string
   subtitle?: string
-  fallbackFocus?: HTMLElement | null
+  fallbackFocus?: HTMLElement | (() => void) | null
   focusOwner?: number
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '4xl'
 }
@@ -83,8 +83,10 @@ function releaseModal() {
     if (previousFocus?.isConnected) previousFocus.focus()
     else if (previousFocus?.id) document.getElementById(previousFocus.id)?.focus()
     // The opener may have been filtered out. The leaving panel can still hold focus.
-    if (props.fallbackFocus && (document.activeElement === document.body || panel.value?.contains(document.activeElement))) {
-      props.fallbackFocus.focus()
+    const fallback = props.fallbackFocus
+    if (fallback && (document.activeElement === document.body || panel.value?.contains(document.activeElement))) {
+      if (typeof fallback === 'function') fallback()
+      else fallback.focus()
     }
   }
   previousFocus = null

@@ -26,8 +26,11 @@ plugin({ name: 'request-history-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, (_args) =>
     _args.importer.startsWith('requests-fixture:') && !/\/(Button|RequestHistoryResults)\.vue$/.test(_args.path)
       ? { path: _args.path, namespace: 'requests-fixture-child' } : undefined)
-  build.onLoad({ filter: /.*/, namespace: 'requests-fixture-child' }, () => ({
-    contents: 'export default { render() { return null } }', loader: 'js',
+  build.onLoad({ filter: /.*/, namespace: 'requests-fixture-child' }, ({ path }) => ({
+    contents: path.endsWith('/RequestDetail.vue')
+      ? 'import { h } from "vue"; export default { render() { return h("request-detail") } }'
+      : 'export default { render() { return null } }',
+    loader: 'js',
   }))
 } })
 const { default: View } = await import('requests-fixture:View')
@@ -1738,6 +1741,47 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 's
     ui.history.at(-1)?.reply({ ...result, page: reason === 'other page' ? 2 : 1 })
     await flush()
     expect(ui.focus).not.toHaveBeenCalled()
+  }))
+
+test.each(['history', 'empty', 'active', 'last active'])('poll removes the %s opener: offer the dialog a non-action section', kind =>
+  withReturn(async visit => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), visit.slot, root)
+    const live = kind.includes('active')
+    const other = { ...current, request_id: 'other' }
+    const finished = { ...current, result: 'success' }
+    ui.active[0].reply({ items: live ? [current, other] : [other], total: live ? 2 : 1 })
+    ui.history[0].reply({ ...page(1, live ? 0 : 1), items: live ? [] : [finished] })
+    ui.options[0].reply(opts)
+    await flush()
+    const open = root.find('button').find(b => String(b.props.id).endsWith('-req_a'))!
+    const detail = root.find('request-detail')[0]
+    const click = open.props.onClick as () => void
+    click()
+    visit.history.state.current = stringifyQuery(ui.queries())
+    await nextTick()
+    expect(detail.props['request-id']).toBe('req_a')
+    expect(detail.props['focus-owner']).toBe(1)
+
+    document.dispatchEvent(new Event('visibilitychange'))
+    ui.active[1].reply(kind === 'last active' ? empty : { items: [other], total: 1 })
+    const result = live ? finished : { ...finished, request_id: 'new' }
+    ui.history[1].reply(kind === 'empty' ? page(1, 0) : { ...page(1, 1), items: [result] })
+    await flush()
+    const close = detail.props.onClose as () => void
+    close()
+    visit.history.state.current = ''
+    await nextTick()
+    expect(ui.queries()).toEqual({})
+    expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, 1])
+    const title = kind === 'active' ? 'active-requests-title' : 'finished-requests-title'
+    const target = root.find('section').find(node => node.props['aria-labelledby'] === title)!
+    expect(target.props.tabindex).toBe('-1')
+    const focus = mock()
+    Object.assign(target, { focus })
+    const fallback = detail.props['fallback-focus'] as () => void
+    fallback?.()
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]])
   }))
 
 test('only locally opened details have a DOM opener owned by this entry', () =>

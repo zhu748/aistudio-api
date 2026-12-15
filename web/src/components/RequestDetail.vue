@@ -33,6 +33,7 @@ const props = defineProps<{
   requestId: string
   keyNames?: Record<string, string>
   focusOwner?: number
+  fallbackFocus?: () => void
   logVisit?: LogPosition
 }>()
 const emit = defineEmits<{ close: [] }>()
@@ -263,6 +264,7 @@ function value(number: unknown) {
   <Modal
     :model-value="!!requestId"
     :focus-owner="focusOwner"
+    :fallback-focus="fallbackFocus"
     title="请求详情"
     :subtitle="requestId"
     max-width="4xl"

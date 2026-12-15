@@ -333,6 +333,13 @@ const formEntry = ref<number>()
 // focused button from another entry, even a different row in the same list.
 const openedHere = ref<number>()
 const detailFocusOwner = computed(() => selectedId.value ? openedHere.value : formEntry.value)
+let openedFromActive = false
+// Only after Modal checks the owner and tries the exact button. A poll
+// may have removed its entire section or moved its ID to a different list.
+function focusDetailSection() {
+  const section = openedFromActive && activeSection.value || historySection.value
+  section?.focus({ preventScroll: true })
+}
 let opener: RequestOpener | undefined
 let restoredOpener: RequestOpener | undefined
 function showingPage(requested = submitted.value) {
@@ -341,6 +348,7 @@ function showingPage(requested = submitted.value) {
 }
 function showDetail(row: Pick<RequestHistoryRow, 'request_id'>, fromHistory = false) {
   openedHere.value = formEntry.value
+  openedFromActive = !fromHistory
   opener = fromHistory && !showingPage() ? undefined : { id: row.request_id, active: !fromHistory }
   const query = { ...route.query }
   query.request_id = row.request_id
@@ -875,6 +883,7 @@ usePageRefresh(refresh)
     <section
       v-if="visibleActive.length"
       ref="activeSection"
+      tabindex="-1"
       class="space-y-3 rounded-2xl border border-brand-100 bg-brand-50/70 p-4 sm:p-5"
       aria-labelledby="active-requests-title"
     >
@@ -959,6 +968,7 @@ usePageRefresh(refresh)
       :log-visit="logVisit"
       :request-id="selectedId"
       :focus-owner="detailFocusOwner"
+      :fallback-focus="focusDetailSection"
       :key-names="options?.key_names"
       @close="closeDetail"
     />
