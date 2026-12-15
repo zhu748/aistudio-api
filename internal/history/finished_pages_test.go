@@ -182,6 +182,8 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 		{"model", QueryFilters{Model: "model"}, n},
 		{"success", QueryFilters{Result: "success"}, n - 100},
 		{"modelProtocol", QueryFilters{Model: "model", Protocol: "openai"}, n},
+		{"modelNarrow", QueryFilters{Model: "model", Protocol: "openai", Since: now - 31}, 64},
+		{"modelMissing", QueryFilters{Model: "missing"}, 0},
 		{"resultSlowOlder", QueryFilters{Result: "success", MinElapsed: 30000}, n - 30000},
 		{"slow", QueryFilters{MinElapsed: 30000}, n - 30000},
 		{"submillisecond", QueryFilters{MinElapsed: 0.5}, n - 1},
@@ -189,7 +191,10 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 		{"account", QueryFilters{AccountID: "a0"}, (n + 11) / 12},
 		{"keyRareResult", QueryFilters{KeyID: "k0", Result: "interrupted"}, 20},
 	} {
-		tc.filters.Since, tc.filters.Until = now-n, now
+		if tc.filters.Since == 0 {
+			tc.filters.Since = now - n
+		}
+		tc.filters.Until = now
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -344,5 +349,74 @@ func TestCompoundSummaryPrefix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The oldest ID in each window is encountered first by an unordered
+// model/result scan. Sorting all its summaries would read the poisoned
+// status even when we're only asking for the second page.
+func TestNarrowSummaryWindow(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(enc, func(t *testing.T) {
+			s := newEncodedStore(t, enc)
+			s.db.SetMaxOpenConns(1)
+			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 599)
+				INSERT INTO finished_requests SELECT printf('%04d',i), 1000.25+i/8,
+					CASE WHEN i%2=0 THEN 'm' ELSE 'models/m' END, 'a', 'k','success',200,
+					'{"protocol":"openai"}' FROM ids;
+				CREATE TEMP VIEW finished_requests AS
+					SELECT request_id, started_at, model, account_id, key_id, result,
+						CASE WHEN request_id IN ('0000','0200','0400') THEN abs(-9223372036854775808) ELSE status_code END AS status_code,
+						payload FROM main.finished_requests`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, f := range []QueryFilters{
+				{Result: "success", Until: 1024.25},
+				{Model: "models/m", Result: "success", Protocol: "openai", Since: 1025.25, Until: 1049.25},
+				{Model: "m", Since: 1050.25},
+			} {
+				rows, n, err := s.QuerySummaryPage(t.Context(), 2, 25, f)
+				if err != nil || n != 200 || len(rows) != 25 {
+					t.Errorf("%+v: got %d/%d, err=%v", f, len(rows), n, err)
+					continue
+				}
+				for j, r := range rows {
+					if want := fmt.Sprintf("%04d", i*200+174-j); r.RequestID != want {
+						t.Errorf("row %d = %s, want %s", j, r.RequestID, want)
+					}
+				}
+				if _, _, err := s.QuerySummaryPage(t.Context(), 8, 25, f); err == nil {
+					t.Error("missing error on last page")
+				}
+			}
+		})
+	}
+}
+
+// A single timestamp can contain more than a page of keys, even if the
+// selected model only matches once. Don't steer those scans by time.
+func TestSummaryWindowCountsKeysBeforeFiltering(t *testing.T) {
+	s := newEncodedStore(t, "UTF-8")
+	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 200)
+		INSERT INTO finished_requests SELECT printf('%04d',i), 1000.25,
+			CASE WHEN i=0 THEN 'rare' ELSE 'other' END,'a','k','success',200,'{}' FROM ids`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	f := QueryFilters{Since: 1000.25, Until: 1000.25, Model: "rare"}
+	if narrow, err := f.narrowWindow(t.Context(), tx); err != nil || narrow {
+		t.Fatalf("201 keys: narrow=%t err=%v", narrow, err)
+	}
+	if _, err := tx.Exec("DELETE FROM finished_requests WHERE request_id='0200'"); err != nil {
+		t.Fatal(err)
+	}
+	if narrow, err := f.narrowWindow(t.Context(), tx); err != nil || !narrow {
+		t.Fatalf("200 keys: narrow=%t err=%v", narrow, err)
 	}
 }

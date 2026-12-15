@@ -645,7 +645,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 		return result, err
 	}
 	if db != nil {
-		where, params := opts.conditions()
+		where, params := opts.conditions(false)
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return result, err
@@ -740,7 +740,7 @@ func exportSuffix(itemsOnly bool, result ExportResult) string {
 	return fmt.Sprintf("],\"total\":%d,\"page\":1,\"page_size\":%d,\"truncated\":%t}\n", result.Total, maxExportRows, result.Truncated)
 }
 
-func (f QueryFilters) conditions() (string, []any) {
+func (f QueryFilters) conditions(preferTime bool) (string, []any) {
 	var clauses []string
 	var params []any
 	for _, column := range []struct {
@@ -779,13 +779,22 @@ func (f QueryFilters) conditions() (string, []any) {
 			params = append(params, f.Result)
 		}
 	}
+	// On a proven small range, make one bound competitive with an
+	// equality lookup even without ANALYZE. This is a planner hint,
+	// not an estimate used for counts or a required index.
+	addTime := func(term string, value float64) {
+		if preferTime {
+			term = "likelihood(" + term + ", 0.000001)"
+			preferTime = false
+		}
+		clauses = append(clauses, term)
+		params = append(params, value)
+	}
 	if f.Since > 0 {
-		clauses = append(clauses, "started_at >= ?")
-		params = append(params, f.Since)
+		addTime("started_at >= ?", f.Since)
 	}
 	if f.Until > 0 {
-		clauses = append(clauses, "started_at <= ?")
-		params = append(params, f.Until)
+		addTime("started_at <= ?", f.Until)
 	}
 	if f.Search != "" {
 		term := "%"
@@ -937,13 +946,15 @@ func (c *summaryCounter) UnmarshalJSON(raw []byte) error {
 	return json.Unmarshal(raw, &c.value)
 }
 
+const maxSummaryPageSize = 200
+
 // QuerySummaryPage reads the compact projection, not any captured bodies.
 // The API can resolve labels before encoding the entire page once.
 func (s *Store) QuerySummaryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]RequestSummary, int, error) {
 	var row RequestSummary
 	var data summaryData
 	var payload sql.RawBytes
-	return queryPage(ctx, s, page, min(pageSize, 200), filters, pageSummaries, func(rows *sql.Rows) (RequestSummary, bool, error) {
+	return queryPage(ctx, s, page, min(pageSize, maxSummaryPageSize), filters, pageSummaries, func(rows *sql.Rows) (RequestSummary, bool, error) {
 		if err := rows.Scan(&row.RequestID, &row.StartedAt, &row.Model, &row.AccountID,
 			&row.KeyID, &row.Result, &row.StatusCode, &payload); err != nil {
 			return RequestSummary{}, false, err
@@ -1023,7 +1034,14 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		return nil, 0, err
 	}
 	defer tx.Rollback()
-	where, args := filters.conditions()
+	var narrow bool
+	if kind == pageSummaries {
+		narrow, err = filters.narrowWindow(ctx, tx)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	where, args := filters.conditions(narrow)
 	var total int
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+finishedSource+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -1063,14 +1081,16 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 		if s.utf8 {
 			projection = fields + "CAST(payload AS BLOB)"
 		}
-		if recent, params := filters.recentSummaries(projection, where, args, total, offset, pageSize); recent != "" {
-			if err := read(recent, params); err != nil {
-				return nil, 0, err
-			}
-			// A full page from a prefix is final. Otherwise repeat the
-			// original query in this snapshot, replacing any partial page.
-			if len(items) == pageSize {
-				return items, total, nil
+		if !narrow {
+			if recent, params := filters.recentSummaries(projection, where, args, total, offset, pageSize); recent != "" {
+				if err := read(recent, params); err != nil {
+					return nil, 0, err
+				}
+				// A full page from a prefix is final. Otherwise repeat the
+				// original query in this snapshot, replacing any partial page.
+				if len(items) == pageSize {
+					return items, total, nil
+				}
 			}
 		}
 		query = projection + finishedSource + where + finishedPage

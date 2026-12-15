@@ -19,17 +19,37 @@ const (
 	pageSummaries
 )
 
+// The model and exact-result indexes are not in page order. Leave
+// time-ordered account/key lookups and unindexed filters alone.
+func (f QueryFilters) hasUnorderedSummaryFilter() bool {
+	return f.AccountID == "" && f.KeyID == "" &&
+		(f.Model != "" || (f.Result != "" && f.Result != "failed"))
+}
+
+// SQLite can walk the entire model/result index twice even for a tiny
+// slice of history. Check just the time range on the same snapshot.
+// Only favor that range if it fits in one maximum-size summary page.
+// A short duration alone says nothing about the number of rows.
+func (f QueryFilters) narrowWindow(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if !f.hasUnorderedSummaryFilter() || !(f.Since > 0 || f.Until > 0) {
+		return false, nil
+	}
+	where, args := (QueryFilters{Since: f.Since, Until: f.Until}).conditions(false)
+	query := "SELECT NOT EXISTS (SELECT 1" + finishedSource + where + " LIMIT 1 OFFSET ?)"
+	var narrow bool
+	err := tx.QueryRowContext(ctx, query, append(args, maxSummaryPageSize)...).Scan(&narrow)
+	return narrow, err
+}
+
 // For a popular model or exact result, sorting every match to get the
 // first few summaries can dominate the read. Try a bounded prefix of the
 // existing time index. Cap a miss at 1/16 of the matching count and 1,024
 // keys, and don't try if even an all-matching prefix couldn't fill the page.
 func (f QueryFilters) recentSummaries(projection, where string, args []any, total, offset, size int) (string, []any) {
 	limit := min(total/16, 1024)
-	// Leave ordered account/key scans alone. For additional search and
-	// JSON filters, total already counts only rows passing every filter.
+	// The total already counts only rows passing search and JSON filters.
 	// A miss can still inspect JSON for nonmatches within this prefix.
-	if offset > limit-size || f.AccountID != "" || f.KeyID != "" ||
-		(f.Model == "" && (f.Result == "" || f.Result == "failed")) {
+	if offset > limit-size || !f.hasUnorderedSummaryFilter() {
 		return "", nil
 	}
 	keys := "SELECT request_id, started_at" + finishedSource
