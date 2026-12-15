@@ -7,14 +7,9 @@ import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import {
   CheckCircle2,
   Clock,
-  Trash2,
-  Edit2,
-  Layers,
   RotateCcw,
   AlertCircle,
   RefreshCw,
-  Mail,
-  Tag,
   Globe,
   ShieldAlert,
   ExternalLink,
@@ -182,7 +177,7 @@ async function handleDetectTier() {
           u/{{ account.auth_user }}
         </span>
 
-        <!-- Primary Identity & Secondary Meta -->
+        <!-- 每行常驻的五个操作图标用静态单路径，避免为每个图标重复挂载组件。 -->
         <div class="min-w-0 flex-1">
           <div class="flex min-w-0 flex-wrap items-center gap-1.5">
             <button
@@ -204,7 +199,13 @@ async function handleDetectTier() {
               title="编辑备注名称与独立代理"
               @click="emit('editName')"
             >
-              <Edit2 class="w-3 h-3" />
+              <svg
+                class="w-3 h-3 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+              >
+                <path d="m3 21 1.5-5.5L17 3q1.5-1.5 3 0l1 1q1.5 1.5 0 3L8.5 19.5ZM15 5l4 4" />
+              </svg>
             </button>
 
             <!-- Benefit Tier Badge: Free / Plus / Pro / Ultra -->
@@ -235,7 +236,13 @@ async function handleDetectTier() {
               aria-haspopup="dialog"
               @click="emit('editGroup')"
             >
-              <Tag class="size-2.5 shrink-0 text-slate-500" />
+              <svg
+                class="size-2.5 shrink-0 text-slate-500 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+              >
+                <path d="M3 3h9l10 10-9 9L3 12ZM7.5 7.5h.2" />
+              </svg>
               <span class="min-w-0 max-w-30 truncate">{{ account.group || 'default' }}</span>
             </button>
 
@@ -378,7 +385,13 @@ async function handleDetectTier() {
             title="展开/收起各模型今日配额明细"
             @click="modelsExpanded = !modelsExpanded; emit('toggleQuota')"
           >
-            <Layers class="w-3 h-3" />
+            <svg
+              class="w-3 h-3 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+            >
+              <path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5" />
+            </svg>
             <span>配额</span>
             <span
               v-if="modelCount > 0"
@@ -395,7 +408,13 @@ async function handleDetectTier() {
             :disabled="detectingEmail || !!accountsStore.batchAction"
             @click="handleDetectEmail"
           >
-            <Mail class="w-3.5 h-3.5" />
+            <svg
+              class="w-3.5 h-3.5 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+            >
+              <path d="M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM2 7l10 6 10-6" />
+            </svg>
           </button>
 
           <button
@@ -416,7 +435,13 @@ async function handleDetectTier() {
             title="删除此子账号"
             @click="emit('delete')"
           >
-            <Trash2 class="w-3.5 h-3.5" />
+            <svg
+              class="w-3.5 h-3.5 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+            >
+              <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15m-9 4v7m4-7v7" />
+            </svg>
           </button>
         </div>
       </div>

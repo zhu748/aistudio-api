@@ -1,0 +1,71 @@
+import { expect, test } from 'bun:test'
+import { createPinia, disposePinia } from 'pinia'
+import { h, nextTick, reactive } from 'vue'
+import { RouterLink } from 'vue-router'
+import { Node, renderer } from './dashboardRenderer.ts'
+import { useAccountsStore } from '../src/stores/accounts.ts'
+
+const { default: Row } = await import('../src/components/accounts/AccountRow.vue')
+const titles = [
+  '编辑备注名称与独立代理', '点击修改所属分组', '展开/收起各模型今日配额明细',
+  '探测真实邮箱与订阅等级', '删除此子账号',
+]
+
+function mount() {
+  const pinia = createPinia()
+  const store = useAccountsStore(pinia)
+  const root = new Node('root')
+  const events: string[] = []
+  const account = reactive({ id: 'one', name: 'Alpha', group: 'A', auth_user: '0', enabled: false })
+  const app = renderer.createApp({ render: () => h(Row, {
+    account, active: false,
+    onEditName: () => events.push('edit'), onEditGroup: () => events.push('group'),
+    onToggleQuota: () => events.push('quota'), onDelete: () => events.push('delete'),
+  }) }).use(pinia).component('RouterLink', RouterLink)
+  app.mount(root)
+  const controls = () => titles.map(title => root.find('button').find(node => node.props.title === title)!)
+  return { store, root, events, account, controls, stop() { app.unmount(); disposePinia(pinia) } }
+}
+
+test('each permanent row action has a distinct, single-path decorative icon and a separate name', () => {
+  const { controls, stop } = mount()
+  try {
+    const paths = controls().map(button => {
+      expect(button.props['aria-label'] || button.label.trim()).toBeTruthy()
+      const [icon] = button.find('svg')
+      expect(icon.props['aria-hidden']).toBe('true')
+      expect(icon.props.viewBox).toBe('0 0 24 24')
+      expect(icon.children).toHaveLength(1)
+      expect(icon.children[0].tag).toBe('path')
+      expect(icon.children[0].props.d).toBeTruthy()
+      return icon.children[0].props.d
+    })
+    expect(new Set(paths).size).toBe(titles.length)
+  } finally { stop() }
+})
+
+test('row actions keep their buttons across updates and still toggle the quota panel', async () => {
+  const { controls, account, store, root, events, stop } = mount()
+  try {
+    const buttons = controls()
+    const [edit, group, quota, probe, remove] = buttons
+    const click = (button: Node) => (button.props.onClick as () => void)()
+    click(edit)
+    click(group)
+    click(quota)
+    account.group = 'B'
+    store.batchAction = 'probe'
+    await nextTick()
+    expect(group.label).toBe('B')
+    expect(probe.props.disabled).toBe(true)
+    expect(quota.props['aria-expanded']).toBe(true)
+    expect(root.label).toContain('模型用量暂不可用')
+    expect(controls().every((button, i) => button === buttons[i])).toBe(true)
+    click(quota)
+    click(remove)
+    await nextTick()
+    expect(quota.props['aria-expanded']).toBe(false)
+    expect(root.label).not.toContain('模型用量暂不可用')
+    expect(events).toEqual(['edit', 'group', 'quota', 'quota', 'delete'])
+  } finally { stop() }
+})
