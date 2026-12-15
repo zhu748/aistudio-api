@@ -4,21 +4,31 @@ import { historyEntry, type HistoryEntry } from './historyEntry.ts'
 
 // undefined = still loading; false = failed (a later retry is a new action).
 export type Ready = () => boolean | undefined
+type Layout = { loading: WatchSource<boolean>; anchor: () => number | undefined }
 export type ScrollTarget = HistoryEntry & { top?: number; guardPageFocus?: boolean; afterRouter?: boolean; focus?: () => void }
 
 // A closed detail reveals its opener without an offset. A returning page
 // can also check a link for visibility after restoring the saved offset.
-export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?: WatchSource) {
+export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?: WatchSource, layout?: Layout) {
   const session = getTokenGeneration()
   // A snapshot view already has its content. Leave its scroll entirely to
   // the router and check focus from the first frame at the restored offset.
   let start = 0
+  let anchor: number | undefined
   const settled = target.afterRouter && ref(false)
   const frame = settled && requestAnimationFrame(() => {
     start = window.scrollY
+    anchor = layout?.anchor()
     settled.value = true
   })
-  const moved = () => (!settled || settled.value) && window.scrollY !== start
+  function moved() {
+    if ((settled && !settled.value) || window.scrollY === start) return false
+    // Another panel above the table can grow while waiting. If the table
+    // itself stayed fixed in the viewport, the browser adjusted the offset.
+    if (anchor === undefined || layout?.anchor() !== anchor) return true
+    start = window.scrollY
+    return false
+  }
   const cancel = () => {
     if (input.signal.aborted) return
     target.top = undefined
@@ -26,6 +36,7 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
     checks.length = 0
     stop()
     stopInvalidation?.()
+    stopLayout?.()
     if (settled && !settled.value && typeof frame === 'number') cancelAnimationFrame(frame)
     clearTimeout(timer)
     input.abort()
@@ -36,13 +47,24 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   const timer = setTimeout(cancel, timeout)
   const input = new AbortController()
   const stopInvalidation = invalidate && watch(invalidate, cancel, { flush: 'sync' })
+  // Re-sorting a table can move scrollY by a row (browser anchoring),
+  // or clamp it when rows disappear. For that commit only, compare with
+  // the old DOM, including scrollbar moves whose event hasn't fired yet.
+  let checked = false
+  const stopLayout = layout && watch(layout.loading, loading => {
+    if (moved()) cancel()
+    else checked = !loading && !!settled && settled.value
+  }, { flush: 'sync' })
   const stop = watchPostEffect(() => {
     if (settled && !settled.value) return
     const states = checks.map(check => check())
-    if (!states.includes(false) && states.includes(undefined)) return
+    if (!states.includes(false) && states.includes(undefined)) {
+      checked = false
+      return
+    }
     if (states.every(Boolean) && performance.now() < deadline &&
       session === getTokenGeneration() && historyEntry(target.path)?.position === target.position &&
-      !moved()) {
+      (checked || !moved())) {
       if (target.top) window.scrollTo({ top: target.top })
       target.focus?.()
     }

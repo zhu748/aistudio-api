@@ -25,13 +25,27 @@ async function visit() {
   const route = shallowReactive({ name: 'dashboard', fullPath: '/', query: {}, matched: [], params: {} })
   const slot = createStatsReturn()
   const history = { state: { current: '/', position: 1 } }
-  const win = Object.assign(new EventTarget(), { history, scrollY: 0 })
+  const moves: number[] = []
+  const layout = { top: 160, table: 510, header: 77, width: 35 }
+  const win = Object.assign(new EventTarget(), {
+    history, scrollY: 0, innerHeight: 800, innerWidth: 390,
+    scrollBy({ top }: { top: number }) {
+      moves.push(top)
+      win.scrollY += top
+      layout.top -= top
+    },
+  })
   const body = {}
   let hit: Node | undefined
-  const doc = { body, activeElement: body, elementFromPoint: () => hit }
+  const doc = {
+    body, activeElement: body, hidden: false,
+    elementFromPoint: (_x: number, y: number) => y < layout.header || y >= win.innerHeight ? undefined : hit,
+    querySelector: () => ({ getBoundingClientRect: () => ({ bottom: layout.header }) }),
+  }
   let frame: (() => void) | undefined
   const globals = {
     window: win, document: doc, Document: Object, HTMLAnchorElement: Node, CSS: { escape: String },
+    getComputedStyle: () => ({ visibility: 'visible' }),
     requestAnimationFrame(fn: () => void) { frame = fn; return 0 },
     cancelAnimationFrame() { frame = undefined },
   }
@@ -66,7 +80,7 @@ async function visit() {
         dataset: { statsLink }, closest: () => ({ dataset: { statsRow } }),
         getAttribute: (key: string) => el.props[key],
         contains: (node: Node) => el === node,
-        getBoundingClientRect: () => ({ left: 4, top: 11, width: 35, height: 20 }),
+        getBoundingClientRect: () => ({ left: 4, top: layout.top, width: layout.width, height: 20 }),
         focus(options: FocusOptions) {
           expect(options).toEqual({ preventScroll: true })
           doc.activeElement = el
@@ -78,6 +92,7 @@ async function visit() {
       return { el, selector: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
     })
     Object.assign(tables, {
+      getBoundingClientRect: () => ({ top: layout.table - win.scrollY }),
       contains: (node: Node) => links().includes(node),
       querySelectorAll: (query: string) => candidates.filter(x => x.selector === query).map(x => x.el),
     })
@@ -99,7 +114,7 @@ async function visit() {
   await nextTick()
   wire()
   return {
-    win, doc, props, focused, system, links,
+    win, doc, props, focused, system, links, moves, layout,
     open(index: number, extra = {}) {
       wire()
       hit = links()[index]
@@ -316,5 +331,112 @@ test('a push to the newer URL is not the original keyboard activation', async ()
   await nextTick()
   await ui.go(2, String(ui.links()[5].props.href), true)
   await ui.go(1); await ui.paint(5)
+  expect(ui.focused).toEqual([])
+})
+
+test.each([0, 1, 2, 3, 5, 8])('realign only the original role %i after browser scroll anchoring', async index => {
+  const ui = await visit()
+  await ui.go(2, ui.open(index), true)
+  ui.system.loading = true
+  await ui.go(1)
+  await ui.paint(index)
+  expect(ui.moves).toEqual([])
+  // Commit to the old DOM. Rendering the fresh rows moves both the window
+  // and the requested link before the post-render focus check.
+  ui.system.loading = false
+  ui.win.scrollY += 65
+  ui.layout.top = -490
+  await nextTick()
+  expect(ui.moves).toEqual([-650])
+  expect(ui.focused).toEqual([index])
+  expect(ui.layout.top).toBe(160)
+})
+
+test.each(['sticky', 'short', 'repeat', 'pointer', 'tap'])('link position on %s return', async mode => {
+  const ui = await visit()
+  const pointer = mode === 'pointer' || mode === 'tap'
+  const path = ui.open(1, { detail: pointer ? 1 : 0 })
+  if (mode === 'tap') ui.doc.activeElement = ui.doc.body
+  await ui.go(2, path, true)
+  await ui.go(1)
+  if (mode === 'short') ui.win.innerHeight = 140
+  ui.layout.top = mode === 'sticky' ? 39 : 1050
+  await ui.paint(1)
+  expect(ui.moves).toHaveLength(1)
+  expect(ui.focused).toEqual(pointer ? [] : [1])
+  expect(ui.layout.top).toBeGreaterThanOrEqual(ui.layout.header)
+  expect(ui.layout.top + 20).toBeLessThanOrEqual(ui.win.innerHeight)
+  if (mode !== 'short') expect(ui.layout.top).toBe(160)
+  if (mode === 'repeat' || pointer) {
+    await ui.go(2, path)
+    await ui.go(1)
+    ui.layout.top = 345
+    await ui.paint(1)
+    expect(ui.moves).toEqual([890, 185])
+    expect(ui.focused).toEqual(pointer ? [] : [1, 1])
+  }
+})
+
+test.each(['active', 'hidden', 'missing', 'failed', 'range', 'sort', 'history', 'script', 'modifier',
+  'scroll', 'before render', 'blur', 'wheel', 'focusin', 'touchstart', 'pointerdown', 'input', 'keydown', 'click'])(
+  'do not realign or focus after %s', async mode => {
+    const ui = await visit()
+    await ui.go(2, ui.open(3, { isTrusted: mode !== 'script', metaKey: mode === 'modifier' }), true)
+    if (mode === 'missing') ui.props.stats.models.alpha.accounts.shift()
+    ui.system.loading = true
+    await ui.go(1)
+    await ui.paint(3)
+    if (mode === 'active') ui.doc.activeElement = ui.links()[2]
+    if (mode === 'hidden') ui.doc.hidden = true
+    if (mode === 'range') ui.system.appliedStatsRange = '7d'
+    if (mode === 'sort') ui.system.modelTable.sort = 'requests'
+    if (mode === 'history') ui.system.historyGeneration++
+    if (mode === 'failed') ui.system.statsError = 'failed'
+    if (mode === 'before render' || mode === 'scroll') ui.win.scrollY += 10
+    ui.win.dispatchEvent(new Event(mode))
+    if (mode === 'scroll') ui.win.scrollY -= 10
+    ui.system.loading = false
+    ui.layout.top = -520
+    await nextTick()
+    expect(ui.moves).toEqual([])
+    expect(ui.focused).toEqual([])
+  },
+)
+
+test.each(['unchanged', 'manual scroll'])('after a panel above the table grows: %s', async mode => {
+  const scroll = mode === 'manual scroll'
+  const ui = await visit()
+  await ui.go(2, ui.open(1), true)
+  ui.system.loading = true
+  await ui.go(1)
+  await ui.paint(1)
+  ui.layout.table += 28
+  ui.win.scrollY += 28
+  ui.win.dispatchEvent(new Event('scroll'))
+  if (scroll) ui.win.scrollY -= 28
+  ui.system.loading = false
+  ui.layout.top = -490
+  await nextTick()
+  expect(ui.moves).toEqual(scroll ? [] : [-650])
+  expect(ui.focused).toEqual(scroll ? [] : [1])
+})
+
+test.each(['opening', 'away', 'after pointer'])('do not carry a link to another applied range: %s', async mode => {
+  const ui = await visit()
+  const path = ui.open(1, { detail: mode === 'after pointer' ? 1 : 0 })
+  if (mode === 'opening') ui.system.appliedStatsRange = 'today'
+  await ui.go(2, path, true)
+  if (mode === 'after pointer') {
+    await ui.go(1)
+    await ui.paint(1)
+    ui.system.appliedStatsRange = 'today'
+    await ui.go(2, path)
+  }
+  if (mode === 'away') ui.system.appliedStatsRange = 'today'
+  await ui.go(1)
+  ui.layout.top = 1000
+  await ui.paint(1)
+  expect(ui.system.appliedStatsRange).toBe('today')
+  expect(ui.moves).toEqual([])
   expect(ui.focused).toEqual([])
 })
