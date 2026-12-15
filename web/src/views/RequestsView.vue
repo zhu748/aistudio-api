@@ -118,7 +118,7 @@ const rows = computed(() => displayed.value?.items ?? [])
 const total = computed(() => displayed.value?.total ?? 0)
 // Keep a settled empty page in place only while rechecking that exact query.
 const confirmedEmpty = computed(() => !!displayed.value && isEmptyHistoryPage(displayed.value) && showingPage())
-const previousResult = computed(() => showingSnapshot.value || (confirmedEmpty.value && !!error.value))
+const previousResult = computed(() => !!displayed.value && (showingSnapshot.value || !!error.value || !showingPage()))
 const selectedId = computed(() => (typeof route.query.request_id === 'string' ? route.query.request_id : ''))
 const selectedTab = computed({
   get: () => typeof route.query.tab === 'string' ? route.query.tab : '',
@@ -135,24 +135,41 @@ const optionReads = useReadOwner()
 const activeReads = useReadOwner()
 let pendingActive: { result: Promise<boolean>; finished: Set<string> } | undefined
 
-// The live endpoint returns the whole list, not a page. Check what the
-// buttons and local filters use before replacing any part of a good snapshot.
-const optionalText = (value: string | null) => value == null || typeof value === 'string'
-function validActive(response: Awaited<ReturnType<typeof operationsApi.active>>) {
-  if (!Array.isArray(response?.items) || response.total !== response.items.length) return false
-  if (!response.items.length) return true
+// Validate the whole list before its IDs can retire live buttons or replace
+// a snapshot. Check only fields used by the corresponding list.
+const optionalText = (value?: string | null) => value == null || typeof value === 'string'
+function validRows(items: RequestSummary[], list: 'active' | 'history') {
+  if (!items.length) return true
   const ids = new Set<string>()
-  for (const row of response.items) {
+  for (const row of items) {
     if (typeof row?.request_id !== 'string' || !row.request_id || ids.has(row.request_id)
-      || row.result !== 'running' || !Number.isFinite(row.started_at)
-      || !Number.isSafeInteger(row.attempt_count) || row.attempt_count < 0
+      || !Number.isFinite(row.started_at) || !Number.isSafeInteger(row.attempt_count) || row.attempt_count < 0
       || (row.elapsed_ms != null && !Number.isFinite(row.elapsed_ms))
-      || typeof row.account_id !== 'string' || typeof row.key_id !== 'string' || typeof row.model !== 'string'
-      || !optionalText(row.account_name) || !optionalText(row.requested_model)
-      || !optionalText(row.protocol) || !optionalText(row.stage)) return false
+      || typeof row.account_id !== 'string' || typeof row.model !== 'string'
+      || !optionalText(row.account_name) || !optionalText(row.protocol)) return false
+    if (list === 'active') {
+      if (row.result !== 'running' || typeof row.key_id !== 'string'
+        || !optionalText(row.requested_model) || !optionalText(row.stage)) return false
+    } else if (typeof row.result !== 'string' || row.result === 'running'
+      || typeof row.is_stream !== 'boolean' || !Number.isInteger(row.status_code)
+      || !optionalText(row.delivery_state) || (row.first_byte_ms != null && !Number.isFinite(row.first_byte_ms))
+      || (row.total_tokens != null && typeof row.total_tokens === 'object')) return false
     ids.add(row.request_id)
   }
   return true
+}
+
+function validActive(response: Awaited<ReturnType<typeof operationsApi.active>>) {
+  return Array.isArray(response?.items) && response.total === response.items.length && validRows(response.items, 'active')
+}
+
+function validHistory(response: Awaited<ReturnType<typeof operationsApi.requests>>, page: number) {
+  if (!Array.isArray(response?.items) || response.page !== page || !Number.isInteger(page) || page < 1
+    || response.page_size !== requestListPageSize || !Number.isSafeInteger(response.total) || response.total < 0) return false
+  // Summary rows and count share one SQLite snapshot. An out-of-range
+  // page (even a very large deep link) must be empty before correction.
+  const remaining = response.total - (page - 1) * requestListPageSize
+  return response.items.length === Math.max(0, Math.min(requestListPageSize, remaining)) && validRows(response.items, 'history')
 }
 
 // An unrelated history page should not invalidate the filtered live list.
@@ -265,11 +282,15 @@ async function readHistory(feedback?: AbortSignal) {
   const session = getTokenGeneration()
   const generation = systemStore.historyGeneration
   const isLatest = () => historyReads.owns(signal) && getTokenGeneration() === session && systemStore.historyGeneration === generation
-  const { scope } = submitted.value
+  const { scope, page } = submitted.value
   loading.value = true
   try {
     const response = await operationsApi.requests(params(), signal)
     if (!isLatest()) return false
+    if (!validHistory(response, page)) {
+      error.value = '请求历史数据不完整'
+      return false
+    }
     // Commit the list, timestamp and loading state in one render. Even an
     // empty result grows when its loading hint changes. Only corrections wait.
     const accepted = accept(response, scope, feedback)

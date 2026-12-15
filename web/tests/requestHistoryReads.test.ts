@@ -57,7 +57,20 @@ function staged<T>() {
 }
 const opts = { models: [], keys: [], key_names: {}, accounts: [], history_days: 3, enabled: true }
 const empty = { items: [], total: 0 }
-const page = (number: number, total: number) => ({ ...empty, total, page: number, page_size: 50 })
+const current: RequestSummary = {
+  request_id: 'req_a', model: 'models/alpha', requested_model: null,
+  account_id: 'a1', account_name: 'Eve Smith', key_id: 'k1', protocol: 'openai',
+  started_at: 100.25, elapsed_ms: 30000, attempt_count: 2, result: 'running',
+  stage: null, status_code: 0, is_stream: false, first_byte_ms: null, total_tokens: null,
+}
+const saved = { ...current, result: 'success', status_code: 200 }
+// The summary count and rows come from one snapshot, including short last pages.
+function page(number: number, total: number, leading: RequestSummary[] = []) {
+  const start = (number - 1) * 50
+  const length = Math.max(0, Math.min(50, total - start))
+  const items = Array.from({ length }, (_, i) => leading[i] ?? { ...saved, request_id: 'row_' + (start + i) })
+  return { items, total, page: number, page_size: 50 }
+}
 const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
 function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnType<typeof createRequestReturn>, root?: Node) {
@@ -268,18 +281,12 @@ test.each([true, false])('a previous session cannot announce a late clear result
   expect(ui.history).toHaveLength(ok ? 2 : 1)
 })
 
-const current: RequestSummary = {
-  request_id: 'req_a', model: 'models/alpha', requested_model: null,
-  account_id: 'a1', account_name: 'Eve Smith', key_id: 'k1', protocol: 'openai',
-  started_at: 100.25, elapsed_ms: 30000, attempt_count: 2, result: 'running',
-  stage: null, status_code: 0, is_stream: false, first_byte_ms: null, total_tokens: null,
-}
-
 test.each(['active', 'history'])('a request finishing between snapshots is shown only once (%s replies first)', async first => {
   const ui = setup()
   const finished = { ...current, request_id: 'finished', result: 'success', started_at: 1 }
   const pending = { ...current, request_id: 'pending', started_at: 1 }
-  const history = () => ui.history[0].reply({ ...page(1, 64), items: [finished] })
+  const list = page(1, 64, [finished])
+  const history = () => ui.history[0].reply(list)
   const active = () => ui.active[0].reply({
     total: 2, items: [{ ...finished, result: 'running' }, pending],
   })
@@ -294,7 +301,7 @@ test.each(['active', 'history'])('a request finishing between snapshots is shown
     active()
   }
   await flush()
-  expect(ui.state.rows.value).toEqual([finished])
+  expect(ui.state.rows.value).toEqual(list.items)
   expect(ui.state.visibleActive.value).toEqual([pending])
   // Leaving the first page must not restore the old running copy, even if
   // the replacement active read fails and we retain the last good snapshot.
@@ -311,7 +318,7 @@ test.each(['active', 'history'])('a request finishing between snapshots is shown
 test('a slow shared active read cannot revive a completed request after leaving its page', async () => {
   const ui = setup()
   const finished = { ...current, request_id: 'done', result: 'success' }
-  ui.history[0].reply({ ...page(1, 64), items: [finished] })
+  ui.history[0].reply(page(1, 64, [finished]))
   await flush()
   await ui.state.turn(1)
   ui.history[1].reply(page(2, 64))
@@ -612,6 +619,93 @@ test('normalizing a repeated link still retries exactly once and shares the outs
   await retry
   expect(ui.state.error.value).toBe('')
   expect(ui.state.visibleActive.value).toEqual([current])
+})
+
+test.each([200, 204])('a missing first history page (%i) is neither empty nor exportable', async status => {
+  const ui = setup()
+  ui.history[0].reply({} as Page<RequestSummary>, status)
+  ui.active[0].reply({ items: [current], total: 1 })
+  await flush()
+  expect(ui.state.displayed.value).toBeNull()
+  expect(ui.state.confirmedEmpty.value).toBe(false)
+  expect(ui.state.updatedAt.value).toBe('')
+  expect(ui.state.error.value).toContain('历史')
+  expect(ui.state.exportHint.value).not.toBe('')
+  expect(ui.state.visibleActive.value).toEqual([current])
+})
+
+test('reject the entire incomplete history page before it can hide a live request or replace the last good read', async () => {
+  const ui = setup()
+  ui.history[0].reply(page(1, 2))
+  ui.active[0].reply(empty)
+  await flush()
+  const original = ui.state.displayed.value
+  ui.state.filters.value.model = 'draft'
+  const second = { ...saved, request_id: 'second' }
+  const broken = [
+    null, {}, { page: 1, page_size: 50, total: 1 }, page(2, 51),
+    ...[{ items: {} }, { total: -1 }, { total: 0.5 }, { total: '0' }, { total: 1 }, { page_size: 1 }].map(fields => ({ ...page(1, 0), ...fields })),
+    { ...page(1, 1), items: [saved, second] },
+    ...[null, saved, {}, { ...second, request_id: '' }, { ...second, started_at: null },
+      { ...second, result: 'running' }, { ...second, is_stream: 'false' }, { ...second, attempt_count: -1 },
+      { ...second, model: {} }, { ...second, first_byte_ms: '1' },
+    ].map(row => ({ ...page(1, 2), items: [saved, row] })),
+  ]
+  for (const response of broken) {
+    const retry = refreshCurrentPage()
+    ui.history.at(-1)!.reply(response as Page<RequestSummary>)
+    ui.active.at(-1)!.reply({ items: [current], total: 1 })
+    ui.options.at(-1)!.reply(opts)
+    expect(await retry).toBe(false)
+    expect(ui.state.error.value).toContain('历史')
+    expect(ui.state.displayed.value === original).toBe(true)
+    expect(ui.state.previousResult.value).toBe(true)
+    expect(ui.state.visibleActive.value).toEqual([current])
+    expect(ui.state.filters.value.model).toBe('draft')
+  }
+  const recovered = refreshCurrentPage()
+  const legacy = { ...saved, result: 'awaiting_delivery', model: '', account_id: '', attempt_count: 0,
+    elapsed_ms: null, protocol: null, account_name: null, additional: { key: true } }
+  ui.history.at(-1)!.reply(page(1, 1, [legacy]))
+  ui.active.at(-1)!.reply({ items: [current], total: 1 })
+  ui.options.at(-1)!.reply(opts)
+  expect(await recovered).toBe(true)
+  expect(ui.state.previousResult.value).toBe(false)
+  expect(ui.state.rows.value).toEqual([legacy])
+  expect(ui.state.visibleActive.value).toEqual([])
+  expect(ui.state.filters.value.model).toBe('draft')
+})
+
+test('a partial page cannot confirm another filter, even with a previous empty result', async () => {
+  const ui = setup({ model: 'alpha' })
+  ui.history[0].reply(page(1, 0))
+  await flush()
+  await ui.navigate({ model: 'other' })
+  ui.history[1].reply({ ...page(1, 0), total: 1 })
+  await flush()
+  expect(ui.state.sameFilters.value).toBe(false)
+  expect(ui.state.confirmedEmpty.value).toBe(false)
+  expect(ui.state.exportHint.value).not.toBe('')
+  expect(ui.state.error.value).toContain('历史')
+})
+
+test('only a complete out-of-range response can redirect, and its corrected page must also be valid', async () => {
+  const ui = setup({ page: '9223372036854775807' })
+  const beyond = page(Number(ui.queries().page), 51)
+  ui.history[0].reply({ ...beyond, items: [saved] })
+  await flush()
+  expect(ui.history).toHaveLength(1)
+  expect(ui.state.error.value).toContain('历史')
+  const retry = refreshCurrentPage()
+  ui.history[1].reply(beyond)
+  await flush()
+  expect(ui.queries().page).toBe('2')
+  ui.history[2].reply({ ...page(2, 51), items: [] })
+  ui.active[0].reply(empty)
+  ui.options[1].reply(opts)
+  expect(await retry).toBe(false)
+  expect(ui.state.displayed.value).toBeNull()
+  expect(ui.state.error.value).toContain('历史')
 })
 
 test('a missing first active list is not a settled empty list; history and a later retry still work', async () => {
@@ -1283,7 +1377,7 @@ test('Back reprojects only untouched bounds; a draft colliding with the new loca
     expect(state.params().get('until')).toBe(query.until)
   })))
 
-test('a failed confirmation never unlocks an earlier successful result for export', () =>
+test.each(['offline', 'short page'])('a failed confirmation never unlocks an earlier successful result for export: %s', mode =>
   withReturn(async visit => {
     const first = await visit.enter()
     first.state.filters.value.model = 'x'.repeat(8193)
@@ -1291,7 +1385,8 @@ test('a failed confirmation never unlocks an earlier successful result for expor
     const ui = await visit.enter()
     const failed = ui.state.apply()
     await nextTick()
-    ui.history[1].fail(new Error('offline'))
+    if (mode === 'offline') ui.history[1].fail(new Error('offline'))
+    else ui.history[1].reply({ ...page(1, 1), items: [] })
     ui.active[0].reply(empty)
     await failed
     ui.state.exportRows()
@@ -1676,7 +1771,7 @@ test.each(['history', 'active', 'snapshot', 'empty', 'finished', 'rapid', 'filte
   'return once with the active section and matching page: %s', kind => withReturn(async visit => {
     const model = kind === 'filtered' ? 'other' : 'alpha'
     let ui = await fromActive(visit, model, kind === 'end')
-    const list = { ...page(1, 75), items: kind === 'finished' ? [current] : [] }
+    const list = page(1, 75, kind === 'finished' ? [saved] : [])
     if (kind === 'active') ui.active[0].reply(running)
     else if (kind === 'snapshot') ui.state.displayed.value = { ...list, scope: ui.state.submitted.value.scope }
     else ui.history[0].reply(list)
@@ -1775,7 +1870,7 @@ test.each(['first', 'second', 'tab', 'closing panel', 'stale scope', 'stale page
     }
     if (kind === 'stale scope' || kind === 'stale page') {
       ui.state.displayed.value = {
-        ...page(kind === 'stale page' ? 2 : 1, 70), items: [current],
+        ...page(kind === 'stale page' ? 2 : 1, 70, [saved]),
         scope: kind === 'stale page' ? ui.state.submitted.value.scope : '{}',
       }
     }
@@ -1786,7 +1881,7 @@ test.each(['first', 'second', 'tab', 'closing panel', 'stale scope', 'stale page
     expect(ui.historyParams).toHaveLength(1)
     expect(ui.historyParams[0].get('model')).toBe('alpha')
     expect(ui.historyParams[0].has('search')).toBe(false)
-    const result = { ...page(number, 70), items: [current] }
+    const result = page(number, 70, [saved])
     ui.history[0].reply(result)
     await flush()
     expect(ui.focus.mock.calls).toEqual([['req_a']])
@@ -1807,7 +1902,6 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 's
   'new detail', 'unmounted'])('a returned dialog cannot claim focus after %s', reason =>
   withReturn(async visit => {
     const ui = await coldDetail(visit)
-    const result = { ...page(1, 70), items: [current] }
     if (reason === 'focused') Object.assign(document, { activeElement: { closest: () => null } })
     if (reason === 'earlier clear') visit.system.historyGeneration++
     await ui.close()
@@ -1837,19 +1931,19 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 's
       visit.browser.dispatchEvent(new Event(reason))
     visit.browser.scrollY = 0
     await nextTick()
-    ui.history.at(-1)?.reply({ ...result, page: reason === 'other page' ? 2 : 1 })
+    ui.history.at(-1)?.reply(page(reason === 'other page' ? 2 : 1, 70, [saved]))
     await flush()
     expect(ui.focus).not.toHaveBeenCalled()
   }))
 
-test.each(['replaced', 'empty', 'retained', 'moved focus', 'dialog', 'hidden', 'page', 'filter', 'failure'])(
+test.each(['replaced', 'empty', 'retained', 'moved focus', 'dialog', 'hidden', 'page', 'filter', 'failure', 'short page'])(
   'refresh of a focused history row: %s', kind => withReturn(async () => {
     const root = new Node('root')
     const ui = setup({}, createPinia(), undefined, root)
     const first = { ...current, result: 'success' }
     const other = { ...first, request_id: 'req_ab' }
     ui.active[0].reply(empty)
-    ui.history[0].reply({ ...page(1, 51), items: [first] })
+    ui.history[0].reply(page(1, 51, [first]))
     ui.options[0].reply(opts)
     await flush()
 
@@ -1868,8 +1962,9 @@ test.each(['replaced', 'empty', 'retained', 'moved focus', 'dialog', 'hidden', '
     if (kind === 'hidden') Object.assign(document, { hidden: true })
     ui.active[1].reply(empty)
     if (kind === 'failure') ui.history[1].reply({ detail: 'retry' }, 503)
+    else if (kind === 'short page') ui.history[1].reply({ ...page(1, 51), items: [other] })
     else if (kind === 'empty') ui.history[1].reply(page(1, 0))
-    else ui.history[1].reply({ ...page(kind === 'page' ? 2 : 1, 51), items: kind === 'retained' ? [other, first] : [other] })
+    else ui.history[1].reply(page(kind === 'page' ? 2 : 1, 51, kind === 'retained' ? [other, first] : [other]))
     await flush()
 
     if (kind === 'replaced' || kind === 'empty') {
@@ -1879,7 +1974,11 @@ test.each(['replaced', 'empty', 'retained', 'moved focus', 'dialog', 'hidden', '
       expect(section.props.tabindex).toBe('-1')
       expect(section.props.class).toContain('focus:[overflow-anchor:none]')
     } else expect(focus).not.toHaveBeenCalled()
-    if (kind === 'retained' || kind === 'failure') expect(section.find('button')).toContain(button)
+    if (kind === 'retained' || kind === 'failure' || kind === 'short page') expect(section.find('button')).toContain(button)
+    if (kind === 'failure' || kind === 'short page') {
+      expect(section.label).toContain('当前显示上次读取')
+      expect(root.label).not.toContain('本次读取')
+    }
     expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, 1])
   }))
 
@@ -1991,7 +2090,7 @@ test.each(['removed', 'new generation', 'stale opener'])('no focus handoff for a
   withReturn(async visit => {
     const ui = await visit.enter()
     const detail = { request_id: 'req_a' }
-    if (reason === 'stale opener') ui.state.displayed.value = { ...page(1, 70), scope: 'other', items: [current] }
+    if (reason === 'stale opener') ui.state.displayed.value = { ...page(1, 70, [saved]), scope: 'other' }
     ui.state.showDetail(detail, true)
     visit.history.state.current = stringifyQuery(detail)
     await nextTick()
@@ -2001,7 +2100,7 @@ test.each(['removed', 'new generation', 'stale opener'])('no focus handoff for a
     const anchor = mock(), focus = mock()
     back.state.historySection.value = { focus: anchor, matches: () => true }
     back.state.historyResults.value = { focusRow: focus }
-    back.history[0].reply({ ...page(1, 1), items: reason === 'removed' ? [] : [current] })
+    back.history[0].reply(page(1, reason === 'removed' ? 0 : 1, [saved]))
     await flush()
     back.state.closeDetail()
     visit.history.state.current = ''
@@ -2010,7 +2109,7 @@ test.each(['removed', 'new generation', 'stale opener'])('no focus handoff for a
     if (reason !== 'removed') expect(focus).not.toHaveBeenCalled()
     focus.mockClear()
     void back.state.load()
-    back.history[1].reply({ ...page(1, 70), items: [current] })
+    back.history[1].reply(page(1, 70, [saved]))
     await flush()
     expect(focus).not.toHaveBeenCalled()
   }))
@@ -2089,7 +2188,7 @@ test.each(['link', 'finished', 'filtered', 'gone', 'session', 'cleared', 'failed
   'a returned active detail cannot claim another button or a later response: %s', reason =>
     withReturn(async visit => {
       const ui = await reopenedActive(visit, reason === 'link')
-      ui.history[0].reply({ ...page(1, 60), items: reason === 'finished' ? [current] : [] })
+      ui.history[0].reply(page(1, 60, reason === 'finished' ? [saved] : []))
       await flush()
       await ui.close()
       if (reason === 'session') setToken('')
