@@ -9,7 +9,7 @@ import SettingsCardHeader from '@/components/settings/SettingsCardHeader.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
 import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { proxyOverviewKey, proxyWritePhase, useProxyScroll } from '@/composables/proxyOverview.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
 
@@ -63,7 +63,7 @@ const exitGroups = computed<ExitGroup[]>(() => {
 
 const totalAccounts = computed(() => status.value?.accounts.length ?? 0)
 
-const reads = useLatest()
+const reads = useReadOwner()
 const slot = inject(proxyOverviewKey, null)
 const { editor, activateEditor, clearEditor } = useProxyScroll(
   slot?.scroll, () => loading.value ? undefined : !!status.value && !error.value,
@@ -83,7 +83,6 @@ let readAt = 0
 onBeforeUnmount(() => {
   attached = false
   submittedFields = undefined
-  reads.invalidate()
   if (!slot || !status.value || session !== getTokenGeneration()) return
   slot.last = {
     session, readAt, configured: !!status.value.global_proxy, bridge: status.value.bridge?.available,
@@ -116,12 +115,13 @@ function groupSourceLabel(group: ExitGroup) {
 
 async function load(): Promise<boolean | typeof refreshSuperseded> {
   if (!active() || phase.value === 'writing') return refreshSuperseded
-  const latest = reads.begin()
-  const current = () => active() && latest()
+  const signal = reads.begin()
+  if (!signal) return refreshSuperseded
+  const current = () => active() && reads.owns(signal)
   loading.value = true
   error.value = ''
   try {
-    const next = await operationsApi.proxies()
+    const next = await operationsApi.proxies(signal)
     if (!current()) return refreshSuperseded
     // Empty bodies and malformed rows are not evidence of a direct or empty route.
     if (typeof next?.global_proxy !== 'string' || typeof next.signer !== 'string'
@@ -142,6 +142,7 @@ async function load(): Promise<boolean | typeof refreshSuperseded> {
     return false
   } finally {
     if (current()) loading.value = false
+    reads.finish(signal)
   }
 }
 
@@ -161,7 +162,7 @@ async function save({ currentTarget }: SubmitEvent) {
   const fields = (currentTarget as HTMLFormElement).querySelectorAll<DraftField>('input, select')
   submittedFields = new Map(Array.from(fields, field => [field, field.value] as const))
   const known = !!status.value && !loading.value && !error.value
-  reads.invalidate()
+  reads.cancel()
   phase.value = 'writing'
   loading.value = true
   error.value = ''

@@ -834,31 +834,41 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	s.writeReportJSON(w, r, response)
 }
 
+type proxyAccountStatus struct {
+	AccountID string `json:"account_id"`
+	Enabled   bool   `json:"enabled"`
+	Name      string `json:"name"`
+	Proxy     string `json:"proxy"`
+	Source    string `json:"source"`
+}
+
 func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/proxies")
 	if path == "" && r.Method == http.MethodGet {
 		globalProxy := s.globalProxyURL()
-		accs := make([]map[string]any, 0)
+		display := logging.RedactText(globalProxy)
+		source := "direct"
+		if globalProxy != "" {
+			source = "global"
+		}
+		accs := []proxyAccountStatus{}
 		if s.Store != nil {
-			for _, m := range s.Store.List() {
-				proxy := ""
-				source := "direct"
-				if m.ProxyURL != nil && strings.TrimSpace(*m.ProxyURL) != "" {
-					proxy = strings.TrimSpace(*m.ProxyURL)
-					source = "account"
-				} else if globalProxy != "" {
-					proxy = globalProxy
-					source = "global"
+			accs = accounts.ProjectList(s.Store, func(m accounts.Meta) proxyAccountStatus {
+				row := proxyAccountStatus{AccountID: m.ID, Enabled: m.Enabled, Name: m.Name, Proxy: display, Source: source}
+				if m.ProxyURL != nil {
+					if proxy := strings.TrimSpace(*m.ProxyURL); proxy != "" {
+						row.Proxy, row.Source = logging.RedactText(proxy), "account"
+					}
 				}
-				accs = append(accs, map[string]any{"account_id": m.ID, "name": m.Name, "enabled": m.Enabled, "source": source, "proxy": logging.RedactText(proxy)})
-			}
+				return row
+			})
 		}
 		signerURL := ""
 		if s.Signer != nil {
 			signerURL = s.Signer.ServerURL()
 		}
 		s.writeJSON(w, 200, map[string]any{
-			"global_proxy": logging.RedactText(globalProxy),
+			"global_proxy": display,
 			"signer":       logging.RedactText(signerURL),
 			"bridge":       proxybridge.Stats(),
 			"accounts":     accs,

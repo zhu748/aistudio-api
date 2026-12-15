@@ -345,8 +345,8 @@ export const operationsApi = {
     query.set('items_only', 'true')
     return request<LogPage>(`/api/logs/history?${query}`, { signal })
   },
-  proxies() {
-    return request<ProxyStatus>('/api/proxies')
+  proxies(signal?: AbortSignal) {
+    return request<ProxyStatus>('/api/proxies', { signal })
   },
   saveProxy(proxy_url: string) {
     return request<{ note: string }>('/api/proxies/global', {
