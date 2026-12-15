@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import FieldHelpTip from './FieldHelpTip.vue'
 
+// Forward native range and accessibility attributes to the input, not its wrapper.
+defineOptions({ inheritAttrs: false })
+
 interface Props {
+  id?: string
   modelValue: string | number | null | undefined
   label: string
   description?: string
@@ -13,6 +17,7 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  id: undefined,
   description: '',
   placeholder: '',
   type: 'text',
@@ -51,7 +56,10 @@ function handleInput(e: Event) {
   <div class="space-y-1.5">
     <div class="flex items-center justify-between gap-2">
       <div class="flex items-center gap-1 min-w-0">
-        <label class="block text-xs font-semibold text-slate-700 truncate">
+        <label
+          :for="id"
+          class="block text-xs font-semibold text-slate-700 truncate"
+        >
           {{ label }}
         </label>
         <FieldHelpTip
@@ -68,6 +76,8 @@ function handleInput(e: Event) {
     </div>
 
     <input
+      :id="id"
+      v-bind="$attrs"
       :type="type"
       :value="modelValue ?? ''"
       :placeholder="placeholder"

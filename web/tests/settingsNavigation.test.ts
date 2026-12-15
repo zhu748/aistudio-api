@@ -1898,6 +1898,89 @@ async function mountLogging() {
   return { ...ui, inventory, save, clear, section, select, keep, button, submit, remove, edit, toasts }
 }
 
+test('deleting the last digit does not insert 10; default and save require separate clicks', async () => {
+  const ui = await mountLogging()
+  ui.read.mockResolvedValue({ ...updated, upstream_snapshot_keep: 42 })
+  await refreshCurrentPage()
+  ui.keep().fire('onUpdate:modelValue', '4')
+  ui.keep().fire('onUpdate:modelValue', null)
+  await settingsTick()
+  expect(ui.keep().props['model-value']).toBe('')
+  expect(ui.button('保存日志配置').props.disabled).toBeTrue()
+  await ui.submit()
+  expect(ui.save).not.toHaveBeenCalled()
+  ui.button('使用默认值 10').fire('onClick')
+  await settingsTick()
+  expect(ui.keep().props['model-value']).toBe('10')
+  expect(ui.button('保存日志配置').props.disabled).toBeFalse()
+  expect(ui.save).not.toHaveBeenCalled()
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ upstream_snapshot_keep: 10 }]])
+  expect(ui.clear).not.toHaveBeenCalled()
+})
+
+test('invalid native numbers cannot offer the clear shortcut or send other dirty fields', async () => {
+  const ui = await mountLogging()
+  ui.edit()
+  for (const text of ['', '1e10', '1e-999', '7.0000000000000001', '-1', '1001']) {
+    ui.keep().fire('onUpdate:modelValue', text)
+    await nextTick()
+    expect(ui.keep().props['model-value']).toBe(text)
+    expect(ui.keep().props['aria-invalid']).toBeTrue()
+    expect(ui.button('使用默认值 10')).toBeUndefined()
+    expect(ui.button('保存日志配置').props.disabled).toBeTrue()
+    await ui.submit()
+    expect(ui.save).not.toHaveBeenCalled()
+  }
+  ui.keep().fire('onUpdate:modelValue', '1.0e1')
+  await nextTick()
+  expect(ui.keep().props['model-value']).toBe('1.0e1')
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ level: 'WARNING' }]])
+})
+
+test('retention spelling survives category changes and a rejected save, not a newer clean value', async () => {
+  const ui = await mountLogging()
+  ui.save.mockRejectedValueOnce(new ApiError(400, 'invalid'))
+  for (const text of ['2', '', '2e1', '2e12']) {
+    ui.keep().fire('onUpdate:modelValue', text)
+    await nextTick()
+    expect(ui.keep().props['model-value']).toBe(text)
+  }
+  ui.keep().fire('onUpdate:modelValue', '0005')
+  ui.tab('transport').fire('onClick'); await settingsTick()
+  ui.tab('general').fire('onClick'); await settingsTick()
+  expect(ui.keep().props['model-value']).toBe('0005')
+  await ui.submit(); await settingsTick()
+  expect(ui.keep().props['model-value']).toBe('0005')
+  expect(ui.save.mock.calls).toEqual([[{ upstream_snapshot_keep: 5 }]])
+  ui.read.mockResolvedValueOnce({ ...updated, upstream_snapshot_keep: 5 })
+  await refreshCurrentPage()
+  await ui.submit()
+  expect(ui.save).toHaveBeenCalledTimes(1)
+  ui.read.mockResolvedValueOnce({ ...updated, upstream_snapshot_keep: 67 })
+  await refreshCurrentPage()
+  expect(ui.keep().props['model-value']).toBe('67')
+})
+
+test('a late logging receipt and re-read cannot turn a newer empty edit into a default', async () => {
+  const ui = await mountLogging()
+  const ack = Promise.withResolvers<typeof logged>()
+  ui.save.mockReturnValueOnce(ack.promise)
+  ui.keep().fire('onUpdate:modelValue', '07')
+  const saving = ui.submit()
+  ui.keep().fire('onUpdate:modelValue', null)
+  ui.read.mockResolvedValue({ ...updated, upstream_snapshot_keep: 7 })
+  ack.resolve({ ...logged, upstream_snapshot_keep: 7 })
+  await saving; await settingsTick()
+  expect(ui.keep().props['model-value']).toBe('')
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ upstream_snapshot_keep: 7 }]])
+  ui.keep().fire('onUpdate:modelValue', '0')
+  await ui.submit()
+  expect(ui.save.mock.calls.at(-1)).toEqual([{ upstream_snapshot_keep: 0 }])
+})
+
 // Hold the reads across a real settings remount. The toolbar can be used
 // before the form appears, or after the form but before the count.
 test.each([true, false])('the settings toolbar waits for an initial inventory failure (config pending: %p)', async slow => {

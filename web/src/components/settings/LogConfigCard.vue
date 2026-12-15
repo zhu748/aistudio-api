@@ -37,7 +37,7 @@ const props = defineProps<{
 
 const toast = useToastStore()
 const draft = useLoggingDraft(props.initialConfig ?? {})
-const { form, debugEnvActive } = draft
+const { form, debugEnvActive, snapshotEdit } = draft
 watch(() => props.initialConfig, cfg => { if (cfg) draft.receive(cfg) })
 
 const session = getTokenGeneration()
@@ -106,7 +106,7 @@ const logLevels = [
 
 function disabled(action: LoggingAction) {
   if (!props.initialConfig || pending.value) return true
-  if (action === 'save') return false
+  if (action === 'save') return !!snapshotEdit.value?.invalid
   const stats = snapshotStats.value
   return !(stats?.success || (action === 'all' && stats?.error))
 }
@@ -301,13 +301,38 @@ async function handleWrite(action: LoggingAction) {
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div class="min-w-0 space-y-1.5">
           <ConfigInput
-            :model-value="form.upstream_snapshot_keep"
+            id="settings-snapshot-keep"
+            :model-value="snapshotEdit?.text ?? form.upstream_snapshot_keep"
             type="number"
             preserve-number-text
             label="成功快照保留条数"
-            placeholder="10"
-            @update:model-value="draft.editSnapshotKeep"
+            required
+            min="0"
+            max="1000"
+            step="1"
+            :aria-invalid="!!snapshotEdit?.invalid"
+            aria-describedby="settings-snapshot-hint"
+            @update:model-value="draft.inputSnapshotKeep"
           />
+          <div
+            id="settings-snapshot-hint"
+            role="status"
+            class="flex flex-wrap items-center gap-x-2 text-xs min-h-7"
+            :class="snapshotEdit?.invalid ? 'text-amber-800' : 'text-slate-600'"
+          >
+            <template v-if="snapshotEdit?.cleared">
+              请输入条数，或
+              <Button
+                size="xs"
+                @click="draft.editSnapshotKeep(null)"
+              >
+                使用默认值 10
+              </Button>
+            </template>
+            <template v-else>
+              {{ snapshotEdit?.invalid ? '请输入 0 至 1000 的整数。' : '范围：0 至 1000 条。' }}
+            </template>
+          </div>
           <p class="text-xs leading-relaxed text-slate-600">
             保存后按生效值清理。设为 0 并生效后，将停止采集并清理当前目录的成功快照。错误快照另受文件数和保留天数限制，两类快照共享容量上限。
           </p>

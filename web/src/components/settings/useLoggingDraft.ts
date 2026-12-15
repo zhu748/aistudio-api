@@ -26,6 +26,9 @@ export function useLoggingDraft(initial: LoggingConfig) {
   const afterSubmit = shallowReactive<Partial<Form>>({})
   const form = computed<Readonly<Form>>(() => ({ ...accepted.value, ...local, ...afterSubmit }))
   const debugEnvActive = ref(Boolean(initial.debug_env_active))
+  // Keep the numeric comparison in the normal per-field merge, but don't
+  // feed its canonical value back to the browser between keystrokes.
+  const snapshotEdit = shallowRef<{ text: string; invalid: boolean; cleared: boolean }>()
   let changedByRead: Set<ServerField> | undefined
 
   function edit<K extends Field>(key: K, value: Form[K]) {
@@ -37,12 +40,21 @@ export function useLoggingDraft(initial: LoggingConfig) {
     else target[key] = value
   }
 
+  function inputSnapshotKeep(value: string | number | null) {
+    const text = String(value ?? '')
+    const keep = parseSnapshotKeep(text)
+    edit('upstream_snapshot_keep', String(keep ?? text))
+    // Both empty and badInput block saving. Only an actual clear offers a reset.
+    snapshotEdit.value = { text, invalid: keep === undefined, cleared: value === null }
+  }
+
   function editSnapshotKeep(value: string | number | null) {
-    const text = String(value ?? 10) // An intentional clear restores the displayed default.
-    edit('upstream_snapshot_keep', String(parseSnapshotKeep(text) ?? text))
+    // Only an explicit reset, not deleting the last digit, requests the default.
+    inputSnapshotKeep(value ?? 10)
   }
 
   function receive(cfg: LoggingConfig, saved = false) {
+    const previousKeep = form.value.upstream_snapshot_keep
     const next = formValues(cfg)
     function serverValue<T>(key: ServerField, previous: T, incoming: T): T {
       if (!saved && previous !== incoming) changedByRead?.add(key)
@@ -66,6 +78,7 @@ export function useLoggingDraft(initial: LoggingConfig) {
     }
     for (const key of Object.keys(next) as Field[]) merge(key)
     accepted.value = next
+    if (previousKeep !== form.value.upstream_snapshot_keep) snapshotEdit.value = undefined
     debugEnvActive.value = serverValue('debug_env_active', debugEnvActive.value, Boolean(cfg.debug_env_active))
   }
 
@@ -96,5 +109,5 @@ export function useLoggingDraft(initial: LoggingConfig) {
     }
   }
 
-  return { form, debugEnvActive, edit, editSnapshotKeep, receive, beginSave, endSave }
+  return { form, debugEnvActive, edit, editSnapshotKeep, snapshotEdit, inputSnapshotKeep, receive, beginSave, endSave }
 }
