@@ -1,25 +1,35 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, defineComponent, h } from 'vue'
+import { createRenderer, defineComponent, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { ApiError, getToken, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { systemApi } from '../src/api/system.ts'
 import { accountsApi } from '../src/api/accounts.ts'
+import { useAccountsStore } from '../src/stores/accounts.ts'
+import { Node, renderer as controls } from './dashboardRenderer.ts'
 import type { Account, AccountPreset } from '../src/types/accounts.ts'
 
 // Mount the actual view setup and Pinia actions; control the POST and follow-up GET separately.
 plugin({ name: 'snapshot-view-test', setup(build) {
-  build.onLoad({ filter: /.*/, namespace: 'snapshot-view' }, async () => {
+  build.onLoad({ filter: /.*/, namespace: 'snapshot-view' }, async ({ path: name }) => {
     const path = `${import.meta.dir}/../src/views/AccountsView.vue`
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
-    return { contents: compileScript(descriptor, { id: 'snapshot' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'snapshot', inlineTemplate: name === 'Render' }).content, loader: 'ts' }
   })
   build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) =>
-    importer === 'snapshot-view:Accounts' ? { path, namespace: 'snapshot-child' } : undefined)
-  build.onLoad({ filter: /.*/, namespace: 'snapshot-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
+    importer?.startsWith('snapshot-view:') && !path.endsWith('/Button.vue') ? { path, namespace: 'snapshot-child' } : undefined)
+  build.onLoad({ filter: /.*/, namespace: 'snapshot-child' }, ({ path }) => {
+    const child = path.endsWith('/Modal.vue') ? defineComponent({
+      props: ['modelValue'], setup(props, { slots }) {
+        return () => props.modelValue ? h('dialog', [slots.default?.(), slots.footer?.()]) : null
+      },
+    }) : () => null
+    return { exports: { default: child }, loader: 'object' }
+  })
 } })
+const { default: Rendered } = await import('snapshot-view:Render')
 const { default: View } = await import('snapshot-view:Accounts')
 
 function gate<T>() {
@@ -321,3 +331,85 @@ test.each(['unchanged', 'whitespace', 'edit back', 'new name', 'new note', 'new 
     } finally { stop() }
   },
 )
+
+// Render the real view and Button. Model the active element only within the preview;
+// browser Tab order and the dialog's focus trap are separate from this handoff.
+test.each(['empty', 'enabled', 'moved', 'closed', 'changed'])('snapshot retry through failure and recovery: %s', async mode => {
+  const root = new Node('root')
+  const pinia = createPinia(), store = useAccountsStore(pinia)
+  const app = controls.createApp(Rendered).use(pinia)
+  const first = gate<Account[]>(), second = gate<Account[]>()
+  let reads = 0
+  store.$onAction(({ name }) => { if (name === 'fetchAll') reads++ })
+  const list = spyOn(accountsApi, 'list').mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+  spyOn(accountsApi, 'getActive').mockResolvedValue(null)
+  spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
+  const post = spyOn(accountsApi, 'createSnapshotPreset')
+  const button = (label: string) => root.find('button').find(n => n.label.trim() === label)
+  const click = (node: Node) => (node.props.onClick as () => unknown)()
+  if (mode === 'changed') {
+    store.accounts = [row('old')]
+    store.listReady = true
+  }
+  app.mount(root)
+  try {
+    click(button('保存当前方案')!)
+    await nextTick()
+    const name = root.find('input')[0]!
+    const preview = root.find('div', 'group').find(n => n.props['aria-label'] === '启用名单预览')!
+    const doc = { activeElement: name }
+    const focus = mock(() => { doc.activeElement = preview })
+    if (preview) Object.assign(preview, {
+      ownerDocument: doc,
+      contains(n: Node) { return preview.find(n.tag).includes(n) },
+      focus,
+    })
+    name.value = '草稿'
+    name.dispatchEvent(new Event('input'))
+    store.listReady = false
+    await nextTick()
+    const retry = button('刷新账号列表')!
+    doc.activeElement = retry
+    const read = click(retry)
+    click(retry)
+    await nextTick()
+    expect(button('刷新账号列表')).toBe(retry)
+    expect(retry.props).toMatchObject({ 'aria-disabled': true, 'aria-busy': true, disabled: false })
+    click(retry)
+    expect(reads).toBe(1)
+    expect(button('确认保存')!.props.disabled).toBe(true)
+    first.reject(new Error('503'))
+    await read
+    await nextTick()
+    expect(button('刷新账号列表')).toBe(retry)
+    expect(retry.props).toMatchObject({ 'aria-disabled': false, 'aria-busy': false })
+    expect(doc.activeElement).toBe(retry)
+    const recovery = click(retry)
+    if (mode === 'moved') doc.activeElement = name
+    if (mode === 'closed') click(button('取消')!)
+    await nextTick()
+    second.resolve(mode === 'empty' ? [] : [row('new')])
+    await recovery
+    await nextTick()
+    expect(button('刷新账号列表')).toBeUndefined()
+    if (mode === 'closed') {
+      expect(root.find('dialog')).toHaveLength(0)
+      expect(focus).not.toHaveBeenCalled()
+    } else {
+      expect(preview).toBeDefined()
+      expect(doc.activeElement).toBe(mode === 'moved' ? name : preview)
+      expect(name.value).toBe('草稿')
+      expect(button('确认保存')!.props.disabled).toBe(mode === 'changed')
+      if (mode === 'changed') {
+        expect(preview.label).toContain('移出：old')
+        doc.activeElement = button('使用最新名单')!
+        click(doc.activeElement)
+        await nextTick()
+        expect(doc.activeElement).toBe(preview)
+      }
+      expect(preview.label).toContain(mode === 'empty' ? '停用全部账号' : 'new')
+    }
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(post).not.toHaveBeenCalled()
+  } finally { app.unmount() }
+})

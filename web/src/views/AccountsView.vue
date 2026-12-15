@@ -151,6 +151,20 @@ const snapshotChanges = computed(() => {
   return added.length || removed.length ? { added: added.join('、'), removed: removed.join('、') } : undefined
 })
 
+// 核对、变更和已确认三种预览相互替换。只在即将移除的控件仍有焦点时，
+// 在 DOM 更新前交给同一预览区，不让下一次 Enter 直接接受变更或保存。
+const snapshotPreview = shallowRef<HTMLElement>()
+watch([() => !!snapshotCurrent.value, () => !!snapshotChanges.value], () => {
+  const preview = snapshotPreview.value
+  if (snapshotModalOpen.value && preview?.contains(preview.ownerDocument.activeElement)) {
+    preview.focus({ preventScroll: true })
+  }
+})
+
+function retrySnapshot() {
+  if (snapshotModalOpen.value && !snapshotCurrent.value && !accountsStore.loading) return readPool()
+}
+
 function reviewSnapshot() {
   if (!snapshotSaving.value && snapshotChanges.value) snapshotBase.value = snapshotCurrent.value
 }
@@ -441,67 +455,78 @@ const duplicateNames = computed(() => {
     >
       <div class="space-y-3.5 text-xs">
         <div
-          v-if="!snapshotCurrent"
-          class="space-y-2 text-amber-800"
-          role="alert"
+          ref="snapshotPreview"
+          tabindex="-1"
+          role="group"
+          aria-label="启用名单预览"
+          class="rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-500"
         >
-          <p>{{ accountsStore.loading ? '正在核对启用名单…' : '账号列表未就绪或与调度状态不一致，请刷新后再保存。' }}</p>
-          <Button
-            v-if="!accountsStore.loading"
-            size="xs"
-            @click="readPool"
-          >
-            刷新账号列表
-          </Button>
-        </div>
-        <div
-          v-else-if="snapshotChanges"
-          class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-amber-900"
-        >
-          <p role="alert">
-            启用名单已变化，现有 {{ snapshotCurrent.size }} 个账号。请核对后再保存。
-          </p>
           <div
-            class="max-h-24 overflow-y-auto leading-5 wrap-anywhere"
-            tabindex="0"
+            v-if="!snapshotCurrent"
+            class="space-y-2 text-amber-800"
           >
-            <p v-if="snapshotChanges.added">
-              新增：{{ snapshotChanges.added }}
+            <p role="status">
+              {{ accountsStore.loading ? '正在核对启用名单…' : '名单未就绪或与调度状态不一致，请刷新。' }}
             </p>
-            <p v-if="snapshotChanges.removed">
-              移出：{{ snapshotChanges.removed }}
+            <Button
+              size="xs"
+              :aria-disabled="accountsStore.loading"
+              :aria-busy="accountsStore.loading"
+              class="aria-disabled:cursor-wait aria-disabled:opacity-50"
+              @click="retrySnapshot"
+            >
+              刷新账号列表
+            </Button>
+          </div>
+          <div
+            v-else-if="snapshotChanges"
+            class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-amber-900"
+          >
+            <p role="alert">
+              启用名单已变化，现有 {{ snapshotCurrent.size }} 个账号。请核对后再保存。
+            </p>
+            <div
+              class="max-h-24 overflow-y-auto leading-5 wrap-anywhere"
+              tabindex="0"
+            >
+              <p v-if="snapshotChanges.added">
+                新增：{{ snapshotChanges.added }}
+              </p>
+              <p v-if="snapshotChanges.removed">
+                移出：{{ snapshotChanges.removed }}
+              </p>
+            </div>
+            <Button
+              size="xs"
+              :disabled="snapshotSaving"
+              @click="reviewSnapshot"
+            >
+              使用最新名单
+            </Button>
+          </div>
+          <div
+            v-else-if="snapshotBase"
+            class="space-y-1.5 p-2.5 bg-brand-50/60 border border-brand-200/70 rounded-lg text-slate-700 tabular-nums"
+          >
+            <p>当前快照将记录 <strong class="text-brand-700 font-mono">{{ snapshotBase.size }}</strong> 个已启用账号</p>
+            <details v-if="snapshotBase.size">
+              <summary class="cursor-pointer text-brand-700">
+                查看账号 ID
+              </summary>
+              <p
+                tabindex="0"
+                class="mt-1 max-h-24 overflow-y-auto leading-5 wrap-anywhere"
+              >
+                {{ snapshotIds }}
+              </p>
+            </details>
+            <p
+              v-else
+              class="text-amber-800"
+            >
+              应用此方案时会停用全部账号。
             </p>
           </div>
-          <Button
-            size="xs"
-            :disabled="snapshotSaving"
-            @click="reviewSnapshot"
-          >
-            使用最新名单
-          </Button>
-        </div>
-        <div
-          v-else-if="snapshotBase"
-          class="space-y-1.5 p-2.5 bg-brand-50/60 border border-brand-200/70 rounded-lg text-slate-700 tabular-nums"
-        >
-          <p>当前快照将记录 <strong class="text-brand-700 font-mono">{{ snapshotBase.size }}</strong> 个已启用账号</p>
-          <details v-if="snapshotBase.size">
-            <summary class="cursor-pointer text-brand-700">
-              查看账号 ID
-            </summary>
-            <p
-              tabindex="0"
-              class="mt-1 max-h-24 overflow-y-auto leading-5 wrap-anywhere"
-            >
-              {{ snapshotIds }}
-            </p>
-          </details>
-          <p
-            v-else
-            class="text-amber-800"
-          >
-            应用此方案时会停用全部账号。
-          </p>
         </div>
         <div class="space-y-1.5">
           <label
