@@ -1,5 +1,6 @@
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
 import type { UpdateLoggingConfigRequest, UpdateLoggingConfigResponse } from '@/types/system.ts'
+import { integerInput } from './integerInput.ts'
 
 type LoggingConfig = Partial<UpdateLoggingConfigResponse>
 
@@ -17,18 +18,7 @@ type Form = ReturnType<typeof formValues>
 type Field = keyof Form
 type ServerField = Field | 'debug_env_active'
 
-// Check decimal digits before accepting a Number: both 1e-999 and
-// 2.0000000000000001 round to integers, but neither is a retention count.
-function parseSnapshotKeep(raw: string): number | undefined {
-  const match = /^-?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(raw)
-  if (!match) return
-  const [, whole, fraction = '', exponent = '0'] = match
-  const digits = whole + fraction
-  const point = Math.max(0, whole.length + Number(exponent))
-  if (!digits || /[1-9]/.test(digits.slice(point))) return
-  const keep = Number(raw)
-  if (Number.isInteger(keep) && keep >= 0 && keep <= 1000) return keep
-}
+const parseSnapshotKeep = (raw: string) => integerInput(raw, 0, 1000)
 
 export function useLoggingDraft(initial: LoggingConfig) {
   const accepted = shallowRef(formValues(initial))

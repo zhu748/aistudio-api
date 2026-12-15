@@ -18,7 +18,9 @@ import { useKeepaliveSettings } from './useKeepaliveSettings.ts'
 const props = defineProps<{ visible: boolean; yamlRevision?: string | null }>()
 const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
-const { current, draft, comparing, problem, busy, pending, canSave, canKeep, reload, save } = useKeepaliveSettings(
+const {
+  current, draft, comparing, problem, busy, pending, seconds, revisionReady, canSave, canKeep, reload, save,
+} = useKeepaliveSettings(
   () => props.visible, systemApi, ({ url }) => {
     emit('saved')
     toast.success(url ? '保活配置已保存并生效' : '保活配置已保存（URL 为空，保活任务已停止）')
@@ -42,8 +44,9 @@ const yamlValues = computed(() => current.value && {
 })
 
 const intervalHint = computed(() => {
-  if (Number(draft.value.interval) < 30) return '间隔较短，出站请求较频繁'
-  if (Number(draft.value.interval) > 600) return '间隔较长，防冻结效果可能不足'
+  if (seconds.value === undefined) return '请输入 5 至 86400 的整数。'
+  if (seconds.value < 30) return '间隔较短，出站请求较频繁'
+  if (seconds.value > 600) return '间隔较长，防冻结效果可能不足'
   return ''
 })
 </script>
@@ -92,7 +95,7 @@ const intervalHint = computed(() => {
       class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
     >
       <p v-if="problem">
-        {{ problem }} {{ current && !canSave ? '已保留表单，请先重新读取。' : '' }}
+        {{ problem }} {{ current && !revisionReady ? '已保留表单，请先重新读取。' : '' }}
       </p>
       <p v-else-if="comparing">
         已读取最新保活配置。只保留你改动的字段，请核对后再保存。
@@ -101,7 +104,7 @@ const intervalHint = computed(() => {
         尚未读取保活配置，无法保存。
       </p>
       <dl
-        v-if="current && (comparing || !canSave)"
+        v-if="current && (comparing || !revisionReady)"
         class="space-y-1 break-all"
       >
         <div>
@@ -131,7 +134,7 @@ const intervalHint = computed(() => {
       </dl>
       <div class="flex flex-wrap gap-2">
         <Button
-          v-if="canKeep && problem && !canSave"
+          v-if="canKeep && problem && !revisionReady"
           size="xs"
           :disabled="pending"
           @click="reload(true)"
@@ -139,7 +142,7 @@ const intervalHint = computed(() => {
           保留草稿并读取最新值
         </Button>
         <Button
-          v-if="!canSave"
+          v-if="!revisionReady"
           size="xs"
           :disabled="pending"
           @click="reload()"
@@ -226,13 +229,19 @@ const intervalHint = computed(() => {
             class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300/70"
           >环境变量注入</span>
         </label>
-        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-semibold bg-brand-50 text-brand-700 border border-brand-200/70">
-          {{ draft.interval }}s
+        <span
+          v-if="seconds !== undefined"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-semibold bg-brand-50 text-brand-700 border border-brand-200/70"
+        >
+          {{ seconds }}s
         </span>
       </div>
       <input
         id="settings-keepalive-interval"
-        v-model.number="draft.interval"
+        :value="draft.interval"
+        :aria-invalid="seconds === undefined"
+        :aria-describedby="intervalHint ? 'settings-keepalive-interval-hint' : undefined"
+        required
         :disabled="editingDisabled"
         type="number"
         min="5"
@@ -240,15 +249,18 @@ const intervalHint = computed(() => {
         step="1"
         class="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 transition-all"
         :class="intervalInjected ? 'border-amber-300' : ''"
+        @input="draft.interval = ($event.target as HTMLInputElement).value"
       >
       <p
         v-if="intervalHint"
-        class="text-[11px] text-slate-400"
+        id="settings-keepalive-interval-hint"
+        class="text-xs"
+        :class="seconds === undefined ? 'text-amber-800' : 'text-slate-600'"
       >
         {{ intervalHint }}
       </p>
       <p
-        v-if="(showStored || intervalInjected) && yamlValues && yamlValues.interval !== draft.interval"
+        v-if="(showStored || intervalInjected) && yamlValues && yamlValues.interval !== seconds"
         class="text-[11px] text-slate-400"
       >
         配置文件落盘值：<code class="font-mono">{{ yamlValues.interval }}s</code>（保存后将被面板值覆盖）

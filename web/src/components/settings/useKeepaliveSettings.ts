@@ -6,6 +6,7 @@ import { ApiError } from '@/api/client.ts'
 import type { systemApi } from '@/api/system.ts'
 import type { KeepaliveConfig } from '@/types/keepalive.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import { integerInput } from './integerInput.ts'
 
 type Api = Pick<typeof systemApi, 'getKeepaliveConfig' | 'updateKeepaliveConfig'>
 type Draft = { url: string; interval: number | string; allow_private: boolean }
@@ -40,7 +41,11 @@ export function useKeepaliveSettings(
     }, { flush: 'sync' })
   }
   watch(write.pending, pending => { if (!pending && !write.unchecked.value) touched.clear() })
-  const edited = (key: keyof Draft) => touched.has(key) || draft.value[key] !== base.value?.[key]
+  // Keep the native input text until validation; compare exact equivalents
+  // (e.g. 0060 and 60) by value when deciding which edits survive a read.
+  const seconds = computed(() => integerInput(String(draft.value.interval), 5, 86400))
+  const draftValue = (key: keyof Draft) => key === 'interval' ? seconds.value : draft.value[key]
+  const edited = (key: keyof Draft) => touched.has(key) || draftValue(key) !== base.value?.[key]
   const dirty = computed(() => !!base.value && keys.some(edited))
   const conflict = computed(() => {
     const a = base.value, b = current.value, d = draft.value
@@ -51,7 +56,7 @@ export function useKeepaliveSettings(
       return '保活地址与私网选项被分别修改，不能合并。请载入最新值后重新编辑。'
     }
     if (keys.some(key =>
-      edited(key) && b[key] !== a[key] && d[key] !== b[key])) {
+      edited(key) && b[key] !== a[key] && draftValue(key) !== b[key])) {
       return '同一字段在服务器和草稿中有不同改动。请载入最新值后重新编辑。'
     }
     return ''
@@ -60,8 +65,9 @@ export function useKeepaliveSettings(
     (current.value.yaml_revision !== base.value.yaml_revision || !sameDraft(current.value, base.value)))
   const problem = computed(() => readError.value || conflict.value || writeError.value?.message ||
     (stale.value ? '服务器保活配置有更新' : ''))
-  const canSave = computed(() => !!base.value && !busy.value && !write.tentative.value &&
+  const revisionReady = computed(() => !!base.value && !busy.value && !write.tentative.value &&
     !readError.value && !stale.value && !writeError.value?.needsRead)
+  const canSave = computed(() => revisionReady.value && seconds.value !== undefined)
   const canKeep = computed(() => !!base.value && !conflict.value)
   const reads = useReadOwner()
   let visit = 0
@@ -162,8 +168,8 @@ export function useKeepaliveSettings(
   }
 
   function save() {
-    if (!write.active() || !visible() || !canSave.value || !base.value) return
-    const interval = Math.min(86400, Math.max(5, Math.floor(Number(draft.value.interval) || 60)))
+    const interval = seconds.value
+    if (!write.active() || !visible() || !canSave.value || interval === undefined || !base.value) return
     const payload = { ...draft.value, interval, base_revision: base.value.yaml_revision }
     saving.value = true
     pendingWrite = write.submit(() => api.updateKeepaliveConfig(payload), value => {
@@ -192,5 +198,5 @@ export function useKeepaliveSettings(
     return read('observe')
   })
 
-  return { current, draft, comparing, problem, busy, pending: write.pending, canSave, canKeep, reload, save }
+  return { current, draft, comparing, problem, busy, pending: write.pending, seconds, revisionReady, canSave, canKeep, reload, save }
 }

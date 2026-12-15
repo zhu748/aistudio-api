@@ -246,3 +246,64 @@ test('validation failures do not force a reload before correcting a draft', asyn
     expect(form.problem.value).toBe('')
   } finally { close() }
 })
+
+test('invalid intervals cannot submit a substitute; correction uses the original revision', async () => {
+  const { form, reads, writes, close } = mount()
+  try {
+    reads[0]!.result.resolve(initial); await settle()
+    for (const invalid of ['', '1e', '60.000000000000001', '4.9999999999999999', '86400.000000000001',
+      0, -1, 4, 5.2, 86401, NaN, Infinity]) {
+      form.draft.value.interval = invalid
+      expect(form.canSave.value).toBeFalse()
+      expect(form.save()).toBeUndefined()
+      expect(writes).toHaveLength(0)
+      expect(form.draft.value.interval).toBe(invalid)
+    }
+    form.draft.value.interval = '7.3e1'
+    const save = form.save()
+    expect(writes[0]!.payload).toEqual({ url: '', interval: 73, allow_private: false, base_revision: initial.yaml_revision })
+    writes[0]!.result.resolve({ ...initial, interval: 73 }); await save
+    expect(reads).toHaveLength(1)
+  } finally { close() }
+})
+
+test('exact interval text compares by value both on refresh and on conflict recovery', async () => {
+  for (const [text, unchanged] of [['0060', true], ['6.0e1', true], ['90.00', false], ['900e-1', false]] as const) {
+    const { form, reads, writes, close } = mount()
+    try {
+      reads[0]!.result.resolve(initial); await settle()
+      form.draft.value.interval = text
+      const refresh = refreshCurrentPage()
+      reads[1]!.result.resolve(later); await refresh
+      expect(form.canSave.value).toBe(unchanged)
+      if (!unchanged) {
+        expect(form.canKeep.value).toBeTrue()
+        const keep = form.reload(true)
+        reads[2]!.result.resolve(later); await keep
+      }
+      const save = form.save()
+      expect(writes[0]!.payload).toEqual({ url: '', interval: 90, allow_private: true, base_revision: later.yaml_revision })
+      writes[0]!.result.resolve(later); await save
+    } finally { close() }
+  }
+})
+
+test('an unfinished interval survives a revision check and explicit keep without reopening save', async () => {
+  const { form, reads, writes, close } = mount()
+  try {
+    reads[0]!.result.resolve(initial); await settle()
+    form.draft.value.interval = ''
+    const refresh = refreshCurrentPage()
+    reads[1]!.result.resolve(policyOnly); await refresh
+    const keep = form.reload(true)
+    reads[2]!.result.resolve(policyOnly); await keep
+    expect(form.draft.value).toEqual({ url: '', interval: '', allow_private: true })
+    expect(form.canSave.value).toBeFalse()
+    expect(form.save()).toBeUndefined()
+    expect(writes).toHaveLength(0)
+    form.draft.value.interval = '86400'
+    const save = form.save()
+    expect(writes[0]!.payload).toEqual({ url: '', interval: 86400, allow_private: true, base_revision: later.yaml_revision })
+    writes[0]!.result.resolve({ ...policyOnly, interval: 86400 }); await save
+  } finally { close() }
+})

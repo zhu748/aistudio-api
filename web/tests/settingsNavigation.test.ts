@@ -74,6 +74,7 @@ class Host extends EventTarget {
   type(value: string) {
     this.value = value
     this.dispatchEvent(new Event('input'))
+    if (this.props.onInput) this.fire('onInput', { target: this })
   }
   scrollIntoView() { this.top = this.scrollPadding }
   focus() {
@@ -129,7 +130,10 @@ async function mount(component: Component = Page, props: Record<string, unknown>
       child.parent = parent
     },
     remove,
-    patchProp(el, key, _prev, value) { el.props[key] = value },
+    patchProp(el, key, _prev, value) {
+      el.props[key] = value
+      if (el.tag === 'input' && key === 'value') el.value = String(value)
+    },
     setText(el, text) { el.text = text },
     setElementText(el, text) { el.text = text; el.children = [] },
     parentNode: el => el.parent,
@@ -2342,3 +2346,29 @@ for (const card of ['reconnect', 'keepalive'] as const) {
     expect([String(u.field().value), u.read.mock.calls.length, u.reads.mock.calls.length]).toEqual([u.latest, before + 1, 2])
   })
 }
+
+test('keepalive: a rounded fraction remains invalid across categories, independent of a rejected save', async () => {
+  const u = await pendingTransport('keepalive')
+  await u.back()
+  await u.finish(new ApiError(400, 'detached'))
+  await u.edit('80')
+  u.put.mockRejectedValueOnce(new ApiError(400, 'rejected'))
+  await u.submit()
+  expect(u.panel().content).toContain('rejected')
+  await u.edit('60.000000000000001')
+  await u.show('general')
+  await u.show('transport')
+  expect(u.field().value).toBe('60.000000000000001')
+  expect(u.field().props['aria-invalid']).toBeTrue()
+  expect(u.panel().content).toContain('请输入 5 至 86400 的整数')
+  expect(u.save().props.disabled).toBeTrue()
+  await u.submit()
+  expect(u.put).toHaveBeenCalledTimes(2)
+  expect(u.button('保留草稿并读取最新值')).toBeUndefined()
+  await u.edit('005')
+  expect(u.field().props['aria-invalid']).toBeFalse()
+  expect(u.save().props.disabled).toBeFalse()
+  u.put.mockResolvedValueOnce(heartbeat(5, 'b'))
+  await u.submit()
+  expect(u.put.mock.calls[2]).toEqual([{ url: '', interval: 5, allow_private: false, base_revision: 'a'.repeat(64) }])
+})
