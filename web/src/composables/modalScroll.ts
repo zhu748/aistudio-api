@@ -1,7 +1,8 @@
 import { shallowReactive } from 'vue'
 
-type NoticeHost = () => HTMLElement | null | undefined
-const owners = shallowReactive<{ id: string; layer: number; host?: NoticeHost }[]>([])
+type ElementRef = () => HTMLElement | null | undefined
+type Modal = { id: string; host: ElementRef; panel: ElementRef; close: () => void }
+const owners = shallowReactive<(Modal & { layer: number })[]>([])
 let layer = 0
 let previousOverflow = ''
 
@@ -19,17 +20,59 @@ export function topModal() {
   return owners.at(-1)
 }
 
-export function setModalScroll(id: string, open: boolean, host?: NoticeHost) {
-  const index = modalStackIndex(id)
-  if (open) {
-    if (index !== -1) return
-    if (!owners.length) {
-      previousOverflow = document.body.style.overflow
-      document.body.style.overflow = 'hidden'
+function isTabStop(node: HTMLElement) {
+  // Measuring controls in a closed disclosure can lay out the entire preview
+  // and even report a rectangle for a control that cannot take focus.
+  return node.tabIndex >= 0 && !node.matches(':disabled') &&
+    !node.closest('details:not([open]) > :not(summary)') && node.getClientRects().length > 0
+}
+
+function handleKeydown(e: KeyboardEvent) {
+  // 输入法候选窗口先处理 Escape 和 Tab，不关闭弹窗或移动焦点。
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+  const owner = topModal()
+  if (!owner) return
+  if (e.key === 'Escape') {
+    e.stopImmediatePropagation()
+    owner.close()
+  } else if (e.key === 'Tab') {
+    const dialog = owner.panel()
+    if (!dialog) return
+    const active = document.activeElement
+    const nodes = [
+      ...dialog.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, summary, [tabindex]'),
+    ]
+    const first = nodes.find(isTabStop)
+    const last = nodes.reverse().find(isTabStop)
+    // A loading button can become disabled while focused, or send focus back to the body.
+    const lostFocus = !dialog.contains(active) || active?.matches(':disabled')
+    const atEdge = e.shiftKey ? active === first || active === dialog : active === last
+    if (lostFocus || atEdge || !first) {
+      e.preventDefault()
+      const next = (e.shiftKey ? last : first) ?? dialog
+      next.focus()
     }
-    owners.push({ id, layer: ++layer, host })
-  } else if (index !== -1) {
-    owners.splice(index, 1)
-    if (!owners.length) document.body.style.overflow = previousOverflow
+  }
+}
+
+// The body can receive the key after a click on a non-focusable label.
+// Listen once for the whole stack, only while it owns the scroll lock.
+export function pushModal(owner: Modal) {
+  if (modalStackIndex(owner.id) !== -1) return
+  if (!owners.length) {
+    previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    window.addEventListener('keydown', handleKeydown)
+  }
+  owners.push({ ...owner, layer: ++layer })
+}
+
+export function removeModal(id: string) {
+  const index = modalStackIndex(id)
+  if (index === -1) return
+  owners.splice(index, 1)
+  if (!owners.length) {
+    window.removeEventListener('keydown', handleKeydown)
+    document.body.style.overflow = previousOverflow
   }
 }

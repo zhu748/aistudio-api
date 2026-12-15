@@ -4,15 +4,23 @@ import { createPinia, disposePinia } from 'pinia'
 import { useToastStore } from '../src/stores/toast.ts'
 import { createRenderer, effectScope, h, markRaw, nextTick, reactive, toRaw } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { useAccountsStore } from '../src/stores/accounts.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 
 plugin({ name: 'modal-fixture', setup(build) {
+  build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) => {
+    if (importer === 'modal-fixture:Layout') return { path, namespace: 'layout-child' }
+  })
+  build.onLoad({ filter: /.*/, namespace: 'layout-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
   build.onLoad({ filter: /.*/, namespace: 'modal-fixture' }, async ({ path }) => {
-    const filename = `${import.meta.dir}/../src/components/ui/${path === 'Toasts' ? 'ToastContainer' : 'Modal'}.vue`
+    const filename = path === 'Layout' ? `${import.meta.dir}/../src/components/layout/AppLayout.vue`
+      : `${import.meta.dir}/../src/components/ui/${path === 'Toasts' ? 'ToastContainer' : 'Modal'}.vue`
     const { descriptor } = parse(await Bun.file(filename).text(), { filename })
-    return { contents: compileScript(descriptor, { id: 'modal-fixture', inlineTemplate: path !== 'Modal' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'modal-fixture', inlineTemplate: path === 'Render' || path === 'Toasts' }).content, loader: 'ts' }
   })
 } })
+const { default: Layout } = await import('modal-fixture:Layout')
 const { default: Modal } = await import('modal-fixture:Modal')
 const { default: RenderedModal } = await import('modal-fixture:Render')
 const { default: ToastContainer } = await import('modal-fixture:Toasts')
@@ -36,7 +44,6 @@ afterEach(() => {
 
 function mountModals() {
   const window = new EventTarget()
-  const document = { body: { style: { overflow: 'clip' } }, activeElement: null as MockElement | null }
   class MockElement {
     isConnected = true
     disabled = false
@@ -46,6 +53,7 @@ function mountModals() {
     focus() { document.activeElement = this }
     getClientRects() { return [{}] }
   }
+  const document = { body: Object.assign(new MockElement(), { style: { overflow: 'clip' } }), activeElement: null as MockElement | null }
   Object.defineProperty(globalThis, 'window', { configurable: true, value: window })
   Object.defineProperty(globalThis, 'document', { configurable: true, value: document })
   Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: MockElement })
@@ -431,4 +439,146 @@ test('Escape and Tab selecting or dismissing IME candidates belong to the input 
   }
   key('Escape')
   expect(outer.props.modelValue).toBe(false)
+})
+
+// Use the same fake focus targets as the real Modal tests, but let the
+// layout handle drawer lifetime, history and the topbar handoff.
+async function mountDrawer() {
+  const fixture = mountModals()
+  const { outer, opener } = fixture
+  const state = { current: '/requests', position: 4 }
+  const media = Object.assign(new EventTarget(), { matches: false })
+  Object.assign(window, { matchMedia: () => media, history: { state } })
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { name: 'requests', path: '/requests', component: {} }, { name: 'accounts', path: '/accounts', component: {} },
+  ] })
+  await router.push(state.current)
+  const pinia = createPinia()
+  useAccountsStore(pinia).loading = true
+  let layout!: ReturnType<typeof Layout.setup>
+  const app = renderer.createApp({ setup() {
+    layout = Layout.setup({}, { expose() {} })
+    layout.sidebar.value = markRaw({ panel: outer.panel, focusDrawer: () => outer.first.focus() })
+    layout.main.value = markRaw(fixture.inner.last)
+    layout.topbar.value = markRaw({ focusMenu: () => opener.focus() })
+    return () => null
+  } }).use(pinia).use(router)
+  app.config.idPrefix = 'layout'
+  app.mount({})
+  const stop = cleanup!
+  cleanup = () => { app.unmount(); disposePinia(pinia); stop() }
+  opener.focus()
+  await layout.openSidebar()
+  return { ...fixture, layout, state, router, media }
+}
+
+test.each([false, true])('drawer recovers Tab after a label click and closes from body (shift=%s)', async shift => {
+  const { document, key, outer, opener, layout } = await mountDrawer()
+  expect(document.activeElement).toBe(outer.first)
+  document.activeElement = document.body
+  expect(key('Tab', shift).defaultPrevented).toBe(true)
+  expect(document.activeElement).toBe(shift ? outer.last : outer.first)
+  document.activeElement = document.body
+  key('Escape')
+  await nextTick()
+  expect(layout.sidebarOpen.value).toBe(false)
+  expect(document.activeElement).toBe(opener)
+  expect(document.body.style.overflow).toBe('clip')
+})
+
+test('a confirmation over the drawer owns both keys and the lock until it closes', async () => {
+  const { document, key, inner, layout, outer } = await mountDrawer()
+  inner.props.modelValue = true
+  await nextTick(); await nextTick()
+  outer.first.focus()
+  key('Tab')
+  expect(document.activeElement).toBe(inner.first)
+  key('Escape')
+  await nextTick()
+  expect(inner.props.modelValue).toBe(false)
+  expect(layout.sidebarOpen.value).toBe(true)
+  expect(document.body.style.overflow).toBe('hidden')
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    key('Escape', false, ime)
+    expect(key('Tab', true, ime).defaultPrevented).toBe(false)
+  }
+  expect(layout.sidebarOpen.value).toBe(true)
+  key('Escape')
+  expect(layout.sidebarOpen.value).toBe(false)
+})
+
+test('a same-route history traversal closes the drawer but replacing filters in the current entry does not', async () => {
+  const { state, router, document, layout, opener } = await mountDrawer()
+  await router.replace(state.current = '/requests?page=2')
+  await nextTick()
+  expect(layout.sidebarOpen.value).toBe(true)
+  state.position--
+  await router.push(state.current = '/requests')
+  await nextTick()
+  expect(layout.sidebarOpen.value).toBe(false)
+  expect(document.body.style.overflow).toBe('clip')
+  expect(document.activeElement).toBe(opener)
+})
+
+test('back navigation underneath a confirmation never focuses the covered menu', async () => {
+  const { state, router, document, layout, inner } = await mountDrawer()
+  inner.props.modelValue = true
+  await nextTick(); await nextTick()
+  state.position--
+  await router.push(state.current = '/accounts')
+  await nextTick()
+  expect(layout.sidebarOpen.value).toBe(false)
+  expect(document.activeElement).toBe(inner.panel)
+  expect(document.body.style.overflow).toBe('hidden')
+})
+
+test('closure does not take back focus if another control received it before the handoff', async () => {
+  const { layout, inner, document } = await mountDrawer()
+  const closed = layout.closeSidebar()
+  inner.first.focus()
+  await closed
+  expect(document.activeElement).toBe(inner.first)
+})
+
+test('widening keeps a still-visible navigation link focused', async () => {
+  const { outer, media, document } = await mountDrawer()
+  outer.last.focus()
+  media.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  await nextTick()
+  expect(document.activeElement).toBe(outer.last)
+  expect(document.body.style.overflow).toBe('clip')
+})
+
+test('cancelling logout after Back restores the menu only if the opener was hidden and focus was lost', async () => {
+  const { layout, inner, document, opener } = await mountDrawer()
+  const dialog = useConfirm()
+  for (const active of [document.body, inner.last]) {
+    await layout.openSidebar()
+    const pending = layout.handleLogout()
+    await layout.closeSidebar()
+    document.activeElement = active
+    dialog.handleCancel()
+    await pending
+    expect(document.activeElement).toBe(active === document.body ? opener : active)
+  }
+})
+
+test('a prevented key belongs to the child; only an open stack needs one window listener', async () => {
+  const { outer, inner, key } = mountModals()
+  const add = spyOn(window, 'addEventListener')
+  const remove = spyOn(window, 'removeEventListener')
+  outer.props.modelValue = true
+  inner.props.modelValue = true
+  await nextTick()
+  expect(add.mock.calls.filter(([name]) => name === 'keydown')).toHaveLength(1)
+  const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' })
+  event.preventDefault()
+  window.dispatchEvent(event)
+  expect(inner.props.modelValue).toBe(true)
+  key('Escape')
+  await nextTick()
+  expect(remove).not.toHaveBeenCalled()
+  key('Escape')
+  await nextTick()
+  expect(remove.mock.calls.filter(([name]) => name === 'keydown')).toHaveLength(1)
 })

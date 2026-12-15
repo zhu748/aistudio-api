@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { watch, onMounted, onUnmounted, ref, nextTick, useId } from 'vue'
+import { watch, onUnmounted, ref, nextTick, useId } from 'vue'
 import { X } from 'lucide-vue-next'
-import { isTopModal, modalStackIndex, setModalScroll } from '@/composables/modalScroll.ts'
+import { isTopModal, modalStackIndex, pushModal, removeModal } from '@/composables/modalScroll.ts'
 
 interface Props {
   modelValue: boolean
@@ -36,46 +36,9 @@ function closeModal() {
   emit('close')
 }
 
-function isTabStop(node: HTMLElement) {
-  // Measuring controls in a closed disclosure can lay out the entire preview
-  // and even report a rectangle for a control that cannot take focus.
-  return node.tabIndex >= 0 && !node.matches(':disabled') &&
-    !node.closest('details:not([open]) > :not(summary)') && node.getClientRects().length > 0
-}
-
-function handleKeydown(e: KeyboardEvent) {
-  if (!props.modelValue || !isTopModal(titleId)) return
-  // 输入法候选窗口先处理 Escape 和 Tab，不关闭弹窗或移动焦点。
-  if (e.isComposing || e.keyCode === 229) return
-  if (e.key === 'Escape') {
-    e.stopImmediatePropagation()
-    closeModal()
-  } else if (e.key === 'Tab' && panel.value) {
-    const dialog = panel.value
-    const active = document.activeElement
-    const nodes = [
-      ...dialog.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, summary, [tabindex]'),
-    ]
-    const first = nodes.find(isTabStop)
-    const last = nodes.reverse().find(isTabStop)
-    // A loading button can become disabled while focused, or send focus back to the body.
-    const lostFocus = !dialog.contains(active) || active?.matches(':disabled')
-    const atEdge = e.shiftKey ? active === first || active === dialog : active === last
-    if (lostFocus || atEdge || !first) {
-      e.preventDefault()
-      const next = (e.shiftKey ? last : first) ?? dialog
-      next.focus()
-    }
-  }
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', handleKeydown)
-})
-
 function releaseModal() {
   const wasTop = isTopModal(titleId)
-  setModalScroll(titleId, false)
+  removeModal(titleId)
   // A reused list can still contain the opener belonging to a different
   // history entry. Focusing it would scroll the new destination away.
   if (wasTop && previousOwner === props.focusOwner) {
@@ -92,16 +55,13 @@ function releaseModal() {
   previousFocus = null
 }
 
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleKeydown)
-  releaseModal()
-})
+onUnmounted(releaseModal)
 
 watch(
   () => props.modelValue,
   (val) => {
     if (val) {
-      setModalScroll(titleId, true, () => noticeHost.value)
+      pushModal({ id: titleId, host: () => noticeHost.value, panel: () => panel.value, close: closeModal })
       previousOwner = props.focusOwner
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       void nextTick(() => {

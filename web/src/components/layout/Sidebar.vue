@@ -9,7 +9,7 @@ import { useClipboard } from '@/composables/useClipboard.ts'
 import type { RouteGroup } from '@/router/index.ts'
 import GatewayMark from './GatewayMark.vue'
 
-const props = defineProps<{ mobile: boolean; open: boolean }>()
+defineProps<{ mobile: boolean; open: boolean }>()
 const emit = defineEmits<{ close: []; navigate: []; openTokenModal: []; logout: [] }>()
 
 const authStore = useAuthStore()
@@ -21,7 +21,7 @@ const panel = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 
 const noticeHost = ref<HTMLElement | null>(null)
-defineExpose({ noticeHost, focusDrawer: () => closeButton.value?.focus() })
+defineExpose({ noticeHost, panel, focusDrawer: () => closeButton.value?.focus() })
 
 const protocolEndpoints = [
   { id: 'gemini', label: 'Gemini', path: '/v1beta', copyPath: '/v1beta' },
@@ -60,25 +60,6 @@ function copyEndpoint(item: typeof protocolEndpoints[number]) {
   const fullUrl = `${window.location.origin}${item.copyPath}`
   void copy(fullUrl, item.id, `已复制 ${item.label} Base URL: ${fullUrl}`)
 }
-
-function handleDrawerKeydown(event: KeyboardEvent) {
-  if (!props.mobile || !props.open) return
-  if (event.key === 'Escape') {
-    event.stopPropagation()
-    emit('close')
-  } else if (event.key === 'Tab') {
-    const available = Array.from(panel.value?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)') || [])
-    const first = available[0]
-    const last = available.at(-1)
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault()
-      last?.focus()
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault()
-      first?.focus()
-    }
-  }
-}
 </script>
 
 <template>
@@ -99,7 +80,6 @@ function handleDrawerKeydown(event: KeyboardEvent) {
     :aria-hidden="mobile && !open ? true : undefined"
     class="gateway-sidebar fixed inset-y-0 left-0 z-40 flex max-w-[calc(100%-2rem)] flex-col text-slate-300 transition-transform duration-200 motion-reduce:transition-none"
     :class="mobile && !open ? '-translate-x-full' : 'translate-x-0'"
-    @keydown="handleDrawerKeydown"
   >
     <div class="gateway-sidebar-brand">
       <GatewayMark class="h-9 w-9" />

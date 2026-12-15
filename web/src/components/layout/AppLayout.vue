@@ -5,7 +5,7 @@ import { createDetailReturn, detailReturnKey } from '@/components/accounts/detai
 import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
 import { dashboardReturnKey, type DashboardOpener } from '@/composables/dashboardReturn.ts'
 import { createStatsReturn, statsReturnKey } from '@/composables/statsReturn.ts'
-import { createHistoryReturns, trackHistoryBranches } from '@/composables/historyEntry.ts'
+import { createHistoryReturns, historyEntry, trackHistoryBranches } from '@/composables/historyEntry.ts'
 import { createLogReturn, provideLogReturn } from '@/components/logs/logReturn.ts'
 import { createRequestReturn, requestReturnKey } from '@/composables/requestReturn.ts'
 import { createSettingsReturn, provideSettingsReturn } from '@/composables/settingsReturn.ts'
@@ -13,7 +13,7 @@ import { proxyOverviewKey, type ProxyPosition } from '@/composables/proxyOvervie
 import { provideRequestHistorySnapshot } from '@/composables/requestHistorySnapshot.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useRefreshFeedback } from '@/composables/usePageRefresh.ts'
-import { isTopModal, setModalScroll } from '@/composables/modalScroll.ts'
+import { isTopModal, pushModal, removeModal, topModal } from '@/composables/modalScroll.ts'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
@@ -67,19 +67,36 @@ const { refreshing, refresh: handleRefresh } = useRefreshFeedback([() => route.n
 })
 
 async function openSidebar() {
-  if (!mobile.value || sidebarOpen.value) return
-  setModalScroll(drawerId, true, () => sidebar.value?.noticeHost)
+  if (!mobile.value || topModal()) return
+  pushModal({
+    id: drawerId, host: () => sidebar.value?.noticeHost,
+    panel: () => sidebar.value?.panel, close: closeSidebar,
+  })
   sidebarOpen.value = true
   await nextTick()
-  if (sidebarOpen.value) sidebar.value?.focusDrawer()
+  if (isTopModal(drawerId)) sidebar.value?.focusDrawer()
 }
 
-async function closeSidebar(restoreFocus = true) {
+function restoreNavigationFocus() {
+  if (topModal()) return
+  const active = document.activeElement
+  if (!mobile.value) {
+    // Keep a link that is still visible in the desktop sidebar.
+    if (active === document.body) main.value?.focus({ preventScroll: true })
+  } else if (active === document.body || sidebar.value?.panel?.contains(active) || active?.closest('[role="dialog"]')) {
+    // A leaving confirmation can still hold focus until its transition ends.
+    topbar.value?.focusMenu()
+  }
+}
+
+async function closeSidebar() {
   if (!sidebarOpen.value) return
-  setModalScroll(drawerId, false)
+  const wasTop = isTopModal(drawerId)
+  removeModal(drawerId)
   sidebarOpen.value = false
   await nextTick()
-  if (restoreFocus && mobile.value && !sidebarOpen.value) topbar.value?.focusMenu()
+  // A confirmation or a destination control may already own focus.
+  if (wasTop) restoreNavigationFocus()
 }
 
 async function openTokenModal() {
@@ -89,13 +106,19 @@ async function openTokenModal() {
 
 async function handleLogout() {
   const owner = getTokenGeneration()
+  const fromNavigation = sidebarOpen.value || sidebar.value?.panel?.contains(document.activeElement)
   const accepted = await confirm({
     title: '退出当前会话',
     message: '将退出当前登录并清除本浏览器保存的会话凭据，确定继续吗？',
     confirmText: '退出登录',
     variant: 'danger',
   })
-  if (!accepted || getTokenGeneration() !== owner) return
+  if (getTokenGeneration() !== owner) return
+  if (!accepted) {
+    // Back can close the drawer underneath this confirmation.
+    if (fromNavigation && mobile.value) restoreNavigationFocus()
+    return
+  }
 
   const ended = auth.endSession()
   const signedOut = getTokenGeneration()
@@ -109,14 +132,13 @@ async function handleLogout() {
 
 function handleViewportChange(event: MediaQueryListEvent) {
   mobile.value = !event.matches
-  if (event.matches && sidebarOpen.value) {
-    const drawerHadFocus = isTopModal(drawerId)
-    void closeSidebar(false)
-    if (drawerHadFocus) void nextTick(() => main.value?.focus())
-  }
+  if (event.matches) void closeSidebar()
+  else if (sidebar.value?.panel?.contains(document.activeElement)) void nextTick(restoreNavigationFocus)
 }
 
-watch(() => route.name, () => void closeSidebar())
+// Back/Forward can reuse the same view, even at an identical URL. A
+// replacement (e.g. a corrected page number) isn't a new history entry.
+watch([() => route.name, () => historyEntry(route.fullPath)?.position], () => void closeSidebar())
 
 onMounted(() => {
   desktopQuery.addEventListener('change', handleViewportChange)
@@ -128,7 +150,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   desktopQuery.removeEventListener('change', handleViewportChange)
-  setModalScroll(drawerId, false)
+  removeModal(drawerId)
 })
 </script>
 
