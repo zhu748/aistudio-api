@@ -115,8 +115,8 @@ export const systemApi = {
     })
   },
 
-  listApiKeys(): Promise<ApiKeyItem[]> {
-    return request<ApiKeyItem[]>('/api-keys')
+  listApiKeys(signal?: AbortSignal): Promise<ApiKeyItem[]> {
+    return request<ApiKeyItem[]>('/api-keys', { signal })
   },
 
   createApiKey(req: CreateApiKeyRequest): Promise<ApiKeyItem> {

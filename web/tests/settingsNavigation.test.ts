@@ -565,6 +565,70 @@ test('an unread key list and an empty password-protected list do not imply publi
   } finally { keys.mockRestore() }
 })
 
+test.each(['category', 'route', 'refresh'])('%s aborts the obsolete key GET but not its replacement', async action => {
+  const nav = settingsHistory()
+  const old = Promise.withResolvers<Response>(), next = Promise.withResolvers<Response>()
+  const send = spyOn(globalThis, 'fetch').mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise)
+  try {
+    const { tab, panel } = await mount(Page, {}, nav)
+    tab('apikeys').fire('onClick')
+    await nextTick()
+    const signal = send.mock.calls[0][1]?.signal
+    expect(signal?.aborted).toBe(false)
+    let refresh
+    if (action === 'refresh') refresh = refreshCurrentPage()
+    else if (action === 'category') {
+      tab('general').fire('onClick')
+      await nextTick()
+      expect(signal?.aborted).toBe(true)
+      tab('apikeys').fire('onClick')
+      await nextTick()
+    } else {
+      await nav.go(2, '/accounts', true)
+      expect(signal?.aborted).toBe(true)
+      await nav.go(1)
+    }
+    expect(send.mock.calls.map(([url]) => url)).toEqual(['/api-keys', '/api-keys'])
+    expect(signal?.aborted).toBe(true)
+    old.reject(new Error('late failure'))
+    await settingsTick()
+    const card = panel('apikeys')
+    expect(card.content).toContain('正在读取')
+    expect(send.mock.calls[1][1]?.signal?.aborted).toBe(false)
+    next.resolve(Response.json([]))
+    if (refresh) expect(await refresh).toBe(true)
+    await settingsTick()
+    expect(card.content).toContain('尚未配置客户端 API Key')
+    expect(useToastStore().toasts).toHaveLength(0)
+  } finally {
+    old.resolve(Response.json([]))
+    next.resolve(Response.json([]))
+    send.mockRestore()
+  }
+})
+
+test('a key reader ignoring cancellation cannot replace the new session list or report refresh', async () => {
+  const delayed = Promise.withResolvers<never[]>()
+  const list = spyOn(systemApi, 'listApiKeys').mockResolvedValue([])
+    .mockResolvedValueOnce([]).mockReturnValueOnce(delayed.promise)
+    .mockResolvedValueOnce([{ name: 'current', key: '••••', masked: true }])
+  try {
+    const { tab, panel, remount } = await mount()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    const refresh = refreshCurrentPage()
+    setToken('')
+    await remount()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    expect(list.mock.calls[1][0]?.aborted).toBe(true)
+    delayed.resolve([])
+    expect(await refresh).toBe(refreshSuperseded)
+    expect(panel('apikeys').content).toContain('current')
+    expect(useToastStore().toasts).toHaveLength(0)
+  } finally { delayed.resolve([]); list.mockRestore() }
+})
+
 test('a key deletion reloads the shared YAML revision and supersedes a pre-delete key list', async () => {
   const first = [{ name: 'fixture', id: 'mockid', key: 'mock-value', masked: true }]
   const delayed = Promise.withResolvers<typeof first>()

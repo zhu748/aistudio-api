@@ -2,6 +2,7 @@
 import { computed, ref, onMounted, onScopeDispose, watch } from 'vue'
 import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import { getTokenGeneration } from '@/api/client.ts'
+import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { systemApi } from '@/api/system.ts'
@@ -35,7 +36,7 @@ const apiKeys = ref<ApiKeyItem[]>([])
 const loading = ref(true)
 const readError = ref(false)
 useSettingsCardReady(() => loading.value ? undefined : !readError.value)
-const reads = useLatest()
+const reads = useReadOwner()
 const owner = getTokenGeneration()
 let active = true
 const current = () => active && owner === getTokenGeneration()
@@ -61,23 +62,25 @@ watch([createModalOpen, newKeyName, customKeyValue, editModalOpen, editingKey, e
 
 async function loadApiKeys() {
   if (!current()) return refreshSuperseded
-  const latest = reads.begin()
+  const signal = reads.begin()
+  if (!signal) return refreshSuperseded
   loading.value = true
   readError.value = false
   try {
-    const keys = await systemApi.listApiKeys()
-    if (!current() || !latest()) return refreshSuperseded
+    const keys = await systemApi.listApiKeys(signal)
+    if (!current() || !reads.owns(signal)) return refreshSuperseded
     if (!Array.isArray(keys)) throw new Error('客户端密钥列表格式无效')
     apiKeys.value = keys
     return true
   } catch (err: unknown) {
-    if (!current() || !latest()) return refreshSuperseded
+    if (!current() || !reads.owns(signal)) return refreshSuperseded
     apiKeys.value = []
     readError.value = true
     toast.error(errorMessage(err, '获取 API Key 列表失败'))
     return false
   } finally {
-    if (latest()) loading.value = false
+    if (current() && reads.owns(signal)) loading.value = false
+    reads.finish(signal)
   }
 }
 
@@ -85,7 +88,7 @@ onMounted(() => { void loadApiKeys() })
 usePageRefresh(() => props.visible ? loadApiKeys() : undefined)
 watch([() => props.visible, () => writes.revision], ([visible]) => {
   if (!visible) {
-    reads.invalidate()
+    reads.cancel()
     visibleKeys.value.clear()
   } else void loadApiKeys() // Returning from another tab can also pick up YAML changes.
 })
