@@ -52,7 +52,9 @@ const updatedAt = ref('')
 const showingSnapshot = ref(false)
 const snapshot = useRequestHistorySnapshot()
 // Immutable snapshots: only a new response or a clear should rebuild the three datalists.
-const options = shallowRef<Awaited<ReturnType<typeof operationsApi.options>> | null>(null)
+type RequestOptions = Awaited<ReturnType<typeof operationsApi.options>>
+const options = shallowRef<RequestOptions | null>(null)
+const optionsFailed = ref(false)
 const needsReview = ref(false)
 let reviewedScope: string | undefined
 const filters = ref({ ...emptyFilters })
@@ -636,17 +638,45 @@ watch(
   { immediate: true },
 )
 
-async function loadOptions(feedback?: AbortSignal): Promise<boolean> {
+// Each datalist is keyed by its submitted value. Labels are optional,
+// but a missing list is not confirmation that there are no suggestions.
+function validChoices<T>(items: T[], value: (item: T) => string | undefined) {
+  if (!Array.isArray(items)) return false
+  if (!items.length) return true
+  const seen = new Set<string>()
+  for (const item of items) {
+    const id = value(item)
+    if (typeof id !== 'string' || !id || seen.has(id)) return false
+    seen.add(id)
+  }
+  return true
+}
+
+function validOptions(data: RequestOptions) {
+  if (typeof data.enabled !== 'boolean' || !Number.isSafeInteger(data.history_days) || data.history_days < 1
+    || !validChoices(data.models, id => id) || !validChoices(data.keys, id => id)
+    || !validChoices(data.accounts, item => optionalText(item?.name) ? item?.id : undefined)) return false
+  const names = data.key_names
+  if (names == null) return true
+  if (typeof names !== 'object' || Array.isArray(names)) return false
+  for (const id in names) if (!optionalText(names[id])) return false
+  return true
+}
+
+async function loadOptions(): Promise<boolean> {
   const signal = optionReads.begin()
   if (!signal) return false
+  const generation = systemStore.historyGeneration
   try {
-    const response = await operationsApi.options(signal)
-    if (!optionReads.owns(signal)) return false
+    const response = await operationsApi.options(signal).catch(() => null)
+    if (!optionReads.owns(signal) || viewSession !== getTokenGeneration() || generation !== systemStore.historyGeneration) return false
+    if (!response || !validOptions(response)) {
+      optionsFailed.value = true
+      return false
+    }
     options.value = response
+    optionsFailed.value = false
     return true
-  } catch {
-    if (optionReads.owns(signal) && !feedback?.aborted) toast.error('筛选选项加载失败，可继续输入 ID 查询')
-    return false
   } finally {
     optionReads.finish(signal)
   }
@@ -669,7 +699,7 @@ async function refresh(): Promise<boolean | typeof refreshSuperseded> {
   try {
     return await Promise.race([
       abandoned,
-      Promise.all([load(signal), loadOptions(signal)]).then(([requestsOk, optionsOk]) => requestsOk && optionsOk),
+      Promise.all([load(signal), loadOptions()]).then(([requestsOk, optionsOk]) => requestsOk && optionsOk),
     ])
   } finally {
     if (currentRefresh.value === owner) currentRefresh.value = undefined
@@ -703,7 +733,8 @@ usePageRefresh(refresh)
             >{{ total.toLocaleString() }} 条{{ !sameFilters ? '（上次筛选）' : '' }}</span>
           </h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
-            每次调用一条最终记录 · 保留 {{ options?.history_days || 14 }} 天<span v-if="updatedAt">
+            {{ options?.enabled && !optionsFailed ? '每次调用一条最终记录' : '请求历史' }}<span v-if="options && !optionsFailed">
+              · 保留 {{ options.history_days }} 天</span><span v-if="updatedAt">
               · {{ previousResult ? '上次读取' : '本次读取' }} {{ updatedAt }}</span>
           </p>
         </div>
@@ -786,7 +817,18 @@ usePageRefresh(refresh)
       </p>
     </section>
     <p
-      v-if="options && !options.enabled"
+      v-if="optionsFailed"
+      role="alert"
+      class="bg-amber-50 text-amber-800 rounded-lg p-3 text-sm"
+    >
+      筛选选项加载失败。<template v-if="options">
+        上次成功读取：采集{{ options.enabled ? '开启' : '关闭' }}，保留 {{ options.history_days }} 天。筛选建议可能已过期。
+      </template><template v-else>
+        暂无法确认采集状态和保留天数。
+      </template>可继续输入 ID 查询。
+    </p>
+    <p
+      v-else-if="options && !options.enabled"
       class="bg-amber-50 text-amber-800 rounded-lg p-3 text-sm"
     >
       请求历史采集已关闭，新的调用结束后不会保存。执行中状态仍可查看。
@@ -906,7 +948,7 @@ usePageRefresh(refresh)
             :key="item"
             :value="item"
           >
-            {{ options?.key_names[item] || item }}
+            {{ options?.key_names?.[item] || item }}
           </option>
         </datalist></label>
       </div>

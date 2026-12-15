@@ -55,6 +55,7 @@ function staged<T>() {
     }),
   }
 }
+type Options = Awaited<ReturnType<typeof operationsApi.options>>
 const opts = { models: [], keys: [], key_names: {}, accounts: [], history_days: 3, enabled: true }
 const empty = { items: [], total: 0 }
 const current: RequestSummary = {
@@ -76,7 +77,7 @@ const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0))
 function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnType<typeof createRequestReturn>, root?: Node) {
   const history = staged<Page<RequestSummary>>()
   const active = staged<{ items: RequestSummary[]; total: number }>()
-  const options = staged<Awaited<ReturnType<typeof operationsApi.options>>>()
+  const options = staged<Options>()
   const deletions = staged<{ removed: number }>()
   const historyParams: URLSearchParams[] = []
   spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
@@ -619,6 +620,134 @@ test('normalizing a repeated link still retries exactly once and shares the outs
   await retry
   expect(ui.state.error.value).toBe('')
   expect(ui.state.visibleActive.value).toEqual([current])
+})
+
+const choices = {
+  ...opts, models: ['alpha'], keys: ['k1'], key_names: { k1: 'Test' }, accounts: [{ id: 'a', name: 'Ann' }],
+}
+
+test.each([200, 204, 503])('missing first options (%i) do not imply a retention period or disabled history', status =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    ui.history[0].reply(page(1, 1))
+    ui.active[0].reply({ items: [current], total: 1 })
+    await flush()
+    expect(root.label).not.toContain('保留 14 天')
+    ui.options[0].reply({} as Options, status)
+    await flush()
+    expect(root.find('p', 'alert')[0]?.label).toContain('筛选选项加载失败')
+    expect(root.label).not.toContain('请求历史采集已关闭')
+    expect(root.label).not.toContain('保留 14 天')
+    expect(root.label).toContain('row_0')
+    expect(root.label).toContain('models/alpha')
+    const retry = refreshCurrentPage()
+    ui.history[1].reply(page(1, 0))
+    ui.active[1].reply(empty)
+    ui.options[1].reply({ ...opts, enabled: false })
+    expect(await retry).toBe(true)
+    expect(root.find('p', 'alert')).toHaveLength(0)
+    expect(root.label).toContain('请求历史采集已关闭')
+    expect(root.label).toContain('保留 3 天')
+  }))
+
+test('incomplete suggestions cannot replace any part of the last options or block newer history and live rows', async () => {
+  const ui = setup()
+  ui.options[0].reply(choices)
+  ui.history[0].reply(page(1, 0))
+  ui.active[0].reply(empty)
+  await flush()
+  const previous = ui.state.options.value
+  ui.state.filters.value.model = 'draft'
+  const broken = [
+    null, {}, { ...choices, enabled: undefined }, { ...choices, enabled: 'false' },
+    ...[undefined, 0, -1, 0.5, '7'].map(history_days => ({ ...choices, history_days })),
+    ...[undefined, null, {}, ['good', ''], ['good', 'good'], [2]].flatMap(list =>
+      [{ ...choices, models: list }, { ...choices, keys: list }]),
+    ...[undefined, {}, [null], [{}], [{ id: '' }], [{ id: 'a', name: 1 }], [{ id: 'a' }, { id: 'a' }]]
+      .map(accounts => ({ ...choices, accounts })),
+    ...[[], 'name', { k1: {} }].map(key_names => ({ ...choices, key_names })),
+  ]
+  for (const value of broken) {
+    const pending = refreshCurrentPage()
+    ui.options.at(-1)!.reply(value as Options)
+    ui.history.at(-1)!.reply(page(1, 1))
+    ui.active.at(-1)!.reply({ items: [current], total: 1 })
+    expect(await pending).toBe(false)
+    expect(ui.state.options.value === previous).toBe(true)
+    expect(ui.state.filters.value.model).toBe('draft')
+    expect(ui.state.rows.value[0].request_id).toBe('row_0')
+    expect(ui.state.visibleActive.value).toEqual([current])
+  }
+})
+
+test.each([true, false])('failed options retain labeled suggestions (enabled: %p) until a complete refresh', enabled =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    ui.history[0].reply(page(1, 0))
+    ui.active[0].reply(empty)
+    ui.options[0].reply({ ...choices, enabled })
+    await flush()
+    const suggestions = () => root.find('datalist').flatMap(list => list.options)
+    const old = suggestions()
+    expect(old.map(node => node.value)).toEqual(['alpha', 'a', 'k1'])
+    async function refresh(value: unknown, status = 200) {
+      const pending = refreshCurrentPage()
+      ui.history.at(-1)!.reply(page(1, 0))
+      ui.active.at(-1)!.reply(empty)
+      ui.options.at(-1)!.reply(value as Options, status)
+      return pending
+    }
+    for (const status of [200, 503]) {
+      expect(await refresh({}, status)).toBe(false)
+      expect(root.find('p', 'alert')[0]?.label).toContain(`上次成功读取：采集${enabled ? '开启' : '关闭'}，保留 3 天`)
+      expect(root.label).not.toContain('请求历史采集已关闭')
+      expect(suggestions().every((node, i) => node === old[i])).toBe(true)
+      expect(suggestions()).toHaveLength(3)
+    }
+    expect(await refresh({ ...choices, accounts: [{ id: 'a' }], key_names: undefined, extra: 1 })).toBe(true)
+    expect(suggestions()[2].label).toBe('k1')
+    expect(root.find('p', 'alert')).toHaveLength(0)
+    expect(await refresh(opts)).toBe(true)
+    expect(suggestions()).toHaveLength(0)
+  }))
+
+test('a pre-clear options read that ignores abort cannot bring back suggestions after a failed reload', async () => {
+  const ui = setup()
+  ui.history[0].reply(page(1, 1))
+  ui.active[0].reply(empty)
+  ui.options[0].reply(choices)
+  await flush()
+  const late = Promise.withResolvers<Options>()
+  spyOn(operationsApi, 'options').mockReturnValueOnce(late.promise)
+  const retry = refreshCurrentPage()
+  const clearing = ui.state.clear()
+  useConfirm().handleConfirm()
+  await flush()
+  ui.deletions[0].reply({ removed: 1 })
+  await clearing
+  expect(await retry).toBe(refreshSuperseded)
+  ui.history.at(-1)!.reply(page(1, 0))
+  ui.active.at(-1)!.reply(empty)
+  ui.options.at(-1)!.reply({} as Options)
+  await flush()
+  late.resolve(choices)
+  await flush()
+  expect(ui.state.options.value).toEqual({ ...choices, models: [], keys: [] })
+  expect(ui.state.optionsFailed.value).toBe(true)
+})
+
+test.each(['success', 'incomplete', 'failure'])('late options %s cannot affect another session', async mode => {
+  const pinia = createPinia()
+  const ui = setup({}, pinia)
+  setToken('')
+  if (mode === 'failure') ui.options[0].fail(new Error('offline'))
+  else ui.options[0].reply(mode === 'success' ? choices : {} as Options)
+  await flush()
+  expect(ui.state.options.value).toBeNull()
+  expect(useToastStore(pinia).toasts).toHaveLength(0)
+  expect(ui.state.optionsFailed.value).toBe(false)
 })
 
 test.each([200, 204])('a missing first history page (%i) is neither empty nor exportable', async status => {
