@@ -26,6 +26,8 @@ export function useQuotaReturn(
   const slot = inject(quotaReturnKey, null)
   const directory = shallowRef<HTMLElement>()
   const restored = shallowRef<Origin>()
+  const forceExpandAllModels = shallowRef(false)
+  const quotaVisit = shallowRef<number>()
   const generation = () => system.historyGeneration
   const router = useRouter()
   // Only the mounted directory can hold a node. Never attach a later push
@@ -61,7 +63,7 @@ export function useQuotaReturn(
       intent = { origin, anchor: el }
     }
   }
-  const bindings = { directory, restored, activateQuota, clearQuota }
+  const bindings = { directory, restored, activateQuota, clearQuota, forceExpandAllModels, quotaVisit }
   if (!slot) return bindings
   const route = useRoute()
   let source: HistoryEntry | undefined
@@ -111,16 +113,29 @@ export function useQuotaReturn(
     }
   })
 
-  watch(() => route.query, () => {
+  watch(router.currentRoute, () => {
     if (route.name !== 'accounts') return
     const next = historyEntry(route.fullPath)
+    if (next && next.position === source?.position && next.path === source.path) return
     const saved = next && next.position !== source?.position && slot.take(next)
     leave()
+    // A history jump can reuse the directory, including every row and its
+    // focused toggle. Capture the old visit before releasing its controls.
+    const reused = !!directory.value && next?.position !== quotaVisit.value
+    if (reused) {
+      forceExpandAllModels.value = false
+      const active = document.activeElement
+      if (active instanceof HTMLElement && active.closest('[data-quota-control]')) active.blur()
+    }
+    quotaVisit.value = next?.position
     source = route.query.account_id ? undefined : next
     if (!source || !saved || saved.generation !== generation()) return
     const entry = source
     const ready = () => accounts.loading ? undefined : accounts.listReady && system.rotationError === null
     const idle = () => document.activeElement === document.body && !document.hidden && !topModal()
+    // A warm jump from “expand all” can keep the exact grid already on
+    // screen. Never open a folded grid early or trust an in-flight read.
+    if (reused && idle() && ready() && valid(saved) && link(saved)) restored.value = saved
     const focus = async () => {
       // A filter or collapsed group can hide the account. Never override it.
       if (!idle() || !valid(saved)) return

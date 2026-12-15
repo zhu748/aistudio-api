@@ -289,7 +289,9 @@ const {
   batchPreview, batchChanged, previewBatch, confirmBatch,
 } = useAccountBatch(cookieGroups, collapsedCookieIds)
 
-const { directory, restored: quotaOrigin, activateQuota, clearQuota } = useQuotaReturn(
+const {
+  directory, restored: quotaOrigin, activateQuota, clearQuota, forceExpandAllModels, quotaVisit,
+} = useQuotaReturn(
   accountsStore, systemStore,
   id => cookieGroups.value.some(g => !isGroupCollapsed(g.id) && g.accounts.some(a => a.id === id)),
 )
@@ -299,8 +301,6 @@ function toggleQuota(id: string) {
 }
 
 // Global expand/collapse per-model quota grid
-const forceExpandAllModels = ref(false)
-
 function toggleAllModels() {
   quotaOrigin.value = undefined
   forceExpandAllModels.value = !forceExpandAllModels.value
@@ -469,6 +469,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         <Button
           variant="ghost"
           size="xs"
+          data-quota-control
           :aria-pressed="forceExpandAllModels"
           title="一键展开或收起所有账号的模型今日配额面板"
           @click="toggleAllModels"
@@ -565,6 +566,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           :key="acc.id"
           :account="acc"
           :active="acc.id === activeId"
+          :quota-visit="quotaVisit"
           :force-expanded="forceExpandAllModels || quotaOrigin?.id === acc.id"
           :selectable="batchMode"
           :selected="selectedIds.has(acc.id)"

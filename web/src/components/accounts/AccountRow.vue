@@ -26,6 +26,7 @@ const props = defineProps<{
   account: AccountWithStats
   active: boolean
   forceExpanded?: boolean
+  quotaVisit?: number
   selectable?: boolean
   selected?: boolean
 }>()
@@ -44,12 +45,8 @@ const emit = defineEmits<{
 const modelsExpanded = ref(false)
 
 watch(
-  () => props.forceExpanded,
-  (val) => {
-    if (val !== undefined) {
-      modelsExpanded.value = val
-    }
-  },
+  [() => props.forceExpanded, () => props.quotaVisit, () => props.account.edit_instance, () => props.account.created_at],
+  ([expanded]) => { modelsExpanded.value = !!expanded },
   { immediate: true },
 )
 
@@ -376,6 +373,7 @@ async function handleDetectTier() {
                 ? 'text-brand-700 bg-brand-50 border-brand-200'
                 : 'text-slate-500 bg-white border-slate-200/80 hover:bg-slate-50 hover:text-slate-800'
             "
+            data-quota-control
             :aria-expanded="modelsExpanded"
             title="展开/收起各模型今日配额明细"
             @click="modelsExpanded = !modelsExpanded; emit('toggleQuota')"
@@ -428,6 +426,7 @@ async function handleDetectTier() {
     <ModelQuotaGrid
       v-if="modelsExpanded"
       :key="`${account.edit_instance}:${account.created_at}`"
+      data-quota-control
       :account="account"
       @clear-model="emit('clearModel', $event)"
     />

@@ -1884,7 +1884,10 @@ test.each(['all', 'model', 'request', 'covered', 'missing link', 'ambiguous link
 test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'other entry', 'session', 'clear',
   'no instance', 'duplicate ID', 'replaced before push', 'replaced', 'replaced after', 'missing model', 'no detail',
   'search', 'folded', 'list failed', 'rotation failed', 'wheel', 'focusin', 'blur window', 'pointerdown', 'scroll',
-  'covered', 'ambiguous', 'oversize', 'manual fold'])('quota grid return: %s', async mode => {
+  'covered', 'ambiguous', 'oversize', 'manual fold',
+  'jump warm', 'jump all', 'jump row', 'jump pointer', 'jump hidden', 'jump replaced', 'jump wheel', 'jump field'])('quota grid return: %s', async mode => {
+  const jump = mode.startsWith('jump ')
+  const pointer = mode === 'pointer' || mode === 'jump pointer'
   const token = getToken()
   const quota = createQuotaReturn()
   const layout = { pinia: createPinia(), filters: createDirectoryFilters(), quota }
@@ -1906,7 +1909,12 @@ test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'o
   })
   const body = {}
   const doc = Object.assign(new EventTarget(), { body, activeElement: body, elementFromPoint: () => hit })
-  class Link {
+  class Control {
+    closest(selector: string) { return this !== field && selector === '[data-quota-control]' ? this : null }
+    blur() { doc.activeElement = body }
+  }
+  const field = new Control()
+  class Link extends Control {
     getAttribute(name: string) { if (name === 'href') return href }
     getBoundingClientRect() { return { top: this === original ? 240 : 923, left: 8, width: 22, height: 16 } }
     contains(node: unknown) { return this === node }
@@ -1919,7 +1927,7 @@ test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'o
   const original = new Link(), returned = new Link()
   let hit = original
   let frame: (() => void) | undefined
-  const globals = { window: win, document: doc, CSS: { escape: String }, HTMLAnchorElement: Link,
+  const globals = { window: win, document: doc, CSS: { escape: String }, HTMLAnchorElement: Link, HTMLElement: Control,
     requestAnimationFrame(fn: () => void) { frame = fn; return 1 },
     cancelAnimationFrame() { frame = undefined } }
   const reset = Object.entries(globals).map(([key, value]) => {
@@ -1933,8 +1941,8 @@ test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'o
     const first = await mount(Table, props, '/accounts', layout)
     stop = first.stop
     first.vm.directory.value = { contains: (node: unknown) => node === original }
-    if (mode !== 'pointer') doc.activeElement = original
-    first.vm.activateQuota({ target: original, isTrusted: mode !== 'script', button: 0, detail: mode === 'pointer' ? 1 : 0,
+    if (!pointer) doc.activeElement = original
+    first.vm.activateQuota({ target: original, isTrusted: mode !== 'script', button: 0, detail: pointer ? 1 : 0,
       metaKey: mode === 'modified' })
     if (mode === 'blur') first.vm.clearQuota()
     if (mode === 'replaced before push') pool.accounts = [other, replaced]
@@ -1949,8 +1957,9 @@ test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'o
     if (mode === 'search') layout.filters.searchKeyword.value = 'A'
     pool.loading = true
     doc.activeElement = body
-    quota.commit(1, mode === 'other entry' ? 0 : 1)
-    history.state = { current: '/accounts', position: 1 }
+    const position = jump ? 3 : 1
+    quota.commit(position, jump ? 2 : mode === 'other entry' ? 0 : 1)
+    history.state = { current: '/accounts', position }
     const second = await mount(Table, props, '/accounts', layout)
     stop = second.stop
     const { vm } = second
@@ -1960,29 +1969,54 @@ test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'o
         return mode === 'ambiguous' ? [returned, new Link()] : [returned]
       },
     }
+    if (jump) {
+      const active = mode === 'jump field' ? field : new Control()
+      doc.activeElement = active
+      if (mode !== 'jump row') vm.toggleAllModels()
+      // A same-position replace, then a committed jump to the identical URL.
+      await second.router.replace({ path: '/accounts', force: true })
+      expect(doc.activeElement).toBe(active)
+      expect(vm.forceExpandAllModels.value).toBe(mode !== 'jump row')
+      if (mode === 'jump hidden') layout.filters.searchKeyword.value = 'A'
+      if (mode === 'jump warm') pool.loading = false
+      quota.commit(1, 1)
+      history.state.position = 1
+      await second.router.push({ path: '/accounts', force: true })
+      expect(vm.forceExpandAllModels.value).toBe(false)
+      expect(doc.activeElement).toBe(mode === 'jump field' ? field : body)
+      // Only the validated warm grid can stay mounted before the first frame.
+      expect(vm.quotaOrigin.value?.id).toBe(mode === 'jump warm' ? 'B' : undefined)
+    }
     hit = mode === 'covered' ? original : returned
     if (mode === 'folded') vm.collapsedCookieIds.value.add('b')
     frame?.()
     await nextTick()
-    expect(vm.quotaOrigin.value).toBeUndefined()
-    if (mode === 'replaced') pool.accounts = [other, replaced]
+    expect(vm.quotaOrigin.value?.id).toBe(mode === 'jump warm' ? 'B' : undefined)
+    if (mode === 'replaced' || mode === 'jump replaced') pool.accounts = [other, replaced]
     if (mode === 'duplicate ID') pool.accounts = [other, record, record]
     if (mode === 'no detail') pool.accounts = [other, { ...record, today_models: {} }]
     if (mode === 'missing model') pool.accounts = [other, { ...record, model_requests: {} }]
     if (mode === 'list failed') pool.listReady = false
     if (mode === 'rotation failed') vm.systemStore.rotationError = 'failed'
     if (mode === 'scroll') win.scrollY++
+    if (mode === 'jump wheel') win.dispatchEvent(new Event('wheel'))
     win.dispatchEvent(new Event(mode === 'blur window' ? 'blur' : mode))
     pool.loading = false
     await nextTick()
     await nextTick()
-    const open = ['keyboard', 'pointer', 'covered', 'replaced after', 'manual fold'].includes(mode)
+    const open = ['keyboard', 'pointer', 'covered', 'replaced after', 'manual fold', 'jump warm', 'jump all', 'jump row', 'jump pointer'].includes(mode)
     expect(offsets).toEqual(open ? [683] : [])
     expect(vm.quotaOrigin.value?.id).toBe(open ? 'B' : undefined)
-    expect(doc.activeElement).toBe(open && mode !== 'pointer' && mode !== 'covered' ? returned : body)
+    expect(doc.activeElement).toBe(open && !pointer && mode !== 'covered' ? returned : mode === 'jump field' ? field : body)
     expect(vm.forceExpandAllModels.value).toBe(false)
     expect(vm.detailsId.value).toBe('')
     expect(reads).not.toHaveBeenCalled()
+    if (mode === 'jump warm') {
+      await second.router.replace({ path: '/accounts', force: true })
+      expect(vm.quotaOrigin.value?.id).toBe('B')
+      expect(doc.activeElement).toBe(returned)
+      expect(offsets).toEqual([683])
+    }
     if (mode === 'replaced after' || mode === 'manual fold') {
       if (mode === 'manual fold') vm.toggleQuota('B')
       else pool.accounts = [other, replaced]
@@ -1994,4 +2028,22 @@ test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'o
     reset.forEach(fn => fn())
     if (mode === 'session') setToken(token)
   }
+})
+
+test.each(['position', 'instance', 'timestamp', 'ordinary refresh'])('manual quota expansion: %s', async mode => {
+  const record = { ...account('A'), edit_instance: 'a'.repeat(32) }
+  const props = reactive({ account: record, active: false, forceExpanded: false, quotaVisit: 1 })
+  const { vm, stop } = await mount(Row, props)
+  try {
+    vm.modelsExpanded.value = true
+    props.account = { ...record, name: 'renamed' }
+    if (mode === 'position') props.quotaVisit++
+    if (mode === 'instance') props.account.edit_instance = 'b'.repeat(32)
+    if (mode === 'timestamp') props.account.created_at = 'new'
+    await nextTick()
+    expect(vm.modelsExpanded.value).toBe(mode === 'ordinary refresh')
+    props.forceExpanded = true
+    await nextTick()
+    expect(vm.modelsExpanded.value).toBe(true)
+  } finally { stop() }
 })
