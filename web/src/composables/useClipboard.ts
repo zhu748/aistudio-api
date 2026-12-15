@@ -11,13 +11,14 @@ export function useClipboard() {
   // 计时器放在实例作用域：模块级共享会让两个组件互相取消对方的复位计时，
   // 先复制的那个「已复制」高亮会永久残留。
   let timer: ReturnType<typeof setTimeout> | undefined
+  let attempt = 0
 
   /**
    * 非安全上下文兜底：管理面板常以 http://<服务器IP>:8080 访问，
    * navigator.clipboard 在非 secure context 下是 undefined（不是权限问题），
    * 退化为隐藏 textarea + execCommand('copy')。
    */
-  function legacyCopy(text: string): boolean {
+  function legacyCopy(text: string, source: Element | null): boolean {
     let ta: HTMLTextAreaElement | undefined
     try {
       ta = document.createElement('textarea')
@@ -26,17 +27,26 @@ export function useClipboard() {
       ta.style.position = 'fixed'
       ta.style.opacity = '0'
       document.body.appendChild(ta)
-      ta.focus()
+      ta.focus({ preventScroll: true })
+      if (document.activeElement !== ta) return false
       ta.select()
-      return document.execCommand('copy')
+      return document.activeElement === ta && document.execCommand('copy')
     } catch {
       return false
     } finally {
+      const restore = ta && document.activeElement === ta
       ta?.remove()
+      // Don't override a focus change made by a copy or blur handler.
+      if (restore && document.activeElement === document.body && source instanceof HTMLElement &&
+        source.isConnected && !source.matches(':disabled')) {
+        source.focus({ preventScroll: true })
+      }
     }
   }
 
   async function copy(text: string, key: string | number, message = '已复制到剪贴板') {
+    const current = ++attempt
+    const source = document.activeElement
     let ok = false
     let unsupportedContext = false
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -49,7 +59,10 @@ export function useClipboard() {
     } else {
       unsupportedContext = true
     }
-    if (!ok) ok = legacyCopy(text)
+    // Permission prompts can outlive the action. Don't replay a stale write
+    // or even briefly blur a field the user has since started editing.
+    if (current !== attempt) return
+    if (!ok && document.activeElement === source) ok = legacyCopy(text, source)
     if (!ok) {
       toast.error(
         unsupportedContext
@@ -66,7 +79,10 @@ export function useClipboard() {
     }, 2000)
   }
 
-  onUnmounted(() => clearTimeout(timer))
+  onUnmounted(() => {
+    attempt++
+    clearTimeout(timer)
+  })
 
   return { copied, copy }
 }
