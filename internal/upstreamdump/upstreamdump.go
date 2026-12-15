@@ -12,6 +12,7 @@ package upstreamdump
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -418,21 +419,22 @@ func snapshotEntries(dir string, visit func(os.DirEntry, bool)) {
 		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		id, success := strings.CutSuffix(name, successSuffix)
-		if !success {
-			var ok bool
-			if id, ok = strings.CutSuffix(name, errorSuffix); !ok {
-				continue
-			}
-		}
-		if IsValidRequestID(id) {
+		if success, ok := snapshotKind(entry); ok {
 			visit(entry, success)
 		}
 	}
+}
+
+func snapshotKind(entry os.DirEntry) (success, valid bool) {
+	if entry.IsDir() {
+		return false, false
+	}
+	id, ok := strings.CutSuffix(entry.Name(), successSuffix)
+	if ok {
+		return true, IsValidRequestID(id)
+	}
+	id, ok = strings.CutSuffix(entry.Name(), errorSuffix)
+	return false, ok && IsValidRequestID(id)
 }
 
 // Stat historically followed symlinks for inventory metadata. Preserve that
@@ -510,21 +512,74 @@ func Prune(keep int) {
 	pruneSnapshots(dir, keep, maxFiles, ageDays, totalLimit)
 }
 
-// Stats reports the current inventory.
-func Stats() map[string]any {
+type Inventory struct {
+	Bytes   int64 `json:"bytes"`
+	Errors  int   `json:"error"`
+	Success int   `json:"success"`
+}
+
+// Stats scans the current directory without holding the retention lock. It
+// is not a point-in-time snapshot: a regular entry removed during the read is
+// skipped, but persistent metadata or directory errors fail the whole read.
+func Stats(ctx context.Context) (Inventory, error) {
+	if err := ctx.Err(); err != nil {
+		return Inventory{}, err
+	}
 	dir := Dir()
-	var successes, failures, total int
-	snapshotEntries(dir, func(entry os.DirEntry, success bool) {
-		if success {
-			successes++
-		} else {
-			failures++
+	if dir == "" {
+		return Inventory{}, nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return Inventory{}, err
+	}
+	defer f.Close()
+	return readInventory(ctx, dir, f.ReadDir)
+}
+
+const inventoryBatchSize = 128
+
+func readInventory(ctx context.Context, dir string, readDir func(int) ([]os.DirEntry, error)) (Inventory, error) {
+	var inventory Inventory
+	for {
+		if err := ctx.Err(); err != nil {
+			return Inventory{}, err
 		}
-		if info, err := snapshotInfo(dir, entry); err == nil {
-			total += int(info.Size())
+		entries, readErr := readDir(inventoryBatchSize)
+		if readErr != nil && readErr != io.EOF {
+			return Inventory{}, readErr
 		}
-	})
-	return map[string]any{"success": successes, "error": failures, "bytes": total}
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return Inventory{}, err
+			}
+			success, ok := snapshotKind(entry)
+			if !ok {
+				continue
+			}
+			info, err := snapshotInfo(dir, entry)
+			if err != nil {
+				// A concurrent prune may remove an enumerated file.
+				// A dangling symlink is not evidence of that race.
+				if entry.Type()&os.ModeSymlink == 0 && os.IsNotExist(err) {
+					continue
+				}
+				return Inventory{}, err
+			}
+			if success {
+				inventory.Success++
+			} else {
+				inventory.Errors++
+			}
+			inventory.Bytes += info.Size()
+		}
+		if readErr == io.EOF {
+			if err := ctx.Err(); err != nil {
+				return Inventory{}, err
+			}
+			return inventory, nil
+		}
+	}
 }
 
 // Clear removes snapshots; scope=success keeps the error scenes.

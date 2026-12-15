@@ -1,6 +1,7 @@
 package upstreamdump
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,9 +33,9 @@ func BenchmarkSnapshotInventory(b *testing.B) {
 		b.Cleanup(func() { SetDir(oldDir) })
 		b.ReportAllocs()
 		for b.Loop() {
-			stats := Stats()
-			if stats["success"] != successes || stats["error"] != errors || stats["bytes"] != (successes+errors)*len(payload) {
-				b.Fatalf("unexpected inventory: %v", stats)
+			stats, err := Stats(context.Background())
+			if err != nil || stats != (Inventory{Success: successes, Errors: errors, Bytes: int64((successes + errors) * len(payload))}) {
+				b.Fatalf("unexpected inventory: %v, %v", stats, err)
 			}
 		}
 	})

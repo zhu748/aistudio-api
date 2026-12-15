@@ -386,9 +386,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 			return
 		}
-		stats := upstreamdump.Stats()
-		stats["keep"] = config.Logging().UpstreamSnapshotKeep
-		s.writeJSON(w, 200, stats)
+		s.handleSnapshotInventory(w, r)
 	default:
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -468,6 +466,32 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+	}
+}
+
+func (s *Server) handleSnapshotInventory(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(s.lifetime, cancel)
+	defer stop()
+
+	w.Header().Set("Cache-Control", "no-store")
+	stats, err := upstreamdump.Stats(ctx)
+	switch {
+	case s.lifetime.Err() != nil:
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "服务正在关闭"})
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		s.writeJSON(w, http.StatusGatewayTimeout, map[string]string{"detail": "读取快照库存超时"})
+	case ctx.Err() != nil:
+		// A disconnected client has no use for a (possibly partial) count.
+		return
+	case err != nil:
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "无法读取快照库存"})
+	default:
+		s.writeJSON(w, http.StatusOK, struct {
+			upstreamdump.Inventory
+			Keep int `json:"keep"`
+		}{stats, config.Logging().UpstreamSnapshotKeep})
 	}
 }
 
