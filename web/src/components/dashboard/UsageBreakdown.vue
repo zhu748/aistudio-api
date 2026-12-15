@@ -1,27 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
-import { formatPercent } from './metricFormat.ts'
+import { formatCount, formatPercent } from './metricFormat.ts'
+import UsageBreakdownLink from './UsageBreakdownLink.vue'
 
 const props = defineProps<{ stats: RequestMetricsResponse; by: 'accounts' | 'keys' }>()
 const isAccount = computed(() => props.by === 'accounts')
-const rows = computed(() => {
-  const { accounts, keys, since, until } = props.stats
-  return Object.entries(isAccount.value ? accounts : keys)
-    .map(([id, item]) => ({
-      id,
-      item,
-      name: isAccount.value ? accounts[id].name : id,
-      query: {
-        since: String(since),
-        until: String(until),
-        ...(isAccount.value
-          ? { account_id: id === '未调度' ? '__unassigned__' : id }
-          : { key_id: id === '匿名' ? '__anonymous__' : id }),
-      },
-    }))
-    .sort((a, b) => b.item.requests - a.item.requests)
-})
+const rows = computed(() =>
+  Object.entries(props.stats[props.by]).sort(([, a], [, b]) => b.requests - a.requests),
+)
 </script>
 
 <template>
@@ -49,29 +36,28 @@ const rows = computed(() => {
         </thead>
         <tbody class="divide-y divide-slate-100">
           <tr
-            v-for="row in rows"
-            :key="row.id"
-            :data-stats-row="row.id"
+            v-for="[id, item] in rows"
+            :key="id"
+            :data-stats-row="id"
             class="hover:bg-slate-50"
           >
             <td class="max-w-24 sm:max-w-48 truncate px-2 py-4 sm:px-5">
-              <router-link
-                :to="{ path: '/requests', query: row.query }"
-                :title="row.name"
-                :data-stats-link="by"
-                class="inline-block max-w-full truncate align-top font-medium text-brand-700 hover:underline"
-              >
-                {{ row.name }}
-              </router-link>
+              <UsageBreakdownLink
+                :id="id"
+                :by="by"
+                :name="isAccount ? stats.accounts[id].name : id"
+                :since="stats.since"
+                :until="stats.until"
+              />
             </td>
             <td class="px-2 py-3 sm:px-3 text-right">
-              {{ row.item.requests.toLocaleString() }}
+              {{ formatCount(item.requests) }}
             </td>
             <td class="px-2 py-3 sm:px-3 text-right">
-              {{ formatPercent(row.item.success_rate) }}
+              {{ formatPercent(item.success_rate) }}
             </td>
             <td class="px-2 py-3 sm:px-5 text-right">
-              {{ row.item.total_tokens.toLocaleString() }}
+              {{ formatCount(item.total_tokens) }}
             </td>
           </tr>
           <tr v-if="!rows.length">

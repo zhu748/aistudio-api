@@ -3,7 +3,7 @@ import { createRenderer } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 
 plugin({ name: 'dashboard-controls', setup(build) {
-  build.onLoad({ filter: /\/(?:StatsTables|UsageBreakdown|ModelStatsTable|ModelStatsRow|RequestTrend|AccountHealth|Button|Topbar|PageLoadError|RequestHistoryResults)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(?:StatsTables|UsageBreakdown|UsageBreakdownLink|ModelStatsTable|ModelStatsRow|RequestTrend|AccountHealth|Button|Topbar|PageLoadError|RequestHistoryResults)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'dashboard-controls', inlineTemplate: true }).content, loader: 'ts' }
   })
