@@ -1743,6 +1743,83 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'click', 'input', 'keydown', 's
     expect(ui.focus).not.toHaveBeenCalled()
   }))
 
+test.each(['replaced', 'empty', 'retained', 'moved focus', 'dialog', 'hidden', 'page', 'filter', 'failure'])(
+  'refresh of a focused history row: %s', kind => withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    const first = { ...current, result: 'success' }
+    const other = { ...first, request_id: 'req_ab' }
+    ui.active[0].reply(empty)
+    ui.history[0].reply({ ...page(1, 51), items: [first] })
+    ui.options[0].reply(opts)
+    await flush()
+
+    const section = root.find('section').find(n => n.props['aria-labelledby'] === 'finished-requests-title')!
+    const button = section.find('button').find(n => String(n.props.id).endsWith('-req_a'))!
+    Object.assign(document, { activeElement: { id: button.props.id } })
+    // A post-patch fallback is too late: the old Tab stop has already gone.
+    const focus = mock(() => section.find('button').includes(button))
+    Object.assign(section, { focus })
+
+    if (kind === 'page') await ui.navigate({ page: '2' })
+    else if (kind === 'filter') await ui.navigate({ retried: 'true' })
+    else document.dispatchEvent(new Event('visibilitychange'))
+    if (kind === 'moved focus') Object.assign(document, { activeElement: { id: 'filter' } })
+    if (kind === 'dialog') await ui.navigate({ request_id: first.request_id })
+    if (kind === 'hidden') Object.assign(document, { hidden: true })
+    ui.active[1].reply(empty)
+    if (kind === 'failure') ui.history[1].reply({ detail: 'retry' }, 503)
+    else if (kind === 'empty') ui.history[1].reply(page(1, 0))
+    else ui.history[1].reply({ ...page(kind === 'page' ? 2 : 1, 51), items: kind === 'retained' ? [other, first] : [other] })
+    await flush()
+
+    if (kind === 'replaced' || kind === 'empty') {
+      expect(focus.mock.calls).toEqual([[{ preventScroll: true }]])
+      expect(focus.mock.results[0].value).toBe(true)
+      expect(section.find('button')).not.toContain(button)
+      expect(section.props.tabindex).toBe('-1')
+      expect(section.props.class).toContain('focus:[overflow-anchor:none]')
+    } else expect(focus).not.toHaveBeenCalled()
+    if (kind === 'retained' || kind === 'failure') expect(section.find('button')).toContain(button)
+    expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, 1])
+  }))
+
+test.each(['finished', 'last', 'unchanged'])('refresh of a focused live request: %s', kind =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    const other = { ...current, request_id: 'req_ab' }
+    const items = kind === 'last' ? [current] : [current, other]
+    ui.history[0].reply(page(1, 0))
+    ui.active[0].reply({ items, total: items.length })
+    ui.options[0].reply(opts)
+    await flush()
+
+    const region = (title: string) => root.find('section').find(n => n.props['aria-labelledby'] === title)!
+    const live = region('active-requests-title')
+    const button = live.find('button').find(n => String(n.props.id).endsWith('-req_a'))!
+    const calls: unknown[] = []
+    for (const section of [live, region('finished-requests-title')]) {
+      Object.assign(section, { focus(this: Node, options: FocusOptions) {
+        calls.push([section.props['aria-labelledby'], options])
+        Object.assign(document, { activeElement: this })
+      } })
+    }
+    Object.assign(document, { activeElement: { id: button.props.id } })
+    document.dispatchEvent(new Event('visibilitychange'))
+    // The two reads can straddle completion. Do not focus the same ID in history.
+    ui.history[1].reply(kind === 'unchanged' ? page(1, 0)
+      : { ...page(1, 1), items: [{ ...current, result: 'success' }] })
+    await flush()
+    const released = ['finished-requests-title', { preventScroll: true }]
+    const handoff = ['active-requests-title', { preventScroll: true }]
+    expect(calls).toEqual(kind === 'unchanged' ? [] : [kind === 'last' ? released : handoff])
+    ui.active[1].reply(kind === 'unchanged' ? { items, total: items.length } : empty)
+    await flush()
+    expect(calls).toEqual(kind === 'unchanged' ? [] : kind === 'last' ? [released] : [handoff, released])
+    expect([ui.history.length, ui.active.length, ui.options.length]).toEqual([2, 2, 1])
+  }))
+
 test.each(['history', 'empty', 'active', 'last active'])('poll removes the %s opener: offer the dialog a non-action section', kind =>
   withReturn(async visit => {
     const root = new Node('root')

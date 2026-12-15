@@ -465,6 +465,33 @@ const enterRequest = useRequestReturn(() => ({
   needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
 }), () => systemStore.historyGeneration, { needed: needsActiveLayout, ready: activeReady })
 const viewSession = getTokenGeneration()
+
+// Move focus before removal, while the exact button still owns it. Only
+// the focused section opts out of anchoring; surviving rows keep native
+// scroll anchoring as new records arrive above them.
+watch([displayed, visibleActive, submitted], ([list, live, query], [old, oldLive, prior]) => {
+  const history = historySection.value
+  if (!history || selectedId.value || topModal() || document.hidden || viewSession !== getTokenGeneration() ||
+    query.scope !== prior.scope || query.page !== prior.page) return
+
+  const focused = document.activeElement
+  const activeList = activeSection.value
+  if (activeList && live !== oldLive && (focused === activeList || focused?.id?.startsWith(activePrefix))) {
+    if (!live.length) history.focus({ preventScroll: true })
+    else if (focused !== activeList) {
+      const id = focused.id.slice(activePrefix.length)
+      if (!live.some(row => row.request_id === id)) activeList.focus({ preventScroll: true })
+    }
+    return
+  }
+
+  if (list === old || !showingPage() || old?.scope !== query.scope || old.page !== query.page) return
+  const prefix = historyResults.value?.rowPrefix
+  if (!prefix || !focused?.id?.startsWith(prefix)) return
+  const id = focused.id.slice(prefix.length)
+  if (!rows.value.some(row => row.request_id === id)) history.focus({ preventScroll: true })
+})
+
 watch(() => route.query, (_, previous, cleanup) => {
   if (!restoredOpener || selectedId.value === restoredOpener.id) return
   const { id, active: fromActive } = restoredOpener
@@ -884,7 +911,7 @@ usePageRefresh(refresh)
       v-if="visibleActive.length"
       ref="activeSection"
       tabindex="-1"
-      class="space-y-3 rounded-2xl border border-brand-100 bg-brand-50/70 p-4 sm:p-5"
+      class="space-y-3 rounded-2xl border border-brand-100 bg-brand-50/70 p-4 sm:p-5 focus:[overflow-anchor:none]"
       aria-labelledby="active-requests-title"
     >
       <h2
@@ -920,7 +947,7 @@ usePageRefresh(refresh)
     </section>
     <section
       ref="historySection"
-      class="surface-card overflow-hidden rounded-2xl"
+      class="surface-card overflow-hidden rounded-2xl focus:[overflow-anchor:none]"
       tabindex="-1"
       aria-labelledby="finished-requests-title"
     >

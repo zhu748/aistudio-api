@@ -19,6 +19,7 @@ const wide = window.matchMedia('(min-width: 80rem)')
 const desktop = ref(wide.matches)
 const rowPrefix = `${useId()}-request-`
 defineExpose({
+  rowPrefix,
   focusRow(id: string) {
     return focusRequestButton(rowPrefix + id)
   },
