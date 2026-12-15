@@ -362,6 +362,7 @@ test.each(['displayed', 'error', 'late', 'late error', 'created', 'legacy', 'los
       else if (mode === 'error') expect(vm.recentError.value).not.toBe('')
       else expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
       data['/api/accounts'] = [replacement]
+      data['/api/accounts/active'] = replacement
       if (mode === 'partial') fail.add('/rotation')
       expect(await vm.accountsStore.fetchAll()).toBe(mode !== 'partial')
       await Bun.sleep(0)

@@ -47,7 +47,7 @@ async function setup() {
     }
     if (url === root) return api.list()
     if (url === root + '/active') return api.read()
-    if (url === '/rotation') return Response.json({ enabled: true, mode: '', accounts: {} })
+    if (url === '/rotation' || url === '/rotation/summary') return Response.json({ enabled: true, mode: '', accounts: {} })
     throw Error('unexpected request: ' + url)
   })
   expect(await store.fetchAll()).toBe(true)
@@ -168,4 +168,83 @@ test('an old login cannot publish a response or release the next login’s pendi
   expect(store.activatingId).toBeNull()
   expect(writes).toEqual([request(), request(c, '2')])
   expect(store.activeId).toBe(c.id)
+})
+
+const unavailable = () => Response.json({}, { status: 503 })
+
+test.each(['replaced', 'failed', 'missing tag', 'created', 'removed', 'list failed', 'dashboard'])(
+  'active display: a selection cannot cross a missing or mismatched instance (%s)', async mode => {
+    const { store, api, writes, calls } = await setup()
+    const replacement = { ...a, edit_instance: 'e'.repeat(32) }
+    const target = mode === 'created' ? { ...a, created_at: 'new' } :
+      mode === 'missing tag' ? { ...a, edit_instance: undefined } : replacement
+    api.list = mode === 'list failed' ? unavailable : () => Response.json(mode === 'removed' ? [b] : [b, target])
+    if (mode === 'failed') api.read = unavailable
+    if (mode === 'list failed') api.read = () => Response.json(selected(replacement))
+    const dashboard = mode === 'dashboard'
+    const read = dashboard ? store.fetchDashboard : store.fetchAll
+    expect(await read('join')).toBe(false)
+    expect(calls).toEqual([root, root + '/active', dashboard ? '/rotation/summary' : '/rotation'])
+    expect(store.activeId).toBe('')
+    expect(store.activeAccount).toBeNull()
+    expect(store.activeReady()).toBe(false)
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
+    await store.activateAccount(b)
+    expect(writes).toEqual([])
+    // Reappearance without a selection read cannot resurrect the discarded one.
+    api.list = () => Response.json([a, b])
+    api.read = unavailable
+    expect(await store.fetchAll()).toBe(false)
+    expect(store.activeAccount).toBeNull()
+    api.read = () => Response.json(selected(b, '2'))
+    expect(await store.fetchAll()).toBe(true)
+    expect(store.activeId).toBe(b.id)
+  },
+)
+
+test.each(['failed', 'unrelated 404', 'null', 'empty', 'bad id', 'unexpected status'])(
+  'active display: an unconfirmed read keeps only the same instance with its listed name (%s)', async mode => {
+    const { store, api, writes } = await setup()
+    api.list = () => Response.json([b, { ...a, name: 'renamed' }])
+    api.read = () => {
+      if (mode === 'unrelated 404') return Response.json({ detail: 'Not Found' }, { status: 404 })
+      if (mode === 'null') return Response.json(null)
+      if (mode === 'empty') return new Response(null, { status: 204 })
+      if (mode === 'bad id') return Response.json({ id: 1 })
+      if (mode === 'unexpected status') return Response.json(selected(b), { status: 202 })
+      return unavailable()
+    }
+    expect(await store.fetchAll('join')).toBe(false)
+    expect(store.activeId).toBe(a.id)
+    expect(store.activeAccount?.name).toBe('renamed')
+    expect(store.activeAccount?.active_revision).toBeUndefined()
+    expect(store.activeReady()).toBe(false)
+    await store.activateAccount(b)
+    expect(writes).toEqual([])
+    api.read = () => Response.json(selected(a, '3'))
+    expect(await store.fetchAll()).toBe(true)
+    expect(store.activeAccount?.active_revision).toBe('3'.repeat(32))
+  },
+)
+
+test.each(['full', 'dashboard', 'session'])('active display: a late selection cannot replace a newer %s read', async mode => {
+  const { store, api } = await setup()
+  const old = Promise.withResolvers<Response>()
+  api.read = () => old.promise
+  const before = store.fetchAll()
+  await Bun.sleep(0)
+  expect(store.activeId).toBe(a.id)
+  expect(store.activeReady()).toBeUndefined()
+  if (mode === 'session') {
+    setToken(token)
+    store.syncReadSession()
+    expect(store.activeId).toBe('')
+  }
+  api.read = () => Response.json(selected(b))
+  expect(await (mode === 'dashboard' ? store.fetchDashboard() : store.fetchAll())).toBe(true)
+  old.resolve(Response.json(selected(a)))
+  await before
+  expect(store.activeId).toBe(b.id)
+  expect(store.activeReady()).toBe(true)
 })

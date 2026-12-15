@@ -14,6 +14,10 @@ const manageLink = manage.link
 const enableLink = enable.link
 const active = computed(() => accounts.activeAccount)
 const label = computed(() => active.value?.email || active.value?.name || active.value?.id)
+const placeholder = computed(() => {
+  if (accounts.activeStatus === 'empty') return '无激活账号'
+  return accounts.activeStatus === 'pending' ? '正在核对激活账号…' : '暂时无法确认激活账号'
+})
 const pool = computed(() => accounts.poolHealth)
 const statuses = computed(() => [
   { text: '就绪', count: pool.value.ready, color: 'bg-emerald-500' },
@@ -110,7 +114,10 @@ const statuses = computed(() => [
         class="mt-2 truncate text-sm font-semibold"
         :title="label"
       >
-        {{ label || '无激活账号' }}
+        <span
+          v-if="accounts.activeStatus === 'stale'"
+          class="text-xs text-amber-800"
+        >上次激活：</span>{{ label || placeholder }}
       </p>
       <p
         v-if="active"
@@ -119,7 +126,7 @@ const statuses = computed(() => [
         u/{{ active.auth_user || '0' }} · {{ active.tier || 'Free' }} · 分组：{{ active.group || 'default' }}
       </p>
       <router-link
-        v-else
+        v-else-if="accounts.activeStatus === 'empty'"
         ref="enableLink"
         to="/accounts"
         class="mt-1 inline-flex items-center gap-1 text-xs text-brand-700 hover:underline"

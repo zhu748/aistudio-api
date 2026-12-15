@@ -63,6 +63,7 @@ const modelCount = computed(() => {
 })
 
 const accountsStore = useAccountsStore()
+const activeLabel = () => accountsStore.activeStatus === 'stale' ? '上次激活' : '当前激活'
 const detectingEmail = ref(false)
 const detectingTier = ref(false)
 const togglingEnabled = ref(false)
@@ -318,14 +319,14 @@ async function handleDetectTier() {
           class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200"
         >
           <CheckCircle2 class="w-3 h-3" />
-          <span>当前激活</span>
+          <span>{{ activeLabel() }}</span>
         </div>
         <div
           v-else-if="account.availability === 'partial' || account.is_available === false"
           class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200"
         >
           <Clock class="w-3 h-3" />
-          <span>{{ active ? '当前激活 · 模型冷却' : '部分模型冷却' }}</span>
+          <span>{{ active ? activeLabel() + ' · 模型冷却' : '部分模型冷却' }}</span>
         </div>
         <div
           v-else

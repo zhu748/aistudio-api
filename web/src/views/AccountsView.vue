@@ -266,6 +266,13 @@ const duplicateNames = computed(() => {
           :ready="accountsStore.poolHealth.ready"
         />
         <p
+          v-if="accountsStore.activeStatus === 'unknown'"
+          role="status"
+          class="mt-3 text-xs text-amber-800"
+        >
+          暂时无法确认激活账号，请刷新后再操作。
+        </p>
+        <p
           v-if="systemStore.rotationError"
           role="alert"
           class="mt-3 text-xs text-amber-800 wrap-anywhere"

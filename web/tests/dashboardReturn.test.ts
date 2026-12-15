@@ -39,7 +39,7 @@ async function visit() {
   const pinia = createPinia()
   const pool = useAccountsStore(pinia)
   const active = spyOn(accountsApi, 'getActive').mockResolvedValue(null)
-  spyOn(accountsApi, 'list').mockResolvedValue([])
+  const list = spyOn(accountsApi, 'list').mockResolvedValue([])
   spyOn(systemApi, 'getRotationSummary').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   await pool.fetchDashboard()
   active.mockClear()
@@ -47,8 +47,9 @@ async function visit() {
   const slot = createHistoryReturns<DashboardOpener>(x => x.length)
   const focused: [number, number][] = []
   let links: Node[] = []
+  let parent: Node
   async function mount() {
-    const parent = new Node('root')
+    parent = new Node('root')
     const app = renderer.createApp(Health).use(pinia)
     app.provide(dashboardReturnKey, slot)
     app.provide(routeLocationKey, route as RouteLocationNormalizedLoaded)
@@ -72,7 +73,7 @@ async function visit() {
   await mount()
   expect(links.map(el => el.props.to)).toEqual(['/accounts', '/accounts'])
   return {
-    win, doc, focused, pool, active,
+    win, doc, focused, pool, active, list, card: () => parent,
     open(i: number, extra = {}) {
       hit = links[i]
       doc.activeElement = hit
@@ -177,4 +178,46 @@ test('direct traversal between visits with different openers and a shared compon
   await ui.go(1); await ui.frame(0, 12)
   await ui.go(3); await ui.frame(1, 560)
   expect(ui.focused).toEqual([[1, 560], [0, 12], [1, 560]])
+})
+
+test.each(['missing', 'failed', 'stale', 'empty', 'active'])(
+  'active display: only an explicit empty selection offers the dashboard enable link (%s)', async mode => {
+    const ui = await visit()
+    const row = { id: 'same', name: 'First', edit_instance: 'a'.repeat(32), created_at: 'initial' } as ActiveAccount
+    ui.list.mockResolvedValue([row])
+    ui.active.mockResolvedValue(row)
+    expect(await ui.pool.fetchDashboard()).toBe(true)
+    expect(ui.card().label).toContain('First')
+    const listed = { ...row, name: 'Latest' }
+    if (mode === 'missing' || mode === 'failed') listed.edit_instance = 'b'.repeat(32)
+    ui.list.mockResolvedValue([listed])
+    if (mode === 'failed' || mode === 'stale') ui.active.mockRejectedValueOnce(new Error('unavailable'))
+    if (mode === 'empty') ui.active.mockResolvedValueOnce(null)
+    if (mode === 'active') ui.active.mockResolvedValueOnce(listed)
+    await ui.pool.fetchDashboard()
+    await nextTick()
+    const card = ui.card()
+    expect(card.label).not.toContain('First')
+    expect(card.find('a')).toHaveLength(mode === 'empty' ? 2 : 1)
+    expect(card.label).toContain(mode === 'empty' ? '无激活账号' :
+      mode === 'active' || mode === 'stale' ? 'Latest' : '暂时无法确认激活账号')
+    expect(card.label.includes('上次激活')).toBe(mode === 'stale')
+    expect(card.label.includes('无激活账号')).toBe(mode === 'empty')
+  },
+)
+
+test('active display: a failed read cannot extend an earlier empty selection or hint during login', async () => {
+  const ui = await visit()
+  ui.active.mockRejectedValueOnce(new Error('unavailable'))
+  expect(await ui.pool.fetchDashboard()).toBe(false)
+  expect(ui.card().label).toContain('暂时无法确认激活账号')
+  expect(ui.card().find('a')).toHaveLength(1)
+  setToken(getToken())
+  ui.pool.syncReadSession()
+  await nextTick()
+  expect(ui.card().label).toContain('正在核对激活账号')
+  expect(ui.card().find('a')).toHaveLength(1)
+  expect(await ui.pool.fetchDashboard()).toBe(true)
+  expect(ui.card().label).toContain('无激活账号')
+  expect(ui.card().find('a')).toHaveLength(2)
 })

@@ -27,7 +27,7 @@ const activeNode = computed(() => {
   if (!acc) return null
   const label = acc.email || acc.name || acc.id
   const slot = acc.auth_user != null && acc.auth_user !== '' ? `u/${acc.auth_user}` : ''
-  return { label, slot, tier: acc.tier || 'Free' }
+  return { label, slot, tier: acc.tier || 'Free', stale: accountsStore.activeStatus === 'stale' }
 })
 </script>
 
@@ -67,12 +67,17 @@ const activeNode = computed(() => {
           v-if="activeNode"
           to="/accounts"
           class="toolbar-button hidden max-w-36 font-mono md:inline-flex xl:max-w-52"
-          :title="`当前激活调度节点: ${activeNode.label} (${activeNode.tier})，点击前往账号池`"
+          :title="`${activeNode.stale ? '上次激活' : '当前激活'}调度节点: ${activeNode.label} (${activeNode.tier})，点击前往账号池`"
         >
           <Radio
+            v-if="!activeNode.stale"
             class="h-3.5 w-3.5 shrink-0 text-emerald-600"
             aria-hidden="true"
           />
+          <span
+            v-else
+            class="shrink-0 text-amber-800"
+          >上次</span>
           <span
             v-if="activeNode.slot"
             class="shrink-0 font-semibold text-brand-700"

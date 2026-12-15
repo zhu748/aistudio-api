@@ -6,6 +6,7 @@ import { ChevronRight, Cookie, FolderMinus } from 'lucide-vue-next'
 
 defineProps<{
   group: CookieGroup
+  activeStale: boolean
   collapsed: boolean
 }>()
 
@@ -61,7 +62,7 @@ const panelId = useId()
               v-if="group.hasActive"
               class="whitespace-nowrap rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700"
             >
-              含激活节点
+              {{ activeStale ? '含上次激活节点' : '含激活节点' }}
             </span>
           </span>
           <span class="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600 tabular-nums">

@@ -522,6 +522,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         v-for="group in cookieGroups"
         :key="group.id"
         :group="group"
+        :active-stale="group.hasActive && accountsStore.activeStatus === 'stale'"
         :collapsed="isGroupCollapsed(group.id)"
         @toggle="toggleCookieGroup(group.id)"
         @delete-group="previewGroupDelete(group.id)"

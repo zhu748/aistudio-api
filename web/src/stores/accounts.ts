@@ -151,7 +151,12 @@ export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<Account[]>([])
   const listReady = ref(false)
   const activeAccount = ref<ActiveAccount | null>(null)
-  let activeRead = false
+  const activeRead = ref<boolean>()
+  const activeStatus = computed(() => {
+    if (activeRead.value === undefined) return 'pending'
+    if (activeRead.value) return activeAccount.value ? 'current' : 'empty'
+    return activeAccount.value ? 'stale' : 'unknown'
+  })
   const systemStore = useSystemStore()
   const rotationAccounts = computed<Record<string, AccountRotationStats>>(() => {
     return systemStore.rotation?.accounts || {}
@@ -285,7 +290,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     listReady.value = false
     accounts.value = []
     activeAccount.value = null
-    activeRead = false
+    activeRead.value = undefined
     activatingId.value = null
     presets.value = []
     groups.value = []
@@ -344,16 +349,16 @@ export const useAccountsStore = defineStore('accounts', () => {
         }
       }
 
-      activeRead = activeRes.status === 'fulfilled'
-      if (activeRes.status === 'fulfilled') {
-        activeAccount.value = activeRes.value
-      } else {
-        // 瞬时失败不代表没有激活账号：保留旧值，避免面板谎报「无激活账号」
-        console.warn('获取激活账号失败，保留当前展示数据:', activeRes.reason)
-      }
+      // 名单和激活选择是独立快照。即使两边都返回 200，也不能将旧选择挂到同 ID 的新实例。
+      // 仅同实例可在暂时失败时展示上次选择，用名单里的资料，不沿用旧激活版本。
+      const selected = activeRes.status === 'fulfilled' ? activeRes.value : toRaw(activeAccount.value)
+      const listed = selected && toRaw(accounts.value).find(row => sameAccountInstance(row, selected))
+      activeRead.value = activeRes.status === 'fulfilled' && (selected === null || !!listed)
+      activeAccount.value = !listed ? null : activeRead.value ? selected : listed
+      if (activeRes.status === 'rejected') console.warn('获取激活账号失败:', activeRes.reason)
       return (
         accsRes.status === 'fulfilled' &&
-        activeRes.status === 'fulfilled' &&
+        activeRead.value &&
         update === scope
       )
     } finally {
@@ -588,20 +593,20 @@ export const useAccountsStore = defineStore('accounts', () => {
     activatingId.value = id
     try {
       const receipt = await withAction(() => {
-        if (!activeRead || !from) throw new Error('未读到活跃账号，请刷新列表后再激活。')
+        if (!activeRead.value || !from) throw new Error('未读到活跃账号，请刷新列表后再激活。')
         if (!validProfileRevision(instance) || !validProfileRevision(revision)) throw new Error(upgrade)
         return checkedChange(() => accountsApi.activate(id, instance, revision), upgrade, '未能确认激活结果，请核对最新活跃账号。')
       }, {
         failure: '激活失败',
         refreshOnError: true,
         refresh: () => {
-          activeRead = false
+          activeRead.value = false
           return fetchAll()
         },
       })
       if (!receipt || session !== getTokenGeneration()) return
       const current = activeAccount.value
-      if (!activeRead || current?.id !== id || current.edit_instance !== instance ||
+      if (!activeRead.value || current?.id !== id || current.edit_instance !== instance ||
         !validProfileRevision(current.active_revision) || current.active_revision === revision) {
         useToastStore().warning('激活请求已提交，未确认当前活跃账号，请刷新核对。')
       } else {
@@ -766,7 +771,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     accounts,
     listReady,
     activeAccount,
-    activeReady: () => loading.value ? undefined : activeRead,
+    activeStatus,
+    activeReady: () => loading.value ? undefined : activeRead.value === true,
     activeId,
     rotationAccounts,
     accountRows,

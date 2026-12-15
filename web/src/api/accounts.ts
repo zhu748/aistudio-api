@@ -75,7 +75,9 @@ export const accountsApi = {
 
   async getActive(signal?: AbortSignal): Promise<ActiveAccount | null> {
     try {
-      return await request<ActiveAccount>('/api/accounts/active', { signal })
+      const active = await request<ActiveAccount>('/api/accounts/active', { signal, expectedStatus: 200 })
+      if (typeof active?.id !== 'string' || !active.id.trim()) throw new Error('激活账号响应不完整')
+      return active
     } catch (err) {
       // An empty/disabled pool is authoritative; a transient or unrelated 404 is not.
       if (err instanceof ApiError && err.status === 404 && err.detail === '没有活跃账号') return null
