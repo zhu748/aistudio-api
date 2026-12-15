@@ -14,7 +14,7 @@ import { useReadOwner } from '@/composables/useReadOwner.ts'
 type StatsPreset = 'today' | '24h' | '7d' | '14d'
 type AppliedStatsRange = StatsPreset | { since: string; until: string }
 
-const emptyModelTable = () => ({ search: '', sort: 'requests', expanded: '' })
+export const emptyModelTable = () => ({ search: '', sort: 'requests', expanded: '' })
 
 export const useSystemStore = defineStore('system', () => {
   // Statistics are replaced as a complete response, never edited in place.

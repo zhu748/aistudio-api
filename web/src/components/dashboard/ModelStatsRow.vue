@@ -29,6 +29,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
 
 <template>
   <tr
+    :data-model="name"
     class="model-summary hover:bg-slate-50/70"
     :class="{ 'bg-brand-50': expanded }"
   >
@@ -63,6 +64,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       >调用 / 成功率</span>
       <a
         :href="href"
+        data-model-link="all"
         class="text-brand-700 font-semibold hover:underline"
         :aria-label="`查看 ${name} 的 ${row.requests} 次调用`"
         @click="navigate"
@@ -80,6 +82,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       >未成功</span>
       <a
         :href="failedHref"
+        data-model-link="failed"
         :aria-label="`查看 ${name} 的 ${row.requests - row.success} 次未成功调用`"
         :class="
           row.requests > row.success
@@ -125,6 +128,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
   </tr>
   <tr
     v-if="expanded"
+    :data-model="name"
     class="model-details"
   >
     <td
@@ -134,6 +138,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       <div class="flex flex-wrap gap-x-6 gap-y-3 text-xs text-slate-600">
         <span>输入 {{ row.prompt_tokens.toLocaleString() }}</span><span>输出 {{ row.completion_tokens.toLocaleString() }}</span><span>思考 {{ (row.reasoning_tokens || 0).toLocaleString() }}</span><span>缓存 {{ (row.cached_tokens || 0).toLocaleString() }}</span><span>总耗时 P50 {{ formatMsAsSeconds(row.latency_p50_ms) }}</span><span>首包 P95 {{ formatMsAsSeconds(row.first_byte_p95_ms) }}</span><a
           :href="href"
+          data-model-link="detail"
           class="inline-flex items-center gap-1 text-brand-700"
           @click="navigate"
         >
@@ -178,6 +183,7 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
             >
               <td class="p-3">
                 <router-link
+                  :data-model-link="`account:${account.account_id}`"
                   :to="{
                     path: '/requests',
                     query: {
