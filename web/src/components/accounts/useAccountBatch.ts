@@ -1,4 +1,5 @@
 import { computed, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { getTokenGeneration } from '@/api/client.ts'
 import { sameAccountInstance, useAccountsStore, type AccountInstance, type BatchAction } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -26,6 +27,23 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   // 只记勾选时的实例标识，不保留旧资料和模型统计，也不因同一实例改名而丢掉勾选。
   const selectedIds = shallowReactive(new Map<string, AccountInstance>())
   const batchPreview = shallowRef<{ action: BatchAction; members: Member[]; session: number }>()
+
+  // 历史菜单可直接跳到另一个同 URL 的目录，复用整张表。路由提交后仅清空
+  // 本地选择和预览，不中断已确认的批次；原位置 replace 则保留这次操作。
+  const router = useRouter()
+  function position() {
+    const value = router.options.history.state?.position
+    return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
+  }
+  let visit = { position: position() }
+  watch(router.currentRoute, () => {
+    const next = position()
+    if (next !== undefined && next === visit.position) return
+    visit = { position: next }
+    batchPreview.value = undefined
+    batchMode.value = false
+    selectedIds.clear()
+  }, { flush: 'sync' })
 
   // 与实际渲染的账号行保持一致。非批量模式不跟踪目录，也无需在轮询后复制选中集合。
   const visible = computed(() => {
@@ -109,8 +127,16 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   async function confirmBatch() {
     const preview = batchPreview.value
     if (!preview || batchChanged.value || store.batchAction || preview.session !== getTokenGeneration()) return
+    // popstate 先移动历史位置，后完成异步路由守卫。等待期间不能确认旧名单。
+    const origin = visit
+    if (origin.position === undefined) {
+      toast.warning('无法核对当前页面位置，未执行批量操作。请刷新后重试。')
+      return
+    }
+    if (origin.position !== position()) return
     batchPreview.value = undefined
     const completed = await store.runAccountBatch(preview.action, preview.members)
+    if (origin !== visit) return // 离开又返回同一位置，也不能清除新勾选。
     // 只保留还在显示的失败项；不要因重试而重复执行已完成的操作。
     for (const id of completed ?? []) selectedIds.delete(id)
   }

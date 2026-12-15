@@ -1,8 +1,8 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia, disposePinia } from 'pinia'
-import { createRenderer, defineComponent, h, nextTick, proxyRefs, reactive } from 'vue'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createRenderer, defineComponent, h, nextTick, proxyRefs, reactive, watch } from 'vue'
+import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { accountsApi } from '../src/api/accounts.ts'
 import { ApiError, getToken, setToken } from '../src/api/client.ts'
@@ -30,7 +30,15 @@ const row = (i: number) => ({
   delete_revision: i.toString(16).padStart(32, '0'), verification_required: false,
 })
 const receipt = (r: ReturnType<typeof row>, enabled: boolean) => ({ ok: true, id: r.id, revision: r.delete_revision, enabled })
-function mount(n = 4) {
+function directoryRouter() {
+  const history = createMemoryHistory()
+  history.replace('/accounts', { position: 1 })
+  return createRouter({ history, routes: [
+    { name: 'accounts', path: '/accounts', component: {} },
+    { name: 'requests', path: '/requests', component: {} },
+  ] })
+}
+function mount(n = 4, router = directoryRouter()) {
   const props = reactive({ accounts: Array.from({ length: n }, (_, i) => row(i)), activeId: '' })
   let ui!: ReturnType<typeof Table.setup>
   let firstCollapsed: string[] | undefined
@@ -46,7 +54,7 @@ function mount(n = 4) {
       firstCollapsed ??= [...ui.collapsedCookieIds]
       return h('i')
     }
-  } })).use(pinia).use(createRouter({ history: createMemoryHistory(), routes: [] }))
+  } })).use(pinia).use(router)
   app.mount({})
   ui.accountsStore.listReady = true
   const writes = spyOn(accountsApi, 'toggle').mockImplementation(async (target, enabled) => receipt(row(+target.id), enabled))
@@ -62,6 +70,119 @@ function mount(n = 4) {
 }
 
 afterEach(() => mock.restore())
+
+async function visits(n = 4) {
+  const router = directoryRouter()
+  await router.push({ path: '/accounts', state: { position: 1 } })
+  await router.push({ path: '/requests', state: { position: 2 } })
+  await router.push({ path: '/accounts', state: { position: 3 } })
+  return { router, ...mount(n, router) }
+}
+function jump(router: Router, delta: number) {
+  return new Promise<void>(resolve => {
+    const off = router.afterEach(() => { off(); resolve() })
+    router.go(delta)
+  })
+}
+
+test.each(['empty', 'checked', 'enable', 'disable', 'probe'])('direct jump between identical directory URLs drops batch state: %s', async mode => {
+  const { ui, router, ids, writes, probes, refresh, stop } = await visits()
+  try {
+    ui.searchKeyword = 'Test 3'
+    for (const delta of [-2, 2]) {
+      if (delta === 2) ui.toggleBatchMode()
+      if (mode !== 'empty') ui.selectVisible()
+      if (mode !== 'checked' && mode !== 'empty') ui.previewBatch(mode)
+      expect(ids()).toEqual(mode === 'empty' ? [] : ['3'])
+      await jump(router, delta)
+      expect(router.currentRoute.value.fullPath).toBe('/accounts')
+      expect(ui.searchKeyword).toBe('Test 3')
+      expect(ui.batchMode).toBe(false)
+      expect(ui.batchPreview).toBeUndefined()
+      expect(ids()).toEqual([])
+      await ui.confirmBatch()
+      for (const call of [writes, probes, refresh]) expect(call).not.toHaveBeenCalled()
+    }
+  } finally { stop() }
+})
+
+test.each(['abort', 'commit'])('a pending traversal cannot confirm from the old entry: %s', async outcome => {
+  const abort = outcome === 'abort'
+  const { ui, router, writes, stop } = await visits()
+  try {
+    ui.toggleSelected('0')
+    ui.previewBatch('enable')
+    const preview = ui.batchPreview
+    router.beforeEach(() => !abort)
+    const done = jump(router, -2)
+    expect(router.options.history.state.position).toBe(1)
+    await ui.confirmBatch()
+    await done
+    expect(writes).not.toHaveBeenCalled()
+    expect(ui.batchPreview).toBe(abort ? preview : undefined)
+    if (abort) {
+      expect(router.options.history.state.position).toBe(3)
+      await ui.confirmBatch()
+      expect(writes).toHaveBeenCalledTimes(1)
+    }
+  } finally { stop() }
+})
+
+test.each([{}, { position: '3' }, { position: 1.5 }])('unknown history entry cannot authorize a batch: %j', async state => {
+  const router = directoryRouter()
+  await router.push({ path: '/accounts', state })
+  const { ui, writes, probes, refresh, toast, stop } = mount(4, router)
+  try {
+    ui.selectVisible()
+    ui.previewBatch('enable')
+    await ui.confirmBatch()
+    expect(toast.toasts.at(-1)?.message).toContain('未执行批量操作')
+    for (const call of [writes, probes, refresh]) expect(call).not.toHaveBeenCalled()
+  } finally { stop() }
+})
+
+test('a query replacement in the same entry retains the current preview and checks', async () => {
+  const { ui, router, writes, stop } = await visits()
+  try {
+    ui.toggleSelected('1')
+    ui.previewBatch('disable')
+    const preview = ui.batchPreview
+    await router.replace({ path: '/accounts', query: { q: 'new' }, state: { position: 3 } })
+    expect(ui.batchPreview).toBe(preview)
+    expect(ui.batchChanged).toBe(false)
+    await ui.confirmBatch()
+    expect(writes).toHaveBeenCalledTimes(1)
+  } finally { stop() }
+})
+
+test('a confirmed batch survives a round trip without adopting new checks or clearing them on completion', async () => {
+  const { router, ui, ids, writes, refresh, stop } = await visits(6)
+  let release!: (r: ReturnType<typeof receipt>) => void
+  writes.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+  try {
+    ui.selectVisible()
+    ui.previewBatch('enable')
+    const pending = ui.confirmBatch()
+    expect(writes).toHaveBeenCalledTimes(4)
+    await jump(router, -2)
+    await jump(router, 2)
+    ui.toggleBatchMode()
+    expect(ui.batchMode).toBe(false)
+    expect(ui.accountsStore.batchAction).toBe('enable')
+    expect(ids()).toEqual([])
+    // Start a new selection as soon as the store unlocks, before the old continuation runs.
+    const off = watch(() => ui.accountsStore.batchAction, () => {
+      ui.toggleBatchMode()
+      ui.toggleSelected('0')
+    }, { flush: 'sync' })
+    release(receipt(row(0), true))
+    await pending
+    off()
+    expect(writes.mock.calls.map(([member]) => member.id)).toEqual(['0', '1', '2', '3', '4', '5'])
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(ids()).toEqual(['0'])
+  } finally { stop() }
+})
 
 test.each([
   { raw: '["pair1","other","pair1",false,null]', folded: ['pair1', 'other'] },

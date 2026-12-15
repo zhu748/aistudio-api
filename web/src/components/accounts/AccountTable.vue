@@ -611,7 +611,9 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         </Button>
       </div>
     </div>
+    <!-- 跨条目退出批量模式时连同浮层一起卸载，避免离场动画遮住返回目标。 -->
     <Modal
+      v-if="batchMode"
       :model-value="!!batchPreview"
       :title="batchPreview ? '批量' + batchLabels[batchPreview.action] : ''"
       @update:model-value="batchPreview = undefined"
