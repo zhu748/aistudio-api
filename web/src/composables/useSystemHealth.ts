@@ -7,8 +7,11 @@ export type SystemHealthState = 'checking' | 'online' | 'degraded' | 'offline'
 
 interface Readiness {
   ready: boolean
-  available_accounts: number
-  signer_ok: boolean
+  available_accounts?: number
+  enabled_accounts?: number
+  credential_errors?: number
+  signer_ok?: boolean
+  signer_starting?: boolean
 }
 
 /**

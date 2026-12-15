@@ -252,3 +252,17 @@ test.each([false, true])('dashboard distinguishes a retained list from an unread
   expect(card.label).toContain(empty ? '账号池暂无数据' : '0 / 1')
   expect(card.label).not.toContain('加载失败')
 })
+
+test('dashboard labels the scheduler count, not a check of local credentials', async () => {
+  const ui = await visit()
+  ui.list.mockResolvedValue([{ id: 'one', enabled: true }, { id: 'two', enabled: true }] as ActiveAccount[])
+  spyOn(systemApi, 'getRotationSummary').mockResolvedValue({
+    enabled: true, mode: '', accounts: { two: { availability: 'partial' } },
+  })
+  await ui.pool.fetchDashboard()
+  await nextTick()
+  expect(ui.card().label).toContain('1 / 2')
+  expect(ui.card().label).toContain('不检查本地凭据')
+  expect(ui.card().find('dt').map(node => node.label.trim())).toEqual(['调度就绪', '模型冷却', '待验证', '停用或失效'])
+  expect(ui.card().find('dd').map(node => node.label)).toEqual(['1', '1', '0', '0'])
+})

@@ -1,10 +1,17 @@
 import { plugin } from 'bun'
 import { createRenderer } from 'vue'
-import { compileScript, parse } from 'vue/compiler-sfc'
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc'
 
 plugin({ name: 'dashboard-controls', setup(build) {
-  build.onLoad({ filter: /\/(?:StatsTables|UsageBreakdown|UsageBreakdownLink|ModelStatsTable|ModelStatsRow|RequestTrend|AccountHealth|AccountRow|AccountActivateButton|ModelQuotaGrid|Button|Topbar|PageLoadError|RequestHistoryResults)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(?:StatsTables|UsageBreakdown|UsageBreakdownLink|ModelStatsTable|ModelStatsRow|RequestTrend|AccountHealth|AccountPoolSummary|Sidebar|GatewayMark|AccountRow|AccountActivateButton|ModelQuotaGrid|Button|Topbar|PageLoadError|RequestHistoryResults)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
+    if (!descriptor.script && !descriptor.scriptSetup) {
+      const { code } = compileTemplate({
+        source: descriptor.template!.content, filename: path, id: 'dashboard-controls',
+        compilerOptions: { hoistStatic: false }, // The in-memory renderer has no static HTML parser.
+      })
+      return { contents: code + '\nexport default { render }', loader: 'js' }
+    }
     return { contents: compileScript(descriptor, { id: 'dashboard-controls', inlineTemplate: true }).content, loader: 'ts' }
   })
 } })

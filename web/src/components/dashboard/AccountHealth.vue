@@ -20,7 +20,7 @@ const placeholder = computed(() => {
 })
 const pool = computed(() => accounts.poolHealth)
 const statuses = computed(() => [
-  { text: '就绪', count: pool.value.ready, color: 'bg-emerald-500' },
+  { text: '调度就绪', count: pool.value.ready, color: 'bg-emerald-500' },
   { text: '模型冷却', count: pool.value.limited, color: 'bg-amber-400' },
   { text: '待验证', count: pool.value.verification, color: 'bg-rose-400' },
   { text: '停用或失效', count: pool.value.disabled + pool.value.expired, color: 'bg-slate-300' },
@@ -58,10 +58,13 @@ const statuses = computed(() => [
       >
         {{ accounts.listNotice }}
       </p>
-      <div class="my-5 flex items-baseline gap-2">
+      <div class="mt-4 flex items-baseline gap-2">
         <span class="text-2xl font-semibold tabular-nums">{{ pool.ready }} / {{ pool.all }}</span>
-        <span class="text-xs text-slate-500">当前就绪</span>
+        <span class="text-xs text-slate-500">调度就绪</span>
       </div>
+      <p class="mt-1 mb-4 text-xs leading-relaxed text-slate-600">
+        有模型冷却就不计入，不检查本地凭据。
+      </p>
       <div
         class="flex h-2 overflow-hidden rounded-full bg-slate-100"
         aria-hidden="true"

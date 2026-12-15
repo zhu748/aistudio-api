@@ -15,7 +15,7 @@ defineProps<{
       v-for="metric in [
         { label: '账号总数', value: total, icon: UsersRound, color: 'text-brand-700', surface: 'bg-brand-50' },
         { label: '已启用', value: enabled, icon: Layers3, color: 'text-sky-700', surface: 'bg-sky-50' },
-        { label: '当前就绪', value: ready, icon: CircleCheck, color: 'text-emerald-700', surface: 'bg-emerald-50' },
+        { label: '调度就绪', value: ready, icon: CircleCheck, color: 'text-emerald-700', surface: 'bg-emerald-50' },
       ]"
       :key="metric.label"
       class="flex min-w-0 flex-col items-start gap-2.5 bg-white px-3 py-3.5 sm:flex-row sm:items-center sm:gap-3.5 sm:px-5 sm:py-4"

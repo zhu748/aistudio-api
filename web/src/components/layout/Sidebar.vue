@@ -4,7 +4,7 @@ import { Key, LogOut, Copy, Check, X } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useRouter } from 'vue-router'
-import { useSystemHealth, type SystemHealthState } from '@/composables/useSystemHealth.ts'
+import { useSystemHealth } from '@/composables/useSystemHealth.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import type { RouteGroup } from '@/router/index.ts'
 import GatewayMark from './GatewayMark.vue'
@@ -29,12 +29,28 @@ const protocolEndpoints = [
   { id: 'claude', label: 'Claude', path: '/v1/messages', copyPath: '' },
 ]
 
-const healthLabels: Record<SystemHealthState, string> = {
-  online: '模型服务就绪',
-  degraded: '在线 · 尚未就绪',
-  offline: '网关服务离线',
-  checking: '健康探测中…',
-}
+const healthLabel = computed(() => {
+  if (healthState.value === 'checking') return '健康探测中…'
+  if (healthState.value === 'offline') return '网关服务离线'
+  const probe = readiness.value
+  if (!probe) return '在线 · 就绪未知'
+  const label = probe.ready ? '探测通过' : '探测未通过'
+  const count = probe.available_accounts
+  if (count == null || !Number.isSafeInteger(count) || count < 0) return label
+  // 没有启用的池内账号时，探测仍可能使用独立凭据文件。
+  const source = count === 1 && probe.enabled_accounts === 0 ? '独立凭据' : '候选账号'
+  return `${label} · ${source} ${count}`
+})
+
+const healthDetail = computed(() => {
+  if (!readiness.value) return ''
+  const { signer_starting, signer_ok, credential_errors = 0 } = readiness.value
+  const details = []
+  if (signer_starting === true) details.push('签名启动中')
+  else if (typeof signer_ok === 'boolean') details.push(signer_ok ? '签名正常' : '签名不可用')
+  if (Number.isSafeInteger(credential_errors) && credential_errors > 0) details.push(`凭据异常 ${credential_errors}`)
+  return details.join(' · ')
+})
 
 const groups: { id: RouteGroup; label: string }[] = [
   { id: 'overview', label: '概览' },
@@ -135,6 +151,7 @@ function copyEndpoint(item: typeof protocolEndpoints[number]) {
               <span
                 v-if="item.name === 'accounts' && accountCountBadge"
                 class="sidebar-count"
+                title="调度统计，不检查本地凭据"
               >
                 {{ accountCountBadge }}
               </span>
@@ -196,14 +213,20 @@ function copyEndpoint(item: typeof protocolEndpoints[number]) {
         <div
           role="status"
           class="flex min-w-0 flex-1 items-center gap-2 text-xs text-slate-200"
-          :title="readiness ? `可用账号 ${readiness.available_accounts} · 签名服务${readiness.signer_ok ? '就绪' : '不可用'}` : undefined"
+          :title="readiness ? '就绪探测要求本地凭据可读，允许部分模型冷却。不验证上游。' : undefined"
         >
           <span
             class="sidebar-status-dot"
             :data-state="healthState"
             aria-hidden="true"
           />
-          {{ healthLabels[healthState] }}
+          <span>
+            {{ healthLabel }}
+            <span
+              v-if="healthDetail"
+              class="block text-[11px] text-slate-300"
+            >{{ healthDetail }}</span>
+          </span>
         </div>
         <button
           v-if="authStore.authEnabled"

@@ -336,6 +336,7 @@ async function handleDetectTier() {
         <div
           v-else
           class="px-2 py-0.5 text-[11px] text-slate-500 bg-slate-50 border border-slate-200/70 rounded-md font-medium"
+          title="调度就绪，不检查本地凭据"
         >
           就绪
         </div>

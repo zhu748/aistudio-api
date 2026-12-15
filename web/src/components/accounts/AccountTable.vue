@@ -186,7 +186,7 @@ const statusCounts = computed(() => countAccountHealth(props.accounts))
 
 const statusLabels: Record<StatusKey, string> = {
   all: '全部',
-  ready: '就绪',
+  ready: '调度就绪',
   limited: '受限',
   verification: '待验证',
   expired: '失效',
@@ -799,7 +799,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
                       ? '凭据失效'
                       : detailAccount.availability === 'partial'
                         ? '部分模型冷却'
-                        : '就绪'
+                        : '调度就绪'
               }}
             </p>
           </div>

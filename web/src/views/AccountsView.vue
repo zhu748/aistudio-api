@@ -239,7 +239,7 @@ const duplicateNames = computed(() => {
             账号池概览
           </h2>
           <p class="mt-1 text-xs leading-relaxed text-slate-600">
-            查看整个凭据池的启用和就绪状态，管理调度节点。
+            有模型冷却就不算调度就绪。不检查本地凭据。
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
