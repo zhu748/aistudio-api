@@ -478,7 +478,7 @@ watch(() => route.query, (_, previous, cleanup) => {
   }
   cleanup(restoreScroll({
     ...entry,
-    focusRow() {
+    focus() {
       if (!topModal() && historySection.value?.matches(':focus')) focusButton()
     },
   }, [ready], () => systemStore.historyGeneration))

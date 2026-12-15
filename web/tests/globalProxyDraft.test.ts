@@ -6,7 +6,7 @@ import { routeLocationKey, type RouteLocationNormalizedLoaded } from 'vue-router
 import { createHistoryReturns } from '../src/composables/historyEntry.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { ApiError, getTokenGeneration, setToken } from '../src/api/client.ts'
-import { proxyOverviewKey, type ProxyOverviewSlot } from '../src/composables/proxyOverview.ts'
+import { proxyOverviewKey, type ProxyOverviewSlot, type ProxyPosition } from '../src/composables/proxyOverview.ts'
 import { operationsApi, type ProxyStatus } from '../src/api/operations.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
@@ -16,7 +16,10 @@ plugin({ name: 'proxy-page-setup-test', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     importer.endsWith('/ProxiesView.vue') ? { path, namespace: 'proxy-page-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'proxy-page-child' }, ({ path }) => ({
-    loader: 'object', exports: { default: { render: () => h(path.endsWith('/Button.vue') ? 'button' : 'proxy-field') } },
+    loader: 'object', exports: { default: { render() {
+      if (path.endsWith('/SettingsCardHeader.vue')) return h('header', this.$slots.actions?.())
+      return h(path.endsWith('/Button.vue') ? 'button' : 'proxy-field')
+    } } },
   }))
   build.onLoad({ filter: /\/ProxiesView\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
@@ -60,7 +63,7 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
   const app = renderer.createApp(Page)
   if (slot) app.provide(proxyOverviewKey, slot)
   if (route) app.provide(routeLocationKey, route as RouteLocationNormalizedLoaded)
-  app.use(createPinia()); app.component('RouterLink', { render: () => null }); app.mount(new Host('root'))
+  app.use(createPinia()); app.component('RouterLink', { render: () => h('a') }); app.mount(new Host('root'))
   unmount = () => { app.unmount(); unmount = undefined }
   await nextTick()
   const initialReads = read.mock.calls.length
@@ -75,7 +78,8 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
   const refresh = nodes.find(n => n.tag === 'button' && 'loading' in n.props)!
   const displayed = nodes.find(n => n.tag === 'code')!
   await edit(a)
-  return { read, edit, initialReads, locked: () => !!(button.props.disabled || button.props.loading),
+  const link = nodes.find(n => n.tag === 'a' && n.props.to === '/accounts')!
+  return { read, edit, link, initialReads, locked: () => !!(button.props.disabled || button.props.loading),
     model: () => field.props.modelValue, saving: () => button.props.loading,
     localRefresh: () => refresh.fire('onClick', {}), busy: () => refresh.props.loading,
     displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
@@ -477,28 +481,64 @@ test.each(['expired', 'clock reversal', 'new session'])('no previous overview af
 
 function navigation() {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
   const route = shallowReactive({ name: 'proxies', fullPath: '/proxies', query: {} })
   const history = { state: { current: '/proxies', position: 1 } }
   const stops: number[] = []
   const viewport = Object.assign(new EventTarget(), {
     history, scrollY: 0, scrollTo({ top }: { top: number }) { this.scrollY = top; stops.push(top) },
   })
+  const body = {}
+  const doc = { body, activeElement: body, hidden: false, elementFromPoint: () => hit }
+  let hit: object | null = null
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
   Object.defineProperty(globalThis, 'window', { configurable: true, value: viewport })
   cleanup = () => {
     if (previous) Object.defineProperty(globalThis, 'window', previous)
     else Reflect.deleteProperty(globalThis, 'window')
+    if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument)
+    else Reflect.deleteProperty(globalThis, 'document')
   }
-  const slot = { scroll: createHistoryReturns<number>(() => 0) }
+  const slot = { scroll: createHistoryReturns<ProxyPosition>(() => 0) }
+  const focused: number[] = []
+  async function mount(result = Promise.resolve<ProxyStatus>(shared)) {
+    const ui = await form(result, slot, route)
+    const el = ui.link
+    const icon = {}
+    hit = icon
+    Object.assign(el, {
+      getBoundingClientRect: () => ({ left: 20, top: 200, width: 100, height: 36 }),
+      contains: (other: object) => other === icon || other === el,
+      focus(options: FocusOptions) {
+        expect(options).toEqual({ preventScroll: true })
+        focused.push(viewport.scrollY)
+        doc.activeElement = el
+        viewport.dispatchEvent(new Event('focusin'))
+      },
+      blur() {
+        doc.activeElement = body
+        if (el.props.onBlur) el.fire('onBlur', {})
+      },
+    })
+    return { ...ui, activate(params: object = {}) {
+      doc.activeElement = el
+      if (el.props.onClickCapture) el.fire('onClickCapture', {
+        currentTarget: el, isTrusted: true, button: 0, detail: 0, ...params,
+      })
+    } }
+  }
   return {
-    viewport, route, stops, slot,
-    mount: (result = Promise.resolve<ProxyStatus>(shared)) => form(result, slot, route),
+    viewport, route, stops, slot, doc, focused, mount, cover: () => { hit = {} },
     async go(position: number, current = '/proxies', push = false) {
       slot.scroll.commit(position, push ? history.state.position : position)
       history.state = { position, current }
       route.name = current === '/accounts' ? 'accounts' : 'proxies'
       route.fullPath = current
       route.query = {}
-      if (route.name === 'accounts') unmount?.()
+      if (route.name === 'accounts') {
+        unmount?.()
+        doc.activeElement = body
+      }
       await nextTick()
     },
   }
@@ -603,4 +643,110 @@ test('a fresh query keeps the current viewport, but a direct return to an unknow
   await nav.go(4)
   expect(nav.stops).toEqual([0])
   expect(ui.read).not.toHaveBeenCalled()
+})
+
+async function keyboardReturn(top = 0) {
+  const nav = navigation()
+  const from = await nav.mount()
+  nav.viewport.scrollY = top
+  from.activate()
+  await nav.go(2, '/accounts', true)
+  nav.viewport.scrollY = 0
+  await nav.go(1)
+  const result = Promise.withResolvers<ProxyStatus>()
+  const ui = await nav.mount(result.promise)
+  expect(nav.focused).toEqual([])
+  return { ...nav, result, ui }
+}
+
+test.each([0, 317])('return focus once after rendering and scrolling to %i', async top => {
+  const { doc, focused, result, ui } = await keyboardReturn(top)
+  result.resolve(shared)
+  await result.promise; await nextTick()
+  expect(doc.activeElement).toBe(ui.link)
+  expect(focused).toEqual([top])
+  expect(ui.initialReads).toBe(1)
+  await refreshCurrentPage(); await nextTick()
+  expect(focused).toEqual([top])
+})
+
+test.each(['wheel', 'keydown', 'pointerdown', 'touchstart', 'click', 'input', 'focusin', 'blur',
+  'scroll', 'session', 'path', 'position', 'covered', 'hidden', 'focused', 'failure', 'invalid'])(
+  '%s disarms a pending keyboard return, including the next refresh', async mode => {
+    const { doc, viewport, focused, cover, result, stops } = await keyboardReturn(81)
+    try {
+      if (mode === 'session') setToken('new')
+      else if (mode === 'path') viewport.history.state.current += '?other'
+      else if (mode === 'position') viewport.history.state.position++
+      else if (mode === 'covered') cover()
+      else if (mode === 'hidden') doc.hidden = true
+      else if (mode === 'focused') doc.activeElement = {}
+      else if (mode === 'failure') result.reject(new Error('failed'))
+      else if (mode === 'invalid') result.resolve({} as ProxyStatus)
+      else {
+        if (mode === 'scroll') viewport.scrollY = 20
+        viewport.dispatchEvent(new Event(mode))
+        viewport.scrollY = 0
+      }
+      result.resolve(shared)
+      await result.promise.catch(() => {}); await nextTick()
+      doc.activeElement = doc.body
+      await refreshCurrentPage(); await nextTick()
+      expect(focused).toEqual([])
+      if (!['covered', 'hidden', 'focused'].includes(mode)) expect(stops).toEqual([])
+    } finally { if (mode === 'session') setToken('') }
+  },
+)
+
+test.each(['pointer', 'script', 'modifier', 'middle', 'prevented', 'lost focus', 'not focused', 'just focused', 'traversal', 'covered', 'wrong entry'])(
+  'do not arm a return for %s', async mode => {
+    const nav = navigation()
+    const ui = await nav.mount()
+    if (mode === 'just focused') nav.doc.activeElement = ui.link
+    else ui.activate({
+      detail: mode === 'pointer' ? 1 : 0, button: mode === 'middle' ? 1 : 0,
+      isTrusted: mode !== 'script', ctrlKey: mode === 'modifier', defaultPrevented: mode === 'prevented',
+      currentTarget: mode === 'not focused' ? {} : ui.link,
+    })
+    if (mode === 'lost focus') nav.doc.activeElement = nav.doc.body
+    if (mode === 'covered') nav.cover()
+    await nav.go(mode === 'wrong entry' ? 4 : 2, '/accounts', mode !== 'traversal')
+    await nav.go(1)
+    await nav.mount()
+    await nextTick()
+    expect(nav.focused).toEqual([])
+  },
+)
+
+test.each(['uninterrupted', 'focusin', 'new push'])('quick Forward keeps only the original visit (%s)', async mode => {
+  const nav = await keyboardReturn()
+  if (mode === 'focusin') nav.viewport.dispatchEvent(new Event('focusin'))
+  await nav.go(2, '/accounts', mode === 'new push')
+  await nav.go(1)
+  const next = Promise.withResolvers<ProxyStatus>()
+  await nav.mount(next.promise)
+  nav.result.resolve(shared)
+  await nav.result.promise; await nextTick()
+  expect(nav.focused).toEqual([])
+  next.resolve(shared)
+  await next.promise; await nextTick()
+  expect(nav.focused).toEqual(mode === 'uninterrupted' ? [0] : [])
+})
+
+test('same URL jump restores only the originating link, not the visit sharing its DOM', async () => {
+  const nav = navigation()
+  const first = await nav.mount()
+  first.activate()
+  await nav.go(2, '/accounts', true)
+  await nav.go(3, '/proxies', true)
+  const other = await nav.mount()
+  await other.edit(b)
+  await nav.go(1)
+  expect(nav.doc.activeElement).toBe(other.link)
+  await nav.go(3)
+  expect(nav.doc.activeElement).toBe(nav.doc.body)
+  await nav.go(1)
+  expect(nav.focused).toEqual([0, 0])
+  expect(other.read).not.toHaveBeenCalled()
+  expect(other.model()).toBe(b)
 })

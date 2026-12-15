@@ -4,16 +4,16 @@ import { historyEntry, type HistoryEntry } from './historyEntry.ts'
 
 // undefined = still loading; false = failed (a later retry is a new action).
 export type Ready = () => boolean | undefined
-export type ScrollTarget = HistoryEntry & { top?: number; guardPageFocus?: boolean }
+export type ScrollTarget = HistoryEntry & { top?: number; guardPageFocus?: boolean; focus?: () => void }
 
-// A closed, restored detail reveals its opener instead of replaying a pixel
-// offset. Only a pending offset can be saved on quick Forward, never a row.
-type RowTarget = HistoryEntry & { focusRow: () => void }
-export function restoreScroll(target: ScrollTarget | RowTarget, checks: Ready[], invalidate?: WatchSource) {
+// A closed detail reveals its opener without an offset. A returning page
+// can also check a link for visibility after restoring the saved offset.
+export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?: WatchSource) {
   const session = getTokenGeneration()
   const cancel = () => {
     if (input.signal.aborted) return
-    if (!('focusRow' in target)) target.top = undefined
+    target.top = undefined
+    target.focus = undefined
     checks.length = 0
     stop()
     stopInvalidation?.()
@@ -32,18 +32,18 @@ export function restoreScroll(target: ScrollTarget | RowTarget, checks: Ready[],
     if (states.every(Boolean) && performance.now() < deadline &&
       session === getTokenGeneration() && historyEntry(target.path)?.position === target.position &&
       window.scrollY === 0) {
-      if ('focusRow' in target) target.focusRow()
-      else if (target.top) window.scrollTo({ top: target.top })
+      if (target.top) window.scrollTo({ top: target.top })
+      target.focus?.()
     }
     cancel()
   })
 
   // While a second section is still loading, a reader can already focus a
   // filter or a result without typing or scrolling. Keep it in view.
-  if ('focusRow' in target || target.guardPageFocus) {
+  if (target.focus || target.guardPageFocus) {
     window.addEventListener('focusin', () => {
       // Closing the drawer automatically focuses the menu outside main.
-      if ('focusRow' in target || document.activeElement?.closest('main')) cancel()
+      if (target.focus || document.activeElement?.closest('main')) cancel()
     }, { capture: true, signal: input.signal })
     window.addEventListener('blur', cancel, { signal: input.signal })
   }

@@ -65,7 +65,9 @@ const totalAccounts = computed(() => status.value?.accounts.length ?? 0)
 
 const reads = useLatest()
 const slot = inject(proxyOverviewKey, null)
-useProxyScroll(slot?.scroll, () => loading.value ? undefined : !!status.value && !error.value)
+const { editor, activateEditor, clearEditor } = useProxyScroll(
+  slot?.scroll, () => loading.value ? undefined : !!status.value && !error.value,
+)
 const session = getTokenGeneration()
 const phase = proxyWritePhase(slot, session)
 const saving = computed(() => phase.value !== 'idle')
@@ -411,8 +413,11 @@ usePageRefresh(refresh)
         >
           <template #actions>
             <router-link
+              ref="editor"
               to="/accounts"
               class="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-sm font-medium text-brand-700 hover:bg-brand-50"
+              @click.capture="activateEditor"
+              @blur="clearEditor"
             >
               编辑账号代理
               <ArrowUpRight
