@@ -494,15 +494,6 @@ const visibleActive = computed(() => {
       || row.key_id?.toLowerCase().includes(term)
   })
 })
-// During a direct jump the URL already has the destination filters. Check
-// the outgoing DOM once, not the new filter or the unfiltered active feed.
-function needsActiveLayout(top: number) {
-  if (!activeSection.value) return false
-  // At the end of a long history the browser can already clamp and anchor
-  // to the last rows. Keep them reachable immediately, even on a slow feed.
-  return top + window.innerHeight < document.documentElement.scrollHeight ||
-    !historySection.value || historySection.value.getBoundingClientRect().top > 0
-}
 function activeReady() {
   if (selectedId.value) return true // never add a delayed scroll behind a dialog
   if (activeError.value || (!loading.value && error.value)) return false
@@ -517,7 +508,11 @@ const enterRequest = useRequestReturn(() => ({
   opener,
   // A partially filled native date can have an empty Vue value.
   needsReview: needsReview.value || !!filtersForm.value?.querySelector(':invalid'),
-}), () => systemStore.historyGeneration, { needed: needsActiveLayout, ready: activeReady })
+}), () => systemStore.historyGeneration, {
+  hasActive: () => !!activeSection.value,
+  activeReady,
+  historyTop: () => historySection.value?.getBoundingClientRect().top,
+})
 const viewSession = getTokenGeneration()
 
 // Move focus before removal, while the exact button still owns it. Only

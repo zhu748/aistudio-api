@@ -20,6 +20,8 @@ export type RequestOpener = { id: string; active: boolean }
 
 export type LogPosition = { page: number; top: number }
 
+type Position = { top: number; needsActive: boolean; historyTop?: number }
+
 type Controls = {
   filters: typeof emptyFilters
   shownMinutes: { since: string; until: string }
@@ -31,7 +33,7 @@ type Controls = {
 }
 
 export function createRequestReturn() {
-  return createHistoryReturns<Controls & { top: number; generation: number; needsActive: boolean }>(controls => {
+  return createHistoryReturns<Controls & { position: Position; generation: number }>(controls => {
     let size = (controls.opener?.id.length ?? 0) + controls.shownMinutes.since.length + controls.shownMinutes.until.length
     for (const value of Object.values(controls.filters)) size += value?.length ?? 0
     return size
@@ -43,24 +45,30 @@ export const requestReturnKey: InjectionKey<ReturnType<typeof createRequestRetur
 export function useRequestReturn(
   read: () => Controls,
   generation: () => number,
-  active: { needed: (top: number) => boolean; ready: Ready },
+  layout: { hasActive: () => boolean; activeReady: Ready; historyTop: () => number | undefined },
 ) {
   const slot = inject(requestReturnKey, null)
   if (!slot) return
   const route = useRoute()
   let source: HistoryEntry | undefined
   let displayed: Ready | undefined
-  let pending: { target: ScrollTarget; needsActive: boolean; cancel: () => void } | undefined
+  let pending: { target: ScrollTarget; position: Position; cancel: () => void } | undefined
 
   // A failed or unfinished page turn still shows the previous page. Never
   // attach its offset to the new URL, or lose a pending target on quick Forward.
-  const capture = () => {
-    const top = pending?.target.top ?? (displayed?.() ? window.scrollY : 0)
-    return {
-      ...read(), generation: generation(), top,
-      needsActive: pending?.target.top ? pending.needsActive : top > 0 && active.needed(top),
-    }
+  function position(): Position {
+    if (pending?.target.top) return pending.position
+    const top = displayed?.() ? window.scrollY : 0
+    if (!top) return { top, needsActive: false }
+    // Use the outgoing DOM, not the destination filters. A deep history
+    // visit is independent of the live panel, even if there was none on
+    // this visit and another entry now shows one above the same rows.
+    const historyTop = layout.historyTop()
+    return historyTop !== undefined && historyTop <= 0
+      ? { top, needsActive: false, historyTop }
+      : { top, needsActive: layout.hasActive() }
   }
+  const capture = () => ({ ...read(), generation: generation(), position: position() })
   onBeforeUnmount(() => {
     slot.leave(source, capture)
     pending?.cancel()
@@ -82,11 +90,17 @@ export function useRequestReturn(
 
     if (slot.traversing(next)) {
       if (window.scrollY) window.scrollTo({ top: 0 })
-      if (controls && controls.top > 0 && controls.generation === generation()) {
-        const { top, needsActive } = controls
-        const target = { ...next, top, guardPageFocus: needsActive }
-        const checks = needsActive ? [ready, active.ready] : [ready]
-        pending = { target, needsActive, cancel: restoreScroll(target, checks, generation) }
+      if (controls && controls.position.top > 0 && controls.generation === generation()) {
+        const { top, needsActive, historyTop } = controls.position
+        const target: ScrollTarget = { ...next, top, guardPageFocus: needsActive || historyTop !== undefined }
+        // Rebase once, against the actual rendered section. A later live
+        // response can then use native anchoring without a second scroll.
+        if (historyTop !== undefined) target.resolveTop = () => {
+          const current = layout.historyTop()
+          return current === undefined ? top : window.scrollY + current - historyTop
+        }
+        const checks = needsActive ? [ready, layout.activeReady] : [ready]
+        pending = { target, position: controls.position, cancel: restoreScroll(target, checks, generation) }
       }
     }
     return { position: next.position, controls }

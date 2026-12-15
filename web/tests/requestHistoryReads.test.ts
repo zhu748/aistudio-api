@@ -1882,13 +1882,14 @@ test('a pending page turn must not save the previous page offset for its destina
   }))
 
 const running = { items: [current], total: 1 }
-async function fromActive(visit: ReturnType<typeof returnFixture>, model = 'alpha', end = false) {
+async function fromActive(visit: ReturnType<typeof returnFixture>, model = 'alpha', end = false, historyTop = end ? -20 : 250) {
   const query = { model }
   const first = await visit.enter(query)
   first.active[0].reply(running)
   await flush()
   first.state.filters.value.search = 'draft'
-  first.state.historySection.value = { getBoundingClientRect: () => ({ top: -20 }) }
+  // Keep the active panel in view except at the end of a long list.
+  first.state.historySection.value = { getBoundingClientRect: () => ({ top: historyTop }) }
   Object.assign(visit.browser, { scrollY: 1250, innerHeight: 880 })
   Object.assign(document, { documentElement: { scrollHeight: 1250 + 880 + (end ? 0 : 1) } })
   visit.leave()
@@ -1957,6 +1958,112 @@ test.each(['active failure', 'incomplete failure', 'history failure', 'snapshot 
       await retry
     }
     expect(visit.stops).toEqual([])
+  }))
+
+test.each(['snapshot', 'history', 'active first', 'empty', 'failure', 'rapid', 'detail'])(
+  'restore within history without waiting for an offscreen active panel: %s', kind => withReturn(async visit => {
+    const first = await visit.enter()
+    first.active[0].reply(running)
+    await flush()
+    const query = kind === 'detail' ? { request_id: 'row_41' } : {}
+    if (kind === 'detail') {
+      first.state.showDetail({ request_id: 'row_41' }, true)
+      visit.history.state.current = stringifyQuery(query)
+      await nextTick()
+    }
+    // Screen position of the section, not its absolute document offset.
+    first.state.historySection.value = { getBoundingClientRect: () => ({ top: -2000.5 }) }
+    Object.assign(visit.browser, { scrollY: 2850, innerHeight: 880 })
+    Object.assign(document, { documentElement: { scrollHeight: 4050 } })
+    visit.leave()
+    visit.browser.scrollY = 0
+    let ui = kind === 'detail' ? await visit.enter({}, 3, '') : visit.back(query)
+    if (kind === 'rapid') {
+      await nextTick()
+      visit.leave()
+      expect(ui.history[0].signal?.aborted).toBe(true)
+      ui = visit.back(query)
+    }
+    const focusRow = mock(() => true)
+    const measure = mock(() => ({ top: (kind === 'active first' ? 900.5 : 600.5) - visit.browser.scrollY }))
+    ui.state.historySection.value = { getBoundingClientRect: measure }
+    ui.state.historyResults.value = { focusRow }
+    if (kind === 'detail') {
+      // A direct traversal reuses the already rendered history under the dialog.
+      visit.history.state = { current: stringifyQuery(query), position: 1, forward: '/accounts' }
+      await ui.navigate(query, true)
+    }
+    if (kind === 'snapshot') ui.state.displayed.value = { ...page(1, 50), scope: ui.state.submitted.value.scope }
+    if (kind === 'active first') ui.active[0].reply(running)
+    if (kind !== 'snapshot' && kind !== 'detail') ui.history[0].reply(page(1, 50))
+    await flush()
+    const expected = kind === 'active first' ? 2901 : 2601
+    expect(visit.stops).toEqual([expected])
+    if (kind === 'detail') {
+      ui.state.closeDetail()
+      visit.history.state.current = ''
+      await nextTick()
+      expect(focusRow.mock.calls).toEqual([['row_41']])
+    }
+    visit.browser.scrollY = 2200
+    visit.browser.dispatchEvent(new Event('scroll'))
+    if (kind === 'failure') ui.active[0].fail(new Error('offline'))
+    else if (kind !== 'active first') ui.active[0].reply(kind === 'empty' ? empty : running)
+    if (kind === 'snapshot') ui.history[0].reply(page(1, 50))
+    ui.options[0].reply(opts)
+    await flush()
+    expect(visit.browser.scrollY).toBe(2200)
+    expect(visit.stops).toEqual([expected])
+    expect(measure).toHaveBeenCalledTimes(1)
+    expect([ui.history.length, ui.options.length, ui.active.length]).toEqual([1, 1, 1])
+  }))
+
+test.each(['focusin', 'wheel', 'wrong entry', 'clear', 'failure'])(
+  'cancel deep history restoration before measuring the returned list: %s', reason => withReturn(async visit => {
+    const ui = await fromActive(visit, 'alpha', false, -20)
+    const measure = mock(() => ({ top: 500 }))
+    ui.state.historySection.value = { getBoundingClientRect: measure }
+    if (reason === 'wrong entry') visit.history.state.position++
+    if (reason === 'clear') visit.system.historyGeneration++
+    if (reason === 'focusin') Object.assign(document, { activeElement: { closest: () => ({}) } })
+    if (reason === 'focusin' || reason === 'wheel') visit.browser.dispatchEvent(new Event(reason))
+    if (reason === 'failure') ui.history[0].fail(new Error('offline'))
+    else ui.history[0].reply(page(1, 50))
+    ui.active[0].reply(running)
+    await flush()
+    expect(measure).not.toHaveBeenCalled()
+    expect(visit.stops).toEqual([])
+  }))
+
+test('two visits to one URL reuse rows but have independent offsets as the active panel comes and goes', () =>
+  withReturn(async visit => {
+    const first = await visit.enter()
+    first.active[0].reply(empty)
+    await flush()
+    Object.assign(visit.browser, { innerHeight: 880 })
+    Object.assign(document, { documentElement: { scrollHeight: 4050 } })
+    first.state.historySection.value = { getBoundingClientRect: () => ({ top: -1800 }) }
+    visit.browser.scrollY = 2300
+    visit.leave()
+    visit.browser.scrollY = 0
+    const ui = await visit.enter({}, 3, '')
+    ui.active[0].reply(running)
+    await flush()
+    ui.state.historySection.value = { getBoundingClientRect: () => ({ top: (ui.state.activeSection.value ? 700 : 500) - visit.browser.scrollY }) }
+    visit.browser.scrollY = 1600
+    const displayed = ui.state.displayed.value
+    visit.history.state = { current: '', position: 1, forward: '/accounts' }
+    await ui.navigate({}, true)
+    expect(visit.browser.scrollY).toBe(2500)
+    expect(ui.state.displayed.value).toBe(displayed)
+    expect(ui.history).toHaveLength(1)
+    ui.state.active.value = []
+    await nextTick()
+    visit.history.state = { current: '', position: 3, forward: '' }
+    await ui.navigate({}, true)
+    expect(visit.browser.scrollY).toBe(1400)
+    expect(ui.state.displayed.value).toBe(displayed)
+    expect([ui.history.length, ui.options.length, ui.active.length]).toEqual([1, 1, 1])
   }))
 
 async function coldDetail(visit: ReturnType<typeof returnFixture>, list: LocationQuery = { model: 'alpha' }) {

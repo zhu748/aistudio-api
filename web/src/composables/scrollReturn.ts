@@ -5,7 +5,13 @@ import { historyEntry, type HistoryEntry } from './historyEntry.ts'
 // undefined = still loading; false = failed (a later retry is a new action).
 export type Ready = () => boolean | undefined
 type Layout = { loading: WatchSource<boolean>; anchor: () => HTMLElement | undefined }
-export type ScrollTarget = HistoryEntry & { top?: number; guardPageFocus?: boolean; afterRouter?: boolean; focus?: () => void }
+export type ScrollTarget = HistoryEntry & {
+  top?: number
+  resolveTop?: () => number
+  guardPageFocus?: boolean
+  afterRouter?: boolean
+  focus?: () => void
+}
 
 // A closed detail reveals its opener without an offset. A returning page
 // can also check a link for visibility after restoring the saved offset.
@@ -33,6 +39,7 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   const cancel = () => {
     if (input.signal.aborted) return
     target.top = undefined
+    target.resolveTop = undefined
     target.focus = undefined
     checks.length = 0
     stop()
@@ -66,7 +73,7 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
     if (states.every(Boolean) && performance.now() < deadline &&
       session === getTokenGeneration() && historyEntry(target.path)?.position === target.position &&
       (checked || !moved())) {
-      if (target.top) window.scrollTo({ top: target.top })
+      if (target.top) window.scrollTo({ top: target.resolveTop?.() ?? target.top })
       target.focus?.()
     }
     cancel()
