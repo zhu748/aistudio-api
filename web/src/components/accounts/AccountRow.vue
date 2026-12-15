@@ -36,6 +36,7 @@ const emit = defineEmits<{
   editGroup: []
   clearCooldown: []
   clearModel: [model: string]
+  toggleQuota: []
   select: []
   details: []
 }>()
@@ -377,7 +378,7 @@ async function handleDetectTier() {
             "
             :aria-expanded="modelsExpanded"
             title="展开/收起各模型今日配额明细"
-            @click="modelsExpanded = !modelsExpanded"
+            @click="modelsExpanded = !modelsExpanded; emit('toggleQuota')"
           >
             <Layers class="w-3 h-3" />
             <span>配额</span>
@@ -426,6 +427,7 @@ async function handleDetectTier() {
     <!-- Level 3: Per-Model Independent Quota/Rate Limits -->
     <ModelQuotaGrid
       v-if="modelsExpanded"
+      :key="`${account.edit_instance}:${account.created_at}`"
       :account="account"
       @clear-model="emit('clearModel', $event)"
     />

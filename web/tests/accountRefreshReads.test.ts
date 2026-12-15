@@ -8,6 +8,7 @@ import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePag
 import { getToken, setToken } from '../src/api/client.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
+import { createQuotaReturn, quotaReturnKey } from '../src/components/accounts/quotaReturn.ts'
 import { createDetailReturn, detailReturnKey } from '../src/components/accounts/detailReturn.ts'
 import { createDirectoryFilters, directoryFiltersKey } from '../src/components/accounts/directoryFilters.ts'
 import { Node, renderer as tableRenderer } from './dashboardRenderer.ts'
@@ -49,7 +50,10 @@ const rotation = { enabled: true, mode: '', accounts: {} }
 
 async function mount(
   view: typeof Table, props: object = { accounts: [account('A'), account('B')], activeId: 'A' },
-  url = '/accounts', layout?: { pinia: ReturnType<typeof createPinia>; filters: ReturnType<typeof createDirectoryFilters>; detail?: ReturnType<typeof createDetailReturn> },
+  url = '/accounts', layout?: {
+    pinia: ReturnType<typeof createPinia>; filters: ReturnType<typeof createDirectoryFilters>
+    detail?: ReturnType<typeof createDetailReturn>; quota?: ReturnType<typeof createQuotaReturn>
+  },
 ) {
   let vm!: ReturnType<typeof view.setup>
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -68,6 +72,7 @@ async function mount(
     .use(pinia).use(router)
   if (layout) app.provide(directoryFiltersKey, layout.filters)
   if (layout?.detail) app.provide(detailReturnKey, layout.detail)
+  if (layout?.quota) app.provide(quotaReturnKey, layout.quota)
   app.mount({})
   return { vm, router, stop: () => app.unmount() }
 }
@@ -1873,3 +1878,120 @@ test.each(['all', 'model', 'request', 'covered', 'missing link', 'ambiguous link
     }
   },
 )
+
+// The directory is not the detail dialog. Separate navigation, router scroll,
+// the ordinary pool read and rendering the grid (no independent quota read).
+test.each(['keyboard', 'pointer', 'script', 'modified', 'blur', 'other push', 'other entry', 'session', 'clear',
+  'no instance', 'duplicate ID', 'replaced before push', 'replaced', 'replaced after', 'missing model', 'no detail',
+  'search', 'folded', 'list failed', 'rotation failed', 'wheel', 'focusin', 'blur window', 'pointerdown', 'scroll',
+  'covered', 'ambiguous', 'oversize', 'manual fold'])('quota grid return: %s', async mode => {
+  const token = getToken()
+  const quota = createQuotaReturn()
+  const layout = { pinia: createPinia(), filters: createDirectoryFilters(), quota }
+  const pool = useAccountsStore(layout.pinia)
+  const model = mode === 'oversize' ? 'x'.repeat(8192) : 'models/a+b'
+  const href = '/requests?model=' + model.replace('+', '%2B') + '&account_id=B'
+  const record = { ...account('B'), cookie_id: 'b', group: '', edit_instance: mode === 'no instance' ? undefined : 'b'.repeat(32),
+    model_requests: { [model]: 2 }, today_models: { [model]: {} } }
+  const other = { ...record, id: 'A', cookie_id: 'a' }
+  const replaced = { ...record, edit_instance: 'c'.repeat(32) }
+  pool.accounts = [other, record]
+  pool.listReady = true
+  const props = { accounts: pool.accounts, activeId: '' }
+  const history = { state: { current: '/accounts', position: 1 } }
+  const offsets: number[] = []
+  const win = Object.assign(new EventTarget(), {
+    history, innerHeight: 620, scrollY: 170, location: { protocol: 'test:' },
+    scrollBy({ top }: ScrollToOptions) { offsets.push(top!) },
+  })
+  const body = {}
+  const doc = Object.assign(new EventTarget(), { body, activeElement: body, elementFromPoint: () => hit })
+  class Link {
+    getAttribute(name: string) { if (name === 'href') return href }
+    getBoundingClientRect() { return { top: this === original ? 240 : 923, left: 8, width: 22, height: 16 } }
+    contains(node: unknown) { return this === node }
+    focus(opts: FocusOptions) {
+      expect(opts.preventScroll).toBe(true)
+      doc.activeElement = this
+      win.dispatchEvent(new Event('focusin'))
+    }
+  }
+  const original = new Link(), returned = new Link()
+  let hit = original
+  let frame: (() => void) | undefined
+  const globals = { window: win, document: doc, CSS: { escape: String }, HTMLAnchorElement: Link,
+    requestAnimationFrame(fn: () => void) { frame = fn; return 1 },
+    cancelAnimationFrame() { frame = undefined } }
+  const reset = Object.entries(globals).map(([key, value]) => {
+    const prior = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { value, configurable: true })
+    return () => prior ? Object.defineProperty(globalThis, key, prior) : Reflect.deleteProperty(globalThis, key)
+  })
+  let stop: (() => void) | undefined
+  const reads = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items: [] }))
+  try {
+    const first = await mount(Table, props, '/accounts', layout)
+    stop = first.stop
+    first.vm.directory.value = { contains: (node: unknown) => node === original }
+    if (mode !== 'pointer') doc.activeElement = original
+    first.vm.activateQuota({ target: original, isTrusted: mode !== 'script', button: 0, detail: mode === 'pointer' ? 1 : 0,
+      metaKey: mode === 'modified' })
+    if (mode === 'blur') first.vm.clearQuota()
+    if (mode === 'replaced before push') pool.accounts = [other, replaced]
+    const path = mode === 'other push' ? '/requests' : href
+    quota.commit(2, 1)
+    history.state = { current: path, position: 2 }
+    await first.router.push(path)
+    first.stop()
+    stop = undefined
+    if (mode === 'session') setToken(token)
+    if (mode === 'clear') first.vm.systemStore.historyGeneration++
+    if (mode === 'search') layout.filters.searchKeyword.value = 'A'
+    pool.loading = true
+    doc.activeElement = body
+    quota.commit(1, mode === 'other entry' ? 0 : 1)
+    history.state = { current: '/accounts', position: 1 }
+    const second = await mount(Table, props, '/accounts', layout)
+    stop = second.stop
+    const { vm } = second
+    vm.directory.value = {
+      querySelectorAll(selector: string) {
+        expect(selector).toBe('a[href="' + href + '"]')
+        return mode === 'ambiguous' ? [returned, new Link()] : [returned]
+      },
+    }
+    hit = mode === 'covered' ? original : returned
+    if (mode === 'folded') vm.collapsedCookieIds.value.add('b')
+    frame?.()
+    await nextTick()
+    expect(vm.quotaOrigin.value).toBeUndefined()
+    if (mode === 'replaced') pool.accounts = [other, replaced]
+    if (mode === 'duplicate ID') pool.accounts = [other, record, record]
+    if (mode === 'no detail') pool.accounts = [other, { ...record, today_models: {} }]
+    if (mode === 'missing model') pool.accounts = [other, { ...record, model_requests: {} }]
+    if (mode === 'list failed') pool.listReady = false
+    if (mode === 'rotation failed') vm.systemStore.rotationError = 'failed'
+    if (mode === 'scroll') win.scrollY++
+    win.dispatchEvent(new Event(mode === 'blur window' ? 'blur' : mode))
+    pool.loading = false
+    await nextTick()
+    await nextTick()
+    const open = ['keyboard', 'pointer', 'covered', 'replaced after', 'manual fold'].includes(mode)
+    expect(offsets).toEqual(open ? [683] : [])
+    expect(vm.quotaOrigin.value?.id).toBe(open ? 'B' : undefined)
+    expect(doc.activeElement).toBe(open && mode !== 'pointer' && mode !== 'covered' ? returned : body)
+    expect(vm.forceExpandAllModels.value).toBe(false)
+    expect(vm.detailsId.value).toBe('')
+    expect(reads).not.toHaveBeenCalled()
+    if (mode === 'replaced after' || mode === 'manual fold') {
+      if (mode === 'manual fold') vm.toggleQuota('B')
+      else pool.accounts = [other, replaced]
+      await nextTick()
+      expect(vm.quotaOrigin.value).toBeUndefined()
+    }
+  } finally {
+    stop?.()
+    reset.forEach(fn => fn())
+    if (mode === 'session') setToken(token)
+  }
+})

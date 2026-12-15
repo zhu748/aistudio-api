@@ -17,6 +17,7 @@ import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
+import { useQuotaReturn } from './quotaReturn.ts'
 import { useDetailReturn } from './detailReturn.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useDirectoryFilters } from './directoryFilters.ts'
@@ -288,10 +289,20 @@ const {
   batchPreview, batchChanged, previewBatch, confirmBatch,
 } = useAccountBatch(cookieGroups, collapsedCookieIds)
 
+const { directory, restored: quotaOrigin, activateQuota, clearQuota } = useQuotaReturn(
+  accountsStore, systemStore,
+  id => cookieGroups.value.some(g => !isGroupCollapsed(g.id) && g.accounts.some(a => a.id === id)),
+)
+
+function toggleQuota(id: string) {
+  if (quotaOrigin.value?.id === id) quotaOrigin.value = undefined
+}
+
 // Global expand/collapse per-model quota grid
 const forceExpandAllModels = ref(false)
 
 function toggleAllModels() {
+  quotaOrigin.value = undefined
   forceExpandAllModels.value = !forceExpandAllModels.value
 }
 
@@ -534,7 +545,12 @@ async function handleClearModelCooldown(accountId: string, model: string) {
         {{ accountsStore.batchAction ? '正在按确认名单执行，更改筛选不会改变本次名单。' : '只选择当前展开的账号。筛选或折叠后，隐藏的账号会取消勾选。' }}
       </p>
     </div>
-    <div class="divide-y divide-slate-100">
+    <div
+      ref="directory"
+      class="divide-y divide-slate-100"
+      @click.capture="activateQuota"
+      @blur.capture="clearQuota"
+    >
       <CookieGroupBlock
         v-for="group in cookieGroups"
         :key="group.id"
@@ -549,10 +565,11 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           :key="acc.id"
           :account="acc"
           :active="acc.id === activeId"
-          :force-expanded="forceExpandAllModels"
+          :force-expanded="forceExpandAllModels || quotaOrigin?.id === acc.id"
           :selectable="batchMode"
           :selected="selectedIds.has(acc.id)"
           @select="toggleSelected(acc.id)"
+          @toggle-quota="toggleQuota(acc.id)"
           @details="openDetails(acc.id)"
           @edit-group="groupEditor = acc"
           @delete="handleDeleteAccount(acc)"
