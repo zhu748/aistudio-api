@@ -254,8 +254,8 @@ watch([
                 </p>
               </div>
               <LogConfigCard
-                v-if="config"
                 :initial-config="config"
+                :config-loading="loading"
                 :visible="activeTab === 'general'"
                 :yaml-writes="yamlWrites.revision"
               />

@@ -1830,6 +1830,120 @@ async function mountLogging() {
   return { ...ui, inventory, save, clear, section, select, keep, button, submit, remove, edit, toasts }
 }
 
+// Hold the reads across a real settings remount. The toolbar can be used
+// before the form appears, or after the form but before the count.
+test.each([true, false])('the settings toolbar waits for an initial inventory failure (config pending: %p)', async slow => {
+  const ui = await mountLogging()
+  const cfg = Promise.withResolvers<typeof updated>()
+  const count = Promise.withResolvers<typeof stock>()
+  ui.read.mockReturnValueOnce(cfg.promise).mockResolvedValue(updated)
+  ui.inventory.mockReturnValueOnce(count.promise)
+  await ui.remount()
+  if (!slow) { cfg.resolve(updated); await settingsTick() }
+  let result: unknown
+  const refresh = refreshCurrentPage().then(ok => { result = ok })
+  if (slow) cfg.resolve(updated)
+  await settingsTick()
+  const early = result
+  count.reject(new Error('offline'))
+  await refresh; await settingsTick()
+  expect(early).toBeUndefined()
+  expect(result).toBe(false)
+  expect(ui.inventory).toHaveBeenCalledTimes(2)
+  expect(ui.section().content).toContain('库存读取失败')
+  expect(ui.button('全部清理').props.disabled).toBe(true)
+})
+
+test('inventory starts alongside config but cannot expose an editable placeholder or clear action', async () => {
+  const ui = await mountLogging()
+  const cfg = Promise.withResolvers<typeof updated>()
+  ui.read.mockReturnValueOnce(cfg.promise)
+  await ui.remount()
+  expect(ui.inventory).toHaveBeenCalledTimes(2)
+  expect(ui.section().content).toContain('正在读取系统配置')
+  expect(ui.button('全部清理')).toBeUndefined()
+  expect(ui.button('保存日志配置')).toBeUndefined()
+  cfg.resolve({ ...updated, upstream_snapshot_keep: 43 })
+  await settingsTick()
+  expect(ui.keep().props['model-value']).toBe('43')
+  expect(ui.select().props['model-value']).toBe('WARNING')
+  expect(ui.section().content).toContain('成功 8 条')
+  await ui.submit()
+  expect(ui.save).not.toHaveBeenCalled()
+  expect(ui.inventory).toHaveBeenCalledTimes(2)
+})
+
+test('refresh cannot enable clear with an unseen count while waiting for a replacement', async () => {
+  const ui = await mountLogging()
+  const cfg = Promise.withResolvers<typeof updated>()
+  const fresh = Promise.withResolvers<typeof stock>()
+  ui.read.mockReturnValueOnce(cfg.promise)
+  await ui.remount()
+  ui.inventory.mockReturnValueOnce(fresh.promise)
+  const refresh = refreshCurrentPage()
+  cfg.resolve(updated); await settingsTick()
+  const disabled = ui.button('全部清理').props.disabled
+  fresh.resolve(empty)
+  await refresh; await settingsTick()
+  expect(disabled).toBe(true)
+  expect(ui.section().content).toContain('成功 0 条')
+  expect(ui.button('全部清理').props.disabled).toBe(true)
+})
+
+test('a count never shown before a category switch is not reused on return', async () => {
+  const ui = await mountLogging()
+  const cfg = Promise.withResolvers<typeof updated>()
+  ui.read.mockReturnValueOnce(cfg.promise)
+  await ui.remount()
+  const prefetched = ui.inventory.mock.calls.length
+  ui.tab('transport').fire('onClick'); await settingsTick()
+  ui.inventory.mockResolvedValue(empty)
+  cfg.resolve(updated); await settingsTick()
+  expect(ui.inventory).toHaveBeenCalledTimes(prefetched)
+  ui.tab('general').fire('onClick'); await settingsTick()
+  expect(ui.inventory).toHaveBeenCalledTimes(prefetched + 1)
+  expect(ui.section().content).toContain('成功 0 条')
+  expect(ui.button('全部清理').props.disabled).toBe(true)
+})
+
+test('a failed initial config retires its inventory; a toolbar retry owns both replacements', async () => {
+  const ui = await mountLogging()
+  const old = Promise.withResolvers<typeof stock>()
+  ui.inventory.mockReturnValueOnce(old.promise).mockResolvedValue(empty)
+  ui.read.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(updated)
+  await ui.remount()
+  expect(ui.section().content).toContain('暂时无法读取配置')
+  expect(ui.button('全部清理')).toBeUndefined()
+  const aborted = ui.inventory.mock.calls[1]?.[0]?.aborted
+  const retry = refreshCurrentPage()
+  old.resolve(stock)
+  expect(await retry).toBeTrue()
+  await settingsTick()
+  expect(aborted).toBeTrue()
+  expect([ui.read.mock.calls.length, ui.inventory.mock.calls.length]).toEqual([3, 3])
+  expect(ui.section().content).toContain('成功 0 条')
+  expect(ui.button('全部清理').props.disabled).toBe(true)
+})
+
+test('leaving general while both reads are pending cancels only inventory; returning samples it again', async () => {
+  const ui = await mountLogging()
+  const cfg = Promise.withResolvers<typeof updated>()
+  const old = Promise.withResolvers<typeof stock>()
+  ui.read.mockReturnValueOnce(cfg.promise)
+  ui.inventory.mockReturnValueOnce(old.promise).mockResolvedValue(empty)
+  await ui.remount()
+  const previous = refreshCurrentPage()
+  ui.tab('transport').fire('onClick'); await settingsTick()
+  expect(ui.read.mock.calls[1]![0]?.aborted).toBeFalse()
+  expect(ui.inventory.mock.calls[1]?.[0]?.aborted).toBeTrue()
+  ui.tab('general').fire('onClick'); await settingsTick()
+  cfg.resolve(updated); old.resolve(stock)
+  expect(await previous).toBe(refreshSuperseded)
+  await settingsTick()
+  expect([ui.read.mock.calls.length, ui.inventory.mock.calls.length]).toEqual([2, 3])
+  expect(ui.section().content).toContain('成功 0 条')
+})
+
 test('a log save follows the active settings page without replacing a new draft or repeating the PUT', async () => {
   const ui = await mountLogging()
   const ack = Promise.withResolvers<typeof logged>()

@@ -29,15 +29,16 @@ import {
 import { errorMessage } from '@/utils/errors.ts'
 
 const props = defineProps<{
-  initialConfig: SystemConfig
+  initialConfig: SystemConfig | null
+  configLoading: boolean
   visible: boolean
   yamlWrites: number
 }>()
 
 const toast = useToastStore()
-const draft = useLoggingDraft(props.initialConfig)
+const draft = useLoggingDraft(props.initialConfig ?? {})
 const { form, debugEnvActive } = draft
-watch(() => props.initialConfig, cfg => draft.receive(cfg))
+watch(() => props.initialConfig, cfg => { if (cfg) draft.receive(cfg) })
 
 const session = getTokenGeneration()
 let active = true
@@ -70,12 +71,30 @@ async function loadSnapshotStats() {
   }
 }
 
-usePageRefresh(() => props.visible ? loadSnapshotStats() : undefined)
-watch([() => props.visible, () => writes.inventoryRevision, () => props.yamlWrites],
-  ([visible, inventory, yaml], [, previous, priorYaml]) => {
-    if (inventory !== previous || yaml !== priorYaml) snapshotStats.value = undefined
-    if (!visible) reads.cancel()
-    else if (!snapshotStats.value) void loadSnapshotStats()
+// Start alongside the configuration GET. A toolbar refresh can join the
+// count even before the form exists; a write or a failed first config cannot.
+let reading: ReturnType<typeof loadSnapshotStats> | undefined
+function refreshInventory() {
+  if (reading) return reading
+  if (!props.initialConfig) snapshotStats.value = undefined
+  const task = loadSnapshotStats().finally(() => {
+    if (reading === task) reading = undefined
+  })
+  reading = task
+  return task
+}
+usePageRefresh(() => props.visible ? refreshInventory() : undefined)
+const unavailable = computed(() => !props.initialConfig && !props.configLoading)
+watch([() => props.visible, () => writes.inventoryRevision, () => props.yamlWrites, unavailable],
+  ([visible, inventory, yaml, failed], [, previous, priorYaml]) => {
+    // An early count that never reached the screen belongs only to this visit.
+    const reset = failed || (!visible && !props.initialConfig) || inventory !== previous || yaml !== priorYaml
+    if (reset) snapshotStats.value = undefined
+    if (!visible || reset) {
+      reading = undefined
+      reads.cancel()
+    }
+    if (visible && !failed && !snapshotStats.value) void refreshInventory()
   }, { immediate: true })
 
 const logLevels = [
@@ -86,7 +105,7 @@ const logLevels = [
 ]
 
 function disabled(action: LoggingAction) {
-  if (pending.value) return true
+  if (!props.initialConfig || pending.value) return true
   if (action === 'save') return false
   const stats = snapshotStats.value
   return !(stats?.success || (action === 'all' && stats?.error))
@@ -146,7 +165,10 @@ async function handleWrite(action: LoggingAction) {
 </script>
 
 <template>
-  <div class="surface-card rounded-2xl p-4 sm:p-5 space-y-5">
+  <div
+    v-if="initialConfig"
+    class="surface-card rounded-2xl p-4 sm:p-5 space-y-5"
+  >
     <SettingsCardHeader
       title="日志输出与报文转储"
       description="保存客户端发给本程序的原始请求，并单独查看转换后的上游快照"

@@ -11,12 +11,14 @@
 <script type="module">
   import { createApp, h, nextTick } from 'vue'
   import { createPinia } from 'pinia'
+  import { operationsApi } from '../src/api/operations.ts'
   import { systemApi } from '../src/api/system.ts'
   import Topbar from '../src/components/layout/Topbar.vue'
   import SettingsView from '../src/views/SettingsView.vue'
   import '../src/assets/main.css'
 
   // A long panel without reading any configuration.
+  operationsApi.upstreamSnapshotStats = () => new Promise(() => {})
   systemApi.getConfig = () => new Promise(() => {})
   createApp({
     render: () => [
