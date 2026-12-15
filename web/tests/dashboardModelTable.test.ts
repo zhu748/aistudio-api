@@ -197,3 +197,27 @@ test('existing anchors and handlers follow moving bounds even for unchanged summ
     expect(router.currentRoute.value.fullPath).toBe(String(failed.props.href))
   }
 })
+
+test('summary totals can use the left gutter without changing the header or nested account column', async () => {
+  const { root, props, toggle } = mount()
+  const table = root.find('table')[0]
+  const tokenHeader = table.find('th')[6]
+  const summary = table.find('tbody')[0].find('tr')[0].find('td')[6]
+  expect(tokenHeader.label.trim()).toBe('Token')
+  expect(tokenHeader.props.class).not.toContain('md:pl-0')
+  expect(summary.props.class).toContain('md:pl-0')
+  expect(table.props.class).not.toContain('table-fixed')
+
+  await toggle()
+  const total = Number.MAX_SAFE_INTEGER
+  const model = {
+    ...item(8, 8), total_tokens: total,
+    accounts: [{ ...item(7, 7), account_id: 'a', name: '账号', total_tokens: total - 1 }],
+  }
+  props.stats.other = model
+  await nextTick()
+  expect(summary.label).toContain(total.toLocaleString())
+  const nested = table.find('table')[0].find('td')[4]
+  expect(nested.props.class).not.toContain('md:pl-0')
+  expect(nested.label).toBe((total - 1).toLocaleString())
+})

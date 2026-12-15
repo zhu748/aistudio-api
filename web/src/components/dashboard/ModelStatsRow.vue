@@ -132,7 +132,9 @@ const { href: failedHref, navigate: showFailures } = useLink({ to: computed(() =
       >耗时 P95</span>
       {{ formatMsAsSeconds(latencyP95Ms) }}
     </td>
-    <td class="p-4 text-right tabular-nums">
+    <!-- P95 already provides the gap. Let more digits fit under the padded
+         Token header before auto layout has to resize every row. -->
+    <td class="p-4 text-right tabular-nums md:pl-0">
       <span
         class="metric-label"
         aria-hidden="true"
