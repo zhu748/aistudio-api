@@ -4,12 +4,22 @@ import { ApiError } from '../src/api/client.ts'
 import type { RequestRecord } from '../src/api/operations.ts'
 import { useRequestDetailRecord } from '../src/components/useRequestDetailRecord.ts'
 
+function snapshot(request_id: string, result = 'success'): RequestRecord {
+  return {
+    request_id, result, started_at: 1, method: 'POST', path: '/test',
+    model: '', account_id: '', key_id: '', proxy: '', signer: '', error: '',
+    finish_reason: '', status_code: 0, is_stream: false, elapsed_ms: null,
+    first_byte_ms: null, usage: {}, attempts: [],
+  }
+}
+
 function fixture() {
   const id = ref('')
   const scope = effectScope()
   const pending: {
     id: string
     signal: AbortSignal
+    reply: (data: unknown) => void
     ok: (result: string) => void
     fail: (err: Error) => void
   }[] = []
@@ -17,12 +27,8 @@ function fixture() {
     new Promise<RequestRecord>((resolve, fail) => {
       pending.push({
         id, signal, fail,
-        ok: (result) => resolve({
-          request_id: id, result, started_at: 1, method: 'POST', path: '/test',
-          model: '', account_id: '', key_id: '', proxy: '', signer: '', error: '',
-          finish_reason: '', status_code: 0, is_stream: false, elapsed_ms: null,
-          first_byte_ms: null, usage: {}, attempts: [],
-        }),
+        reply: data => resolve(data as RequestRecord),
+        ok: result => resolve(snapshot(id, result)),
       })
     }),
   ))!
@@ -147,4 +153,112 @@ test('unmounting cancels pending detail and rejects detached reads', async () =>
   expect(detail.loading.value).toBe(loading)
   await detail.load()
   expect(pending).toEqual([])
+})
+
+test.each(['initial', 'refresh'])('%s: an incomplete response or a different ID is not a detail', async phase => {
+  const { id, scope, detail, take, pending } = fixture()
+  try {
+    id.value = 'A'
+    if (phase === 'refresh') {
+      take('A').ok('running')
+      await nextTick()
+    }
+    const previous = detail.record.value
+    const row = snapshot('A')
+    for (const reply of [
+      {}, null, [], snapshot('B'), { ...row, result: '' }, { ...row, started_at: null },
+      { ...row, is_stream: 'false' }, { ...row, model: {} }, { ...row, elapsed_ms: '1' },
+      { ...row, status_code: 1.5 }, { ...row, usage: [] }, { ...row, attempts: undefined },
+      { ...row, attempts: {} }, { ...row, attempts: [null] }, { ...row, attempts: [{}] },
+      { ...row, events: [null] }, { ...row, events: [{}] }, { ...row, thought_signature: {} },
+    ]) {
+      const read = detail.initialRead() ?? detail.load()
+      take('A').reply(reply)
+      await read
+      expect(detail.error.value).toBe('请求详情数据不完整')
+      expect(detail.loading.value).toBe(false)
+      expect(detail.record.value).toBe(previous)
+      expect(pending).toHaveLength(0)
+    }
+    const retry = detail.load()
+    take('A').ok('success')
+    await retry
+    expect(detail.record.value?.result).toBe('success')
+    expect(detail.error.value).toBe('')
+  } finally { scope.stop() }
+})
+
+test('accepts omitted or null optional fields and preserves the original detail for export', async () => {
+  const { id, scope, detail, take } = fixture()
+  try {
+    id.value = 'A'
+    const row = {
+      ...snapshot('A', 'awaiting_delivery'), first_byte_ms: undefined, usage: undefined,
+      events: null, protocol: null, thought_signature: null, proxy: undefined, signer: undefined, extra: { nested: 1 },
+    }
+    take('A').reply(row)
+    await nextTick()
+    expect(detail.record.value).toBe(row)
+    expect(detail.error.value).toBe('')
+  } finally { scope.stop() }
+})
+
+test('a hidden signature tab requires its collections, but not new optional counters', async () => {
+  const { id, scope, detail, take } = fixture()
+  try {
+    id.value = 'A'
+    const trace = {
+      client_in: { sources: [], items: [] }, replay: { items: [], miss_reasons: [] },
+      upstream_out: { items: [], fingerprints: [] }, upstream_in: { items: [], fingerprints: [], by_carrier: {} },
+      client_out: { items: [], fingerprints: [], carriers: [], drop_reasons: [] },
+    }
+    const row = {
+      ...snapshot('A'), thought_signature: trace, attempts: [{ status_code: 0, elapsed_ms: 0 }],
+      events: [{ stage: 'received', message: '', elapsed_ms: 0 }],
+    }
+    take('A').reply(row)
+    await nextTick()
+    const previous = detail.record.value
+    expect(previous).toEqual(row)
+    for (const change of [
+      { client_in: null }, { replay: { ...trace.replay, miss_reasons: null } },
+      { upstream_in: { ...trace.upstream_in, by_carrier: null } },
+      { upstream_out: { ...trace.upstream_out, items: [null] } },
+      { client_out: { ...trace.client_out, fingerprints: [1] } },
+    ]) {
+      const read = detail.load()
+      take('A').reply({ ...row, thought_signature: { ...trace, ...change } })
+      await read
+      expect(detail.record.value).toBe(previous)
+      expect(detail.error.value).toBe('请求详情数据不完整')
+    }
+  } finally { scope.stop() }
+})
+
+test('late incomplete replies and cross-ID retries cannot revive a cleared detail', async () => {
+  const { id, scope, detail, take } = fixture()
+  try {
+    id.value = 'A'
+    take('A').ok('running')
+    await nextTick()
+    const beforeClear = detail.load()
+    const stale = take('A')
+    detail.resetAndLoad()
+    expect(stale.signal.aborted).toBe(true)
+    take('A').reply(null)
+    await nextTick()
+    expect(detail.record.value).toBeNull()
+    expect(detail.error.value).toBe('请求详情数据不完整')
+    id.value = 'B'
+    take('B').reply(snapshot('A'))
+    await nextTick()
+    expect(detail.record.value).toBeNull()
+    const retry = detail.load()
+    take('B').ok('success')
+    await retry
+    stale.reply({})
+    await beforeClear
+    expect(detail.record.value?.request_id).toBe('B')
+    expect(detail.error.value).toBe('')
+  } finally { scope.stop() }
 })

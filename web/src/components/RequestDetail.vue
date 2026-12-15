@@ -276,7 +276,7 @@ function value(number: unknown) {
       role="alert"
       class="rounded-lg bg-rose-50 text-rose-700 p-3 text-sm"
     >
-      {{ error }}
+      {{ error }}{{ error && record ? '（仍显示上次读取的请求详情）' : '' }}
     </p>
     <!-- Keep the same button when a missing record turns refresh into retry and back. -->
     <div

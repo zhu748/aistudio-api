@@ -84,7 +84,9 @@ function fixture(record = finished, stageHistory = false, pinia = createPinia(),
   }[] = []
   const history: { method: string; signal?: AbortSignal; reply: (response: Response) => void }[] = []
   const response = (fields = record) => Response.json({
-    request_id: props.requestId, ...fields, started_at: 0, usage: {}, attempts: [], events: [],
+    request_id: props.requestId, started_at: 0, method: 'POST', path: '/test',
+    model: '', account_id: '', key_id: '', proxy: '', signer: '', error: '', finish_reason: '',
+    is_stream: false, elapsed_ms: null, usage: {}, attempts: [], events: [], ...fields,
   })
   let recordReads = 0
   spyOn(globalThis, 'fetch').mockImplementation((input, request) => {
@@ -441,6 +443,54 @@ function expectRefreshState(ui: ReturnType<typeof fixture>, button: Node, busy: 
   expect(button.props['aria-disabled']).toBe(busy)
   expect(button.props['aria-busy']).toBe(busy)
 }
+
+test('a null initial detail offers retry, and a 404 after recovery still clears the record', async () => {
+  const ui = fixture(finished, true, createPinia(), 'req_A', 'overview')
+  ui.history[0].reply(Response.json(null))
+  await flush()
+  expect(ui.root.label).toContain('请求详情数据不完整')
+  expect(ui.root.label).not.toContain('上次读取')
+  const button = ui.button('重试')!
+  await ui.click('重试')
+  ui.history[1].reply(ui.response())
+  await flush()
+  expectRefreshState(ui, button, false)
+  await ui.click('刷新')
+  ui.history[2].reply(new Response(null, { status: 204 }))
+  await flush()
+  expectRefreshState(ui, button, false)
+  expect(ui.root.label).toContain('上次读取')
+  expect(ui.button('导出记录')).toBeDefined()
+  await ui.click('刷新')
+  ui.history[3].reply(Response.json({ detail: '已删除' }, { status: 404 }))
+  await flush()
+  expectRefreshState(ui, button, false, '重试')
+  expect(ui.root.label).toContain('已删除')
+  expect(ui.root.label).not.toContain('上次读取')
+  expect(ui.button('导出记录')).toBeUndefined()
+  expect(ui.recordReads()).toBe(4)
+})
+
+test('incomplete success cannot finish a running request or restart its independent previews', async () => {
+  const ui = fixture(running, true)
+  ui.history[0].reply(ui.response())
+  ui.calls[0].reply('正文加载失败', 503)
+  await flush()
+  await ui.click('刷新')
+  ui.history[1].reply(Response.json({ ...await ui.response(finished).json(), attempts: null }))
+  await flush()
+  expect(ui.root.label).toContain('上次读取')
+  expect(ui.root.label).toContain('执行中')
+  expect(ui.root.label).toContain('正文加载失败')
+  expect(ui.calls).toHaveLength(2)
+  await ui.click('刷新')
+  ui.history[2].reply(ui.response(finished))
+  await flush()
+  expect(ui.calls).toHaveLength(4)
+  expect(ui.root.label).not.toContain('上次读取')
+  expect(ui.root.label).not.toContain('正文加载失败')
+  expect(ui.root.label).toContain('成功')
+})
 
 test.each([404, 503])('retry keeps its tab stop through a %i and a successful read', async status => {
   const ui = fixture(finished, true)
