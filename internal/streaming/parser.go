@@ -255,37 +255,28 @@ func isEscaped(text []byte, index int) bool {
 	return (index-start)%2 != 0
 }
 
+// Feed already emits complete rows, so the pending row and all its
+// comma-delimited prefixes need closing before validation.
 func repairTruncatedJSON(fragment []byte) (any, error) {
-	if v, ok := decodeRepairedCandidate(fragment); ok {
-		return v, nil
-	}
-	for _, targetDepth := range []int{5, 3, 1, 0} {
-		cut := cutAtLastCommaAtDepth(fragment, targetDepth)
-		if len(cut) == 0 {
-			continue
+	var chunk any
+	try := func(prefix []byte) bool {
+		closed := closeJSONFragment(prefix)
+		if !json.Valid(closed) {
+			return false
 		}
-		if v, ok := decodeRepairedCandidate(cut); ok {
-			return v, nil
+		dec := json.NewDecoder(bytes.NewReader(closed))
+		dec.UseNumber()
+		return dec.Decode(&chunk) == nil
+	}
+	if try(fragment) {
+		return chunk, nil
+	}
+	for _, cut := range recoveryCuts(fragment) {
+		if cut > 0 && try(fragment[:cut]) {
+			return chunk, nil
 		}
 	}
 	return nil, fmt.Errorf("truncated JSON chunk could not be repaired")
-}
-
-// Decode candidates in recovery order, building a repaired copy only when
-// the original fails. Large fragments commonly need only their closing delimiters.
-func decodeRepairedCandidate(fragment []byte) (any, bool) {
-	if !json.Valid(fragment) {
-		closed := closeJSONFragment(fragment)
-		if bytes.Equal(closed, fragment) || !json.Valid(closed) {
-			return nil, false
-		}
-		fragment = closed
-	}
-	var value any
-	dec := json.NewDecoder(bytes.NewReader(fragment))
-	dec.UseNumber()
-	err := dec.Decode(&value)
-	return value, err == nil
 }
 
 func closeJSONFragment(fragment []byte) []byte {
@@ -355,13 +346,12 @@ func closeJSONFragment(fragment []byte) []byte {
 	return b
 }
 
-// cutAtLastCommaAtDepth truncates fragment before the last comma at targetDepth
-// (or at any depth when targetDepth == 0).
-func cutAtLastCommaAtDepth(fragment []byte, targetDepth int) []byte {
+// Find the last unquoted comma at depths 5, 3, 1, then any depth.
+// Skip the final fallback if it repeats an earlier cut.
+func recoveryCuts(fragment []byte) [4]int {
+	var cuts [6]int
 	depth := 0
-	inString := false
-	escaped := false
-	last := -1
+	inString, escaped := false, false
 	for i, c := range fragment {
 		if inString {
 			if escaped {
@@ -381,13 +371,13 @@ func cutAtLastCommaAtDepth(fragment []byte, targetDepth int) []byte {
 		case ']', '}':
 			depth--
 		case ',':
-			if targetDepth == 0 || depth == targetDepth {
-				last = i
+			switch depth {
+			case 5, 3, 1:
+				cuts[depth], cuts[0] = i, 0
+			default:
+				cuts[0] = i
 			}
 		}
 	}
-	if last > 0 {
-		return fragment[:last]
-	}
-	return nil
+	return [4]int{cuts[5], cuts[3], cuts[1], cuts[0]}
 }

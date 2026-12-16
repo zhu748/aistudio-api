@@ -152,3 +152,24 @@ func TestClosedControlRepairKeepsNumberAndNextRow(t *testing.T) {
 		t.Fatalf("changed content or number precision: %v", rows)
 	}
 }
+
+func TestEOFRecoveryCutOrder(t *testing.T) {
+	const first = `[[[[[[null,"a\",[,]"]`
+	const row = first + `]]]]`
+	for _, tc := range []struct{ fragment, want string }{
+		{first + `,[null,"later"]]]]],broken`, row + "]"}, // depth 5 before 1
+		{first + `]],1]],broken`, row + "]"},              // depth 3 before 1
+		{row + `,9007199254740993,broken`, row + ",9007199254740993]"},
+		{first[:len(first)-1] + ",broken", row + "]"},    // other depth
+		{first[:len(first)-1] + ",0]bad,broken", "null"}, // no older fallback
+	} {
+		p := New(1024)
+		if rows, err := p.Feed([]byte("[[" + tc.fragment)); err != nil || len(rows) != 0 {
+			t.Fatalf("%s: %v, %v", tc.fragment, rows, err)
+		}
+		got := p.FinishRecovery()
+		if b, err := json.Marshal(got.Chunk); got.Err != nil || err != nil || string(b) != tc.want {
+			t.Fatalf("%s: got %s, %v, %v; want %s", tc.fragment, b, got.Err, err, tc.want)
+		}
+	}
+}
