@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
+import { useSettingsCardReady, useThinkingTable } from '@/composables/settingsReturn.ts'
 import { systemApi } from '@/api/system.ts'
 import type { ThinkingLevelModel, ThinkingLevelsConfig } from '@/types/system.ts'
 import { chipLabel, useThinkingLevelDrafts } from './useThinkingLevelDrafts.ts'
@@ -29,6 +29,7 @@ const reading = ref<'load' | 'refresh' | null>(null)
 const session = getTokenGeneration()
 const writes = useThinkingWrites()
 const saving = computed(() => writes.pending?.session === session)
+const setLevelTable = useThinkingTable()
 // The directory and unlisted overrides are one immutable server snapshot, not drafts.
 const snapshot = shallowRef<ThinkingLevelsConfig | null>(null)
 useSettingsCardReady(() => readFailed.value ? false : snapshot.value ? true : undefined)
@@ -295,9 +296,10 @@ watch(() => props.yamlWrites, reconcile)
       {{ snapshot ? '正在核对思考强度设置，暂时显示上次读取的目录。' : '正在读取模型目录…' }}
     </p>
 
-    <!-- 说明 -->
+    <!-- The last child during the read gains a margin when the table mounts.
+         Do not animate it after restoring the scroll position, even with reduced motion. -->
     <div
-      class="p-3 bg-brand-50/60 border border-brand-200/70 rounded-lg flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed"
+      class="transition-none p-3 bg-brand-50/60 border border-brand-200/70 rounded-lg flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed"
     >
       <Info class="w-4 h-4 text-brand-600 shrink-0 mt-0.5" />
       <div>
@@ -351,7 +353,10 @@ watch(() => props.yamlWrites, reconcile)
       v-if="snapshot"
       class="border border-slate-200 rounded-xl overflow-hidden"
     >
-      <div class="overflow-x-auto">
+      <div
+        :ref="setLevelTable"
+        class="overflow-x-auto"
+      >
         <table class="w-full text-xs">
           <thead>
             <tr class="bg-slate-50/80 text-left text-[11px] font-semibold text-slate-500 uppercase tracking-wider">

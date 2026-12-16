@@ -43,6 +43,7 @@ class Host extends EventTarget {
   text = ''
   get content(): string { return this.text + this.children.map(child => child.content).join('') }
   constructor(readonly tag: string, private focused: (el: Host) => void) { super() }
+  scrollLeft = 0
   top = 0
   getBoundingClientRect() { return { top: this.top } }
   headerBottom = 0
@@ -759,6 +760,83 @@ async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHist
   }
   return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab, guards }
 }
+
+async function levelVisit(top = 460, left = 150) {
+  const nav = settingsHistory()
+  const ui = await mountEditor(undefined, nav)
+  await ui.show('thinking')
+  const table = () => ui.thinking().find(n => n.tag === 'table')!.parent!
+  table().scrollLeft = left
+  nav.viewport.scrollY = top
+  await nav.go(2, '/accounts', true)
+  return { ...ui, ...nav, table }
+}
+
+test.each([[460, 150], [0, 120], [360, -82]])('restore thinking offsets once (top %p, left %p)', async (top, left) => {
+  const { table, levels, go, scrolled, selection, locked } = await levelVisit(top, left)
+  const pending = Promise.withResolvers<typeof savedLevels>()
+  levels.mockReturnValueOnce(pending.promise)
+  await go(1)
+  expect(scrolled).toEqual([])
+  pending.resolve(savedLevels)
+  await settingsTick()
+  expect([table().scrollLeft, selection().props.value, locked()]).toEqual([left, 'HIGH', true])
+  table().scrollLeft = 0
+  await refreshCurrentPage()
+  expect([table().scrollLeft, selection().props.value, locked()]).toEqual([0, 'LOW', false])
+  expect(scrolled).toEqual(top ? [top] : [])
+  expect(levels).toHaveBeenCalledTimes(3)
+})
+
+test('rapid traversal keeps each thinking table offset until its own directory arrives', async () => {
+  const { table, levels, go, scrolled, viewport, show, selection } = await levelVisit()
+  await go(3, '/settings', true)
+  await show('thinking')
+  table().scrollLeft = 34
+  viewport.scrollY = 200
+  const pending = Promise.withResolvers<typeof savedLevels>()
+  levels.mockReturnValueOnce(pending.promise)
+  await go(1)
+  await go(3)
+  expect(table().scrollLeft).toBe(34)
+  pending.resolve(savedLevels)
+  await settingsTick()
+  expect(selection().props.value).toBe('LOW')
+  await go(1)
+  expect(table().scrollLeft).toBe(150)
+  expect(scrolled).toEqual([200, 460])
+})
+
+test.each(['blur', 'wheel', 'tab', 'input', 'error', 'incomplete'])(
+  '%s while waiting for thinking cancels both axes, including on a later retry', async reason => {
+    const { table, levels, go, scrolled, viewport, show } = await levelVisit()
+    const pending = Promise.withResolvers<typeof savedLevels>()
+    levels.mockReturnValueOnce(pending.promise)
+    await go(1)
+    if (reason === 'tab') {
+      await show('general')
+      await show('thinking')
+    } else viewport.dispatchEvent(new Event(reason))
+    if (reason === 'error') pending.reject(new Error('offline'))
+    else if (reason === 'incomplete') pending.resolve({ models: [] } as never)
+    else pending.resolve(savedLevels)
+    await settingsTick()
+    await refreshCurrentPage()
+    expect([scrolled, table().scrollLeft]).toEqual([[], 0])
+  },
+)
+
+test('an inactive thinking table never lends its offset to a new category or visit', async () => {
+  const { table, go, show, tab, viewport, scrolled } = await levelVisit()
+  await go(1)
+  await show('general')
+  viewport.scrollY = 250
+  await go(2, '/accounts')
+  await go(1)
+  expect(tab('general').props['aria-selected']).toBeTrue()
+  await show('thinking')
+  expect([scrolled, table().scrollLeft]).toEqual([[460, 250], 0])
+})
 
 test.each([true, false])('only the new category owns refresh feedback (old read first: %p)', async oldFirst => {
   const { show, levels, read, bar, reports, keydown, tab, thinking } = await mountEditor(undefined, settingsHistory())

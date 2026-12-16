@@ -1,24 +1,39 @@
-import { inject, onScopeDispose, provide, ref, watch, type InjectionKey, type Ref } from 'vue'
+import { inject, onScopeDispose, provide, ref, watch, type InjectionKey, type Ref, type VNodeRef } from 'vue'
 import { useRoute } from 'vue-router'
 import { restoreScroll, type Ready, type ScrollTarget } from './scrollReturn.ts'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from './historyEntry.ts'
 
 export type SettingsTab = 'general' | 'transport' | 'thinking' | 'apikeys' | 'models' | 'updates'
 
-type Position = { tab: SettingsTab; top: number }
+type Position = { tab: SettingsTab; top: number; left: number }
 
-// Only the activated category and vertical offset. No form values, keys, or configuration snapshots.
+// Only the activated category and signed scroll offsets. No form values, keys, or configuration snapshots.
 export function createSettingsReturn() {
   return createHistoryReturns<Position>(entry => entry.tab.length)
 }
 
-const visitKey: InjectionKey<{ active: Ref<SettingsTab>; target: () => ScrollTarget | undefined }> = Symbol()
+const visitKey: InjectionKey<{
+  active: Ref<SettingsTab>
+  target: () => ScrollTarget | undefined
+  setLevelTable: VNodeRef
+}> = Symbol()
+
+export function useThinkingTable() {
+  return inject(visitKey, undefined)?.setLevelTable
+}
 
 export function provideSettingsReturn(slot: ReturnType<typeof createSettingsReturn>) {
   const route = useRoute()
   const active = ref<SettingsTab>('general')
   let pending: ScrollTarget | undefined
-  provide(visitKey, { active, target: () => pending })
+  // The card's ready signal already waits for rendering. Do not subscribe
+  // the one-shot restoration effect to a layout-lived DOM ref.
+  let levelTable: HTMLElement | undefined
+  provide(visitKey, {
+    active,
+    target: () => pending,
+    setLevelTable: el => { levelTable = el ? el as HTMLElement : undefined },
+  })
   const key = ref<number>()
   let source: HistoryEntry | undefined
 
@@ -32,8 +47,16 @@ export function provideSettingsReturn(slot: ReturnType<typeof createSettingsRetu
     const next = source && slot.take(source)
     // A quick Forward before the read completes must not replace the
     // saved offset with the height of the loading placeholder.
-    slot.leave(previous, () => ({ tab: active.value, top: pending?.top ?? window.scrollY }))
-    pending = source && next && next.top > 0 ? { ...source, top: next.top } : undefined
+    slot.leave(previous, () => ({
+      tab: active.value,
+      top: pending?.top ?? window.scrollY,
+      left: active.value === 'thinking' ? pending?.horizontal?.left ?? levelTable?.scrollLeft ?? 0 : 0,
+    }))
+    pending = source && next && (next.top > 0 || next.left) ? { ...source, top: next.top } : undefined
+    if (pending && next?.tab === 'thinking') {
+      pending.guardPageFocus = true
+      if (next.left) pending.horizontal = { box: () => levelTable, left: next.left }
+    }
     active.value = next?.tab ?? 'general'
     key.value = source?.position
   }, { immediate: true })
@@ -50,13 +73,13 @@ export function useSettingsReturn(configReady: Ready) {
   const visit = inject(visitKey, undefined)
   const active = visit?.active ?? ref<SettingsTab>('general')
   const target = visit?.target()
-  if (!target?.top) return active
+  if (!target?.top && !target?.horizontal) return active
 
   // Only cards in the arriving tab register. No polling, height reservation,
   // or cached content. Let the browser clamp once if the new page is shorter.
   // The overview and inventory badges need not hold up an independent list.
   const checks: Ready[] = active.value === 'models' || active.value === 'general' ? [configReady] : []
-  provide(cardKey, ready => { if (target.top) checks.push(ready) })
+  provide(cardKey, ready => { if (target.top !== undefined) checks.push(ready) })
   onScopeDispose(restoreScroll(target, checks, active))
   return active
 }
