@@ -22,11 +22,11 @@ import type {
 
 export const systemApi = {
   getRotation(signal?: AbortSignal): Promise<RotationStatusResponse> {
-    return request<RotationStatusResponse>('/rotation', { signal })
+    return request<RotationStatusResponse>('/rotation', { signal, expectedStatus: 200 })
   },
 
   getRotationSummary(signal?: AbortSignal): Promise<RotationSummaryResponse> {
-    return request<RotationSummaryResponse>('/rotation/summary', { signal })
+    return request<RotationSummaryResponse>('/rotation/summary', { signal, expectedStatus: 200 })
   },
 
   clearCooldown(req: ClearCooldownRequest = {}): Promise<{ ok: boolean; accounts: Record<string, unknown> }> {

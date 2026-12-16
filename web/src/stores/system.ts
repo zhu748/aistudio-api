@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, reactive, shallowReactive, shallowRef, computed, type Ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
-import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
+import type { AccountRotationStats, RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
 import { operationsApi } from '@/api/operations.ts'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -16,6 +16,28 @@ import { useReadOwner } from '@/composables/useReadOwner.ts'
 type RotationUpdate = 'full' | 'details' | 'summary' | false
 type StatsPreset = 'today' | '24h' | '7d' | '14d'
 type AppliedStatsRange = StatsPreset | { since: string; until: string }
+
+const optionalFlag = (value?: boolean) => value == null || typeof value === 'boolean'
+const optionalCount = (value?: number) => value == null || Number.isFinite(value)
+
+// 名单与报告并行读取，账号可增删；旧版也可能省略字段。只检查映射、行和展示用的标量，
+// 不比对名单，不读取模型表。完整报告在原有的浅代理循环中一起检查。
+function prepareRotationRows(rows: Record<string, Partial<AccountRotationStats>>, full: boolean) {
+  if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return false
+  for (const id of Object.keys(rows)) {
+    const row = rows[id]
+    if (!row || typeof row !== 'object' || Array.isArray(row) ||
+      !optionalFlag(row.enabled) || !optionalFlag(row.verification_required) ||
+      !optionalFlag(row.is_available) || !optionalFlag(row.session_expired) ||
+      (row.availability != null && typeof row.availability !== 'string')) return false
+    if (full) {
+      if (!optionalCount(row.requests) || !optionalCount(row.success) || !optionalCount(row.rate_limited) ||
+        !optionalCount(row.today_total_requests) || !optionalCount(row.today_total_tokens)) return false
+      rows[id] = shallowReactive(row)
+    }
+  }
+  return true
+}
 
 export const emptyModelTable = () => ({ search: '', sort: 'requests', expanded: '' })
 
@@ -204,38 +226,34 @@ export const useSystemStore = defineStore('system', () => {
       owner.finish(signal)
       return session === getTokenGeneration() && apply()
     }
+    const fail = (err: unknown): false => {
+      if (scope === 'full') rotationDetailsFailed.value = true
+      if (latestHealth()) {
+        const msg = errorMessage(err, '获取轮换状态失败')
+        if (rotationError.value === null) useToastStore().error(msg)
+        rotationError.value = msg
+      }
+      return false
+    }
     try {
       const full = scope === 'full' ? await systemApi.getRotation(signal) : null
       const response = scope === 'summary' ? await systemApi.getRotationSummary(signal) : full
       return commit(() => {
-        if (scope === 'full') {
+        if (!response || !prepareRotationRows(response.accounts, scope === 'full')) {
+          return fail('调度报告不完整或格式异常')
+        }
+        if (full) {
           rotationDetailsFailed.value = false
-          // 报告整份替换；账号增删和字段替换仍可见。模型表只读，
-          // 不为行缓存的每次比较逐项订阅新旧两份配额明细。
-          if (full?.accounts && typeof full.accounts === 'object') {
-            for (const id of Object.keys(full.accounts)) {
-              const row = full.accounts[id]
-              if (row && typeof row === 'object') full.accounts[id] = shallowReactive(row)
-            }
-          }
           rotation.value = full
           // 新摘要只接管健康展示，不取消仍有效的详情读取。
           if (!latestHealth()) return 'details'
         }
-        rotationHealth.value = response?.accounts || {}
+        rotationHealth.value = response.accounts
         rotationError.value = null
         return scope
       })
     } catch (err: unknown) {
-      return commit(() => {
-        if (scope === 'full') rotationDetailsFailed.value = true
-        if (latestHealth()) {
-          const msg = errorMessage(err, '获取轮换状态失败')
-          if (rotationError.value === null) useToastStore().error(msg)
-          rotationError.value = msg
-        }
-        return false
-      })
+      return commit(() => fail(err))
     }
   }
 

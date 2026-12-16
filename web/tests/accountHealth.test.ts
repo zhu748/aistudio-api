@@ -169,7 +169,7 @@ test('old summary and full responses cannot mask a later complete success; a sub
   expect(pool.accountRows[0].model_requests).toEqual({ kept: 1 })
 })
 
-test('empty pool responses replace stale health; incomplete responses retain the original list fallback', async () => {
+test('an actual empty map or a changed membership still replaces stale health', async () => {
   const pinia = createPinia(), pool = useAccountsStore(pinia), system = useSystemStore(pinia)
   const account = { id: 'a', name: 'test', email: null, created_at: '', auth_user: '0', group: '', enabled: true }
   pool.accounts = [account]
@@ -178,9 +178,7 @@ test('empty pool responses replace stale health; incomplete responses retain the
   } } }
   const getFull = spyOn(systemApi, 'getRotation').mockResolvedValue(full)
   const getSummary = spyOn(systemApi, 'getRotationSummary')
-  // An empty pool has accounts: {}. Also preserve the old full-reader fallback for
-  // a 204/empty response (parsed as {}), JSON null or an absent/null accounts field.
-  for (const raw of [{ accounts: {} }, {}, null, { accounts: null }, { accounts: [] }, []]) {
+  for (const raw of [{ accounts: {} }, { accounts: { other: { availability: 'partial' } } }]) {
     expect(await system.fetchRotation()).toBe(true)
     expect(pool.poolHealth.disabled).toBe(1)
     getSummary.mockResolvedValueOnce(raw as unknown as RotationSummaryResponse)
@@ -196,4 +194,30 @@ test('empty pool responses replace stale health; incomplete responses retain the
   expect(await system.fetchRotation()).toBe(true)
   pool.accounts = []
   expect([pool.poolHealth.all, pool.sidebarReady]).toEqual([0, 0])
+})
+
+test.each(['full', 'summary'] as const)('an invalid %s report cannot turn expired accounts ready or clear usage', async scope => {
+  const pinia = createPinia(), pool = useAccountsStore(pinia), system = useSystemStore(pinia)
+  pool.accounts = [{ id: 'a', name: 'test', email: null, created_at: '', auth_user: '0', group: '', enabled: true }]
+  const valid = { enabled: true, mode: 'sticky', accounts: { a: {
+    requests: 9, success: 8, rate_limited: 0, errors: 1, session_expired: true, model_requests: { kept: 9 },
+  } } }
+  const full = spyOn(systemApi, 'getRotation').mockResolvedValue(valid)
+  const summary = spyOn(systemApi, 'getRotationSummary')
+  expect(await system.fetchRotation()).toBe(true)
+  const saved = system.rotation
+  const invalid = [{}, null, [], { accounts: null }, { accounts: [] }, { accounts: 1 },
+    ...[null, [], false, { enabled: 1 }, { is_available: 'false' }, { verification_required: {} },
+      { session_expired: 0 }, { availability: [] }].map(b => ({ accounts: { a: {}, b } }))]
+  if (scope === 'full') invalid.push({ accounts: { a: { requests: '0' } } })
+  for (const raw of invalid) {
+    if (scope === 'full') full.mockResolvedValueOnce(raw as unknown as RotationStatusResponse)
+    else summary.mockResolvedValueOnce(raw as unknown as RotationSummaryResponse)
+    expect(await (scope === 'full' ? system.fetchRotation() : system.fetchRotationSummary())).toBe(false)
+    expect(system.rotationError).toContain('调度报告')
+    expect(system.rotationDetailsFailed).toBe(scope === 'full')
+    expect(system.rotation).toBe(saved)
+    expect(pool.accountRows[0].model_requests).toEqual({ kept: 9 })
+    expect([pool.poolHealth.expired, pool.poolHealth.ready, pool.sidebarReady]).toEqual([1, null, null])
+  }
 })

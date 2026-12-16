@@ -7,6 +7,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { getToken, setToken } from '../src/api/client.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
+import { useSystemStore } from '../src/stores/system.ts'
+import { useToastStore } from '../src/stores/toast.ts'
 import { useAccountsStore } from '../src/stores/accounts.ts'
 import { createQuotaReturn, quotaReturnKey } from '../src/components/accounts/quotaReturn.ts'
 import { createDetailReturn, detailReturnKey } from '../src/components/accounts/detailReturn.ts'
@@ -1311,6 +1313,78 @@ test('failed pool checks and writes do not extend older snapshot timing', async 
     expect(store.initialPoolDelay('full', 8000)).toBe(0)
     expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
   } finally { stop() }
+})
+
+test.each(['/rotation', '/rotation/summary'])('an unconfirmed %s never extends a warm revisit', async path => {
+  const { calls, data, hold, pool } = poolFixture()
+  const pinia = createPinia(), store = useAccountsStore(pinia), system = useSystemStore(pinia)
+  const read = path === '/rotation' ? store.fetchAll : store.fetchDashboard
+  const report = { accounts: { B: { session_expired: true, requests: 9, model_requests: { kept: 9 } } } }
+  data[pool[2]] = report
+  data['/rotation/summary'] = { accounts: { B: { session_expired: true } } }
+  for (const res of [new Response(null, { status: 204 }), new Response('  '), Response.json({ accounts: [] }),
+    Response.json(rotation, { status: 206 }), Response.json({ detail: 'unavailable' }, { status: 503 })]) {
+    const gate = hold(path)
+    calls.length = 0
+    const pending = read('join'), joined = read('join')
+    gate.resolve(res)
+    expect(await Promise.all([pending, joined])).toEqual([false, false])
+    expect(calls).toEqual([pool[0], pool[1], path])
+    expect(system.rotationError).toBeTruthy()
+    if (res.status === 503) expect(system.rotationError).toBe('unavailable')
+    expect([store.poolHealth.ready, store.sidebarReady]).toEqual([null, null])
+    expect(store.initialPoolDelay('full', 8000)).toBe(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBe(0)
+    if (res.status !== 204) {
+      expect(store.poolHealth.expired).toBe(1)
+      expect(store.accountRows[0].requests).toBe(9)
+    }
+    expect(await store.fetchAll('join')).toBe(true)
+    expect(await store.fetchDashboard('join')).toBe(true)
+    expect(system.rotationError).toBeNull()
+    expect(store.initialPoolDelay('full', 8000)).toBeGreaterThan(0)
+    expect(store.initialPoolDelay('dashboard', 10000)).toBeGreaterThan(0)
+  }
+})
+
+test('a late malformed full report can invalidate detail only, not the newer summary or its deadline', async () => {
+  const { hold, data } = poolFixture()
+  const pinia = createPinia(), store = useAccountsStore(pinia), system = useSystemStore(pinia)
+  data['/rotation'] = { accounts: { B: { requests: 7 } } }
+  expect(await store.fetchAll('join')).toBe(true)
+  const gate = hold('/rotation')
+  const detail = system.fetchRotation()
+  data['/rotation/summary'] = { accounts: { B: { availability: 'partial' } } }
+  expect(await store.fetchDashboard('join')).toBe(true)
+  gate.resolve(Response.json({ accounts: null }))
+  expect(await detail).toBe(false)
+  expect(store.accountRows[0].requests).toBe(7)
+  expect(store.quotaUnconfirmed).toBe(true)
+  expect(store.poolHealth.limited).toBe(1)
+  expect(system.rotationError).toBeNull()
+  expect(useToastStore(pinia).toasts).toEqual([])
+  expect(store.initialPoolDelay('full', 8000)).toBe(0)
+  expect(store.initialPoolDelay('dashboard', 10000)).toBeGreaterThan(0)
+  expect(await store.fetchAll('join')).toBe(true)
+  expect(store.quotaUnconfirmed).toBe(false)
+})
+
+test.each(['/rotation', '/rotation/summary'])('discard an invalid %s held behind an obsolete list', async path => {
+  const { hold, data } = poolFixture()
+  const pinia = createPinia(), store = useAccountsStore(pinia), system = useSystemStore(pinia)
+  const list = hold('/api/accounts')
+  data[path] = {}
+  const prior = path === '/rotation' ? store.fetchAll() : store.fetchDashboard()
+  await Bun.sleep(0)
+  expect(system.rotationError).toBeNull()
+  data['/rotation'] = { accounts: { B: { requests: 3 } } }
+  expect(await store.fetchAll()).toBe(true)
+  list.release()
+  expect(await prior).toBeUndefined()
+  expect(system.rotationError).toBeNull()
+  expect(store.quotaUnconfirmed).toBe(false)
+  expect(store.accountRows[0].requests).toBe(3)
+  expect(useToastStore(pinia).toasts).toEqual([])
 })
 
 test('a warm account revisit combines current dashboard health and metadata with retained quota details', async () => {

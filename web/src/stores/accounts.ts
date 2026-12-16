@@ -327,6 +327,8 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   function initialPoolDelay(view: 'full' | 'dashboard', intervalMs: number) {
+    // 单独核对调度也可能失败，不能用较早的组合读取推迟重试。
+    if (systemStore.rotationError !== null || (view === 'full' && systemStore.rotationDetailsFailed)) return 0
     return remainingPool(view === 'full' ? full : summaryOnly, intervalMs)
   }
 
