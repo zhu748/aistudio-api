@@ -37,7 +37,7 @@ function fixture() {
     const filters = new URLSearchParams(call!.params)
     filters.delete('with_running') // Detail integration tests the sampling flag independently.
     expect(Object.fromEntries(filters)).toEqual({
-      request_id: id.value, category: 'model', level: 'DEBUG', order: 'asc', page: String(page), page_size: '100',
+      request_id: id.value, with_positions: '1', category: 'model', level: 'DEBUG', order: 'asc', page: String(page), page_size: '100',
     })
     return call!
   }
@@ -431,3 +431,79 @@ test('a failed rotation correction keeps the visible page and retries just the c
     expect(calls).toHaveLength(0)
   } finally { scope.stop() }
 })
+
+const mark = (i: number) => String(i).padStart(22, '0')
+function numbered() {
+  // A matching ID, message and timestamp do not distinguish these rows.
+  return { ...tail, total: 104, source: 'archive', items: [row, row, row, row], positions: [1, 2, 3, 4].map(mark) }
+}
+function scaledPane(height: number, scrollTop: number, scale: number) {
+  const pane = {
+    scrollTop,
+    offsetHeight: 100,
+    getBoundingClientRect: () => ({ top: 35, height: 100 * scale }),
+    children: Array.from({ length: 4 }, (_, i) => ({
+      getBoundingClientRect() {
+        const top = 35 + (height * i - pane.scrollTop) * scale
+        return { top, height: height * scale, bottom: top + height * scale }
+      },
+    })),
+  }
+  return pane as unknown as HTMLElement
+}
+
+test.each(['tab', 'detail first', 'logs first', 'moved', 'missing', 'duplicate', 'blank',
+  'partial', 'dropped', 'malformed', 'old server', 'shorter row', 'unmarked source', 'ambiguous source'])(
+  'related logs use a unique archive position once, not the old row index: %s', async mode => {
+    const { logs, take, scope, active } = fixture()
+    try {
+      const before = numbered()
+      if (mode === 'unmarked source') before.positions[1] = ''
+      if (mode === 'ambiguous source') before.positions[0] = mark(2)
+      const first = logs.load(2)
+      take(2).reply(before)
+      await first
+      logs.region.value = scaledPane(140, 160, .95)
+      await nextTick()
+      const saved = logs.position()!
+      const unmarked = mode.endsWith('source')
+      expect(saved).toEqual(unmarked ? { page: 2, top: 160 }
+        : { page: 2, top: 160, reading: { mark: mark(2), offset: -20 } })
+      active.value = false
+      logs.region.value = undefined
+      await nextTick()
+      expect(logs.position()).toEqual(saved)
+      if (mode !== 'tab') logs.enter(saved)
+      active.value = true
+      const pane = scaledPane(mode === 'shorter row' ? 18 : 230, 0, .975)
+      if (mode !== 'logs first') logs.region.value = pane
+      const read = logs.load()
+      const next = numbered()
+      if (mode === 'moved') next.positions = [4, 1, 2, 3].map(mark)
+      if (mode === 'missing') next.positions[1] = mark(5)
+      if (mode === 'duplicate') next.positions[2] = mark(2)
+      if (mode === 'blank') next.positions[1] = ''
+      if (mode === 'partial') Object.assign(next, { partial: true })
+      if (mode === 'dropped') Object.assign(next, { dropped: 1 })
+      if (mode === 'malformed') next.positions[3] = 'bad'
+      if (mode === 'old server') Reflect.deleteProperty(next, 'positions')
+      await nextTick()
+      if (mode === 'tab') {
+        expect(pane.scrollTop).toBeCloseTo(250)
+        pane.scrollTop = 75
+      }
+      take(2).reply(next)
+      await read
+      if (mode === 'logs first') logs.region.value = pane
+      await nextTick()
+      if (mode === 'shorter row') expect(pane.scrollTop).toBeCloseTo(18.5)
+      else expect(pane.scrollTop).toBeCloseTo(mode === 'tab' ? 75 : mode === 'moved' ? 480
+        : mode === 'detail first' || mode === 'logs first' ? 250 : 160)
+      pane.scrollTop = 91
+      const refresh = logs.load()
+      take(2).reply(numbered())
+      await refresh
+      await nextTick()
+      expect(pane.scrollTop).toBe(91)
+    } finally { scope.stop() }
+  })

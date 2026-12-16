@@ -8,7 +8,7 @@ import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
-import { alignLog, firstVisibleLog, restoredTop } from '@/components/logs/logViewport.ts'
+import { alignLog, archiveReading, archiveRow, restoredTop } from '@/components/logs/logViewport.ts'
 import { captureArchiveFocus, archiveFocusTarget } from '@/components/logs/archiveFocus.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
 import { unconfirmedArchive, type ArchivePosition, type ArchiveReading } from '@/components/logs/logReturn.ts'
@@ -73,16 +73,6 @@ function returnFocus(request: string) {
   return captureArchiveFocus(rows.value, displayed.value, request)
 }
 
-// Blank slots are backups. Neither a malformed marker nor a repeated one
-// identifies a row. Ignore the optional extension, not the page, on failure.
-function positions(page: LogPage) {
-  const marks = page.positions
-  if (page.source !== 'archive' || page.partial || page.dropped || !Array.isArray(marks)
-    || marks.length !== page.items.length || !marks.every(mark => typeof mark === 'string'
-      && (!mark || (mark.length === 22 && /^[A-Za-z0-9_-]+$/.test(mark))))) return
-  return marks
-}
-
 let previewReading: { page: LogPage; point: TabReading } | undefined
 let pendingReading: { claim: () => boolean; entry: number; path: string; reading: ArchiveReading } | undefined
 function reserveReading(reading: ArchiveReading, top?: number) {
@@ -102,13 +92,7 @@ function takeReading() {
 function tabReading(): TabReading | undefined {
   const box = pane.value
   if (!rows.value || !box?.scrollTop || loading.value || error.value) return
-  const page = displayed.value
-  const marks = positions(page)
-  if (!marks || rows.value.children.length !== page.items.length) return
-  const hit = firstVisibleLog(box, rows.value.children)
-  const mark = hit && marks[hit.index]
-  if (mark && marks.indexOf(mark) === marks.lastIndexOf(mark))
-    return { mark, ...hit, pageSize: page.page_size }
+  return archiveReading(box, rows.value.children, displayed.value)
 }
 
 function readingPosition() {
@@ -194,14 +178,9 @@ watch([displayed, displayedFilters], ([page, filters], [previous, old]) => {
   const reading = pending && pending.entry === window.history.state?.position
     && pending.path === window.history.state?.current && pending.reading
   if (saved?.reading && saved.page === page.page && pane.value.scrollTop) return
-  if (reading && props.previous?.page === page.page && page.page_size === reading.pageSize
-    && rows.value?.children.length === page.items.length) {
-    const marks = positions(page)
-    const index = marks?.indexOf(reading.mark)
-    if (index !== undefined && index >= 0 && index === marks?.lastIndexOf(reading.mark)) {
-      alignLog(pane.value, rows.value.children[index]!, reading.offset)
-      return
-    }
+  if (reading && props.previous?.page === page.page && page.page_size === reading.pageSize && rows.value) {
+    const row = archiveRow(rows.value.children, page, reading.mark)
+    if (row) return alignLog(pane.value, row, reading.offset)
   }
   if (saved?.page === page.page && page.items.length) pane.value.scrollTop = saved.top
   else if (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level)

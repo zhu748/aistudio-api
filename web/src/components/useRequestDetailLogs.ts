@@ -2,9 +2,16 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { getTokenGeneration } from '@/api/client.ts'
 import type { LogPage } from '@/api/operations.ts'
 import type { LogPosition } from '@/composables/requestReturn.ts'
+import { alignLog, archiveReading, archiveRow } from '@/components/logs/logViewport.ts'
 import { validLogPage } from '@/components/logs/validLogPage.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { errorMessage } from '@/utils/errors.ts'
+
+// The dialog can still be scaling in. DOM rectangles include its
+// transform, while scrollTop (and the saved offset) use layout pixels.
+function scale(pane: HTMLElement) {
+  return pane.getBoundingClientRect().height / pane.offsetHeight || 1
+}
 
 const pageSize = 100
 const lastPage = (total: number) => Math.max(1, Math.ceil(total / pageSize))
@@ -35,7 +42,12 @@ export function useRequestDetailLogs(
     if (!requestId() || session !== getTokenGeneration()) return
     if (pending) return pending
     const page = displayed.value.page
-    const top = region.value?.scrollTop ?? 0
+    const pane = region.value
+    const top = pane?.scrollTop ?? 0
+    if (top > 0 && pane) {
+      const hit = archiveReading(pane, pane.children, displayed.value)
+      if (hit) return { page, top, reading: { mark: hit.mark, offset: hit.offset / scale(pane) } }
+    }
     if (page > 1 || top > 0) return { page, top }
   }
 
@@ -67,8 +79,14 @@ export function useRequestDetailLogs(
   watch([region, displayed], ([node, page], [, before]) => {
     if (!node || !isActive() || session !== getTokenGeneration()) return
     if (pending && page.total) {
-      node.scrollTop = pending.page === page.page ? pending.top : 0
+      const saved = pending
       pending = undefined
+      const reading = saved.page === page.page && saved.reading
+      if (reading) {
+        const row = archiveRow(node.children, page, reading.mark)
+        if (row) return alignLog(node, row, reading.offset, scale(node))
+      }
+      node.scrollTop = saved.page === page.page ? saved.top : 0
     } else if (page.page !== before.page) node.scrollTop = 0
   }, { flush: 'post' })
 
@@ -91,7 +109,7 @@ export function useRequestDetailLogs(
         submittedPage = page
         const afterFinish = finished()
         const result = await readLogs(new URLSearchParams({
-          request_id: id, with_running: 'true', category: 'model', level: 'DEBUG', order: 'asc',
+          request_id: id, with_running: 'true', with_positions: '1', category: 'model', level: 'DEBUG', order: 'asc',
           page: String(page), page_size: String(pageSize),
         }), signal)
         if (!current()) return

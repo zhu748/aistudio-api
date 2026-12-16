@@ -18,7 +18,7 @@ export const emptyFilters = {
 
 export type RequestOpener = { id: string; active: boolean }
 
-export type LogPosition = { page: number; top: number }
+export type LogPosition = { page: number; top: number; reading?: { mark: string; offset: number } }
 
 type Reading = { id: string; started: number; fraction: number }
 type Position = { top: number; left: number; needsActive: boolean; historyTop?: number; reading?: Reading }
@@ -37,7 +37,7 @@ export function createRequestReturn() {
   return createHistoryReturns<Controls & { position: Position; generation: number }>(controls => {
     let size = (controls.opener?.id.length ?? 0) + controls.shownMinutes.since.length + controls.shownMinutes.until.length
     for (const value of Object.values(controls.filters)) size += value?.length ?? 0
-    return size + (controls.position.reading?.id.length ?? 0)
+    return size + (controls.position.reading?.id.length ?? 0) + (controls.logs?.reading?.mark.length ?? 0)
   })
 }
 
@@ -125,6 +125,8 @@ export function useRequestReturn(
     const controls = read()
     const saved = { ...controls, generation: generation(), position: position(controls.opener) }
     // Never evict a recoverable draft just to remember a row.
+    if (source && saved.logs?.reading && !slot.fits(source.path, saved))
+      saved.logs = { page: saved.logs.page, top: saved.logs.top }
     if (source && saved.position.reading && !slot.fits(source.path, saved))
       saved.position = { ...saved.position, reading: undefined }
     return saved

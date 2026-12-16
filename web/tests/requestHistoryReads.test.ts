@@ -2993,3 +2993,19 @@ test.each(['added', 'finished above', 'filtered', 'gap', 'stale', 'removed', 'co
     if (!changed) expect(back.state.filters.value.search).toBe(draft)
     expect([back.active.length, back.history.length, back.options.length]).toEqual([1, 1, 1])
   }))
+
+test.each([0, 21, 22])('a log bookmark never displaces a request draft with %i characters left', spare =>
+  withReturn(async visit => {
+    const query = { request_id: 'req_a', tab: 'logs' }
+    const { state } = await visit.enter(query)
+    const draft = 'x'.repeat(8192 - stringifyQuery(query).length - spare)
+    state.filters.value.search = draft
+    const plain = { page: 2, top: 345 }
+    const logs = { ...plain, reading: { mark: 'a'.repeat(22), offset: -7 } }
+    state.detail.value = { logPosition: () => logs }
+    visit.leave()
+    const back = await visit.enter(query)
+    expect(back.state.filters.value.search).toBe(draft)
+    expect(back.state.needsReview.value).toBe(false)
+    expect(back.state.logVisit.value).toEqual(spare < 22 ? plain : logs)
+  }))
