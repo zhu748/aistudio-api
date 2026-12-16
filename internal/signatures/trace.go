@@ -140,8 +140,6 @@ type Trace struct {
 	ClientFCSkip             int
 	ClientFCMissing          int
 	ClientFCUnsignedLeadTurn int
-	lastFCTurn               int
-	hasLastFCTurn            bool
 	ClientThoughtTotal       int
 	ClientThoughtSigned      int
 	ClientTailSigned         int
@@ -234,19 +232,6 @@ func (t *Trace) ResetAttempt() {
 	t.ClientOutFps = t.ClientOutFps[:0]
 	t.ClientOutItems = t.ClientOutItems[:0]
 	t.inboundLogged = false
-}
-
-// ResetUpstreamIn clears the upstream response stage when replaying a
-// prepared request.
-func (t *Trace) ResetUpstreamIn() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.UpstreamInTotal = 0
-	t.UpstreamInByCarrier = map[string]int{}
-	t.CachedWarm, t.CachedCold = false, false
-	t.CacheStatus, t.CacheNote = "", ""
-	t.UpstreamInFps = t.UpstreamInFps[:0]
-	t.UpstreamInItems = t.UpstreamInItems[:0]
 }
 
 func (t *Trace) appendItem(items []TraceItem, item TraceItem) []TraceItem {
@@ -356,74 +341,6 @@ func (t *Trace) RecordClientOrphanResult(callID, callName string, payloadChars i
 			CallID:   callID,
 			CallName: callName,
 			Note:     "无对应 tool_use，已转为文本 " + strconv.Itoa(payloadChars) + " 字",
-		})
-	}
-}
-
-// RecordClientPart records one inbound part observed on the request.
-func (t *Trace) RecordClientPart(carrier, rawSignature, source, callID, callName string, turnIndex int, strippedNote string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	kind := ClassifySignature(rawSignature)
-	leadCall := (*bool)(nil)
-	if carrier == "function_call" {
-		lead := !t.hasLastFCTurn || t.lastFCTurn != turnIndex
-		if lead {
-			t.lastFCTurn = turnIndex
-			t.hasLastFCTurn = true
-		}
-		leadCall = &lead
-		if lead && (kind == "missing" || kind == "invalid" || strippedNote != "") {
-			t.ClientFCUnsignedLeadTurn++
-		}
-		t.ClientFCTotal++
-		switch {
-		case kind == "real" && strippedNote == "":
-			t.ClientFCSigned++
-			t.ClientSources = addUnique(t.ClientSources, source, maxReasons)
-		case kind == "skip_sentinel" && strippedNote == "":
-			t.ClientFCSkip++
-			t.ClientSources = addUnique(t.ClientSources, source, maxReasons)
-		case kind == "invalid" || strippedNote != "":
-			t.ClientFCMissing++
-			t.ClientDropped++
-		default:
-			t.ClientFCMissing++
-		}
-	} else if carrier == "thought" {
-		t.ClientThoughtTotal++
-		if kind == "real" && strippedNote == "" {
-			t.ClientThoughtSigned++
-			t.ClientSources = addUnique(t.ClientSources, source, maxReasons)
-		} else if kind == "invalid" || (rawSignature != "" && strippedNote != "") {
-			t.ClientDropped++
-		}
-	} else if carrier == "tail_empty" {
-		if (kind == "real" || kind == "skip_sentinel") && strippedNote == "" {
-			t.ClientTailSigned++
-			t.ClientSources = addUnique(t.ClientSources, source, maxReasons)
-		} else if kind == "invalid" || (rawSignature != "" && strippedNote != "") {
-			t.ClientDropped++
-		}
-	} else if (kind == "real" || kind == "skip_sentinel") && strippedNote == "" {
-		t.ClientOtherSigned++
-		t.ClientSources = addUnique(t.ClientSources, source, maxReasons)
-	} else if kind == "invalid" || (rawSignature != "" && strippedNote != "") {
-		t.ClientDropped++
-	}
-
-	shouldRecord := carrier == "function_call" || kind != "missing" || strippedNote != "" ||
-		(carrier == "thought" && t.ClientThoughtTotal <= 4)
-	if shouldRecord {
-		note := strippedNote
-		if note == "" && kind == "invalid" {
-			note = "invalid_base64"
-		}
-		t.ClientInItems = t.appendItem(t.ClientInItems, TraceItem{
-			Carrier: carrier, Kind: kind, Len: len(rawSignature),
-			Fp: SignatureFingerprint(rawSignature), Head: SignatureHead(rawSignature),
-			Source: source, CallID: callID, CallName: callName,
-			TurnIndex: turnIndex, LeadCall: leadCall, Note: note,
 		})
 	}
 }
@@ -695,35 +612,6 @@ func (t *Trace) RecordUpstreamInParts(parts []domain.ResponsePart) {
 	}
 	t.mu.Unlock()
 	logging.WithMeta("INFO", "thought_signature", reqID, model, accountID, "inbound", meta, "[thoughtSignature][入站] 首次收到上游思维签名")
-}
-
-// RecordClientOutParts records signature-bearing parts staged for delivery to
-// the client (stage 5), plus any dropped by the anti-truncation restore.
-func (t *Trace) RecordClientOutParts(parts []domain.ResponsePart) {
-	for _, part := range parts {
-		sig := part.ThoughtSignature
-		if sig == "" {
-			continue
-		}
-		carrier := partCarrier(part.FunctionCall != nil, part.FunctionResponse != nil,
-			part.InlineData != nil, part.ExecutableCode != nil || part.CodeExecutionResult != nil,
-			part.Thought, part.Text)
-		wireField := "thoughtSignature"
-		switch carrier {
-		case "function_call":
-			wireField = "tool_calls.thought_signature"
-		case "thought":
-			wireField = "thinking.thought_signature"
-		case "inline_data":
-			wireField = "inlineData.thought_signature"
-		}
-		callID, callName := "", ""
-		if part.FunctionCall != nil {
-			callName = strValue(part.FunctionCall["name"])
-			callID = strValue(part.FunctionCall["call_id"])
-		}
-		t.RecordClientOutSig(carrier, wireField, sig, callID, callName)
-	}
 }
 
 // RecordCacheStore records the warm/cold store outcome (stage 4).

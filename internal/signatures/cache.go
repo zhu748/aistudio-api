@@ -271,13 +271,6 @@ func Hash(value any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ToolHistoryText retains an orphan tool result as text without dropping it.
-func ToolHistoryText(kind, name, callID string, payload any) string {
-	return CanonicalJSON(map[string]any{
-		kind: map[string]any{"name": name, "id": callID, "payload": payload},
-	})
-}
-
 const (
 	maxEntries        = 2048
 	maxReplayBytes    = 8 * 1024 * 1024
@@ -783,12 +776,4 @@ func (c *Cache) requeueDirty() {
 	c.mu.Lock()
 	c.dirty = true
 	c.mu.Unlock()
-}
-
-// RememberFunctionSignature caches a real signature delivered by the model.
-func RememberFunctionSignature(callID, name string, arguments any, signature any) {
-	if ValidThoughtSignature(signature) {
-		s, _ := signature.(string)
-		Global.Remember(callID, name, arguments, s)
-	}
 }

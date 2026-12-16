@@ -2,6 +2,7 @@ package signatures
 
 import (
 	"encoding/base64"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -60,5 +61,41 @@ func TestWave3DSignatureTraceInboundSourcesSkipFillAndOrphan(t *testing.T) {
 	}
 	if !tr.HasData() {
 		t.Fatalf("expected HasData() == true after recording orphan result")
+	}
+}
+
+func TestTraceTurnBoundariesAndRetry(t *testing.T) {
+	const sig = "Zml4dHVyZQ=="
+	call := func(id, signature string) *wire.Content {
+		return &wire.Content{Role: "model", Parts: []*wire.Part{{
+			FunctionCall: []any{"lookup", map[string]any{}, id}, ThoughtSignature: signature,
+		}}}
+	}
+	tr := NewTrace("gemini")
+	tr.RecordClientContents([]*wire.Content{
+		call("a", ""), call("b", sig), {Role: "user"}, call("c", SkipThoughtSignature),
+	})
+	in := tr.ToDict()["client_in"].(map[string]any)
+	items := in["items"].([]TraceItem)
+	if in["model_turns"] != 2 || in["fc_unsigned_lead_turns"] != 1 || in["fc_signed"] != 1 ||
+		in["fc_missing"] != 1 || in["fc_skip"] != 1 || len(items) != 3 {
+		t.Fatalf("client input: %+v", in)
+	}
+	for i, lead := range []bool{true, false, true} {
+		if items[i].LeadCall == nil || *items[i].LeadCall != lead {
+			t.Fatalf("unexpected lead flag: %+v", items[i])
+		}
+	}
+
+	tr.ResetAttempt()
+	tr.RecordClientOutSig("function_call", "thoughtSignature", sig, "d", "lookup")
+	tr.RecordClientOutDrop("function_call", sig, "unconfirmed_tool_call", "e", "lookup")
+	tr.RecordCacheStore(true, true, "stored", "")
+	tr.ResetAttempt()
+	got := tr.ToDict()
+	want := NewTrace("gemini").ToDict()
+	want["client_in"], want["attempt"] = in, 2
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("retry must retain only client input and advance attempt: %+v", got)
 	}
 }
