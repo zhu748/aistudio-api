@@ -34,9 +34,8 @@ type Stats struct {
 	saveMu   sync.Mutex
 	path     string
 	persist  bool
-	models   map[string]*ModelStatsItem
+	models   map[string]*ModelStatsItem // Load and Record initialize each row and its FinishReasons.
 	tz       *time.Location
-	timezone string
 	stateGen uint64
 	savedGen uint64
 }
@@ -49,7 +48,7 @@ func NewStats(path string, persist bool, timezone string) *Stats {
 	if err != nil {
 		loc = time.UTC
 	}
-	return &Stats{path: path, persist: persist, models: map[string]*ModelStatsItem{}, tz: loc, timezone: timezone}
+	return &Stats{path: path, persist: persist, models: map[string]*ModelStatsItem{}, tz: loc}
 }
 
 // Load reads persisted stats.
@@ -118,9 +117,6 @@ func (s *Stats) Snapshot() map[string]ModelStatsItem {
 func (s *Stats) snapshotLocked() map[string]ModelStatsItem {
 	out := make(map[string]ModelStatsItem, len(s.models))
 	for k, v := range s.models {
-		if v == nil {
-			continue
-		}
 		item := *v
 		item.FinishReasons = maps.Clone(v.FinishReasons)
 		if v.LastUsed != nil {
@@ -177,9 +173,6 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 		item = &ModelStatsItem{FinishReasons: map[string]int{}}
 		s.models[key] = item
 	}
-	if item.FinishReasons == nil {
-		item.FinishReasons = map[string]int{}
-	}
 	item.Requests++
 	switch result {
 	case "success":
@@ -199,16 +192,14 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 		item.PromptTokens += prompt
 		item.CompletionTokens += completion
 		item.TotalTokens += total
-		if n, ok := asInt(usage["cached_tokens"]); ok {
-			item.CachedTokens += n
+		cached, _ := asInt(usage["cached_tokens"])
+		details, ok := usage["completion_tokens_details"].(map[string]any)
+		if !ok {
+			details = usage
 		}
-		if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
-			if n, ok := asInt(details["reasoning_tokens"]); ok {
-				item.ReasoningTokens += n
-			}
-		} else if n, ok := asInt(usage["reasoning_tokens"]); ok {
-			item.ReasoningTokens += n
-		}
+		reasoning, _ := asInt(details["reasoning_tokens"])
+		item.CachedTokens += cached
+		item.ReasoningTokens += reasoning
 	}
 	if finishReason = strings.ToUpper(strings.TrimSpace(finishReason)); finishReason != "" {
 		item.FinishReasons[finishReason]++

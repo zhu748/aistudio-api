@@ -18,6 +18,24 @@ import (
 	"aistudioapi/internal/requestmemory"
 )
 
+func TestUsageMetadataPresence(t *testing.T) {
+	response := BuildGeminiResponse(&domain.ModelOutput{Candidates: []domain.Candidate{{}}}, "")
+	value, present := response["usageMetadata"]
+	if data, err := json.Marshal(value); !present || err != nil || string(data) != "null" {
+		t.Fatalf("missing usage must encode as null: %v", response)
+	}
+
+	details := map[string]any{"reasoning_tokens": 3}
+	usage := map[string]any{"completion_tokens": 8, "completion_tokens_details": details}
+	first := EncodeUsageMetadata(usage)
+	details["visible_tokens"], usage["cached_tokens"] = 0, 0
+	second := EncodeUsageMetadata(usage)
+	if _, ok := first["cachedContentTokenCount"]; ok || first["candidatesTokenCount"] != 5 ||
+		second["cachedContentTokenCount"] != 0 || second["candidatesTokenCount"] != 0 {
+		t.Fatalf("absent and explicit zero counters: %v, %v", first, second)
+	}
+}
+
 func TestStatsSnapshotOwnsItsValuesAcrossSaveAndReload(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stats.json")
 	stats := NewStats(path, true, "UTC")

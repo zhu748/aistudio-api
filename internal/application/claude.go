@@ -515,17 +515,10 @@ func claudeEffortWord(thinking, outputConfig map[string]any) string {
 }
 
 func claudeUsageFromGemini(um map[string]any) map[string]any {
-	prompt, _ := asInt(um["promptTokenCount"])
-	candidatesTokens, _ := asInt(um["candidatesTokenCount"])
-	thoughts, _ := asInt(um["thoughtsTokenCount"])
-	cached, _ := asInt(um["cachedContentTokenCount"])
-	inputTokens := prompt - cached
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
-	out := map[string]any{"input_tokens": inputTokens, "output_tokens": candidatesTokens + thoughts}
-	if cached != 0 {
-		out["cache_read_input_tokens"] = cached
+	counts := readGeminiTokens(um)
+	out := map[string]any{"input_tokens": max(0, counts.prompt-counts.cached), "output_tokens": counts.completion}
+	if counts.cached != 0 {
+		out["cache_read_input_tokens"] = counts.cached
 	}
 	return out
 }

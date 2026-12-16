@@ -647,19 +647,15 @@ func ResponsesUnaryFailure(ctx context.Context, status int, message string) map[
 }
 
 func responsesUsageFromGemini(um map[string]any) map[string]any {
-	prompt, _ := asInt(um["promptTokenCount"])
-	candidatesTokens, _ := asInt(um["candidatesTokenCount"])
-	reasoning, _ := asInt(um["thoughtsTokenCount"])
-	cached, _ := asInt(um["cachedContentTokenCount"])
-	outputTokens := candidatesTokens + reasoning
+	counts := readGeminiTokens(um)
 	total, _ := asInt(um["totalTokenCount"])
 	if total == 0 {
-		total = prompt + outputTokens
+		total = counts.prompt + counts.completion
 	}
 	return map[string]any{
-		"input_tokens": prompt, "output_tokens": outputTokens, "total_tokens": total,
-		"input_tokens_details":  map[string]any{"cached_tokens": cached, "cache_write_tokens": 0},
-		"output_tokens_details": map[string]any{"reasoning_tokens": reasoning},
+		"input_tokens": counts.prompt, "output_tokens": counts.completion, "total_tokens": total,
+		"input_tokens_details":  map[string]any{"cached_tokens": counts.cached, "cache_write_tokens": 0},
+		"output_tokens_details": map[string]any{"reasoning_tokens": counts.reasoning},
 	}
 }
 

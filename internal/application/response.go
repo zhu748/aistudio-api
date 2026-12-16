@@ -277,34 +277,21 @@ func EncodeUsageMetadata(usage map[string]any) map[string]any {
 	completion, _ := asInt(usage["completion_tokens"])
 	total, _ := asInt(usage["total_tokens"])
 	cached, hasCached := asInt(usage["cached_tokens"])
-	reasoning := 0
-	visible := 0
-	hasVisible := false
-	if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
-		if n, ok := asInt(details["reasoning_tokens"]); ok {
-			reasoning = n
-		}
-		if n, ok := asInt(details["visible_tokens"]); ok {
-			visible = n
-			hasVisible = true
-		}
-	}
+	details := asMap(usage["completion_tokens_details"])
+	reasoning, _ := asInt(details["reasoning_tokens"])
+	visible, hasVisible := asInt(details["visible_tokens"])
 	if completion == 0 && (visible > 0 || reasoning > 0) {
 		completion = visible + reasoning
 	}
-	candidatesTokens := visible
 	if !hasVisible {
-		candidatesTokens = completion - reasoning
-		if candidatesTokens < 0 {
-			candidatesTokens = 0
-		}
+		visible = max(0, completion-reasoning)
 	}
 	if total == 0 && (prompt > 0 || completion > 0) {
 		total = prompt + completion
 	}
 	out := map[string]any{
 		"promptTokenCount":     prompt,
-		"candidatesTokenCount": candidatesTokens,
+		"candidatesTokenCount": visible,
 		"thoughtsTokenCount":   reasoning,
 		"totalTokenCount":      total,
 	}
@@ -312,6 +299,22 @@ func EncodeUsageMetadata(usage map[string]any) map[string]any {
 		out["cachedContentTokenCount"] = cached
 	}
 	return out
+}
+
+type geminiTokenCounts struct {
+	prompt, completion, reasoning, cached int
+}
+
+// Chat, Responses and Messages include thoughts in their output count.
+// Each adapter still handles its own total and cache accounting.
+func readGeminiTokens(um map[string]any) geminiTokenCounts {
+	var counts geminiTokenCounts
+	counts.prompt, _ = asInt(um["promptTokenCount"])
+	visible, _ := asInt(um["candidatesTokenCount"])
+	counts.reasoning, _ = asInt(um["thoughtsTokenCount"])
+	counts.cached, _ = asInt(um["cachedContentTokenCount"])
+	counts.completion = visible + counts.reasoning
+	return counts
 }
 
 // BuildGeminiResponse assembles a native Gemini response.
@@ -360,18 +363,13 @@ func BuildGeminiResponse(output *domain.ModelOutput, modelVersion string) map[st
 	}
 	resp := map[string]any{
 		"candidates":    []any{cand},
-		"usageMetadata": EncodeUsageMetadata(output.Usage),
-		"modelVersion":  modelVersion,
-		"responseId":    output.ResponseID,
+		"usageMetadata": EncodeUsageMetadata(output.Usage), // A nil map encodes as null.
 	}
-	if resp["usageMetadata"] == nil {
-		delete(resp, "usageMetadata")
+	if modelVersion != "" {
+		resp["modelVersion"] = modelVersion
 	}
-	if modelVersion == "" {
-		delete(resp, "modelVersion")
-	}
-	if output.ResponseID == "" {
-		delete(resp, "responseId")
+	if output.ResponseID != "" {
+		resp["responseId"] = output.ResponseID
 	}
 	return resp
 }

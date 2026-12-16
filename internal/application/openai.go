@@ -1435,21 +1435,15 @@ func OpenAIStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 }
 
 func openAIUsage(um map[string]any) map[string]any {
-	prompt, _ := asInt(um["promptTokenCount"])
-	candidatesTokens, _ := asInt(um["candidatesTokenCount"])
-	thoughts, _ := asInt(um["thoughtsTokenCount"])
+	counts := readGeminiTokens(um)
 	total, _ := asInt(um["totalTokenCount"])
-	cached, _ := asInt(um["cachedContentTokenCount"])
-	// Gemini counts visible candidate tokens and thoughts separately;
-	// OpenAI completion_tokens includes both.
-	completion := candidatesTokens + thoughts
-	if total == 0 && (prompt > 0 || completion > 0) {
-		total = prompt + completion
+	if total == 0 && (counts.prompt > 0 || counts.completion > 0) {
+		total = counts.prompt + counts.completion
 	}
 	return map[string]any{
-		"prompt_tokens": prompt, "completion_tokens": completion,
+		"prompt_tokens": counts.prompt, "completion_tokens": counts.completion,
 		"total_tokens":              total,
-		"completion_tokens_details": map[string]any{"reasoning_tokens": thoughts},
-		"prompt_tokens_details":     map[string]any{"cached_tokens": cached},
+		"completion_tokens_details": map[string]any{"reasoning_tokens": counts.reasoning},
+		"prompt_tokens_details":     map[string]any{"cached_tokens": counts.cached},
 	}
 }

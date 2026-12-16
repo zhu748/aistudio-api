@@ -11,18 +11,34 @@ import (
 
 func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "stats.json")
-	if err := os.WriteFile(p, []byte(`{"first":{"requests":4,"finish_reasons":{"STOP":4}},"broken":{"requests":{}},"last":{"requests":2}}`), 0600); err != nil {
+	const saved = `{
+		"first":{"requests":4,"finish_reasons":{"STOP":4}},
+		"broken":{"requests":{}}, "nil":null,
+		"missing":{"requests":1}, "last":{"requests":2,"finish_reasons":null}
+	}`
+	if err := os.WriteFile(p, []byte(saved), 0600); err != nil {
 		t.Fatal(err)
 	}
 	active := NewStats(p, true, "UTC")
 	active.Load()
 	snap := active.Snapshot()
-	if len(snap) != 2 || snap["first"].Requests != 4 || snap["last"].Requests != 2 {
+	if len(snap) != 3 || snap["first"].Requests != 4 || snap["last"].Requests != 2 ||
+		snap["missing"].FinishReasons == nil || snap["last"].FinishReasons == nil {
 		t.Errorf("valid Python records not independently restored: %#v", snap)
 	}
 	active.Record("models/last", "success", map[string]any{"prompt_tokens": 9, "completion_tokens": 4}, " stop ")
 	if got := active.Snapshot()["last"]; got.Requests != 3 || got.TotalTokens != 13 || got.FinishReasons["STOP"] != 1 {
 		t.Errorf("wrong counters: %#v", got)
+	}
+}
+
+func TestStatsReasoningPrefersPresentDetails(t *testing.T) {
+	stats := NewStats("", false, "UTC")
+	for _, details := range []any{nil, map[string]any{}, map[string]any{"reasoning_tokens": 2}} {
+		stats.Record("m", "success", map[string]any{"reasoning_tokens": 7, "completion_tokens_details": details}, "")
+	}
+	if got := stats.Report().Totals["reasoning_tokens"]; got != 7+0+2 {
+		t.Fatalf("reasoning tokens: got %d, want 9", got)
 	}
 }
 
