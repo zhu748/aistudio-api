@@ -112,3 +112,33 @@ func TestBuildRequestGenerationAliasesAndUnknownKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodePartStandaloneRows(t *testing.T) {
+	for _, row := range [][]any{
+		{nil, ""},
+		{nil, "正文\n🙂"},
+		{nil, nil, []any{"text/plain", "YWJj", nil, nil, nil, "资料.txt"}},
+		{nil, nil, nil, nil, nil, []any{"files/example"}},
+	} {
+		part := DecodePart(row)
+		if got, want := CompactJSON(part.ToWire()), CompactJSON(row); got != want {
+			t.Errorf("standalone part round trip: got %s, want %s", got, want)
+		}
+	}
+}
+
+func TestEncodePreservesRawExtensionWithoutMutatingInput(t *testing.T) {
+	raw := make([]any, IdxRequestContext+2)
+	raw[IdxModel] = "old"
+	raw[IdxTools] = "stale"
+	raw[IdxRequestContext+1] = []any{"extension", 0}
+	req := &Request{Model: "fixture", RawBody: raw}
+	before := CompactJSON(raw)
+	want := `["models/fixture",[],null,null,null,null,null,null,null,null,null,null,null,null,["extension",0]]`
+	if got := Encode(req); got != want {
+		t.Fatalf("encoded request: got %s, want %s", got, want)
+	}
+	if CompactJSON(raw) != before {
+		t.Fatal("Encode modified the caller's raw slots")
+	}
+}

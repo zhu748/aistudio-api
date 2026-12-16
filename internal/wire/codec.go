@@ -18,12 +18,6 @@ var ToolsTemplates = map[string][]any{
 
 var shippedThinkingPlaceholder = []any{1, nil, nil, 2}
 
-// ToolError is a tool selection error.
-type ToolError struct{ Message string }
-
-func (e *ToolError) Error() string   { return e.Message }
-func (e *ToolError) HTTPStatus() int { return 400 }
-
 // HasSearchGroundingTools reports whether tools include a search grounding container.
 func HasSearchGroundingTools(tools []any) bool {
 	for _, t := range tools {
@@ -384,104 +378,6 @@ func orDefault(v []any, def []any) []any {
 		return v
 	}
 	return def
-}
-
-// Decode parses a wire body into a typed request.
-func Decode(rawBody string) (*Request, error) {
-	dec := json.NewDecoder(strings.NewReader(rawBody))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
-		return nil, err
-	}
-	body, ok := parsed.([]any)
-	if !ok {
-		return nil, &ToolError{Message: "wire body must be a JSON array"}
-	}
-	for len(body) < IdxRequestContext+1 {
-		body = append(body, nil)
-	}
-	model := "gemini-3.7-flash"
-	if s, ok := body[IdxModel].(string); ok && s != "" {
-		model = s
-	}
-	rawGC, _ := body[IdxGenerationConfig].([]any)
-	req := &Request{
-		Model:            model,
-		Contents:         decodeContents(body[IdxContents]),
-		SafetySettings:   toAnySlice(body[IdxSafetySettings]),
-		GenerationConfig: &GenerationConfig{Values: append([]any{}, rawGC...)},
-		RawBody:          body,
-	}
-	if s, ok := body[IdxSnapshot].(string); ok {
-		req.Snapshot = &s
-	}
-	if sys := decodeSystemInstruction(body[IdxSystemInstruction]); sys != nil {
-		req.SystemInstruction = sys
-	}
-	req.Tools = toAnySlice(body[IdxTools])
-	if s, ok := body[IdxEvergreenModelURI].(string); ok {
-		req.EvergreenModelURI = &s
-	}
-	if n, ok := asInt(body[IdxRequestFlag]); ok {
-		req.RequestFlag = &n
-	}
-	if s, ok := body[IdxSessionToken].(string); ok {
-		req.SessionToken = &s
-	}
-	req.Location = toAnySlice(body[IdxRequestContext])
-	return req, nil
-}
-
-func decodeContents(raw any) []*Content {
-	list, ok := raw.([]any)
-	if !ok {
-		return nil
-	}
-	var out []*Content
-	for _, item := range list {
-		row, ok := item.([]any)
-		if !ok || len(row) < 2 {
-			continue
-		}
-		role := stringValue(row[1])
-		content := &Content{Role: role}
-		if parts, ok := row[0].([]any); ok {
-			for _, rp := range parts {
-				content.Parts = append(content.Parts, DecodePart(rp))
-			}
-		}
-		out = append(out, content)
-	}
-	return out
-}
-
-func decodeSystemInstruction(raw any) *Content {
-	list, ok := raw.([]any)
-	if !ok || len(list) == 0 {
-		return nil
-	}
-	if len(list) >= 2 {
-		if role, ok := list[1].(string); ok {
-			content := &Content{Role: role}
-			if parts, ok := list[0].([]any); ok {
-				for _, rp := range parts {
-					content.Parts = append(content.Parts, DecodePart(rp))
-				}
-			}
-			return content
-		}
-	}
-	content := &Content{Role: "user"}
-	for _, rp := range list {
-		if _, ok := rp.([]any); ok {
-			content.Parts = append(content.Parts, DecodePart(rp))
-		}
-	}
-	if len(content.Parts) == 0 {
-		return nil
-	}
-	return content
 }
 
 // DecodePart decodes a part for signing/history.
