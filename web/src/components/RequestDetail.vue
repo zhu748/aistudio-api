@@ -22,6 +22,7 @@ import {
   downloadJson,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
+import type { RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import type { LogPosition } from '@/composables/requestReturn.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { useHistoryExport } from '@/stores/historyExport.ts'
@@ -88,7 +89,17 @@ watch(logsError, async message => {
   await nextTick()
   if (button === document.activeElement) button.scrollIntoView({ block: 'nearest' })
 })
-defineExpose({ logPosition })
+// The account dialog can reuse a recent-calls prefix only when the
+// independently fetched detail still agrees with that list item.
+function matchesRecent(row: RequestHistoryRow) {
+  const current = record.value
+  return !loading.value && !error.value && current?.request_id === row.request_id &&
+    current.account_id === row.account_id && current.started_at === row.started_at &&
+    current.model === row.model && current.elapsed_ms === row.elapsed_ms &&
+    current.result === row.result && current.status_code === row.status_code &&
+    (current.delivery_state ?? null) === (row.delivery_state ?? null)
+}
+defineExpose({ logPosition, matchesRecent })
 const payloadError = ref('')
 const payload = shallowRef<Awaited<ReturnType<typeof operationsApi.payload>> | null>(null)
 const clientRequest = computed(() => payload.value?.payload?.client_request)

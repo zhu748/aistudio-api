@@ -50,7 +50,9 @@ export function useDetailReturn(
     }
   }
   function returning() {
-    if (restored?.id === id.value && restored.generation === generation()) return restored.leftAt
+    if (restored?.id !== id.value || restored.generation !== generation()) return
+    const query = new URLSearchParams(restored.href.slice('/requests'.length))
+    return { leftAt: restored.leftAt, requestId: query.get('request_id') }
   }
   const bindings = { content, owner, activate, clear, returning, opened }
   if (!slot) return bindings

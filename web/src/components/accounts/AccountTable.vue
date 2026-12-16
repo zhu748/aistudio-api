@@ -117,6 +117,7 @@ const recentRequests = shallowRef<RequestHistoryRow[]>([])
 const recentReads = useReadOwner()
 const recentSession = getTokenGeneration()
 const snapshot = useRequestHistorySnapshot()
+const fromHistory = ref(false)
 const recentError = ref('')
 const recentLoading = ref(false)
 const recentButton = ref<HTMLButtonElement>()
@@ -144,6 +145,7 @@ async function refreshRecent() {
     if (focused && id && detailContent.value?.contains(focused) && !items.some(row => row.request_id === id)) {
       recentButton.value?.focus({ preventScroll: true })
     }
+    fromHistory.value = false
     recentRequests.value = items
   } catch {
     if (current()) recentError.value = recentRequests.value.length
@@ -166,8 +168,9 @@ watch(
     recentLoading.value = false
     recentError.value = ''
     // 只有后退时复用列表快照（包括空列表），手动刷新始终重新查询。
-    const leftAt = returning()
-    const preview = id && leftAt !== undefined ? snapshot.recent(id, generation, leftAt) : undefined
+    const origin = returning()
+    const preview = id && origin ? snapshot.recent(id, generation, origin.leftAt, origin.requestId) : undefined
+    fromHistory.value = !!preview
     recentRequests.value = preview ?? []
     if (id && !preview) void refreshRecent()
   },
@@ -878,7 +881,8 @@ async function handleClearModelCooldown(accountId: string, model: string) {
             class="text-xs"
             :class="recentError ? 'text-rose-600' : 'text-slate-600'"
           >
-            {{ recentError || (recentLoading ? '正在读取最近调用…' : '最多显示 5 条，不会自动更新。') }}
+            {{ recentError || (recentLoading ? '正在读取最近调用…' :
+              fromHistory ? '来自请求记录页快照，不会自动更新。' : '最多显示 5 条，不会自动更新。') }}
           </p>
         </div>
         <div class="min-h-10 divide-y divide-slate-100">

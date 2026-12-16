@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, shallowRef, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Activity, ChevronRight, Download, Ellipsis, RefreshCw, Search, Trash2, Pause, Play, SlidersHorizontal } from 'lucide-vue-next'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -28,7 +28,7 @@ import { emptyFilters, type LogPosition, type RequestOpener, useRequestReturn } 
 import { historyEntry } from '@/composables/historyEntry.ts'
 import { topModal } from '@/composables/modalScroll.ts'
 import { restoreScroll } from '@/composables/scrollReturn.ts'
-import { isEmptyHistoryPage, useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
+import { historyPollMs, isEmptyHistoryPage, useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { requestListPageSize, useRequestListPager } from './useRequestListPager.ts'
 
@@ -288,6 +288,7 @@ async function readHistory(feedback?: AbortSignal) {
   const { scope, page } = submitted.value
   loading.value = true
   try {
+    const startedAt = Date.now()
     const response = await operationsApi.requests(params(), signal)
     if (!isLatest()) return false
     if (!validHistory(response, page)) {
@@ -308,7 +309,7 @@ async function readHistory(feedback?: AbortSignal) {
       }
       updatedAt.value = new Date(readAt).toLocaleTimeString()
       showingSnapshot.value = false
-      if (displayed.value) snapshot.remember(displayed.value, generation, readAt)
+      if (displayed.value) snapshot.remember(displayed.value, generation, readAt, startedAt)
     }
     return ok
   } catch (err) {
@@ -509,6 +510,11 @@ function activeReady() {
   if (active.value) return true
 }
 const detail = ref<InstanceType<typeof RequestDetail>>()
+// A failed or unfinished recheck must not endorse the previous page.
+onBeforeUnmount(() => {
+  snapshot.confirmRecent(systemStore.historyGeneration,
+    loading.value || error.value || showingSnapshot.value ? undefined : detail.value?.matchesRecent)
+})
 const logVisit = shallowRef<LogPosition>()
 const enterRequest = useRequestReturn(() => {
   // A partial date cannot survive a remount. Keep its applied bound for
@@ -765,7 +771,7 @@ usePolling(
   () => {
     if (autoRefresh.value && !refreshing.value) return load()
   },
-  10000,
+  historyPollMs,
   { immediate: false },
 )
 usePageRefresh(refresh)

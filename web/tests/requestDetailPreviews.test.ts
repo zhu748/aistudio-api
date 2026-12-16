@@ -1,7 +1,7 @@
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, reactive } from 'vue'
+import { createRenderer, h, nextTick, reactive, shallowRef } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { getToken, setToken } from '../src/api/client.ts'
 import { operationsApi } from '../src/api/operations.ts'
@@ -107,8 +107,9 @@ function fixture(record = finished, stageHistory = false, pinia = createPinia(),
     }))
   })
   const root = new Node('root')
+  const detail = shallowRef<InstanceType<typeof Detail>>()
   const app = renderer.createApp({ setup: () => () => h(Detail, {
-    ...props, 'onUpdate:tab': (value: string) => { props.tab = value },
+    ...props, ref: detail, 'onUpdate:tab': (value: string) => { props.tab = value },
   }) })
   app.use(pinia)
   app.component('RouterLink', { render: () => null })
@@ -127,7 +128,7 @@ function fixture(record = finished, stageHistory = false, pinia = createPinia(),
   const button = (label: string) => root.descendants.find(node =>
     ['button', 'test-button'].includes(node.tag) && node.label.trim() === label)
   return {
-    button, calls, props, root, unmount, recordReads: () => recordReads, history, response,
+    detail, button, calls, props, root, unmount, recordReads: () => recordReads, history, response,
     clear: () => useSystemStore(pinia).clearRequestHistory(),
     async click(label: string) {
       const target = button(label)
@@ -1262,4 +1263,25 @@ test('no scroll handoff to a different body format or a newly available snapshot
   samples(ui)
   await flush()
   expect(previewControls(ui).position()).toEqual({ open: [false, true, false], tops: Array(7).fill(0) })
+})
+
+test('only a successful matching detail can confirm a recent-calls summary on departure', async () => {
+  const ui = fixture(finished, true, createPinia(), 'r1', 'overview')
+  const row = { ...finished, request_id: 'r1', account_id: 'A', model: 'sample', started_at: 1, elapsed_ms: 3,
+    delivery_state: 'delivered', is_stream: false, protocol: 'openai', account_name: null, first_byte_ms: 1,
+    attempt_count: 1, total_tokens: 7 }
+  const check = (change = {}) => ui.detail.value!.matchesRecent({ ...row, ...change })
+  expect(check()).toBe(false)
+  ui.history[0].reply(ui.response(row))
+  await flush()
+  expect(check()).toBe(true)
+  for (const change of [{ request_id: 'r2' }, { started_at: 2 }, { account_id: 'B' }, { model: 'other' },
+    { result: 'cancelled' }, { status_code: 504 }, { elapsed_ms: 23 }, { delivery_state: 'broken' }]) {
+    expect(check(change)).toBe(false)
+  }
+  await ui.click('刷新')
+  expect(check()).toBe(false)
+  ui.history[1].reply(Response.json({ detail: 'test error' }, { status: 503 }))
+  await flush()
+  expect(check()).toBe(false)
 })

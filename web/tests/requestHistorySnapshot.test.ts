@@ -159,3 +159,56 @@ test.each(['matching', 'empty', 'too old', 'expired', 'wrong ID', 'other filter'
     } else expect(recent).toBeUndefined()
   } finally { app.unmount() }
 })
+
+test.each(['first', 'fifth', 'ties', 'replaced', 'mixed case', 'missing', 'few matches', 'short complete',
+  'short response', 'other filter', 'page two', 'reserved', 'delivery', 'legacy pending', 'no confirmation',
+  'moved off top five', 'late failure', 'old', 'expired', 'one interval', 'slow', 'rollback',
+  'other request', 'unknown receipt', 'broken', 'legacy', 'same tick', 'oversized', 'clear', 'logout'])(
+  'recent calls on return from a request opened over the global first page: %s', mode => {
+    const { app, reader, state } = provideReader()
+    const readAt = Date.now() - (mode === 'expired' ? 120001 : mode === 'one interval' ? 10000 : 1)
+    const startedAt = readAt + (mode === 'slow' ? -10000 : mode === 'rollback' ? 1 : 0)
+    const leftAt = readAt + (mode === 'old' ? 1 : mode === 'same tick' ? 0 : mode === 'slow' ? -11000 : -1)
+    const id = mode === 'reserved' ? '__unassigned__' : 'fixture'
+    const items = Array.from({ length: 50 }, (_, i) => ({
+      ...page.items[0], started_at: mode === 'ties' ? 1 : 123 - i, request_id: 'r' + (99 - i),
+      account_id: i % 8 === 1 ? id : 'Fixture',
+    }))
+    if (mode === 'mixed case' || mode === 'few matches') {
+      for (let i = 33; i < items.length; i++) items[i].account_id = mode === 'mixed case' ? 'Fixture' : 'other'
+    }
+    if (mode === 'short complete') items.length = 32
+    if (mode === 'short response') items.length = 48
+    if (mode === 'oversized') items[0].model = 'x'.repeat(65537)
+    if (mode === 'legacy') {
+      items[9].delivery_state = 'expired'
+      Reflect.deleteProperty(items[25], 'delivery_state')
+    }
+    if (mode === 'broken') items[17].delivery_state = 'broken'
+    if (mode === 'unknown receipt') items[9].delivery_state = 'unknown'
+    if (mode === 'delivery') items[33].delivery_state = 'awaiting_delivery'
+    if (mode === 'legacy pending') items[17].result = 'awaiting_delivery'
+    const list = { ...page, scope: mode === 'other filter' ? '{"model":"sample"}' : '{}',
+      items, page: mode === 'page two' ? 2 : 1, total: mode === 'short complete' ? items.length : 140 }
+    const index = mode === 'moved off top five' ? 41 : mode === 'fifth' ? 33 : mode === 'missing' ? 0 : 1
+    const checked = (row: { request_id: string }) => row.request_id === items[index].request_id
+    try {
+      reader.remember(list, 0, readAt, startedAt)
+      if (mode !== 'no confirmation') reader.confirmRecent(0, checked)
+      if (mode === 'late failure') reader.confirmRecent(0)
+      if (mode === 'replaced') reader.remember(list, 0, readAt)
+      if (mode === 'clear') state.generation++
+      if (mode === 'logout') state.access = false
+      const requestId = mode === 'other request' ? 'other' : items[index].request_id
+      const recent = reader.recent(id, 0, leftAt, requestId)
+      if (['first', 'fifth', 'ties', 'legacy'].includes(mode)) {
+        expect(recent?.map(row => row.request_id)).toEqual([1, 9, 17, 25, 33].map(i => items[i].request_id))
+        expect(recent?.[0]).not.toHaveProperty('payload')
+        expect(recent?.[0]).toBe(reader.restore(list, 0)?.page.items[1])
+        expect(reader.restore({ scope: '{"account_id":"fixture"}', page: 1 }, 0)).toBeUndefined()
+        expect(reader.restore(list, 0)?.page.total).toBe(140)
+        expect(reader.restore(list, 0)?.page.items).toHaveLength(50)
+        expect(reader.recent(id, 0, leftAt, requestId)).toBeUndefined()
+      } else expect(recent).toBeUndefined()
+    } finally { app.unmount() }
+  })
