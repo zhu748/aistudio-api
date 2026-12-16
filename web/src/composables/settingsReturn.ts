@@ -15,11 +15,11 @@ export function createSettingsReturn() {
 const visitKey: InjectionKey<{
   active: Ref<SettingsTab>
   target: () => ScrollTarget | undefined
-  setLevelTable: VNodeRef
+  tableRef: (tab: SettingsTab) => VNodeRef
 }> = Symbol()
 
-export function useThinkingTable() {
-  return inject(visitKey, undefined)?.setLevelTable
+export function useSettingsTable(tab: SettingsTab) {
+  return inject(visitKey, undefined)?.tableRef(tab)
 }
 
 export function provideSettingsReturn(slot: ReturnType<typeof createSettingsReturn>) {
@@ -28,11 +28,12 @@ export function provideSettingsReturn(slot: ReturnType<typeof createSettingsRetu
   let pending: ScrollTarget | undefined
   // The card's ready signal already waits for rendering. Do not subscribe
   // the one-shot restoration effect to a layout-lived DOM ref.
-  let levelTable: HTMLElement | undefined
+  // Several tabs can stay mounted together. Only the outgoing tab owns its offset.
+  const tables: Partial<Record<SettingsTab, HTMLElement>> = {}
   provide(visitKey, {
     active,
     target: () => pending,
-    setLevelTable: el => { levelTable = el ? el as HTMLElement : undefined },
+    tableRef: tab => el => { tables[tab] = el ? el as HTMLElement : undefined },
   })
   const key = ref<number>()
   let source: HistoryEntry | undefined
@@ -50,12 +51,12 @@ export function provideSettingsReturn(slot: ReturnType<typeof createSettingsRetu
     slot.leave(previous, () => ({
       tab: active.value,
       top: pending?.top ?? window.scrollY,
-      left: active.value === 'thinking' ? pending?.horizontal?.left ?? levelTable?.scrollLeft ?? 0 : 0,
+      left: pending?.horizontal?.left ?? tables[active.value]?.scrollLeft ?? 0,
     }))
     pending = source && next && (next.top > 0 || next.left) ? { ...source, top: next.top } : undefined
-    if (pending && next?.tab === 'thinking') {
+    if (pending && (next?.tab === 'thinking' || next?.tab === 'apikeys')) {
       pending.guardPageFocus = true
-      if (next.left) pending.horizontal = { box: () => levelTable, left: next.left }
+      if (next.left) pending.horizontal = { box: () => tables[next.tab], left: next.left }
     }
     active.value = next?.tab ?? 'general'
     key.value = source?.position

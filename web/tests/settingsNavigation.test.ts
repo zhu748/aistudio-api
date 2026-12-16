@@ -899,6 +899,98 @@ async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHist
   return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab, guards }
 }
 
+async function keyVisit(top = 410, left = 135) {
+  const nav = settingsHistory()
+  const ui = await mountEditor(undefined, nav)
+  const keys = spyOn(systemApi, 'listApiKeys').mockResolvedValue([listedKey])
+  const before = restore
+  restore = () => { keys.mockRestore(); before?.() }
+  const table = () => ui.panel('apikeys').find(n => n.tag === 'table')?.parent
+  await ui.show('apikeys')
+  table()!.scrollLeft = left
+  nav.viewport.scrollY = top
+  await nav.go(2, '/accounts', true)
+  return { ...ui, ...nav, keys, table }
+}
+
+test.each([[410, 135], [0, 75], [230, -47]])('a fresh key list restores offsets once (top %p, left %p)', async (top, left) => {
+  const { go, keys, read, table, scrolled } = await keyVisit(top, left)
+  const pending = Promise.withResolvers<typeof listedKey[]>()
+  keys.mockReturnValueOnce(pending.promise)
+  read.mockRejectedValueOnce(new Error('overview unavailable'))
+  await go(1)
+  expect(table()).toBeUndefined()
+  expect(scrolled).toEqual([])
+  pending.resolve([{ ...listedKey, name: 'new response' }])
+  await settingsTick()
+  expect(table()!.content).toContain('new response')
+  expect(table()!.scrollLeft).toBe(left)
+  table()!.scrollLeft = 12
+  await refreshCurrentPage()
+  expect(table()!.scrollLeft).toBe(12)
+  expect(scrolled).toEqual(top ? [top] : [])
+  expect(keys).toHaveBeenCalledTimes(3)
+})
+
+test('rapid travel between two key lists preserves independent pending offsets', async () => {
+  const { go, keys, table, show, viewport, scrolled } = await keyVisit()
+  await go(3, '/settings', true)
+  await show('apikeys')
+  table()!.scrollLeft = 31
+  viewport.scrollY = 90
+  const pending = Promise.withResolvers<typeof listedKey[]>()
+  keys.mockReturnValueOnce(pending.promise)
+  await go(1)
+  await go(3)
+  pending.resolve([])
+  await settingsTick()
+  expect(table()!.scrollLeft).toBe(31)
+  await go(1)
+  expect(table()!.scrollLeft).toBe(135)
+  expect(scrolled).toEqual([90, 410])
+})
+
+test('mounted thinking and key tables do not overwrite one another on category changes', async () => {
+  const { go, table, show, thinking } = await keyVisit()
+  const levels = () => thinking().find(n => n.tag === 'table')!.parent!
+  await go(1)
+  await show('thinking')
+  levels().scrollLeft = 45
+  await show('apikeys')
+  table()!.scrollLeft = 40
+  await go(2, '/accounts')
+  await go(1)
+  expect(table()!.scrollLeft).toBe(40)
+  await show('thinking')
+  expect(levels().scrollLeft).toBe(0)
+  levels().scrollLeft = 63
+  await go(2, '/accounts')
+  await go(1)
+  expect(levels().scrollLeft).toBe(63)
+  await show('apikeys')
+  expect(table()!.scrollLeft).toBe(0)
+})
+
+test.each(['blur', 'touchstart', 'tab', 'empty', 'error'])('a key table return interrupted by %s does not move a later result', async reason => {
+  const { go, keys, table, show, viewport, scrolled } = await keyVisit()
+  const pending = Promise.withResolvers<typeof listedKey[]>()
+  keys.mockReturnValueOnce(pending.promise)
+  await go(1)
+  if (reason === 'tab') {
+    await show('general')
+    await show('apikeys')
+  } else if (reason === 'blur' || reason === 'touchstart') viewport.dispatchEvent(new Event(reason))
+  if (reason === 'error') pending.reject(new Error('offline'))
+  else pending.resolve(reason === 'empty' ? [] : [listedKey])
+  await settingsTick()
+  if (reason === 'empty' || reason === 'error') expect(table()).toBeUndefined()
+  else expect(table()!.scrollLeft).toBe(0)
+  await refreshCurrentPage()
+  expect(table()!.scrollLeft).toBe(0)
+  // An empty successful read lets the browser clamp the outer page.
+  expect(scrolled).toEqual(reason === 'empty' ? [410] : [])
+})
+
 async function levelVisit(top = 460, left = 150) {
   const nav = settingsHistory()
   const ui = await mountEditor(undefined, nav)

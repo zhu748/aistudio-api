@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, onMounted, onScopeDispose, watch } from 'vue'
-import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
+import { useSettingsCardReady, useSettingsTable } from '@/composables/settingsReturn.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { useLatest } from '@/composables/useLatest.ts'
@@ -45,6 +45,7 @@ const columns = [
 const apiKeys = shallowRef<ApiKeyItem[]>([])
 const loading = ref(true)
 const readError = ref(false)
+const setKeyTable = useSettingsTable('apikeys')
 useSettingsCardReady(() => loading.value ? undefined : !readError.value)
 const reads = useReadOwner()
 const owner = getTokenGeneration()
@@ -299,6 +300,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
     <!-- Key List Table -->
     <div
       v-if="apiKeys.length"
+      :ref="setKeyTable"
       class="overflow-x-auto border border-slate-200/80 rounded-lg"
     >
       <table class="w-full text-left border-collapse text-xs">
