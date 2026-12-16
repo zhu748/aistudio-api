@@ -501,18 +501,29 @@ const enterRequest = useRequestReturn(() => {
   hasActive: () => !!activeSection.value,
   activeReady,
   historyTop: () => historySection.value?.getBoundingClientRect().top,
-  historyRows: () => {
-    const prefix = historyResults.value?.rowPrefix
-    const section = historySection.value
-    if (!prefix || !section || !rows.value.length) return
+  readingRows: live => {
+    const prefix = live ? activePrefix : historyResults.value?.rowPrefix
+    const section = live ? activeSection.value : historySection.value
+    const list = live ? active.value : rows.value
+    if (!prefix || !section || !list?.length) return
+    // The router can already be on the destination when capturing a visit.
+    // Read the outgoing filtered order from the buttons, not the new query.
+    const buttons = live ? section.getElementsByTagName('button') : undefined
+    if (buttons && (!buttons.length || activeError.value)) return
     const edge = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
     if (edge >= window.innerHeight) return
     return {
-      rows: rows.value,
+      rows: list,
+      count: buttons?.length ?? list.length,
+      idAt(index) {
+        if (!buttons) return list[index].request_id
+        const id = buttons[index].id
+        return id.startsWith(prefix) ? id.slice(prefix.length) : undefined
+      },
       edge,
       box(id) {
         const button = document.getElementById(prefix + id)
-        if (button && section.contains(button)) return (button.closest('tr') ?? button).getBoundingClientRect()
+        if (button && section.contains(button)) return (live ? button : button.closest('tr') ?? button).getBoundingClientRect()
       },
     }
   },

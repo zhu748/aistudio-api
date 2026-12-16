@@ -50,7 +50,9 @@ export function useRequestReturn(
     hasActive: () => boolean
     activeReady: Ready
     historyTop: () => number | undefined
-    historyRows: () => {
+    readingRows: (live: boolean) => {
+      count: number
+      idAt: (index: number) => string | undefined
       rows: readonly { request_id: string; started_at: number }[]
       edge: number
       box: (id: string) => DOMRect | undefined
@@ -67,24 +69,29 @@ export function useRequestReturn(
 
   // Measure only on departure. A table and a stack of cards can have
   // very different heights, even when the same snapshot is still warm.
-  function reading() {
-    const list = layout.historyRows()
+  function reading(live: boolean) {
+    const list = layout.readingRows(live)
     if (!list) return
     const { rows, edge, box } = list
-    let low = 0, high = rows.length
+    let low = 0, high = list.count
     while (low < high) {
       const mid = (low + high) >>> 1
-      const { request_id: id, started_at: started } = rows[mid]
+      const id = list.idAt(mid)
+      if (!id) return
       const rect = box(id)
       if (!rect || !rect.height) return
       if (rect.bottom <= edge) low = mid + 1
       else if (rect.top > edge) high = mid
-      else return { id, started, fraction: (edge - rect.top) / rect.height }
+      else {
+        const row = rows.find(item => item.request_id === id)
+        if (row) return { id, started: row.started_at, fraction: (edge - rect.top) / rect.height }
+        return
+      }
     }
   }
 
-  function readingTop(mark: Reading) {
-    const list = layout.historyRows()
+  function readingTop(mark: Reading, live: boolean) {
+    const list = layout.readingRows(live)
     // Only validated lists with distinct IDs can be displayed. A missing
     // row (including one pushed onto another page) keeps the section offset.
     if (!list?.rows.some(row => row.request_id === mark.id && row.started_at === mark.started)) return
@@ -109,9 +116,10 @@ export function useRequestReturn(
     // visit is independent of the live panel, even if there was none on
     // this visit and another entry now shows one above the same rows.
     const historyTop = layout.historyTop()
-    return historyTop !== undefined && historyTop <= 0
-      ? { top, left, needsActive: false, historyTop, reading: opener ? undefined : reading() }
-      : { top, left, needsActive: layout.hasActive() }
+    if (historyTop !== undefined && historyTop <= 0)
+      return { top, left, needsActive: false, historyTop, reading: opener ? undefined : reading(false) }
+    const needsActive = layout.hasActive()
+    return { top, left, needsActive, reading: needsActive && !opener ? reading(true) : undefined }
   }
   const capture = () => {
     const controls = read()
@@ -152,9 +160,10 @@ export function useRequestReturn(
         if (left) target.horizontal = { box: layout.table, left }
         // Rebase once, against the actual rendered section. A later live
         // response can then use native anchoring without a second scroll.
-        if (historyTop !== undefined) target.resolveTop = () => {
-          const row = reading && readingTop(reading)
+        if (reading || historyTop !== undefined) target.resolveTop = () => {
+          const row = reading && readingTop(reading, needsActive)
           if (row !== undefined) return row
+          if (historyTop === undefined) return top
           const current = layout.historyTop()
           return current === undefined ? top : window.scrollY + current - historyTop
         }

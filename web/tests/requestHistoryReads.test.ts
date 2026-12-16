@@ -36,7 +36,7 @@ plugin({ name: 'request-history-fixture', setup(build) {
 const { default: View } = await import('requests-fixture:View')
 const { default: Controls } = await import('requests-fixture:Controls')
 const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
+  createElement: () => ({ getElementsByTagName: () => [] }), createText: () => ({}), createComment: () => ({}), insert() {},
   remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
 })
 let stop: (() => void) | undefined
@@ -2920,4 +2920,76 @@ test.each(['cards', 'table', 'start', 'end', 'preview', 'rapid', 'exact budget',
     }
     if (kind === 'preview') expect(visit.browser.scrollY).toBe(400)
     expect(back.history).toHaveLength(1)
+  }))
+
+test.each(['added', 'finished above', 'filtered', 'gap', 'stale', 'removed', 'completed', 'reused id',
+  'hidden', 'full draft', 'exact budget', 'touchstart', 'wheel', 'focusin', 'input', 'changed query'])(
+  'return to the same running request only while it remains visible: %s', kind => withReturn(async visit => {
+    const query = { model: 'alpha' }
+    const first = await visit.enter(query)
+    const id = 'live-17'
+    const rows = Array.from({ length: 32 }, (_, n) => ({ ...current, request_id: 'live-' + n }))
+    const other = { ...current, model: 'other' }
+    const items = kind === 'filtered'
+      ? rows.flatMap(row => [row, { ...other, request_id: row.request_id + '-other' }])
+      : rows
+    first.active[0].reply({ items, total: items.length })
+    await flush()
+    const space = 8192 - stringifyQuery(query).length - query.model.length
+    const draft = 'x'.repeat(kind === 'full draft' ? space : kind === 'exact budget' ? space - id.length : 8)
+    first.state.filters.value.search = draft
+    if (kind === 'stale') first.state.activeError.value = 'offline'
+    first.state.historySection.value = { getBoundingClientRect: () => ({ top: 1250 }) }
+    Object.assign(visit.browser, { scrollY: 1600, innerHeight: 844 })
+    let returning = false
+    const edge = () => returning ? 72 : 77
+    const measure = mock((index: number) => {
+      const height = returning ? 90 : 60
+      const top = returning ? 1960 + (index - 21) * 102 : edge() - (kind === 'gap' ? -6 : 15) + (index - 17) * 72
+      return { top, height, bottom: top + height }
+    })
+    function render(ui: typeof first, list: RequestSummary[]) {
+      const buttons = list.map(({ request_id }, i) => ({
+        id: ui.state.activePrefix + request_id,
+        getBoundingClientRect: () => measure(i),
+      }))
+      Object.assign(ui.state.activeSection.value, {
+        getElementsByTagName: () => buttons,
+        contains: (button: typeof buttons[number]) => buttons.includes(button),
+      })
+      Object.assign(document, {
+        querySelector: () => ({ getBoundingClientRect: () => ({ bottom: edge() }) }),
+        getElementById: (key: string) => buttons.find(b => b.id === key),
+      })
+    }
+    render(first, rows)
+    visit.leave()
+    expect(measure.mock.calls.length).toBeLessThanOrEqual(6)
+    measure.mockClear()
+    returning = true
+    visit.browser.scrollY = 0
+    const changed = kind === 'changed query'
+    const back = visit.back(changed ? { model: 'other' } : query)
+    const latest = kind === 'finished above' ? rows.slice(4) : [
+      ...rows.slice(0, 4).map(r => ({ ...r, request_id: 'new-' + r.request_id })), ...rows,
+    ]
+    const item = latest.find(r => r.request_id === id)!
+    if (kind === 'reused id') item.started_at++
+    if (kind === 'hidden') item.model = 'other'
+    if (kind === 'removed') latest.splice(21, 1)
+    if (kind === 'focusin') Object.assign(document, { activeElement: { closest: () => ({}) } })
+    const cancelled = ['wheel', 'touchstart', 'input', 'focusin'].includes(kind)
+    if (cancelled) visit.browser.dispatchEvent(new Event(kind))
+    back.active[0].reply({ items: latest, total: latest.length })
+    await flush()
+    expect(visit.stops).toEqual([])
+    if (!changed) render(back, back.state.visibleActive.value)
+    back.history[0].reply(page(1, 51, kind === 'completed' ? [{ ...saved, request_id: id }] : []))
+    await flush()
+    const found = ['added', 'finished above', 'filtered', 'exact budget'].includes(kind)
+    const target = 1960 + (kind === 'finished above' ? -8 * 102 : 0) - 72 + 90 / 4
+    expect(visit.stops).toEqual(cancelled || changed ? [] : [found ? target : 1600])
+    expect(measure.mock.calls.length).toBe(found ? 1 : 0)
+    if (!changed) expect(back.state.filters.value.search).toBe(draft)
+    expect([back.active.length, back.history.length, back.options.length]).toEqual([1, 1, 1])
   }))
