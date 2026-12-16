@@ -26,7 +26,6 @@ func TestContextPropagationAndKeyID(t *testing.T) {
 	tr.SetKeyID("key-from-tracker")
 	ctx := WithTracker(context.Background(), tr)
 	ctx = WithRequestID(ctx, "req_123")
-	ctx = WithProtocol(ctx, "claude")
 	ctx = WithTrace(ctx, "trace-sentinel")
 
 	if got := KeyID(ctx); got != "key-from-tracker" {
@@ -36,8 +35,8 @@ func TestContextPropagationAndKeyID(t *testing.T) {
 	if got := KeyID(ctx2); got != "explicit-key" {
 		t.Fatalf("KeyID explicit = %q", got)
 	}
-	if RequestID(ctx) != "req_123" || Protocol(ctx) != "claude" || Trace(ctx) != "trace-sentinel" {
-		t.Fatalf("unexpected context values: id=%q proto=%q trace=%v", RequestID(ctx), Protocol(ctx), Trace(ctx))
+	if RequestID(ctx) != "req_123" || GetTracker(ctx) != tr || Trace(ctx) != "trace-sentinel" {
+		t.Fatalf("unexpected context values: id=%q tracker=%p trace=%v", RequestID(ctx), GetTracker(ctx), Trace(ctx))
 	}
 }
 

@@ -888,7 +888,8 @@ func hasFinishReason(frame map[string]any) bool {
 func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *application.GeminiRequest, anti *bool, model string, includeUsage bool) {
 	producer, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	original, err := s.Service.StreamGenerateContent(producer, req.Model, req, anti, protocolFromPath(r.URL.Path) == "claude")
+	protocol := protocolFromPath(r.URL.Path)
+	original, err := s.Service.StreamGenerateContent(producer, req.Model, req, anti, protocol == "claude")
 	if err != nil {
 		status, message, statusStr := domain.ClassifyPayload(err)
 		requestctx.GetTracker(r.Context()).SetFailure(status, message)
@@ -903,7 +904,6 @@ func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *a
 	delivery, stopDelivery := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer stopDelivery()
 	streamFrames, ready := forwardModelFrames(producer, delivery, original)
-	protocol := protocolFromPath(r.URL.Path)
 	onWriteFailure := func() {
 		cancel()
 		stopDelivery()

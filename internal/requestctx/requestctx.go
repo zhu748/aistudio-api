@@ -19,7 +19,6 @@ type contextKey int
 const (
 	keyIDKey contextKey = iota
 	requestIDKey
-	protocolKey
 	traceKey
 	trackerKey
 )
@@ -501,19 +500,6 @@ func WithRequestID(ctx context.Context, id string) context.Context {
 // RequestID returns the gateway request id ("" when absent).
 func RequestID(ctx context.Context) string {
 	if v, ok := ctx.Value(requestIDKey).(string); ok {
-		return v
-	}
-	return ""
-}
-
-// WithProtocol attaches the wire protocol label (gemini/openai/claude/responses).
-func WithProtocol(ctx context.Context, protocol string) context.Context {
-	return context.WithValue(ctx, protocolKey, protocol)
-}
-
-// Protocol returns the wire protocol label (defaults to "").
-func Protocol(ctx context.Context) string {
-	if v, ok := ctx.Value(protocolKey).(string); ok {
 		return v
 	}
 	return ""

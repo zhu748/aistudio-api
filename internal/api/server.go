@@ -420,8 +420,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 			tracker.SetModel(initialModel, initialModel)
 			trace.SetContext(requestID, initialModel, "")
-			ctx := requestctx.WithProtocol(r.Context(), proto)
-			ctx = requestctx.WithTrace(ctx, trace)
+			ctx := requestctx.WithTrace(r.Context(), trace)
 			ctx = requestctx.WithTracker(ctx, tracker)
 			r = r.WithContext(ctx)
 			s.mu.Lock()
@@ -549,7 +548,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 						Model:               initialModel,
 						RequestedModel:      initialModel,
 						KeyID:               verifiedKeyID,
-						Protocol:            protocolFromPath(r.URL.Path),
+						Protocol:            proto,
 						IsStream:            isStream,
 						Result:              result,
 						StatusCode:          statusCode,

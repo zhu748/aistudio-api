@@ -28,6 +28,35 @@ func modelRequest(h http.Handler, path string, body io.Reader) *httptest.Respons
 	return w
 }
 
+func TestHistoryProtocolDuringUploadAndAfterRejection(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	h := s.Handler()
+	for path, protocol := range map[string]string{
+		"/v1/chat/completions":                         "openai",
+		"/v1/responses":                                "responses",
+		"/v1/messages":                                 "claude",
+		"/v1beta/models/fixture:generateContent":       "gemini",
+		"/v1beta/models/fixture:streamGenerateContent": "gemini",
+	} {
+		var id string
+		body := &onUpdateRead{Reader: strings.NewReader("{"), onRead: func() {
+			running := s.History.Active()
+			if len(running) != 1 || running[0].Protocol != protocol || running[0].Path != path {
+				t.Fatalf("%s during upload: %+v", path, running)
+			}
+			id = running[0].RequestID
+		}}
+		w := modelRequest(h, path+"/?protocol=ignored", body)
+		if w.Code != 400 || id == "" || w.Header().Get("X-Request-ID") != id || s.History.IsActive(id) {
+			t.Fatalf("%s: HTTP %d id=%q want completed %q", path, w.Code, w.Header().Get("X-Request-ID"), id)
+		}
+		done, ok := s.History.Get(id)
+		if !ok || done.Protocol != protocol || done.Path != path || done.StatusCode != w.Code {
+			t.Errorf("%s after rejection: HTTP %d id=%q path=%q protocol=%q", path, w.Code, id, done.Path, done.Protocol)
+		}
+	}
+}
+
 func TestActiveRequestSummaryReportsElapsedTime(t *testing.T) {
 	srv, _ := newTestServer(t, "admin-fixture")
 	srv.History.Begin(history.Record{
