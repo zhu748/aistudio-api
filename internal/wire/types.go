@@ -265,42 +265,6 @@ func (level ThinkingLevel) Name() string {
 	}
 }
 
-// ThinkingConfig is the typed thinking config.
-type ThinkingConfig struct {
-	Level  *ThinkingLevel
-	Mode   int
-	Budget *int
-}
-
-// ToWire encodes the thinking config.
-func (t ThinkingConfig) ToWire() []any {
-	wire := []any{t.Mode}
-	if t.Budget != nil {
-		wire = append(wire, *t.Budget)
-	}
-	if t.Level != nil {
-		for len(wire) < 4 {
-			wire = append(wire, nil)
-		}
-		wire[3] = int(*t.Level)
-	}
-	return Compact(wire, -1)
-}
-
-// ImageOutputMode encodes image generation output.
-type ImageOutputMode struct {
-	OutputType  int
-	IncludeText bool
-}
-
-// ToWire encodes image output mode.
-func (m ImageOutputMode) ToWire() []any {
-	if m.IncludeText {
-		return []any{m.OutputType, 1}
-	}
-	return []any{m.OutputType}
-}
-
 // GenerationConfig is a sparse JSPB generation config.
 type GenerationConfig struct {
 	Values []any
@@ -331,32 +295,29 @@ func isNilSlotValue(value any) bool {
 	return false
 }
 
-// AttrIndex maps an attribute name to its slot.
-func AttrIndex(attr string) (int, bool) {
-	idx, ok := map[string]int{
-		"stop_sequences": GCStopSequences, "max_tokens": GCMaxTokens, "temperature": GCTemperature,
-		"top_p": GCTopP, "top_k": GCTopK, "response_mime_type": GCResponseMimeType,
-		"response_schema": GCResponseSchema, "presence_penalty": GCPresencePenalty,
-		"frequency_penalty": GCFrequencyPenalty, "response_logprobs": GCResponseLogprobs,
-		"logprobs": GCLogprobs, "unknown_flag_13": GCUnknownFlag13, "unknown_flag_45": GCUnknownFlag45,
-		"image_output_mode": GCImageOutputMode, "response_modalities": GCResponseModalities,
-		"speech_config": GCSpeechConfig, "thinking_config": GCThinkingConfig,
-		"media_resolution": GCMediaResolution, "seed": GCSeed, "video_config": GCVideoConfig,
-		"output_resolution": GCOutputResolution,
-	}[attr]
-	return idx, ok
+// generationSlots is read-only. Both output names intentionally share slot 14.
+var generationSlots = map[string]int{
+	"stop_sequences": GCStopSequences, "max_tokens": GCMaxTokens, "temperature": GCTemperature,
+	"top_p": GCTopP, "top_k": GCTopK, "response_mime_type": GCResponseMimeType,
+	"response_schema": GCResponseSchema, "presence_penalty": GCPresencePenalty,
+	"frequency_penalty": GCFrequencyPenalty, "response_logprobs": GCResponseLogprobs,
+	"logprobs": GCLogprobs, "unknown_flag_13": GCUnknownFlag13, "unknown_flag_45": GCUnknownFlag45,
+	"image_output_mode": GCImageOutputMode, "response_modalities": GCResponseModalities,
+	"speech_config": GCSpeechConfig, "thinking_config": GCThinkingConfig,
+	"media_resolution": GCMediaResolution, "seed": GCSeed, "video_config": GCVideoConfig,
+	"output_resolution": GCOutputResolution,
 }
 
 // SetAttr writes an attribute by name.
 func (g *GenerationConfig) SetAttr(attr string, value any) {
-	if idx, ok := AttrIndex(attr); ok {
+	if idx, ok := generationSlots[attr]; ok {
 		g.Set(idx, value)
 	}
 }
 
 // GetAttr reads an attribute by name.
 func (g *GenerationConfig) GetAttr(attr string) any {
-	if idx, ok := AttrIndex(attr); ok {
+	if idx, ok := generationSlots[attr]; ok {
 		return g.Get(idx)
 	}
 	return nil

@@ -79,3 +79,32 @@ func TestNormalizeInlineBase64(t *testing.T) {
 }
 
 func strp(s string) *string { return &s }
+
+func TestBuildRequestGenerationAliasesAndUnknownKeys(t *testing.T) {
+	for _, key := range []string{"image_output_mode", "response_modalities"} {
+		req, err := BuildRequest(BuildRequestParams{
+			Model: "gemini-test", SafetySettings: []any{[]any{nil, nil, 7, 1}},
+			GenerationConfigOverrides: map[string]any{
+				key: []any{2, 1}, "thinking_config": []any{1, 0},
+				"safety_settings": []any{"ignored"}, "thinkingConfig": []any{0},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gc := req.GenerationConfig
+		if gc.Get(0) != nil || gc.GetAttr("safety_settings") != nil || gc.GetAttr("thinkingConfig") != nil ||
+			CompactJSON(req.SafetySettings) != "[[null,null,7,1]]" {
+			t.Fatalf("unknown generation key changed request: %s", Encode(req))
+		}
+		if CompactJSON(gc.Get(GCThinkingConfig)) != "[1,0]" ||
+			CompactJSON(gc.GetAttr("image_output_mode")) != "[2,1]" ||
+			CompactJSON(gc.GetAttr("response_modalities")) != "[2,1]" {
+			t.Fatalf("lost generation settings for %s: %s", key, Encode(req))
+		}
+		gc.SetAttr("image_output_mode", []any(nil))
+		if gc.GetAttr("response_modalities") != nil || gc.Get(GCThinkingConfig) == nil {
+			t.Fatalf("cleared wrong slot: %#v", gc.Values)
+		}
+	}
+}

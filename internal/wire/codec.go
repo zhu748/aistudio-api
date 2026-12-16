@@ -87,10 +87,6 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 	for k, v := range p.GenerationConfigOverrides {
 		userOverrides[k] = v
 	}
-	userSpecifiedMaxTokens := p.MaxTokens != nil
-	if _, ok := userOverrides["max_tokens"]; ok {
-		userSpecifiedMaxTokens = true
-	}
 	for attr, value := range modeldefs.EffectiveGenerationConfigOverrides(defaults) {
 		gc.SetAttr(attr, value)
 	}
@@ -111,9 +107,7 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 		gc.SetAttr("top_k", *p.TopK)
 	}
 	for attr, value := range userOverrides {
-		if _, ok := AttrIndex(attr); ok {
-			gc.SetAttr(attr, value)
-		}
+		gc.SetAttr(attr, value)
 	}
 	if modeldefs.IsTTSModel(model) {
 		if gc.Get(GCResponseModalities) == nil {
@@ -157,7 +151,8 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 			gc.Set(GCUnknownFlag45, flag)
 		}
 	}
-	if !userSpecifiedMaxTokens {
+	_, overrideMaxTokens := userOverrides["max_tokens"]
+	if p.MaxTokens == nil && !overrideMaxTokens {
 		if _, lockedMax := locked["max_tokens"]; !lockedMax {
 			if current, ok := asInt(gc.Get(GCMaxTokens)); ok {
 				capped := modeldefs.BrowserDefaultMaxTokens(model)
