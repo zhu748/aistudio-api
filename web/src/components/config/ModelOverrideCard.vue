@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue'
 import type { ModelOverrideMap, ModelOverrideItem, ThinkingConfig } from './types.ts'
 import {
   TOOL_SUGGESTIONS,
@@ -30,19 +30,45 @@ const emit = defineEmits<{
 }>()
 
 const expandedMap = ref<Record<string, boolean>>({})
+const list = ref<HTMLElement>()
+const targetId = useId()
+// The parent may refuse an edit (e.g. an anchored YAML map). Only offer a
+// shortcut to the exact new row that came back, never a same-name reload.
+const added = shallowRef<{ key: string; versions: WeakSet<ModelOverrideItem> }>()
+const latest = computed(() => {
+  const row = added.value
+  return row?.versions.has(props.models[row.key]) ? row.key : undefined
+})
+
+// A filter exception requires an explicit click. Keep it during immutable
+// edits of that row, not across another search or a replaced document.
+const revealed = ref<WeakSet<ModelOverrideItem>>()
+watch(() => props.filterKeyword, () => { revealed.value = undefined })
+const keyword = computed(() => (props.filterKeyword || '').trim().toLowerCase())
+const matches = (key: string) => key.toLowerCase().includes(keyword.value)
 
 /** 展示层过滤：仅决定列表渲染哪些键；所有变更操作仍基于全量 props.models */
 const visibleModels = computed(() => {
-  const kw = (props.filterKeyword || '').trim().toLowerCase()
-  if (!kw) return props.models || {}
-  const result: ModelOverrideMap = {}
-  for (const [key, val] of Object.entries(props.models || {})) {
-    if (key.toLowerCase().includes(kw)) {
-      result[key] = val
-    }
-  }
-  return result
+  const rows = Object.entries(props.models || {})
+  return keyword.value ? rows.filter(([key, item]) => matches(key) || revealed.value?.has(item)) : rows
 })
+
+const outside = computed(() => latest.value && !matches(latest.value) && !revealed.value?.has(props.models[latest.value]))
+
+async function locate() {
+  const key = latest.value
+  if (!key) return
+  if (outside.value) {
+    revealed.value ??= new WeakSet()
+    revealed.value.add(props.models[key])
+  }
+  expandedMap.value[key] = true
+  await nextTick()
+  if (key !== latest.value) return
+  const target = list.value?.querySelector<HTMLButtonElement>(`#${targetId}`)
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView({ block: 'center', inline: 'nearest' })
+}
 
 function toggleExpand(modelKey: string) {
   expandedMap.value[modelKey] = !expandedMap.value[modelKey]
@@ -50,8 +76,10 @@ function toggleExpand(modelKey: string) {
 
 function handleAddModel(name: string) {
   if (props.models?.[name]) return
+  const item = {}
+  added.value = { key: name, versions: new WeakSet([item]) }
   expandedMap.value[name] = true
-  emit('update:models', { ...props.models, [name]: {} })
+  emit('update:models', { ...props.models, [name]: item })
 }
 
 function updateModelField<K extends keyof ModelOverrideItem>(
@@ -59,43 +87,32 @@ function updateModelField<K extends keyof ModelOverrideItem>(
   field: K,
   val: ModelOverrideItem[K],
 ) {
-  const next: ModelOverrideMap = { ...(props.models || {}) }
-  const current = next[modelKey] || {}
-  next[modelKey] = { ...current, [field]: val }
-  emit('update:models', next)
+  const current = props.models[modelKey]
+  const item = { ...current, [field]: val }
+  if (latest.value === modelKey) added.value?.versions.add(item)
+  if (revealed.value?.has(current)) revealed.value.add(item)
+  emit('update:models', { ...props.models, [modelKey]: item })
 }
 
 function updateModelGenField(modelKey: string, key: string, val: unknown) {
-  const next: ModelOverrideMap = { ...(props.models || {}) }
-  const current = next[modelKey] || {}
-  const currentGen = { ...(current.generation_config_defaults || {}) }
+  const currentGen = { ...props.models[modelKey]?.generation_config_defaults }
   if (val === null || val === undefined) {
     delete (currentGen as Record<string, unknown>)[key]
   } else {
     ;(currentGen as Record<string, unknown>)[key] = val
   }
-  next[modelKey] = {
-    ...current,
-    generation_config_defaults: Object.keys(currentGen).length ? currentGen : undefined,
-  }
-  emit('update:models', next)
+  updateModelField(modelKey, 'generation_config_defaults', Object.keys(currentGen).length ? currentGen : undefined)
 }
 
 function updateModelThinkingConfig(modelKey: string, level: string | null) {
-  const next: ModelOverrideMap = { ...(props.models || {}) }
-  const current = next[modelKey] || {}
-  const currentGen = { ...(current.generation_config_defaults || {}) }
+  const currentGen = { ...props.models[modelKey]?.generation_config_defaults }
   if (level === null) {
     delete currentGen.thinking_config
   } else {
     const prevThinking = currentGen.thinking_config || { mode: 1 }
     currentGen.thinking_config = { ...prevThinking, level: level as ThinkingConfig['level'] }
   }
-  next[modelKey] = {
-    ...current,
-    generation_config_defaults: Object.keys(currentGen).length ? currentGen : undefined,
-  }
-  emit('update:models', next)
+  updateModelField(modelKey, 'generation_config_defaults', Object.keys(currentGen).length ? currentGen : undefined)
 }
 
 // 思考强度所在的 wire 下标（generationConfig[16]）。锁定后客户端传入的
@@ -128,29 +145,52 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
       <AddModelOverride @add="handleAddModel" />
     </div>
 
+    <div
+      v-if="latest"
+      class="flex items-center gap-2 text-xs text-slate-600"
+    >
+      <span
+        role="status"
+        class="min-w-0 truncate"
+        :title="latest"
+      >上次添加{{ outside ? '（筛选外）' : '' }}：{{ latest }}</span>
+      <button
+        type="button"
+        class="shrink-0 text-brand-700 font-semibold underline underline-offset-2 py-1.5"
+        @click="locate"
+      >
+        {{ outside ? '临时显示并定位' : '定位规则' }}
+      </button>
+    </div>
+
     <!-- Override List -->
     <div
-      v-if="Object.keys(visibleModels).length"
+      v-if="visibleModels.length"
+      ref="list"
       class="space-y-3"
     >
       <div
-        v-for="(override, modelKey) in visibleModels"
+        v-for="[modelKey, override] in visibleModels"
         :key="modelKey"
+        v-memo="[override, expandedMap[modelKey], modelKey === latest, !!revealed?.has(override)]"
         class="bg-white border border-slate-200/90 rounded-xl shadow-2xs"
       >
         <!-- Header -->
         <div
           class="px-4 py-2.5 bg-slate-50/70 flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-slate-100/60 transition-colors"
-          :class="expandedMap[String(modelKey)] ? 'border-b border-slate-100 rounded-t-xl' : 'rounded-xl'"
-          @click="toggleExpand(String(modelKey))"
+          :class="expandedMap[modelKey] ? 'border-b border-slate-100 rounded-t-xl' : 'rounded-xl'"
+          @click="toggleExpand(modelKey)"
         >
-          <div class="flex items-center gap-2 font-mono text-xs font-bold text-slate-900">
+          <div class="min-w-0 flex items-center gap-2 font-mono text-xs font-bold text-slate-900">
             <button
+              :id="modelKey === latest ? targetId : undefined"
               type="button"
+              :aria-label="modelKey"
+              :aria-expanded="!!expandedMap[modelKey]"
               class="text-slate-400 p-0.5"
             >
               <ChevronDown
-                v-if="expandedMap[String(modelKey)]"
+                v-if="expandedMap[modelKey]"
                 class="w-4 h-4"
               />
               <ChevronRight
@@ -158,8 +198,14 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 class="w-4 h-4"
               />
             </button>
-            <span class="text-brand-700 bg-brand-50 px-2 py-0.5 rounded border border-brand-200/60">
+            <span class="break-all text-brand-700 bg-brand-50 px-2 py-0.5 rounded border border-brand-200/60">
               {{ modelKey }}
+            </span>
+            <span
+              v-if="revealed?.has(override)"
+              class="shrink-0 text-amber-800"
+            >
+              筛选外
             </span>
             <span
               v-if="override.is_image_model"
@@ -173,7 +219,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
             type="button"
             class="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
             title="删除此模型覆盖"
-            @click.stop="emit('delete', String(modelKey))"
+            @click.stop="emit('delete', modelKey)"
           >
             <Trash2 class="w-3.5 h-3.5" />
           </button>
@@ -181,7 +227,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
 
         <!-- Body -->
         <div
-          v-if="expandedMap[String(modelKey)]"
+          v-if="expandedMap[modelKey]"
           class="p-4 space-y-4"
         >
           <!-- Image Model Switch -->
@@ -190,7 +236,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
             label="作为生图模型 (is_image_model)"
             description="将该模型设为生图模式，启用多模态图片编码与专用处理管线"
             schema-key="profile.is_image_model"
-            @update:model-value="updateModelField(String(modelKey), 'is_image_model', $event)"
+            @update:model-value="updateModelField(modelKey, 'is_image_model', $event)"
           />
 
           <!-- Generation Config Defaults -->
@@ -207,7 +253,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="图片输出模式"
                 :options="IMAGE_MODE_OPTIONS"
                 schema-key="generation.image_output_mode"
-                @update:model-value="updateModelGenField(String(modelKey), 'image_output_mode', $event)"
+                @update:model-value="updateModelGenField(modelKey, 'image_output_mode', $event)"
               />
 
               <ConfigSelect
@@ -215,7 +261,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="思考强度等级"
                 :options="THINKING_LEVEL_OPTIONS"
                 schema-key="generation.thinking_level"
-                @update:model-value="updateModelThinkingConfig(String(modelKey), $event as string | null)"
+                @update:model-value="updateModelThinkingConfig(modelKey, $event as string | null)"
               />
 
               <ConfigSelect
@@ -223,7 +269,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="多模态输入分辨率"
                 :options="MEDIA_RESOLUTION_OPTIONS"
                 schema-key="generation.media_resolution"
-                @update:model-value="updateModelGenField(String(modelKey), 'media_resolution', $event)"
+                @update:model-value="updateModelGenField(modelKey, 'media_resolution', $event)"
               />
             </div>
 
@@ -234,7 +280,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="锁定思考强度"
                 description="忽略客户端传入的档位，始终按上方「思考强度等级」下发（需先选择等级）"
                 schema-key="generation.lock_thinking_level"
-                @update:model-value="toggleLockedSlot(String(modelKey), THINKING_CONFIG_SLOT, $event)"
+                @update:model-value="toggleLockedSlot(modelKey, THINKING_CONFIG_SLOT, $event)"
               />
             </div>
 
@@ -244,7 +290,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="自动过滤不支持的参数"
                 description="自动过滤未知安全类别与不兼容工具"
                 schema-key="profile.drop_unsupported_params"
-                @update:model-value="updateModelField(String(modelKey), 'drop_unsupported_params', $event)"
+                @update:model-value="updateModelField(modelKey, 'drop_unsupported_params', $event)"
               />
 
               <ConfigSwitch
@@ -252,7 +298,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="完全关闭安全规则"
                 description="生图模型通常开启此项以避免被安全机制误拦截"
                 schema-key="safety.disable_safety_settings"
-                @update:model-value="updateModelField(String(modelKey), 'disable_safety_settings', $event)"
+                @update:model-value="updateModelField(modelKey, 'disable_safety_settings', $event)"
               />
             </div>
 
@@ -265,7 +311,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 :is-number="true"
                 placeholder="输入数字下标按回车"
                 schema-key="generation.clear_indexes"
-                @update:model-value="updateModelField(String(modelKey), 'clear_generation_config_indexes', $event as number[])"
+                @update:model-value="updateModelField(modelKey, 'clear_generation_config_indexes', $event as number[])"
               />
             </div>
           </div>
@@ -282,7 +328,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
               label="覆盖通用 profile 的工具列表"
               description="客户端未显式传 tools 时挂载的专用工具"
               :suggestions="TOOL_SUGGESTIONS"
-              @update:model-value="updateModelField(String(modelKey), 'default_tools', $event as string[])"
+              @update:model-value="updateModelField(modelKey, 'default_tools', $event as string[])"
             />
           </div>
 
@@ -290,7 +336,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
           <div v-if="!override.disable_safety_settings">
             <ConfigSafetyGrid
               :model-value="override.safety_settings || {}"
-              @update:model-value="updateModelField(String(modelKey), 'safety_settings', $event)"
+              @update:model-value="updateModelField(modelKey, 'safety_settings', $event)"
             />
           </div>
         </div>

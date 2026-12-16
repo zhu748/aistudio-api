@@ -82,7 +82,7 @@ class Host extends EventTarget {
   scrollIntoView() { this.top = this.scrollPadding }
   focus() {
     this.focused(this)
-    this.fire('onFocus', new Event('focus'))
+    if (this.props.onFocus) this.fire('onFocus', new Event('focus'))
   }
 
   find(predicate: (node: Host) => boolean): Host | undefined {
@@ -856,7 +856,7 @@ const grace = (n: number, version: string) => ({
 async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHistory>) {
   siblings.set('ThinkingLevelsCard.vue', (await import('../src/components/settings/ThinkingLevelsCard.vue')).default)
   siblings.set('ReconnectCard.vue', (await import('../src/components/settings/ReconnectCard.vue')).default)
-  const { read, panel, tab, findCard, reports, bar, keydown, guards } = await mount(Page, {}, nav)
+  const { read, panel, tab, findCard, reports, bar, keydown, guards, focus } = await mount(Page, {}, nav)
   const roots = ['Document', 'ShadowRoot'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   for (const [key] of roots) Object.defineProperty(globalThis, key, { configurable: true, value: class {} })
   const config = { port: 8080, auth_enabled: true, web_password_set: true, proxy_configured: false,
@@ -898,7 +898,7 @@ async function mountEditor(source?: string, nav?: ReturnType<typeof settingsHist
     await settingsTick()
     expect(write).toHaveBeenCalledWith(updated, config.yaml_revision)
   }
-  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab, guards }
+  return { show, thinking, selection, locked, primary, panel, openYaml, saveYaml, levels, reconnect, write, read, reports, bar, keydown, tab, guards, focus }
 }
 
 async function keyVisit(top = 410, left = 135) {
@@ -1512,6 +1512,141 @@ test('adding to a local override draft cannot dismiss a concurrent replacement',
   expect(yaml).not.toContain('other:')
   await primary('models').fire('onClick')
   expect(write).not.toHaveBeenCalled()
+})
+
+function shortcut(root: Host) {
+  return root.find(n => n.tag === 'button' && n.content.includes('定位'))
+}
+
+function overrideToggle(root: Host, key: string) {
+  return root.find(n => n.tag === 'button' && n.props['aria-label'] === key)
+}
+
+test('the shortcut follows the last accepted addition, not list position, and only scrolls on request', async () => {
+  const { root, name, enter, openYaml, write, focus } = await overrideEditor()
+  name.type('Models/First')
+  await enter()
+  const first = overrideToggle(root, 'first')!
+  expect(first.props.id).toBeTruthy()
+  first.top = 800
+  name.type('123') // a numeric property is not enumerated last
+  await enter()
+  expect(first.props.id).toBeUndefined()
+  const target = overrideToggle(root, '123')!
+  target.top = 2000
+  name.type('next')
+  await nextTick()
+  expect(target.top).toBe(2000)
+  target.parent!.parent!.fire('onClick')
+  await nextTick()
+  expect(target.props['aria-expanded']).toBeFalse()
+  await shortcut(root)!.fire('onClick')
+  expect(target.props['aria-expanded']).toBeTrue()
+  expect(target.top).toBe(0)
+  expect(focus() === target).toBeTrue()
+  expect(first.top).toBe(800)
+  expect(name.value).toBe('next')
+  expect((await openYaml()).value).toContain('first: {}')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('a filtered addition stays hidden until requested; a new search retires all temporary rows', async () => {
+  const { filter, name, enter, root, show, openYaml } = await overrideEditor()
+  await filter('OLD')
+  for (const key of ['first', 'second']) {
+    name.type(key)
+    await enter()
+    expect(overrideToggle(root, key)).toBeUndefined()
+    expect(shortcut(root)!.content).toContain('临时')
+    await shortcut(root)!.fire('onClick')
+    expect(overrideToggle(root, key)!.props['aria-expanded']).toBeTrue()
+    expect(overrideToggle(root, 'old')).toBeDefined()
+    expect(overrideToggle(root, 'hidden')).toBeUndefined()
+  }
+  await show('general')
+  await show('models')
+  expect(overrideToggle(root, 'first')).toBeDefined()
+  expect(overrideToggle(root, 'second')).toBeDefined()
+  await filter('ol')
+  expect(overrideToggle(root, 'first')).toBeUndefined()
+  expect(overrideToggle(root, 'second')).toBeUndefined()
+  await filter('SeC')
+  expect(shortcut(root)!.content).toBe('定位规则')
+  expect(overrideToggle(root, 'second')!.parent!.content).not.toContain('筛选外')
+  const yaml = (await openYaml()).value
+  for (const key of ['hidden', 'first', 'second']) expect(yaml).toContain(key + ': {}')
+})
+
+test('a revealed rule stays visible while editing fields, generation defaults and thinking level', async () => {
+  const { filter, name, enter, root, openYaml } = await overrideEditor()
+  await filter('unmatched')
+  name.type('Models/Photo')
+  await enter()
+  await shortcut(root)!.fire('onClick')
+  const toggle = overrideToggle(root, 'photo')!
+  for (const [label, value] of [
+    ['作为生图模型 (is_image_model)', true], ['图片输出模式', 'image_only'], ['思考强度等级', 'HIGH'],
+  ]) {
+    root.find(n => n.props.label === label)!.fire('onUpdate:modelValue', value)
+    await nextTick()
+    expect(overrideToggle(root, 'photo') === toggle).toBeTrue()
+    expect(toggle.parent!.content).toContain('筛选外')
+    expect(shortcut(root)!.content).toBe('定位规则')
+  }
+  const yaml = (await openYaml()).value
+  for (const field of ['is_image_model: true', 'image_output_mode: "image_only"', 'level: "HIGH"', 'hidden: {}']) {
+    expect(yaml).toContain(field)
+  }
+})
+
+test('a refused addition does not create a shortcut, even if a reload supplies a namesake', async () => {
+  const original = overrides.replace('models:', 'models: &pool')
+  const { filter, name, enter, root, read, openYaml } = await overrideEditor(original)
+  await filter('old')
+  name.type('new')
+  await enter()
+  expect(shortcut(root)).toBeUndefined()
+  const latest = overrides + '    new: {label: "replacement"}\n'
+  read.mockResolvedValueOnce({ ...yamlSnapshot('c'), yaml_content: latest })
+  await refreshCurrentPage()
+  expect(shortcut(root)).toBeUndefined()
+  expect(overrideToggle(root, 'new')).toBeUndefined()
+  expect((await openYaml()).value).toBe(latest)
+})
+
+test('deleting the addition and reloading the same name does not revive its filter exception', async () => {
+  const { filter, name, enter, root, read, openYaml } = await overrideEditor()
+  await filter('missing')
+  name.type('new')
+  await enter()
+  await shortcut(root)!.fire('onClick')
+  const dialog = useConfirm()
+  root.find(n => n.props.title === '删除此模型覆盖')!.fire('onClick', new Event('click'))
+  dialog.handleConfirm()
+  await settingsTick()
+  expect(shortcut(root)).toBeUndefined()
+  expect(overrideToggle(root, 'new')).toBeUndefined()
+  const latest = overrides + '    new: {label: "replacement"}\n'
+  read.mockResolvedValueOnce({ ...yamlSnapshot('c'), yaml_content: latest })
+  await refreshCurrentPage()
+  expect(shortcut(root)).toBeUndefined()
+  expect(overrideToggle(root, 'new')).toBeUndefined()
+  expect((await openYaml()).value).toBe(latest)
+})
+
+test('locating a filtered addition does not rebind the other visible rows', async () => {
+  const { filter, name, enter, root } = await overrideEditor()
+  await filter('old')
+  const header = overrideToggle(root, 'old')!.parent!.parent!
+  const toggle = header.props.onClick
+  name.type('new')
+  await enter()
+  await shortcut(root)!.fire('onClick')
+  expect(header.props.onClick).toBe(toggle)
+  header.fire('onClick')
+  await nextTick()
+  expect(overrideToggle(root, 'old')!.props['aria-expanded']).toBeTrue()
+  expect(overrideToggle(root, 'new')!.props['aria-expanded']).toBeTrue()
 })
 
 test('typing the next override does not traverse the saved model map', async () => {
