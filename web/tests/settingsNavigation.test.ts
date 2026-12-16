@@ -18,7 +18,7 @@ plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
     (importer.endsWith('/ModelOverrideCard.vue') && !path.endsWith('/AddModelOverride.vue')) ||
-    /\/(ApiKeyManagerCard|VisualConfigEditor|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/.test(importer)
+    /\/(ApiKeyManagerCard|VisualConfigEditor|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard|ConfigInput|ConfigSelect|ConfigTagList)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
@@ -28,7 +28,7 @@ plugin({ name: 'settings-nav-fixture', setup(build) {
       return card ? h(card) : h('section', { 'data-card': name }, name === 'Button.vue' ? this.$slots.default?.() : this.$slots.actions?.())
     } } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ModelOverrideCard|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ModelOverrideCard|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard|ConfigInput|ConfigSelect|ConfigTagList)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -2629,6 +2629,49 @@ async function mountLogging() {
   const toasts = () => useToastStore().toasts.map(t => t.type)
   return { ...ui, inventory, save, clear, section, select, keep, directory, button, submit, remove, edit, toasts }
 }
+
+test('the numeric input keeps edit text and distinguishes unfinished input from a clear', async () => {
+  siblings.set('ConfigInput.vue', (await import('../src/components/config/ConfigInput.vue')).default)
+  const ui = await mountLogging()
+  const keep = ui.root.querySelector('#settings-snapshot-keep')!
+  for (const [value, badInput, invalid] of [['', true, true], ['', false, true], ['1e-999', false, true], ['009', false, false]] as const) {
+    keep.fire('onInput', { target: { value, validity: { badInput } } })
+    await nextTick()
+    expect(keep.value).toBe(value)
+    expect(ui.button('保存日志配置').props.disabled).toBe(invalid)
+    expect(!!ui.button('使用默认值 10')).toBe(!value && !badInput)
+  }
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ upstream_snapshot_keep: 9 }]])
+})
+
+test('model options distinguish an empty string from an explicit reset', async () => {
+  const { default: Select } = await import('../src/components/config/ConfigSelect.vue')
+  const changes: unknown[] = []
+  const { root } = await mount(Select, {
+    label: '模式', modelValue: '', options: [{ label: '空', value: '' }, { label: '默认', value: null }],
+    'onUpdate:modelValue': (value: unknown) => changes.push(value),
+  })
+  const select = root.find(n => n.tag === 'select')!
+  expect(select.props.value).toBe('')
+  for (const option of select.children.filter(n => n.tag === 'option')) select.fire('onChange', { target: option.props })
+  expect(changes).toEqual(['', null])
+})
+
+test('quick tags disable duplicates and emit a new list without mutating the draft', async () => {
+  const { default: Tags } = await import('../src/components/config/ConfigTagList.vue')
+  const changes: unknown[] = []
+  const { root } = await mount(Tags, {
+    label: '工具', description: '默认工具', modelValue: Object.freeze(['a']),
+    suggestions: ['a', 'b'].map(value => ({ label: value, value })),
+    'onUpdate:modelValue': (value: unknown) => changes.push(value),
+  })
+  const action = (label: string) => root.find(n => n.tag === 'button' && n.content === label)!
+  expect(action('a').props.disabled).toBeTrue()
+  action('b').fire('onClick')
+  action('').fire('onClick')
+  expect(changes).toEqual([['a', 'b'], []])
+})
 
 test('erasing the directory does not prepend the template value to the next keystroke', async () => {
   const ui = await mountLogging()

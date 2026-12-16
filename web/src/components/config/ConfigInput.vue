@@ -11,7 +11,6 @@ interface Props {
   description?: string
   placeholder?: string
   type?: 'text' | 'number'
-  preserveNumberText?: boolean
   disabled?: boolean
   schemaKey?: string
 }
@@ -26,29 +25,15 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
-  'update:modelValue': [val: string | number | null]
+  'update:modelValue': [val: string | null]
 }>()
 
 function handleInput(e: Event) {
   const target = e.target as HTMLInputElement
-  const raw = target.value
-  if (props.preserveNumberText && props.type === 'number') {
-    // Keep an unfinished native number (e.g. '1e') distinct from an intentional clear.
-    emit('update:modelValue', target.validity?.badInput ? '' : raw || null)
-    return
-  }
-  if (raw === '') {
-    emit('update:modelValue', null)
-    return
-  }
-  // number 型输入按类型转换：原先恒 emit 字符串，复用方若不做
-  // parseInt 兜底会把 "45" 直接写进 yaml（后端 pydantic 才拦下）。
-  if (props.type === 'number') {
-    const num = Number(raw)
-    emit('update:modelValue', Number.isFinite(num) ? num : raw)
-  } else {
-    emit('update:modelValue', raw)
-  }
+  // Keep the original digits for validation. An unfinished number (e.g. '1e')
+  // also has an empty native value, but only an intentional clear emits null.
+  const unfinished = props.type === 'number' && target.validity?.badInput
+  emit('update:modelValue', unfinished ? '' : target.value || null)
 }
 </script>
 

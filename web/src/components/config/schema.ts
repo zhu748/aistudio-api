@@ -19,22 +19,22 @@ export const TOOL_SUGGESTIONS = [
 ]
 
 export const IMAGE_MODE_OPTIONS = [
-  { value: 'image_only', label: '仅输出图片 (image_only)', description: '推荐：适合第三方画图客户端' },
-  { value: 'text_and_image', label: '文字与图片混排 (text_and_image)', description: '包含提示词分析与图片实体' },
-  { value: null, label: '遵循上游默认 (Null)', description: '遵循上游默认' },
+  { value: 'image_only', label: '仅输出图片 (image_only) — 推荐：适合第三方画图客户端' },
+  { value: 'text_and_image', label: '文字与图片混排 (text_and_image) — 包含提示词分析与图片实体' },
+  { value: null, label: '遵循上游默认 (Null)' },
 ]
 
 export const THINKING_LEVEL_OPTIONS = [
-  { value: 'MINIMAL', label: '最小思考 (MINIMAL)', description: '生图或短回复推荐' },
-  { value: 'LOW', label: '轻度思考 (LOW)', description: '兼顾速度与简单推理' },
-  { value: 'MEDIUM', label: '中度思考 (MEDIUM)', description: '平衡模式' },
-  { value: 'HIGH', label: '深度思考 (HIGH)', description: '复杂推理模型推荐' },
+  { value: 'MINIMAL', label: '最小思考 (MINIMAL) — 生图或短回复推荐' },
+  { value: 'LOW', label: '轻度思考 (LOW) — 兼顾速度与简单推理' },
+  { value: 'MEDIUM', label: '中度思考 (MEDIUM) — 平衡模式' },
+  { value: 'HIGH', label: '深度思考 (HIGH) — 复杂推理模型推荐' },
   // 后端 ThinkingLevel 为六档 IntEnum（LOW=1…VERY_HIGH=5、EXTRA_HIGH=6），
   // 面板原先只有四档：配置文件中的数字档位（如 level: 2）加载时无匹配项
   // 显示为第一项（视觉谎报），且无法表达高档位/恢复默认。
-  { value: 'VERY_HIGH', label: '超深度思考 (VERY_HIGH)', description: '长链推理（后端档位 5）' },
-  { value: 'EXTRA_HIGH', label: '极致思考 (EXTRA_HIGH)', description: '最高档推理（后端档位 6，hydrogen 系 Extra High）' },
-  { value: null, label: '遵循模型默认 (Null)', description: '遵循模型默认' },
+  { value: 'VERY_HIGH', label: '超深度思考 (VERY_HIGH) — 长链推理（后端档位 5）' },
+  { value: 'EXTRA_HIGH', label: '极致思考 (EXTRA_HIGH) — 最高档推理（后端档位 6，hydrogen 系 Extra High）' },
+  { value: null, label: '遵循模型默认 (Null)' },
 ]
 
 // YAML 数字档位是后端枚举值，不是选项顺序；这里只转换下拉框的显示值。
@@ -64,10 +64,10 @@ export function thinkingLevelForSelect(value: unknown): string | null {
 }
 
 export const MEDIA_RESOLUTION_OPTIONS = [
-  { value: 'HIGH', label: '高分辨率 (HIGH)', description: '原图细节，多模态推荐' },
-  { value: 'MEDIUM', label: '标准清晰度 (MEDIUM)', description: '标准分辨率' },
-  { value: 'LOW', label: '低画质缩略 (LOW)', description: '节省 Token' },
-  { value: null, label: '遵循默认 (Null)', description: '遵循上游默认' },
+  { value: 'HIGH', label: '高分辨率 (HIGH) — 原图细节，多模态推荐' },
+  { value: 'MEDIUM', label: '标准清晰度 (MEDIUM) — 标准分辨率' },
+  { value: 'LOW', label: '低画质缩略 (LOW) — 节省 Token' },
+  { value: null, label: '遵循默认 (Null)' },
 ]
 
 export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {

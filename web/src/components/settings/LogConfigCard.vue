@@ -98,10 +98,10 @@ watch([() => props.visible, () => writes.inventoryRevision, () => props.yamlWrit
   }, { immediate: true })
 
 const logLevels = [
-  { value: 'DEBUG', label: '调试 (DEBUG)', description: '输出详细底层跟踪日志' },
-  { value: 'INFO', label: '标准 (INFO)', description: '日常运行状态与请求记录' },
-  { value: 'WARNING', label: '警告 (WARNING)', description: '仅输出告警与异常' },
-  { value: 'ERROR', label: '错误 (ERROR)', description: '仅记录故障错误' },
+  { value: 'DEBUG', label: '调试 (DEBUG) — 输出详细底层跟踪日志' },
+  { value: 'INFO', label: '标准 (INFO) — 日常运行状态与请求记录' },
+  { value: 'WARNING', label: '警告 (WARNING) — 仅输出告警与异常' },
+  { value: 'ERROR', label: '错误 (ERROR) — 仅记录故障错误' },
 ]
 
 function disabled(action: LoggingAction) {
@@ -335,7 +335,6 @@ async function handleWrite(action: LoggingAction) {
             id="settings-snapshot-keep"
             :model-value="snapshotEdit?.text ?? form.upstream_snapshot_keep"
             type="number"
-            preserve-number-text
             label="成功快照保留条数"
             required
             min="0"
