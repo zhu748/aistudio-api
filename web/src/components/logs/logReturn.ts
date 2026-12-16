@@ -3,6 +3,8 @@ import type { ArchiveFocus } from './archiveFocus.ts'
 import { useRoute } from 'vue-router'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from '@/composables/historyEntry.ts'
 
+export type ArchiveReading = { mark: string; offset: number; pageSize: number }
+
 export interface ArchivePosition {
   page: number
   top: number
@@ -13,7 +15,7 @@ export interface ArchivePosition {
   draftLevel: string
   needsQuery?: boolean
   focus?: ArchiveFocus
-  reading?: { mark: string; offset: number; top: number; pageSize: number }
+  reading?: ArchiveReading & { top: number }
 }
 
 // Missing history must not turn a tab switch into a broader query. Retain

@@ -22,6 +22,7 @@ import LogRow from '@/components/logs/LogRow.vue'
 import { firstVisibleLog, alignLog, restoredTop } from '@/components/logs/logViewport.ts'
 import { validLogFields } from '@/components/logs/validLogPage.ts'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
+import { historyEntry } from '@/composables/historyEntry.ts'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 
@@ -58,7 +59,8 @@ const returned = logReturn?.take(route.fullPath, reuseLogView)
 const previousPosition = returned && 'live' in returned ? returned : undefined
 const archiveVisit = returned && 'page' in returned ? returned : undefined
 const previousLive = archiveVisit?.standby ?? previousPosition
-const panel = ref<InstanceType<typeof HistoricalLogsPanel>>()
+type Panel = InstanceType<typeof HistoricalLogsPanel>
+const panel = ref<Panel>()
 const previous = shallowRef<ArchivePosition | undefined>(returned === null
   ? unconfirmedArchive(linked.value.search ?? '')
   : archiveVisit ?? previousPosition?.archive)
@@ -328,7 +330,10 @@ function reconcileSnapshot(logs: LiveEntry[], ring: string | undefined, watermar
 function applyStats(data: StreamStats | null, ring: string | undefined) {
   if (!data) return
   if (statsRing !== ring) {
-    dropPreview()
+    // Back can mount the archive before the first stream. Discard stale
+    // text as usual; a fresh archive read must still prove the writer.
+    if (statsRing === undefined) expirePreview()
+    else dropHandoff()
     statsRing = ring
     statsSeq = -1
   }
@@ -389,38 +394,37 @@ function alignViewport(pane: HTMLElement, target: LogAnchor) {
 // A single handoff between sibling tabs, never part of LogReturn. Expire
 // from the last read, not the time spent looking at the archive.
 const session = getTokenGeneration()
-let preview: ReturnType<InstanceType<typeof HistoricalLogsPanel>['preview']>
+let handoff: {
+  entry: number
+  reading: ReturnType<Panel['tabReading']>
+  preview: ReturnType<Panel['preview']>
+} | undefined
 let expiry: ReturnType<typeof setTimeout> | undefined
-function dropPreview() {
-  preview = undefined
+function dropHandoff() {
+  handoff = undefined
   clearTimeout(expiry)
   expiry = undefined
 }
+// A bookmark needs neither the text nor the full array of row marks.
+function expirePreview() {
+  if (handoff?.reading) handoff.preview = undefined
+  else handoff = undefined
+}
 function previewTTL() {
-  const age = preview ? Date.now() - preview.readAt : -1
+  const age = handoff?.preview ? Date.now() - handoff.preview.readAt : -1
   return age >= 0 && session === getTokenGeneration() ? 30_000 - age : 0
 }
-function takePreview() {
-  const page = previewTTL() > 0 ? preview : undefined
-  dropPreview()
-  return page
+function takeHandoff() {
+  if (previewTTL() <= 0) expirePreview()
+  const saved = handoff
+  dropHandoff()
+  if (saved && session === getTokenGeneration() && saved.entry === historyEntry(route.fullPath)?.position) return saved
 }
-watch([() => route.fullPath, () => authStore.token, () => authStore.canAccess], dropPreview)
-onBeforeUnmount(dropPreview)
+watch([() => route.fullPath, () => authStore.token, () => authStore.canAccess], dropHandoff)
+onBeforeUnmount(dropHandoff)
 
 let viewport = archiveVisit?.viewport
 let pendingViewport: { target: LogAnchor; top: number } | undefined
-watch(historical, archive => {
-  finishRestore()
-  if (archive) viewport = captureViewport()
-  else {
-    previous.value = panel.value?.position()
-    preview = previous.value && panel.value?.preview?.()
-    const ttl = previewTTL()
-    if (ttl > 0) expiry = setTimeout(dropPreview, ttl)
-    else dropPreview()
-  }
-})
 // Show retained rows immediately, even when paused. After an archive history
 // return there are no retained rows: only the normal subscription can supply them.
 watch(historical, archive => {
@@ -470,7 +474,7 @@ function readLogPosition(request = ''): LogReturn | undefined {
 // focus target can also exchange controls in place. Let the connection watcher
 // compare the final server scope once, without reopening for a local edit.
 function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined {
-  dropPreview()
+  dropHandoff()
   if (next === undefined) {
     const source = readLogPosition()
     // The stream may continue, but the new entry owns neither position.
@@ -523,12 +527,30 @@ watch(linked, () => {
   else startRestore(target, pane)
 }, { flush: 'post' })
 
+// Read the final shared scope after linked controls settle. A simultaneous
+// filter edit and tab change must not transfer a position to another query.
+watch([historical, linkedSearchRevision, category, requestId, model, accountId], ([archive, ...scope], [before, ...old]) => {
+  const changed = scope.some((value, i) => value !== old[i])
+  if (changed) dropHandoff()
+  if (archive === before) return
+  finishRestore()
+  if (archive) viewport = captureViewport()
+  else {
+    previous.value = panel.value?.position()
+    const entry = !changed && previous.value && historyEntry(route.fullPath)
+    if (!entry || !panel.value || session !== getTokenGeneration()) return
+    handoff = { entry: entry.position, reading: panel.value.tabReading?.(), preview: panel.value.preview?.() }
+    const ttl = previewTTL()
+    if (ttl > 0) expiry = setTimeout(expirePreview, ttl)
+    else expirePreview()
+  }
+})
+
 // The live keyword seeds only the first archive visit. Changing a shared
 // filter invalidates the page, not the applied query or the unsent draft.
 // A new history entry brings its own bookmark and scope together.
 watch([previous, linkedSearchRevision, category, requestId, model, accountId], ([saved, revision], [prior, old]) => {
   if (historical.value || !saved || saved !== prior) return
-  dropPreview()
   const reset = { ...saved, page: 1, top: 0, height: 0 }
   if (revision !== old) reset.search = reset.draftSearch = searchInput.value
   previous.value = reset
@@ -847,7 +869,7 @@ function scheduleReconnect(seq: number, probeSession = false) {
 }
 
 function applyClear(data: StreamStats | null, position?: { ring: string; cut: number }) {
-  dropPreview()
+  dropHandoff()
   if (position) {
     const { ring, cut } = position
     // The server cut owns both rendered and queued rows, even for out-of-order receipts.
@@ -869,7 +891,7 @@ function applyClear(data: StreamStats | null, position?: { ring: string; cut: nu
 }
 
 async function handleClear() {
-  dropPreview()
+  dropHandoff()
   try {
     const res = await systemApi.clearLogs()
     if (disposed) return
@@ -1061,7 +1083,7 @@ usePageRefresh(() => {
       v-if="historical"
       ref="panel"
       :previous="previous"
-      :take-preview="takePreview"
+      :take-handoff="takeHandoff"
       :category="category"
       :request-id="requestId"
       :model="model"

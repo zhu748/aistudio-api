@@ -116,9 +116,9 @@ test('CLOSED reconnect probes the current session without delaying the next stre
   }
 })
 
-function panel(previous?: ArchivePosition, first?: ReturnType<typeof operationsApi.logs>, takePreview?: () => unknown) {
+function panel(previous?: ArchivePosition, first?: ReturnType<typeof operationsApi.logs>, takeHandoff?: () => unknown) {
   jest.useFakeTimers()
-  const props = reactive({ previous, takePreview, category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
+  const props = reactive({ previous, takeHandoff, category: 'model', requestId: '', model: '', accountId: '', initialSearch: '', linkedSearchRevision: 0 })
   const read = spyOn(operationsApi, 'logs').mockResolvedValue({ page: 1, total: 0, page_size: 100, items: [] })
   if (first) read.mockReturnValueOnce(first)
   let d!: ReturnType<typeof Archive.setup>
@@ -2620,7 +2620,7 @@ test.each(['same', 'changed', 'offline', 'short', 'rolled'])(
   'a returned tab reads once and consumes its offset on preview, not after the user scrolls: %s', async mode => {
     const reply = Promise.withResolvers<ReturnType<typeof archiveResult>>()
     const page = previewPage()
-    const { d, read } = panel(bookmark, reply.promise, () => ({ page, filters: applied }))
+    const { d, read } = panel(bookmark, reply.promise, () => ({ preview: { page, filters: applied } }))
     const pane = { scrollTop: 0, querySelector: () => null }
     d.pane.value = pane
     await nextTick()
@@ -2653,7 +2653,7 @@ test.each(['page', 'category', 'request_id', 'model', 'account_id', 'level', 'se
     const page = previewPage(), filters = { ...applied }
     if (field === 'page') page.page = 1
     else Object.assign(filters, { [field]: 'different' })
-    const { d } = panel(bookmark, new Promise(() => {}), () => ({ page, filters }))
+    const { d } = panel(bookmark, new Promise(() => {}), () => ({ preview: { page, filters } }))
     await nextTick()
     expect(d.ready.value).toBe(false)
   },
@@ -2665,6 +2665,7 @@ test.each(['once', 'expired', 'session', 'filter', 'clear', 'command', 'ring', '
     const take = spyOn(owner, 'take')
     const ui = liveRows(false, {}, owner)
     const { d } = ui
+    Object.assign(window.history.state, { current: '/logs' })
     ui.ready()
     d.historical.value = true
     await nextTick()
@@ -2695,9 +2696,9 @@ test.each(['once', 'expired', 'session', 'filter', 'clear', 'command', 'ring', '
     if (mode === 'once') {
       ui.ready()
       jest.advanceTimersByTime(19000)
-      expect(d.takePreview()?.page).toEqual(previewPage())
+      expect(d.takeHandoff()?.preview?.page).toEqual(previewPage())
     }
-    expect(d.takePreview()).toBeUndefined()
+    expect(d.takeHandoff()).toBeUndefined()
   },
 )
 
@@ -2710,37 +2711,44 @@ function markedArchive(start = 0) {
     positions: [3 + start, 2 + start, 1 + start].map(mark),
   }
 }
-async function readingVisit(before = markedArchive(), scroll = 345) {
+async function readingVisit(before = markedArchive(), scroll = 345, tab?: 'preview' | 'blank' | 'resize') {
   const browser = logWindow()
   Object.assign(browser.history.state, { current: '/logs' })
   const doc = { hidden: false }
   Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
   Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  let height = 300
   const pane = { scrollTop: scroll, getBoundingClientRect: () => ({ top: 20 }), querySelector: () => null, focus: mock() }
   const rows = Object.freeze({
     querySelector: () => null,
     children: Array.from({ length: 3 }, (_, i) => ({
       getBoundingClientRect() {
-        const top = 20 + i * 300 - pane.scrollTop
-        return { top, bottom: top + 300, height: 300 }
+        const top = 20 + i * height - pane.scrollTop
+        return { top, bottom: top + height, height }
       },
     })),
   })
-  const source = panel(archiveBookmark, Promise.resolve(before))
+  if (tab) before.items.forEach(row => Reflect.deleteProperty(row, 'sig_meta'))
+  const source = panel(tab ? bookmark : archiveBookmark, Promise.resolve(before))
   await flushRefreshFeedback()
   source.d.panel.value = { offsetHeight: 800 }
   source.d.pane.value = pane
   source.d.rows.value = rows
   expect(source.d.position().reading).toBeUndefined()
   expect(source.d.position('req-A').reading).toBeUndefined()
-  const saved = source.d.position('')
+  const saved = source.d.position(tab ? undefined : '')
+  const reading = tab && source.d.tabReading()
+  const preview = tab && tab !== 'blank' ? source.d.preview() : undefined
   expect(JSON.stringify(saved)).not.toMatch(/req-A|private note|positions/)
   source.read.mockRestore()
   stop?.()
   stop = undefined
   pane.scrollTop = 0
   const reply = Promise.withResolvers<ReturnType<typeof markedArchive>>()
-  const { d, read, props } = panel(saved, reply.promise)
+  // Clicking a source button changes the document scroll independently.
+  if (tab) browser.scrollY = 0
+  if (tab === 'resize') height = 400
+  const { d, read, props } = panel(saved, reply.promise, tab ? () => ({ reading, preview }) : undefined)
   d.panel.value = { offsetHeight: 300 }
   d.pane.value = pane
   d.rows.value = rows
@@ -2831,3 +2839,101 @@ test('a mark that exceeds the history budget cannot displace otherwise valid arc
     expect(entry.take(path)).toEqual(query)
     expect(JSON.stringify(window.history.state)).not.toContain(reading.mark)
   }))
+
+test.each(['blank', 'preview', 'resize'] as const)('align a returning archive tab before and after its only read: %s', async mode => {
+  const { d, read, browser, pane, saved, finish } = await readingVisit(markedArchive(), 345, mode)
+  await nextTick()
+  expect(d.ready.value).toBe(mode !== 'blank')
+  expect(d.loading.value).toBe(true)
+  expect(d.preview()).toBeUndefined()
+  expect(d.tabReading()).toBeUndefined()
+  expect(saved.reading).toBeUndefined()
+  expect(pane.scrollTop).toBe(mode === 'blank' ? 0 : mode === 'resize' ? 445 : 345)
+  const after = markedArchive(1)
+  after.items.forEach(row => Reflect.deleteProperty(row, 'sig_meta'))
+  await finish(after)
+  expect(pane.scrollTop).toBe(mode === 'resize' ? 845 : 645)
+  expect(browser.scrollY).toBe(0)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(d.tabReading()).toEqual({ mark: mark(2), index: 2, offset: -45, pageSize: 3 })
+  expect(d.preview().page).not.toHaveProperty('positions')
+  pane.scrollTop = 411
+  read.mockResolvedValueOnce(markedArchive())
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(pane.scrollTop).toBe(411)
+})
+
+test.each(['keydown', 'wheel', 'pointerdown', 'touchmove', 'click', 'input', 'focusin', 'blur',
+  'scroll', 'pane', 'session', 'hidden', 'branch', 'replace', 'scope', 'submit', 'retry',
+  'duplicate', 'reopened', 'partial', 'size', 'missing'])('consume only the preview position on %s', async mode => {
+  const { browser, doc, pane, d, props, read, reply, finish } = await readingVisit(markedArchive(), 345, 'preview')
+  await nextTick()
+  expect(pane.scrollTop).toBe(345)
+  const after = markedArchive(1)
+  if (mode === 'pane') pane.scrollTop = 202
+  else if (mode === 'scroll') browser.scrollY = 201
+  else if (mode === 'session') spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+  else if (mode === 'hidden') doc.hidden = true
+  else if (mode === 'branch') browser.history.state.position++
+  else if (mode === 'replace') Object.assign(browser.history.state, { current: '/logs?changed' })
+  else if (mode === 'duplicate') after.positions[0] = mark(2)
+  else if (mode === 'reopened') after.positions = markedArchive(6).positions
+  else if (mode === 'missing') Reflect.deleteProperty(after, 'positions')
+  else if (mode === 'partial') Object.assign(after, { partial: true })
+  else if (mode === 'size') Object.assign(after, { page_size: 4, total: 7 })
+  else if (mode === 'scope') { props.accountId = 'next'; await nextTick() }
+  else if (mode === 'submit') await d.submitDraft()
+  else if (mode === 'retry') {
+    reply.reject(new Error('offline'))
+    await flushRefreshFeedback()
+    expect(d.preview()).toBeUndefined()
+    read.mockResolvedValueOnce(after)
+    expect(await refreshCurrentPage()).toBe(true)
+  } else browser.dispatchEvent(new Event(mode))
+  await finish(after)
+  expect(pane.scrollTop).toBe(mode === 'scope' || mode === 'submit' ? 0 : mode === 'pane' ? 202 : 345)
+})
+
+test.each(['once', 'expired', 'oversize', 'entry', 'path', 'session', 'filter', 'combined', 'clear', 'ring', 'initial', 'leave'])(
+  'the archive mark is a separate one-use handoff: %s', async mode => {
+    const owner = slot()
+    const browser = logWindow()
+    Object.assign(browser.history.state, { current: '/logs' })
+    const ui = liveRows(false, {}, owner, browser)
+    const { d } = ui
+    if (mode !== 'initial') ui.ready()
+    d.historical.value = true
+    await nextTick()
+    const point = { mark: mark(2), index: 1, offset: -45, pageSize: 3 }
+    d.panel.value = {
+      position: () => bookmark, tabReading: () => point,
+      preview: () => mode === 'oversize' ? undefined : { page: previewPage(), filters: applied, readAt: Date.now() },
+    }
+    if (mode === 'combined') d.accountFilter.value = 'changed at departure'
+    d.historical.value = false
+    await nextTick()
+    d.panel.value = undefined
+    d.logContainer.value = {}
+    d.liveSection.value = { offsetHeight: 200 }
+    if (mode === 'expired') jest.advanceTimersByTime(30001)
+    if (mode === 'entry') browser.history.state.position++
+    if (mode === 'path') Object.assign(browser.history.state, { current: '/logs?changed' })
+    if (mode === 'session') spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+    if (mode === 'filter') {
+      d.accountFilter.value = 'new'; await nextTick()
+      d.accountFilter.value = ''; await nextTick()
+    }
+    if (mode === 'clear') ui.source().frame('clear', cleared(2))
+    if (mode === 'ring' || mode === 'initial') ui.ready('new')
+    if (mode === 'leave') {
+      ui.leave('')
+      expect(owner.displace.mock.results[0].value.archive).toEqual(bookmark)
+      expect(JSON.stringify(owner.displace.mock.results[0].value)).not.toContain(point.mark)
+    }
+    const copy = d.takeHandoff()
+    if (['once', 'expired', 'oversize', 'initial'].includes(mode)) expect(copy.reading).toEqual(point)
+    else expect(copy).toBeUndefined()
+    if (mode === 'expired' || mode === 'initial') expect(copy.preview).toBeUndefined()
+    expect(d.takeHandoff()).toBeUndefined()
+  },
+)

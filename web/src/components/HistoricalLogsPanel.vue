@@ -11,11 +11,16 @@ import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.
 import { alignLog, firstVisibleLog, restoredTop } from '@/components/logs/logViewport.ts'
 import { captureArchiveFocus, archiveFocusTarget } from '@/components/logs/archiveFocus.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
-import { unconfirmedArchive, type ArchivePosition } from '@/components/logs/logReturn.ts'
+import { unconfirmedArchive, type ArchivePosition, type ArchiveReading } from '@/components/logs/logReturn.ts'
+
+type TabReading = ArchiveReading & { index: number }
 
 const props = defineProps<{
   previous?: ArchivePosition
-  takePreview?: () => { page: LogPage; filters: Record<string, string> } | undefined
+  takeHandoff?: () => {
+    preview?: { page: LogPage; filters: Record<string, string> }
+    reading?: TabReading
+  } | undefined
   category: string
   requestId: string
   model: string
@@ -78,25 +83,40 @@ function positions(page: LogPage) {
   return marks
 }
 
-let pendingReading: { claim: () => boolean; entry: number; path: string } | undefined
+let previewReading: { page: LogPage; point: TabReading } | undefined
+let pendingReading: { claim: () => boolean; entry: number; path: string; reading: ArchiveReading } | undefined
+function reserveReading(reading: ArchiveReading, top?: number) {
+  const entry = window.history.state?.position
+  const path = window.history.state?.current
+  if (Number.isSafeInteger(entry) && typeof path === 'string') {
+    const claim = reserveReveal({ pane: pane.value, top: top === undefined ? window.scrollY : () => restoredTop(top) })
+    pendingReading = { entry, path, reading, claim }
+  }
+}
 function takeReading() {
   const pending = pendingReading
   pendingReading = undefined
   if (pending?.claim()) return pending
 }
 
-function readingPosition(pane: HTMLElement) {
-  // On a rapid Forward the router has already moved to another entry.
-  // Preserve only an unclaimed mark for this outgoing history item.
-  if (restoring.value) return takeReading() ? restoring.value.reading : undefined
-  if (!rows.value || !pane.scrollTop || loading.value || error.value) return
+function tabReading(): TabReading | undefined {
+  const box = pane.value
+  if (!rows.value || !box?.scrollTop || loading.value || error.value) return
   const page = displayed.value
   const marks = positions(page)
   if (!marks || rows.value.children.length !== page.items.length) return
-  const hit = firstVisibleLog(pane, rows.value.children)
+  const hit = firstVisibleLog(box, rows.value.children)
   const mark = hit && marks[hit.index]
   if (mark && marks.indexOf(mark) === marks.lastIndexOf(mark))
-    return { mark, offset: hit.offset, top: window.scrollY, pageSize: page.page_size }
+    return { mark, ...hit, pageSize: page.page_size }
+}
+
+function readingPosition() {
+  // On a rapid Forward the router has already moved to another entry.
+  // Preserve only an unclaimed mark for this outgoing history item.
+  if (restoring.value) return takeReading() ? restoring.value.reading : undefined
+  const hit = tabReading()
+  if (hit) return { mark: hit.mark, offset: hit.offset, top: window.scrollY, pageSize: hit.pageSize }
 }
 
 // The live sibling omits request; an ordinary history departure passes ''.
@@ -107,7 +127,7 @@ function position(request?: string): ArchivePosition | undefined {
   const { page, filters: { search: applied, level: severity } } = returnTarget()
   return {
     focus: returnFocus(request ?? ''),
-    reading: request === '' ? readingPosition(pane.value) : undefined,
+    reading: request === '' ? readingPosition() : undefined,
     page,
     top: restoring.value?.top ?? pane.value.scrollTop,
     height: restoring.value?.height ?? panel.value.offsetHeight,
@@ -136,7 +156,7 @@ function preview() {
   }
   return { page: { page, page_size, items, source, total }, filters: displayedFilters.value, readAt }
 }
-defineExpose({ position, preview })
+defineExpose({ position, preview, tabReading })
 
 // A reused row slot must never silently retarget a focused request link.
 watch(displayed, (page, previous) => {
@@ -155,22 +175,36 @@ watch([displayed, displayedFilters], ([page, filters], [previous, old]) => {
   // after a manual retry; an empty or corrected page also consumes the offset.
   const saved = restoring.value
   restoring.value = undefined
+  const preview = previewReading
+  previewReading = undefined
   if (!pane.value) return
+  if (preview?.page === page) {
+    // The preview contains these exact rows, but the viewport may have
+    // changed. Its index is never used against a fresh response.
+    const { point } = preview
+    const row = rows.value?.children[point.index]
+    if (row) {
+      alignLog(pane.value, row, point.offset)
+      // Start watching for user input *after* positioning the preview.
+      reserveReading(point)
+      return
+    }
+  }
   const pending = takeReading()
   const reading = pending && pending.entry === window.history.state?.position
-    && pending.path === window.history.state?.current && saved?.reading
-  if (saved?.page === page.page && page.items.length) {
-    if (saved.reading && pane.value.scrollTop) return
-    if (reading && page.page_size === reading.pageSize && rows.value?.children.length === page.items.length) {
-      const marks = positions(page)
-      const index = marks?.indexOf(reading.mark)
-      if (index !== undefined && index >= 0 && index === marks?.lastIndexOf(reading.mark)) {
-        alignLog(pane.value, rows.value.children[index]!, reading.offset)
-        return
-      }
+    && pending.path === window.history.state?.current && pending.reading
+  if (saved?.reading && saved.page === page.page && pane.value.scrollTop) return
+  if (reading && props.previous?.page === page.page && page.page_size === reading.pageSize
+    && rows.value?.children.length === page.items.length) {
+    const marks = positions(page)
+    const index = marks?.indexOf(reading.mark)
+    if (index !== undefined && index >= 0 && index === marks?.lastIndexOf(reading.mark)) {
+      alignLog(pane.value, rows.value.children[index]!, reading.offset)
+      return
     }
-    pane.value.scrollTop = saved.top
-  } else if (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level)
+  }
+  if (saved?.page === page.page && page.items.length) pane.value.scrollTop = saved.top
+  else if (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level)
     pane.value.scrollTop = 0
 }, { flush: 'post' })
 
@@ -239,22 +273,16 @@ usePageRefresh(() => {
 onMounted(async () => {
   if (needsQuery.value) return
   const saved = props.previous?.focus
-  const last = props.takePreview?.()
-  // Use the ordinary post-patch restoration now. A later response must not
-  // apply the same offset again after the reader has moved.
-  if (last && !saved && !draft.value && last.page.page === props.previous?.page
-    && Object.entries(initial).every(([key, value]) => last.filters[key] === value))
+  const { preview: last, reading: tab } = props.takeHandoff?.() ?? {}
+  const reading = props.previous?.reading
+  if (!saved && last && !draft.value && last.page.page === props.previous?.page
+    && Object.entries(initial).every(([key, value]) => last.filters[key] === value)) {
+    if (tab?.pageSize === last.page.page_size) previewReading = { page: last.page, point: tab }
     displayed.value = last.page
+  } else if (!saved && !last && reading) reserveReading(reading, reading.top)
+  else if (!saved && !last && tab) reserveReading(tab)
   pendingFocus = saved && reserveReveal({ top: saved.top })
   const entry = saved && window.history.state?.position
-  const reading = props.previous?.reading
-  if (reading && !saved && !last) {
-    const entry = window.history.state?.position
-    const path = window.history.state?.current
-    if (Number.isSafeInteger(entry) && typeof path === 'string') {
-      pendingReading = { entry, path, claim: reserveReveal({ pane: pane.value, top: () => restoredTop(reading.top) }) }
-    }
-  }
   const ok = await load(props.previous?.page)
   // A manual retry keeps the old pixel fallback, not an unclaimed mark.
   takeReading()
