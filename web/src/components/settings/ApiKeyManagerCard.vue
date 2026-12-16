@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onScopeDispose, watch } from 'vue'
+import { computed, ref, shallowRef, onMounted, onScopeDispose, watch } from 'vue'
 import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -32,7 +32,8 @@ const props = defineProps<{ visible: boolean; webPasswordSet?: boolean }>()
 const toast = useToastStore()
 const { confirm } = useConfirm()
 
-const apiKeys = ref<ApiKeyItem[]>([])
+// Each GET replaces the entire validated list. Edits have their own drafts.
+const apiKeys = shallowRef<ApiKeyItem[]>([])
 const loading = ref(true)
 const readError = ref(false)
 useSettingsCardReady(() => loading.value ? undefined : !readError.value)
@@ -60,6 +61,29 @@ const draft = useLatest()
 watch([createModalOpen, newKeyName, customKeyValue, editModalOpen, editingKey, editKeyNameInput],
   draft.invalidate, { flush: 'sync' })
 
+// Older servers may omit metadata. Invalid flags must not silently turn
+// a read-only or masked row into an editable or copyable one.
+function validKeyRow(item: ApiKeyItem) {
+  return typeof item?.key === 'string' && item.key.trim() !== '' && typeof item.name === 'string' &&
+    (item.id === undefined || typeof item.id === 'string') &&
+    (item.created_at == null || typeof item.created_at === 'string') &&
+    (item.source === undefined || item.source === 'config' || item.source === 'env') &&
+    (item.masked === undefined || typeof item.masked === 'boolean')
+}
+
+// A reveal lasts only while the row remains available on this visit.
+function replaceKeys(keys: ApiKeyItem[]) {
+  if (visibleKeys.value.size) {
+    const kept = new Set<string>()
+    for (const item of keys) {
+      const id = keyOf(item)
+      if (!isMasked(item) && visibleKeys.value.has(id)) kept.add(id)
+    }
+    visibleKeys.value = kept
+  }
+  apiKeys.value = keys
+}
+
 async function loadApiKeys() {
   if (!current()) return refreshSuperseded
   const signal = reads.begin()
@@ -69,12 +93,12 @@ async function loadApiKeys() {
   try {
     const keys = await systemApi.listApiKeys(signal)
     if (!current() || !reads.owns(signal)) return refreshSuperseded
-    if (!Array.isArray(keys)) throw new Error('客户端密钥列表格式无效')
-    apiKeys.value = keys
+    if (!Array.isArray(keys) || !keys.every(validKeyRow)) throw new Error('客户端密钥列表格式无效')
+    replaceKeys(keys)
     return true
   } catch (err: unknown) {
     if (!current() || !reads.owns(signal)) return refreshSuperseded
-    apiKeys.value = []
+    replaceKeys([])
     readError.value = true
     toast.error(errorMessage(err, '获取 API Key 列表失败'))
     return false
@@ -243,7 +267,7 @@ async function handleDeleteKey(item: ApiKeyItem) {
       role="status"
       class="text-sm text-slate-600"
     >
-      正在读取客户端密钥…
+      {{ apiKeys.length ? '正在更新，暂时显示上次读取的列表。' : '正在读取客户端密钥…' }}
     </p>
     <p
       v-else-if="readError"

@@ -570,6 +570,109 @@ test('an unread key list and an empty password-protected list do not imply publi
   } finally { keys.mockRestore() }
 })
 
+const listedKey = { id: 'id-1', name: 'listed fixture', key: 'masked stub', masked: true }
+test.each([
+  ['missing value', { name: 'incomplete' }],
+  ['invalid value', { ...listedKey, key: [] }],
+  ['blank value', { ...listedKey, key: ' ' }],
+  ['missing row', null],
+  ['invalid name', { ...listedKey, name: 2 }],
+  ['invalid id', { ...listedKey, id: {} }],
+  ['invalid timestamp', { ...listedKey, created_at: false }],
+  ['invalid source', { ...listedKey, source: 'unknown' }],
+  ['invalid mask', { ...listedKey, masked: 'true' }],
+] as const)('a key list with a late %s rejects the entire read and can recover', async (_, invalid) => {
+  const list = spyOn(systemApi, 'listApiKeys').mockResolvedValue([listedKey])
+  try {
+    const { tab, panel } = await mount()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    const card = panel('apikeys')
+    expect(card.content).toContain(listedKey.name)
+    list.mockResolvedValueOnce([{ ...listedKey, name: 'partial fixture' }, invalid] as never)
+    expect(await refreshCurrentPage()).toBe(false)
+    await settingsTick()
+    expect(card.content).toContain('读取失败')
+    expect(card.content).not.toContain('尚未配置')
+    expect(card.find(n => n.tag === 'table')).toBeUndefined()
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(card.content).toContain(listedKey.name)
+    expect(card.content).not.toContain('读取失败')
+  } finally { list.mockRestore() }
+})
+
+test('a returning key list labels old rows until the new response and keeps the same controls available', async () => {
+  const next = Promise.withResolvers<typeof listedKey[]>()
+  const list = spyOn(systemApi, 'listApiKeys').mockResolvedValueOnce([listedKey]).mockReturnValueOnce(next.promise)
+  try {
+    const { tab, panel } = await mount()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    const card = panel('apikeys')
+    const action = (title: string) => card.find(n => n.props.title === title)
+    tab('general').fire('onClick')
+    await nextTick()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    expect(card.content).toContain('上次读取')
+    expect(card.content).toContain(listedKey.name)
+    expect(action('删除 API Key')!.props.disabled).toBe(true)
+    expect(action('修改备注名')!.props.disabled).toBeFalsy()
+    next.resolve([{ ...listedKey, name: 'new label' }])
+    await settingsTick()
+    expect(card.content).not.toContain('上次读取')
+    expect(card.content).not.toContain(listedKey.name)
+    expect(card.content).toContain('new label')
+    expect(action('删除 API Key')!.props.disabled).toBe(false)
+    expect(list).toHaveBeenCalledTimes(2)
+  } finally { next.resolve([]); list.mockRestore() }
+})
+
+test('a failed read forgets reveals; retry accepts legacy rows, read-only sources and real empty results', async () => {
+  const shown = { ...listedKey, masked: false, key: 'not-a-real-key-value' }
+  const list = spyOn(systemApi, 'listApiKeys').mockResolvedValueOnce([shown]).mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce([shown, { name: 'legacy', key: 'stub', created_at: null },
+      { ...listedKey, id: 'id-2', source: 'env' }]).mockResolvedValueOnce([])
+  try {
+    const { tab, panel } = await mount()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    const card = panel('apikeys')
+    const action = (title: string) => card.find(n => n.props.title === title)
+    action('显示完整密钥')!.fire('onClick')
+    await nextTick()
+    expect(action('隐藏密钥')).toBeDefined()
+    expect(await refreshCurrentPage()).toBe(false)
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(card.content).toContain('legacy')
+    expect(card.content).toContain('只读')
+    expect(!!action('隐藏密钥')).toBe(false)
+    expect(action('显示完整密钥')).toBeDefined()
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(card.content).toContain('尚未配置客户端 API Key')
+  } finally { list.mockRestore() }
+})
+
+test.each(['masked', 'removed', 'empty'])('a %s row must be revealed again after it returns', async state => {
+  const shown = { ...listedKey, masked: false }
+  const other = { ...listedKey, id: 'other' }
+  const changed = state === 'masked' ? [listedKey] : state === 'removed' ? [other] : []
+  const list = spyOn(systemApi, 'listApiKeys').mockResolvedValueOnce([shown]).mockResolvedValueOnce([shown])
+    .mockResolvedValueOnce(changed).mockResolvedValueOnce([shown])
+  try {
+    const { tab, panel } = await mount()
+    tab('apikeys').fire('onClick')
+    await settingsTick()
+    const action = (title: string) => panel('apikeys').find(n => n.props.title === title)
+    action('显示完整密钥')!.fire('onClick')
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(action('隐藏密钥')).toBeDefined()
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(await refreshCurrentPage()).toBe(true)
+    expect(!!action('显示完整密钥')).toBe(true)
+  } finally { list.mockRestore() }
+})
+
 test.each(['category', 'route', 'refresh'])('%s aborts the obsolete key GET but not its replacement', async action => {
   const nav = settingsHistory()
   const old = Promise.withResolvers<Response>(), next = Promise.withResolvers<Response>()
