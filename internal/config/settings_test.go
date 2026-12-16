@@ -204,3 +204,11 @@ func TestSnapshotAndEditUseTheCurrentFileGeneration(t *testing.T) {
 		t.Fatalf("edit receipt = %+v, %v", saved, err)
 	}
 }
+
+func TestDumpAliasDoesNotOverrideOrdinaryBooleans(t *testing.T) {
+	const name = "AISTUDIO_TEST_BOOL"
+	t.Setenv(name, " Dump ")
+	if envBool(false, name) || !envBool(true, name) || !envDumpBool(false, name) {
+		t.Fatal("dump should enable logging, but leave ordinary defaults unchanged")
+	}
+}

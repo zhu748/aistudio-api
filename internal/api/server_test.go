@@ -465,3 +465,30 @@ func TestMemoryReportSeparatesOverrideFromReservations(t *testing.T) {
 		t.Fatalf("memory report: %d %v", code, got)
 	}
 }
+
+func TestLoggingOverrideReceipt(t *testing.T) {
+	defer logging.SetLevel(logging.Level())
+	srv, _ := newTestServer(t, "pw")
+	h := srv.Handler()
+	t.Setenv("DEBUG", "")
+	t.Setenv("AISTUDIO_DEBUG", " Dump ")
+	t.Setenv("AISTUDIO_DUMP_REQUESTS", "off")
+	t.Setenv("AISTUDIO_DUMP_FILE", "false")
+	t.Setenv("AISTUDIO_DUMP_TO_FILE", "on")
+	t.Setenv("AISTUDIO_UPSTREAM_SNAPSHOT_KEEP", "invalid")
+	check := func(method, path, body, level string, debug, requests bool) {
+		t.Helper()
+		code, got := settingsCall(t, h, method, path, body, "pw")
+		if code != 200 || got["log_level"] != level ||
+			got["debug_env_active"] != debug || got["dump_requests"] != requests ||
+			got["dump_to_file"] != false || got["upstream_snapshot_keep"] != float64(0) {
+			t.Fatalf("%s %s returned inconsistent logging settings (HTTP %d)", method, path, code)
+		}
+	}
+	check("PUT", "/config/logging", `{"level":" warn ","dump_requests":true,"upstream_snapshot_keep":0}`, "DEBUG", true, true)
+	check("GET", "/config", "", "DEBUG", true, true)
+	t.Setenv("DEBUG", "off")
+	check("GET", "/config", "", "WARNING", false, false)
+	t.Setenv("AISTUDIO_DUMP_REQUESTS", "unknown")
+	check("GET", "/config", "", "WARNING", false, true)
+}

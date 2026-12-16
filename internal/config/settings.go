@@ -41,7 +41,6 @@ type Settings struct {
 	ConfigFile              string
 	PersistStats            bool
 	PersistRotator          bool
-	DumpRequests            bool
 	DumpToFile              bool
 	DumpDir                 string
 	ReadLegacyClientDumps   bool
@@ -83,33 +82,34 @@ func env(names ...string) string {
 }
 
 func envBool(defaultValue bool, names ...string) bool {
-	v := strings.ToLower(strings.TrimSpace(env(names...)))
-	if v == "" {
+	return parseEnvBool(env(names...), defaultValue, false)
+}
+
+func envDumpBool(defaultValue bool, names ...string) bool {
+	return parseEnvBool(env(names...), defaultValue, true)
+}
+
+func parseEnvBool(raw string, defaultValue, allowDump bool) bool {
+	if raw == "" {
 		return defaultValue
 	}
-	switch v {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "0", "false", "no", "off", "n", "f":
 		return false
 	case "1", "true", "yes", "on", "y", "t":
 		return true
+	case "dump":
+		return allowDump || defaultValue
 	}
 	return defaultValue
 }
 
-func envDumpBool(defaultValue bool, names ...string) bool {
-	v := strings.ToLower(strings.TrimSpace(env(names...)))
-	if v == "dump" {
-		return true
-	}
-	return envBool(defaultValue, names...)
-}
-
 func envInt(def int, names ...string) int {
-	v := env(names...)
+	v := strings.TrimSpace(env(names...))
 	if v == "" {
 		return def
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
+	n, err := strconv.Atoi(v)
 	if err != nil {
 		return def
 	}
@@ -234,8 +234,7 @@ func Load() *Settings {
 		ConfigFile:              ConfigFileResolution(),
 		PersistStats:            envBool(true, "AISTUDIO_PERSIST_STATS"),
 		PersistRotator:          envBool(true, "AISTUDIO_PERSIST_ROTATOR"),
-		DumpRequests:            isTruthyEnv("DEBUG", "AISTUDIO_DEBUG", "AISTUDIO_DUMP_REQUESTS"),
-		DumpToFile:              isTruthyEnv("AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE"),
+		DumpToFile:              envDumpBool(false, "AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE"),
 		DumpDir:                 env("AISTUDIO_DUMP_DIR"),
 		ReadLegacyClientDumps:   envBool(false, "AISTUDIO_READ_LEGACY_CLIENT_DUMPS"),
 		AllowNoAuth:             envBool(false, "AISTUDIO_ALLOW_NO_AUTH"),
@@ -348,18 +347,6 @@ func DisconnectGrace(network map[string]any) (int, string) {
 		return 0, "invalid"
 	}
 	return n, source
-}
-
-func isTruthyEnv(names ...string) bool {
-	v := env(names...)
-	if v == "" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on", "dump", "y", "t":
-		return true
-	}
-	return false
 }
 
 func asIntOK(v any) (int, bool) {
@@ -764,17 +751,15 @@ func AllAPIKeys(s *Settings) map[string]struct{} {
 	return out
 }
 
-// LoggingSettings mirrors Python's logging config block.
+// LoggingSettings reports the effective values and the debug override that produced them.
 type LoggingSettings struct {
 	Level                string
+	DebugEnvActive       bool
 	DumpRequests         bool
 	DumpToFile           bool
 	DumpDir              string
 	UpstreamSnapshotKeep int
 }
-
-// DebugEnabled reports whether the environment forces debug logging.
-func DebugEnabled() bool { return isTruthyEnv("DEBUG", "AISTUDIO_DEBUG") }
 
 // Logging returns the logging settings block.
 func Logging() LoggingSettings {
@@ -794,24 +779,21 @@ func (s Snapshot) Logging() LoggingSettings {
 			def.DumpDir = strings.TrimSpace(v)
 		}
 		if n, ok := asIntOK(m["upstream_snapshot_keep"]); ok {
-			def.UpstreamSnapshotKeep = clampInt(n, 0, 1000)
+			def.UpstreamSnapshotKeep = n
 		}
 	}
-	if DebugEnabled() {
+	def.DebugEnvActive = envDumpBool(false, "DEBUG", "AISTUDIO_DEBUG")
+	if def.DebugEnvActive {
 		def.Level = "DEBUG"
 		def.DumpRequests = true
-	} else if raw := strings.TrimSpace(os.Getenv("AISTUDIO_DUMP_REQUESTS")); raw != "" {
+	} else {
 		def.DumpRequests = envDumpBool(def.DumpRequests, "AISTUDIO_DUMP_REQUESTS")
 	}
 	def.DumpToFile = envDumpBool(def.DumpToFile, "AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE")
 	if raw := strings.TrimSpace(os.Getenv("AISTUDIO_DUMP_DIR")); raw != "" {
 		def.DumpDir = raw
 	}
-	if raw := strings.TrimSpace(os.Getenv("AISTUDIO_UPSTREAM_SNAPSHOT_KEEP")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil {
-			def.UpstreamSnapshotKeep = clampInt(n, 0, 1000)
-		}
-	}
+	def.UpstreamSnapshotKeep = clampInt(envInt(def.UpstreamSnapshotKeep, "AISTUDIO_UPSTREAM_SNAPSHOT_KEEP"), 0, 1000)
 	return def
 }
 

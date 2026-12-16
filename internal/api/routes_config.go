@@ -80,7 +80,7 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		"yaml_revision":          revision,
 		"log_level":              loggingSettings.Level,
 		"dump_requests":          loggingSettings.DumpRequests,
-		"debug_env_active":       config.DebugEnabled(),
+		"debug_env_active":       loggingSettings.DebugEnvActive,
 		"dump_to_file":           loggingSettings.DumpToFile,
 		"dump_dir":               loggingSettings.DumpDir,
 		"upstream_snapshot_keep": loggingSettings.UpstreamSnapshotKeep,
@@ -457,7 +457,7 @@ func (s *Server) handleLoggingPut(w http.ResponseWriter, r *http.Request) {
 	}
 	s.writeJSON(w, 200, map[string]any{
 		"ok": true, "log_level": settings.Level, "dump_requests": settings.DumpRequests,
-		"debug_env_active": config.DebugEnabled(),
+		"debug_env_active": settings.DebugEnvActive,
 		"dump_to_file":     settings.DumpToFile, "dump_dir": settings.DumpDir,
 		"upstream_snapshot_keep": settings.UpstreamSnapshotKeep,
 	})
