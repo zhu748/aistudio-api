@@ -538,3 +538,26 @@ func TestResponsesBudgetKeepsOnlyAdmittedStreamOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestCompatibilityListErrorOrderAndCount(t *testing.T) {
+	parts := make([]any, 2048)
+	parts[0] = map[string]any{"text": "fixture"}
+	turn := map[string]any{"role": "user", "content": parts}
+	const want = "2050 validation errors: messages.0.content.str: Input should be a valid string; " +
+		"messages.0.content.list[dict[str,any]].1: Input should be a valid dictionary; " +
+		"messages.0.content.list[dict[str,any]].2: Input should be a valid dictionary"
+	for _, kind := range []GenerationShape{ChatCompletionShape, ClaudeMessageShape} {
+		body := map[string]any{
+			"model": "fixture", "messages": []any{turn, nil}, "tools": []any{false}, "stream": json.Number("1.0"),
+		}
+		err := NormalizeGenerationShape(body, kind)
+		if err == nil || err.Error() != want || body["stream"] != true {
+			t.Fatalf("shape %d: %v, stream %v", kind, err, body["stream"])
+		}
+	}
+	body := map[string]any{"model": "fixture", "input": "text", "include": []any{"a", false}, "store": "yes"}
+	if err := NormalizeGenerationShape(body, ResponseShape); err == nil ||
+		err.Error() != "1 validation error: include.1: Input should be a valid string" || body["store"] != "yes" {
+		t.Fatalf("responses: %v, store %v", err, body["store"])
+	}
+}

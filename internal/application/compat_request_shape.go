@@ -81,7 +81,7 @@ var shapeFloat = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[e
 
 type shapeCheck struct {
 	count     int
-	first     []string
+	first     [3]string
 	countOnly bool
 }
 
@@ -93,18 +93,24 @@ type shapePath struct {
 	field string
 }
 
-func (p shapePath) String() string {
-	if p.list != "" {
-		return fmt.Sprintf("%s.%d.%s", p.list, p.index, p.field)
-	}
-	return p.field
+func (c *shapeCheck) add(path shapePath, suffix, detail string) {
+	c.addAt(path, suffix, -1, detail)
 }
 
-func (c *shapeCheck) add(path shapePath, suffix, detail string) {
-	c.count++
-	if len(c.first) < 3 {
-		c.first = append(c.first, path.String()+suffix+": "+detail)
+// A negative index locates the field itself rather than a list element.
+func (c *shapeCheck) addAt(path shapePath, suffix string, index int, detail string) {
+	if c.count < len(c.first) {
+		name := path.field
+		if path.list != "" {
+			name = path.list + "." + strconv.Itoa(path.index) + "." + name
+		}
+		var dot, item string
+		if index >= 0 {
+			dot, item = ".", strconv.Itoa(index)
+		}
+		c.first[c.count] = name + suffix + dot + item + ": " + detail
 	}
+	c.count++
 }
 
 func (c *shapeCheck) err() error {
@@ -115,7 +121,7 @@ func (c *shapeCheck) err() error {
 	if c.count != 1 {
 		unit += "s"
 	}
-	return fmt.Errorf("%d %s: %s", c.count, unit, strings.Join(c.first, "; "))
+	return fmt.Errorf("%d %s: %s", c.count, unit, strings.Join(c.first[:min(c.count, len(c.first))], "; "))
 }
 
 // NormalizeGenerationShape validates the given HTTP request's own decoded map
@@ -193,78 +199,70 @@ func (c *shapeCheck) fields(row map[string]any, fields []shapeField, list string
 			if _, ok := v.(map[string]any); !ok {
 				c.add(path, "", "Input should be a valid dictionary")
 			}
-		case textOrObject:
+		case textOrObject, textOrStrings, textOrObjects, requiredTextOrObjects:
 			if _, ok := v.(string); ok {
 				continue
 			}
-			if _, ok := v.(map[string]any); !ok {
-				c.add(path, ".str", "Input should be a valid string")
-				c.add(path, ".dict[str,any]", "Input should be a valid dictionary")
-			}
-		case stringsField, objectsField, textOrStrings, textOrObjects, requiredTextOrObjects:
-			c.list(v, path, f.kind)
-		case chatMessages, claudeMessages:
-			items, ok := v.([]any)
-			if !ok {
-				c.add(path, "", "Input should be a valid list")
+			if f.kind == textOrObject {
+				if _, ok := v.(map[string]any); !ok {
+					c.add(path, ".str", "Input should be a valid string")
+					c.add(path, ".dict[str,any]", "Input should be a valid dictionary")
+				}
 				continue
 			}
-			turn := chatTurnFields
-			if f.kind == claudeMessages {
-				turn = claudeTurnFields
-			}
-			for i, item := range items {
-				msg, ok := item.(map[string]any)
-				if !ok {
-					c.add(path, "."+strconv.Itoa(i), "Input should be a valid dictionary or object to extract fields from")
-					continue
-				}
-				c.fields(msg, turn, f.name, i)
-			}
+			fallthrough
+		case stringsField, objectsField, chatMessages, claudeMessages:
+			c.list(v, path, f.kind)
 		}
 	}
 }
 
-// A successful list branch of a union erases its speculative string error.
-// Delay creating that error until the first bad list item, without copy work.
 func (c *shapeCheck) list(v any, path shapePath, kind fieldKind) {
-	union := kind == textOrObjects || kind == requiredTextOrObjects || kind == textOrStrings
-	if _, ok := v.(string); union && ok {
-		return
+	var suffix string
+	switch kind {
+	case textOrStrings:
+		suffix = ".list[str]"
+	case textOrObjects, requiredTextOrObjects:
+		suffix = ".list[dict[str,any]]"
 	}
-	wantStrings := kind == stringsField || kind == textOrStrings
-	listSuffix := ""
-	if union {
-		if wantStrings {
-			listSuffix = ".list[str]"
-		} else {
-			listSuffix = ".list[dict[str,any]]"
-		}
-	}
-	begin := func() {
-		if union {
+	// A union reports its string error only if the list branch also fails.
+	start := c.count
+	add := func(i int, detail string) {
+		if suffix != "" && c.count == start {
 			c.add(path, ".str", "Input should be a valid string")
-			union = false
 		}
+		c.addAt(path, suffix, i, detail)
 	}
 	items, ok := v.([]any)
 	if !ok {
-		begin()
-		c.add(path, listSuffix, "Input should be a valid list")
+		add(-1, "Input should be a valid list")
 		return
 	}
-	for i, item := range items {
-		var ok bool
-		msg := "Input should be a valid dictionary"
-		if wantStrings {
-			_, ok = item.(string)
-			msg = "Input should be a valid string"
-		} else {
-			_, ok = item.(map[string]any)
+	switch kind {
+	case stringsField, textOrStrings:
+		for i, item := range items {
+			if _, ok := item.(string); !ok {
+				add(i, "Input should be a valid string")
+			}
 		}
-		if !ok {
-			begin()
-			c.add(path, listSuffix+"."+strconv.Itoa(i), msg)
+	case chatMessages, claudeMessages:
+		turn := chatTurnFields
+		if kind == claudeMessages {
+			turn = claudeTurnFields
+		}
+		for i, item := range items {
+			msg, ok := item.(map[string]any)
+			if !ok {
+				add(i, "Input should be a valid dictionary or object to extract fields from")
+				continue
+			}
+			c.fields(msg, turn, path.field, i)
+		}
+	default:
+		for i, item := range items {
+			if _, ok := item.(map[string]any); !ok {
+				add(i, "Input should be a valid dictionary")
+			}
 		}
 	}
 }
