@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, reactive, shallowRef, computed, type Ref } from 'vue'
+import { ref, reactive, shallowReactive, shallowRef, computed, type Ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
@@ -210,6 +210,14 @@ export const useSystemStore = defineStore('system', () => {
       return commit(() => {
         if (scope === 'full') {
           rotationDetailsFailed.value = false
+          // 报告整份替换；账号增删和字段替换仍可见。模型表只读，
+          // 不为行缓存的每次比较逐项订阅新旧两份配额明细。
+          if (full?.accounts && typeof full.accounts === 'object') {
+            for (const id of Object.keys(full.accounts)) {
+              const row = full.accounts[id]
+              if (row && typeof row === 'object') full.accounts[id] = shallowReactive(row)
+            }
+          }
           rotation.value = full
           // 新摘要只接管健康展示，不取消仍有效的详情读取。
           if (!latestHealth()) return 'details'

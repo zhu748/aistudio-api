@@ -38,11 +38,12 @@ export interface AccountRotationStats {
   session_expired?: boolean
   auth_errors?: number
   cooldown_remaining?: number
-  model_cooldowns?: Record<string, number>
-  today_models?: Record<string, ModelDailyDetail>
-  model_requests?: Record<string, number>
-  model_rate_limited?: Record<string, number>
-  model_drip_mode?: Record<string, boolean>
+  // 整表替换，账号行只跟踪到字段级；不要在表内写入。
+  model_cooldowns?: Readonly<Record<string, number>>
+  today_models?: Readonly<Record<string, Readonly<ModelDailyDetail>>>
+  model_requests?: Readonly<Record<string, number>>
+  model_rate_limited?: Readonly<Record<string, number>>
+  model_drip_mode?: Readonly<Record<string, boolean>>
 }
 
 export interface UpstreamKeepaliveStatus {

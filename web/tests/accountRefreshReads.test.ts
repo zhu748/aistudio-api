@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, defineComponent, h, nextTick, reactive } from 'vue'
+import { createRenderer, defineComponent, h, isReactive, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
@@ -462,6 +462,67 @@ function poolFixture() {
   }
   return { calls, directory, pool, hold, fail, preset, data, requests }
 }
+
+const quotaTables = {
+  model_requests: { m: 1 }, model_cooldowns: { m: 8 }, model_rate_limited: { m: 2 },
+  model_drip_mode: { m: true }, today_models: { m: { success: 1, configured_quota: 10 } },
+}
+
+test('quota comparisons skip deep proxies but still track field replacement, removal and instance eviction', async () => {
+  const { data, pool } = poolFixture()
+  const store = useAccountsStore(createPinia())
+  const stats = quotaTables
+  data[pool[2]] = { ...rotation, accounts: { B: stats } }
+  expect(await store.fetchAll()).toBe(true)
+  const report = store.rotationAccounts.B
+  expect(isReactive(report)).toBe(true)
+  for (const key of Object.keys(stats) as (keyof typeof stats)[]) expect(isReactive(report[key])).toBe(false)
+  expect(isReactive(report.today_models!.m)).toBe(false)
+  const original = store.accountRows[0]
+  report.model_requests = { other: 7 }
+  expect(store.accountRows[0]).not.toBe(original)
+  expect(store.accountRows[0].model_requests).toEqual({ other: 7 })
+  delete report.model_requests
+  expect(store.accountRows[0].model_requests).toBeUndefined()
+  delete store.rotationAccounts.B
+  expect(store.accountRows[0].today_models).toBeUndefined()
+})
+
+test('equal full reports reuse rows; a late single quota change follows its account through reordering', async () => {
+  const { data, pool, hold } = poolFixture()
+  const store = useAccountsStore(createPinia())
+  const a = { ...account('A'), group: 'one' }, b = { ...account('B'), group: 'one' }
+  const stats = quotaTables
+  data[pool[0]] = [a, b]
+  data[pool[2]] = { ...rotation, accounts: { A: stats, B: stats } }
+  expect(await store.fetchAll()).toBe(true)
+  const original = store.accountRows
+  expect(await store.fetchAll()).toBe(true)
+  expect(store.accountRows).toBe(original)
+  const changed = { ...stats, today_models: { m: { ...stats.today_models.m, configured_quota: 20 } } }
+  data[pool[0]] = [b, a]
+  data[pool[2]] = { ...rotation, accounts: { A: changed, B: stats } }
+  const report = hold(pool[2])
+  const pending = store.fetchAll()
+  await nextTick()
+  expect(store.accountRows).toBe(original)
+  report.release()
+  expect(await pending).toBe(true)
+  expect(store.accountRows[0]).toBe(original[1])
+  expect(store.accountRows[1]).not.toBe(original[0])
+  expect(store.accountRows[1].today_models!.m.configured_quota).toBe(20)
+  expect(original[0].today_models!.m.configured_quota).toBe(10)
+
+  data[pool[0]] = [b, { ...a, group: 'two' }]
+  for (const fields of [{ ...changed, model_cooldowns: {}, today_models: {} }, {}]) {
+    data[pool[2]] = { ...rotation, accounts: { A: fields, B: stats } }
+    expect(await store.fetchAll()).toBe(true)
+    expect(store.accountRows[0]).toBe(original[1])
+    expect(store.accountRows[1].group).toBe('two')
+    expect(store.accountRows[1].today_models).toEqual(fields.today_models)
+    expect(store.accountRows[1].model_cooldowns).toEqual(fields.model_cooldowns)
+  }
+})
 
 test.each(['', 'missing'])('directory distinguishes unread data from an empty result (keyword "%s")', async keyword => {
   const { default: Directory } = await import('account-refresh:components/accounts/AccountTable?render')
