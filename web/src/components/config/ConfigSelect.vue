@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nextTick } from 'vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 
 const props = defineProps<{
@@ -13,14 +14,17 @@ const emit = defineEmits<{
   'update:modelValue': [val: string | number | null]
 }>()
 
-function handleChange(e: Event) {
-  const raw = (e.target as HTMLSelectElement).value
-  if (raw === '__null__') {
-    emit('update:modelValue', null)
-    return
-  }
-  const match = props.options.find((opt) => String(opt.value) === raw)
-  emit('update:modelValue', match ? match.value : raw)
+async function handleChange(e: Event) {
+  const select = e.target as HTMLSelectElement
+  const raw = select.value
+  const match = props.options.find(opt => String(opt.value) === raw)
+  emit('update:modelValue', raw === '__null__' ? null : match ? match.value : raw)
+
+  // A refused YAML edit leaves the prop unchanged, so Vue won't patch
+  // the native selection. Reconcile with the actual draft after updates.
+  await nextTick()
+  const accepted = String(props.modelValue ?? '__null__')
+  if (select.value !== accepted) select.value = accepted
 }
 </script>
 

@@ -1599,6 +1599,21 @@ test('a revealed rule stays visible while editing fields, generation defaults an
   }
 })
 
+test('a rejected alias edit restores the select to the actual YAML level', async () => {
+  siblings.set('ConfigSelect.vue', (await import('../src/components/config/ConfigSelect.vue')).default)
+  const source = 'shared: &gen {thinking_config: {level: LOW}}\nmodel_defaults: {models: {demo: {generation_config_defaults: *gen}}}\n'
+  const { root, openYaml, write } = await overrideEditor(source)
+  overrideToggle(root, 'demo')!.parent!.parent!.fire('onClick')
+  await nextTick()
+  const select = root.find(n => n.tag === 'select' && n.props.value === 'LOW')!
+  select.value = 'HIGH'
+  select.fire('onChange', { target: select })
+  await nextTick()
+  expect(select.value).toBe('LOW')
+  expect((await openYaml()).value).toBe(source)
+  expect(write).not.toHaveBeenCalled()
+})
+
 test('a refused addition does not create a shortcut, even if a reload supplies a namesake', async () => {
   const original = overrides.replace('models:', 'models: &pool')
   const { filter, name, enter, root, read, openYaml } = await overrideEditor(original)
@@ -2654,7 +2669,12 @@ test('model options distinguish an empty string from an explicit reset', async (
   })
   const select = root.find(n => n.tag === 'select')!
   expect(select.props.value).toBe('')
-  for (const option of select.children.filter(n => n.tag === 'option')) select.fire('onChange', { target: option.props })
+  for (const option of select.children.filter(n => n.tag === 'option')) {
+    select.value = String(option.props.value)
+    select.fire('onChange', { target: select })
+    await nextTick()
+    expect(select.value).toBe('')
+  }
   expect(changes).toEqual(['', null])
 })
 
