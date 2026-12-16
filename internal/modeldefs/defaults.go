@@ -472,16 +472,9 @@ func thinkingLevelFromValue(v any) (int, bool) {
 }
 
 func coerceThinkingConfig(mm map[string]any) []any {
-	level := 0
-	levelOff := false
+	level, hasLevel := thinkingLevelFromValue(mm["level"])
 	budget := -1
 	mode := 1
-	if lv, ok := thinkingLevelFromValue(mm["level"]); ok {
-		level = lv
-		if lv == 0 {
-			levelOff = true
-		}
-	}
 	if b, ok := asInt(mm["budget"]); ok {
 		budget = b
 	} else if b, ok := asInt(mm["thinking_budget"]); ok {
@@ -489,7 +482,7 @@ func coerceThinkingConfig(mm map[string]any) []any {
 	}
 	if m, ok := asInt(mm["mode"]); ok {
 		mode = m
-	} else if levelOff {
+	} else if hasLevel && level == 0 {
 		mode = 0
 	}
 	wire := []any{mode}
@@ -634,60 +627,37 @@ func LockedGenerationConfigOverrides(d Defaults) map[string]any {
 
 var thinkingLevelOrder = []int{4, 1, 2, 3, 5, 6}
 
+// An empty list rules out discrete levels. A missing or non-list field
+// leaves the caller's level unchanged.
 func thinkingLevelsFromInfo(info ModelInfo) ([]int, bool) {
-	raw, exists := info["thinkingLevels"]
-	if !exists || raw == nil {
-		return nil, false
-	}
-	switch list := raw.(type) {
+	switch list := info["thinkingLevels"].(type) {
 	case []int:
 		return append([]int(nil), list...), true
 	case []any:
-		out := make([]int, 0, len(list))
-		for _, x := range list {
-			if n, ok := asInt(x); ok {
-				out = append(out, n)
-			}
-		}
-		return out, true
+		return intSlice(list), true
+	default:
+		return nil, false
 	}
-	return nil, false
 }
 
 // SnapThinkingLevelToSupported snaps a level to the catalog's supported levels.
 func SnapThinkingLevelToSupported(model string, level int) (int, bool) {
-	info := CachedInfo(model)
-	if info == nil {
-		return level, true
-	}
-	levels, ok := thinkingLevelsFromInfo(info)
-	if !ok {
-		return level, true
-	}
-	supported := map[int]bool{}
-	for _, n := range levels {
-		supported[n] = true
-	}
-	if len(supported) == 0 {
-		return 0, false
-	}
-	if supported[level] {
+	levels, ok := thinkingLevelsFromInfo(CachedInfo(model))
+	if !ok || slices.Contains(levels, level) {
 		return level, true
 	}
 	pos := slices.Index(thinkingLevelOrder, level)
 	best, bestPos := 0, -1
 	for i, lv := range thinkingLevelOrder {
-		if !supported[lv] {
+		if !slices.Contains(levels, lv) {
 			continue
 		}
-		if bestPos < 0 || abs(i-pos) < abs(bestPos-pos) || (abs(i-pos) == abs(bestPos-pos) && i > bestPos) {
+		// Later entries are higher, so replace an equally close match.
+		if bestPos < 0 || abs(i-pos) <= abs(bestPos-pos) {
 			best, bestPos = lv, i
 		}
 	}
-	if bestPos >= 0 {
-		return best, true
-	}
-	return 0, false
+	return best, bestPos >= 0
 }
 
 func abs(x int) int {
@@ -707,7 +677,7 @@ func SnapThinkingWireToModel(model string, wire []any) []any {
 		levelRaw = wire[3]
 	}
 	if lv, ok := asInt(levelRaw); ok {
-		if _, known := map[int]bool{1: true, 2: true, 3: true, 4: true, 5: true, 6: true}[lv]; !known {
+		if !slices.Contains(thinkingLevelOrder, lv) {
 			return wire
 		}
 		snapped, ok := SnapThinkingLevelToSupported(model, lv)
@@ -718,72 +688,42 @@ func SnapThinkingWireToModel(model string, wire []any) []any {
 		out[3] = snapped
 		return out
 	}
-	// Preserve explicit thinking-budget wire ([1, budget]) or explicit off ([0])
-	// on budget-capable thinking models that do not advertise discrete levels.
-	hasExplicitBudget := len(wire) >= 2 && wire[1] != nil
-	explicitOff := false
-	if m, ok := asInt(wire[0]); ok && m == 0 {
-		explicitOff = true
-	}
 	info := CachedInfo(model)
-	if info != nil {
-		if levels, ok := thinkingLevelsFromInfo(info); ok && len(levels) == 0 {
-			if hasExplicitBudget || explicitOff {
-				if isThinking, _ := info["is_thinking_model"].(bool); isThinking {
-					return wire
-				}
-			}
-			return nil
-		}
+	if levels, ok := thinkingLevelsFromInfo(info); !ok || len(levels) != 0 {
+		return wire
 	}
-	return wire
+	// Budget-only thinking models accept an explicit budget or off mode.
+	thinking, _ := info["is_thinking_model"].(bool)
+	mode, hasMode := asInt(wire[0])
+	hasBudget := len(wire) >= 2 && wire[1] != nil
+	if thinking && (hasBudget || (hasMode && mode == 0)) {
+		return wire
+	}
+	return nil
 }
 
 // BrowserDefaultThinkingWire returns the browser-shaped default thinking wire.
 func BrowserDefaultThinkingWire(model string) []any {
-	level := 2
-	if info := CachedInfo(model); info != nil {
-		if n, ok := asInt(info["defaultThinkingLevel"]); ok && n > 0 {
-			level = n
-		}
+	level, _ := asInt(CachedInfo(model)["defaultThinkingLevel"])
+	if level <= 0 {
+		level = 2
 	}
 	return []any{1, nil, nil, level}
 }
 
 // ModelUnknownFlag13 reads catalog slot 83.
 func ModelUnknownFlag13(model string) (int, bool) {
-	info := CachedInfo(model)
-	if info == nil {
-		return 0, false
-	}
-	if n, ok := asInt(info["unknownFlag13"]); ok {
-		return n, true
-	}
-	return 0, false
+	return asInt(CachedInfo(model)["unknownFlag13"])
 }
 
 // ModelUnknownFlag45 reads catalog slot 85.
 func ModelUnknownFlag45(model string) (int, bool) {
-	info := CachedInfo(model)
-	if info == nil {
-		return 0, false
-	}
-	if n, ok := asInt(info["unknownFlag45"]); ok {
-		return n, true
-	}
-	return 0, false
+	return asInt(CachedInfo(model)["unknownFlag45"])
 }
 
 // ModelOutputTokenLimit reads the catalog output token limit.
 func ModelOutputTokenLimit(model string) (int, bool) {
-	info := CachedInfo(model)
-	if info == nil {
-		return 0, false
-	}
-	if n, ok := asInt(info["outputTokenLimit"]); ok {
-		return n, true
-	}
-	return 0, false
+	return asInt(CachedInfo(model)["outputTokenLimit"])
 }
 
 const browserDefaultMaxTokens = 65536

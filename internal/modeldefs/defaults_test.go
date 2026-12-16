@@ -208,3 +208,34 @@ func TestUnversionedSnapshotsDoNotShareResolvedProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogThinkingFallbacks(t *testing.T) {
+	SetInfoProvider(stubProvider{
+		"unspecified": {"thinkingLevels": nil},
+		"none":        {"thinkingLevels": []any{}},
+		"budget":      {"thinkingLevels": []int(nil), "is_thinking_model": true},
+		"mixed":       {"thinkingLevels": []any{3.0, nil, "2", 2.5, 1}},
+	})
+	defer SetInfoProvider(nil)
+
+	medium := []any{1, nil, nil, 2}
+	for _, tc := range []struct {
+		model    string
+		in, want []any
+	}{
+		{"unspecified", medium, medium},
+		{"none", medium, nil},
+		{"none", []any{1, nil, nil, 7}, []any{1, nil, nil, 7}},
+		{"budget", []any{nil}, nil},
+		{"budget", []any{0}, []any{0}},
+		{"budget", []any{1, 0}, []any{1, 0}},
+		{"mixed", medium, []any{1, nil, nil, 3}}, // Equal distance: prefer higher.
+	} {
+		if got := SnapThinkingWireToModel(tc.model, tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s %v: got %v, want %v", tc.model, tc.in, got, tc.want)
+		}
+	}
+	if medium[3] != 2 {
+		t.Fatal("modified caller's level")
+	}
+}
