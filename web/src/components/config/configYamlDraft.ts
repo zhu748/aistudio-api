@@ -45,10 +45,12 @@ export function sameConfig(a: unknown, b: unknown): boolean {
     && keys.every(k => owns(b, k) && sameConfig(a[k], b[k]))
 }
 
+const sourceSchema = { schema: 'failsafe', uniqueKeys: false, resolveKnownTags: false }
+
 function syntax(source: string) {
   // PyYAML reads the file on the server. Keep already-written scalars as syntax,
   // not JS numbers/booleans: e.g. 0012 and "off" must retain their meanings.
-  const doc = YAML.parseDocument(source, { schema: 'failsafe', uniqueKeys: false, resolveKnownTags: false })
+  const doc = YAML.parseDocument(source, sourceSchema)
   if (doc.errors.length) throw doc.errors[0]
   return doc
 }
@@ -131,11 +133,32 @@ function patch(
   return replacement
 }
 
-export function applyVisualEdit(source: string, previous: ParsedConfigYaml, next: ParsedConfigYaml): string {
-  if (sameConfig(previous, next)) return source
+// Keep parseDocument's single-document checks and annotated errors on failure.
+function checkedDocuments(source: string) {
   const doc = syntax(source)
   const typed = YAML.parseDocument(source)
   if (typed.errors.length) throw typed.errors[0]
+  return { doc, typed }
+}
+
+function editDocuments(source: string) {
+  // Only tokenization is schema-independent. Feed each token to two
+  // composers: we patch the source tree and check keys against the typed one.
+  const raw = new YAML.Composer(sourceSchema)
+  const resolved = new YAML.Composer()
+  for (const token of new YAML.Parser().parse(source)) {
+    // A document emitted before end() means another document has started.
+    if (!raw.next(token).next().done || !resolved.next(token).next().done) return checkedDocuments(source)
+  }
+  const [doc] = raw.end(true, source.length)
+  const [typed] = resolved.end(true, source.length)
+  if (doc.errors.length || typed.errors.length) return checkedDocuments(source)
+  return { doc, typed }
+}
+
+export function applyVisualEdit(source: string, previous: ParsedConfigYaml, next: ParsedConfigYaml): string {
+  if (sameConfig(previous, next)) return source
+  const { doc, typed } = editDocuments(source)
   doc.contents = patch(doc.contents, typed.contents, previous, next)
   return doc.toString({ lineWidth: 0 })
 }

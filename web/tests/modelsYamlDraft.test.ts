@@ -244,4 +244,71 @@ describe('visual edits change only the addressed YAML nodes', () => {
     expect(draft.prepareSave()).toBeUndefined()
     scope.stop()
   })
+
+  test('one pass over the current source per edit, including mixed endings and comments', () => {
+    const original = '# comment\r\n---\n' + source + 'note: |\r\n  one\n  two\n...\r\n'
+    const { draft, scope } = setup(original)
+    const parse = YAML.Parser.prototype.parse
+    const scanned: string[] = []
+    // Count only complete document scans, not new scalars or key checks.
+    YAML.Parser.prototype.parse = function* (text, incomplete) {
+      if (text.includes('# operator note')) scanned.push(text)
+      yield* parse.call(this, text, incomplete)
+    }
+    try {
+      const base = draft.config.value
+      const edit = (name: string) => draft.updateForm({
+        ...base, model_defaults: { ...base.model_defaults, profiles: [{ name }] },
+      })
+      edit('one')
+      const first = draft.rawYaml.value
+      edit('two')
+      const second = draft.prepareSave()!
+      expect(second.text).toContain('name: "two"')
+      expect(second.text).toContain('0012')
+      expect(second.text).toContain('# comment')
+      expect(second.baseRevision).toBe(snapshot(original).yaml_revision!)
+      draft.updateForm(base)
+      expect(draft.rawYaml.value).toBe(original)
+      expect(draft.prepareSave()).toBeUndefined()
+      expect(scanned).toEqual([original, first])
+    } finally {
+      YAML.Parser.prototype.parse = parse
+      scope.stop()
+    }
+  })
+
+  test('both schemas can consume frozen tokens for aliases, flow and block values', () => {
+    const text = '%YAML 1.2\n---\n' + source +
+      'extra: &opts { number: 0012, enabled: true }\notherOptions: *opts\nsummary: >-\n  sample\n...\n'
+    const previous = parseConfig(text)
+    const parse = YAML.Parser.prototype.parse
+    function freeze(value: unknown) {
+      if (value && typeof value === 'object') {
+        for (const child of Object.values(value)) freeze(child)
+        Object.freeze(value)
+      }
+    }
+    YAML.Parser.prototype.parse = function* (src, incomplete) {
+      for (const token of parse.call(this, src, incomplete)) {
+        if (src === text) freeze(token)
+        yield token
+      }
+    }
+    try {
+      const changed = applyVisualEdit(text, previous, { ...previous, extraFlag: true })
+      const parsed = parseConfig(changed)
+      expect(parsed).toEqual({ ...previous, extraFlag: true })
+      expect(parsed.extra).toBe(parsed.otherOptions)
+      expect(changed).toContain('number: 0012')
+    } finally { YAML.Parser.prototype.parse = parse }
+  })
+
+  for (const text of ['one: 1\none: 2\n', 'one: 1\n---\ntwo: 2\n', 'one: [open\n']) {
+    test('preserve annotated parse errors instead of patching the first usable mapping: ' + text.trim(), () => {
+      const error = YAML.parseDocument(text).errors[0]
+      expect(error).toBeDefined()
+      expect(() => applyVisualEdit(text, {}, { extra: true })).toThrow(error.message)
+    })
+  }
 })
