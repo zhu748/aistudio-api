@@ -111,6 +111,7 @@ const toast = useToastStore()
 if (returned === null) toast.warning('未能恢复离开前的筛选条件。请确认筛选条件后再恢复订阅。')
 const ticketReads = useReadOwner()
 let es: EventSource | null = null
+let currentSnapshot = false
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 type RefreshResult = boolean | typeof refreshSuperseded
 let finishRefresh: ((result: RefreshResult) => void) | undefined
@@ -341,7 +342,8 @@ function applyStats(data: StreamStats | null, ring: string | undefined) {
 
 function rowAnchor(index: number, offset: number) {
   const row = visibleLogs.value[index]
-  if (row?.ring_id && row.ring_seq !== undefined && Number.isSafeInteger(row.ring_seq))
+  if (typeof row?.ring_id === 'string' && row.ring_id
+    && row.ring_seq !== undefined && Number.isSafeInteger(row.ring_seq))
     return { ring: row.ring_id, seq: row.ring_seq, offset }
 }
 
@@ -353,7 +355,6 @@ function anchoredRow(anchor: LogAnchor) {
 // The same request may have many log lines. Only a focused link with a
 // stable, per-row position can identify the one to restore after navigation.
 function captureAnchor(pane: HTMLElement, request: string) {
-  if (!live.value || (autoScroll.value && order.value === 'asc')) return
   const list = logRows.value
   const link = list?.querySelector('a:focus')
   if (!list || !link) return
@@ -363,7 +364,7 @@ function captureAnchor(pane: HTMLElement, request: string) {
   if (anchor) return { ...anchor, top: window.scrollY }
 }
 
-// Sample the first visible row only when switching tabs, before closeStream
+// Sample the first visible row only on departure, before closeStream
 // flushes any queued rows. Neither a request ID nor a pixel count identifies it.
 function captureViewport() {
   const pane = logContainer.value
@@ -387,7 +388,10 @@ function alignViewport(pane: HTMLElement, target: LogAnchor) {
     return false
   }
   const rect = row.getBoundingClientRect()
-  const offset = rect.height + target.offset > 0 ? target.offset : 0
+  // Wrapping can make the old offset taller than the entire row. Aim
+  // just inside its top edge: rounding scrollTop to a device pixel must
+  // not leave a sliver of the previous row as our next bookmark.
+  const offset = rect.height + target.offset > 0 ? target.offset : -0.5 / (window.devicePixelRatio || 1)
   const shift = rect.top - pane.getBoundingClientRect().top - offset
   if (shift) pane.scrollTop += shift
   return true
@@ -439,6 +443,14 @@ watch(historical, archive => {
   if (live.value) pendingViewport = { target, top: pane.scrollTop }
 }, { flush: 'post' })
 
+function departureAnchor(pane: HTMLElement, request: string): LivePosition['anchor'] {
+  if (!live.value || (autoScroll.value && order.value === 'asc')) return
+  const link = request && captureAnchor(pane, request)
+  if (link) return link
+  const row = captureViewport()
+  if (row) return { ...row, top: window.scrollY, viewport: true }
+}
+
 function readLogPosition(request = ''): LogReturn | undefined {
   const pane = logContainer.value
   const scope = {
@@ -460,13 +472,13 @@ function readLogPosition(request = ''): LogReturn | undefined {
     }
     return {
       ...scope, ...controls, archive: previous.value, height: liveSection.value.offsetHeight,
-      anchor: request ? captureAnchor(pane, request) : undefined,
+      anchor: departureAnchor(pane, request),
     }
   }
 }
 
-// A new visit inherits unchanged controls. Two active views without an
-// anchor can also exchange controls in place. Let the connection watcher
+// A new visit inherits unchanged controls. Two active views without a
+// focus target can also exchange controls in place. Let the connection watcher
 // compare the final server scope once, without reopening for a local edit.
 function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined {
   dropPreview()
@@ -477,7 +489,8 @@ function reuseLogView(next: LogReturn | null | undefined): LogReturn | undefined
     previous.value = undefined
     return source
   }
-  if (!next || !('live' in next) || !next.live || next.anchor || !live.value || historical.value || restoring.value) return
+  if (!next || !('live' in next) || !next.live || !live.value || historical.value
+    || (next.anchor && !next.anchor.viewport) || (restoring.value?.anchor && !restoring.value.anchor.viewport)) return
   const source = readLogPosition()
   if (source) {
     resuming = next
@@ -494,7 +507,6 @@ watch(linked, (next, old) => {
     order.value = resuming.order
     autoScroll.value = resuming.autoScroll
     searchInput.value = search.value = resuming.search
-    resuming = undefined
     return
   }
   if (next.category !== old.category) category.value = next.category ?? 'model'
@@ -506,6 +518,21 @@ watch(linked, (next, old) => {
     linkedSearchRevision.value++
   }
 })
+
+// Direct Back/Forward can keep the same subscription. Wait for the
+// controls and the connection watcher before using the current rows.
+watch(linked, () => {
+  const target = resuming
+  resuming = undefined
+  const pane = logContainer.value
+  if (!target || !pane || (order.value === 'asc' && autoScroll.value) || session !== getTokenGeneration()) return
+  // Do not bury an active link retained by the same view.
+  const active = document.activeElement
+  if (active && active !== pane && pane.contains(active)) return
+  if (!target.anchor) pane.scrollTop = 0
+  else if (currentSnapshot) alignViewport(pane, target.anchor)
+  else startRestore(target, pane)
+}, { flush: 'post' })
 
 // The live keyword seeds only the first archive visit. Changing a shared
 // filter invalidates the page, not the applied query or the unsent draft.
@@ -526,28 +553,39 @@ onBeforeUnmount(() => logReturn?.displace(() =>
 
 // Reserve the section, including the wrapping header, for router scroll restoration.
 // Restore the inner position only on the first snapshot, never on reconnect.
-const restoring = shallowRef<LivePosition | undefined>(previousPosition?.live ? previousPosition : undefined)
+const restoring = shallowRef<LivePosition>()
+const reserve = useResultReveal(restoring)
+let claim: ReturnType<typeof reserve> | undefined
+let restoreEntry: number | undefined
+if (previousPosition?.live) startRestore(previousPosition)
 
-// Home on the body or a gesture in the top bar also cancels focus, even
-// if we leave again before the ticket or the first snapshot arrives.
-const saved = restoring.value?.anchor
-const focusEntry = saved && window.history.state?.position
-const claimFocus = saved && useResultReveal(restoring)({
-  top() {
-    // The router scrolls after mount. A taller viewport or a wider layout
-    // can put the original offset beyond the bottom of the page.
-    const page = document.scrollingElement
-    if (!page || window.scrollY === saved.top) return saved.top
-    return Math.min(saved.top, page.scrollHeight - page.clientHeight)
-  },
-})
+function startRestore(position: LivePosition, pane?: HTMLElement) {
+  restoring.value = position
+  const saved = position.anchor
+  if (!saved) return
+  restoreEntry = window.history.state?.position
+  claim = reserve({
+    pane,
+    top() {
+      // The router scrolls after mount. A wider layout can put the
+      // original offset beyond the bottom of the page.
+      const page = document.scrollingElement
+      if (!page || window.scrollY === saved.top) return saved.top
+      return Math.min(saved.top, page.scrollHeight - page.clientHeight)
+    },
+  })
+}
+
 function finishRestore() {
   const anchor = restoring.value?.anchor
   restoring.value = undefined
-  if (claimFocus?.() && document.activeElement === document.body) return anchor
+  const accepted = claim?.()
+  claim = undefined
+  // A sidebar link or drawer trigger can still own focus on Back.
+  if (accepted && (anchor?.viewport || document.activeElement === document.body)) return anchor
 }
 
-// A gesture cancels just the pending focus. Collapsing the placeholder on
+// A gesture cancels just the pending target. Collapsing the placeholder on
 // pointerdown can move the pause button out from under the pointer before click.
 function skipAnchor() {
   if (restoring.value) restoring.value.anchor = undefined
@@ -563,10 +601,16 @@ watch(loadError, error => { if (error) discardPosition() })
 function restorePosition(seq: number) {
   const anchor = finishRestore()
   if (!anchor) return
+  const entry = restoreEntry
   void nextTick(() => {
     const pane = logContainer.value
-    if (!pane || !isCurrent(seq) || window.history.state?.position !== focusEntry ||
-      document.hidden || document.activeElement !== document.body) return
+    if (!pane || !isCurrent(seq) || document.hidden || session !== getTokenGeneration()
+      || window.history.state?.position !== entry) return
+    if (anchor.viewport) {
+      alignViewport(pane, anchor)
+      return
+    }
+    if (document.activeElement !== document.body) return
     const link = anchoredRow(anchor)?.querySelector('a')
     if (!link) return
     pane.scrollTop += link.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.offset
@@ -648,6 +692,7 @@ function queueLogEntry(entry: LiveEntry) {
 }
 
 function closeStream() {
+  currentSnapshot = false
   pendingViewport = undefined
   lastGesture = -Infinity
   ticketReads.cancel()
@@ -719,6 +764,7 @@ async function openStream(seq: number) {
     // connection's batch before the new connection replaces it with a snapshot.
     flushPendingEntries()
     const data = parseEventData<StreamStats>(ev)
+    currentSnapshot = false
     ring = data?.ring_id
     applyStats(data, ring)
   })
@@ -726,6 +772,7 @@ async function openStream(seq: number) {
     if (!isCurrent(seq)) return
     const data = parseEventData<Snapshot>(ev)
     const logs = data && snapshotRows(data)
+    currentSnapshot = !!logs
     if (!logs) {
       // Keep the last view and any arriving events, but never merge rows
       // or overrun counts across processes after a restart.
@@ -786,6 +833,7 @@ async function openStream(seq: number) {
   })
   source.onerror = () => {
     if (!isCurrent(seq)) return
+    currentSnapshot = false
     discardPosition()
     if (finishRefresh) {
       loadError.value = '获取初始日志快照时连接中断'

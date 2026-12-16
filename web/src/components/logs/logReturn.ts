@@ -33,7 +33,8 @@ export type LogAnchor = { ring: string; seq: number; offset: number }
 
 export interface LivePosition extends LiveControls {
   height: number
-  anchor?: LogAnchor & { top: number }
+  // Only a request link can reclaim focus. The reading position never does.
+  anchor?: LogAnchor & { top: number; viewport?: true }
   archive?: ArchivePosition
 }
 
@@ -64,6 +65,15 @@ export function createLogReturn() {
   })
   let mounted: HistoryEntry | undefined
   let reuse: Reuse | undefined
+
+  // An optional reading cursor must not turn previously restorable filters
+  // into a paused visit. The remaining controls still face the same limit.
+  function bookmark(query: LogReturn) {
+    if (mounted && 'live' in query && query.anchor?.viewport && !history.fits(mounted.path, query))
+      return { ...query, anchor: undefined }
+    return query
+  }
+
   // Only populated between the committed jump and the replacement view's setup.
   let arriving: (HistoryEntry & { query: LogReturn | null }) | undefined
 
@@ -79,7 +89,7 @@ export function createLogReturn() {
         const query = history.take(next)
         // Runs in the layout, before the reused view applies linked fields.
         const previous = history.owns() ? reuse?.(query) : undefined
-        if (previous) history.save(mounted, previous)
+        if (previous) history.save(mounted, bookmark(previous))
         else if (query !== undefined) {
           arriving = { ...next, query }
           return true
@@ -89,7 +99,10 @@ export function createLogReturn() {
       return false
     },
     displace(read: () => LogReturn | undefined) {
-      history.leave(mounted, read)
+      history.leave(mounted, () => {
+        const query = read()
+        return query && bookmark(query)
+      })
       mounted = undefined
       reuse = undefined
     },

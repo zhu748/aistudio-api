@@ -36,6 +36,10 @@ export function createHistoryReturns<T>(length: (controls: T) => number) {
     if (lost) lost.last = Math.min(lost.last, start - 1)
   }
 
+  function fits(path: string, controls: T) {
+    return path.length + length(controls) <= limit
+  }
+
   function save({ position, path }: HistoryEntry, controls: T) {
     if (!owns()) return
     saved.delete(position)
@@ -48,7 +52,7 @@ export function createHistoryReturns<T>(length: (controls: T) => number) {
     }
     saved.set(position, {
       path: path.length <= limit ? path : undefined,
-      controls: path.length + length(controls) <= limit ? controls : null,
+      controls: fits(path, controls) ? controls : null,
     })
   }
 
@@ -75,7 +79,7 @@ export function createHistoryReturns<T>(length: (controls: T) => number) {
     if (controls !== undefined) save(source, controls)
   }
 
-  return { commit, save, take, leave, owns, traversing }
+  return { commit, save, take, leave, owns, traversing, fits }
 }
 
 // Popstate (including Forward to the last entry) is already at the new

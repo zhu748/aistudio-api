@@ -453,6 +453,14 @@ test('a log return is bounded, session-owned and consumed once for the matching 
       expect(entry.take('/logs')).toBeNull()
       expect(entry.take('/logs')).toBeUndefined()
     }
+    // Losing an optional reading position cannot disable an existing filter.
+    const full = { ...reading, search: 'x'.repeat(8174) }
+    visit(full)
+    move(2, '/logs', '/requests')
+    expect(entry.take('/logs')).toEqual({ ...full, anchor: undefined })
+    visit({ ...full, search: full.search + 'x' })
+    move(2, '/logs', '/requests')
+    expect(entry.take('/logs')).toBeNull()
     visit(backToLive)
     move(2, '/other', '/requests')
     expect(entry.take('/logs')).toBeUndefined()
@@ -2116,6 +2124,150 @@ function logPane(ui: ReturnType<typeof liveRows>) {
     await nextTick()
   } }
 }
+
+const reading = {
+  category: 'model', request: '', account: '', model: '',
+  level: 'INFO', live: true, autoScroll: false, order: 'desc' as const, search: '',
+  height: 675, anchor: { ring: 'A', seq: 113, offset: -21, top: 310, viewport: true as const },
+}
+
+test.each(['reading', 'queued', 'paused', 'following', 'top', 'legacy', 'editing'])(
+  'leaving without a request link saves only the visible live cursor: %s', async mode => {
+    const owner = slot()
+    const ui = liveRows(false, {}, owner)
+    const { pane, snapshot } = logPane(ui)
+    ui.d.liveSection.value = { offsetHeight: reading.height }
+    snapshot(100, 'A', mode === 'legacy')
+    if (mode === 'paused') ui.d.live.value = false
+    await nextTick()
+    if (mode === 'queued') ui.row(116, 'pending')
+    if (mode === 'following') {
+      ui.d.order.value = 'asc'
+      ui.d.autoScroll.value = true
+    }
+    if (mode === 'editing') ui.d.searchInput.value = 'unapplied'
+    if (mode !== 'top') pane.scrollTop = 149
+    ui.leave('')
+    const saved = owner.displace.mock.results[0].value
+    if (mode === 'reading' || mode === 'queued') expect(saved).toEqual(reading)
+    else expect(saved.anchor).toBeUndefined()
+    expect(JSON.stringify(saved)).not.toMatch(/match|pending|req-A/)
+    expect(ui.source().closed).toBe(true)
+  },
+)
+
+test.each(['same', 'shift', 'focusin', 'wheel', 'home', 'blur', 'branch', 'session', 'error', 'broken',
+  'new ring', 'evicted', 'legacy', 'clear', 'sort', 'filter', 'paused', 'interrupted'])(
+  'ordinary log return uses the first matching snapshot, never moves focus: %s', async mode => {
+    const browser = logWindow()
+    const owner = slot({ ...reading })
+    const ui = liveRows(false, {}, owner, browser)
+    const { pane, snapshot } = logPane(ui)
+    const menu = { focus: mock() }
+    Object.assign(document, { activeElement: menu })
+    const initial = ui.source()
+    if (mode === 'interrupted') {
+      ui.d.liveSection.value = { offsetHeight: 305 }
+      ui.leave('')
+      expect(owner.displace.mock.results[0].value).toEqual(reading)
+      expect(initial.closed).toBe(true)
+      snapshot(102)
+      expect(ui.shown()).toEqual([])
+      return
+    }
+    if (mode === 'home') browser.scrollY = 0
+    if (['focusin', 'wheel', 'blur'].includes(mode)) browser.dispatchEvent(new Event(mode))
+    if (mode === 'branch') browser.history.state.position++
+    if (mode === 'session') client.setToken('')
+    if (mode === 'error') initial.onerror!()
+    if (mode === 'broken') initial.frame('snapshot', { count: 1, logs: [] })
+    if (mode === 'clear') initial.frame('clear', cleared(113))
+    if (mode === 'sort') ui.d.order.value = 'asc'
+    if (mode === 'filter') ui.d.searchInput.value = 'match'
+    if (mode === 'paused') ui.d.live.value = false
+    await nextTick()
+    snapshot(mode === 'same' ? 100 : mode === 'evicted' ? 200 : 102, mode === 'new ring' ? 'B' : 'A', mode === 'legacy')
+    await nextTick()
+    expect(pane.scrollTop).toBe(mode === 'same' ? 149 : mode === 'shift' ? 277 : 0)
+    expect(document.activeElement).toBe(menu)
+    expect(menu.focus).not.toHaveBeenCalled()
+    expect(ui.source()).toBe(initial)
+    pane.scrollTop = 18
+    snapshot(103)
+    await nextTick()
+    expect(pane.scrollTop).toBe(18)
+  },
+)
+
+test('a shorter row after reflow stays first even when scrollTop rounds down', async () => {
+  const owner = slot({ ...reading, anchor: { ...reading.anchor, offset: -114 } })
+  const ui = liveRows(false, {}, owner)
+  const { pane, snapshot } = logPane(ui)
+  let scroll = 0
+  Object.defineProperty(pane, 'scrollTop', { get: () => scroll, set: top => { scroll = Math.round(top) } })
+  ui.d.logRows.value = {
+    children: Array.from({ length: 16 }, (_, i) => ({
+      getBoundingClientRect() {
+        const top = 70 + 64.125 * i - scroll
+        return { top, height: 64.125, bottom: top + 64.125 }
+      },
+    })),
+  }
+  ui.d.liveSection.value = { offsetHeight: reading.height }
+  snapshot(100)
+  await nextTick()
+  expect(scroll).toBe(129)
+  ui.leave('')
+  expect(owner.displace.mock.results[0].value.anchor).toEqual({ ...reading.anchor, offset: -0.75 })
+})
+
+test.each(['same scope', 'reverse', 'top', 'focused', 'new scope', 'moved', 'input', 'old stream'])(
+  'direct live traversal exchanges reading positions without an extra subscription: %s', async mode => {
+    const owner = slot()
+    const take = spyOn(owner, 'take')
+    const ui = liveRows(false, {}, owner)
+    const { pane, snapshot } = logPane(ui)
+    ui.d.liveSection.value = { offsetHeight: reading.height }
+    snapshot(102)
+    await nextTick()
+    pane.scrollTop = 96
+    const prior = ui.source()
+    const same = ['same scope', 'reverse', 'top', 'focused'].includes(mode)
+    if (mode === 'focused') {
+      Object.assign(document, { activeElement: {} })
+      Object.assign(pane, { contains: () => true })
+    }
+    const reuse = take.mock.calls[0]![1]!
+    const dest = { ...reading, order: mode === 'reverse' ? 'asc' as const : reading.order,
+      model: same ? '' : 'B', anchor: mode === 'top' ? undefined : reading.anchor }
+    const outgoing = reuse(dest)
+    expect(outgoing?.anchor).toEqual({ ...reading.anchor, seq: 116, offset: -32 })
+    await ui.navigate({ search: 'replaced' })
+    jest.advanceTimersByTime(300)
+    if (same) {
+      expect(ui.source()).toBe(prior)
+      if (mode === 'focused') {
+        expect(pane.scrollTop).toBe(96)
+        return
+      }
+      expect(pane.scrollTop).toBe(mode === 'top' ? 0 : mode === 'reverse' ? 725 : 277)
+      expect(reuse(outgoing)).toEqual(dest)
+      await ui.navigate({})
+      expect(pane.scrollTop).toBe(96)
+      expect(ui.source()).toBe(prior)
+    } else {
+      expect(ui.source()).not.toBe(prior)
+      expect(prior.closed).toBe(true)
+      expect(new URL(ui.source().url, 'http://local').searchParams.get('model')).toBe('B')
+      pane.scrollTop = mode === 'moved' ? 27 : 96
+      if (mode === 'input') window.dispatchEvent(new Event('keydown'))
+      if (mode === 'old stream') prior.frame('snapshot', { logs: [linkedRow(113)] })
+      snapshot(104)
+      await nextTick()
+      expect(pane.scrollTop).toBe(mode === 'moved' ? 27 : mode === 'input' ? 96 : 405)
+    }
+  },
+)
 
 test.each(['paused', 'same', 'appended', 'queued', 'replaced', 'evicted', 'legacy', 'scroll', 'gesture', 'pause', 'reconnect'])(
   'switching log tabs keeps the visible row without owning later scroll: %s', async mode => {
