@@ -5,7 +5,8 @@ import {
   createMemoryHistory, createRouter, routeLocationKey, RouterLink, routerKey, type RouteLocationNormalizedLoaded,
 } from 'vue-router'
 import { getToken, setToken } from '../src/api/client.ts'
-import { createStatsReturn, statsReturnKey } from '../src/composables/statsReturn.ts'
+import { pushModal, removeModal } from '../src/composables/modalScroll.ts'
+import { createStatsReturn, statsReturnKey, statsScroll } from '../src/composables/statsReturn.ts'
 import { useSystemStore } from '../src/stores/system.ts'
 import { Node, renderer } from './dashboardRenderer.ts'
 
@@ -26,7 +27,7 @@ async function visit() {
   const slot = createStatsReturn()
   const history = { state: { current: '/', position: 1 } }
   const moves: number[] = []
-  const layout = { top: 160, table: 510, header: 77, width: 35 }
+  const layout = { top: 160, table: 510, header: 77, width: 35, rows: 0 }
   const win = Object.assign(new EventTarget(), {
     history, scrollY: 0, innerHeight: 800, innerWidth: 390,
     scrollBy({ top }: { top: number }) {
@@ -35,7 +36,7 @@ async function visit() {
       layout.top -= top
     },
   })
-  const body = {}
+  const body = { style: { overflow: '' } }
   let hit: Node | undefined
   const doc = {
     body, activeElement: body, hidden: false, hasFocus: () => true,
@@ -87,11 +88,30 @@ async function visit() {
       }
       return { statsLink, statsRow, query: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
     }
+    const rows = links().filter(el => String(el.props['data-stats-link']).startsWith('account:'))
+    const accountTable = {
+      rows: rows.map((link, index) => ({
+        querySelector: () => link,
+        getBoundingClientRect() {
+          const top = layout.rows + index * 40 - win.scrollY
+          return { top, bottom: top + 40, height: 40 }
+        },
+      })),
+      getBoundingClientRect() {
+        const top = layout.rows - win.scrollY
+        return { top, bottom: top + rows.length * 40 }
+      },
+    }
     controls().forEach((el, index) => {
       const { statsLink, statsRow } = selector(el)
       Object.assign(el, {
         dataset: { statsLink },
-        closest: (query: string) => query === 'table' ? { parentElement: detailParent } : { dataset: { statsRow } },
+        closest: (query: string) => {
+          if (query === 'table') return { parentElement: detailParent }
+          if (query === 'tbody') return accountTable
+          if (query === 'tr') return accountTable.rows[rows.indexOf(el)]
+          return { dataset: { statsRow } }
+        },
         getAttribute: (key: string) => el.props[key],
         contains: (node: Node) => el === node,
         getBoundingClientRect: () => ({ left: 4, top: layout.top, width: layout.width, height: 20 }),
@@ -131,6 +151,10 @@ async function visit() {
   await nextTick()
   return {
     win, doc, props, focused, system, links, moves, layout, blur,
+    scroll(top: number) {
+      const saved = { left: 0, top }
+      return statsScroll(router.currentRoute.value, saved)
+    },
     detailParent(box: unknown) { detailParent = box },
     // The test renderer moves keyed nodes like Vue but has no native blur
     // or layout. Apply those effects inside the same update, not on fetch.
@@ -831,4 +855,74 @@ test('an optional column does not evict settings at the history entry limit', as
   await ui.go(1)
   expect(ui.system.modelTable).toEqual({ ...first, search })
   expect(inner.scrollLeft).toBe(0)
+})
+
+// With the header, the reading line is y=438.5, inside the second row.
+// Emulate scrollBehavior between the destination render and the next frame.
+test.each(['normal', 'reverse', 'short', 'no overflow', 'moving', 'long ID', 'same width', 'deleted',
+  'other filter', 'range', 'cleared', 'focus', 'hidden', 'outside', 'mismatch', 'no room', 'failed read'])(
+  'the router restores the centered detail by ID: %s', async mode => {
+    const ui = await visit()
+    const { inner } = overflow(ui)
+    const before = { left: 0, top: 2000 }
+    const rows = ui.props.stats.models.alpha.accounts
+    if (mode === 'long ID') {
+      rows[1].account_id = 'a'.repeat(8192)
+      await ui.refresh(() => {})
+    }
+    if (mode !== 'no overflow') ui.detailParent(inner)
+    inner.scrollLeft = 109
+    ui.win.scrollY = before.top
+    ui.layout.rows = mode === 'outside' ? 2610 : 2370
+    await ui.go(2, '/requests', true)
+    if (mode === 'reverse') rows.reverse()
+    if (mode === 'deleted') rows.pop()
+    if (mode === 'range') ui.system.appliedStatsRange = '7d'
+    if (mode === 'cleared') ui.system.historyGeneration++
+    if (mode === 'failed read') ui.system.statsError = 'unavailable'
+    if (mode === 'hidden') ui.doc.hidden = true
+    inner.scrollLeft = 0
+    ui.win.scrollY = 80
+    if (mode !== 'same width') ui.win.innerWidth = 1300
+    if (mode === 'short') ui.win.innerHeight = 330
+    if (mode === 'no room') ui.win.innerHeight = 100
+    ui.layout.rows = 1770
+    const back = ui.go(1)
+    if (mode === 'other filter') ui.system.modelTable.search = 'a'
+    if (mode === 'focus') ui.focus(3)
+    if (mode === 'moving') ui.win.scrollY += 20
+    if (mode === 'mismatch') before.top++
+    const replacement = ui.scroll(before.top)
+    if (mode === 'moving' || mode === 'focus') expect(replacement).toBe(false)
+    else {
+      const expected = mode === 'reverse' ? 1360 : mode === 'short' ? 1626.5 :
+        ['normal', 'no overflow'].includes(mode) ? 1400 : before.top
+      expect(replacement).toEqual({ ...before, top: expected })
+    }
+    expect(ui.scroll(before.top)).toEqual(before)
+    await back
+    if (mode === 'long ID') expect(inner.scrollLeft).toBe(109)
+    expect(ui.moves).toEqual([])
+    expect(ui.focused).toEqual([])
+  },
+)
+
+test.each(['leaving', 'arriving', 'drawer'])('account reading under a %s dialog', async mode => {
+  const ui = await visit()
+  const id = mode === 'drawer' ? 'console-navigation' : 'dialog'
+  const open = () => pushModal({ id, host: () => null, panel: () => ({ id } as HTMLElement), close() {} })
+  try {
+    ui.layout.rows = 2370
+    ui.win.scrollY = 2000
+    if (mode !== 'arriving') open()
+    await ui.go(2, '/requests', true)
+    removeModal(id)
+    ui.win.innerWidth = 1280
+    ui.win.scrollY = 0
+    ui.layout.rows = 1770
+    if (mode === 'arriving') open()
+    const back = ui.go(1)
+    expect(ui.scroll(2000)).toEqual({ left: 0, top: mode === 'drawer' ? 1400 : 2000 })
+    await back
+  } finally { removeModal(id) }
 })

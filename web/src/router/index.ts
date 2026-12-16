@@ -2,6 +2,7 @@ import type { Component } from 'vue'
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { LayoutDashboard, ListChecks, Network, ScrollText, Sliders, Users } from 'lucide-vue-next'
 import { installSessionGuard } from './sessionGuard.ts'
+import { statsScroll } from '@/composables/statsReturn.ts'
 import PageLoadError from '@/views/PageLoadError.vue'
 
 // 更新后旧页面引用的分包可能已不存在。让路由正常完成，保留目标地址和
@@ -103,6 +104,7 @@ export const router = createRouter({
     if (to.name === 'proxies' && saved) return from.name === to.name ? false : { top: 0 }
     // Requests restores after rendering the matching snapshot or live page.
     if (to.name === 'requests' && saved) return false
+    if (to.name === 'dashboard' && saved) return statsScroll(to, saved)
     // Query changes keep the current table and filters in view.
     return saved ?? (to.path !== from.path ? { top: 0 } : false)
   },

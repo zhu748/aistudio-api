@@ -1,5 +1,5 @@
-import { inject, nextTick, onBeforeUnmount, onBeforeUpdate, onUpdated, shallowRef, watch, type InjectionKey } from 'vue'
-import { useRoute } from 'vue-router'
+import { inject, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, onUpdated, shallowRef, watch, type InjectionKey } from 'vue'
+import { useRoute, useRouter, type RouteLocationNormalized } from 'vue-router'
 import { emptyModelTable, type useSystemStore } from '@/stores/system.ts'
 import { topModal } from './modalScroll.ts'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from './historyEntry.ts'
@@ -10,16 +10,30 @@ type Control = HTMLAnchorElement | HTMLButtonElement
 type Locator = Link | { row: string; link: null }
 type Position = { top: number; left: number }
 type Origin = Link & Position & { keyboard: boolean; range: string }
-type Column = { left: number; end: boolean; range: string }
-type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin; column?: Column }
+type Reading = { link: string; width: number; top: number; scroll: number }
+type Detail = { left: number; end: boolean; range: string; reading?: Reading }
+type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin; detail?: Detail }
 
 export function createStatsReturn() {
-  return createHistoryReturns<Visit>(({ controls, origin, column }) =>
-    controls.search.length + controls.sort.length + controls.expanded.length +
-    (origin ? origin.row.length + origin.link.length + origin.range.length : column?.range.length ?? 0))
+  return createHistoryReturns<Visit>(({ controls, origin, detail }) => {
+    const size = controls.search.length + controls.sort.length + controls.expanded.length
+    if (origin) return size + origin.row.length + origin.link.length + origin.range.length
+    return size + (detail?.range.length ?? 0) + (detail?.reading?.link.length ?? 0)
+  })
 }
 
 export const statsReturnKey: InjectionKey<ReturnType<typeof createStatsReturn>> = Symbol()
+
+// Resolve during the router's own scroll, not a second scroll after paint.
+// The resolved route is unique even for two history entries at the same URL.
+const readings = new WeakMap<RouteLocationNormalized, (top: number) => number | false | undefined>()
+export function statsScroll(to: RouteLocationNormalized, saved: { top: number; left: number }) {
+  const resolve = readings.get(to)
+  if (!resolve) return saved
+  readings.delete(to)
+  const top = resolve(saved.top)
+  return top === false ? false : top === undefined ? saved : { ...saved, top }
+}
 
 // Match the raw row ID and control together. Model totals and details
 // share a URL; the account and key tables can share names or even IDs.
@@ -37,6 +51,44 @@ function originOf(el: Control): Locator | undefined {
   if (el instanceof HTMLButtonElement) return { row, link: null }
   const link = el.dataset.statsLink
   if (link) return { row, link }
+}
+
+const headerBottom = () => document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
+
+// The mobile drawer can make the table inert. Locate the row at the
+// reading line by geometry, not hit testing or walking every account.
+function readingAtCenter(link: HTMLAnchorElement): Reading | undefined {
+  const modal = topModal()
+  if (document.hidden || (modal && modal.panel()?.id !== 'console-navigation')) return
+  const body = link.closest('tbody')
+  if (!body) return
+  const y = (headerBottom() + window.innerHeight) / 2
+  const bounds = body.getBoundingClientRect()
+  if (y < bounds.top || y >= bounds.bottom) return
+  let lo = 0, hi = body.rows.length
+  while (lo < hi) {
+    const index = (lo + hi) >>> 1
+    const row = body.rows[index]
+    const r = row.getBoundingClientRect()
+    if (y < r.top) hi = index
+    else if (y >= r.bottom) lo = index + 1
+    else {
+      const id = row.querySelector<HTMLAnchorElement>('a[data-stats-link]')?.dataset.statsLink
+      if (id) return { link: id, top: r.top, width: window.innerWidth, scroll: window.scrollY }
+      return
+    }
+  }
+}
+
+function readingTop(table: HTMLDivElement, row: string, reading: Reading) {
+  const link = findControl(table, { row, link: reading.link })
+  const r = link?.closest('tr')?.getBoundingClientRect()
+  if (!r?.height) return
+  const header = headerBottom()
+  const last = window.innerHeight - r.height
+  if (last < header) return
+  const y = reading.top >= header && reading.top <= last ? reading.top : (header + last) / 2
+  return window.scrollY + r.top - y
 }
 
 // At narrow widths the detail grid scrolls; in table layout a long name
@@ -100,7 +152,7 @@ function align(el: Control, { top, left }: Position, mode: 'live' | 'mount' | 'r
   // A reader may have left a sliver under the header. No change in
   // position needs no correction; on a move, use the nearest clear edge.
   if (live && Math.abs(r.top - top) <= 0.5) return !!visiblePosition(el, bounds)
-  const header = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
+  const header = headerBottom()
   const last = window.innerHeight - r.height
   if (last < header) return false
   const y = live ? Math.max(header, Math.min(top, last))
@@ -134,9 +186,14 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
   const bindings = { tables, activate, clear }
   if (!slot) return bindings
   const route = useRoute()
+  const router = useRouter()
   const generation = () => system.historyGeneration
   let source: HistoryEntry | undefined
   let pending: { target: ScrollTarget; origin: Origin; cancel: () => void } | undefined
+  // Reading innerWidth in setup can force a layout of the half-built
+  // narrow page. Mount still precedes the router's scroll and any input.
+  let afterMount: (() => void) | undefined
+  onMounted(() => { afterMount?.(); afterMount = undefined })
 
   // Vue can move a keyed row by detaching it, blurring even the exact
   // same link or toggle. Sample focus at render, not at request start:
@@ -186,20 +243,23 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
 
   // A sidebar trip has no activated stats link. Sample the one expanded
   // detail grid before the drawer removes inert; never listen during scroll.
-  function detailBox() {
+  function detailLink() {
     if (!system.modelTable.expanded) return
     const link = tables.value?.querySelector<HTMLAnchorElement>('a[data-stats-link^="account:"]')
-    if (link && originOf(link)?.row === system.modelTable.expanded) return scrollBox(link)
+    if (link && originOf(link)?.row === system.modelTable.expanded) return link
   }
-  let outgoing: Column | undefined
+  let outgoing: Detail | undefined
   watch(() => route.query, () => {
     outgoing = undefined
     if (!source || intent?.href === route.fullPath || pending?.target.focus) return
-    const box = detailBox()
-    if (!box) return
-    const left = box.scrollLeft
+    const link = detailLink()
+    if (!link) return
+    const box = scrollBox(link)
+    const left = box?.scrollLeft ?? 0
+    const reading = readingAtCenter(link)
     // At the last column, follow the edge if the viewport changes width.
-    if (left) outgoing = { left, end: Math.abs(left) >= box.scrollWidth - box.clientWidth - 0.5, range: range() }
+    const end = !!box && Math.abs(left) >= box.scrollWidth - box.clientWidth - 0.5
+    if (left || reading) outgoing = { left, end, range: range(), reading }
   }, { flush: 'sync' })
 
   const leave = () => {
@@ -208,8 +268,11 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
       const to = historyEntry(route.fullPath)
       const origin = leaving(to, !!to && slot.traversing(to))
       const saved: Visit = { controls: { ...system.modelTable }, generation: generation(), origin }
-      // Never evict the existing controls just to remember a column.
-      if (!origin && outgoing && source && slot.fits(source.path, { ...saved, column: outgoing })) saved.column = outgoing
+      // A long account ID must not evict the column or the controls.
+      if (!origin && outgoing && source) {
+        if (outgoing.reading && !slot.fits(source.path, { ...saved, detail: outgoing })) outgoing.reading = undefined
+        if (slot.fits(source.path, { ...saved, detail: outgoing })) saved.detail = outgoing
+      }
       return saved
     })
     pending?.cancel()
@@ -234,20 +297,41 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     Object.assign(system.modelTable, saved?.controls ?? emptyModelTable())
     const origin = saved?.origin
     if (!origin && saved?.controls.expanded) {
-      const { column, controls } = saved
+      const { detail, controls } = saved
       const previous = outgoing?.left ?? 0
-      if (!column && !previous) return
+      const valid = () => {
+        const current = system.modelTable
+        return slot.owns() && source === next && historyEntry(next.path)?.position === next.position &&
+          saved.generation === generation() && (!detail || detail.range === range()) &&
+          controls.expanded === current.expanded && controls.sort === current.sort && controls.search === current.search &&
+          !document.hidden && !topModal() && !tables.value?.contains(document.activeElement)
+      }
+      const reading = detail?.reading
+      const offerReading = () => {
+        if (!reading || reading.width === window.innerWidth) return
+        const to = router.currentRoute.value
+        const start = window.scrollY
+        readings.set(to, top => {
+          // A scrollbar or focus move can precede delivery of its event.
+          if (window.scrollY !== start || tables.value?.contains(document.activeElement)) return false
+          if (!valid() || !tables.value || top !== reading.scroll || system.statsError !== null) return
+          return readingTop(tables.value, controls.expanded, reading)
+        })
+        // No router position (e.g. the view appeared only after a
+        // network read): discard the proposal, never retry it later.
+        void nextTick(() => readings.delete(to))
+      }
+      if (mode === 'mount') afterMount = offerReading
+      else offerReading()
+      if (!detail?.left && !previous) return
       // Align the displayed snapshot once, before paint. Recheck identity,
       // focus and an already moved scrollbar. Never pan again on refresh.
       void nextTick(() => {
-        const current = system.modelTable
-        if (!slot.owns() || source !== next || historyEntry(next.path)?.position !== next.position ||
-          saved.generation !== generation() || (column && column.range !== range()) ||
-          controls.expanded !== current.expanded || controls.sort !== current.sort || controls.search !== current.search ||
-          document.hidden || topModal() || tables.value?.contains(document.activeElement)) return
-        const box = detailBox()
+        if (!valid()) return
+        const link = detailLink()
+        const box = link && scrollBox(link)
         if (!box || (box.scrollLeft && box.scrollLeft !== previous)) return
-        const left = column?.end ? Math.sign(column.left) * (box.scrollWidth - box.clientWidth) : column?.left ?? 0
+        const left = detail?.end ? Math.sign(detail.left) * (box.scrollWidth - box.clientWidth) : detail?.left ?? 0
         if (box.scrollLeft !== left) box.scrollLeft = left
       })
       return
