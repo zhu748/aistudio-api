@@ -190,20 +190,16 @@ const failedHref = custom ? failed : computed(() => history.createHref(fullPath.
         <table class="w-full text-xs whitespace-nowrap">
           <thead class="bg-slate-50 text-slate-500">
             <tr>
-              <th class="p-3">
-                最终服务账号
-              </th>
-              <th class="p-3 text-right">
-                调用
-              </th>
-              <th class="p-3 text-right">
-                成功率
-              </th>
-              <th class="p-3 text-right">
-                耗时 P95
-              </th>
-              <th class="p-3 text-right">
-                Token
+              <!-- A cached static header can retain a detached table and
+                   its links for every previously expanded model. -->
+              <th
+                v-for="(label, index) in ['最终服务账号', '调用', '成功率', '耗时 P95', 'Token']"
+                :key="label"
+                scope="col"
+                class="p-3"
+                :class="{ 'text-right': index > 0 }"
+              >
+                {{ label }}
               </th>
             </tr>
           </thead>

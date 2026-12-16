@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createMemoryHistory, createRouter, stringifyQuery, type LocationQueryRaw, type RouterOptions } from 'vue-router'
 import { createPinia } from 'pinia'
-import { h, nextTick, reactive } from 'vue'
+import { h, isVNode, nextTick, reactive } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
 import { operationsApi } from '../src/api/operations.ts'
 import { useSystemStore } from '../src/stores/system.ts'
@@ -20,15 +20,17 @@ function mount(pinia = createPinia(), options: Partial<RouterOptions> = {}) {
   const router = createRouter({ history: createMemoryHistory(), ...options, routes: [{ path: '/requests', component: {} }] })
   const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia).use(router)
   const updates: string[] = []
+  const rowCaches = new Map<string, unknown[]>()
   app.mixin({ updated() {
+    if ('details' in this.$props) rowCaches.set(this.$props.name, this.$.renderCache)
     if (typeof this.$props.name === 'string') updates.push(this.$props.name)
   } })
   app.mount(root)
   unmount = () => app.unmount()
   const [input] = root.find('input'), [select] = root.find('select')
   const order = () => root.find('button').map(node => node.label)
-  const toggle = async () => { (root.find('button')[0].props.onClick as () => void)(); await nextTick() }
-  return { root, router, props, input, select, order, toggle, updates }
+  const toggle = async (index = 0) => { (root.find('button')[index].props.onClick as () => void)(); await nextTick() }
+  return { root, router, props, input, select, order, toggle, updates, rowCaches }
 }
 
 test('drill-down survives returning to the dashboard but not clearing history or changing sessions', async () => {
@@ -275,6 +277,42 @@ test('summary totals can use the left gutter without changing the header or nest
 })
 
 const account = (id: string, name = id) => ({ ...item(8, 8), account_id: id, name })
+
+test.each(['collapse', 'switch model', 'empty accounts'])('discard the old account table on %s', async change => {
+  const { props, root, toggle, rowCaches } = mount()
+  const snapshot = { ...item(8, 8), accounts: [account('a'), account('b')] }
+  const empty = { ...snapshot, accounts: [] }
+  const beta = { ...item(6, 6), accounts: [account('c')] }
+  props.stats = { ...props.stats, other: snapshot, beta }
+  await toggle()
+  const nested = () => root.find('table')[0].find('table')[0]
+  const table = nested()
+  expect(table.find('a').map(link => link.label)).toEqual(['a', 'b'])
+  if (change === 'empty accounts') props.stats.other = empty
+  else await toggle(change === 'switch model' ? 1 : 0)
+  await nextTick()
+  expect(nested()?.find('a').map(link => link.label)).toEqual(change === 'switch model' ? ['c'] : undefined)
+
+  // A cached header's children can keep a mounted el in production,
+  // while development builds may clone them. Check both cases without GC.
+  function retained(value: unknown): boolean {
+    if (Array.isArray(value)) return value.some(retained)
+    if (!isVNode(value)) return false
+    for (let el = value.el; el; el = el.parent) if (el === table) return true
+    return value.type === 'thead' || retained(value.children)
+  }
+  expect(rowCaches.has('other')).toBe(true)
+  expect(retained(rowCaches.get('other'))).toBe(false)
+
+  if (change === 'empty accounts') props.stats.other = snapshot
+  else await toggle()
+  await nextTick()
+  const headers = nested().find('th')
+  expect(headers.map(h => h.label.trim())).toEqual(['最终服务账号', '调用', '成功率', '耗时 P95', 'Token'])
+  expect(headers.map(h => String(h.props.class).includes('text-right'))).toEqual([false, true, true, true, true])
+  expect(headers.every(h => h.props.scope === 'col')).toBe(true)
+  expect(nested().find('a').map(link => link.label)).toEqual(['a', 'b'])
+})
 
 test('expanded account links skip rematching when snapshots, metrics or bounds change', async () => {
   const { props, root, toggle, router } = mount()
