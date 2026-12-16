@@ -8,7 +8,7 @@ import { validProfileRevision } from '@/api/accounts.ts'
 import { operationsApi } from '@/api/operations.ts'
 import Modal from '@/components/ui/Modal.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
-import { duration, requestResultLabel } from '@/utils/requests.ts'
+import { duration, requestResultLabel, validHistory } from '@/utils/requests.ts'
 import { lastQueryValue } from '@/utils/operationalQuery.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { accountHealth, countAccountHealth } from '@/utils/accountHealth.ts'
@@ -19,7 +19,7 @@ import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
 import { useQuotaReturn } from './quotaReturn.ts'
 import { useDetailReturn } from './detailReturn.ts'
-import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
+import { recentLimit, useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
 import { onVisitChange } from '@/composables/historyEntry.ts'
 import { useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
@@ -114,13 +114,19 @@ watch([() => accountsStore.accounts, detailAccount], ([list, row], [oldList, old
   }
 })
 
-const recentRequests = shallowRef<RequestHistoryRow[]>([])
+// An unread account and a confirmed empty page need different retry states.
+const recentRequests = shallowRef<RequestHistoryRow[]>()
 const recentReads = useReadOwner()
 const recentSession = getTokenGeneration()
 const snapshot = useRequestHistorySnapshot()
 const fromHistory = ref(false)
 const recentError = ref('')
 const recentLoading = ref(false)
+const recentStatus = computed(() => {
+  if (recentError.value) return recentError.value
+  if (recentLoading.value) return recentRequests.value ? '正在刷新，仍显示上次读取的结果。' : '正在读取最近调用…'
+  return fromHistory.value ? '来自请求记录页快照，不会自动更新。' : `最多显示 ${recentLimit} 条，不会自动更新。`
+})
 const recentButton = ref<HTMLButtonElement>()
 const { content: detailContent, owner: detailOwner, activate, clear, returning, opened } =
   useDetailReturn(accountsStore, detailsId, recentLoading, () => systemStore.historyGeneration)
@@ -136,10 +142,13 @@ async function refreshRecent() {
   recentLoading.value = true
   recentError.value = ''
   try {
-    const params = new URLSearchParams({ account_id: account.id, page_size: '5' })
-    const { items } = await operationsApi.requests(params, signal)
+    const params = new URLSearchParams({ account_id: account.id, page_size: String(recentLimit) })
+    const page = await operationsApi.requests(params, signal)
     if (!current()) return
-    if (!Array.isArray(items)) throw new Error('缺少最近调用列表')
+    if (!validHistory(page, 1, recentLimit) || !page.items.every(row => row.account_id === account.id)) {
+      throw new Error('最近调用列表与当前账号不符或不完整')
+    }
+    const { items } = page
     // 等待时用户可能已 Tab 到旧链接。只有它被挤出前五条时才回到刷新按钮。
     const focused = recentButton.value?.ownerDocument?.activeElement
     const id = focused?.getAttribute('data-recent-id')
@@ -149,14 +158,14 @@ async function refreshRecent() {
     fromHistory.value = false
     recentRequests.value = items
   } catch {
-    if (current()) recentError.value = recentRequests.value.length
+    if (current()) recentError.value = recentRequests.value
       ? '刷新失败，仍显示上次读取的结果。'
       : '最近调用加载失败，请重试。'
   } finally {
     if (recentReads.owns(signal)) {
       recentReads.finish(signal)
       recentLoading.value = false
-      if (recentSession !== getTokenGeneration()) recentRequests.value = []
+      if (recentSession !== getTokenGeneration()) recentRequests.value = undefined
     }
   }
 }
@@ -172,7 +181,7 @@ watch(
     const origin = returning()
     const preview = id && origin ? snapshot.recent(id, generation, origin.leftAt, origin.requestId) : undefined
     fromHistory.value = !!preview
-    recentRequests.value = preview ?? []
+    recentRequests.value = preview
     if (id && !preview) void refreshRecent()
   },
   { immediate: true },
@@ -882,8 +891,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
             class="text-xs"
             :class="recentError ? 'text-rose-600' : 'text-slate-600'"
           >
-            {{ recentError || (recentLoading ? '正在读取最近调用…' :
-              fromHistory ? '来自请求记录页快照，不会自动更新。' : '最多显示 5 条，不会自动更新。') }}
+            {{ recentStatus }}
           </p>
         </div>
         <div class="min-h-10 divide-y divide-slate-100">
@@ -900,10 +908,10 @@ async function handleClearModelCooldown(accountId: string, model: string) {
               {{ new Date(request.started_at * 1000).toLocaleString() }}</span>
           </router-link>
           <p
-            v-if="!recentRequests.length && !recentError && !recentLoading"
+            v-if="recentRequests?.length === 0"
             class="py-2.5 text-center text-sm text-slate-400"
           >
-            暂无保留期内的请求
+            {{ recentError || recentLoading || fromHistory ? '上次读取时没有保留期内的请求' : '暂无保留期内的请求' }}
           </p>
         </div>
       </div>

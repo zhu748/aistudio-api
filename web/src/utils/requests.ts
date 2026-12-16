@@ -1,3 +1,5 @@
+import type { Page, RequestSummary } from '@/api/operations.ts'
+
 export const resultLabels: Record<string, string> = {
   success: '成功',
   error: '失败',
@@ -173,4 +175,41 @@ export function downloadBlob(blob: Blob, filename: string) {
   link.download = filename
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+// Validate the whole list before its IDs can retire live buttons or replace
+// a snapshot. Check only fields used by the corresponding list.
+export const optionalText = (value?: string | null) => value == null || typeof value === 'string'
+function validRows(items: RequestSummary[], list: 'active' | 'history') {
+  if (!items.length) return true
+  const ids = new Set<string>()
+  for (const row of items) {
+    if (typeof row?.request_id !== 'string' || !row.request_id || ids.has(row.request_id)
+      || !Number.isFinite(row.started_at) || !Number.isSafeInteger(row.attempt_count) || row.attempt_count < 0
+      || (row.elapsed_ms != null && !Number.isFinite(row.elapsed_ms))
+      || typeof row.account_id !== 'string' || typeof row.model !== 'string'
+      || !optionalText(row.account_name) || !optionalText(row.protocol)) return false
+    if (list === 'active') {
+      if (row.result !== 'running' || typeof row.key_id !== 'string'
+        || !optionalText(row.requested_model) || !optionalText(row.stage)) return false
+    } else if (typeof row.result !== 'string' || row.result === 'running'
+      || typeof row.is_stream !== 'boolean' || !Number.isInteger(row.status_code)
+      || !optionalText(row.delivery_state) || (row.first_byte_ms != null && !Number.isFinite(row.first_byte_ms))
+      || (row.total_tokens != null && typeof row.total_tokens === 'object')) return false
+    ids.add(row.request_id)
+  }
+  return true
+}
+
+export function validActive(response: { items: RequestSummary[]; total: number }) {
+  return Array.isArray(response?.items) && response.total === response.items.length && validRows(response.items, 'active')
+}
+
+export function validHistory(response: Page<RequestSummary>, page: number, pageSize: number) {
+  if (!Array.isArray(response?.items) || response.page !== page || !Number.isInteger(page) || page < 1
+    || response.page_size !== pageSize || !Number.isSafeInteger(response.total) || response.total < 0) return false
+  // Summary rows and count share one SQLite snapshot. An out-of-range
+  // page (even a very large deep link) must be empty before correction.
+  const remaining = response.total - (page - 1) * pageSize
+  return response.items.length === Math.max(0, Math.min(pageSize, remaining)) && validRows(response.items, 'history')
 }

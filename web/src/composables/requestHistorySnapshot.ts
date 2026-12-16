@@ -24,6 +24,7 @@ export const historyPollMs = 10_000
 const globalFirst = { scope: '{}', page: 1 }
 const maxAgeMs = 120_000
 const maxRows = 50
+export const recentLimit = 5
 const maxTextLength = 64 * 1024
 
 // A broken resumable run can still expire. Only accept ordinary rows
@@ -139,14 +140,14 @@ export function useRequestHistorySnapshot() {
         // global count is never an account count. Recheck unsettled receipts.
         const { items, page_size, total } = first.page
         if (items.length !== Math.min(page_size, total)) return
-        const rows = items.filter(row => row.account_id === id).slice(0, 5)
-        if (rows.length === 5 && rows.includes(checked) && rows.every(settled)) return rows
+        const rows = items.filter(row => row.account_id === id).slice(0, recentLimit)
+        if (rows.length === recentLimit && rows.includes(checked) && rows.every(settled)) return rows
         return
       }
       if (saved.readAt < leftAt) return
       const { items, total } = saved.page
-      const rows = items.slice(0, 5)
-      if (rows.length === Math.min(total, 5) && rows.every(row => row.account_id === id)) return rows
+      const rows = items.slice(0, recentLimit)
+      if (rows.length === Math.min(total, recentLimit) && rows.every(row => row.account_id === id)) return rows
     },
     remember(page: HistoryPage, generation: number, readAt: number, startedAt = readAt) {
       if (owns(generation)) snapshot?.remember(page, session, generation, readAt, startedAt)

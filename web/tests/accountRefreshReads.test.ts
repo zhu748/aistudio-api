@@ -123,6 +123,15 @@ test('accounts switch still refreshes the full report once after either success 
   } finally { stop() }
 })
 
+function recentRow(request_id: string, account_id = 'A') {
+  return { request_id, account_id, model: 'M', started_at: 1, result: 'success', status_code: 200,
+    elapsed_ms: 3, is_stream: false, attempt_count: 1 }
+}
+
+function recentPage(items: object[], total = items.length) {
+  return { items, total, page: 1, page_size: 5 }
+}
+
 async function renderRecent() {
   const { default: RenderedTable } = await import('account-refresh:components/accounts/AccountTable?render')
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -144,8 +153,8 @@ test('recent request links distinguish generation from delivery using the histor
     { result: 'cancelled', delivery_state: 'broken' },
     { result: 'success', delivery_state: 'delivered' },
     { result: 'error', delivery_state: null },
-  ].map((outcome, i) => ({ ...outcome, request_id: 'r' + i, model: 'M', started_at: 1, elapsed_ms: 3 }))
-  const reads = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ items }))
+  ].map((outcome, i) => ({ ...recentRow('r' + i), ...outcome }))
+  const reads = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(recentPage(items)))
   const { root, app } = await renderRecent()
   try {
     await Bun.sleep(0)
@@ -161,8 +170,8 @@ test('recent request links distinguish generation from delivery using the histor
 
 test('refresh recent calls in place, retaining the last result during one read and on failure', async () => {
   const { calls, requests, data, hold } = poolFixture()
-  const row = { request_id: 'r', model: 'M', started_at: 1, result: 'success', delivery_state: 'awaiting_delivery' }
-  data['/api/requests'] = { items: [row] }
+  const row = { ...recentRow('r'), delivery_state: 'awaiting_delivery' }
+  data['/api/requests'] = recentPage([row])
   const { root, app } = await renderRecent()
   try {
     await Bun.sleep(0)
@@ -192,13 +201,13 @@ test('refresh recent calls in place, retaining the last result during one read a
     await Bun.sleep(0)
     expect(link()).toBe(before)
     expect(root.label).toContain('刷新失败，仍显示上次读取的结果')
-    data['/api/requests'] = { items: [{ ...row, delivery_state: 'broken' }] }
+    data['/api/requests'] = recentPage([{ ...row, delivery_state: 'broken' }])
     click()
     await Bun.sleep(0)
     expect(link()).toBe(before)
     expect(link()?.label).toContain('交付中断')
     expect(root.label).not.toContain('刷新失败')
-    data['/api/requests'] = { items: [] }
+    data['/api/requests'] = recentPage([])
     click()
     await Bun.sleep(0)
     expect(link()).toBeUndefined()
@@ -207,28 +216,117 @@ test('refresh recent calls in place, retaining the last result during one read a
   } finally { app.unmount() }
 })
 
+const sample = recentRow('r')
+test.each([
+  ['wrong account', recentPage([sample, recentRow('b', 'B')])],
+  ['wrong page', { ...recentPage([sample]), page: 2 }],
+  ['wrong size', { ...recentPage([sample]), page_size: 50 }],
+  ['no count', { items: [] }],
+  ['false empty', recentPage([], 1)],
+  ['short page', recentPage([sample], 7)],
+  ['too many', recentPage([sample], 0)],
+  ['duplicate', recentPage([sample, sample])],
+  ['incomplete row', recentPage([{ request_id: 'r', account_id: 'A' }])],
+  ['null row', { ...recentPage([sample]), items: [null] }],
+  ['active', recentPage([{ ...sample, result: 'running' }])],
+] as const)('reject an incomplete recent read before changing the links: %s', async (_, invalid) => {
+  const { data, calls } = poolFixture()
+  data['/api/requests'] = invalid
+  const { vm, stop } = await mount(Table, undefined, '/accounts?account_id=A')
+  try {
+    await Bun.sleep(0)
+    expect(vm.recentError.value).toContain('加载失败')
+    expect(vm.recentRequests.value).toBeUndefined()
+    const rows = Array.from({ length: 5 }, (_, i) => recentRow('r' + i))
+    data['/api/requests'] = recentPage(rows, 301)
+    await vm.refreshRecent()
+    expect(vm.recentRequests.value).toEqual(rows)
+    const saved = vm.recentRequests.value
+    data['/api/requests'] = invalid
+    await vm.refreshRecent()
+    expect(vm.recentRequests.value).toBe(saved)
+    expect(vm.recentError.value).toContain('刷新失败')
+    data['/api/requests'] = recentPage([{ ...sample, model: '', elapsed_ms: null, delivery_state: null, extra: 1 }])
+    await vm.refreshRecent()
+    expect(vm.recentError.value).toBe('')
+    expect(vm.recentRequests.value).toHaveLength(1)
+    expect(calls).toHaveLength(4)
+  } finally { stop() }
+})
+
+test('a confirmed empty recent page survives a refresh and failure, but never claims to be fresh', async () => {
+  const { data, hold, calls } = poolFixture()
+  data['/api/requests'] = recentPage([])
+  const { root, app } = await renderRecent()
+  try {
+    await Bun.sleep(0)
+    const refresh = root.find('button').find(node => node.props['aria-label'] === '刷新最近调用')!
+    const click = refresh.props.onClick as () => Promise<void>
+    expect(root.label).toContain('暂无保留期内的请求')
+    const late = hold('/api/requests')
+    const reading = click()
+    await nextTick()
+    expect(root.label).toContain('上次读取时没有')
+    expect(root.label).not.toContain('暂无保留期内的请求')
+    late.resolve(Response.json({}, { status: 503 }))
+    await reading
+    expect(root.label).toContain('上次读取时没有')
+    expect(root.label).toContain('刷新失败')
+    expect(refresh.props['aria-disabled']).toBe(false)
+    data['/api/requests'] = recentPage([sample])
+    await click()
+    expect(root.label).not.toContain('上次读取时没有')
+    expect(root.label).not.toContain('刷新失败')
+    expect(calls).toHaveLength(3)
+  } finally { app.unmount() }
+})
+
+test('never retain a previous account’s links or empty status after switching accounts and failing', async () => {
+  const { data, fail } = poolFixture()
+  data['/api/requests'] = recentPage([sample])
+  const { vm, stop } = await mount(Table, undefined, '/accounts?account_id=A')
+  try {
+    await Bun.sleep(0)
+    expect(vm.recentRequests.value).toEqual([sample])
+    fail.add('/api/requests')
+    vm.openDetails('B')
+    await Bun.sleep(0)
+    expect(vm.recentRequests.value).toBeUndefined()
+    expect(vm.recentError.value).toContain('加载失败')
+    fail.clear()
+    data['/api/requests'] = recentPage([])
+    await vm.refreshRecent()
+    expect(vm.recentRequests.value).toEqual([])
+    vm.openDetails('A')
+    data['/api/requests'] = recentPage([recentRow('wrong', 'B')])
+    await Bun.sleep(0)
+    expect(vm.recentRequests.value).toBeUndefined()
+    expect(vm.recentError.value).toContain('加载失败')
+  } finally { stop() }
+})
+
 test.each(['clear', 'replace', 'close', 'session'])('a manual recent read cannot outlive its detail: %s', async mode => {
   const { data, hold, calls } = poolFixture()
   const token = getToken()
-  data['/api/requests'] = { items: [{ request_id: 'before' }] }
+  data['/api/requests'] = recentPage([recentRow('before')])
   const { vm, stop } = await mount(Table, undefined, '/accounts?account_id=A')
   try {
     await Bun.sleep(0)
     const late = hold('/api/requests')
     const read = vm.refreshRecent()
     expect(late.signal?.aborted).toBe(false)
-    data['/api/requests'] = { items: [{ request_id: 'after' }] }
+    data['/api/requests'] = recentPage([recentRow('after')])
     if (mode === 'clear') vm.systemStore.historyGeneration++
     if (mode === 'replace') vm.accountsStore.accounts = [{ ...account('A'), created_at: 'replacement' }]
     if (mode === 'close') vm.closeDetails()
     if (mode === 'session') setToken(token)
     await Bun.sleep(0)
     if (mode !== 'session') expect(late.signal?.aborted).toBe(true)
-    late.resolve(Response.json({ items: [{ request_id: 'late' }] }))
+    late.resolve(Response.json(recentPage([recentRow('late')])))
     await read
     if (mode === 'session') await vm.refreshRecent()
     expect(calls).toHaveLength(mode === 'clear' ? 3 : 2)
-    expect(vm.recentRequests.value).toEqual(mode === 'clear' ? [{ request_id: 'after' }] : [])
+    expect(vm.recentRequests.value).toEqual(mode === 'clear' ? [recentRow('after')] : undefined)
     expect(vm.recentError.value).toBe('')
     expect(vm.recentLoading.value).toBe(false)
   } finally { stop() }
@@ -244,7 +342,7 @@ test('an A → B → A detail transition cancels old recent-request reads and ig
     calls.push({
       account: target.searchParams.get('account_id'),
       signal: init?.signal,
-      respond: id => resolve(Response.json({ items: [{ id }], total: 1, page: 1, page_size: 5 })),
+      respond: id => resolve(Response.json(recentPage([recentRow(id, target.searchParams.get('account_id')!)]))),
     })
   }))
   const { vm, stop } = await mount(Table)
@@ -259,18 +357,18 @@ test('an A → B → A detail transition cancels old recent-request reads and ig
     calls[0]!.respond('stale-A')
     calls[1]!.respond('stale-B')
     await Bun.sleep(0)
-    expect(vm.recentRequests.value).toEqual([])
+    expect(vm.recentRequests.value).toBeUndefined()
     expect(calls.map(call => call.signal?.aborted)).toEqual([true, true, false])
     calls[2]!.respond('current-A')
     await Bun.sleep(0)
-    expect(vm.recentRequests.value).toEqual([{ id: 'current-A' }])
+    expect(vm.recentRequests.value).toEqual([recentRow('current-A')])
     vm.detailsId.value = 'B'
     await nextTick()
   } finally { stop() }
   expect(calls[3]!.signal?.aborted).toBe(true)
   calls[3]!.respond('after-unmount')
   await Bun.sleep(0)
-  expect(vm.recentRequests.value).toEqual([])
+  expect(vm.recentRequests.value).toBeUndefined()
 })
 
 test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent calls when history is cleared: %s', async state => {
@@ -278,7 +376,7 @@ test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent ca
   const old = Promise.withResolvers<Response>()
   const fresh = Promise.withResolvers<Response>()
   const reads: (AbortSignal | null | undefined)[] = []
-  const page = (request_id: string) => Response.json({ items: [{ request_id }], total: 1, page: 1, page_size: 5 })
+  const page = (request_id: string) => Response.json(recentPage([recentRow(request_id)]))
   const unavailable = Response.json({}, { status: 503 })
   spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
     if (init?.method === 'DELETE') return deletion.promise
@@ -294,19 +392,19 @@ test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent ca
     if (state !== 'pending') {
       old.resolve(page('old'))
       await Bun.sleep(0)
-      expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
+      expect(vm.recentRequests.value).toEqual([recentRow('old')])
     }
     if (state === 'delete failed') {
       deletion.resolve(unavailable)
       await expect(cleared).rejects.toMatchObject({ status: 503 })
-      expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
+      expect(vm.recentRequests.value).toEqual([recentRow('old')])
       expect(reads).toHaveLength(1)
       return
     }
     deletion.resolve(Response.json({ removed: 1 }))
     expect(await cleared).toBe(true)
     await nextTick()
-    expect(vm.recentRequests.value).toEqual([])
+    expect(vm.recentRequests.value).toBeUndefined()
     expect(reads).toHaveLength(2)
     fresh.resolve(state === 'reload failed' ? unavailable : page('new'))
     await Bun.sleep(0)
@@ -315,7 +413,7 @@ test.each(['displayed', 'pending', 'reload failed', 'delete failed'])('recent ca
       old.resolve(page('old'))
       await Bun.sleep(0)
     }
-    expect(vm.recentRequests.value).toEqual(state === 'reload failed' ? [] : [{ request_id: 'new' }])
+    expect(vm.recentRequests.value).toEqual(state === 'reload failed' ? undefined : [recentRow('new')])
     expect(Boolean(vm.recentError.value)).toBe(state === 'reload failed')
   } finally { stop() }
 })
@@ -514,7 +612,7 @@ test('a new layout starts unfiltered even with the same Pinia and token value', 
 
 test('moving a row out of the selected group keeps its live detail and does not refetch recent calls', async () => {
   const { calls, data } = poolFixture()
-  data['/api/requests'] = { items: [{ request_id: 'kept' }] }
+  data['/api/requests'] = recentPage([recentRow('kept')])
   const props = reactive({ accounts: [account('A'), account('B')], activeId: 'A' })
   const { vm, router, stop } = await mount(Table, props)
   try {
@@ -525,7 +623,7 @@ test('moving a row out of the selected group keeps its live detail and does not 
     props.accounts = [account('B')]
     await nextTick()
     expect(vm.detailAccount.value).toMatchObject(moved)
-    expect(vm.recentRequests.value).toEqual([{ request_id: 'kept' }])
+    expect(vm.recentRequests.value).toEqual([recentRow('kept')])
     vm.closeDetails()
     await nextTick()
     props.accounts = [moved, account('B')]
@@ -548,7 +646,7 @@ test.each(['displayed', 'error', 'late', 'late error', 'created', 'legacy', 'los
     }
     const pending = mode.startsWith('late') ? hold('/api/requests') : undefined
     const linked = mode === 'late error' || mode === 'legacy' || mode === 'displayed'
-    data['/api/requests'] = { items: [{ request_id: 'old' }] }
+    data['/api/requests'] = recentPage([recentRow('old')])
     if (mode === 'error') fail.add('/api/requests')
     const { vm, router, stop } = await mount(Table, { accounts: [original], activeId: 'A' },
       linked ? '/accounts?x=1&account_id=A&x=2#keep' : '/accounts?x=1&x=2#keep')
@@ -557,14 +655,14 @@ test.each(['displayed', 'error', 'late', 'late error', 'created', 'legacy', 'los
       await Bun.sleep(0)
       if (pending) expect(pending.signal?.aborted).toBe(false)
       else if (mode === 'error') expect(vm.recentError.value).not.toBe('')
-      else expect(vm.recentRequests.value).toEqual([{ request_id: 'old' }])
+      else expect(vm.recentRequests.value).toEqual([recentRow('old')])
       data['/api/accounts'] = [replacement]
       data['/api/accounts/active'] = replacement
       if (mode === 'partial') fail.add('/rotation')
       expect(await vm.accountsStore.fetchAll()).toBe(mode !== 'partial')
       await Bun.sleep(0)
       expect(vm.detailAccount.value).toBeNull()
-      expect(vm.recentRequests.value).toEqual([])
+      expect(vm.recentRequests.value).toBeUndefined()
       expect(vm.recentError.value).toBe('')
       expect(vm.recentLoading.value).toBe(false)
       expect(vm.toast.toasts.at(-1)?.type).toBe('warning')
@@ -574,14 +672,14 @@ test.each(['displayed', 'error', 'late', 'late error', 'created', 'legacy', 'los
 
       // An explicit reopen gets a new read. Resolve the old one last.
       fail.clear()
-      data['/api/requests'] = { items: [{ request_id: 'fresh' }] }
+      data['/api/requests'] = recentPage([recentRow('fresh')])
       vm.openDetails('A')
       await Bun.sleep(0)
-      pending?.resolve(Response.json({ items: [{ request_id: 'late' }] }, { status: mode === 'late error' ? 503 : 200 }))
+      pending?.resolve(Response.json(recentPage([recentRow('late')]), { status: mode === 'late error' ? 503 : 200 }))
       await Bun.sleep(0)
       expect(vm.detailAccount.value.created_at).toBe(replacement.created_at)
       expect(vm.detailAccount.value.edit_instance).toBe(replacement.edit_instance)
-      expect(vm.recentRequests.value).toEqual([{ request_id: 'fresh' }])
+      expect(vm.recentRequests.value).toEqual([recentRow('fresh')])
       expect(vm.recentError.value).toBe('')
       expect(calls.filter(path => path === '/api/requests')).toHaveLength(2)
     } finally { stop() }
@@ -592,7 +690,7 @@ test.each([false, true])('metadata edits keep the current instance and recent re
   const { calls, data, hold, fail } = poolFixture()
   const original = { ...account('A'), edit_instance: 'a'.repeat(32), created_at: 'first' }
   const recent = pending ? hold('/api/requests') : undefined
-  data['/api/requests'] = { items: [{ request_id: 'kept' }] }
+  data['/api/requests'] = recentPage([recentRow('kept')])
   const { vm, router, stop } = await mount(Table, { accounts: [original], activeId: '' }, '/accounts?account_id=A')
   try {
     await Bun.sleep(0)
@@ -609,7 +707,7 @@ test.each([false, true])('metadata edits keep the current instance and recent re
       recent.release()
       await Bun.sleep(0)
     }
-    expect(vm.recentRequests.value).toEqual([{ request_id: 'kept' }])
+    expect(vm.recentRequests.value).toEqual([recentRow('kept')])
     expect(calls.filter(path => path === '/api/requests')).toHaveLength(1)
     expect(router.currentRoute.value.fullPath).toBe('/accounts?account_id=A')
   } finally { stop() }
@@ -628,10 +726,10 @@ test.each([true, false])('removing the last account retires the detail even if t
     expect(recent.signal?.aborted).toBe(true)
     expect(router.currentRoute.value.fullPath).toBe('/accounts?x=1#keep')
     vm.accountsStore.accounts = props.accounts = [account('A')]
-    recent.resolve(Response.json({ items: [{ request_id: 'late' }] }))
+    recent.resolve(Response.json(recentPage([recentRow('late')])))
     await Bun.sleep(0)
     expect(vm.detailAccount.value).toBeNull()
-    expect(vm.recentRequests.value).toEqual([])
+    expect(vm.recentRequests.value).toBeUndefined()
     expect(calls).toEqual(['/api/requests'])
   } finally { stop() }
 })
@@ -672,7 +770,7 @@ test('a late error from the previous detail cannot end the current loading indic
     await Bun.sleep(0)
     expect(vm.recentLoading.value).toBe(true)
     expect(vm.recentError.value).toBe('')
-    second.resolve(Response.json({ items: [] }))
+    second.resolve(Response.json(recentPage([])))
     await Bun.sleep(0)
     expect(vm.recentLoading.value).toBe(false)
     expect(vm.recentError.value).toBe('')
@@ -681,7 +779,7 @@ test('a late error from the previous detail cannot end the current loading indic
 
 test('deep links use the last account_id, preserve the fragment, and work outside the active group', async () => {
   const { calls, data } = poolFixture()
-  data['/api/requests'] = { items: [] }
+  data['/api/requests'] = recentPage([])
   const { vm, router, stop } = await mount(Table, { accounts: [account('B')], activeId: 'B' })
   try {
     vm.accountsStore.accounts = [account('A'), account('B')]
@@ -699,7 +797,7 @@ test('deep links use the last account_id, preserve the fragment, and work outsid
 
 test('choosing a row supersedes a pending missing link; the delayed URL cleanup cannot close the new detail', async () => {
   const { calls, data } = poolFixture()
-  data['/api/requests'] = { items: [] }
+  data['/api/requests'] = recentPage([])
   const { vm, router, stop } = await mount(Table, undefined, '/accounts?account_id=missing&x=3#keep')
   try {
     const gate = Promise.withResolvers<void>()
