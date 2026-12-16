@@ -457,14 +457,15 @@ test('Escape and Tab selecting or dismissing IME candidates belong to the input 
 
 // Use the same fake focus targets as the real Modal tests, but let the
 // layout handle drawer lifetime, history and the topbar handoff.
-async function mountDrawer() {
+async function mountDrawer(path = '/requests', warm = false) {
   const fixture = mountModals()
   const { outer, opener } = fixture
-  const state = { current: '/requests', position: 4 }
+  const state = { current: path, position: 4 }
   const media = Object.assign(new EventTarget(), { matches: false })
   Object.assign(window, { matchMedia: () => media, history: { state } })
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { name: 'requests', path: '/requests', component: {} }, { name: 'accounts', path: '/accounts', component: {} },
+    { name: 'settings', path: '/settings', component: {} },
   ] })
   await router.push(state.current)
   const pinia = createPinia()
@@ -481,10 +482,100 @@ async function mountDrawer() {
   app.mount({})
   const stop = cleanup!
   cleanup = () => { app.unmount(); disposePinia(pinia); stop() }
+  if (warm) {
+    await router.push(state.current = '/accounts')
+    await router.push(state.current = path)
+  }
   opener.focus()
   await layout.openSidebar()
   return { ...fixture, layout, state, router, media }
 }
+
+test.each(['accounts', 'requests'])('cold or same-page link %s still closes immediately', async name => {
+  const { layout, document, opener } = await mountDrawer()
+  layout.onNavigate(name)
+  expect(layout.sidebarOpen.value).toBe(false)
+  await nextTick()
+  expect(document.activeElement).toBe(opener)
+  expect(document.body.style.overflow).toBe('clip')
+})
+
+const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+
+test('a warm page switch keeps the outgoing list inert until the route commits', async () => {
+  const { router, state, document, layout, opener, outer } = await mountDrawer('/requests', true)
+  const moving = router.push('/accounts')
+  layout.onNavigate('accounts')
+  await nextTick()
+  expect(layout.sidebarOpen.value).toBe(true)
+  expect(document.body.style.overflow).toBe('hidden')
+  expect(document.activeElement).toBe(outer.first)
+  state.current = '/accounts'
+  state.position++
+  await moving
+  await nextTick()
+  expect(layout.sidebarOpen.value).toBe(false)
+  expect(document.activeElement).toBe(opener)
+  expect(document.body.style.overflow).toBe('clip')
+  await layout.openSidebar()
+  await nextTask()
+  expect(layout.sidebarOpen.value).toBe(true)
+})
+
+test.each(['pending', 'cancelled', 'duplicate', 'modified'])(
+  'dismiss the drawer without waiting for navigation: %s', async kind => {
+    const { router, layout, document, opener, state } = await mountDrawer('/requests', true)
+    const gate = Promise.withResolvers<boolean>()
+    router.beforeEach(() => kind === 'pending' ? gate.promise : false)
+    const moving = kind === 'modified' ? undefined : router.push(kind === 'duplicate' ? state.current : '/accounts')
+    layout.onNavigate(kind === 'duplicate' ? 'requests' : 'accounts')
+    await nextTask()
+    expect(layout.sidebarOpen.value).toBe(false)
+    expect(document.activeElement).toBe(opener)
+    expect(document.body.style.overflow).toBe('clip')
+    gate.resolve(false)
+    await moving
+    expect(router.currentRoute.value.path).toBe('/requests')
+  })
+
+test('an Escape followed by reopening retires the link fallback', async () => {
+  const { layout, document, outer, key } = await mountDrawer('/requests', true)
+  layout.onNavigate('accounts')
+  key('Escape')
+  await nextTick()
+  await layout.openSidebar()
+  await nextTask()
+  expect(layout.sidebarOpen.value).toBe(true)
+  expect(document.activeElement).toBe(outer.first)
+  expect(document.body.style.overflow).toBe('hidden')
+})
+
+test('unmount retires a pending handoff without stealing focus from the next session', async () => {
+  const { layout, document } = await mountDrawer('/requests', true)
+  layout.onNavigate('accounts')
+  cleanup!()
+  cleanup = undefined
+  document.activeElement = document.body
+  await nextTask()
+  expect(document.activeElement).toBe(document.body)
+  expect(document.body.style.overflow).toBe('clip')
+})
+
+test('a settings leave confirmation can still return focus to the menu on cancellation', async () => {
+  const { document, opener, layout, inner, key } = await mountDrawer('/settings', true)
+  layout.onNavigate('accounts')
+  await nextTick()
+  expect(document.activeElement).toBe(opener)
+  inner.props.modelValue = true
+  await nextTick(); await nextTick()
+  await nextTask()
+  expect(document.activeElement).toBe(inner.panel)
+  expect(document.body.style.overflow).toBe('hidden')
+  key('Escape')
+  await nextTick()
+  expect(document.activeElement).toBe(opener)
+  expect(document.body.style.overflow).toBe('clip')
+})
 
 test.each([false, true])('drawer recovers Tab after a label click and closes from body (shift=%s)', async shift => {
   const { document, key, outer, opener, layout } = await mountDrawer()

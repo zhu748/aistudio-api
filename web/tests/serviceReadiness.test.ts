@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import { createPinia, disposePinia } from 'pinia'
+import { h } from 'vue'
 import { routerKey } from 'vue-router'
 import { setToken, setUnauthorizedHandler } from '../src/api/client.ts'
 import { Node, renderer } from './dashboardRenderer.ts'
@@ -17,12 +18,13 @@ test('pool overview labels the same scheduler count even when none are ready', (
   } finally { app.unmount() }
 })
 
-function sidebar() {
+function sidebar(mobile = false, open = false, onNavigate?: (name: string) => void) {
   const root = new Node('root')
   const pinia = createPinia()
-  const app = renderer.createApp(Sidebar, { mobile: false, open: false }).use(pinia)
-  app.provide(routerKey, { getRoutes: () => [] } as never)
-  app.component('RouterLink', { render: () => null })
+  const app = renderer.createApp(Sidebar, { mobile, open, onNavigate }).use(pinia)
+  const requests = { name: 'requests', path: '/requests', meta: { navigation: { group: 'observability', order: 0 } } }
+  app.provide(routerKey, { getRoutes: () => onNavigate ? [requests] : [] } as never)
+  app.component('RouterLink', { render: () => h('a') })
   const saved = ['window', 'document'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
   const reads = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
   const page = Object.assign(new EventTarget(), { hidden: false })
@@ -39,7 +41,7 @@ function sidebar() {
     mounted = false
   }
   return {
-    reads, unmount, delay: () => delay,
+    root, reads, unmount, delay: () => delay,
     run() {
       if (!mounted) {
         mounted = true
@@ -71,6 +73,47 @@ function sidebar() {
 
 // Allow the response body and Vue's queued render to finish, without running a poll timer.
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+
+test('the drawer reports the destination before RouterLink can open the settings leave prompt', () => {
+  const visits: string[] = []
+  const ui = sidebar(true, true, name => visits.push(name))
+  try {
+    ui.reads.mockResolvedValueOnce(Response.json({ ready: true }))
+    ui.run()
+    const link = ui.root.find('a')[0]!
+    expect(link.props.to).toBe('/requests')
+    const activate = link.props.onClickCapture as (event: Event) => void
+    expect(typeof activate).toBe('function')
+    const event = new Event('click', { cancelable: true })
+    activate(event)
+    expect(visits).toEqual(['requests'])
+    expect(event.defaultPrevented).toBe(false)
+  } finally { ui.close() }
+})
+
+test.each([[true, false], [true, true], [false, false]])(
+  'only the closing drawer shields the page under its moving inert panel (mobile=%s open=%s)', (mobile, open) => {
+    const ui = sidebar(mobile, open)
+    try {
+      ui.reads.mockResolvedValueOnce(Response.json({ ready: true }))
+      ui.run()
+      const drawer = ui.root.find('aside')[0]!
+      const frame = drawer.parent!
+      expect(drawer.props.inert).toBe(mobile && !open)
+      expect(drawer.props.role).toBe(open ? 'dialog' : undefined)
+      expect(frame.props.inert).toBeUndefined()
+      expect(String(frame.props.class)).toContain('motion-reduce:transition-none')
+      expect(String(frame.props.class).includes('-translate-x-full')).toBe(mobile && !open)
+      expect(String(frame.props.class).includes('touch-pinch-zoom')).toBe(mobile && !open)
+      const downOnFrame = frame.props.onPointerdown as (event: Event) => void
+      for (const target of [frame, drawer]) {
+        const down = new Event('pointerdown', { cancelable: true })
+        Object.defineProperties(down, { currentTarget: { value: frame }, target: { value: target } })
+        downOnFrame(down)
+        expect(down.defaultPrevented).toBe(target === frame)
+      }
+    } finally { ui.close() }
+  })
 
 test('sidebar separates local candidates from model health and clears old details on incomplete reads', async () => {
   const ui = sidebar()

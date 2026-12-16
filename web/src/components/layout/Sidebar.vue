@@ -3,14 +3,14 @@ import { computed, ref } from 'vue'
 import { Key, LogOut, Copy, Check, X } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
-import { useRouter } from 'vue-router'
+import { useRouter, type RouteRecordNameGeneric } from 'vue-router'
 import { useSystemHealth } from '@/composables/useSystemHealth.ts'
 import { useClipboard } from '@/composables/useClipboard.ts'
 import type { RouteGroup } from '@/router/index.ts'
 import GatewayMark from './GatewayMark.vue'
 
 defineProps<{ mobile: boolean; open: boolean }>()
-const emit = defineEmits<{ close: []; navigate: []; openTokenModal: []; logout: [] }>()
+const emit = defineEmits<{ close: []; navigate: [name: RouteRecordNameGeneric]; openTokenModal: []; logout: [] }>()
 
 const authStore = useAuthStore()
 const accountsStore = useAccountsStore()
@@ -86,173 +86,182 @@ function copyEndpoint(item: typeof protocolEndpoints[number]) {
     @click="emit('close')"
   />
 
-  <aside
-    id="console-navigation"
-    ref="panel"
-    :role="mobile && open ? 'dialog' : undefined"
-    :aria-modal="mobile && open ? true : undefined"
-    aria-label="控制台导航"
-    :inert="mobile && !open"
-    :aria-hidden="mobile && !open ? true : undefined"
-    class="gateway-sidebar fixed inset-y-0 left-0 z-40 flex max-w-[calc(100%-2rem)] flex-col text-slate-300 transition-transform duration-200 motion-reduce:transition-none"
-    :class="mobile && !open ? '-translate-x-full' : 'translate-x-0'"
+  <!-- inert makes the leaving panel transparent to hit testing. Keep its
+       moving footprint (only) between a second tap and the new page. -->
+  <div
+    class="gateway-sidebar fixed inset-y-0 left-0 z-40 max-w-[calc(100%-2rem)] transition-transform duration-200 motion-reduce:transition-none"
+    :class="mobile && !open ? '-translate-x-full overflow-hidden overscroll-contain touch-pinch-zoom' : 'translate-x-0'"
+    @pointerdown.self.prevent
   >
-    <div class="gateway-sidebar-brand">
-      <GatewayMark class="h-9 w-9" />
-      <div class="min-w-0 flex-1">
-        <div class="truncate text-[15px] font-semibold tracking-tight text-white">
-          AI Studio Gateway
-        </div>
-        <div class="mt-0.5 font-mono text-[10px] font-medium tracking-[.16em] text-slate-400">
-          MANAGEMENT CONSOLE
-        </div>
-      </div>
-      <button
-        v-if="mobile"
-        ref="closeButton"
-        type="button"
-        aria-label="关闭导航"
-        class="sidebar-icon-button -mr-2"
-        @click="emit('close')"
-      >
-        <X
-          :size="18"
-          aria-hidden="true"
-        />
-      </button>
-    </div>
-
-    <div class="flex-1 overflow-y-auto overscroll-contain px-3 py-5">
-      <nav
-        aria-label="主导航"
-        class="flex flex-col gap-5"
-      >
-        <div
-          v-for="group in navGroups"
-          :key="group.label"
-        >
-          <div class="sidebar-section-label">
-            {{ group.label }}
+    <aside
+      id="console-navigation"
+      ref="panel"
+      :role="mobile && open ? 'dialog' : undefined"
+      :aria-modal="mobile && open ? true : undefined"
+      aria-label="控制台导航"
+      :inert="mobile && !open"
+      :aria-hidden="mobile && !open ? true : undefined"
+      class="flex h-full flex-col text-slate-300"
+    >
+      <div class="gateway-sidebar-brand">
+        <GatewayMark class="h-9 w-9" />
+        <div class="min-w-0 flex-1">
+          <div class="truncate text-[15px] font-semibold tracking-tight text-white">
+            AI Studio Gateway
           </div>
-          <div class="grid gap-1">
-            <router-link
-              v-for="item in group.items"
-              :key="item.path"
-              :to="item.path"
-              class="sidebar-link"
-              @click="emit('navigate')"
+          <div class="mt-0.5 font-mono text-[10px] font-medium tracking-[.16em] text-slate-400">
+            MANAGEMENT CONSOLE
+          </div>
+        </div>
+        <button
+          v-if="mobile"
+          ref="closeButton"
+          type="button"
+          aria-label="关闭导航"
+          class="sidebar-icon-button -mr-2"
+          @click="emit('close')"
+        >
+          <X
+            :size="18"
+            aria-hidden="true"
+          />
+        </button>
+      </div>
+
+      <div class="flex-1 overflow-y-auto overscroll-contain px-3 py-5">
+        <nav
+          aria-label="主导航"
+          class="flex flex-col gap-5"
+        >
+          <div
+            v-for="group in navGroups"
+            :key="group.label"
+          >
+            <div class="sidebar-section-label">
+              {{ group.label }}
+            </div>
+            <div class="grid gap-1">
+              <router-link
+                v-for="item in group.items"
+                :key="item.path"
+                :to="item.path"
+                class="sidebar-link"
+                @click.capture="emit('navigate', item.name)"
+              >
+                <component
+                  :is="item.icon"
+                  class="sidebar-link-icon"
+                  aria-hidden="true"
+                />
+                <span class="min-w-0 flex-1 truncate">{{ item.title }}</span>
+                <span
+                  v-if="item.name === 'accounts' && accountCountBadge"
+                  class="sidebar-count"
+                  title="调度统计，不检查本地凭据"
+                >
+                  {{ accountCountBadge }}
+                </span>
+              </router-link>
+            </div>
+          </div>
+        </nav>
+
+        <div class="mt-6 border-t border-white/10 pt-4">
+          <div class="sidebar-section-label mb-2">
+            协议端点
+          </div>
+          <div class="grid gap-1.5">
+            <button
+              v-for="ep in protocolEndpoints"
+              :key="ep.id"
+              type="button"
+              class="sidebar-endpoint"
+              :aria-label="`复制 ${ep.label} Base URL`"
+              :title="`复制 ${ep.label} Base URL`"
+              @click="copyEndpoint(ep)"
             >
-              <component
-                :is="item.icon"
-                class="sidebar-link-icon"
+              <span>{{ ep.label }}</span>
+              <span class="ml-auto font-mono text-[11px] text-slate-300">{{ ep.path }}</span>
+              <Check
+                v-if="copied === ep.id"
+                class="h-3 w-3 text-emerald-400"
                 aria-hidden="true"
               />
-              <span class="min-w-0 flex-1 truncate">{{ item.title }}</span>
-              <span
-                v-if="item.name === 'accounts' && accountCountBadge"
-                class="sidebar-count"
-                title="调度统计，不检查本地凭据"
-              >
-                {{ accountCountBadge }}
-              </span>
-            </router-link>
+              <Copy
+                v-else
+                class="h-3 w-3 text-slate-400"
+                aria-hidden="true"
+              />
+            </button>
           </div>
         </div>
-      </nav>
+      </div>
 
-      <div class="mt-6 border-t border-white/10 pt-4">
-        <div class="sidebar-section-label mb-2">
-          协议端点
-        </div>
-        <div class="grid gap-1.5">
-          <button
-            v-for="ep in protocolEndpoints"
-            :key="ep.id"
-            type="button"
-            class="sidebar-endpoint"
-            :aria-label="`复制 ${ep.label} Base URL`"
-            :title="`复制 ${ep.label} Base URL`"
-            @click="copyEndpoint(ep)"
+      <div
+        ref="noticeHost"
+        class="shrink-0"
+      />
+
+      <div class="grid gap-2 border-t border-white/10 p-3">
+        <button
+          v-if="authStore.authEnabled"
+          type="button"
+          class="sidebar-link text-left"
+          @click="emit('openTokenModal')"
+        >
+          <Key
+            class="sidebar-link-icon"
+            aria-hidden="true"
+          />
+          <span>登录会话</span>
+        </button>
+        <div class="flex min-h-10 items-center gap-2 rounded-lg border border-white/10 bg-white/5 pl-3 pr-1">
+          <div
+            role="status"
+            class="flex min-w-0 flex-1 items-center gap-2 text-xs text-slate-200"
+            :title="readiness ? '就绪探测要求本地凭据可读，允许部分模型冷却。不验证上游。' : undefined"
           >
-            <span>{{ ep.label }}</span>
-            <span class="ml-auto font-mono text-[11px] text-slate-300">{{ ep.path }}</span>
-            <Check
-              v-if="copied === ep.id"
-              class="h-3 w-3 text-emerald-400"
+            <span
+              class="sidebar-status-dot"
+              :data-state="healthState"
               aria-hidden="true"
             />
-            <Copy
-              v-else
-              class="h-3 w-3 text-slate-400"
+            <span>
+              {{ healthLabel }}
+              <span
+                v-if="healthDetail"
+                class="block text-[11px] text-slate-300"
+              >{{ healthDetail }}</span>
+            </span>
+          </div>
+          <button
+            v-if="authStore.authEnabled"
+            type="button"
+            aria-label="退出登录"
+            title="退出登录"
+            class="sidebar-icon-button hover:text-rose-300"
+            @click="emit('logout')"
+          >
+            <LogOut
+              :size="15"
               aria-hidden="true"
             />
           </button>
         </div>
       </div>
-    </div>
-
-    <div
-      ref="noticeHost"
-      class="shrink-0"
-    />
-
-    <div class="grid gap-2 border-t border-white/10 p-3">
-      <button
-        v-if="authStore.authEnabled"
-        type="button"
-        class="sidebar-link text-left"
-        @click="emit('openTokenModal')"
-      >
-        <Key
-          class="sidebar-link-icon"
-          aria-hidden="true"
-        />
-        <span>登录会话</span>
-      </button>
-      <div class="flex min-h-10 items-center gap-2 rounded-lg border border-white/10 bg-white/5 pl-3 pr-1">
-        <div
-          role="status"
-          class="flex min-w-0 flex-1 items-center gap-2 text-xs text-slate-200"
-          :title="readiness ? '就绪探测要求本地凭据可读，允许部分模型冷却。不验证上游。' : undefined"
-        >
-          <span
-            class="sidebar-status-dot"
-            :data-state="healthState"
-            aria-hidden="true"
-          />
-          <span>
-            {{ healthLabel }}
-            <span
-              v-if="healthDetail"
-              class="block text-[11px] text-slate-300"
-            >{{ healthDetail }}</span>
-          </span>
-        </div>
-        <button
-          v-if="authStore.authEnabled"
-          type="button"
-          aria-label="退出登录"
-          title="退出登录"
-          class="sidebar-icon-button hover:text-rose-300"
-          @click="emit('logout')"
-        >
-          <LogOut
-            :size="15"
-            aria-hidden="true"
-          />
-        </button>
-      </div>
-    </div>
-  </aside>
+    </aside>
+  </div>
 </template>
 
 <style scoped>
 .gateway-sidebar {
   width: var(--gateway-sidebar-width);
+}
+.gateway-sidebar > aside {
   background: #101324;
   border-right: 1px solid #272b42;
 }
-.gateway-sidebar[aria-modal="true"] { box-shadow: 12px 0 36px rgb(11 14 26 / 18%); }
+.gateway-sidebar > aside[aria-modal="true"] { box-shadow: 12px 0 36px rgb(11 14 26 / 18%); }
 .gateway-sidebar-brand {
   display: flex;
   flex: none;

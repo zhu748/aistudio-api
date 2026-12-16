@@ -89,8 +89,25 @@ function restoreNavigationFocus() {
   }
 }
 
+// For an already-loaded route, let the visit watcher close the drawer
+// in the destination render. Restoring focus first forces the browser to
+// restyle a whole outgoing list just to remove inert before discarding it.
+// Keep just route names, not the visited URLs or the pages themselves.
+const visited = new Set([route.name])
+let drawerFallback: ReturnType<typeof setTimeout> | undefined
+function onNavigate(name: typeof route.name) {
+  if (!sidebarOpen.value) return
+  // The sidebar emits in capture, before RouterLink starts a settings
+  // leave confirmation. Its opener must be the menu, not an inert link.
+  if (route.name === 'settings' || name === route.name || !visited.has(name)) return void closeSidebar()
+  // A guard, cancelled navigation or modified click may not commit.
+  drawerFallback ??= setTimeout(() => void closeSidebar(), 0)
+}
+
 async function closeSidebar() {
   if (!sidebarOpen.value) return
+  clearTimeout(drawerFallback)
+  drawerFallback = undefined
   const wasTop = isTopModal(drawerId)
   removeModal(drawerId)
   sidebarOpen.value = false
@@ -138,7 +155,10 @@ function handleViewportChange(event: MediaQueryListEvent) {
 
 // Back/Forward can reuse the same view, even at an identical URL. A
 // replacement (e.g. a corrected page number) isn't a new history entry.
-watch([() => route.name, () => historyEntry(route.fullPath)?.position], () => void closeSidebar())
+watch([() => route.name, () => historyEntry(route.fullPath)?.position], () => {
+  visited.add(route.name)
+  void closeSidebar()
+})
 
 onMounted(() => {
   desktopQuery.addEventListener('change', handleViewportChange)
@@ -149,6 +169,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(drawerFallback)
   desktopQuery.removeEventListener('change', handleViewportChange)
   removeModal(drawerId)
 })
@@ -168,7 +189,7 @@ onBeforeUnmount(() => {
       :mobile="mobile"
       :open="sidebarOpen"
       @close="closeSidebar()"
-      @navigate="closeSidebar()"
+      @navigate="onNavigate"
       @open-token-modal="openTokenModal"
       @logout="handleLogout"
     />
