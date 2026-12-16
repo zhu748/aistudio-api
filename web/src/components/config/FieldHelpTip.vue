@@ -3,23 +3,7 @@ import { ref, useId, nextTick, watch, onUnmounted } from 'vue'
 import { HelpCircle, CheckCircle2 } from 'lucide-vue-next'
 import { CONFIG_SCHEMA } from './schema.ts'
 
-const props = withDefaults(
-  defineProps<{
-    schemaKey?: string
-    title?: string
-    content?: string
-    explanation?: string
-    recommended?: string | number | boolean
-  }>(),
-  {
-    schemaKey: undefined,
-    title: undefined,
-    content: undefined,
-    explanation: undefined,
-    // Explicitly default to undefined so Vue does not coerce missing boolean union prop to false
-    recommended: undefined,
-  }
-)
+const props = defineProps<{ schemaKey?: string }>()
 
 const show = ref(false)
 const pinned = ref(false)
@@ -30,10 +14,7 @@ const boxStyle = ref<{ top: string; left: string }>({ top: '0px', left: '0px' })
 let hideTimer: ReturnType<typeof setTimeout> | null = null
 
 const fieldDef = props.schemaKey ? CONFIG_SCHEMA[props.schemaKey] : null
-const displayTitle = props.title || fieldDef?.title || ''
-const displayContent = props.content || fieldDef?.description || ''
-const displayExplanation = props.explanation || fieldDef?.explanation || ''
-const displayRecommended = props.recommended !== undefined ? props.recommended : fieldDef?.recommendedValue
+const displayTitle = fieldDef?.title || ''
 
 function updatePosition() {
   const el = triggerRef.value
@@ -177,22 +158,22 @@ onUnmounted(() => {
           </div>
 
           <div class="text-slate-300 leading-relaxed text-[11px]">
-            {{ displayContent }}
+            {{ fieldDef?.description }}
           </div>
 
           <div
-            v-if="displayExplanation"
+            v-if="fieldDef?.explanation"
             class="text-slate-400 text-[11px] leading-relaxed pt-1 border-t border-slate-800/80"
           >
-            <strong class="text-slate-300">业务原理:</strong> {{ displayExplanation }}
+            <strong class="text-slate-300">业务原理:</strong> {{ fieldDef.explanation }}
           </div>
 
           <div
-            v-if="displayRecommended !== undefined"
+            v-if="fieldDef?.recommendedValue !== undefined"
             class="flex items-center gap-1.5 text-[11px] text-emerald-400 font-semibold bg-emerald-950/60 px-2 py-1 rounded-lg border border-emerald-800/60"
           >
             <CheckCircle2 class="w-3.5 h-3.5 shrink-0 text-emerald-400" />
-            <span>推荐配置: {{ String(displayRecommended) }}</span>
+            <span>推荐配置: {{ String(fieldDef.recommendedValue) }}</span>
           </div>
         </div>
       </Transition>

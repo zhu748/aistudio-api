@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createRenderer, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { CONFIG_SCHEMA } from '../src/components/config/schema.ts'
 
 plugin({ name: 'field-help-fixture', setup(build) {
   build.onLoad({ filter: /\/FieldHelpTip\.vue$/ }, async ({ path }) => {
@@ -53,4 +54,13 @@ test('only an open help tip follows scrolling and it releases listeners on close
     }
   }
   expect(listeners.size).toBe(0)
+})
+
+test('searchable dictionary keys resolve to the same help entry', () => {
+  for (const entry of Object.values(CONFIG_SCHEMA)) {
+    expect(CONFIG_SCHEMA[entry.key]).toBe(entry)
+  }
+  expect(CONFIG_SCHEMA['generation.thinking_level'].title).toBe('思考强度等级')
+  expect(CONFIG_SCHEMA['profile.is_image_model'].recommendedValue).toBe(true)
+  expect(CONFIG_SCHEMA['profile.name'].recommendedValue).toBeUndefined()
 })
