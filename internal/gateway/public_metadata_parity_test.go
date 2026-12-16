@@ -15,9 +15,38 @@ func TestPublicModelMetadataDoesNotInventSupportedMethods(t *testing.T) {
 		{[]any{"batchGenerateContent", "createCachedContent"}, []string{}},
 		{[]any{"batchGenerateContent", "countTokens"}, []string{"countTokens"}},
 	} {
-		row := formatModelEntry(map[string]any{"id": "public-fixture", "supportedGenerationMethods": tc.methods})
-		if got := row["supportedGenerationMethods"]; !reflect.DeepEqual(got, tc.want) {
+		d := Discovery{models: []map[string]any{{"id": "public-fixture", "supportedGenerationMethods": tc.methods}}}
+		if got := d.ListModelsResponse()[0]["supportedGenerationMethods"]; !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("catalog methods %v: got %#v, want %#v", tc.methods, got, tc.want)
 		}
+	}
+}
+
+func TestCatalogProjectionDefaultsAndOwnership(t *testing.T) {
+	d := &Discovery{models: []map[string]any{nil, {
+		"id": "shown", "aliases": []string{"alias"}, "version": "  ",
+		"temperature": 0, "inputTokenLimit": nil, "topK": 0,
+		"supportedGenerationMethods": []string{"countTokens", "createCachedContent"},
+	}}}
+	d.reindexLocked()
+	want := map[string]any{
+		"name": "models/shown", "displayName": "shown", "version": "001",
+		"description": "Google shown model", "inputTokenLimit": nil, "outputTokenLimit": 8192,
+		"temperature": 0, "topK": 0, "topP": 0.95, "supportedGenerationMethods": []string{"countTokens"},
+	}
+	list := d.ListModelsResponse()
+	if len(list) != 1 || !reflect.DeepEqual(list[0], want) {
+		t.Fatalf("list = %#v", list)
+	}
+	list[0]["displayName"] = "changed"
+	list[0]["supportedGenerationMethods"].([]string)[0] = "changed"
+	alias, ok := d.GetModel("models/ALIAS")
+	want["name"] = "models/ALIAS"
+	if !ok || !reflect.DeepEqual(alias, want) {
+		t.Fatalf("alias = %#v, found = %t", alias, ok)
+	}
+	alias["supportedGenerationMethods"].([]string)[0] = "changed"
+	if methods := d.GetCachedModelInfo("shown")["supportedGenerationMethods"]; !reflect.DeepEqual(methods, []string{"countTokens", "createCachedContent"}) {
+		t.Fatalf("cached methods = %#v", methods)
 	}
 }

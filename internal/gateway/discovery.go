@@ -627,13 +627,15 @@ func (d *Discovery) GetCachedModelInfo(model string) map[string]any {
 	name := modeldefs.NormalizeModelName(model)
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	return cloneModelMap(d.cachedModelLocked(name))
+}
+
+// The caller must copy or project the row before releasing the read lock.
+func (d *Discovery) cachedModelLocked(name string) map[string]any {
 	if m, ok := d.byID[name]; ok {
-		return cloneModelMap(m)
+		return m
 	}
-	if m, ok := d.byAlias[name]; ok {
-		return cloneModelMap(m)
-	}
-	return nil
+	return d.byAlias[name]
 }
 
 func iterPaidModelRules(raw any) []map[string]any {
@@ -846,36 +848,42 @@ func (d *Discovery) IsModelAllowedForTier(model, tier string) bool {
 	return false
 }
 
-func formatModelEntry(m map[string]any) map[string]any {
-	id, _ := m["id"].(string)
-	if id == "" {
-		return nil
+// Snapshot only the public fields under the read lock. Formatting and
+// method filtering happen after release, just like the raw catalog path.
+type catalogRow struct {
+	id, display, version                   string
+	description, methods                   any
+	input, output, temperature, topP, topK any
+}
+
+func readCatalogRow(m map[string]any) (r catalogRow) {
+	// Defaults only replace missing keys, not explicit null or zero.
+	value := func(key string, fallback any) any {
+		if v, ok := m[key]; ok {
+			return v
+		}
+		return fallback
 	}
-	display, _ := m["displayName"].(string)
-	if display == "" {
-		display = id
+	r.id, _ = m["id"].(string)
+	r.display, _ = m["displayName"].(string)
+	r.version, _ = m["version"].(string)
+	r.description, r.methods = m["description"], m["supportedGenerationMethods"]
+	r.input, r.output = value("inputTokenLimit", 1048576), value("outputTokenLimit", 8192)
+	r.temperature, r.topP, r.topK = value("temperature", 1.0), value("topP", 0.95), value("topK", 64)
+	return r
+}
+
+func (r catalogRow) entry(requested string) map[string]any {
+	if r.display == "" {
+		r.display = r.id
 	}
-	version, _ := m["version"].(string)
-	if strings.TrimSpace(version) == "" {
-		version = "001"
+	if strings.TrimSpace(r.version) == "" {
+		r.version = "001"
 	}
-	entry := map[string]any{
-		"name":        "models/" + id,
-		"displayName": display,
-		"description": m["description"],
-		"version":     version,
+	if r.description == nil || r.description == "" {
+		r.description = "Google " + r.display + " model"
 	}
-	if v, ok := m["inputTokenLimit"]; ok {
-		entry["inputTokenLimit"] = v
-	} else {
-		entry["inputTokenLimit"] = 1048576
-	}
-	if v, ok := m["outputTokenLimit"]; ok {
-		entry["outputTokenLimit"] = v
-	} else {
-		entry["outputTokenLimit"] = 8192
-	}
-	methods := stringSliceAny(m["supportedGenerationMethods"])
+	methods := stringSliceAny(r.methods)
 	filtered := make([]string, 0, len(methods))
 	for _, method := range methods {
 		if method != "createCachedContent" && method != "batchGenerateContent" {
@@ -887,35 +895,31 @@ func formatModelEntry(m map[string]any) map[string]any {
 	if len(methods) == 0 {
 		filtered = []string{"generateContent", "countTokens"}
 	}
-	entry["supportedGenerationMethods"] = filtered
-	if v, ok := m["temperature"]; ok {
-		entry["temperature"] = v
-	} else {
-		entry["temperature"] = 1.0
+	// Display defaults use the canonical ID even when the caller asked for an alias.
+	if requested != "" && !strings.EqualFold(r.id, requested) {
+		r.id = requested
 	}
-	if v, ok := m["topP"]; ok {
-		entry["topP"] = v
-	} else {
-		entry["topP"] = 0.95
+	return map[string]any{
+		"name": "models/" + r.id, "displayName": r.display,
+		"description": r.description, "version": r.version,
+		"inputTokenLimit": r.input, "outputTokenLimit": r.output,
+		"temperature": r.temperature, "topP": r.topP, "topK": r.topK,
+		"supportedGenerationMethods": filtered,
 	}
-	if v, ok := m["topK"]; ok {
-		entry["topK"] = v
-	} else {
-		entry["topK"] = 64
-	}
-	if entry["description"] == nil || entry["description"] == "" {
-		entry["description"] = "Google " + display + " model"
-	}
-	return entry
 }
 
 // ListModelsResponse returns a Gemini-shaped model list.
 func (d *Discovery) ListModelsResponse() []map[string]any {
-	models := d.Models()
-	out := make([]map[string]any, 0, len(models))
-	for _, m := range models {
-		if entry := formatModelEntry(m); entry != nil {
-			out = append(out, entry)
+	d.mu.RLock()
+	rows := make([]catalogRow, len(d.models))
+	for i, m := range d.models {
+		rows[i] = readCatalogRow(m)
+	}
+	d.mu.RUnlock()
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		if row.id != "" {
+			out = append(out, row.entry(""))
 		}
 	}
 	return out
@@ -924,16 +928,12 @@ func (d *Discovery) ListModelsResponse() []map[string]any {
 // GetModel returns one Gemini-shaped model entry (matching id or alias) in O(1).
 func (d *Discovery) GetModel(model string) (map[string]any, bool) {
 	cleanRequested := strings.TrimPrefix(strings.TrimSpace(model), "models/")
-	info := d.GetCachedModelInfo(model)
-	if info == nil {
+	name := strings.ToLower(cleanRequested)
+	d.mu.RLock()
+	row := readCatalogRow(d.cachedModelLocked(name))
+	d.mu.RUnlock()
+	if row.id == "" {
 		return nil, false
 	}
-	entry := formatModelEntry(info)
-	if entry == nil {
-		return nil, false
-	}
-	if cleanRequested != "" && !strings.EqualFold(strings.TrimPrefix(stringValue(entry["name"]), "models/"), cleanRequested) {
-		entry["name"] = "models/" + cleanRequested
-	}
-	return entry, true
+	return row.entry(cleanRequested), true
 }
