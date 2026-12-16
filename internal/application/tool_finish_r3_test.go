@@ -13,26 +13,30 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 		}}}
 	}
 	for _, tc := range []struct {
-		name, chat, claude string
-		parts              []any
-		hasTool            bool
+		name, finish, chat, claude string
+		parts                      []any
+		hasTool                    bool
 	}{
-		{"tool_then_stop", "tool_calls", "tool_use", []any{call, part("visible <EN"), part("D> discarded")}, true},
-		{"stop_then_tool", "stop", "stop_sequence", []any{part("visible <EN"), part("D> discarded"), call}, false},
+		{"tool_then_stop", "STOP", "tool_calls", "tool_use", []any{call, part("visible <EN"), part("D> discarded")}, true},
+		{"stop_then_tool", "STOP", "stop", "stop_sequence", []any{part("visible <EN"), part("D> discarded"), call}, false},
+		{"filtered", "SAFETY", "content_filter", "refusal", []any{call, part("visible <EN"), part("D> discarded")}, false},
+		{"truncated", "MAX_TOKENS", "length", "max_tokens", []any{part("visible <END> discarded"), call}, false},
+		{"unknown", "SAFETY_FUTURE", "length", "max_tokens", []any{call, part("visible <END> discarded")}, false},
+		{"empty", "", "length", "max_tokens", []any{part("visible <END> discarded")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := frame("STOP", tc.parts...)
+			v := frame(tc.finish, tc.parts...)
 			newStream := func() <-chan map[string]any {
 				ch := make(chan map[string]any, len(tc.parts)+1)
 				for _, p := range tc.parts {
 					ch <- frame("", p)
 				}
-				ch <- frame("STOP")
+				ch <- frame(tc.finish)
 				close(ch)
 				return ch
 			}
 			wantSequence := any(nil)
-			if !tc.hasTool {
+			if tc.claude == "stop_sequence" {
 				wantSequence = "<END>"
 			}
 
@@ -87,5 +91,16 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 				t.Errorf("streamed Claude text=%q tool=%t finish=%v stop=%v", claudeText, claudeTool, claudeFinish, claudeSequence)
 			}
 		})
+	}
+}
+
+func TestResponsesMissingFirstCandidateIsIncomplete(t *testing.T) {
+	other := map[string]any{"finishReason": "STOP"}
+	for _, candidates := range [][]any{nil, {}, {nil, other}, {"bad", other}, {map[string]any{}, other}} {
+		resp := ResponsesResponseWithContext(t.Context(), map[string]any{"candidates": candidates}, "fixture")
+		output, _ := resp["output"].([]any)
+		if resp["status"] != "incomplete" || pickMap(resp, "incomplete_details")["reason"] != "max_output_tokens" || output == nil || len(output) != 0 {
+			t.Errorf("candidates %v: %v", candidates, resp)
+		}
 	}
 }

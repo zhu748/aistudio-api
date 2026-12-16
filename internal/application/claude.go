@@ -555,7 +555,6 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	candidates, _ := gemini["candidates"].([]any)
 	var blocks []any
 	rawFinish := ""
-	var stopSequence any
 	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
 	hasToolUse := false
 	var blockType, signature string
@@ -668,11 +667,7 @@ func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, reque
 	}
 	flushPending()
 	flushText()
-	stopReason := claudeStopReason(rawFinish, hasToolUse)
-	if !hasToolUse && stops.Matched() && upstreamStoppedNormally(rawFinish) {
-		stopReason = "stop_sequence"
-		stopSequence = stops.Hit()
-	}
+	stopReason, stopSequence := claudeStopReason(rawFinish, hasToolUse, stops.Hit())
 	if len(blocks) == 0 {
 		blocks = []any{}
 		if upstreamStoppedNormally(rawFinish) {
@@ -703,23 +698,20 @@ func claudeMediaNotice(part map[string]any) string {
 	return "[" + kind + " output is unavailable in the Claude Messages format. Use the native Gemini endpoint for binary output.]"
 }
 
-func claudeStopReason(raw string, hasToolUse bool) string {
-	switch raw {
-	case "STOP":
+func claudeStopReason(raw string, hasToolUse bool, hit string) (reason string, sequence any) {
+	if upstreamStoppedNormally(raw) {
 		if hasToolUse {
-			return "tool_use"
+			return "tool_use", nil
 		}
-		return "end_turn"
-	case "MAX_TOKENS":
-		return "max_tokens"
-	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
-		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
-		"LANGUAGE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
-		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
-		return "refusal"
-	default:
-		return "max_tokens"
+		if hit != "" {
+			return "stop_sequence", hit
+		}
+		return "end_turn", nil
 	}
+	if compatFilteredFinish(raw) {
+		return "refusal", nil
+	}
+	return "max_tokens", nil
 }
 
 func encodeSignatureEnvelope(sig string) string {
@@ -975,12 +967,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 				return
 			}
 		}
-		stopReason := claudeStopReason(rawFinish, hasToolUse)
-		var stopSeqVal any
-		if !hasToolUse && stopBuf.Matched() && upstreamStoppedNormally(rawFinish) {
-			stopReason = "stop_sequence"
-			stopSeqVal = stopBuf.Hit()
-		}
+		stopReason, stopSeqVal := claudeStopReason(rawFinish, hasToolUse, stopBuf.Hit())
 		if !emitStreamEvent(ctx, out, StreamEvent{Event: "message_delta", Data: map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": stopSeqVal},

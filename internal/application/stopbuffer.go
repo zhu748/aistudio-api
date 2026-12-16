@@ -6,6 +6,19 @@ func upstreamStoppedNormally(finish string) bool {
 	return finish == "STOP"
 }
 
+// Only these explicit finish reasons map to a filter or refusal. Unknown
+// reasons, like missing ones, indicate an incomplete turn.
+func compatFilteredFinish(raw string) bool {
+	switch raw {
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
+		"LANGUAGE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
+		return true
+	}
+	return false
+}
+
 type kmpStopPattern struct {
 	seq    string
 	prefix []int

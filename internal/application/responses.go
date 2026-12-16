@@ -602,18 +602,14 @@ func responsesToolOutput(output any) (string, []map[string]any, error) {
 	return "", nil, nil
 }
 
-func responsesIncompleteReason(finishReason string) string {
-	switch finishReason {
-	case "STOP":
-		return ""
-	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
-		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
-		"LANGUAGE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
-		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
-		return "content_filter"
-	default:
-		return "max_output_tokens"
+func responsesFinish(raw string) (status, incompleteReason string) {
+	if upstreamStoppedNormally(raw) {
+		return "completed", ""
 	}
+	if compatFilteredFinish(raw) {
+		return "incomplete", "content_filter"
+	}
+	return "incomplete", "max_output_tokens"
 }
 
 // ResponseError.code is a closed enum, distinct from an HTTP error's
@@ -679,21 +675,19 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	resp := responsesBase(requestedModel, opts)
 	resp["usage"] = responsesUsageFromGemini(pickMap(gemini, "usageMetadata"))
 	candidates, _ := gemini["candidates"].([]any)
-	output := []any{}
-	status := "incomplete"
-	incompleteReason := "max_output_tokens"
+	var cm map[string]any
 	if len(candidates) > 0 {
-		cm := asMap(candidates[0])
-		rawFinish := pickString(cm, "finishReason")
-		incompleteReason = responsesIncompleteReason(rawFinish)
-		if incompleteReason == "" {
-			if opts.singleToolCall() && countCompatBatchCalls(nil, gemini, 1) > 1 {
-				err := parallelToolCallError(ctx)
-				setResponsesFailure(resp, err.Status, err.Message)
-				return resp
-			}
-			status = "completed"
-		}
+		cm = asMap(candidates[0])
+	}
+	rawFinish := pickString(cm, "finishReason")
+	status, incompleteReason := responsesFinish(rawFinish)
+	if status == "completed" && opts.singleToolCall() && countCompatBatchCalls(nil, gemini, 1) > 1 {
+		err := parallelToolCallError(ctx)
+		setResponsesFailure(resp, err.Status, err.Message)
+		return resp
+	}
+	output := []any{}
+	if cm != nil {
 		var reasoningTexts, messageTexts []string
 		var reasoningSig string
 		flushReasoning := func(itemStatus string) {
@@ -787,16 +781,13 @@ func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, re
 	}
 	resp["status"] = status
 	resp["output"] = output
-	if status == "incomplete" && incompleteReason != "" {
+	if incompleteReason != "" {
 		resp["incomplete_details"] = map[string]any{"reason": incompleteReason}
 	}
 	return resp
 }
 
 func responsesReasoningItem(text, sig string, includeEncrypted bool, status string) map[string]any {
-	if status == "" {
-		status = "completed"
-	}
 	summary := []any{}
 	if text != "" || sig != "" {
 		summary = append(summary, map[string]any{"type": "summary_text", "text": text})
@@ -1147,11 +1138,7 @@ func ResponsesStreamWithContext(ctx context.Context, frames <-chan map[string]an
 				}
 			}
 		}
-		status := "completed"
-		incompleteReason := responsesIncompleteReason(finish)
-		if incompleteReason != "" {
-			status = "incomplete"
-		}
+		status, incompleteReason := responsesFinish(finish)
 		if ctx.Err() != nil || !closeReasoning(status) || !closeMessage(status) {
 			return
 		}

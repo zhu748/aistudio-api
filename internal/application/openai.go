@@ -1120,22 +1120,16 @@ func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, reque
 }
 
 func openAIFinishReason(raw string, hasTools bool) string {
-	switch raw {
-	case "STOP":
+	if upstreamStoppedNormally(raw) {
 		if hasTools {
 			return "tool_calls"
 		}
 		return "stop"
-	case "MAX_TOKENS", "OTHER", "FINISH_REASON_UNSPECIFIED":
-		return "length"
-	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
-		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_OTHER", "IMAGE_RECITATION",
-		"LANGUAGE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
-		"NO_IMAGE", "MISSING_THOUGHT_SIGNATURE":
-		return "content_filter"
-	default:
-		return "length"
 	}
+	if compatFilteredFinish(raw) {
+		return "content_filter"
+	}
+	return "length"
 }
 
 func confirmedStreamFrames(ctx context.Context, frames <-chan map[string]any) iter.Seq[map[string]any] {
