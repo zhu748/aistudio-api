@@ -584,15 +584,7 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 	gc := req.GenerationConfig
 	out := map[string]any{}
 	if gc == nil {
-		if req.ReasoningEffort != "" {
-			if level, ok := parseThinkingLevel(req.ReasoningEffort); ok {
-				if level == 0 {
-					out["thinking_config"] = []any{0}
-				} else {
-					out["thinking_config"] = []any{1, nil, nil, level}
-				}
-			}
-		}
+		applyReasoningEffort(out, req.ReasoningEffort)
 		return out
 	}
 	if v := pickList(gc, "stopSequences", "stop_sequences"); len(v) > 0 {
@@ -684,18 +676,12 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 			pickString(video, "resolution"),
 		}
 	}
-	effort := pickString(gc, "reasoningEffort", "reasoning_effort")
-	if effort == "" {
-		effort = req.ReasoningEffort
-	}
-	if _, hasThinking := out["thinking_config"]; !hasThinking && effort != "" {
-		if level, ok := parseThinkingLevel(effort); ok {
-			if level == 0 {
-				out["thinking_config"] = []any{0}
-			} else {
-				out["thinking_config"] = []any{1, nil, nil, level}
-			}
+	if _, hasThinking := out["thinking_config"]; !hasThinking {
+		effort := pickString(gc, "reasoningEffort", "reasoning_effort")
+		if effort == "" {
+			effort = req.ReasoningEffort
 		}
+		applyReasoningEffort(out, effort)
 	}
 	if modeldefs.IsTTSModel(req.Model) {
 		if _, ok := out["response_modalities"]; !ok {
@@ -714,73 +700,59 @@ func generationOverrides(req *GeminiRequest) map[string]any {
 	return out
 }
 
+func applyReasoningEffort(out map[string]any, effort string) {
+	if level, ok := parseThinkingLevel(effort); ok {
+		if level == 0 {
+			out["thinking_config"] = []any{0}
+		} else {
+			out["thinking_config"] = []any{1, nil, nil, level}
+		}
+	}
+}
+
 func normalizeThinkingConfig(tc any) []any {
 	if list := asList(tc); len(list) > 0 {
 		return list
 	}
 	m := asMap(tc)
-	if m == nil {
+	if len(m) == 0 {
 		return nil
 	}
-	level := 0
-	levelSet := false
-	if rawLevel := pick(m, "thinkingLevel", "thinking_level", "level"); rawLevel != nil {
-		if n, ok := asInt(rawLevel); ok && n >= 0 && n <= 6 {
-			level = n
-			levelSet = true
-		} else if lv, ok := parseThinkingLevel(asString(rawLevel)); ok {
-			level = lv
-			levelSet = true
-		}
+	rawLevel := pick(m, "thinkingLevel", "thinking_level", "level")
+	level, levelSet := asInt(rawLevel)
+	if !levelSet || level < 0 || level > 6 {
+		level, levelSet = parseThinkingLevel(asString(rawLevel))
 	}
-	budget := 0
-	hasBudget := false
-	if n, ok := asInt(pick(m, "thinkingBudget", "thinking_budget", "budget")); ok {
-		budget = n
-		hasBudget = true
-	}
-	mode := 1
-	modeSet := false
-	if n, ok := asInt(m["mode"]); ok {
-		mode = n
-		modeSet = true
-	}
+	budget, hasBudget := asInt(pick(m, "thinkingBudget", "thinking_budget", "budget"))
+	mode, modeSet := asInt(m["mode"])
 	include, hasInclude := pick(m, "includeThoughts", "include_thoughts").(bool)
-	if levelSet && level == 0 && (!hasBudget || budget == 0) {
-		return []any{0}
+	if !levelSet && !hasBudget && !modeSet && !hasInclude {
+		return nil
 	}
-	if modeSet && mode == 0 && level == 0 && (!hasBudget || budget == 0) {
-		return []any{0}
-	}
-	if hasBudget && budget == 0 && !levelSet && !modeSet && (!hasInclude || !include) {
-		return []any{0}
-	}
-	if !levelSet && !hasBudget && !modeSet {
-		if !hasInclude {
-			return nil
-		}
-		if !include {
-			return []any{0}
-		}
-		return []any{1}
-	}
-	if hasInclude && !include && !modeSet {
-		mode = 0
-		if !levelSet && (!hasBudget || budget == 0) {
-			return []any{0}
+	if !modeSet {
+		mode = 1
+		if hasInclude && !include {
+			mode = 0
 		}
 	}
-	out := []any{mode}
+
+	// A lone zero budget disables thinking, but an explicit mode or
+	// includeThoughts:true can keep the zero slot alongside that mode.
+	budgetOnly := hasBudget && !modeSet && !levelSet && !hasInclude
+	if level == 0 && budget == 0 && (levelSet || mode == 0 || budgetOnly) {
+		return []any{0}
+	}
+	var budgetSlot any
 	if hasBudget && budget >= 0 {
-		out = append(out, budget)
+		budgetSlot = budget
 	}
 	if level > 0 {
-		for len(out) < 4 {
-			out = append(out, nil)
-		}
-		out[3] = level
+		return []any{mode, budgetSlot, nil, level}
 	}
-	return out
+	if budgetSlot != nil {
+		return []any{mode, budgetSlot}
+	}
+	return []any{mode}
 }
 
 func encodeModalities(modalities []any) []any {
@@ -863,32 +835,44 @@ func encodeSpeechConfig(speech map[string]any) []any {
 	return wire.Compact([]any{voiceWire, langWire, multiWire}, -1)
 }
 
-func parseThinkingLevel(raw string) (int, bool) {
-	normalized := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(raw)), "-", "_")
-	switch normalized {
-	case "low":
-		return 1, true
-	case "medium":
-		return 2, true
-	case "high":
-		return 3, true
-	case "minimal":
-		return 4, true
-	case "very_high", "veryhigh":
-		return 5, true
-	case "extra_high", "extrahigh", "max", "xhigh":
-		return 6, true
-	case "none", "off", "disabled":
-		return 0, true
+// namedReasoningEffort returns the compatibility spelling and its wire level.
+// An empty spelling is unknown, distinct from an explicit "none" (level 0).
+func namedReasoningEffort(raw any) (string, int) {
+	s, ok := raw.(string)
+	if !ok {
+		return "", 0
 	}
-	if n, err := parseIntStrict(raw); err == nil && n >= 0 && n <= 6 {
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_") {
+	case "low":
+		return "low", 1
+	case "medium":
+		return "medium", 2
+	case "high":
+		return "high", 3
+	case "minimal":
+		return "minimal", 4
+	case "very_high", "veryhigh":
+		return "very_high", 5
+	case "extra_high", "extrahigh", "max", "xhigh":
+		return "xhigh", 6
+	case "none", "off", "disabled":
+		return "none", 0
+	}
+	return "", 0
+}
+
+func parseThinkingLevel(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	if word, level := namedReasoningEffort(raw); word != "" {
+		return level, true
+	}
+	// Native thinking levels also accept numeric strings; effort names don't.
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 0 && n <= 6 {
 		return n, true
 	}
 	return 0, false
-}
-
-func parseIntStrict(s string) (int, error) {
-	return strconv.Atoi(strings.TrimSpace(s))
 }
 
 var safetyCategories = map[string]int{

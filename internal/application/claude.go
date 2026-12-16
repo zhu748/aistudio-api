@@ -290,10 +290,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 	}
 	req.Tools = claudeTools(pickList(raw, "tools"))
 	req.ToolConfig = claudeToolChoice(raw["tool_choice"])
-	req.GenerationConfig = claudeGenerationConfig(raw)
-	if effort := claudeEffortWord(pickMap(raw, "thinking"), pickMap(raw, "output_config")); effort != "" {
-		req.ReasoningEffort = effort
-	}
+	req.GenerationConfig, req.ReasoningEffort = claudeGenerationConfig(raw)
 	return req, requestedModel, nil
 }
 
@@ -419,7 +416,7 @@ func claudeToolChoice(choice any) map[string]any {
 	return nil
 }
 
-func claudeGenerationConfig(raw map[string]any) map[string]any {
+func claudeGenerationConfig(raw map[string]any) (map[string]any, string) {
 	gc := map[string]any{}
 	if n, ok := asInt(raw["max_tokens"]); ok {
 		gc["maxOutputTokens"] = n
@@ -444,74 +441,67 @@ func claudeGenerationConfig(raw map[string]any) map[string]any {
 			gc["stopSequences"] = list
 		}
 	}
-	if oc := pickMap(raw, "output_config"); oc != nil {
-		if format := pickMap(oc, "format"); format != nil {
-			switch pickString(format, "type") {
-			case "json_schema":
-				gc["responseMimeType"] = "application/json"
-				if schema := pickMap(format, "schema"); schema != nil {
-					gc["responseSchema"] = schema
-				}
-			case "json_object":
-				gc["responseMimeType"] = "application/json"
-			}
+	output := pickMap(raw, "output_config")
+	thinking := pickMap(raw, "thinking")
+	if len(output) == 0 && len(thinking) == 0 {
+		return gc, ""
+	}
+	format := pickMap(output, "format")
+	switch pickString(format, "type") {
+	case "json_schema":
+		gc["responseMimeType"] = "application/json"
+		if schema := pickMap(format, "schema"); schema != nil {
+			gc["responseSchema"] = schema
 		}
+	case "json_object":
+		gc["responseMimeType"] = "application/json"
 	}
-	effortWord := claudeEffortWord(pickMap(raw, "thinking"), pickMap(raw, "output_config"))
-	if thinking := pickMap(raw, "thinking"); thinking != nil {
-		switch strings.ToLower(strings.TrimSpace(pickString(thinking, "type"))) {
-		case "enabled":
-			if level, ok := parseThinkingLevel(effortWord); ok {
-				if level == 0 {
-					gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
-				} else {
-					gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
-				}
-			} else {
-				budget, _ := asInt(thinking["budget_tokens"])
-				level := 3
-				switch {
-				case budget <= 0:
-					level = 3
-				case budget <= 2048:
-					level = 1
-				case budget <= 8192:
-					level = 2
-				case budget <= 32768:
-					level = 3
-				default:
-					level = 5
-				}
-				gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
-			}
-		case "adaptive":
-			if level, ok := parseThinkingLevel(effortWord); ok {
-				if level == 0 {
-					gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
-				} else {
-					gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
-				}
-			} else {
-				gc["thinkingConfig"] = map[string]any{"thinkingLevel": 2}
-			}
-		case "disabled":
-			gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
+
+	effort, level := namedReasoningEffort(output["effort"])
+	if effort == "" {
+		effort, level = namedReasoningEffort(thinking["effort"])
+	}
+	if effort != "" {
+		gc["reasoningEffort"] = effort
+	}
+	switch strings.ToLower(strings.TrimSpace(pickString(thinking, "type"))) {
+	case "enabled":
+		if effort == "" {
+			budget, _ := asInt(thinking["budget_tokens"])
+			level = claudeBudgetLevel(budget)
 		}
+	case "adaptive":
+		if effort == "" {
+			level = 2
+		}
+	case "disabled":
+		level = 0
+	default:
+		return gc, effort
 	}
-	if effortWord != "" {
-		gc["reasoningEffort"] = effortWord
+	if level == 0 {
+		gc["thinkingConfig"] = map[string]any{"thinkingLevel": "NONE"}
+	} else {
+		gc["thinkingConfig"] = map[string]any{"thinkingLevel": level}
 	}
-	return gc
+	return gc, effort
 }
 
-func claudeEffortWord(thinking, outputConfig map[string]any) string {
-	if word := normalizeReasoningEffortWord(pick(outputConfig, "effort")); word != "" {
-		return word
+// Messages defaults to high and caps budget-derived levels at very_high,
+// unlike Chat's medium default and xhigh cap.
+func claudeBudgetLevel(budget int) int {
+	switch {
+	case budget <= 0:
+		return 3
+	case budget <= 2048:
+		return 1
+	case budget <= 8192:
+		return 2
+	case budget <= 32768:
+		return 3
+	default:
+		return 5
 	}
-	if word := normalizeReasoningEffortWord(pick(thinking, "effort")); word != "" {
-		return word
-	}
-	return ""
 }
 
 func claudeUsageFromGemini(um map[string]any) map[string]any {

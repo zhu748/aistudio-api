@@ -121,19 +121,64 @@ func TestContentDecoderUnicodeAndSurrogates(t *testing.T) {
 }
 
 func TestNormalizeThinkingConfigIntAndDisable(t *testing.T) {
-	if got := normalizeThinkingConfig(map[string]any{"thinkingLevel": 3}); len(got) != 4 || got[3] != 3 {
-		t.Fatalf("int thinkingLevel failed: %#v", got)
-	}
-	if got := normalizeThinkingConfig(map[string]any{"thinkingLevel": "NONE"}); len(got) != 1 || got[0] != 0 {
-		t.Fatalf("explicit NONE disable failed: %#v", got)
-	}
-	if got := normalizeThinkingConfig(map[string]any{"include_thoughts": true}); len(got) != 1 || got[0] != 1 {
-		t.Fatalf("snake_case include_thoughts failed: %#v", got)
+	for _, tc := range []struct {
+		in   map[string]any
+		want []any
+	}{
+		{map[string]any{"thinkingLevel": 3}, []any{1, nil, nil, 3}},
+		{map[string]any{"thinkingLevel": "NONE"}, []any{0}},
+		{map[string]any{"include_thoughts": true}, []any{1}},
+		{map[string]any{}, nil},
+		{map[string]any{"budget": 0}, []any{0}},
+		{map[string]any{"budget": 0, "includeThoughts": true}, []any{1, 0}},
+		{map[string]any{"mode": 0, "level": "3", "budget": 0}, []any{0, 0, nil, 3}},
+		{map[string]any{"level": "3", "includeThoughts": false}, []any{0, nil, nil, 3}},
+		{map[string]any{"mode": 1, "level": "off", "budget": 0}, []any{0}},
+	} {
+		if got := normalizeThinkingConfig(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%v: got %#v, want %#v", tc.in, got, tc.want)
+		}
 	}
 	ov := generationOverrides(&GeminiRequest{ReasoningEffort: "none"})
 	tc, _ := ov["thinking_config"].([]any)
 	if len(tc) != 1 || tc[0] != 0 {
 		t.Fatalf("ReasoningEffort=none expected [0], got %#v", ov["thinking_config"])
+	}
+}
+
+func TestReasoningEffortProtocolPrecedence(t *testing.T) {
+	svc := &Service{}
+	for _, tc := range []struct {
+		shape           GenerationShape
+		options, effort string
+		config          any
+	}{
+		{ChatCompletionShape, `"thinking":{"type":"enabled","budget_tokens":32769}`, "xhigh", []any{1, nil, nil, 6}},
+		{ChatCompletionShape, `"reasoning_effort":"3","reasoning":{"enabled":false},"enable_thinking":true`, "none", []any{0}},
+		{ResponseShape, `"reasoning":{"effort":" VERY-HIGH "}`, "very_high", []any{1, nil, nil, 5}},
+		{ResponseShape, `"reasoning":{"effort":"3"}`, "", nil},
+		{ClaudeMessageShape, `"thinking":{"type":"enabled","budget_tokens":32769}`, "", []any{1, nil, nil, 5}},
+		{ClaudeMessageShape, `"thinking":{"type":"enabled","budget_tokens":0}`, "", []any{1, nil, nil, 3}},
+		{ClaudeMessageShape, `"thinking":{"type":"adaptive","effort":"invalid"}`, "", []any{1, nil, nil, 2}},
+		{ClaudeMessageShape, `"thinking":{"type":"enabled","effort":"high"},"output_config":{"effort":"off"}`, "none", []any{0}},
+		{ClaudeMessageShape, `"thinking":{"type":"disabled","effort":"max"},"output_config":{"effort":"9"}`, "xhigh", []any{0}},
+	} {
+		convert := svc.OpenAIGeminiRequest
+		body := `{"model":"gemini-3.7-flash","messages":[{"role":"user","content":"hi"}],`
+		switch tc.shape {
+		case ResponseShape:
+			convert, body = svc.ResponsesGeminiRequest, `{"model":"gemini-3.7-flash","input":"hi",`
+		case ClaudeMessageShape:
+			convert = svc.ClaudeGeminiRequest
+		}
+		req, _, err := convert(t.Context(), []byte(body+tc.options+"}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, present := generationOverrides(req)["thinking_config"]
+		if req.ReasoningEffort != tc.effort || present != (tc.config != nil) || !reflect.DeepEqual(got, tc.config) {
+			t.Errorf("%s: got %q %#v, want %q %#v", tc.options, req.ReasoningEffort, got, tc.effort, tc.config)
+		}
 	}
 }
 

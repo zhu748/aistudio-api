@@ -351,11 +351,8 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 		}
 	}
 	req.GenerationConfig = gc
-	if reasoning := pickMap(raw, "reasoning"); reasoning != nil {
-		if effort := normalizeReasoningEffortWord(pick(reasoning, "effort")); effort != "" {
-			req.ReasoningEffort = effort
-		}
-	}
+	reasoning := pickMap(raw, "reasoning")
+	req.ReasoningEffort, _ = namedReasoningEffort(reasoning["effort"])
 	return req, requestedModel, nil
 }
 

@@ -800,24 +800,11 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 	return gc
 }
 
-func normalizeReasoningEffortWord(raw any) string {
-	s, ok := raw.(string)
-	if !ok {
-		return ""
+func enabledEffort(enabled bool) string {
+	if enabled {
+		return "medium"
 	}
-	normalized := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_")
-	switch normalized {
-	case "low", "medium", "high", "minimal":
-		return normalized
-	case "very_high", "veryhigh":
-		return "very_high"
-	case "xhigh", "extra_high", "extrahigh", "max":
-		return "xhigh"
-	case "none", "off", "disabled":
-		return "none"
-	default:
-		return ""
-	}
+	return "none"
 }
 
 func budgetToEffort(n int) string {
@@ -836,18 +823,15 @@ func budgetToEffort(n int) string {
 }
 
 func openAIReasoningEffort(raw map[string]any) string {
-	if word := normalizeReasoningEffortWord(raw["reasoning_effort"]); word != "" {
+	if word, _ := namedReasoningEffort(raw["reasoning_effort"]); word != "" {
 		return word
 	}
 	if reasoning := pickMap(raw, "reasoning"); reasoning != nil {
-		if word := normalizeReasoningEffortWord(reasoning["effort"]); word != "" {
+		if word, _ := namedReasoningEffort(reasoning["effort"]); word != "" {
 			return word
 		}
 		if enabled, ok := reasoning["enabled"].(bool); ok {
-			if enabled {
-				return "medium"
-			}
-			return "none"
+			return enabledEffort(enabled)
 		}
 	}
 	if thinking := pickMap(raw, "thinking"); thinking != nil {
@@ -867,23 +851,14 @@ func openAIReasoningEffort(raw map[string]any) string {
 		}
 	}
 	if v, ok := raw["enable_thinking"].(bool); ok {
-		if v {
-			return "medium"
-		}
-		return "none"
+		return enabledEffort(v)
 	}
 	if kwargs := pickMap(raw, "chat_template_kwargs"); kwargs != nil {
-		switch tv := kwargs["thinking"].(type) {
-		case bool:
-			if tv {
-				return "medium"
-			}
-			return "none"
-		case string:
-			if word := normalizeReasoningEffortWord(tv); word != "" {
-				return word
-			}
+		if v, ok := kwargs["thinking"].(bool); ok {
+			return enabledEffort(v)
 		}
+		word, _ := namedReasoningEffort(kwargs["thinking"])
+		return word
 	}
 	return ""
 }
