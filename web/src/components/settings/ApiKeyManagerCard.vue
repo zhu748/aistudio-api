@@ -32,6 +32,15 @@ const props = defineProps<{ visible: boolean; webPasswordSet?: boolean }>()
 const toast = useToastStore()
 const { confirm } = useConfirm()
 
+// A cached static header can retain the entire detached table, including
+// row actions, when a refresh fails or returns an empty list.
+const columns = [
+  ['备注名称', 'py-2.5 px-4'],
+  ['API 密钥 (Token)', 'py-2.5 px-4'],
+  ['创建时间', 'py-2.5 px-4'],
+  ['操作', 'py-2.5 px-4 text-right'],
+] as const
+
 // Each GET replaces the entire validated list. Edits have their own drafts.
 const apiKeys = shallowRef<ApiKeyItem[]>([])
 const loading = ref(true)
@@ -295,17 +304,13 @@ async function handleDeleteKey(item: ApiKeyItem) {
       <table class="w-full text-left border-collapse text-xs">
         <thead>
           <tr class="bg-slate-50 text-slate-500 text-[11px] uppercase tracking-wider font-semibold border-b border-slate-200/70">
-            <th class="py-2.5 px-4">
-              备注名称
-            </th>
-            <th class="py-2.5 px-4">
-              API 密钥 (Token)
-            </th>
-            <th class="py-2.5 px-4">
-              创建时间
-            </th>
-            <th class="py-2.5 px-4 text-right">
-              操作
+            <th
+              v-for="[label, style] in columns"
+              :key="label"
+              scope="col"
+              :class="style"
+            >
+              {{ label }}
             </th>
           </tr>
         </thead>

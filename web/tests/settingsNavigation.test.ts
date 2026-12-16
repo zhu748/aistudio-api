@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, ref, shallowReactive, type Component } from 'vue'
+import { createRenderer, h, isVNode, nextTick, ref, shallowReactive, shallowRef, type Component } from 'vue'
 import { matchedRouteKey, routeLocationKey } from 'vue-router'
 import { createSettingsReturn, provideSettingsReturn } from '../src/composables/settingsReturn.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
@@ -571,6 +571,41 @@ test('an unread key list and an empty password-protected list do not imply publi
 })
 
 const listedKey = { id: 'id-1', name: 'listed fixture', key: 'masked stub', masked: true }
+
+test.each(['empty', 'failure'] as const)('discard the key table on refresh: %s', async outcome => {
+  const { default: Card } = await import('../src/components/settings/ApiKeyManagerCard.vue')
+  const card = shallowRef<InstanceType<typeof Card>>()
+  const list = spyOn(systemApi, 'listApiKeys').mockResolvedValue([listedKey])
+  try {
+    const { root } = await mount(Card, { visible: true, ref: card })
+    const empty = outcome === 'empty'
+    const table = root.find(n => n.tag === 'table')!
+    expect(table.content).toContain(listedKey.name)
+    if (empty) list.mockResolvedValueOnce([])
+    else list.mockRejectedValueOnce(new Error('offline'))
+    expect(await refreshCurrentPage()).toBe(empty)
+    expect(root.find(n => n.tag === 'table')).toBeUndefined()
+    expect(root.content).toContain(empty ? '尚未配置' : '读取失败')
+
+    // Production can share a cached header's children with the mounted
+    // table. Dev clones them, so also check for a cached header itself.
+    function retained(item: unknown): boolean {
+      if (Array.isArray(item)) return item.some(retained)
+      if (!isVNode(item)) return false
+      return item.type === 'thead' || (item.el instanceof Host && table.contains(item.el)) || retained(item.children)
+    }
+    expect(retained(card.value!.$.renderCache)).toBe(false)
+
+    expect(await refreshCurrentPage()).toBe(true)
+    const header = root.find(n => n.tag === 'thead')!.find(n => n.tag === 'tr')!
+    const cells = header.children.filter(n => n.tag === 'th')
+    expect(cells.map(n => n.content.trim())).toEqual(['备注名称', 'API 密钥 (Token)', '创建时间', '操作'])
+    expect(cells.every(n => n.props.scope === 'col')).toBe(true)
+    expect(cells.map(n => String(n.props.class).includes('text-right'))).toEqual([false, false, false, true])
+    expect(root.content).toContain(listedKey.name)
+  } finally { list.mockRestore() }
+})
+
 test.each([
   ['missing value', { name: 'incomplete' }],
   ['invalid value', { ...listedKey, key: [] }],
