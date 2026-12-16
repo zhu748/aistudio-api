@@ -102,9 +102,12 @@ test.each([[true, false], [true, true], [false, false]])(
       expect(drawer.props.inert).toBe(mobile && !open)
       expect(drawer.props.role).toBe(open ? 'dialog' : undefined)
       expect(frame.props.inert).toBeUndefined()
-      expect(String(frame.props.class)).toContain('motion-reduce:transition-none')
-      expect(String(frame.props.class).includes('-translate-x-full')).toBe(mobile && !open)
-      expect(String(frame.props.class).includes('touch-pinch-zoom')).toBe(mobile && !open)
+      // Test the motion contract here; navigationResize.html checks actual hit targets.
+      const classes = String(frame.props.class).split(' ')
+      expect(classes).toContain('motion-reduce:transition-none')
+      expect(classes).toContain('transition-[translate]')
+      expect(classes.includes('max-lg:translate-x-full')).toBe(mobile && open)
+      expect(classes.includes('touch-pinch-zoom')).toBe(mobile && !open)
       const downOnFrame = frame.props.onPointerdown as (event: Event) => void
       for (const target of [frame, drawer]) {
         const down = new Event('pointerdown', { cancelable: true })

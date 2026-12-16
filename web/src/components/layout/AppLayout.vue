@@ -198,7 +198,7 @@ onBeforeUnmount(() => {
     />
 
     <div
-      class="min-w-0 lg:pl-(--gateway-sidebar-width)"
+      class="min-w-0 lg:pl-(--gateway-sidebar-width) motion-reduce:transition-none"
       :inert="sidebarOpen"
     >
       <Topbar

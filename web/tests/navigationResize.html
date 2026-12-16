@@ -1,0 +1,70 @@
+<!doctype html>
+<!-- Run bun run dev in web/, then open /tests/navigationResize.html in a
+     fresh browser, with and without reduced motion. Native hit testing
+     and the breakpoint transition need a real stylesheet and viewport. -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Navigation resize</title>
+<div id="app"></div>
+<output style="position: fixed; bottom: 0"></output>
+<script type="module">
+  import { createApp } from 'vue'
+  import { createPinia } from 'pinia'
+  import { createRouter, createMemoryHistory } from 'vue-router'
+  import AppLayout from '../src/components/layout/AppLayout.vue'
+  import { useAccountsStore } from '../src/stores/accounts.ts'
+  import '../src/assets/main.css'
+
+  if (location.hash === '#shell') {
+    // No gateway required.
+    const pinia = createPinia()
+    useAccountsStore(pinia).fetchAll = () => {}
+    window.fetch = async () => Response.json({ ready: true })
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/', name: 'dashboard', component: {}, meta: { title: '控制面板' } },
+      { path: '/requests', name: 'requests', component: {},
+        meta: { title: '请求记录', navigation: { group: 'observability', order: 0, icon: { render: () => null } } } },
+    ] })
+    createApp(AppLayout).use(pinia).use(router).mount('#app')
+    await router.isReady()
+  } else {
+    const failures = []
+    const shell = document.createElement('iframe')
+    shell.width = '1300'
+    shell.height = '660'
+    shell.src = location.pathname + "?child#shell"
+    const loaded = new Promise(resolve => { shell.onload = resolve })
+    document.body.append(shell)
+    await loaded
+    const win = shell.contentWindow
+    const doc = shell.contentDocument
+    const desktop = win.matchMedia('(min-width: 64rem)')
+    const frame = () => new Promise(resolve => win.requestAnimationFrame(resolve))
+    await frame()
+    for (const width of [390, 1300, 320, 1300]) {
+      const changed = new Promise(resolve => desktop.addEventListener('change', resolve, { once: true }))
+      shell.width = String(width)
+      if (await Promise.race([changed, new Promise(resolve => setTimeout(() => resolve('timeout'), 2000))]) === 'timeout') {
+        failures.push('no breakpoint change at ' + width)
+        break
+      }
+      await frame()
+      const target = doc.querySelector(desktop.matches ? 'aside a' : '[aria-label="打开导航"]')
+      const rect = target.getBoundingClientRect()
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2
+      // A menu moving with the old desktop padding can leave the click point
+      // even when the sidebar is already hidden.
+      for (const phase of ['first', 'next']) {
+        const now = target.getBoundingClientRect()
+        if (target.closest('[inert]') || !target.contains(doc.elementFromPoint(x, y)) ||
+            Math.abs(now.left - rect.left) > 1 || Math.abs(now.top - rect.top) > 1) {
+          failures.push(width + ' ' + phase + ' at ' + x + ', ' + y)
+        }
+        await frame()
+      }
+    }
+    document.title = document.querySelector('output').textContent =
+      failures.length ? 'FAIL: ' + failures.join('; ') : 'PASS'
+  }
+</script>
+</html>

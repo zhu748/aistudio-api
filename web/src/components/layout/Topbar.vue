@@ -33,7 +33,7 @@ const activeNode = computed(() => {
 
 <template>
   <header class="sticky top-0 z-30 border-b border-slate-200 bg-white">
-    <div class="mx-auto flex min-h-[76px] max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-5 sm:px-7 xl:px-8">
+    <div class="mx-auto flex min-h-[76px] max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-5 sm:px-7 xl:px-8 motion-reduce:transition-none">
       <div class="flex min-w-0 items-center gap-2 sm:gap-3">
         <button
           ref="menuButton"

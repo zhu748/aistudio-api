@@ -87,10 +87,15 @@ function copyEndpoint(item: typeof protocolEndpoints[number]) {
   />
 
   <!-- inert makes the leaving panel transparent to hit testing. Keep its
-       moving footprint (only) between a second tap and the new page. -->
+       moving footprint (only) between a second tap and the new page.
+       Snap the layout offset (transform) at the breakpoint. Animate only
+       the slide back into view (translate) when the drawer toggles. -->
   <div
-    class="gateway-sidebar fixed inset-y-0 left-0 z-40 max-w-[calc(100%-2rem)] transition-transform duration-200 motion-reduce:transition-none"
-    :class="mobile && !open ? '-translate-x-full overflow-hidden overscroll-contain touch-pinch-zoom' : 'translate-x-0'"
+    class="gateway-sidebar fixed inset-y-0 left-0 z-40 max-w-[calc(100%-2rem)] max-lg:[transform:translateX(-100%)] transition-[translate] duration-200 lg:transition-none motion-reduce:transition-none"
+    :class="{
+      'max-lg:translate-x-full': mobile && open,
+      'overflow-hidden overscroll-contain touch-pinch-zoom': mobile && !open,
+    }"
     @pointerdown.self.prevent
   >
     <aside
