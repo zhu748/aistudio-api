@@ -596,3 +596,17 @@ test('a prevented key belongs to the child; only an open stack needs one window 
   await nextTick()
   expect(remove.mock.calls.filter(([name]) => name === 'keydown')).toHaveLength(1)
 })
+
+test.each([true, false])('unmount checks live focus ownership even without a final prop update: %s', async owns => {
+  const { inner, outer, document, opener } = mountModals()
+  let current = true
+  Object.assign(outer.props, { canRestoreFocus: () => current })
+  opener.focus()
+  outer.props.modelValue = true
+  await nextTick(); await nextTick()
+  current = owns
+  if (!current) inner.last.focus()
+  outer.unmount()
+  expect(document.body.style.overflow).toBe('clip')
+  expect(document.activeElement).toBe(current ? opener : inner.last)
+})

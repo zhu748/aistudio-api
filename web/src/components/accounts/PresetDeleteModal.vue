@@ -8,7 +8,7 @@ import type { AccountPreset } from '@/types'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 
-const props = defineProps<{ preset: AccountPreset; fallbackFocus: HTMLElement | null }>()
+const props = defineProps<{ preset: AccountPreset; fallbackFocus: HTMLElement | null; ownsVisit: () => boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const store = useAccountsStore()
 const toast = useToastStore()
@@ -26,7 +26,7 @@ const selectors = computed(() => [
 ].filter(row => row.values.length))
 
 async function confirm() {
-  if (pending.value || issue.value || closed || session !== getTokenGeneration()) return
+  if (!props.ownsVisit() || pending.value || issue.value || closed || session !== getTokenGeneration()) return
   pending.value = true
   try {
     const done = await store.deletePreset(props.preset)
@@ -44,6 +44,7 @@ async function confirm() {
 <template>
   <Modal
     :model-value="true"
+    :can-restore-focus="ownsVisit"
     title="删除预设方案"
     subtitle="只删除这份方案，不会删除账号或改变当前启用状态。"
     :fallback-focus="fallbackFocus"

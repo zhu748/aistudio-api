@@ -3,6 +3,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, defineComponent, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { useAccountsStore } from '../src/stores/accounts.ts'
 
 // Mount the real view with its real store; only observe the group control and table at their prop boundary.
@@ -35,7 +36,7 @@ test('account group tabs have distinct scopes and preserve the selected name acr
   const pinia = createPinia(), store = useAccountsStore(pinia)
   const row = (id: string, group: string) => ({ id, group, name: id, email: null, created_at: '', auth_user: '0', enabled: true })
   store.groups = ['ALL', 'default', 'Empty']
-  const app = renderer.createApp(View).use(pinia)
+  const app = renderer.createApp(View).use(pinia).use(createRouter({ history: createMemoryHistory(), routes: [] }))
   app.mount({})
   try {
     const control = elements.get('SegmentedControl')!, table = elements.get('AccountTable')!

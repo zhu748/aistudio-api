@@ -3,6 +3,7 @@ import { plugin } from 'bun'
 import { createPinia } from 'pinia'
 import { createRenderer, defineComponent, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { ApiError, getToken, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { systemApi } from '../src/api/system.ts'
@@ -47,7 +48,7 @@ function setup(ready = true) {
   const app = renderer.createApp(defineComponent({ setup() {
     d = View.setup({}, { expose() {} })
     return () => h('i')
-  } })).use(createPinia())
+  } })).use(createPinia()).use(createRouter({ history: createMemoryHistory(), routes: [] }))
   app.mount({})
   const preset: AccountPreset = { id: '1', name: 'A', description: 'note', action: 'snapshot',
     account_ids: [], target_groups: [], target_tiers: [], is_system: false }
@@ -337,7 +338,7 @@ test.each(['unchanged', 'whitespace', 'edit back', 'new name', 'new note', 'new 
 test.each(['empty', 'enabled', 'moved', 'closed', 'changed'])('snapshot retry through failure and recovery: %s', async mode => {
   const root = new Node('root')
   const pinia = createPinia(), store = useAccountsStore(pinia)
-  const app = controls.createApp(Rendered).use(pinia)
+  const app = controls.createApp(Rendered).use(pinia).use(createRouter({ history: createMemoryHistory(), routes: [] }))
   const first = gate<Account[]>(), second = gate<Account[]>()
   let reads = 0
   store.$onAction(({ name }) => { if (name === 'fetchAll') reads++ })

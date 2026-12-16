@@ -9,6 +9,7 @@ interface Props {
   subtitle?: string
   fallbackFocus?: HTMLElement | (() => void) | null
   focusOwner?: number
+  canRestoreFocus?: () => boolean
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '4xl'
 }
 
@@ -17,6 +18,7 @@ const props = withDefaults(defineProps<Props>(), {
   subtitle: '',
   fallbackFocus: null,
   focusOwner: undefined,
+  canRestoreFocus: undefined,
   maxWidth: 'md',
 })
 
@@ -41,7 +43,8 @@ function releaseModal() {
   removeModal(titleId)
   // A reused list can still contain the opener belonging to a different
   // history entry. Focusing it would scroll the new destination away.
-  if (wasTop && previousOwner === props.focusOwner) {
+  // A v-if dialog can unmount without receiving a final focusOwner update.
+  if (wasTop && previousOwner === props.focusOwner && props.canRestoreFocus?.() !== false) {
     // Responsive views may have replaced the opener with its other layout.
     if (previousFocus?.isConnected) previousFocus.focus()
     else if (previousFocus?.id) document.getElementById(previousFocus.id)?.focus()

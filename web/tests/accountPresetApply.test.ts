@@ -1,8 +1,11 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
-import { createPinia } from 'pinia'
+import { createPinia, disposePinia } from 'pinia'
 import { createRenderer, defineComponent, h } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { Node, renderer as controls } from './dashboardRenderer.ts'
+import { useAccountsStore } from '../src/stores/accounts.ts'
 import { accountsApi } from '../src/api/accounts.ts'
 import { getToken, setToken } from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
@@ -12,13 +15,25 @@ import type { AccountPreset, PresetPreview } from '../src/types/accounts.ts'
 // Run the dialogs' setup, real Pinia actions and transport. Only its child UI is stubbed.
 plugin({ name: 'preset-confirmation-test', setup(build) {
   build.onLoad({ filter: /.*/, namespace: 'apply-modal' }, async ({ path: modal }) => {
-    const path = `${import.meta.dir}/../src/components/accounts/Preset${modal}Modal.vue`
+    const file = modal === 'View' ? 'views/AccountsView' : 'components/accounts/Preset' + modal.replace('Render', '') + 'Modal'
+    const path = `${import.meta.dir}/../src/${file}.vue`
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
-    return { contents: compileScript(descriptor, { id: 'apply' }).content, loader: 'ts' }
+    const inlineTemplate = modal === 'View' || modal.startsWith('Render')
+    return { contents: compileScript(descriptor, { id: 'apply', inlineTemplate }).content, loader: 'ts' }
   })
-  build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) =>
-    importer.startsWith('apply-modal:') ? { path, namespace: 'apply-child' } : undefined)
-  build.onLoad({ filter: /.*/, namespace: 'apply-child' }, () => ({ contents: 'export default {}', loader: 'js' }))
+  build.onResolve({ filter: /\.vue$/ }, ({ path, importer }) => {
+    if (!importer.startsWith('apply-modal:') || path.endsWith('/Button.vue')) return
+    const modal = /Preset(Apply|Delete)Modal\.vue$/.exec(path)
+    return modal ? { path: 'Render' + modal[1], namespace: 'apply-modal' } : { path, namespace: 'apply-child' }
+  })
+  build.onLoad({ filter: /.*/, namespace: 'apply-child' }, ({ path }) => {
+    const child = path.endsWith('/Modal.vue') ? defineComponent({
+      props: ['modelValue', 'canRestoreFocus'], setup(props, { slots }) {
+        return () => props.modelValue ? h('dialog', { restore: props.canRestoreFocus }, [slots.default?.(), slots.footer?.()]) : null
+      },
+    }) : () => null
+    return { exports: { default: child }, loader: 'object' }
+  })
 } })
 const { default: Modal } = await import('apply-modal:Apply')
 const { default: DeleteModal } = await import('apply-modal:Delete')
@@ -53,10 +68,10 @@ function setup(read: Response | Promise<Response> = response(plan), deleting?: A
   })
   const app = renderer.createApp(defineComponent({ setup() {
     if (deleting) {
-      d = DeleteModal.setup({ preset: deleting, fallbackFocus: null }, { emit, expose() {} })
+      d = DeleteModal.setup({ preset: deleting, fallbackFocus: null, ownsVisit: () => true }, { emit, expose() {} })
       d.store.presets = [deleting]
       d.store.presetState = 'ready'
-    } else d = Modal.setup({ presetId: plan.preset_id }, { emit, expose() {} })
+    } else d = Modal.setup({ presetId: plan.preset_id, ownsVisit: () => true }, { emit, expose() {} })
     return () => h('i')
   } })).use(pinia)
   app.mount({})
@@ -298,4 +313,175 @@ test('preset listing rejects ambiguous IDs, malformed selectors and partial stat
   }
   fetch.mockResolvedValueOnce(response([{ ...target, delete_revision: undefined }]))
   expect(await accountsApi.listPresets()).toHaveLength(1)
+})
+
+// Render AccountsView, both preset dialogs and the actual buttons through
+// one uninterrupted mount. The dialog shell's focus rules run separately.
+const { default: View } = await import('apply-modal:View')
+
+async function visit() {
+  const path = '/accounts'
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path, component: {} }, { path: '/settings', component: {} },
+  ] })
+  for (const position of [1, 2, 3]) await router.push({ path: position === 2 ? '/settings' : path, state: { position } })
+  const root = new Node('root')
+  const pinia = createPinia(), store = useAccountsStore(pinia)
+  store.presets = [target]
+  store.listReady = true
+  store.presetState = 'ready'
+  const preview = spyOn(accountsApi, 'previewPreset').mockResolvedValue(plan)
+  const apply = spyOn(accountsApi, 'applyPreset').mockResolvedValue(receipt)
+  const remove = spyOn(accountsApi, 'deletePreset').mockResolvedValue(undefined)
+  const list = spyOn(accountsApi, 'listPresets').mockResolvedValue([])
+  const rows = spyOn(accountsApi, 'list').mockResolvedValue([])
+  spyOn(accountsApi, 'getActive').mockResolvedValue(null)
+  spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
+  const app = controls.createApp(View).use(pinia).use(router)
+  app.mount(root)
+  const button = (label: string) => root.find('button').find(n => n.label.trim() === label || n.props['aria-label'] === label)!
+  async function click(label: string) {
+    const node = button(label)
+    ;(node.props.onClick as (e: Event) => void)(new Event('click'))
+    await flush()
+  }
+  function jump(delta: number) {
+    return new Promise<void>(resolve => {
+      const off = router.afterEach(() => { off(); resolve() })
+      router.go(delta)
+    })
+  }
+  return {
+    root, router, click, jump, preview, apply, remove, list, rows, button,
+    dialog: () => root.find('dialog')[0],
+    stop() { app.unmount(); disposePinia(pinia) },
+  }
+}
+
+for (const [action, open, confirm] of [
+  ['apply', target.name, '确认应用'], ['remove', '删除方案 Night，ID pool@night', '确认删除'],
+] as const) {
+  test(action + ': identical destinations retire the old decision and its focus, not the list', async () => {
+    const ui = await visit()
+    try {
+      const opener = ui.button(open)
+      for (const delta of [-2, 2]) {
+        await ui.click(open)
+        expect(ui.button(confirm).props.disabled).toBe(false)
+        const old = ui.dialog()
+        await ui.jump(delta)
+        expect(ui.root.find('dialog').length).toBe(0)
+        expect(ui.button(open)).toBe(opener)
+        expect((old.props.restore as () => boolean)()).toBe(false)
+      }
+      expect(ui[action]).not.toHaveBeenCalled()
+      expect(ui.list).not.toHaveBeenCalled()
+      expect(ui.rows).not.toHaveBeenCalled()
+    } finally { ui.stop() }
+  })
+
+  test(action + ': replace and rejected travel keep the decision, but guard time cannot submit', async () => {
+    const ui = await visit()
+    try {
+      await ui.click(open)
+      const original = ui.dialog()
+      await ui.router.replace({ path: '/accounts', query: { tab: 'b' }, state: { position: 3 } })
+      const held = Promise.withResolvers<boolean>()
+      const off = ui.router.beforeEach(() => held.promise)
+      const pending = ui.jump(-2)
+      await ui.click(confirm)
+      expect(ui[action]).not.toHaveBeenCalled()
+      held.resolve(false)
+      await pending
+      off()
+      expect(ui.dialog()).toBe(original)
+      expect((original.props.restore as () => boolean)()).toBe(true)
+      await ui.click(confirm)
+      expect(ui[action]).toHaveBeenCalledTimes(1)
+      expect(ui.root.find('dialog').length).toBe(0)
+    } finally { ui.stop() }
+  })
+
+  test(action + ': a submitted write outlives the dialog and still refreshes once', async () => {
+    const ui = await visit()
+    const held = Promise.withResolvers<void>()
+    if (action === 'apply') ui.apply.mockImplementationOnce(async () => { await held.promise; return receipt })
+    else ui.remove.mockReturnValueOnce(held.promise)
+    try {
+      await ui.click(open)
+      await ui.click(confirm)
+      expect(ui[action]).toHaveBeenCalledTimes(1)
+      await ui.jump(-2)
+      expect(ui.root.find('dialog').length).toBe(0)
+      expect(ui.button(open).props.disabled).toBe(true)
+      await ui.click('保存当前方案')
+      const draft = ui.root.find('input')[0]!
+      draft.value = 'new draft'
+      draft.dispatchEvent(new Event('input'))
+      held.resolve()
+      await flush()
+      expect(ui[action]).toHaveBeenCalledTimes(1)
+      expect(action === 'apply' ? ui.rows : ui.list).toHaveBeenCalledTimes(1)
+      expect(ui.root.find('input')[0]).toBe(draft)
+      expect(draft.value).toBe('new draft')
+    } finally { ui.stop() }
+  })
+}
+
+test('a late preview after Back is aborted and cannot replace the newly opened plan', async () => {
+  const ui = await visit()
+  const held = Promise.withResolvers<PresetPreview>()
+  ui.preview.mockReturnValueOnce(held.promise)
+  try {
+    await ui.click(target.name)
+    await ui.jump(-2)
+    expect(ui.preview.mock.calls[0]![1].aborted).toBe(true)
+    await ui.click(target.name)
+    held.resolve({ ...plan, preset_name: 'Old' })
+    await flush()
+    expect(ui.dialog().label).toContain('Night')
+    expect(ui.dialog().label).not.toContain('Old')
+    expect(ui.preview).toHaveBeenCalledTimes(2)
+    expect(ui.apply).not.toHaveBeenCalled()
+  } finally { ui.stop() }
+})
+
+test('guard time cannot start a new decision from the outgoing list', async () => {
+  const ui = await visit()
+  const held = Promise.withResolvers<boolean>()
+  try {
+    ui.router.beforeEach(() => held.promise)
+    const pending = ui.jump(-2)
+    await ui.click(target.name)
+    await ui.click('删除方案 Night，ID pool@night')
+    expect(ui.root.find('dialog').length).toBe(0)
+    expect(ui.preview).not.toHaveBeenCalled()
+    held.resolve(false)
+    await pending
+    await ui.click(target.name)
+    expect(ui.preview).toHaveBeenCalledTimes(1)
+  } finally { ui.stop() }
+})
+
+test('a snapshot draft survives same-view history traversal, even during save', async () => {
+  const ui = await visit()
+  const held = Promise.withResolvers<AccountPreset>()
+  const post = spyOn(accountsApi, 'createSnapshotPreset').mockReturnValueOnce(held.promise)
+  try {
+    await ui.click('保存当前方案')
+    const draft = ui.root.find('input')[0]!
+    const type = (text: string) => { draft.value = text; draft.dispatchEvent(new Event('input')) }
+    type('first')
+    await ui.jump(-2)
+    expect(draft.value).toBe('first')
+    expect(ui.button('确认保存').props.disabled).toBe(false)
+    await ui.click('确认保存')
+    type('edited')
+    await ui.jump(2)
+    held.resolve(target)
+    await flush()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(ui.root.find('input')[0]).toBe(draft)
+    expect(draft.value).toBe('edited')
+  } finally { ui.stop() }
 })

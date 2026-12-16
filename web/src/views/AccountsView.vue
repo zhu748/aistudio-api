@@ -5,6 +5,7 @@ import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { onVisitChange } from '@/composables/historyEntry.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import { useLatest } from '@/composables/useLatest.ts'
 import { getTokenGeneration } from '@/api/client.ts'
@@ -116,8 +117,6 @@ async function handleForceNext() {
   await systemStore.forceNextAccount(accountsStore.fetchAll)
 }
 
-const presetToApply = ref<string | null>(null)
-
 // A snapshot covers the entire account pool, not the filtered table. The
 // independently polled rotation report can temporarily disagree with the list.
 const snapshotCurrent = computed(() => {
@@ -207,7 +206,22 @@ async function handleSaveSnapshot() {
 }
 
 const presetHeading = ref<HTMLElement | null>(null)
-const presetToDelete = shallowRef<AccountPreset>()
+type PresetAction = 'apply' | 'delete'
+const presetReview = shallowRef<{ action: PresetAction; preset: AccountPreset; ownsVisit: () => boolean }>()
+// 预览和确认只属于打开它们的历史项。切换时销毁窗口，不撤回已提交的写入，
+// 也不清空快照草稿。前进、后退已移动，守卫尚未决定时，旧列表不能打开新窗口或确认写入。
+const position = onVisitChange(next => {
+  visit = next
+  presetReview.value = undefined
+})
+let visit = position()
+
+function reviewPreset(action: PresetAction, preset: AccountPreset) {
+  const origin = visit
+  if (origin === undefined || origin !== position()) return
+  presetReview.value = { action, preset, ownsVisit: () => origin === position() }
+}
+
 const presetBusy = computed(() => accountsStore.applyingPresetId !== null || accountsStore.deletingPresetId !== null)
 const duplicateNames = computed(() => {
   const seen = new Set<string>()
@@ -361,7 +375,7 @@ const duplicateNames = computed(() => {
             class="min-h-8 min-w-0 wrap-anywhere rounded-lg px-2.5 text-left hover:text-brand-700 disabled:cursor-wait"
             :title="p.description || p.name"
             :disabled="presetBusy"
-            @click="presetToApply = p.id"
+            @click="reviewPreset('apply', p)"
           >
             {{ p.name }}
             <span
@@ -376,7 +390,7 @@ const duplicateNames = computed(() => {
             :aria-label="`删除方案 ${p.name}，ID ${p.id}`"
             :disabled="presetBusy"
             title="删除此方案"
-            @click.stop="presetToDelete = p"
+            @click.stop="reviewPreset('delete', p)"
           >
             <Trash2 class="size-3.5" />
           </button>
@@ -433,17 +447,19 @@ const duplicateNames = computed(() => {
     </AccountTable>
 
     <PresetDeleteModal
-      v-if="presetToDelete"
-      :preset="presetToDelete"
+      v-if="presetReview?.action === 'delete'"
+      :preset="presetReview.preset"
+      :owns-visit="presetReview.ownsVisit"
       :fallback-focus="presetHeading"
-      @close="presetToDelete = undefined"
+      @close="presetReview = undefined"
     />
 
     <PresetApplyModal
-      v-if="presetToApply !== null"
-      :key="presetToApply"
-      :preset-id="presetToApply"
-      @close="presetToApply = null"
+      v-else-if="presetReview?.action === 'apply'"
+      :key="presetReview.preset.id"
+      :preset-id="presetReview.preset.id"
+      :owns-visit="presetReview.ownsVisit"
+      @close="presetReview = undefined"
     />
 
     <!-- Snapshot Save Modal (Unified Modal Component) -->

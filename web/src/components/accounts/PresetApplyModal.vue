@@ -8,7 +8,7 @@ import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 import type { PresetPreview } from '@/types'
 
-const props = defineProps<{ presetId: string }>()
+const props = defineProps<{ presetId: string; ownsVisit: () => boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const store = useAccountsStore()
 const toast = useToastStore()
@@ -53,7 +53,7 @@ async function preview() {
 onMounted(preview)
 
 async function confirm() {
-  if (!plan.value || !changes.value || applying.value || owner.signal.aborted || session !== getTokenGeneration()) return
+  if (!props.ownsVisit() || !plan.value || !changes.value || applying.value || owner.signal.aborted || session !== getTokenGeneration()) return
   try {
     const applied = await store.applyPreset(plan.value)
     if (applied && !owner.signal.aborted) emit('close')
@@ -66,6 +66,7 @@ async function confirm() {
 <template>
   <Modal
     :model-value="true"
+    :can-restore-focus="ownsVisit"
     title="应用预设方案"
     subtitle="影响全部分组，不受当前筛选条件限制。"
     @close="emit('close')"
