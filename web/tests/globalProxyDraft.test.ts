@@ -79,7 +79,12 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
   const displayed = nodes.find(n => n.tag === 'code')!
   await edit(a)
   const link = nodes.find(n => n.tag === 'a' && n.props.to === '/accounts')!
-  return { read, edit, link, initialReads, locked: () => !!(button.props.disabled || button.props.loading),
+  // Ignore header refresh and form submit; the diagnostic buttons share a busy state.
+  const diagnostics = () => nodes.filter(n => n.tag === 'button' && n.attached && n !== refresh && n !== button)
+  return { read, edit, link, initialReads,
+    test: (index = 0) => diagnostics()[index].fire('onClick', {}),
+    testBusy: () => diagnostics().some(n => n.props.loading),
+    compose: () => form.fire('onCompositionstart', { target: input }), locked: () => !!(button.props.disabled || button.props.loading),
     model: () => field.props.modelValue, saving: () => button.props.loading,
     localRefresh: () => refresh.fire('onClick', {}), busy: () => refresh.props.loading,
     displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
@@ -784,4 +789,114 @@ test('same URL jump restores only the originating link, not the visit sharing it
   expect(nav.focused).toEqual([0, 0])
   expect(other.read).not.toHaveBeenCalled()
   expect(other.model()).toBe(b)
+})
+
+type Diagnostic = Awaited<ReturnType<typeof operationsApi.testProxy>>
+const report = (proxy: string): Diagnostic => ({
+  proxy, effective_proxy: proxy, checks: [{ name: 'route', ok: true, elapsed_ms: 0.5 }],
+})
+
+test.each([true, false])('editing the tested draft releases the button; only its replacement owns the result (old first %p)', async oldFirst => {
+  const ui = await form()
+  const old = Promise.withResolvers<Diagnostic>(), next = Promise.withResolvers<Diagnostic>()
+  const api = spyOn(operationsApi, 'testProxy').mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise)
+  const first = ui.test()
+  await ui.edit(a)
+  expect(ui.testBusy()).toBe(true)
+  void ui.test(1) // even a queued activation cannot start another diagnostic
+  expect(api).toHaveBeenCalledTimes(1)
+  expect(api.mock.calls[0][1]?.aborted).toBe(false)
+  await ui.edit(b)
+  expect([ui.testBusy(), api.mock.calls[0][1]?.aborted]).toEqual([false, true])
+  const second = ui.test()
+  await nextTick()
+  expect(api.mock.calls.map(([body]) => body)).toEqual([{ proxy_url: a }, { proxy_url: b }])
+  if (oldFirst) {
+    old.reject(new Error('old')); await first
+    expect([ui.testBusy(), api.mock.calls[1][1]?.aborted]).toEqual([true, false])
+  }
+  next.resolve(report(b)); await second
+  if (!oldFirst) { old.resolve(report(a)); await first }
+  await nextTick()
+  expect([ui.testBusy(), ui.text().includes(b), useToastStore().toasts]).toEqual([false, true, []])
+  await ui.edit(a)
+  await ui.edit(b)
+  expect(ui.text()).not.toContain(b)
+})
+
+test('composition cancels an unfinished input test before its value reaches v-model', async () => {
+  const ui = await form()
+  const old = Promise.withResolvers<Diagnostic>()
+  const api = spyOn(operationsApi, 'testProxy').mockReturnValueOnce(old.promise)
+  const first = ui.test()
+  ui.compose()
+  old.reject(new Error('old')); await first; await nextTick()
+  expect([api.mock.calls[0][1]?.aborted, ui.testBusy(), useToastStore().toasts]).toEqual([true, false, []])
+})
+
+test.each([0, 1, 2])('leaving the page retires diagnostic %i independently of status reads', async index => {
+  const row = { account_id: 'X', name: 'test', enabled: false, source: 'global', proxy: a }
+  const ui = await form(Promise.resolve({ ...status, accounts: [row, { ...row, account_id: 'Y', enabled: true }] }))
+  const old = Promise.withResolvers<Diagnostic>()
+  const api = spyOn(operationsApi, 'testProxy').mockReturnValueOnce(old.promise)
+  const first = ui.test(index)
+  if (index) await ui.edit(b)
+  await nextTick()
+  expect([api.mock.calls[0][0], api.mock.calls[0][1]?.aborted, ui.testBusy()]).toEqual([
+    [{ proxy_url: a }, {}, { account_id: 'Y' }][index], false, true,
+  ])
+  unmount?.()
+  old.reject(new ApiError(503, 'old')); await first
+  expect(api).toHaveBeenCalledTimes(1)
+  expect(api.mock.calls[0][1]?.aborted).toBe(true)
+  expect(useToastStore().toasts).toEqual([])
+})
+
+test.each(['success', 'failure'])('a diagnostic %s cannot notify or update another session', async mode => {
+  const ui = await form()
+  const old = Promise.withResolvers<Diagnostic>()
+  const api = spyOn(operationsApi, 'testProxy').mockReturnValueOnce(old.promise)
+  const first = ui.test()
+  setToken('different')
+  try {
+    if (mode === 'success') old.resolve(report(b))
+    else old.reject(new ApiError(503, 'old'))
+    await first; await nextTick()
+    await ui.test()
+    expect(api).toHaveBeenCalledTimes(1)
+    expect([ui.text().includes(b), useToastStore().toasts]).toEqual([false, []])
+  } finally {
+    setToken('')
+  }
+})
+
+test('changing a draft does not orphan the page refresh or the pending global proxy write', async () => {
+  const ui = await form()
+  const hold = Promise.withResolvers<typeof accepted>(), statusRead = Promise.withResolvers<ProxyStatus>()
+  const old = Promise.withResolvers<Diagnostic>()
+  const api = spyOn(operationsApi, 'testProxy').mockReturnValueOnce(old.promise)
+  const put = spyOn(operationsApi, 'saveProxy').mockReturnValueOnce(hold.promise)
+  ui.read.mockReturnValueOnce(statusRead.promise)
+  const refresh = refreshCurrentPage()
+  const first = ui.test()
+  await ui.edit(b)
+  expect([api.mock.calls[0][1]?.aborted, ui.read.mock.calls[0][0]?.aborted]).toEqual([true, false])
+  statusRead.resolve(status); await refresh
+  const submit = ui.submit()
+  await ui.edit(a)
+  old.reject(new Error('old')); await first
+  expect(ui.locked()).toBe(true)
+  hold.resolve(accepted); await submit
+  expect([put.mock.calls, ui.locked(), ui.model()]).toEqual([[[b]], false, a])
+})
+
+test.each([{}, { proxy: '', checks: [] }, { proxy: '', checks: [null] }, { ...report(a), ok: false },
+  { ...report(a), checks: [{ name: 'X', elapsed_ms: 2, ok: 'false' }] },
+])('an invalid diagnostic never replaces the page and can be retried (%j)', async invalid => {
+  const ui = await form()
+  spyOn(operationsApi, 'testProxy').mockResolvedValueOnce(invalid as Diagnostic).mockResolvedValueOnce(report(b))
+  await ui.test(); await nextTick()
+  expect([ui.testBusy(), useToastStore().toasts.map(t => t.message)]).toEqual([false, ['诊断结果不完整，请重试']])
+  await ui.test(); await nextTick()
+  expect(ui.text()).toContain(b)
 })

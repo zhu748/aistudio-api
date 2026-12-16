@@ -210,6 +210,11 @@ export interface ProxyStatus {
   accounts: ProxyAccount[]
 }
 
+export interface ProxyTestOptions {
+  account_id?: string
+  proxy_url?: string
+}
+
 export interface ProxyCheck {
   name: string
   ok: boolean
@@ -355,10 +360,11 @@ export const operationsApi = {
       body: JSON.stringify({ proxy_url }),
     })
   },
-  testProxy(options: { account_id?: string; proxy_url?: string } = {}) {
+  testProxy(options: ProxyTestOptions = {}, signal?: AbortSignal) {
     return request<{ proxy: string; effective_proxy?: string; checks: ProxyCheck[] }>(
       '/api/proxies/test',
       {
+        signal,
         method: 'POST',
         body: JSON.stringify(options),
       },

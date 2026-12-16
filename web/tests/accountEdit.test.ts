@@ -297,7 +297,8 @@ test('late proxy tests cannot overwrite another editor’s result, spinner or to
   third.reject(new Error('late test'))
   await three
   expect(toast.toasts.map(t => t.type)).toEqual(['success'])
-  expect(api.mock.calls).toEqual([[{ proxy_url: 'http://example.test:3128' }], [{}], [{}]])
+  expect(api.mock.calls.map(([body]) => body)).toEqual([{ proxy_url: 'http://example.test:3128' }, {}, {}])
+  expect(api.mock.calls.map(([, signal]) => signal?.aborted)).toEqual([true, false, true])
 })
 
 test('a different account or mismatched response identity is not evidence for the edited field', async () => {
@@ -442,7 +443,7 @@ test.each([
   d.inputProxy.value = complete
   expect(d.proxyError.value).toBe('')
   await d.testProxy()
-  expect(check.mock.calls).toEqual([[{ proxy_url: complete }]])
+  expect(check.mock.calls.map(([body]) => body)).toEqual([{ proxy_url: complete }])
   await d.handleSave()
   expect([writes.proxy.mock.calls, writes.notes.mock.calls, writes.name.mock.calls]).toEqual([
     [['A', complete, before ? oldProxy : A]], [['A', 'not lost', A]], [['A', 'also a draft', A]],
@@ -467,7 +468,7 @@ test('an unchanged mask is not sent by diagnostics but does not stop a notes-onl
   d.reopen()
   d.inputProxy.value = ''
   await d.testProxy()
-  expect(check.mock.calls).toEqual([[{}]])
+  expect(check.mock.calls.map(([body]) => body)).toEqual([{}])
   await d.handleSave()
   expect(writes.proxy.mock.calls).toEqual([['A', null, oldProxy]])
 })
@@ -1073,4 +1074,21 @@ test.each([
     ok: true, id: 'A', field: 'notes', value: 'hello', revision: A, edit_instance: A, edit_revision: tag(1), ...bad,
   }))
   await expect(accountsApi.updateProfile('A', 'notes', 'hello', A)).rejects.toThrow('未能确认')
+})
+
+test('the account editor retires a changed draft, not unrelated edits; empty checks are never a success', async () => {
+  const { pinia, db } = setup()
+  const d = editor(pinia, { ...db.A })
+  const old = gate<Awaited<ReturnType<typeof operationsApi.testProxy>>>()
+  const check = spyOn(operationsApi, 'testProxy').mockReturnValueOnce(old.promise).mockResolvedValue({ proxy: '', checks: [] })
+  const first = d.testProxy()
+  d.inputName.value = 'new'
+  expect(check.mock.calls[0][1]?.aborted).toBe(false)
+  d.inputProxy.value = 'new.invalid:80'
+  expect(check.mock.calls[0][1]?.aborted).toBe(true)
+  await d.testProxy()
+  old.reject(new Error('old')); await first
+  expect([d.testing.value, d.checks.value, useToastStore(pinia).toasts.map(t => t.message)])
+    .toEqual([false, [], ['诊断结果不完整，请重试']])
+  d.stop()
 })

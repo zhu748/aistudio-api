@@ -113,7 +113,8 @@ test.each(['address', 'tabs', 'reopen', 'unmount'])('ignore late diagnostic erro
   if (mode === 'unmount') scope.stop()
   first.reject(new Error('old report'))
   await pending
-  expect(check.mock.calls).toEqual([[{}]])
+  expect(check.mock.calls.map(([body]) => body)).toEqual([{}])
+  expect(check.mock.calls[0][1]?.aborted).toBe(true)
   expect(d.checks.value).toEqual([])
   expect(toast.toasts).toEqual([])
   scope.stop()
@@ -132,7 +133,8 @@ test.each([true, false])('only the current diagnostic publishes or unlocks (old 
   }
   current.resolve(report('current')); await next
   if (!oldFirst) { old.resolve(report('old')); await first }
-  expect(check.mock.calls).toEqual([[{}], [{ proxy_url: 'new.invalid:80' }]])
+  expect(check.mock.calls.map(([body]) => body)).toEqual([{}, { proxy_url: 'new.invalid:80' }])
+  expect(check.mock.calls.map(([, signal]) => signal?.aborted)).toEqual([true, false])
   expect(d.checks.value).toEqual(report('current').checks)
   expect(d.testing.value).toBe(false)
   expect(toast.toasts.map(t => t.type)).toEqual(['success'])
@@ -140,5 +142,14 @@ test.each([true, false])('only the current diagnostic publishes or unlocks (old 
   expect(d.checks.value).toEqual(report('current').checks)
   d.proxyInput.value = ''
   expect(d.checks.value).toEqual([])
+  scope.stop()
+})
+
+test('an empty diagnostic is not an all-pass receipt in the import modal', async () => {
+  const { d, scope, toast } = modal()
+  spyOn(operationsApi, 'testProxy').mockResolvedValue({ proxy: '', checks: [] })
+  await d.testProxy()
+  expect([d.testing.value, d.checks.value, toast.toasts.map(t => t.message)])
+    .toEqual([false, [], ['诊断结果不完整，请重试']])
   scope.stop()
 })

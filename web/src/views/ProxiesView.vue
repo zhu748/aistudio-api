@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpRight, Cable, Network, RefreshCw, Save, Users } from 'lucide-vue-next'
-import { operationsApi, type ProxyStatus, type ProxyCheck, type ProxyAccount } from '@/api/operations.ts'
+import { operationsApi, type ProxyStatus, type ProxyAccount } from '@/api/operations.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
@@ -9,6 +9,7 @@ import SettingsCardHeader from '@/components/settings/SettingsCardHeader.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
 import { ApiError, getTokenGeneration } from '@/api/client.ts'
 import { proxyOverviewKey, proxyWritePhase, useProxyScroll } from '@/composables/proxyOverview.ts'
+import { useProxyDiagnostic } from '@/composables/useProxyDiagnostic.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -18,9 +19,8 @@ const toast = useToastStore()
 const status = shallowRef<ProxyStatus>()
 const proxy = ref('')
 const loading = ref(true)
-const testing = ref('')
-const checks = ref<ProxyCheck[]>([])
-const checkedProxy = ref('')
+const { testing: checking, source, checks, checkedProxy, run, reset } = useProxyDiagnostic()
+const testing = computed(() => checking.value ? source.value : undefined)
 const error = ref('')
 
 /** 出口分组：同一有效出口（含「直连」）聚合为一行，避免多账号共用
@@ -192,42 +192,18 @@ async function save({ currentTarget }: SubmitEvent) {
   if (attached) await load()
 }
 
-async function test(accountId = '', draft = false) {
-  testing.value = draft ? 'draft' : accountId || 'global'
-  checks.value = []
-  try {
-    const result = await operationsApi.testProxy(
-      accountId ? { account_id: accountId } : draft ? { proxy_url: proxy.value.trim() } : {},
-    )
-    checks.value = result.checks
-    checkedProxy.value = result.effective_proxy || result.proxy || '直连'
-  } catch (err) {
-    toast.error(errorMessage(err, '诊断失败'))
-  } finally {
-    testing.value = ''
-  }
+// Editing the form invalidates a test of the input, not an independent
+// check of a saved route. Never reuse a result after editing A → B → A.
+function resetDraftTest() {
+  if (source.value === 'draft') reset()
 }
+watch(proxy, resetDraftTest, { flush: 'sync' })
 
 /** 按出口组诊断：优先用组内启用账号，全停用时回退组内首个账号由服务端按 account_id 解析完整代理凭据。 */
-async function testGroup(group: ExitGroup) {
-  const targetAccountId = group.probeAccountId || group.accounts[0]?.account_id || ''
-  testing.value = group.key
-  checks.value = []
-  try {
-    const result = await operationsApi.testProxy(
-      targetAccountId
-        ? { account_id: targetAccountId }
-        : group.proxy
-          ? { proxy_url: group.proxy }
-          : {},
-    )
-    checks.value = result.checks
-    checkedProxy.value = result.effective_proxy || result.proxy || group.proxy || '直连'
-  } catch (err) {
-    toast.error(errorMessage(err, '诊断失败'))
-  } finally {
-    testing.value = ''
-  }
+function testGroup(group: ExitGroup) {
+  const id = group.probeAccountId || group.accounts[0]?.account_id
+  const options = id ? { account_id: id } : group.proxy ? { proxy_url: group.proxy } : {}
+  return run(options, `group:${group.key}`)
 }
 
 onMounted(() => {
@@ -283,6 +259,7 @@ usePageRefresh(refresh)
 
       <form
         class="space-y-3"
+        @compositionstart="resetDraftTest"
         @input="onDraftEdit"
         @change="onDraftEdit"
         @submit.prevent="save"
@@ -301,7 +278,7 @@ usePageRefresh(refresh)
             <Button
               :loading="testing === 'draft'"
               :disabled="!!testing"
-              @click="test('', true)"
+              @click="run({ proxy_url: proxy.trim() })"
             >
               测试输入
             </Button>
@@ -364,7 +341,7 @@ usePageRefresh(refresh)
           class="self-start"
           :loading="testing === 'global'"
           :disabled="!!testing"
-          @click="test()"
+          @click="run({}, 'global')"
         >
           诊断当前全局出口
         </Button>
@@ -494,8 +471,8 @@ usePageRefresh(refresh)
               <td class="whitespace-nowrap p-3 pr-4 sm:pr-5">
                 <Button
                   size="sm"
-                  :loading="testing === group.key"
-                  :disabled="!!testing && testing !== group.key"
+                  :loading="testing === `group:${group.key}`"
+                  :disabled="!!testing && testing !== `group:${group.key}`"
                   @click="testGroup(group)"
                 >
                   测试出口

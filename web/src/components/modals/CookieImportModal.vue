@@ -3,14 +3,12 @@ import { onScopeDispose, ref, watch } from 'vue'
 import { useLatest } from '@/composables/useLatest.ts'
 import { useBundleFile } from './useBundleFile.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
-import { useToastStore } from '@/stores/toast.ts'
-import { operationsApi, type ProxyCheck } from '@/api/operations.ts'
+import { useProxyDiagnostic } from '@/composables/useProxyDiagnostic.ts'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
 import ProxyInputField from '@/components/ui/ProxyInputField.vue'
 import ProxyCheckRows from '@/components/ui/ProxyCheckRows.vue'
 import { Sparkles, FileText, Upload, FolderOpen, FileWarning, Loader2, CheckCircle2, PlugZap } from 'lucide-vue-next'
-import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 
 const props = defineProps<{
@@ -22,7 +20,6 @@ const emit = defineEmits<{
 }>()
 
 const accountsStore = useAccountsStore()
-const toast = useToastStore()
 
 const importTabs = [
   { value: 'text', label: '文本粘贴导入', icon: FileText },
@@ -55,43 +52,21 @@ function changed(fields: Fields | undefined, field: TextControl) {
 let submittedFields: Fields | undefined
 let checkedFields: Fields | undefined
 
-// Proxy connectivity test state（复用 /api/proxies/test，草稿地址不入库）
-const testing = ref(false)
-const checks = ref<ProxyCheck[]>([])
-const checkOwner = useLatest()
+const { testing, checks, run, reset } = useProxyDiagnostic({ notify: true })
 
 // 诊断只属于本次打开的文本页和当前代理；换回相同地址也不能复用旧结果。
 function resetCheck() {
-  checkOwner.invalidate()
   checkedFields = undefined
-  checks.value = []
-  testing.value = false
+  reset()
 }
 watch([proxyInput, activeTab, () => props.modelValue], resetCheck, { flush: 'sync' })
 onScopeDispose(resetCheck)
 
 async function testProxy() {
   if (!props.modelValue || activeTab.value !== 'text' || testing.value) return
-  const isCurrent = checkOwner.begin()
   checkedFields = snapshot(proxyPanel.value)
   const raw = proxyInput.value.trim()
-  checks.value = []
-  testing.value = true
-  try {
-    const result = await operationsApi.testProxy(raw ? { proxy_url: raw } : {})
-    if (!isCurrent()) return
-    checks.value = result.checks
-    const failed = result.checks.filter((c) => !c.ok)
-    if (failed.length) {
-      toast.error(`代理连通性测试：${failed.length}/${result.checks.length} 项未通过`)
-    } else {
-      toast.success('代理连通性测试全部通过')
-    }
-  } catch (err) {
-    if (isCurrent()) toast.error(errorMessage(err, '诊断失败'))
-  } finally {
-    if (isCurrent()) testing.value = false
-  }
+  await run(raw ? { proxy_url: raw } : {})
 }
 
 // File import state
@@ -137,7 +112,6 @@ function switchTab(tab: 'text' | 'file') {
     submitOwner.invalidate()
   }
   activeTab.value = tab
-  checks.value = []
 }
 
 async function handleSubmit() {

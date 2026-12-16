@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { installSessionGuard, loginDestination } from '../src/router/sessionGuard.ts'
 import { getToken, getTokenGeneration, request, setToken, setUnauthorizedHandler } from '../src/api/client.ts'
+import { operationsApi } from '../src/api/operations.ts'
 import { useAuthStore } from '../src/stores/auth.ts'
 
 // Real store + request wrapper. Only fetch and browser storage are local fixtures.
@@ -199,6 +200,28 @@ test.each([true, false])('ordinary 401 ownership with registered handler=%s, inc
   next('/api/accounts', () => json(401))
   await expect(request('/api/accounts')).rejects.toMatchObject({ status: 401 })
   expect([getToken(), localStorage.getItem(key), redirects, location.href]).toEqual(['', null, registered ? 1 : 0, registered ? '' : '/login?redirect=%2Faccounts%3Fn%3D2%23detail'])
+})
+
+test('a diagnostic passes cancellation to fetch; a current 401 still ends the session', async () => {
+  const auth = useAuthStore()
+  const controller = new AbortController()
+  const held = Promise.withResolvers<Response>()
+  const posts: RequestInit[] = []
+  install('fetch', (path: string, init: RequestInit) => {
+    expect(path).toBe('/api/proxies/test')
+    posts.push(init)
+    return posts.length === 1 ? held.promise : Promise.resolve(json(401))
+  })
+  setUnauthorizedHandler(() => auth.logout())
+  const old = operationsApi.testProxy({ proxy_url: '' }, controller.signal)
+  controller.abort()
+  expect(posts[0].signal?.aborted).toBe(true)
+  held.resolve(json(401))
+  await expect(old).rejects.toMatchObject({ name: 'AbortError' })
+  expect(getToken()).toBe('saved-A')
+  await expect(operationsApi.testProxy({})).rejects.toMatchObject({ status: 401 })
+  expect(getToken()).toBe('')
+  expect(posts.map(p => [p.method, p.body])).toEqual([['POST', '{"proxy_url":""}'], ['POST', '{}']])
 })
 
 function testRouter() {

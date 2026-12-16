@@ -1,11 +1,8 @@
 import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import { editKey, editRevision, type EditResult } from '@/api/accounts.ts'
-import { operationsApi, type ProxyCheck } from '@/api/operations.ts'
-import { useLatest } from '@/composables/useLatest.ts'
+import { useProxyDiagnostic } from '@/composables/useProxyDiagnostic.ts'
 import { editOrder, profileIssue, useAccountsStore, type AccountEdits, type EditBase } from '@/stores/accounts.ts'
-import { useToastStore } from '@/stores/toast.ts'
 import type { AccountWithStats } from '@/types'
-import { errorMessage } from '@/utils/errors.ts'
 
 type TextField = 'name' | 'notes'
 type EditField = keyof AccountEdits
@@ -31,15 +28,12 @@ export function useAccountEdit(
   close: () => void,
 ) {
   const store = useAccountsStore()
-  const toast = useToastStore()
   const text = reactive({ name: '', notes: '' })
   const inputProxy = ref('')
   const compositionStartValue = ref<string | null>(null)
   const composing = computed(() => compositionStartValue.value !== null)
   const proxyError = ref('')
-  const checks = ref<ProxyCheck[]>([])
-  const testing = ref(false)
-  const checkLatest = useLatest()
+  const { testing, checks, run, reset } = useProxyDiagnostic({ notify: true })
   const saving = computed(() => !!props.modelValue && !!props.account && store.isSavingAccount(props.account.id))
   const current = computed(() => {
     const id = props.modelValue && props.account?.id
@@ -108,9 +102,7 @@ export function useAccountEdit(
     })
   }
   function resetCheck() {
-    checkLatest.invalidate()
-    checks.value = []
-    testing.value = false
+    reset()
     proxyError.value = ''
   }
   watch(inputProxy, () => {
@@ -146,7 +138,6 @@ export function useAccountEdit(
   onScopeDispose(() => {
     owner.value = null
     waiting.value = false
-    checkLatest.invalidate()
   })
 
   function rejectMaskedProxy(proxy: string, wasMasked: boolean) {
@@ -159,21 +150,7 @@ export function useAccountEdit(
     if (!owner.value || testing.value || composing.value) return
     const raw = inputProxy.value.trim()
     if (rejectMaskedProxy(raw, owner.value.maskedProxyAtOpen !== null)) return
-    const isLatest = checkLatest.begin()
-    checks.value = []
-    testing.value = true
-    try {
-      const result = await operationsApi.testProxy(raw ? { proxy_url: raw } : {})
-      if (!isLatest()) return
-      checks.value = result.checks
-      const failed = result.checks.filter((c) => !c.ok)
-      if (failed.length) toast.error(`代理连通性测试：${failed.length}/${result.checks.length} 项未通过`)
-      else toast.success('代理连通性测试全部通过')
-    } catch (err) {
-      if (isLatest()) toast.error(errorMessage(err, '诊断失败'))
-    } finally {
-      if (isLatest()) testing.value = false
-    }
+    await run(raw ? { proxy_url: raw } : {})
   }
 
   // 实例变化不能像普通字段冲突一样点一下就沿用旧草稿。
