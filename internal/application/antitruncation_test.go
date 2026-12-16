@@ -51,6 +51,52 @@ func TestContentDecoderRejectsGarbage(t *testing.T) {
 	}
 }
 
+func TestContentDecoderSplitTokens(t *testing.T) {
+	numbers := `[0,7,-0,42,-1.20E+9,5e-2,` + strings.Repeat("8", 128) + `]`
+	raw := `{"contentX":"skip","other":[true,false,null,{"content":"nested"},` + numbers +
+		`],"cont\u0065nt":"hi\n\uD83D\uDE00","n":1e9999}`
+	for cut := 0; cut <= len(raw); cut++ {
+		var d ContentDecoder
+		got := d.Feed(raw[:cut], 64) + d.Feed(raw[cut:], 64)
+		if !d.Valid() || got != "hi\n😀" {
+			t.Fatalf("split %d: valid=%v, got %q", cut, d.Valid(), got)
+		}
+	}
+}
+
+func TestContentDecoderRejectsBadTokens(t *testing.T) {
+	for _, token := range []string{"-", "00", "-01", "1.", "1.e2", "1e+", "2E-", "1-2", "tru", "falsee", "nulL", strings.Repeat("8", 129)} {
+		var d ContentDecoder
+		raw := `{"other":` + token + `,"content":"skip"}`
+		for i := 0; i < len(raw); i++ {
+			if got := d.Feed(raw[i:i+1], 64); got != "" {
+				t.Fatalf("%q emitted %q", token, got)
+			}
+		}
+		if !d.invalid || d.Valid() {
+			t.Errorf("accepted %q", token)
+		}
+	}
+}
+
+func TestStreamRestoreMalformedTail(t *testing.T) {
+	for _, tail := range []string{`,"n":01}`, `,"n":1e`, `,"v":tru}`, `,"cont\u0065nt":"twice"}`, `}{}`} {
+		stream := NewAntiTruncationStream(&AntiTruncationContext{Active: true, ToolName: "router_emit"})
+		feed := func(raw string) []OutPart {
+			return stream.FeedParts([]domain.ResponsePart{makeCallPart("router_emit", raw, "id")})
+		}
+		if first := feed(`{"content":"partial"`); len(first) != 1 || first[0].Part["text"] != "partial" {
+			t.Fatalf("missing partial delta: %v", first)
+		}
+		if got := feed(tail); len(got) != 0 {
+			t.Errorf("tail %q emitted %v", tail, got)
+		}
+		if _, _, finish := stream.RewriteFinish(wire.FinishStop, true); finish != "MALFORMED_FUNCTION_CALL" {
+			t.Errorf("tail %q: got %q", tail, finish)
+		}
+	}
+}
+
 func makeCallPart(name string, args string, callID string) domain.ResponsePart {
 	return domain.ResponsePart{FunctionCall: map[string]any{
 		"name": name, "args": args, "call_id": callID,

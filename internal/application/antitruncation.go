@@ -96,8 +96,6 @@ func AntiTruncationSettingsFrom(snapshot config.Snapshot) AntiTruncationConfig {
 	return c
 }
 
-func envValue(name string) string { return strings.TrimSpace(os.Getenv(name)) }
-
 // ModelVariantResolution describes a model variant request.
 type ModelVariantResolution struct {
 	ModelPath      string
@@ -506,35 +504,36 @@ func randomToken(n int) string {
 
 // ---------------------------------------------------------------------------
 // Streaming incremental JSON argument recognizer (ported from the JS
-// ContentDecoder): tracks only syntax state, short object keys and at most
-// one escape, never buffering the raw argument string.
+// ContentDecoder): never retains raw argument text. Across fragments we
+// keep the syntax stack, a key match position and at most one partial token.
 // ---------------------------------------------------------------------------
 
-const maxContentDecoderDepth = 64
+const (
+	maxContentDecoderDepth = 64
+	maxContentNumberBytes  = 128
+	contentKey             = "content"
+)
 
 type decoderFrame struct {
 	isObject bool
 	state    string // "keyOrEnd","key","colon","value","commaOrEnd","valueOrEnd"
-	key      string
 }
 
 // ContentDecoder incrementally decodes the content field of a fragmenting
 // JSON object string.
 type ContentDecoder struct {
 	stack         []decoderFrame
-	mode          string // "normal","string","literal","number"
-	rootStarted   bool
 	complete      bool
 	invalid       bool
 	found         bool
 	closedContent bool
 	stringKind    string // "key","value","content"
-	key           string
+	keyPos        int    // matched bytes of contentKey, or -1 for a different key
 	escape        bool
 	inHex         bool
 	hex           string
-	token         string
-	expected      string
+	literal       string // remaining ASCII suffix of true, false or null
+	number        []byte
 	high          rune
 }
 
@@ -550,8 +549,10 @@ func (d *ContentDecoder) valueDone() {
 
 func (d *ContentDecoder) emitChar(r rune, out *strings.Builder) {
 	if d.stringKind == "key" {
-		if len(d.key) < 32 {
-			d.key += string(r)
+		if d.keyPos >= 0 && d.keyPos < len(contentKey) && r == rune(contentKey[d.keyPos]) {
+			d.keyPos++
+		} else {
+			d.keyPos = -1
 		}
 		return
 	}
@@ -587,111 +588,48 @@ func (d *ContentDecoder) startValue(r rune, content bool, stackLimit int) {
 	}
 	switch r {
 	case '"':
-		d.mode = "string"
 		if content {
 			d.stringKind = "content"
 		} else {
 			d.stringKind = "value"
 		}
-		d.escape = false
-		d.inHex = false
-		d.hex = ""
 	case '{', '[':
 		if len(d.stack) >= stackLimit {
 			d.fail()
 			return
 		}
-		frame := decoderFrame{isObject: r == '{', key: ""}
+		frame := decoderFrame{isObject: r == '{'}
 		if r == '{' {
 			frame.state = "keyOrEnd"
 		} else {
 			frame.state = "valueOrEnd"
 		}
 		d.stack = append(d.stack, frame)
-	case 't', 'f', 'n':
-		d.mode = "literal"
-		d.token = string(r)
-		switch r {
-		case 't':
-			d.expected = "true"
-		case 'f':
-			d.expected = "false"
-		default:
-			d.expected = "null"
-		}
-	case '-':
-		d.mode = "number"
-		d.token = string(r)
+	case 't':
+		d.literal = "rue"
+	case 'f':
+		d.literal = "alse"
+	case 'n':
+		d.literal = "ull"
 	default:
-		if r >= '0' && r <= '9' {
-			d.mode = "number"
-			d.token = string(r)
+		if r == '-' || (r >= '0' && r <= '9') {
+			d.number = append(d.number, byte(r))
 		} else {
 			d.fail()
 		}
 	}
 }
 
-func isValidNumber(token string) bool {
-	if token == "" {
-		return false
-	}
-	i := 0
-	if token[0] == '-' {
-		i++
-	}
-	if i >= len(token) {
-		return false
-	}
-	if token[i] == '0' {
-		i++
-	} else if token[i] >= '1' && token[i] <= '9' {
-		for i < len(token) && token[i] >= '0' && token[i] <= '9' {
-			i++
-		}
-	} else {
-		return false
-	}
-	if i < len(token) && token[i] == '.' {
-		i++
-		digits := false
-		for i < len(token) && token[i] >= '0' && token[i] <= '9' {
-			i++
-			digits = true
-		}
-		if !digits {
-			return false
-		}
-	}
-	if i < len(token) && (token[i] == 'e' || token[i] == 'E') {
-		i++
-		if i < len(token) && (token[i] == '+' || token[i] == '-') {
-			i++
-		}
-		digits := false
-		for i < len(token) && token[i] >= '0' && token[i] <= '9' {
-			i++
-			digits = true
-		}
-		if !digits {
-			return false
-		}
-	}
-	return i == len(token)
-}
-
 // Feed consumes an argument string fragment and returns newly recognized
 // content text.
 func (d *ContentDecoder) Feed(text string, stackLimit int) string {
-	if stackLimit > maxContentDecoderDepth {
-		stackLimit = maxContentDecoderDepth
-	}
+	stackLimit = min(stackLimit, maxContentDecoderDepth)
 	var out strings.Builder
-	runes := []rune(text)
-	i, n := 0, len(runes)
-	for i < n && !d.invalid {
-		r := runes[i]
-		if d.mode == "string" {
+	for _, r := range text {
+		if d.invalid {
+			break
+		}
+		if d.stringKind != "" {
 			if d.inHex {
 				if !isHexRune(r) {
 					d.fail()
@@ -717,12 +655,8 @@ func (d *ContentDecoder) Feed(text string, stackLimit int) string {
 			} else if r == '\\' {
 				d.escape = true
 			} else if r == '"' {
-				d.mode = "normal"
 				if d.stringKind == "key" {
-					if len(d.stack) > 0 {
-						d.stack[len(d.stack)-1].key = d.key
-						d.stack[len(d.stack)-1].state = "colon"
-					}
+					d.stack[len(d.stack)-1].state = "colon"
 				} else {
 					if d.stringKind == "content" {
 						if d.high != 0 {
@@ -733,63 +667,57 @@ func (d *ContentDecoder) Feed(text string, stackLimit int) string {
 					}
 					d.valueDone()
 				}
+				d.stringKind = ""
 			} else if r < 32 {
 				d.fail()
 			} else {
 				d.emitChar(r, &out)
 			}
-			i++
 			continue
 		}
-		if d.mode == "literal" {
-			d.token += string(r)
-			if !strings.HasPrefix(d.expected, d.token) {
-				d.fail()
-			} else if d.token == d.expected {
-				d.mode = "normal"
-				d.valueDone()
-			}
-			i++
-			continue
-		}
-		if d.mode == "number" {
-			if strings.ContainsRune("0123456789eE+.-", r) {
-				d.token += string(r)
-				if len(d.token) > 128 {
-					d.fail()
-				}
-				i++
-				continue
-			}
-			if !isValidNumber(d.token) {
+		if d.literal != "" {
+			if r != rune(d.literal[0]) {
 				d.fail()
 				break
 			}
-			d.mode = "normal"
-			d.valueDone()
+			d.literal = d.literal[1:]
+			if d.literal == "" {
+				d.valueDone()
+			}
 			continue
 		}
+		if len(d.number) > 0 {
+			if strings.ContainsRune("0123456789eE+.-", r) {
+				if len(d.number) == maxContentNumberBytes {
+					d.fail()
+					break
+				}
+				d.number = append(d.number, byte(r))
+				continue
+			}
+			// A single digit is already valid. Check longer numbers and
+			// a lone minus without converting them, then handle the delimiter.
+			if (len(d.number) > 1 || d.number[0] == '-') && !json.Valid(d.number) {
+				d.fail()
+				break
+			}
+			d.number = d.number[:0]
+			d.valueDone()
+		}
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
-			i++
 			continue
 		}
 		if d.complete {
 			d.fail()
 			break
 		}
-		if !d.rootStarted {
-			d.rootStarted = true
+		if len(d.stack) == 0 {
 			if r != '{' || stackLimit <= 0 {
 				d.fail()
 				break
 			}
 			d.stack = append(d.stack, decoderFrame{isObject: true, state: "keyOrEnd"})
-			i++
 			continue
-		}
-		if len(d.stack) == 0 {
-			d.fail()
-			break
 		}
 		frame := &d.stack[len(d.stack)-1]
 		state := frame.state
@@ -798,11 +726,8 @@ func (d *ContentDecoder) Feed(text string, stackLimit int) string {
 				d.stack = d.stack[:len(d.stack)-1]
 				d.valueDone()
 			} else if r == '"' {
-				d.mode = "string"
 				d.stringKind = "key"
-				d.key = ""
-				d.escape = false
-				d.hex = ""
+				d.keyPos = 0
 			} else {
 				d.fail()
 			}
@@ -833,22 +758,19 @@ func (d *ContentDecoder) Feed(text string, stackLimit int) string {
 			d.stack = d.stack[:len(d.stack)-1]
 			d.valueDone()
 		} else {
-			isRoot := len(d.stack) == 1 && frame.isObject && frame.key == "content"
-			d.startValue(r, isRoot, stackLimit)
+			// Only a root field can yield content. By the time a nested
+			// key overwrites keyPos, the outer value has already started.
+			content := len(d.stack) == 1 && d.keyPos == len(contentKey)
+			d.startValue(r, content, stackLimit)
 		}
-		i++
 	}
 	return out.String()
 }
 
 func runeEscape(r rune) (rune, bool) {
 	switch r {
-	case '"':
-		return '"', true
-	case '\\':
-		return '\\', true
-	case '/':
-		return '/', true
+	case '"', '\\', '/':
+		return r, true
 	case 'b':
 		return '\b', true
 	case 'f':
