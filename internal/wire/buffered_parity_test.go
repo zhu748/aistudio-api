@@ -84,7 +84,7 @@ func TestBufferedPCMRuns(t *testing.T) {
 	if err != nil || len(out.Candidates) != 1 {
 		t.Fatalf("parse: %v, %v", out, err)
 	}
-	ordered, images := out.Candidates[0].OrderedParts, out.Images()
+	ordered, images := out.Candidates[0].OrderedParts, out.Candidates[0].Images
 	wav := base64.StdEncoding.EncodeToString(PCMToWAV([]byte{1, 2, 3, 4}))
 	if len(ordered) != 3 || len(images) != 2 || ordered[0].InlineData == nil ||
 		*ordered[0].InlineData != [2]string{"audio/wav", wav} || ordered[0].ThoughtSignature != "bad" ||

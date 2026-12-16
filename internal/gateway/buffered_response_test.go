@@ -58,7 +58,7 @@ func BenchmarkBufferedResponse(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				out, err := c.parseBufferedResponse(resp)
-				if err != nil || out.Text() != tc.text {
+				if err != nil || len(out.Candidates) != 1 || out.Candidates[0].Text != tc.text {
 					b.Fatal("buffered response mismatch")
 				}
 			}

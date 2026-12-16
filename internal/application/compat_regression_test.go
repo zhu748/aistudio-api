@@ -18,6 +18,30 @@ import (
 	"aistudioapi/internal/requestmemory"
 )
 
+func TestBufferedOutputChecksOnlyEmittedParts(t *testing.T) {
+	for _, out := range []*domain.ModelOutput{nil, {}} {
+		if got := BuildGeminiResponse(out, ""); !reflect.DeepEqual(got, map[string]any{"candidates": []any{}}) {
+			t.Fatalf("absent candidates: %#v", got)
+		}
+	}
+
+	// Neither an aggregate field nor an unselected candidate supplies a part.
+	out := &domain.ModelOutput{Candidates: []domain.Candidate{
+		{Text: "summary"},
+		{OrderedParts: []domain.ResponsePart{{Text: "other"}}},
+	}}
+	first := &out.Candidates[0]
+	if !first.HasContent() || HasBufferedOutput(BuildGeminiResponse(out, "")) {
+		t.Fatal("candidate content must not be mistaken for an emitted part")
+	}
+
+	*first = domain.Candidate{OrderedParts: []domain.ResponsePart{{FileData: map[string]string{"fileUri": "fixture"}}}}
+	got := BuildGeminiResponse(out, "")
+	if !first.HasContent() || !HasBufferedOutput(got) {
+		t.Fatalf("file-only content lost: %#v", got)
+	}
+}
+
 func TestUsageMetadataPresence(t *testing.T) {
 	response := BuildGeminiResponse(&domain.ModelOutput{Candidates: []domain.Candidate{{}}}, "")
 	value, present := response["usageMetadata"]

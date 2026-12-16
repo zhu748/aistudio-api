@@ -61,11 +61,15 @@ func TestParseTextOutputFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Text() != "你好！有什么我可以帮你的吗？" {
-		t.Fatalf("unexpected text: %q", out.Text())
+	if len(out.Candidates) != 1 {
+		t.Fatalf("unexpected candidate count: %d", len(out.Candidates))
 	}
-	if len(out.Candidates) != 1 || len(out.Candidates[0].OrderedParts) != 10 {
-		t.Fatalf("unexpected candidates/parts: %d/%d", len(out.Candidates), len(out.Candidates[0].OrderedParts))
+	candidate := &out.Candidates[0]
+	if candidate.Text != "你好！有什么我可以帮你的吗？" {
+		t.Fatalf("unexpected text: %q", candidate.Text)
+	}
+	if len(candidate.OrderedParts) != 10 {
+		t.Fatalf("unexpected part count: %d", len(candidate.OrderedParts))
 	}
 	if out.Usage["prompt_tokens"] != 5 || out.Usage["completion_tokens"] != 161 {
 		t.Fatalf("unexpected usage: %#v", out.Usage)
