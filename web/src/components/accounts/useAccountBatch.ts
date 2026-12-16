@@ -1,5 +1,5 @@
 import { computed, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { onDirectoryVisitChange } from './directoryFilters.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { sameAccountInstance, useAccountsStore, type AccountInstance, type BatchAction } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -28,22 +28,14 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   const selectedIds = shallowReactive(new Map<string, AccountInstance>())
   const batchPreview = shallowRef<{ action: BatchAction; members: Member[]; session: number }>()
 
-  // 历史菜单可直接跳到另一个同 URL 的目录，复用整张表。路由提交后仅清空
-  // 本地选择和预览，不中断已确认的批次；原位置 replace 则保留这次操作。
-  const router = useRouter()
-  function position() {
-    const value = router.options.history.state?.position
-    return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
-  }
-  let visit = { position: position() }
-  watch(router.currentRoute, () => {
-    const next = position()
-    if (next !== undefined && next === visit.position) return
+  // 只清空本地选择和预览，不中断已确认的批次。
+  const position = onDirectoryVisitChange(next => {
     visit = { position: next }
     batchPreview.value = undefined
     batchMode.value = false
     selectedIds.clear()
-  }, { flush: 'sync' })
+  })
+  let visit = { position: position() }
 
   // 与实际渲染的账号行保持一致。非批量模式不跟踪目录，也无需在轮询后复制选中集合。
   const visible = computed(() => {

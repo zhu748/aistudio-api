@@ -281,12 +281,12 @@ function renderLayers() {
     nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
     setText() {}, setElementText(el, text) { el.text = text },
   })
-  const open = reactive({ confirmation: false, session: false })
+  const open = reactive({ confirmation: false, session: false, owner: 1 })
   const app = rendered.createApp({
     // ConfirmDialog mounts before AppLayout's TokenSettingsModal, but is opened second.
     render: () => [
       h(RenderedModal, { title: 'Confirm', modelValue: open.confirmation }),
-      h(RenderedModal, { title: 'Session', modelValue: open.session }),
+      h(RenderedModal, { title: 'Session', modelValue: open.session, focusOwner: open.owner }),
       h(ToastContainer),
     ],
   })
@@ -301,6 +301,20 @@ function renderLayers() {
   const buttons = () => doc.body.all().filter(el => el.props['aria-label'] === '关闭通知')
   return { doc, open, notices, buttons, toast: useToastStore(pinia) }
 }
+
+test.each(['same', 'new'])('the overlay can animate only in its original entry: %s owner', async owner => {
+  const { open, doc } = renderLayers()
+  open.session = true
+  await nextTick(); await nextTick()
+  const layer = toRaw(doc.activeElement)!.parent!
+  expect(layer.isConnected).toBe(true)
+  if (owner === 'new') open.owner++
+  open.session = false
+  await nextTick()
+  expect(doc.body.style.overflow).toBe('')
+  // This renderer holds animation frames. A normal exit is still animating.
+  expect(layer.isConnected).toBe(owner === 'same')
+})
 
 test('a nested confirmation stacks above its opener even if it mounted first', async () => {
   const { open, doc } = renderLayers()

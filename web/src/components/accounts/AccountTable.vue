@@ -20,7 +20,7 @@ import { systemApi } from '@/api/system.ts'
 import { useQuotaReturn } from './quotaReturn.ts'
 import { useDetailReturn } from './detailReturn.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
-import { useDirectoryFilters } from './directoryFilters.ts'
+import { onDirectoryVisitChange, useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
 import { quotaResetCountdown } from './quotaReset.ts'
 import { useAccountBatch } from './useAccountBatch.ts'
@@ -352,6 +352,13 @@ async function handleDeleteAccount(acc: AccountWithStats) {
 }
 
 const { groupDelete, previewGroupDelete, confirmGroupDelete, cancelGroupDelete } = useCookieGroupDelete()
+const groupPreviewOwner = ref(0)
+onDirectoryVisitChange(() => {
+  if (!groupDelete.value) return
+  // 组头仍在，但属于另一个历史项。不要把焦点移回原按钮。
+  groupPreviewOwner.value++
+  cancelGroupDelete()
+})
 
 async function handleReverifyAccount(acc: AccountWithStats) {
   const session = getTokenGeneration()
@@ -692,6 +699,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
     />
     <Modal
       :model-value="!!groupDelete"
+      :focus-owner="groupPreviewOwner"
       title="删除整组 Cookie 凭据"
       :subtitle="groupDelete?.id"
       @update:model-value="cancelGroupDelete"

@@ -90,7 +90,10 @@ const widthClasses: Record<string, string> = {
 <template>
   <!-- Teleport keeps mount order; use opener order for both keyboard and paint order. -->
   <Teleport to="body">
+    <!-- A different history entry may need its old link on the very next
+         frame. Only animate the backdrop while it belongs to this entry. -->
     <Transition
+      :css="previousOwner === focusOwner"
       enter-active-class="transition duration-150 ease-out"
       enter-from-class="opacity-0"
       enter-to-class="opacity-100"

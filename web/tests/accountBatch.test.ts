@@ -85,6 +85,71 @@ function jump(router: Router, delta: number) {
   })
 }
 
+// Exercise the table's actual route hooks and preview owner without submitting an action.
+const members = (name: string) => ({ revision: 'a'.repeat(64), members: [{ id: '0', name }] })
+
+test.each(['ready', 'late result', 'late error'])('a group preview stays in its own directory visit: %s', async stage => {
+  const { ui, router, toast, refresh, stop } = await visits()
+  const preview = spyOn(accountsApi, 'previewCookieGroup').mockResolvedValue(members('current'))
+  try {
+    ui.searchKeyword = 'Test 0'
+    for (const delta of [-2, 2]) {
+      const owner = ui.groupPreviewOwner
+      let finish!: () => void
+      if (stage !== 'ready') preview.mockReturnValueOnce(new Promise((resolve, reject) => {
+        finish = () => stage === 'late result' ? resolve(members('old')) : reject(new Error('abandoned'))
+      }))
+      const old = ui.previewGroupDelete('pair0')
+      const signal = preview.mock.calls.at(-1)![1]!
+      if (stage === 'ready') await old
+      expect(!!ui.groupDelete.preview).toBe(stage === 'ready')
+      await jump(router, delta)
+      expect(router.currentRoute.value.fullPath).toBe('/accounts')
+      expect(ui.groupDelete).toBeNull()
+      expect(ui.groupPreviewOwner).not.toBe(owner)
+      expect(signal.aborted).toBe(stage !== 'ready')
+      expect(ui.searchKeyword).toBe('Test 0')
+      await ui.previewGroupDelete('pair0')
+      if (stage !== 'ready') finish()
+      await old
+      expect(ui.groupDelete.preview).toEqual(members('current'))
+      ui.cancelGroupDelete()
+    }
+    expect(preview).toHaveBeenCalledTimes(4)
+    expect(toast.toasts).toHaveLength(0)
+    expect(refresh).not.toHaveBeenCalled()
+  } finally { stop() }
+})
+
+test('a filter, same-entry replacement or rejected navigation keeps the current group read and focus owner', async () => {
+  const { ui, router, stop } = await visits()
+  let finish!: () => void
+  const preview = spyOn(accountsApi, 'previewCookieGroup').mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve(members('current'))
+  }))
+  try {
+    const owner = ui.groupPreviewOwner
+    const pending = ui.previewGroupDelete('pair0')
+    const target = ui.groupDelete
+    ui.searchKeyword = 'Test 3'
+    await router.replace({ path: '/accounts', query: { q: 'new' }, state: { position: 3 } })
+    expect(ui.groupDelete).toBe(target)
+    const removeGuard = router.beforeEach(() => false)
+    await jump(router, -2)
+    removeGuard()
+    expect(router.options.history.state.position).toBe(3)
+    expect(ui.groupDelete).toBe(target)
+    expect(preview.mock.calls[0]![1]!.aborted).toBe(false)
+    finish()
+    await pending
+    expect(ui.groupDelete.preview).toEqual(members('current'))
+    await router.replace({ path: '/accounts', state: { position: 3 } })
+    expect(ui.groupPreviewOwner).toBe(owner)
+    expect(ui.groupDelete.preview).toEqual(members('current'))
+    expect(preview).toHaveBeenCalledTimes(1)
+  } finally { stop() }
+})
+
 test.each(['empty', 'checked', 'enable', 'disable', 'probe'])('direct jump between identical directory URLs drops batch state: %s', async mode => {
   const { ui, router, ids, writes, probes, refresh, stop } = await visits()
   try {
