@@ -65,16 +65,15 @@ function updateField<K extends keyof ModelProfileItem>(key: K, val: ModelProfile
   emit('update:profile', next)
 }
 
-function updateGenerationConfig<K extends keyof NonNullable<ModelProfileItem['generation_config_defaults']>>(
-  key: K,
-  val: NonNullable<ModelProfileItem['generation_config_defaults']>[K]
-) {
+function updateGenerationConfig<K extends keyof GenerationConfigDefaults>(key: K, val: GenerationConfigDefaults[K]) {
   const currentGen = props.profile.generation_config_defaults || {}
   const nextGen = { ...currentGen, [key]: val }
   updateField('generation_config_defaults', nextGen)
 }
 
-function updateThinkingConfig(level: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'VERY_HIGH' | 'EXTRA_HIGH' | null) {
+type ThinkingSelection = NonNullable<ThinkingConfig['level']> | null
+
+function updateThinkingConfig(level: ThinkingSelection) {
   const currentGen = props.profile.generation_config_defaults || {}
   const currentThinking = currentGen.thinking_config || { mode: 1 }
   if (level === null) {
@@ -270,7 +269,7 @@ function toggleLockedSlot(slot: number, on: boolean) {
             label="思考强度等级"
             :options="THINKING_LEVEL_OPTIONS"
             schema-key="generation.thinking_level"
-            @update:model-value="updateThinkingConfig($event as NonNullable<ThinkingConfig['level']> | null)"
+            @update:model-value="updateThinkingConfig($event as ThinkingSelection)"
           />
 
           <ConfigSelect

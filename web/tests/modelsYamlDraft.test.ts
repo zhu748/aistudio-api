@@ -204,6 +204,17 @@ describe('visual edits change only the addressed YAML nodes', () => {
     expect(changed.copy).toBe(changed.weird)
   })
 
+  test('profile selectors stay separate from shared model fields on visual edits', () => {
+    const text = 'model_defaults:\n  profiles: [{name: 0, match: {exact: [demo]}}]\n  models: {demo: {}}\n'
+    const previous = parseConfig(text)
+    const profile = previous.model_defaults!.profiles![0]
+    const next = { model_defaults: {
+      profiles: [{ ...profile, generation_config_defaults: { temperature: null } }],
+      models: { demo: { generation_config_defaults: { temperature: 0 } } },
+    } }
+    expect(parseConfig(applyVisualEdit(text, previous, next))).toEqual(next)
+  })
+
   test('remove the intended profile and preserve remaining source comments', () => {
     const text = 'model_defaults:\n  profiles:\n    - name: first # retired\n    - name: second # keeper\n'
     const previous = parseConfig(text)

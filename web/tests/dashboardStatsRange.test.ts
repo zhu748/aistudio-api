@@ -279,6 +279,19 @@ test('a partial wall-clock rollback cannot extend the original polling deadline'
   expect(store.initialStatsDelay(30_000)).toBe(0)
 })
 
+test('the dashboard reads request metrics and keeps its snapshot if given a legacy totals report', async () => {
+  const store = useSystemStore(createPinia())
+  const pair = { ...result.totals, account_id: 'a', name: 'A', latency_p95_ms: null }
+  const models = { demo: { ...result.totals, accounts: [pair] } }
+  const legacy = { totals: result.totals, models: { demo: { ...result.totals, account_breakdown: [] } } }
+  const read = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(legacy))
+    .mockResolvedValueOnce(Response.json({ ...result, models }))
+  expect(await store.fetchStats()).toBe(true)
+  expect(await store.fetchStats()).toBe(false)
+  expect(store.stats?.models.demo.accounts).toEqual([pair])
+  expect(read.mock.calls.map(([url]) => url)).toEqual(Array(2).fill('/api/requests/stats?lookback_hours=24'))
+})
+
 test.each(['', '  ', 'null', '{}', '{"totals":{"requests":0}}'])('first unusable 200 response (%j) never becomes a snapshot', async body => {
   const store = useSystemStore(createPinia())
   const read = spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(body))
