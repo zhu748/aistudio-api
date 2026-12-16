@@ -1,9 +1,14 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/modeldefs"
 )
 
 func TestThinkingPanelSeparatesStoredAndEffectiveSettings(t *testing.T) {
@@ -64,4 +69,57 @@ func TestThinkingPanelSeparatesStoredAndEffectiveSettings(t *testing.T) {
 	check("GET", "", nil, true, nil, true, "default")
 	check("PUT", `{"models":[{"model":"gemini-4-argon","locked":false}]}`, nil, false, nil, false, "default")
 	check("GET", "", nil, false, nil, false, "default")
+}
+
+// Compare the whole GET response to the original fixed keys, including empty
+// arrays and nulls. The first spelling of each catalog ID supplies its metadata.
+func TestThinkingPanelCatalogProjection(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	if err := config.WriteYAML(`model_defaults:
+  models:
+    模型: {lock_generation_config_indexes: []}
+    models/Local-Unlisted: {generation_config_defaults: {thinking_config: {level: HIGH}}}
+    unrelated: {generation_config_defaults: {max_tokens: 9}}
+`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want []map[string]any) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/config/thinking-levels", nil)
+		r.Header.Set("Authorization", "Bearer admin-fixture")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		var expected bytes.Buffer
+		enc := json.NewEncoder(&expected)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(map[string]any{"models": want, "unlisted": []string{"local-unlisted", "模型"}}); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), expected.Bytes()) {
+			t.Fatalf("catalog status %d: got %s, want %s", w.Code, w.Body, expected.String())
+		}
+	}
+	seen := map[string]bool{}
+	want := []map[string]any{}
+	for _, m := range s.Discovery.Models() {
+		id, _ := m["id"].(string)
+		key := modeldefs.NormalizeModelName(id)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		display, _ := m["displayName"].(string)
+		image, _ := m["is_image_model"].(bool)
+		audio, _ := m["is_audio_model"].(bool)
+		video, _ := m["is_video_model"].(bool)
+		want = append(want, map[string]any{
+			"id": id, "displayName": display,
+			"supportedLevels": extractThinkingIntLevels(m["thinkingLevels"]), "defaultLevel": m["defaultThinkingLevel"],
+			"level": nil, "locked": nil, "effectiveLevel": nil, "effectiveLocked": false, "source": "default",
+			"isImageModel": image, "isAudioModel": audio, "isVideoModel": video,
+		})
+	}
+	check(want)
+	s.Discovery = nil
+	check([]map[string]any{})
 }

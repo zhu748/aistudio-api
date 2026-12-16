@@ -661,72 +661,76 @@ func entryThinkingLevelAndLock(entry map[string]any) (string, bool, bool) {
 	return levelName, locked, lockSet
 }
 
+// Keep the previous JSON key order without building and sorting a map for
+// each model. In particular, an inherited lock is null, not false.
+type thinkingLevelRow struct {
+	DefaultLevel    any     `json:"defaultLevel"`
+	DisplayName     string  `json:"displayName"`
+	EffectiveLevel  *string `json:"effectiveLevel"`
+	EffectiveLocked bool    `json:"effectiveLocked"`
+	ID              string  `json:"id"`
+	IsAudioModel    bool    `json:"isAudioModel"`
+	IsImageModel    bool    `json:"isImageModel"`
+	IsVideoModel    bool    `json:"isVideoModel"`
+	Level           *string `json:"level"`
+	Locked          *bool   `json:"locked"`
+	Source          string  `json:"source"`
+	SupportedLevels []int   `json:"supportedLevels"`
+}
+
 func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string]any {
 	doc := snapshot.Document
 	md, _ := doc["model_defaults"].(map[string]any)
 	rawModels, _ := md["models"].(map[string]any)
 	configuredNames := modeldefs.ConfiguredModelKeys(rawModels)
-	known := map[string]bool{}
-	models := make([]map[string]any, 0)
+	var catalog []map[string]any
 	if s.Discovery != nil {
-		for _, m := range s.Discovery.Models() {
-			id, _ := m["id"].(string)
-			normID := modeldefs.NormalizeModelName(id)
-			if normID == "" || known[normID] {
-				continue
-			}
-			known[normID] = true
-			display, _ := m["displayName"].(string)
-			levels := extractThinkingIntLevels(m["thinkingLevels"])
-			defaultLevel := m["defaultThinkingLevel"]
-			// Explicit model-level override in config.yaml
-			var modelEntry map[string]any
-			if k, exists := configuredNames[normID]; exists {
-				modelEntry, _ = rawModels[k].(map[string]any)
-			}
-			explicitLevel, explicitLock, explicitLockSet := entryThinkingLevelAndLock(modelEntry)
-
-			// A cleared slot overrides both the merged default and its lock.
-			// A budget-only value can still be locked without a named level.
-			resolved := modeldefs.ResolveDefaultsFrom(snapshot, id)
-			effLevel := extractThinkingConfigLevel(modeldefs.EffectiveGenerationConfigOverrides(resolved)["thinking_config"])
-			_, effLocked := modeldefs.LockedGenerationConfigOverrides(resolved)["thinking_config"]
-			source := "default"
-			if effLevel != "" && explicitLevel != "" {
-				source = "model"
-			} else if effLevel != "" {
-				source = "profile"
-			}
-			var levelVal any
-			if explicitLevel != "" {
-				levelVal = explicitLevel
-			}
-			var lockedVal any
-			if explicitLockSet {
-				lockedVal = explicitLock
-			}
-			var effLevelVal any
-			if effLevel != "" {
-				effLevelVal = effLevel
-			}
-			isImage, _ := m["is_image_model"].(bool)
-			isVideo, _ := m["is_video_model"].(bool)
-			isAudio, _ := m["is_audio_model"].(bool)
-			models = append(models, map[string]any{
-				"id":              id,
-				"displayName":     display,
-				"supportedLevels": levels,
-				"defaultLevel":    defaultLevel,
-				"level":           levelVal,
-				"locked":          lockedVal,
-				"effectiveLevel":  effLevelVal,
-				"effectiveLocked": effLocked,
-				"source":          source,
-				"isImageModel":    isImage,
-				"isVideoModel":    isVideo,
-				"isAudioModel":    isAudio,
-			})
+		catalog = s.Discovery.Models()
+	}
+	known := make(map[string]bool, len(catalog))
+	models := make([]thinkingLevelRow, 0, len(catalog))
+	for _, m := range catalog {
+		id, _ := m["id"].(string)
+		normID := modeldefs.NormalizeModelName(id)
+		if normID == "" || known[normID] {
+			continue
 		}
+		known[normID] = true
+		// Explicit model-level override in config.yaml
+		var modelEntry map[string]any
+		if k, exists := configuredNames[normID]; exists {
+			modelEntry, _ = rawModels[k].(map[string]any)
+		}
+		explicitLevel, explicitLock, explicitLockSet := entryThinkingLevelAndLock(modelEntry)
+
+		// A cleared slot overrides both the merged default and its lock.
+		// A budget-only value can still be locked without a named level.
+		resolved := modeldefs.ResolveDefaultsFrom(snapshot, id)
+		effLevel := extractThinkingConfigLevel(modeldefs.EffectiveGenerationConfigOverrides(resolved)["thinking_config"])
+		_, effLocked := modeldefs.LockedGenerationConfigOverrides(resolved)["thinking_config"]
+		row := thinkingLevelRow{
+			ID: id, DefaultLevel: m["defaultThinkingLevel"],
+			SupportedLevels: extractThinkingIntLevels(m["thinkingLevels"]),
+			EffectiveLocked: effLocked, Source: "default",
+		}
+		row.DisplayName, _ = m["displayName"].(string)
+		row.IsImageModel, _ = m["is_image_model"].(bool)
+		row.IsVideoModel, _ = m["is_video_model"].(bool)
+		row.IsAudioModel, _ = m["is_audio_model"].(bool)
+		if explicitLevel != "" {
+			row.Level = new(explicitLevel)
+		}
+		if explicitLockSet {
+			row.Locked = new(explicitLock)
+		}
+		if effLevel != "" {
+			row.EffectiveLevel = new(effLevel)
+			row.Source = "profile"
+			if explicitLevel != "" {
+				row.Source = "model"
+			}
+		}
+		models = append(models, row)
 	}
 	unlisted := []string{}
 	for norm, k := range configuredNames {
