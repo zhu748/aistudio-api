@@ -27,7 +27,7 @@ async function visit() {
   const slot = createStatsReturn()
   const history = { state: { current: '/', position: 1 } }
   const moves: number[] = []
-  const layout = { top: 160, table: 510, header: 77, width: 35, rows: 0 }
+  const layout = { top: 160, table: 510, header: 77, width: 35, rows: 0, models: 0, height: 80 }
   const win = Object.assign(new EventTarget(), {
     history, scrollY: 0, innerHeight: 800, innerWidth: 390,
     scrollBy({ top }: { top: number }) {
@@ -89,6 +89,21 @@ async function visit() {
       return { statsLink, statsRow, query: `tr[data-stats-row="${statsRow}"] a[data-stats-link="${statsLink}"]` }
     }
     const rows = links().filter(el => String(el.props['data-stats-link']).startsWith('account:'))
+    const toggles = buttons().filter(el => 'data-stats-toggle' in el.props)
+    const models = {
+      rows: toggles.map((toggle, index) => ({
+        dataset: { statsRow: selector(toggle).statsRow },
+        querySelector: (q: string) => q === 'button[data-stats-toggle]' ? toggle : null,
+        getBoundingClientRect() {
+          const top = layout.models + index * layout.height - win.scrollY
+          return { top, bottom: top + layout.height, height: layout.height }
+        },
+      })),
+      getBoundingClientRect() {
+        const top = layout.models - win.scrollY
+        return { top, bottom: top + toggles.length * layout.height }
+      },
+    }
     const accountTable = {
       rows: rows.map((link, index) => ({
         querySelector: () => link,
@@ -109,7 +124,7 @@ async function visit() {
         closest: (query: string) => {
           if (query === 'table') return { parentElement: detailParent }
           if (query === 'tbody') return accountTable
-          if (query === 'tr') return accountTable.rows[rows.indexOf(el)]
+          if (query === 'tr') return models.rows[toggles.indexOf(el)] ?? accountTable.rows[rows.indexOf(el)]
           return { dataset: { statsRow } }
         },
         getAttribute: (key: string) => el.props[key],
@@ -128,7 +143,8 @@ async function visit() {
       getBoundingClientRect: () => ({ top: layout.table - win.scrollY }),
       contains: (node: Node) => controls().includes(node),
       querySelector: (query: string) => query === 'a[data-stats-link^="account:"]'
-        ? links().find(el => String(el.props['data-stats-link']).startsWith('account:')) : undefined,
+        ? links().find(el => String(el.props['data-stats-link']).startsWith('account:'))
+        : query === '.model-table > tbody' ? models : undefined,
       querySelectorAll: (query: string) => controls().filter(el => selector(el).query === query),
     })
   }
@@ -926,3 +942,48 @@ test.each(['leaving', 'arriving', 'drawer'])('account reading under a %s dialog'
     await back
   } finally { removeModal(id) }
 })
+
+// On a narrow screen the reading line crosses the second model a quarter
+// of the way down its 200px card. After the layout switch each row is 80px.
+test.each(['normal', 'reverse', 'deleted', 'account open', 'same width', 'sort', 'search', 'cleared',
+  'range', 'failed', 'moved', 'focus', 'top', 'outside', 'mismatch', 'hidden', 'short', 'no room'])(
+  'restore the model summary by name and fraction: %s', async mode => {
+    const ui = await visit()
+    Object.assign(ui.system.modelTable, empty, { expanded: mode === 'account open' ? 'beta' : '' })
+    await ui.refresh(() => {})
+    const scroll = mode === 'top' ? 0 : 2000
+    ui.win.scrollY = scroll
+    ui.layout.models = scroll + (mode === 'outside' ? 500 : 188.5)
+    ui.layout.height = 200
+    await ui.go(2, '/requests', true)
+    if (mode === 'reverse') ui.props.stats.models.beta.requests = 8
+    if (mode === 'deleted') Reflect.deleteProperty(ui.props.stats.models, 'beta')
+    if (mode === 'cleared') ui.system.historyGeneration++
+    if (mode === 'range') ui.system.appliedStatsRange = '7d'
+    if (mode === 'failed') ui.system.statsError = 'error'
+    if (mode === 'hidden') ui.doc.hidden = true
+    if (mode !== 'same width') ui.win.innerWidth = 1300
+    if (mode === 'short') ui.win.innerHeight = 170
+    if (mode === 'no room') ui.win.innerHeight = 130
+    ui.win.scrollY = 125
+    ui.layout.models = 1100
+    ui.layout.height = 80
+    const back = ui.go(1)
+    if (mode === 'sort') ui.system.modelTable.sort = 'errors'
+    if (mode === 'search') ui.system.modelTable.search = 'alpha'
+    if (mode === 'moved') ui.win.scrollY = 300
+    if (mode === 'focus') ui.focusToggle()
+    const before = mode === 'mismatch' ? scroll + 1 : scroll
+    const next = ui.scroll(before)
+    if (mode === 'moved' || mode === 'focus') expect(next).toBe(false)
+    else {
+      const top = mode === 'reverse' ? 681.5 : mode === 'short' ? 1090 :
+        ['normal', 'account open'].includes(mode) ? 761.5 : before
+      expect(next).toEqual({ left: 0, top })
+    }
+    expect(ui.scroll(before)).toEqual({ left: 0, top: before })
+    await back
+    expect(ui.moves).toEqual([])
+    expect(ui.focused).toEqual([])
+  },
+)
