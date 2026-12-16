@@ -24,11 +24,11 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer tx.Rollback()
-	raw := store.payload(Record{
+	raw := Record{
 		Model: "gemini", Protocol: "openai", ElapsedMs: new(200.0),
 		AccountName: "fixture account", Attempts: []Attempt{{StatusCode: 200}},
 		Usage: map[string]any{"total_tokens": 25}, ClientBody: strings.Repeat("x", 32<<10),
-	})
+	}.payload()
 	for i := range count {
 		if _, err := tx.Exec("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 			fmt.Sprintf("r%d", i), now-float64(i), "gemini", "account", "key", "success", 200, raw); err != nil {

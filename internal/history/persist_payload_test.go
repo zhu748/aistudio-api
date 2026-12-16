@@ -50,3 +50,26 @@ func TestPersistPayloadKeepsTextAndInvalidCaptureFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveRecordWithoutOpenDatabase(t *testing.T) {
+	dir := t.TempDir()
+	closed := New(filepath.Join(dir, "requests.db"), true, 7, 100)
+	closed.Close()
+	for _, s := range []*Store{New(dir, false, 7, 100), New(dir, true, 7, 100), closed} {
+		t.Cleanup(s.Close)
+		if got := s.Options()["enabled"]; got != (s == closed) {
+			t.Fatalf("enabled=%v after close=%v", got, s == closed)
+		}
+		rec := Record{RequestID: "live", Result: "running"}
+		s.Begin(rec)
+		got, ok, err := s.GetContext(t.Context(), rec.RequestID)
+		if err != nil || !ok || got.Attempts == nil || got.Usage == nil {
+			t.Fatalf("active record: %+v, found=%v, err=%v", got, ok, err)
+		}
+		rec.Result = "success"
+		s.Finish(rec)
+		if _, ok, err := s.GetContext(t.Context(), rec.RequestID); ok || err != nil {
+			t.Fatalf("finished without persistence: found=%v, err=%v", ok, err)
+		}
+	}
+}

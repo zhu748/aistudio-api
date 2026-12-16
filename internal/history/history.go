@@ -157,13 +157,12 @@ type Store struct {
 	writeGate chan struct{}
 
 	mu      sync.RWMutex
-	path    string
 	db      *sql.DB
 	utf8    bool
 	active  map[string]Record
 	maxRows int
 	days    int
-	enabled bool
+	enabled bool // successful initialization, even after Close; db controls writes
 
 	lastCleanup    time.Time
 	metricsRev     int
@@ -210,34 +209,30 @@ func sqliteDSN(path string) string {
 // New opens (or creates) the history database.
 func New(path string, enabled bool, days, maxRows int) *Store {
 	s := &Store{
-		path: path, active: map[string]Record{}, maxRows: maxRows, days: days,
-		enabled: enabled, metricsPending: make(map[metricsCacheKey]*metricsFlight),
-		metricsCache: map[metricsCacheKey]metricsCacheEntry{},
+		active: map[string]Record{}, maxRows: maxRows, days: days,
+		metricsPending: make(map[metricsCacheKey]*metricsFlight),
+		metricsCache:   map[metricsCacheKey]metricsCacheEntry{},
 	}
 	if !enabled {
 		return s
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		logging.Warning("history", "创建历史记录目录失败，已降级禁用持久化: %v", err)
-		s.enabled = false
 		return s
 	}
 	if err := prepareHistoryFile(path); err != nil {
 		logging.Warning("history", "无法保护请求历史数据库，已禁用持久化: %v", err)
-		s.enabled = false
 		return s
 	}
 	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		logging.Warning("history", "打开历史记录数据库失败，已降级禁用持久化: %v", err)
-		s.enabled = false
 		return s
 	}
 	db.SetMaxOpenConns(historyOpenConns)
-	if err := s.initSchema(db); err != nil {
+	if err := initSchema(db); err != nil {
 		logging.Warning("history", "初始化历史记录表结构失败，已降级禁用持久化: %v", err)
 		_ = db.Close()
-		s.enabled = false
 		return s
 	}
 	// A BLOB cast yields the database's own encoding. Use it only
@@ -245,6 +240,7 @@ func New(path string, enabled bool, days, maxRows int) *Store {
 	var encoding string
 	s.utf8 = db.QueryRow("PRAGMA encoding").Scan(&encoding) == nil && encoding == "UTF-8"
 	s.db = db
+	s.enabled = true
 	s.metricsGate = make(chan struct{}, metricsWorkers)
 	if err := s.RecoverInterrupted(); err != nil {
 		logging.Warning("history", "恢复上次未完成的请求记录失败: %v", err)
@@ -264,7 +260,7 @@ func prepareHistoryFile(path string) error {
 	return errors.Join(f.Chmod(0o600), f.Close())
 }
 
-func (s *Store) initSchema(db *sql.DB) error {
+func initSchema(db *sql.DB) error {
 	if _, err := db.Exec(requestsSchema); err != nil {
 		return err
 	}
@@ -304,7 +300,7 @@ func (s *Store) Close() {
 }
 
 // safeHeaders uses copy-on-write so observers never mutate caller-owned data.
-func safeHeaders(pairs [][2]string) ([][2]string, bool) {
+func safeHeaders(pairs [][2]string) [][2]string {
 	out := pairs
 	changed := false
 	for i, header := range pairs {
@@ -318,7 +314,7 @@ func safeHeaders(pairs [][2]string) ([][2]string, bool) {
 		}
 		out[i][1] = val
 	}
-	return out, changed
+	return out
 }
 
 // Scan into reusable storage before the SQLite driver reclaims the row.
@@ -386,8 +382,7 @@ func (row *exportRow) protect(buf *bytes.Buffer) []byte {
 			if err := json.Unmarshal(value, &headers); err != nil {
 				return nil
 			}
-			safe, _ := safeHeaders(headers)
-			fields[key], _ = json.Marshal(safe)
+			fields[key], _ = json.Marshal(safeHeaders(headers))
 			found = true
 		}
 	}
@@ -401,14 +396,23 @@ func (row *exportRow) protect(buf *bytes.Buffer) []byte {
 	return buf.Bytes()[:buf.Len()-1]
 }
 
-func (s *Store) payload(r Record) string {
-	r.ClientHeaders, _ = safeHeaders(r.ClientHeaders)
+func (r *Record) prepareRecord() {
+	r.ClientHeaders = safeHeaders(r.ClientHeaders)
 	if r.Attempts == nil {
 		r.Attempts = []Attempt{}
 	}
+}
+
+func (r *Record) prepareRead() {
+	r.prepareRecord()
+	// Callers expect a map, but empty usage is omitted on disk.
 	if r.Usage == nil {
 		r.Usage = map[string]any{}
 	}
+}
+
+func (r Record) payload() string {
+	r.prepareRecord()
 	// Encode directly into the string passed to SQLite. Marshal followed
 	// by a string conversion would copy the entire captured body again.
 	var data strings.Builder
@@ -425,14 +429,14 @@ func (s *Store) payload(r Record) string {
 	return strings.TrimSuffix(data.String(), "\n")
 }
 
-func (s *Store) insert(r Record) error {
+func (s *Store) insert(r *Record) error {
 	if s.db == nil {
 		return nil
 	}
 	_, err := s.db.Exec(
 		"INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 		r.RequestID, r.StartedAt, r.Model, r.AccountID, r.KeyID, r.Result,
-		r.StatusCode, s.payload(r),
+		r.StatusCode, r.payload(),
 	)
 	return err
 }
@@ -464,19 +468,10 @@ func (s *Store) cleanupLocked() error {
 
 // Begin records a running request.
 func (s *Store) Begin(r Record) {
-	if r.Attempts == nil {
-		r.Attempts = []Attempt{}
-	}
-	if r.Usage == nil {
-		r.Usage = map[string]any{}
-	}
-	r.ClientHeaders, _ = safeHeaders(r.ClientHeaders)
+	r.prepareRead()
 	s.lockWrite()
 	defer s.unlockWrite()
-	var err error
-	if s.enabled {
-		err = s.insert(r)
-	}
+	err := s.insert(&r)
 	s.mu.Lock()
 	s.active[r.RequestID] = r
 	s.mu.Unlock()
@@ -489,11 +484,8 @@ func (s *Store) Begin(r Record) {
 func (s *Store) Finish(r Record) {
 	s.lockWrite()
 	defer s.unlockWrite()
-	var insertErr, cleanupErr error
-	if s.enabled {
-		insertErr = s.insert(r)
-		cleanupErr = s.cleanupLocked()
-	}
+	insertErr := s.insert(&r)
+	cleanupErr := s.cleanupLocked()
 	s.mu.Lock()
 	delete(s.active, r.RequestID)
 	if s.enabled {
@@ -519,11 +511,10 @@ func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs
 		"UPDATE requests SET result = ?, status_code = ?, payload = json_set(payload, '$.result', ?, '$.status_code', ?, '$.first_byte_ms', json(?), '$.delivery_state', ?) WHERE request_id = ? AND json_valid(payload)",
 		result, status, result, status, firstByteJSON(firstByteMs), state, requestID,
 	)
-	if err == nil {
-		s.invalidateMetrics()
-	}
 	if err != nil {
 		logging.Warning("history", "更新请求交付状态失败: %v", err)
+	} else {
+		s.invalidateMetrics()
 	}
 }
 
@@ -878,13 +869,7 @@ func decodeRecord(payload []byte) (Record, bool) {
 	record.ElapsedMs, record.FirstByteMs = row.ElapsedMs.value, row.FirstByteMs.value
 	record.FirstThoughtMs, record.FirstContentMs = row.FirstThoughtMs.value, row.FirstContentMs.value
 	record.GenerationMs = row.GenerationMs.value
-	if record.Attempts == nil {
-		record.Attempts = []Attempt{}
-	}
-	if record.Usage == nil {
-		record.Usage = map[string]any{}
-	}
-	record.ClientHeaders, _ = safeHeaders(record.ClientHeaders)
+	record.prepareRead()
 	return record, true
 }
 

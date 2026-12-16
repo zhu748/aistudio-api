@@ -28,7 +28,7 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 		Usage: map[string]any{"total_tokens": 25},
 	}
 	if _, err := legacy.Exec("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		record.RequestID, now, record.Model, record.AccountID, "", record.Result, record.StatusCode, (&Store{}).payload(record)); err != nil {
+		record.RequestID, now, record.Model, record.AccountID, "", record.Result, record.StatusCode, record.payload()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := legacy.Exec("INSERT INTO requests VALUES ('corrupt', ?, '', '', '', 'error', 500, '{')", now); err != nil {
