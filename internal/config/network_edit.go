@@ -18,7 +18,7 @@ var ErrNetworkEditUnsupported = errors.New("网络配置引用了 YAML 锚点、
 // EditNetwork preserves YAML comments and unrelated references while updating
 // direct network settings and comparing the optional editor revision.
 func EditNetwork(baseRevision *string, updates map[string]any) (Snapshot, error) {
-	return editSection("network", baseRevision, updates, false)
+	return editSection("network", baseRevision, updates, nil)
 }
 
 // EditReconnect checks the same visible field the user read, not unrelated YAML
@@ -27,7 +27,7 @@ func EditReconnect(baseRevision string, seconds int) (Snapshot, error) {
 	if seconds < 0 || seconds > 120 {
 		return Snapshot{}, errors.New("disconnect_grace_seconds must be 0-120")
 	}
-	return editSection("network", &baseRevision, map[string]any{"disconnect_grace_seconds": seconds}, true)
+	return editSection("network", nil, map[string]any{"disconnect_grace_seconds": seconds}, &baseRevision)
 }
 
 // ReconnectRevision returns an empty receipt for configurations that need the
@@ -87,31 +87,28 @@ func reconnectFieldRevision(syntax *yaml.Node) string {
 
 // editSection updates direct scalar settings without reserializing the entire
 // document from a map. Shared or inherited values require the raw editor.
-func editSection(section string, baseRevision *string, updates map[string]any, reconnect bool) (Snapshot, error) {
+func editSection(section string, baseRevision *string, updates map[string]any, reconnectRevision *string) (Snapshot, error) {
 	writeMu.Lock()
 	defer writeMu.Unlock()
 
 	path := ConfigFileResolution()
-	raw, revision, err := readForWrite(path)
+	raw, revision, err := readForWrite(path, baseRevision)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if !reconnect && baseRevision != nil && !matchesRevision(*baseRevision, revision) {
-		return Snapshot{}, ErrConfigConflict
-	}
 	doc, syntax, err := decodeYAML(raw)
 	if err != nil {
-		if reconnect {
+		if reconnectRevision != nil {
 			return Snapshot{}, ErrNetworkEditUnsupported
 		}
 		return Snapshot{}, fmt.Errorf("failed to parse config.yaml: %w", err)
 	}
-	if reconnect {
+	if reconnectRevision != nil {
 		field := reconnectFieldRevision(syntax)
 		if field == "" {
 			return Snapshot{}, ErrNetworkEditUnsupported
 		}
-		if !matchesRevision(*baseRevision, field) {
+		if !matchesRevision(*reconnectRevision, field) {
 			return Snapshot{}, ErrConfigConflict
 		}
 	}
@@ -187,21 +184,22 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 		}
 		output = prefix + output
 	}
-	saved, err := ParseYAML([]byte(output))
+	encoded := []byte(output)
+	saved, err := ParseYAML(encoded)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	if json.Valid(raw) {
-		data, err := json.Marshal(saved)
+		encoded, err = json.Marshal(saved)
 		if err != nil {
 			return Snapshot{}, err
 		}
-		output = string(data)
+		output = string(encoded)
 	}
-	if err := writeYAMLLocked(path, output); err != nil {
+	if err := writeYAMLLocked(path, encoded); err != nil {
 		return Snapshot{}, err
 	}
-	return Snapshot{Document: saved, Raw: output, Revision: yamlRevision([]byte(output))}, nil
+	return Snapshot{Document: saved, Raw: output, Revision: yamlRevision(encoded)}, nil
 }
 
 func directYAMLSetting(mapping *yaml.Node, name string) (int, *yaml.Node) {

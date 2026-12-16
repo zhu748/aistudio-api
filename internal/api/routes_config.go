@@ -333,7 +333,7 @@ func (s *Server) handleConfigYAMLPut(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "yaml_content is required"})
 		return
 	}
-	doc, err := config.ParseYAML([]byte(*body.YAMLContent))
+	doc, save, err := config.PrepareYAML(*body.YAMLContent)
 	if err != nil {
 		s.writeJSON(w, 400, map[string]any{"detail": "YAML 解析失败: " + err.Error()})
 		return
@@ -357,10 +357,12 @@ func (s *Server) handleConfigYAMLPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Do not retain a second copy of the submitted text while waiting for the lock.
+	base := body.BaseRevision
 	var rev string
 	s.withLiveConfig(func() {
 		before := config.NetworkSettings()
-		rev, err = config.UpdateRawYAML(*body.YAMLContent, body.BaseRevision)
+		rev, err = save(base)
 		if err != nil {
 			return
 		}

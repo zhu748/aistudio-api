@@ -587,12 +587,9 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 	defer writeMu.Unlock()
 
 	path := ConfigFileResolution()
-	raw, currentRevision, err := readForWrite(path)
+	raw, _, err := readForWrite(path, baseRevision)
 	if err != nil {
 		return Snapshot{}, err
-	}
-	if baseRevision != nil && !matchesRevision(*baseRevision, currentRevision) {
-		return Snapshot{}, ErrConfigConflict
 	}
 	doc, err := ParseYAML(raw)
 	if err != nil {
@@ -605,46 +602,59 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if err := writeYAMLLocked(path, string(out)); err != nil {
+	if err := writeYAMLLocked(path, out); err != nil {
 		return Snapshot{}, err
 	}
 	return Snapshot{Document: doc, Raw: string(out), Revision: yamlRevision(out)}, nil
 }
 
-// UpdateRawYAML replaces config.yaml and returns the revision of the saved text.
-func UpdateRawYAML(text string, baseRevision *string) (string, error) {
+// PrepareYAML parses the editor text once. The save function writes only that
+// text, never the decoded map, and checks the disk revision at commit time.
+func PrepareYAML(text string) (doc map[string]any, save func(*string) (string, error), err error) {
 	raw := []byte(text)
-	if _, err := ParseYAML(raw); err != nil {
-		return "", err
+	doc, err = ParseYAML(raw)
+	if err != nil {
+		return nil, nil, err
 	}
-	writeMu.Lock()
-	defer writeMu.Unlock()
-
-	path := ConfigFileResolution()
-	if baseRevision != nil {
-		_, currentRev, err := readForWrite(path)
-		if err != nil {
+	return doc, func(base *string) (string, error) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		path := ConfigFileResolution()
+		if base != nil {
+			if _, _, err := readForWrite(path, base); err != nil {
+				return "", err
+			}
+		}
+		if err := writeYAMLLocked(path, raw); err != nil {
 			return "", err
 		}
-		if !matchesRevision(*baseRevision, currentRev) {
-			return "", ErrConfigConflict
-		}
-	}
-	if err := writeYAMLLocked(path, text); err != nil {
-		return "", err
-	}
-	return yamlRevision(raw), nil
+		return yamlRevision(raw), nil
+	}, nil
 }
 
-func readForWrite(path string) ([]byte, string, error) {
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, "", nil
-	}
+// UpdateRawYAML replaces config.yaml and returns the revision of the saved text.
+func UpdateRawYAML(text string, baseRevision *string) (string, error) {
+	_, save, err := PrepareYAML(text)
 	if err != nil {
+		return "", err
+	}
+	return save(baseRevision)
+}
+
+func readForWrite(path string, baseRevision *string) ([]byte, string, error) {
+	raw, err := os.ReadFile(path)
+	var revision string
+	if err == nil {
+		revision = yamlRevision(raw)
+	} else if errors.Is(err, os.ErrNotExist) {
+		raw = nil
+	} else {
 		return nil, "", err
 	}
-	return raw, yamlRevision(raw), nil
+	if baseRevision != nil && !matchesRevision(*baseRevision, revision) {
+		return nil, "", ErrConfigConflict
+	}
+	return raw, revision, nil
 }
 
 // WriteYAML atomically replaces config.yaml with the given text.
@@ -653,7 +663,7 @@ func WriteYAML(text string) error {
 	return err
 }
 
-func writeYAMLLocked(path, text string) error {
+func writeYAMLLocked(path string, raw []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -662,7 +672,7 @@ func writeYAMLLocked(path, text string) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.WriteString(text); err != nil {
+	if _, err := tmp.Write(raw); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return err
@@ -839,7 +849,7 @@ func UpdateLogging(level *string, dumpRequests, dumpToFile *bool, dumpDir *strin
 	if keep != nil {
 		updates["upstream_snapshot_keep"] = *keep
 	}
-	saved, err := editSection("logging", nil, updates, false)
+	saved, err := editSection("logging", nil, updates, nil)
 	if err != nil {
 		return LoggingSettings{}, err
 	}
@@ -887,7 +897,7 @@ func EnsureConfigFile() error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return writeYAMLLocked(path, string(defaultYAML))
+	return writeYAMLLocked(path, defaultYAML)
 }
 
 // WAAServer is a configured signer node.

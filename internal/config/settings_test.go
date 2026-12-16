@@ -212,3 +212,29 @@ func TestDumpAliasDoesNotOverrideOrdinaryBooleans(t *testing.T) {
 		t.Fatal("dump should enable logging, but leave ordinary defaults unchanged")
 	}
 }
+
+func TestPreparedYAMLWritesOnlyValidatedTextAgainstCurrentFile(t *testing.T) {
+	path := withTempConfig(t, "setting: old\n")
+	base := Read().Revision
+	if _, save, err := PrepareYAML("setting: ["); err == nil || save != nil {
+		t.Fatal("invalid YAML produced a save function")
+	}
+	const raw = "# preserved\r\nsetting: 'next'\r\n"
+	doc, save, err := PrepareYAML(raw)
+	if err != nil || doc["setting"] != "next" {
+		t.Fatalf("prepare: %v, %v", doc, err)
+	}
+	doc["setting"] = "not the submitted text"
+	const newer = "setting: external\n"
+	if err := os.WriteFile(path, []byte(newer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := save(&base); !errors.Is(err, ErrConfigConflict) || RawYAML() != newer {
+		t.Fatalf("stale save did not preserve the external edit: %v", err)
+	}
+	current := Read().Revision
+	revision, err := save(&current)
+	if err != nil || revision != yamlRevision([]byte(raw)) || RawYAML() != raw {
+		t.Fatalf("saved text or receipt mismatch: %v", err)
+	}
+}
