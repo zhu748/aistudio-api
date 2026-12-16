@@ -39,10 +39,6 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("HTTP %d: %s", e.Status, e.Message)
 }
 
-func NewError(kind Kind, status int, message string) *Error {
-	return &Error{Kind: kind, Status: status, Message: message}
-}
-
 func AuthErrorf(format string, args ...any) *Error {
 	return &Error{Kind: KindAuth, Status: 403, Message: fmt.Sprintf(format, args...)}
 }
@@ -105,10 +101,10 @@ var grpcCodeToHTTP = map[int]int{
 
 // ParseUpstreamGRPCError parses JSPB/JSON errors into (code, message).
 func ParseUpstreamGRPCError(raw string) (int, bool, string) {
-	if strings.TrimSpace(raw) == "" {
+	text := strings.TrimSpace(raw)
+	if text == "" {
 		return 0, false, ""
 	}
-	text := strings.TrimSpace(raw)
 	text = strings.TrimPrefix(text, ")]}'")
 	text = strings.TrimLeft(text, " \t\r\n")
 	if strings.HasPrefix(text, "[,") {
@@ -127,7 +123,7 @@ func ParseUpstreamGRPCError(raw string) (int, bool, string) {
 		switch v := obj.(type) {
 		case []any:
 			if len(v) >= 2 {
-				code, cOK := numberInt(v[0])
+				code, cOK := jsonErrorCode(v[0])
 				msg, mOK := v[1].(string)
 				if cOK && mOK && msg != "" {
 					return code, true, msg
@@ -139,20 +135,8 @@ func ParseUpstreamGRPCError(raw string) (int, bool, string) {
 		case map[string]any:
 			if errObj, ok := v["error"].(map[string]any); ok {
 				if msg, ok := errObj["message"].(string); ok {
-					code := 0
-					found := false
-					switch c := errObj["code"].(type) {
-					case json.Number:
-						if n, err := c.Int64(); err == nil {
-							code, found = int(n), true
-						}
-					case float64:
-						code, found = int(c), true
-					}
-					if found {
-						return code, true, msg
-					}
-					return 0, false, msg
+					code, found := jsonErrorCode(errObj["code"])
+					return code, found, msg
 				}
 			}
 		}
@@ -160,21 +144,18 @@ func ParseUpstreamGRPCError(raw string) (int, bool, string) {
 	return 0, false, text
 }
 
-func numberInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case json.Number:
-		i, err := n.Int64()
-		return int(i), err == nil
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		return int(n), true
-	case bool:
+// Both error decoders use UseNumber. Invalid codes must not leak a
+// saturated value on overflow, even when the object still supplies a message.
+func jsonErrorCode(v any) (int, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
 		return 0, false
 	}
-	return 0, false
+	i, err := n.Int64()
+	if err != nil {
+		return 0, false
+	}
+	return int(i), true
 }
 
 // IsHTMLPayload detects HTML responses.
@@ -248,22 +229,12 @@ func ClassifyError(status int, body, contentType string) *Error {
 	return classifyParsedError(status, body, contentType, grpc, ok, msg)
 }
 
-// ClassifyGenerationHTMLError returns a RequestError for actual HTTP HTML errors.
-func ClassifyGenerationHTMLError(status int, body string) *Error {
-	return ClassifyGenerationHTMLErrorWithContentType(status, body, "")
-}
-
 // ClassifyGenerationHTMLErrorWithContentType returns a RequestError for HTTP HTML error pages.
 func ClassifyGenerationHTMLErrorWithContentType(status int, body, contentType string) *Error {
 	if status >= 400 && status <= 599 && status != 401 && status != 403 && status != 429 && IsHTMLPayload(body, contentType) {
 		return RequestError(status, "上游返回 HTML 错误页")
 	}
 	return nil
-}
-
-// ClassifyGenerationError classifies a generation response.
-func ClassifyGenerationError(status int, body string) *Error {
-	return ClassifyGenerationErrorWithContentType(status, body, "")
 }
 
 // ClassifyGenerationErrorWithContentType classifies a generation response using Content-Type too.
@@ -318,7 +289,7 @@ func ClassifyStandaloneError(body string) *Error {
 	default:
 		return nil
 	}
-	codeNum, ok := numberInt(code)
+	codeNum, ok := jsonErrorCode(code)
 	msgStr, ok2 := msg.(string)
 	if ok && ok2 && msgStr != "" && (codeNum >= 400 && codeNum <= 599 || (grpcCodeToHTTP[codeNum] != 0 && codeNum != 2)) {
 		return classifyParsedError(200, body, "", codeNum, true, msgStr)

@@ -42,3 +42,38 @@ func TestStandaloneErrorEnvelope(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorEnvelopeCodes(t *testing.T) {
+	for _, tc := range []struct {
+		raw              string
+		code             int
+		valid            bool
+		standaloneStatus int
+	}{
+		{"3", 3, true, 400}, {"503", 503, true, 503},
+		{"0", 0, true, 0}, {"2", 2, true, 0},
+		{"3.0", 0, false, 0}, {"3e0", 0, false, 0}, {`"3"`, 0, false, 0},
+		{"true", 0, false, 0}, {"null", 0, false, 0}, {"9223372036854775808", 0, false, 0},
+	} {
+		obj := fmt.Sprintf(`{"error":{"code":%s,"message":"bad"}}`, tc.raw)
+		arr := fmt.Sprintf(`[null,[%s,"bad"]]`, tc.raw)
+		for _, body := range []string{obj, arr} {
+			// A malformed array pair is skipped; an object's message stands on its own.
+			want := "bad"
+			if body == arr && !tc.valid {
+				want = body
+			}
+			if code, ok, msg := ParseUpstreamGRPCError(body); code != tc.code || ok != tc.valid || msg != want {
+				t.Errorf("parse %s = (%d, %t, %q), want (%d, %t, %q)", body, code, ok, msg, tc.code, tc.valid, want)
+			}
+			got := ClassifyStandaloneError(body)
+			if tc.standaloneStatus == 0 {
+				if got != nil {
+					t.Errorf("standalone %s = %+v, want nil", body, got)
+				}
+			} else if got == nil || got.Status != tc.standaloneStatus || got.GRPC != tc.code {
+				t.Errorf("standalone %s = %#v, want HTTP %d, code %d", body, got, tc.standaloneStatus, tc.code)
+			}
+		}
+	}
+}
