@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -576,8 +577,6 @@ func thinkingLevelName(v any) string {
 			return wire.ThinkingLevel(n).Name()
 		}
 		switch upper {
-		case "LOW", "MEDIUM", "HIGH", "MINIMAL", "VERY_HIGH", "EXTRA_HIGH":
-			return upper
 		case "VERYHIGH":
 			return "VERY_HIGH"
 		case "MIN", "MINIMUM":
@@ -600,7 +599,7 @@ func extractThinkingConfigLevel(raw any) string {
 			}
 		}
 	case []any:
-		if len(tc) > wire.ThinkingLevelSlot && tc[wire.ThinkingLevelSlot] != nil {
+		if len(tc) > wire.ThinkingLevelSlot {
 			return thinkingLevelName(tc[wire.ThinkingLevelSlot])
 		}
 	}
@@ -628,37 +627,17 @@ func extractThinkingIntLevels(raw any) []int {
 	return out
 }
 
-func entryThinkingLevelAndLock(entry map[string]any) (string, bool, bool) {
-	if entry == nil {
-		return "", false, false
+func isThinkingLock(v any) bool { return intFromAny(v) == wire.GCThinkingConfig }
+
+// An explicit list, even an empty one, replaces inherited locks.
+func explicitThinkingLock(raw any) (locked, set bool) {
+	switch locks := raw.(type) {
+	case []any:
+		return slices.ContainsFunc(locks, isThinkingLock), true
+	case []int:
+		return slices.Contains(locks, wire.GCThinkingConfig), true
 	}
-	levelName := ""
-	if gc, ok := entry["generation_config_defaults"].(map[string]any); ok {
-		levelName = extractThinkingConfigLevel(gc["thinking_config"])
-	}
-	locked := false
-	lockSet := false
-	if rawLocks, hasLocks := entry["lock_generation_config_indexes"]; hasLocks && rawLocks != nil {
-		switch locks := rawLocks.(type) {
-		case []any:
-			lockSet = true
-			for _, x := range locks {
-				if intFromAny(x) == wire.GCThinkingConfig {
-					locked = true
-					break
-				}
-			}
-		case []int:
-			lockSet = true
-			for _, n := range locks {
-				if n == wire.GCThinkingConfig {
-					locked = true
-					break
-				}
-			}
-		}
-	}
-	return levelName, locked, lockSet
+	return false, false
 }
 
 // Keep the previous JSON key order without building and sorting a map for
@@ -701,7 +680,8 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 		if k, exists := configuredNames[normID]; exists {
 			modelEntry, _ = rawModels[k].(map[string]any)
 		}
-		explicitLevel, explicitLock, explicitLockSet := entryThinkingLevelAndLock(modelEntry)
+		gc, _ := modelEntry["generation_config_defaults"].(map[string]any)
+		explicitLevel := extractThinkingConfigLevel(gc["thinking_config"])
 
 		// A cleared slot overrides both the merged default and its lock.
 		// A budget-only value can still be locked without a named level.
@@ -720,8 +700,8 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 		if explicitLevel != "" {
 			row.Level = new(explicitLevel)
 		}
-		if explicitLockSet {
-			row.Locked = new(explicitLock)
+		if locked, set := explicitThinkingLock(modelEntry["lock_generation_config_indexes"]); set {
+			row.Locked = new(locked)
 		}
 		if effLevel != "" {
 			row.EffectiveLevel = new(effLevel)
@@ -734,16 +714,45 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 	}
 	unlisted := []string{}
 	for norm, k := range configuredNames {
+		if known[norm] {
+			continue
+		}
 		entry, _ := rawModels[k].(map[string]any)
 		gc, _ := entry["generation_config_defaults"].(map[string]any)
 		_, thinking := gc["thinking_config"]
-		_, _, hasLock := entryThinkingLevelAndLock(entry)
-		if !known[norm] && (thinking || hasLock) {
+		_, hasLock := explicitThinkingLock(entry["lock_generation_config_indexes"])
+		if thinking || hasLock {
 			unlisted = append(unlisted, norm)
 		}
 	}
 	sort.Strings(unlisted)
 	return map[string]any{"models": models, "unlisted": unlisted}
+}
+
+// Validate the panel's canonical names without changing how unknown stored
+// names are displayed. Zero is reserved for clearing an explicit level.
+func thinkingLevelCode(name string) wire.ThinkingLevel {
+	for level := wire.ThinkingLow; level <= wire.ThinkingExtraHigh; level++ {
+		if level.Name() == name {
+			return level
+		}
+	}
+	return 0
+}
+
+// Only a declared list limits choices. An empty list allows no named level.
+func supportedThinkingLevels(catalog []map[string]any) map[string][]int {
+	supported := make(map[string][]int, len(catalog))
+	for _, m := range catalog {
+		id, _ := m["id"].(string)
+		if key := modeldefs.NormalizeModelName(id); key != "" {
+			switch m["thinkingLevels"].(type) {
+			case []any, []int:
+				supported[key] = extractThinkingIntLevels(m["thinkingLevels"])
+			}
+		}
+	}
+	return supported
 }
 
 func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
@@ -767,34 +776,11 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
-	supportedByModel := map[string]map[string]bool{}
-	if s.Discovery != nil {
-		for _, m := range s.Discovery.Models() {
-			id, _ := m["id"].(string)
-			normID := modeldefs.NormalizeModelName(id)
-			if normID == "" {
-				continue
-			}
-			ints := extractThinkingIntLevels(m["thinkingLevels"])
-			switch m["thinkingLevels"].(type) {
-			case []any, []int:
-			default:
-				continue
-			}
-			set := map[string]bool{}
-			for _, lv := range ints {
-				if name := thinkingLevelName(lv); name != "" {
-					set[name] = true
-				}
-			}
-			supportedByModel[normID] = set
-		}
-	}
+	var supportedByModel map[string][]int
 	type validatedItem struct {
 		key      string
-		hasLevel bool
-		clearLvl bool
-		level    string
+		level    wire.ThinkingLevel
+		hasLevel bool // present with a zero code means explicit null
 		hasLock  bool
 		locked   bool
 	}
@@ -807,34 +793,32 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key := modeldefs.NormalizeModelName(model)
-		v := validatedItem{key: key}
-		if rawLevel, hasLevel := item["level"]; hasLevel {
-			v.hasLevel = true
-			if rawLevel == nil {
-				v.clearLvl = true
-			} else {
-				name := thinkingLevelName(rawLevel)
-				switch name {
-				case "MINIMAL", "LOW", "MEDIUM", "HIGH", "VERY_HIGH", "EXTRA_HIGH":
-				default:
-					s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 的思考档位不合法: " + name})
-					return
-				}
-				if sup, known := supportedByModel[key]; known && !sup[name] {
+		rawLevel, hasLevel := item["level"]
+		v := validatedItem{key: key, hasLevel: hasLevel}
+		if rawLevel != nil {
+			name := thinkingLevelName(rawLevel)
+			v.level = thinkingLevelCode(name)
+			if v.level == 0 {
+				s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 的思考档位不合法: " + name})
+				return
+			}
+			// Lock-only edits and resets need no catalog before the write.
+			if supportedByModel == nil && s.Discovery != nil {
+				supportedByModel = supportedThinkingLevels(s.Discovery.Models())
+			}
+			if levels, known := supportedByModel[key]; known {
+				if _, ok := slices.BinarySearch(levels, int(v.level)); !ok {
 					s.writeJSON(w, 400, map[string]any{"detail": "模型 " + model + " 不支持思考档位 " + name})
 					return
 				}
-				v.level = name
 			}
 		}
-		if locked, hasLocked := item["locked"]; hasLocked && locked != nil {
-			b, ok := locked.(bool)
-			if !ok {
+		if locked := item["locked"]; locked != nil {
+			v.locked, v.hasLock = locked.(bool)
+			if !v.hasLock {
 				s.writeJSON(w, 400, map[string]any{"detail": "locked 必须为布尔值或 null"})
 				return
 			}
-			v.hasLock = true
-			v.locked = b
 		}
 		validated = append(validated, v)
 	}
@@ -859,7 +843,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 			}
 			if item.hasLevel {
 				gc, _ := entry["generation_config_defaults"].(map[string]any)
-				if item.clearLvl {
+				if item.level == 0 {
 					if gc != nil {
 						delete(gc, "thinking_config")
 						if len(gc) == 0 {
@@ -874,26 +858,21 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 						for len(existing) <= wire.ThinkingLevelSlot {
 							existing = append(existing, nil)
 						}
-						for code := wire.ThinkingLow; code <= wire.ThinkingExtraHigh; code++ {
-							if code.Name() == item.level {
-								existing[wire.ThinkingLevelSlot] = int(code)
-								break
-							}
-						}
+						existing[wire.ThinkingLevelSlot] = int(item.level)
 						gc["thinking_config"] = existing
 					} else {
 						tc, _ := gc["thinking_config"].(map[string]any)
 						if tc == nil {
 							tc = map[string]any{}
 						}
-						tc["level"] = item.level
+						tc["level"] = item.level.Name()
 						gc["thinking_config"] = tc
 					}
 					entry["generation_config_defaults"] = gc
 				}
 			}
 			if item.hasLock {
-				var locks []any
+				locks := []any{}
 				if existing, ok := entry["lock_generation_config_indexes"].([]any); ok {
 					locks = append(locks, existing...)
 				} else {
@@ -904,26 +883,14 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if item.locked {
-					found := false
-					for _, x := range locks {
-						if intFromAny(x) == wire.GCThinkingConfig {
-							found = true
-						}
-					}
-					if !found {
+					if !slices.ContainsFunc(locks, isThinkingLock) {
 						locks = append(locks, wire.GCThinkingConfig)
 					}
-					entry["lock_generation_config_indexes"] = locks
 				} else {
-					kept := make([]any, 0, len(locks))
-					for _, x := range locks {
-						if intFromAny(x) != wire.GCThinkingConfig {
-							kept = append(kept, x)
-						}
-					}
-					// Store explicit [] even when empty so profile-level thinking locks are unlocked.
-					entry["lock_generation_config_indexes"] = kept
+					locks = slices.DeleteFunc(locks, isThinkingLock)
 				}
+				// Keep explicit [] on unlock, even if the profile has no locks.
+				entry["lock_generation_config_indexes"] = locks
 			}
 			if len(entry) == 0 {
 				delete(models, key)

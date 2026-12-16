@@ -123,3 +123,35 @@ func TestThinkingPanelCatalogProjection(t *testing.T) {
 	s.Discovery = nil
 	check([]map[string]any{})
 }
+
+func TestThinkingPanelMixedBatch(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	h := s.Handler()
+	const raw = `model_defaults:
+  models:
+    models/Local:
+      lock_generation_config_indexes: [3, 16, 9, 16]
+      generation_config_defaults: {thinking_config: [1, 64]}
+`
+	if err := config.WriteYAML(raw); err != nil {
+		t.Fatal(err)
+	}
+	put := func(last string) int {
+		body := `{"models":[{"model":"local","locked":false},{"model":"other","level":null},` + last + `]}`
+		code, _ := settingsCall(t, h, "PUT", "/config/thinking-levels", body, "admin-fixture")
+		return code
+	}
+	for _, bad := range []string{`{"model":"gemini-3.8-flash-tts","level":"LOW"}`, `{"model":"local","level":0}`} {
+		if code := put(bad); code != 400 || config.Read().Raw != raw {
+			t.Fatalf("late invalid level: %d, %s", code, config.Read().Raw)
+		}
+	}
+	if code := put(`{"model":"local","level":"xhigh","locked":null}`); code != 200 {
+		t.Fatal(code)
+	}
+	models := config.Get()["model_defaults"].(map[string]any)["models"].(map[string]any)
+	got, err := json.Marshal(models)
+	if err != nil || string(got) != `{"models/Local":{"generation_config_defaults":{"thinking_config":[1,64,null,6]},"lock_generation_config_indexes":[3,9]}}` {
+		t.Fatalf("saved models: %s (%v)", got, err)
+	}
+}
