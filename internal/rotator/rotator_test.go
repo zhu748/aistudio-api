@@ -52,7 +52,7 @@ func TestRotatorStaleDayResetsInAllStats(t *testing.T) {
 	store, _ := accounts.NewStore(filepath.Join(dir, "accounts"))
 	_ = store.Create(accounts.Meta{ID: "a1", Name: "A1", Tier: "Free", Enabled: true}, map[string]string{"SAPISID": "1"})
 	rot := New(store, filepath.Join(dir, "rotator.json"), false)
-	rot.RecordRequest("a1", "gemini-3.7-flash", true)
+	rot.RecordOutcome("a1", "gemini-3.7-flash", true, nil)
 
 	// Force stale date.
 	rot.mu.Lock()
@@ -74,7 +74,7 @@ func TestAccountReportOwnsModelRows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, m := range all {
 			for _, model := range []string{"a", "b"} {
-				r.RecordRequest(m.ID, model, true)
+				r.RecordOutcome(m.ID, model, true, nil)
 			}
 		}
 		first, second := r.ReportAccounts(all), r.ReportAccounts(all)
@@ -95,6 +95,30 @@ func TestAccountReportOwnsModelRows(t *testing.T) {
 					}
 				}
 			}
+		}
+	})
+}
+
+func TestConcurrentOutcomesCountEachAttemptOnce(t *testing.T) {
+	r := New(nil, "", false)
+	account := accounts.Meta{ID: "fixture", Enabled: true}
+	usage := map[string]any{"prompt_tokens": 3, "completion_tokens": 4, "cached_tokens": 2, "reasoning_tokens": 1}
+	synctest.Test(t, func(t *testing.T) {
+		// Even if a failed attempt included usage, only successful attempts add tokens.
+		for i := range 24 {
+			go r.RecordOutcome(account.ID, "model", i%3 != 0, usage)
+		}
+		synctest.Wait()
+		report := r.ReportAccounts([]accounts.Meta{account})
+		row := report.Accounts[account.ID]
+		if row.Requests != 24 || row.Success != 16 || row.Errors != 8 ||
+			row.TodayTotalRequests != 24 || row.TodayTotalSuccess != 16 || row.TodayTotalTokens != 112 {
+			t.Fatalf("account: %+v", row)
+		}
+		m := row.TodayModels["model"]
+		if m == nil || m.Requests != 24 || m.Success != 16 || m.Errors != 8 || m.PromptTokens != 48 ||
+			m.CompletionTokens != 64 || m.ReasoningTokens != 16 || m.CachedTokens != 32 || m.TotalTokens != 112 {
+			t.Fatalf("model: %+v", m)
 		}
 	})
 }

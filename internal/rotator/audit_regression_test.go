@@ -129,7 +129,9 @@ func TestDailyTokenTotalsWithPartialUsage(t *testing.T) {
 	r.RecordOutcome(account.ID, "reported", true, map[string]any{
 		"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 15,
 	})
-	r.RecordUsage(account.ID, "partial", 3, 4, 1, 2, 0)
+	r.RecordOutcome(account.ID, "partial", true, map[string]any{
+		"prompt_tokens": 3, "completion_tokens": 4, "reasoning_tokens": 1, "cached_tokens": 2, "total_tokens": 0,
+	})
 
 	if err := r.SaveState(); err != nil {
 		t.Fatal(err)

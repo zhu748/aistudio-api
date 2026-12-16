@@ -804,15 +804,6 @@ func (r *Rotator) RecordRateLimitedRequest(accountID, model string) {
 	r.stateGen++
 }
 
-// RecordError increments the error counter.
-func (r *Rotator) RecordError(accountID, model string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.ensure(accountID).TotalErrors++
-	r.daily(accountID, model).Errors++
-	r.stateGen++
-}
-
 // RecordSessionExpired marks an account session expired and flushes state.
 func (r *Rotator) RecordSessionExpired(accountID string, expired bool) {
 	r.mu.Lock()
@@ -879,27 +870,6 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 	r.mu.Unlock()
 }
 
-// RecordRequest increments request counters.
-func (r *Rotator) RecordRequest(accountID, model string, success bool) {
-	r.mu.Lock()
-	d := r.daily(accountID, model)
-	d.Requests++
-	s := r.ensure(accountID)
-	if success {
-		d.Success++
-		s.TotalSuccess++
-	} else {
-		d.Errors++
-		s.TotalErrors++
-	}
-	s.TotalRequests++
-	now := nowTimestampUTC()
-	s.LastUsed = &now
-	d.LastUsed = &now
-	r.stateGen++
-	r.mu.Unlock()
-}
-
 func (d *ModelDailyStats) addUsage(prompt, completion, reasoning, cached, total int) {
 	// Match the model and history reports for partial usage snapshots.
 	// Cached and reasoning tokens are already part of input and output.
@@ -911,15 +881,6 @@ func (d *ModelDailyStats) addUsage(prompt, completion, reasoning, cached, total 
 	d.ReasoningTokens += reasoning
 	d.CachedTokens += cached
 	d.TotalTokens += total
-}
-
-// RecordUsage adds token counters.
-func (r *Rotator) RecordUsage(accountID, model string, prompt, completion, reasoning, cached, total int) {
-	r.mu.Lock()
-	d := r.daily(accountID, model)
-	d.addUsage(prompt, completion, reasoning, cached, total)
-	r.stateGen++
-	r.mu.Unlock()
 }
 
 // ClearCooldown resets cooldown, auth-error, and (when model == "") session-expired state.
