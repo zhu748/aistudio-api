@@ -1,5 +1,5 @@
-import { onScopeDispose } from 'vue'
-import type { Router } from 'vue-router'
+import { onScopeDispose, watch } from 'vue'
+import { useRouter, type Router } from 'vue-router'
 import { getTokenGeneration } from '@/api/client.ts'
 
 export type HistoryEntry = { position: number; path: string }
@@ -9,6 +9,25 @@ export type HistoryEntry = { position: number; path: string }
 export function historyEntry(path: string): HistoryEntry | undefined {
   const state = window.history.state
   if (state?.current === path && Number.isSafeInteger(state.position)) return { path, position: state.position }
+}
+
+// A direct Back/Forward jump can reuse a page even at identical URLs.
+// Reset only after a different entry commits, not on replace or cancelled
+// travel. The returned getter also sees the browser move before async guards.
+export function onVisitChange(reset: (position: number | undefined) => void) {
+  const router = useRouter()
+  function position() {
+    const value = router.options.history.state?.position
+    return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
+  }
+  let current = position()
+  watch(router.currentRoute, () => {
+    const next = position()
+    if (next !== undefined && next === current) return
+    current = next
+    reset(next)
+  }, { flush: 'sync' })
+  return position
 }
 
 const capacity = 4

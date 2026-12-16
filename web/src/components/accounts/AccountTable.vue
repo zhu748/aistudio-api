@@ -20,7 +20,8 @@ import { systemApi } from '@/api/system.ts'
 import { useQuotaReturn } from './quotaReturn.ts'
 import { useDetailReturn } from './detailReturn.ts'
 import { useRequestHistorySnapshot, type RequestHistoryRow } from '@/composables/requestHistorySnapshot.ts'
-import { onDirectoryVisitChange, useDirectoryFilters } from './directoryFilters.ts'
+import { onVisitChange } from '@/composables/historyEntry.ts'
+import { useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
 import { quotaResetCountdown } from './quotaReset.ts'
 import { useAccountBatch } from './useAccountBatch.ts'
@@ -49,7 +50,7 @@ const emit = defineEmits<{
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
 const toast = useToastStore()
-const { confirm } = useConfirm()
+const { confirm } = useConfirm('visit')
 const route = useRoute()
 const router = useRouter()
 const clock = ref(Date.now())
@@ -356,7 +357,7 @@ async function handleDeleteAccount(acc: AccountWithStats) {
 
 const { groupDelete, previewGroupDelete, confirmGroupDelete, cancelGroupDelete } = useCookieGroupDelete()
 const groupPreviewOwner = ref(0)
-onDirectoryVisitChange(() => {
+onVisitChange(() => {
   if (!groupDelete.value) return
   // 组头仍在，但属于另一个历史项。不要把焦点移回原按钮。
   groupPreviewOwner.value++

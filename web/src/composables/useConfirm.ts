@@ -17,7 +17,7 @@ const options = ref<ConfirmOptions>({
   variant: 'danger',
 })
 
-let pending: { owner: EffectScope | undefined; resolve: (value: boolean) => void } | undefined
+let pending: { owner: EffectScope | undefined; visit: boolean; resolve: (value: boolean) => void } | undefined
 
 function finish(confirmed: boolean) {
   const request = pending
@@ -26,7 +26,9 @@ function finish(confirmed: boolean) {
   request?.resolve(confirmed)
 }
 
-export function useConfirm() {
+// Only page-specific decisions opt in. Session and route-leave prompts
+// must still be able to outlive a history change or decide a navigation.
+export function useConfirm(lifetime: 'component' | 'visit' = 'component') {
   // The dialog lives above the router. Back navigation can unmount the
   // requester without unmounting the dialog itself.
   const owner = getCurrentScope()
@@ -48,7 +50,7 @@ export function useConfirm() {
     }
 
     return new Promise<boolean>((resolve) => {
-      pending = { owner, resolve }
+      pending = { owner, resolve, visit: lifetime === 'visit' }
       isOpen.value = true
     })
   }
@@ -57,6 +59,7 @@ export function useConfirm() {
     isOpen,
     options,
     confirm,
+    visitOnly: () => pending?.visit,
     handleConfirm: () => finish(true),
     handleCancel: () => finish(false),
   }

@@ -1,5 +1,5 @@
 import { computed, ref, shallowReactive, shallowRef, watch, type Ref } from 'vue'
-import { onDirectoryVisitChange } from './directoryFilters.ts'
+import { onVisitChange } from '@/composables/historyEntry.ts'
 import { getTokenGeneration } from '@/api/client.ts'
 import { sameAccountInstance, useAccountsStore, type AccountInstance, type BatchAction } from '@/stores/accounts.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -29,7 +29,7 @@ export function useAccountBatch(groups: Ref<CookieGroup[]>, collapsed: Ref<Set<s
   const batchPreview = shallowRef<{ action: BatchAction; members: Member[]; session: number }>()
 
   // 只清空本地选择和预览，不中断已确认的批次。
-  const position = onDirectoryVisitChange(next => {
+  const position = onVisitChange(next => {
     visit = { position: next }
     batchPreview.value = undefined
     batchMode.value = false

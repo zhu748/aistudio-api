@@ -30,7 +30,7 @@ import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
-const { confirm } = useConfirm()
+const { confirm } = useConfirm('visit')
 
 const importModalOpen = ref(false)
 const snapshotModalOpen = ref(false)

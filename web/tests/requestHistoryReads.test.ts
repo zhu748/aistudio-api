@@ -28,7 +28,7 @@ plugin({ name: 'request-history-fixture', setup(build) {
       ? { path: _args.path, namespace: 'requests-fixture-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'requests-fixture-child' }, ({ path }) => ({
     contents: path.endsWith('/RequestDetail.vue')
-      ? 'import { h } from "vue"; export default { render() { return h("request-detail") } }'
+      ? 'import { h } from "vue"; export default { methods: { logPosition() {} }, render() { return h("request-detail") } }'
       : 'export default { render() { return null } }',
     loader: 'js',
   }))
@@ -279,6 +279,21 @@ test('a page turn and automatic correction preserve the filter draft until filte
   await ui.navigate({ model: 'linked' })
   expect(ui.state.filters.value).toMatchObject({ model: 'linked', search: '' })
 })
+
+test('the More disclosure stays during replace but not across identical request visits', () =>
+  withReturn(async visit => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), visit.slot, root)
+    const menu = () => root.find('details').find(node => node.label.includes('清空请求历史')) as Node & { open?: boolean }
+    menu().open = true
+    Object.assign(root.find('form')[0], { querySelectorAll: () => [] })
+    await ui.navigate({})
+    expect(menu().open).toBe(true)
+    visit.history.state.position = 3
+    await ui.navigate({}, true)
+    expect(!!menu().open).toBe(false)
+    expect(ui.history).toHaveLength(1)
+  }))
 
 test('leaving an unconfirmed clear closes the dialog without sending DELETE', async () => {
   const ui = setup()

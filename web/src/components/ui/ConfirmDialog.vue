@@ -1,15 +1,32 @@
 <script setup lang="ts">
+import { ref } from 'vue'
+import { onVisitChange } from '@/composables/historyEntry.ts'
 import { useConfirm } from '@/composables/useConfirm.ts'
 import Modal from './Modal.vue'
 import Button from './Button.vue'
 import { AlertTriangle, Info } from 'lucide-vue-next'
 
-const { isOpen, options, handleConfirm, handleCancel } = useConfirm()
+const { isOpen, options, visitOnly, handleConfirm, handleCancel } = useConfirm()
+const focusOwner = ref(0)
+const position = onVisitChange(next => {
+  committed = next
+  if (!visitOnly()) return
+  // A reused row may still contain the old opener. Do not refocus it.
+  focusOwner.value++
+  handleCancel()
+})
+let committed = position()
+
+function accept() {
+  // During travel the old page is visible until route guards decide.
+  if (!visitOnly() || committed === position()) handleConfirm()
+}
 </script>
 
 <template>
   <Modal
     :model-value="isOpen"
+    :focus-owner="focusOwner"
     max-width="sm"
     :title="options.title || '操作确认'"
     @update:model-value="(val) => !val && handleCancel()"
@@ -50,7 +67,7 @@ const { isOpen, options, handleConfirm, handleCancel } = useConfirm()
       <Button
         :variant="options.variant === 'danger' ? 'danger' : 'primary'"
         size="sm"
-        @click="handleConfirm"
+        @click="accept"
       >
         {{ options.confirmText || '确认' }}
       </Button>

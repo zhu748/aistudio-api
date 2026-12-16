@@ -36,7 +36,7 @@ const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
 const systemStore = useSystemStore()
-const { confirm } = useConfirm()
+const { confirm } = useConfirm('visit')
 // An empty response is a settled layout; before the first response it isn't.
 const active = shallowRef<RequestSummary[]>()
 const activeSection = ref<HTMLElement>()
@@ -677,7 +677,7 @@ watch(
     }
     if (entry) {
       finishTurn()
-      // Replace only the form (including any half-typed native dates).
+      // Reset native controls: partial dates and the open More menu.
       // Do not remount the results or refetch an unchanged query.
       formEntry.value = entry.position
       reviewedScope = undefined
@@ -855,7 +855,10 @@ usePageRefresh(refresh)
             />
             {{ autoRefresh ? '自动刷新' : '已暂停' }}
           </Button>
-          <details class="relative sm:ml-auto">
+          <details
+            :key="formEntry"
+            class="relative sm:ml-auto"
+          >
             <summary
               class="flex min-h-9 cursor-pointer list-none items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 sm:border-transparent [&::-webkit-details-marker]:hidden"
               aria-label="更多记录操作"
