@@ -10,7 +10,8 @@ import (
 func fillAuditRing(t testing.TB, total int) {
 	t.Helper()
 	saved := std
-	std = &Logger{ring: make([]Entry, 5000), capacity: 5000, ringID: "fixture"}
+	std = newLogger(5000)
+	std.ringID = "fixture"
 	t.Cleanup(func() { std = saved })
 	for i := 1; i <= total; i++ {
 		level := "INFO"
@@ -19,6 +20,29 @@ func fillAuditRing(t testing.TB, total int) {
 		}
 		std.seq = int64(i)
 		std.pushLocked(Entry{RingSeq: std.seq, Level: level, Name: "model", Category: "model", Model: "models/fixture", Message: fmt.Sprint(i)})
+	}
+}
+
+func TestClearWrappedRingAndRefill(t *testing.T) {
+	saved := std
+	std = newLogger(3)
+	t.Cleanup(func() { std = saved })
+	for range 5 {
+		Info("server", "before clear")
+	}
+	storage := std.ring
+	removed, cleared := ClearWithCursor()
+	if removed != 3 || cleared.Size != 0 || cleared.Capacity != 3 || cleared.ClearedThrough != 5 ||
+		!reflect.DeepEqual(storage, make([]Entry, 3)) {
+		t.Fatalf("cleared %d rows, cursor %+v, storage %+v", removed, cleared, storage)
+	}
+	for range 4 {
+		Info("server", "after clear")
+	}
+	rows, current := QuerySinceSeq(0, "INFO", "", "", "", "", "")
+	if current.Capacity != 3 || current.Size != 3 || current.ClearedThrough != 5 || current.Seq != 9 ||
+		len(rows) != 3 || rows[0].RingSeq != 7 || rows[1].RingSeq != 8 || rows[2].RingSeq != 9 {
+		t.Fatalf("refill cursor %+v, rows %+v", current, rows)
 	}
 }
 

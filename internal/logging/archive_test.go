@@ -133,7 +133,7 @@ func TestLogArchivePersistRotateAndQuery(t *testing.T) {
 }
 
 func TestLogCursorAfterRingWrap(t *testing.T) {
-	ring := &Logger{capacity: 4}
+	ring := newLogger(4)
 	for seq := int64(1); seq <= 6; seq++ {
 		ring.seq = seq
 		ring.pushLocked(Entry{RingSeq: seq})

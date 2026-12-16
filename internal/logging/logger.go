@@ -62,10 +62,8 @@ type Logger struct {
 	mu             sync.Mutex
 	fileMu         sync.Mutex
 	archiveMu      sync.RWMutex
-	ring           []Entry
-	head           int
-	count          int
-	capacity       int
+	ring           []Entry // len is the live count, cap is the fixed limit
+	head           int     // oldest row; zero until the full ring wraps
 	level          string
 	minRank        atomic.Int32
 	file           *os.File
@@ -90,17 +88,13 @@ func newRingID() string {
 	return fmt.Sprintf("ring_%d", time.Now().UnixNano())
 }
 
-var std = func() *Logger {
-	const defaultCap = 5000
-	l := &Logger{
-		ring:     make([]Entry, defaultCap),
-		capacity: defaultCap,
-		level:    "INFO",
-		ringID:   newRingID(),
-	}
+var std = newLogger(5000)
+
+func newLogger(capacity int) *Logger {
+	l := &Logger{ring: make([]Entry, 0, capacity), level: "INFO", ringID: newRingID()}
 	l.minRank.Store(20)
 	return l
-}()
+}
 
 var levelRank = map[string]int{"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40, "CRITICAL": 50, "FATAL": 50}
 
@@ -158,47 +152,33 @@ func classifyCategory(name, requestID, model string, sigMeta map[string]any) str
 }
 
 func (l *Logger) pushLocked(e Entry) {
-	if len(l.ring) != l.capacity {
-		l.ring = make([]Entry, l.capacity)
-		l.head = 0
-		l.count = 0
-	}
-	if l.count < l.capacity {
-		idx := (l.head + l.count) % l.capacity
-		l.ring[idx] = e
-		l.count++
+	if len(l.ring) < cap(l.ring) {
+		l.ring = append(l.ring, e)
 		return
 	}
 	l.ring[l.head] = e
-	l.head = (l.head + 1) % l.capacity
-}
-
-func (l *Logger) snapshotLocked() []Entry {
-	return l.snapshotFromLocked(0)
+	l.head = (l.head + 1) % len(l.ring)
 }
 
 func (l *Logger) snapshotFromLocked(offset int) []Entry {
-	count := l.count - offset
+	count := len(l.ring) - offset
 	if count <= 0 {
 		return nil
 	}
-	start := (l.head + offset) % l.capacity
+	start := (l.head + offset) % len(l.ring)
 	out := make([]Entry, count)
-	first := min(count, l.capacity-start)
-	copy(out, l.ring[start:start+first])
-	if first < count {
-		copy(out[first:], l.ring[:count-first])
-	}
+	n := copy(out, l.ring[start:])
+	copy(out[n:], l.ring)
 	return out
 }
 
 func (l *Logger) snapshotSinceLocked(afterSeq int64) []Entry {
-	if l.count == 0 || l.seq <= afterSeq {
+	if l.seq <= afterSeq {
 		return nil
 	}
 	// Sequences are contiguous within the ring, including after wrap or clear.
-	oldest := l.seq - int64(l.count) + 1
-	return l.snapshotFromLocked(int(max(afterSeq, oldest-1) - (oldest - 1)))
+	before := l.seq - int64(len(l.ring))
+	return l.snapshotFromLocked(int(max(afterSeq, before) - before))
 }
 
 func emit(e Entry, message string, args ...any) {
@@ -940,7 +920,7 @@ func (f *entryMatcher) matches(e *Entry) bool {
 func RingState() (ringID string, seq int64, size int, capacity int) {
 	std.mu.Lock()
 	defer std.mu.Unlock()
-	return std.ringID, std.seq, std.count, std.capacity
+	return std.ringID, std.seq, len(std.ring), cap(std.ring)
 }
 
 // Query filters the log ring. Entries are stored chronologically (oldest -> newest).
@@ -962,7 +942,7 @@ type RingCursor struct {
 }
 
 func (l *Logger) cursorLocked() RingCursor {
-	return RingCursor{ID: l.ringID, Seq: l.seq, Size: l.count, Capacity: l.capacity, ClearedThrough: l.clearedThrough}
+	return RingCursor{ID: l.ringID, Seq: l.seq, Size: len(l.ring), Capacity: cap(l.ring), ClearedThrough: l.clearedThrough}
 }
 
 // RecentSnapshot supplies the live view. Its total is the ring size, not a
@@ -983,53 +963,26 @@ func querySnapshot(filter entryFilter, limit int, order string, countAll bool) (
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 	std.mu.Lock()
 	cursor := std.cursorLocked()
-	if filter.all() {
-		offset := 0
-		if limit > 0 {
-			offset = max(0, cursor.Size-limit)
-		}
-		out := std.snapshotFromLocked(offset)
-		std.mu.Unlock()
-		if !asc {
-			slices.Reverse(out)
-		}
-		if out == nil {
-			out = []Entry{}
-		}
-		return out, cursor.Size, cursor
+	if limit <= 0 || limit > cursor.Size {
+		limit = cursor.Size
 	}
-	if filter.search == "" && limit > 0 && limit < cursor.Size {
-		// A bounded query with cheap filters need not copy the whole ring.
-		// A text search may lower-case thousands of messages; keep it outside mu.
-		out, total := std.recentLocked(filter, limit, countAll)
+	var out []Entry
+	var total int
+	switch {
+	case filter.all():
+		out, total = std.snapshotFromLocked(cursor.Size-limit), cursor.Size
 		std.mu.Unlock()
-		if asc {
-			slices.Reverse(out)
-		}
+	case filter.search == "" && limit < cursor.Size:
+		// Cheap bounded queries need not copy the whole ring.
+		out, total = recentMatches(std.ring, std.head, make([]Entry, limit), filter, countAll, !asc)
+		std.mu.Unlock()
 		return out, total, cursor
+	default:
+		// Keep text search outside the writer lock.
+		entries := std.snapshotFromLocked(0)
+		std.mu.Unlock()
+		out, total = recentMatches(entries, 0, entries[cursor.Size-limit:], filter, countAll, false)
 	}
-	entries := std.snapshotLocked()
-	std.mu.Unlock()
-
-	// Text matching can be expensive. Work from newest to oldest outside the
-	// writer lock, and for a bounded live view stop once the page is full.
-	// Compact into the suffix: the destination never precedes an unread row.
-	matcher := entryMatcher{entryFilter: filter}
-	start, total := len(entries), 0
-	for i := len(entries) - 1; i >= 0; i-- {
-		if !matcher.matches(&entries[i]) {
-			continue
-		}
-		total++
-		if limit <= 0 || total <= limit {
-			start--
-			entries[start] = entries[i]
-		}
-		if !countAll && limit > 0 && total == limit {
-			break
-		}
-	}
-	out := entries[start:]
 	if !asc {
 		slices.Reverse(out)
 	}
@@ -1039,29 +992,38 @@ func querySnapshot(filter entryFilter, limit int, order string, countAll bool) (
 	return out, total, cursor
 }
 
-// recentLocked copies at most limit newest entries.
-func (l *Logger) recentLocked(filter entryFilter, limit int, countAll bool) ([]Entry, int) {
+// Scan newest first. A separate dst can be filled directly in either order.
+// When reusing a chronological snapshot's suffix, fill backwards (asc) so
+// no copy overwrites an unread row.
+func recentMatches(rows []Entry, head int, dst []Entry, filter entryFilter, countAll, desc bool) ([]Entry, int) {
 	matcher := entryMatcher{entryFilter: filter}
-	out := make([]Entry, 0, limit)
 	total := 0
-	index := (l.head + l.count - 1) % l.capacity
-	for range l.count {
-		entry := &l.ring[index]
-		if matcher.matches(entry) {
-			total++
-			if len(out) < limit {
-				out = append(out, *entry)
-				if !countAll && len(out) == limit {
-					break
-				}
-			}
+	i := head
+	for range rows {
+		if i == 0 {
+			i = len(rows)
 		}
-		index--
-		if index < 0 {
-			index = l.capacity - 1
+		i--
+		if !matcher.matches(&rows[i]) {
+			continue
+		}
+		if total < len(dst) {
+			j := len(dst) - 1 - total
+			if desc {
+				j = total
+			}
+			dst[j] = rows[i]
+		}
+		total++
+		if !countAll && total == len(dst) {
+			break
 		}
 	}
-	return out, total
+	n := min(total, len(dst))
+	if desc {
+		return dst[:n], total
+	}
+	return dst[len(dst)-n:], total
 }
 
 // QuerySinceSeq returns matching entries in ascending order and the cursor of
@@ -1094,12 +1056,10 @@ func Clear() {
 // ClearWithCursor removes all entries and captures the resulting ring state.
 func ClearWithCursor() (int, RingCursor) {
 	std.mu.Lock()
-	removed := std.count
-	for i := 0; i < std.count; i++ {
-		std.ring[(std.head+i)%std.capacity] = Entry{}
-	}
+	removed := len(std.ring)
+	clear(std.ring)
+	std.ring = std.ring[:0]
 	std.head = 0
-	std.count = 0
 	std.clearedThrough = std.seq
 	cursor := std.cursorLocked()
 	std.mu.Unlock()
@@ -1152,5 +1112,5 @@ func StopFileLogging() {
 func Snapshot() []Entry {
 	std.mu.Lock()
 	defer std.mu.Unlock()
-	return std.snapshotLocked()
+	return std.snapshotFromLocked(0)
 }
