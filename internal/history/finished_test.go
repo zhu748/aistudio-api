@@ -51,8 +51,8 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 			t.Fatalf("migrated detail: count=%d total=%d err=%v", len(details), total, err)
 		}
 		metrics, err := store.Metrics(now-1, now+1, "", "")
-		if err != nil || metrics["totals"].(map[string]any)["requests"] != 2 ||
-			metrics["totals"].(map[string]any)["total_tokens"] != 25 {
+		if err != nil || metrics.Totals.Requests != 2 ||
+			metrics.Totals.TotalTokens != 25 {
 			t.Fatalf("migrated metrics: %v, %v", metrics, err)
 		}
 		store.Close()
@@ -142,7 +142,7 @@ func TestDashboardCountsExpiredReceiptAfterRestart(t *testing.T) {
 	check := func(want int) {
 		t.Helper()
 		stats, err := s.DashboardMetrics(0, 0, 24, "", "")
-		if err != nil || stats["totals"].(map[string]any)["requests"] != want {
+		if err != nil || stats.Totals.Requests != want {
 			t.Fatalf("final metrics: %v, %v", stats, err)
 		}
 	}

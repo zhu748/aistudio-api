@@ -27,21 +27,20 @@ func TestMetricWindowKeepsExactPercentilesAcrossBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func(label string, raw any, n int, p95 float64, first, first95 any) {
+	check := func(label string, m MetricRow, n int, p95 float64, first, first95 any) {
 		t.Helper()
-		m := raw.(map[string]any)
-		if m["requests"] != n || m["latency_p50_ms"] != 2048.0 || m["latency_p95_ms"] != p95 ||
-			m["first_byte_p50_ms"] != first || m["first_byte_p95_ms"] != first95 {
+		if m.Requests != n || m.LatencyP50 != 2048.0 || m.LatencyP95 != p95 ||
+			m.FirstByteP50 != first || m.FirstByteP95 != first95 {
 			t.Errorf("%s: wrong sample distribution: %v", label, m)
 		}
 	}
-	check("total", report["totals"], 4097, 3891.2, 512.0, 972.8)
-	check("model", report["models"].(map[string]any)["model"], 4097, 3891.2, 512.0, 972.8)
-	check("key", report["keys"].(map[string]any)["key"], 4097, 3891.2, 512.0, 972.8)
-	check("bucket", report["series"].([]any)[0], 4097, 3891.2, 512.0, 972.8)
-	accounts := report["accounts"].(map[string]any)
-	check("even", accounts["acc0"], 2049, 3891.2, 512.0, 972.8)
-	check("odd", accounts["acc1"], 2048, 3890.3, nil, nil)
+	check("total", report.Totals, 4097, 3891.2, 512.0, 972.8)
+	check("model", *report.Models["model"], 4097, 3891.2, 512.0, 972.8)
+	check("key", *report.Keys["key"], 4097, 3891.2, 512.0, 972.8)
+	check("bucket", report.Series[0], 4097, 3891.2, 512.0, 972.8)
+	accounts := report.Accounts
+	check("even", *accounts["acc0"], 2049, 3891.2, 512.0, 972.8)
+	check("odd", *accounts["acc1"], 2048, 3890.3, nil, nil)
 }
 
 func BenchmarkHistoryMetricWindow(b *testing.B) {
@@ -62,7 +61,7 @@ func BenchmarkHistoryMetricWindow(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				m, err := s.Metrics(float64(now)-float64(n), float64(now), "", "")
-				if err != nil || m["totals"].(map[string]any)["requests"] != n {
+				if err != nil || m.Totals.Requests != n {
 					b.Fatalf("report: %v", err)
 				}
 			}
@@ -85,25 +84,24 @@ func TestWholeWindowGroupsKeepIndependentFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model := m["models"].(map[string]any)["model"].(map[string]any)
-	series := m["series"].([]any)
-	groups := []any{
-		m["totals"], model, model["accounts"].([]any)[0],
-		m["accounts"].(map[string]any)["a"], m["keys"].(map[string]any)["k"], series[1],
+	model := m.Models["model"]
+	series := m.Series
+	groups := []*MetricRow{
+		&m.Totals, model, &model.Accounts[0],
+		m.Accounts["a"], m.Keys["k"], &series[1],
 	}
-	for i, group := range groups {
-		g := group.(map[string]any)
-		results := g["results"].(map[string]int)
-		reasons := g["finish_reasons"].(map[string]int)
-		if g["requests"] != 1 || g["latency_p95_ms"] != 12.0 || g["first_byte_p95_ms"] != nil ||
+	for i, g := range groups {
+		results := g.Results
+		reasons := g.FinishReasons
+		if g.Requests != 1 || g.LatencyP95 != 12.0 || g.FirstByteP95 != nil ||
 			results["success"] != 1 || reasons["stop"] != 1 {
 			t.Fatalf("group %d lost or shared fields: %v", i, g)
 		}
-		g["requests"] = 0
+		g.Requests = 0
 		clear(results)
 		clear(reasons)
 	}
-	if empty := series[0].(map[string]any); empty["requests"] != 0 || empty["latency_p95_ms"] != nil {
+	if empty := series[0]; empty.Requests != 0 || empty.LatencyP95 != nil {
 		t.Fatalf("empty bucket inherited data: %v", empty)
 	}
 }
@@ -125,7 +123,7 @@ func BenchmarkMetricsSingleCohort(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		m, err := s.Metrics(float64(now), float64(now)+n, "", "")
-		if err != nil || m["totals"].(map[string]any)["requests"] != n {
+		if err != nil || m.Totals.Requests != n {
 			b.Fatalf("report: %v", err)
 		}
 	}

@@ -175,7 +175,7 @@ type Store struct {
 type metricsFlight struct {
 	revision int
 	done     chan struct{}
-	result   map[string]any // immutable once done closes
+	result   *MetricsReport // immutable once done closes
 }
 
 type metricsCacheKey struct {
@@ -187,7 +187,7 @@ type metricsCacheKey struct {
 
 type metricsCacheEntry struct {
 	expires time.Time
-	value   map[string]any
+	value   *MetricsReport
 }
 
 func sqliteDSN(path string) string {

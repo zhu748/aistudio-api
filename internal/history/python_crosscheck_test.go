@@ -90,7 +90,7 @@ finally:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := object(report["totals"]); !reflect.DeepEqual(got, python.Totals) {
+	if got := object(report.Totals); !reflect.DeepEqual(got, python.Totals) {
 		t.Fatalf("totals: Go %+v, Python %+v", got, python.Totals)
 	}
 }

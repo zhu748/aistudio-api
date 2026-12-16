@@ -51,7 +51,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			result, err := store.Metrics(now-count, now, "", "")
-			if err != nil || result["totals"].(map[string]any)["requests"] != count {
+			if err != nil || result.Totals.Requests != count {
 				b.Fatalf("unexpected metrics result: %v", err)
 			}
 		}
@@ -65,7 +65,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 			for range 8 {
 				wg.Go(func() {
 					result, err := store.DashboardMetricsContext(b.Context(), now-count, now, 24, "", "")
-					if err != nil || result["totals"].(map[string]any)["requests"] != count {
+					if err != nil || result.Totals.Requests != count {
 						b.Errorf("unexpected metrics result: %v", err)
 					}
 				})

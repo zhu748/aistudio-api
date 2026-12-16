@@ -12,7 +12,7 @@ func TestMetricDisplayRoundingAndTimestampsMatchPython(t *testing.T) {
 	g.latency = g.latency.append(2.675)
 	g.lastUsed = 1.125
 	row := g.export(nil)
-	if row["success_rate"] != 3.12 || row["retry_rate"] != 3.12 || row["latency_p50_ms"] != 2.67 || row["last_used"] != "1970-01-01T00:00:01.125000+00:00" {
+	if row.SuccessRate != 3.12 || row.RetryRate != 3.12 || row.LatencyP50 != 2.67 || row.LastUsed != "1970-01-01T00:00:01.125000+00:00" {
 		t.Fatalf("expected Python rounding and a fractional timestamp: %+v", row)
 	}
 }

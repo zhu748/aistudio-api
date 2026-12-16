@@ -30,10 +30,10 @@ func startWindowRead(t *testing.T, ctx context.Context, s *Store) func() (int, e
 	var err error
 	go func() {
 		defer close(done)
-		var m map[string]any
+		var m *MetricsReport
 		m, err = s.DashboardMetricsContext(c, 0, 0, 24, "", "")
 		if err == nil {
-			count = m["totals"].(map[string]any)["requests"].(int)
+			count = m.Totals.Requests
 		}
 	}()
 	select {
@@ -85,8 +85,8 @@ func TestDashboardWaiterDoesNotCachePreWriteWindow(t *testing.T) {
 	// hiding the finished row from all following readers for 15 seconds.
 	for range 2 {
 		got, err := s.DashboardMetrics(0, 0, 24, "", "")
-		if err != nil || got["totals"].(map[string]any)["requests"] != 1 {
-			t.Fatalf("newly committed row missing: %v, %v", got["totals"], err)
+		if err != nil || got.Totals.Requests != 1 {
+			t.Fatalf("newly committed row missing: %v, %v", got, err)
 		}
 	}
 }

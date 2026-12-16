@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -53,7 +52,7 @@ func (s metricSamples) append(value float64) metricSamples {
 	return s
 }
 
-type metricsRow struct {
+type metricsScan struct {
 	model      string
 	accountID  string
 	keyID      string
@@ -129,10 +128,63 @@ func sortedPercentile(values []float64, fraction float64) any {
 	return roundMetric(lo + span*weight)
 }
 
+// MetricRow keeps the fixed fields of a dashboard group in their former
+// JSON key order. Only the four dimension-specific fields are optional.
+// Model rows always have at least one account; unnamed accounts use a
+// nonempty fallback. A zero timestamp is a real bucket, not an absent one.
+type MetricRow struct {
+	AccountID        string         `json:"account_id,omitempty"`
+	Accounts         []MetricRow    `json:"accounts,omitempty"`
+	Attempts         int            `json:"attempts"`
+	CachedTokens     int            `json:"cached_tokens"`
+	CompletionTokens int            `json:"completion_tokens"`
+	Errors           int            `json:"errors"`
+	FinishReasons    map[string]int `json:"finish_reasons"`
+	FirstByteP50     any            `json:"first_byte_p50_ms"`
+	FirstByteP95     any            `json:"first_byte_p95_ms"`
+	LastUsed         any            `json:"last_used"`
+	LatencyP50       any            `json:"latency_p50_ms"`
+	LatencyP95       any            `json:"latency_p95_ms"`
+	Name             string         `json:"name,omitempty"`
+	PromptTokens     int            `json:"prompt_tokens"`
+	RateLimited      int            `json:"rate_limited"`
+	ReasoningTokens  int            `json:"reasoning_tokens"`
+	Requests         int            `json:"requests"`
+	Results          map[string]int `json:"results"`
+	Retried          int            `json:"retried"`
+	RetryRate        any            `json:"retry_rate"`
+	Success          int            `json:"success"`
+	SuccessRate      any            `json:"success_rate"`
+	Timestamp        *int64         `json:"timestamp,omitempty"`
+	TotalTokens      int            `json:"total_tokens"`
+}
+
+// MetricsReport is a dashboard snapshot. Cached readers share its immutable
+// breakdowns but get a private copy with the current active count.
+type MetricsReport struct {
+	Accounts        map[string]*MetricRow `json:"accounts"`
+	Active          int                   `json:"active"`
+	Basis           string                `json:"basis"`
+	HistoryDays     int                   `json:"history_days"`
+	HistoryEnabled  bool                  `json:"history_enabled"`
+	IntervalSeconds int64                 `json:"interval_seconds"`
+	Keys            map[string]*MetricRow `json:"keys"`
+	Models          map[string]*MetricRow `json:"models"`
+	Series          []MetricRow           `json:"series"`
+	Since           float64               `json:"since"`
+	Totals          MetricRow             `json:"totals"`
+	Until           float64               `json:"until"`
+}
+
+func (r MetricsReport) withActive(active int) *MetricsReport {
+	r.Active = active
+	return &r
+}
+
 // The model/account pairs partition each model, each account and the total.
 // Sort their actual samples (not their percentiles) in a shared workspace.
 // Only scalar results escape; latency and first byte can reuse the same space.
-func (g *metricsGroup) export(scratch []float64) map[string]any {
+func (g *metricsGroup) export(scratch []float64) MetricRow {
 	percentiles := func(values func(*metricsGroup) metricSamples) (any, any) {
 		samples := scratch[:0]
 		parts := g.parts
@@ -164,22 +216,18 @@ func (g *metricsGroup) export(scratch []float64) map[string]any {
 		}
 		lastUsed = stamp.Format(layout)
 	}
-	return map[string]any{
-		"requests": g.requests, "success": g.success, "rate_limited": g.rateLimited,
-		"errors": g.errors, "attempts": g.attempts, "retried": g.retried,
-		"success_rate": successRate, "retry_rate": retryRate,
-		"latency_p50_ms":    p50,
-		"latency_p95_ms":    p95,
-		"first_byte_p50_ms": first50,
-		"first_byte_p95_ms": first95,
-		"prompt_tokens":     g.promptTokens, "completion_tokens": g.completionTok,
-		"total_tokens": g.totalTokens, "reasoning_tokens": g.reasoningTok,
-		"cached_tokens": g.cachedTokens, "results": g.results,
-		"finish_reasons": g.finishReasons, "last_used": lastUsed,
+	return MetricRow{
+		Requests: g.requests, Success: g.success, RateLimited: g.rateLimited,
+		Errors: g.errors, Attempts: g.attempts, Retried: g.retried,
+		SuccessRate: successRate, RetryRate: retryRate,
+		LatencyP50: p50, LatencyP95: p95, FirstByteP50: first50, FirstByteP95: first95,
+		PromptTokens: g.promptTokens, CompletionTokens: g.completionTok,
+		TotalTokens: g.totalTokens, ReasoningTokens: g.reasoningTok, CachedTokens: g.cachedTokens,
+		Results: g.results, FinishReasons: g.finishReasons, LastUsed: lastUsed,
 	}
 }
 
-func (row metricsRow) sample() metricsSample {
+func (row metricsScan) sample() metricsSample {
 	finish, _ := row.finish.(string)
 	prompt := number(row.prompt)
 	completion := number(row.completion)
@@ -238,11 +286,11 @@ func (g *metricsGroup) add(sample metricsSample) {
 
 // Metrics aggregates final client outcomes and latency distributions over a
 // time window (basis: final client outcome, independent of retry penalties).
-func (s *Store) Metrics(since, until float64, model, accountID string) (map[string]any, error) {
+func (s *Store) Metrics(since, until float64, model, accountID string) (*MetricsReport, error) {
 	return s.metrics(context.Background(), since, until, model, accountID)
 }
 
-func (s *Store) metrics(ctx context.Context, since, until float64, model, accountID string) (map[string]any, error) {
+func (s *Store) metrics(ctx context.Context, since, until float64, model, accountID string) (*MetricsReport, error) {
 	if s.metricsGate != nil {
 		select {
 		case s.metricsGate <- struct{}{}:
@@ -262,9 +310,9 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	s.mu.RUnlock()
 	if db == nil {
 		out := emptyMetrics(since, until)
-		out["history_days"] = days
-		out["history_enabled"] = enabled
-		out["active"] = activeCount
+		out.HistoryDays = days
+		out.HistoryEnabled = enabled
+		out.Active = activeCount
 		return out, nil
 	}
 	// A detached producer can finish before delivery. Ignore both legacy
@@ -318,7 +366,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 
 	// Scan overwrites all fields, including NULL scalars. Reuse the destinations
 	// instead of allocating a new escaping row for every SQLite result.
-	var row metricsRow
+	var row metricsScan
 	var latency, firstByte int
 	var accountName any
 	for rows.Next() {
@@ -399,73 +447,64 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	}
 	scratch := make([]float64, 0, max(latency, firstByte))
 	totalsOut := totals.export(scratch)
-	export := func(g *metricsGroup) map[string]any {
+	export := func(g *metricsGroup) MetricRow {
 		// Each group is a subset of this window. If the counts agree, the
 		// samples are identical: don't copy and sort the whole window again.
 		if g.requests != totals.requests {
 			return g.export(scratch)
 		}
-		entry := maps.Clone(totalsOut)
-		entry["results"], entry["finish_reasons"] = g.results, g.finishReasons
+		entry := totalsOut
+		entry.Results, entry.FinishReasons = g.results, g.finishReasons
 		return entry
 	}
-	modelsOut := map[string]any{}
+	modelsOut := make(map[string]*MetricRow, len(models))
 	for key, value := range models {
-		accountsOut := make([]any, 0, len(modelAccounts[key]))
+		pairsOut := make([]MetricRow, 0, len(modelAccounts[key]))
 		for _, account := range accountOrder[key] {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			entry := export(modelAccounts[key][account])
-			entry["account_id"] = account
-			entry["name"] = nameFor(account)
-			accountsOut = append(accountsOut, entry)
+			entry.AccountID = account
+			entry.Name = nameFor(account)
+			pairsOut = append(pairsOut, entry)
 		}
 		entry := export(value)
-		entry["accounts"] = accountsOut
-		modelsOut[key] = entry
+		entry.Accounts = pairsOut
+		modelsOut[key] = &entry
 	}
-	accountsOut2 := map[string]any{}
+	accountsOut := make(map[string]*MetricRow, len(accounts))
 	for key, value := range accounts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		entry := export(value)
-		entry["name"] = nameFor(key)
-		accountsOut2[key] = entry
+		entry.Name = nameFor(key)
+		accountsOut[key] = &entry
 	}
-	keysOut := map[string]any{}
+	keysOut := make(map[string]*MetricRow, len(keys))
 	for key, value := range keys {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		keysOut[key] = export(value)
+		keysOut[key] = new(export(value))
 	}
-	seriesList := make([]any, 0, len(series))
+	seriesList := make([]MetricRow, 0, len(series))
 	for _, bucket := range sortedBuckets(series) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		entry := export(series[bucket])
-		entry["timestamp"] = bucket
+		entry.Timestamp = &bucket
 		seriesList = append(seriesList, entry)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return map[string]any{
-		"totals":           totalsOut,
-		"models":           modelsOut,
-		"accounts":         accountsOut2,
-		"keys":             keysOut,
-		"series":           seriesList,
-		"since":            since,
-		"until":            until,
-		"interval_seconds": interval,
-		"history_days":     days,
-		"history_enabled":  enabled,
-		"active":           activeCount,
-		"basis":            "final_client_outcome",
+	return &MetricsReport{
+		Totals: totalsOut, Models: modelsOut, Accounts: accountsOut, Keys: keysOut, Series: seriesList,
+		Since: since, Until: until, IntervalSeconds: interval, HistoryDays: days,
+		HistoryEnabled: enabled, Active: activeCount, Basis: "final_client_outcome",
 	}, nil
 }
 
@@ -487,25 +526,23 @@ func sortedBuckets(m map[int64]*metricsGroup) []int64 {
 	return out
 }
 
-func emptyMetrics(since, until float64) map[string]any {
-	return map[string]any{
-		"totals": newMetricsGroup().export(nil), "models": map[string]any{},
-		"accounts": map[string]any{}, "keys": map[string]any{}, "series": []any{},
-		"since": since, "until": until, "interval_seconds": 3600,
-		"history_days": 0, "history_enabled": false, "active": 0,
-		"basis": "final_client_outcome",
+func emptyMetrics(since, until float64) *MetricsReport {
+	return &MetricsReport{
+		Totals: newMetricsGroup().export(nil), Models: map[string]*MetricRow{}, Accounts: map[string]*MetricRow{},
+		Keys: map[string]*MetricRow{}, Series: []MetricRow{}, Since: since, Until: until,
+		IntervalSeconds: 3600, Basis: "final_client_outcome",
 	}
 }
 
 // DashboardMetrics serves the dashboard's moving windows with a short cache.
 // Callers receive a shallow top-level clone so per-request mutations never race
 // against cached entries.
-func (s *Store) DashboardMetrics(since, until float64, lookbackHours int, model, accountID string) (map[string]any, error) {
+func (s *Store) DashboardMetrics(since, until float64, lookbackHours int, model, accountID string) (*MetricsReport, error) {
 	return s.DashboardMetricsContext(context.Background(), since, until, lookbackHours, model, accountID)
 }
 
 // DashboardMetricsContext stops reading and aggregating when the request is cancelled.
-func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float64, lookbackHours int, model, accountID string) (map[string]any, error) {
+func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float64, lookbackHours int, model, accountID string) (*MetricsReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -538,16 +575,15 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 			active := len(s.active)
 			s.mu.Unlock()
 			out := emptyMetrics(start, end)
-			out["history_days"] = s.days
-			out["history_enabled"] = s.enabled
-			out["active"] = active
+			out.HistoryDays = s.days
+			out.HistoryEnabled = s.enabled
+			out.Active = active
 			return out, nil
 		}
 		if cached, ok := s.metricsCache[key]; ok && time.Now().Before(cached.expires) {
-			cloned := maps.Clone(cached.value)
-			cloned["active"] = len(s.active)
+			active := len(s.active)
 			s.mu.Unlock()
-			return cloned, nil
+			return cached.value.withActive(active), nil
 		}
 		flight := s.metricsPending[key]
 		if flight == nil {
@@ -567,11 +603,10 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 				return nil, err
 			}
 			if join && flight.result != nil {
-				cloned := maps.Clone(flight.result)
 				s.mu.RLock()
-				cloned["active"] = len(s.active)
+				active := len(s.active)
 				s.mu.RUnlock()
-				return cloned, nil
+				return flight.result.withActive(active), nil
 			}
 			// An older scan completed or its leader disconnected. Compete
 			// for the next one; don't reserve a worker for a cancelled caller.
@@ -582,7 +617,7 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 	}
 }
 
-func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *metricsFlight, start, end float64) (map[string]any, error) {
+func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *metricsFlight, start, end float64) (*MetricsReport, error) {
 	result, err := s.metrics(ctx, start, end, key.model, key.accountID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -596,7 +631,7 @@ func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *
 	if err != nil {
 		return nil, err
 	}
-	result["active"] = len(s.active)
+	result.Active = len(s.active)
 	if s.metricsRev == flight.revision {
 		s.metricsCache[key] = metricsCacheEntry{expires: time.Now().Add(15 * time.Second), value: result}
 		if len(s.metricsCache) > 16 {
@@ -606,7 +641,7 @@ func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *
 			}
 		}
 	}
-	return maps.Clone(result), nil
+	return new(*result), nil
 }
 
 // ErrBadRange indicates that the requested metrics window is invalid.

@@ -52,8 +52,8 @@ func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	totals := metrics["totals"].(map[string]any)
-	if got := totals["attempts"]; got != 0 {
+	totals := metrics.Totals
+	if got := totals.Attempts; got != 0 {
 		t.Fatalf("Metrics totals[attempts] = %v, want 0", got)
 	}
 }

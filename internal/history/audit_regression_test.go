@@ -64,9 +64,11 @@ func TestDashboardMetricsConcurrentAccessNoMapRace(t *testing.T) {
 					t.Errorf("DashboardMetrics error: %v", err)
 					return
 				}
-				// Mutate returned map concurrently to verify callers receive isolated copies.
-				m["caller_mut"] = idx
-				_ = m["summary"]
+				// A caller must not be able to overwrite the shared active count.
+				m.Active = idx
+				if m.Active != idx {
+					t.Error("shared report")
+				}
 			}
 		}(i)
 	}
@@ -197,7 +199,7 @@ func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
 	// necessarily be requested again.
 	for _, hours := range []int{24, 48} {
 		metrics, err := store.DashboardMetrics(0, 0, hours, "", "")
-		if err != nil || metrics["totals"].(map[string]any)["requests"] != 1 {
+		if err != nil || metrics.Totals.Requests != 1 {
 			t.Fatalf("initial metrics: got %v", err)
 		}
 	}
@@ -209,7 +211,7 @@ func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
 		t.Fatalf("invalidated revisions retain %d unreachable snapshots", got)
 	}
 	metrics, err := store.DashboardMetrics(0, 0, 24, "", "")
-	if err != nil || metrics["totals"].(map[string]any)["requests"] != 2 {
+	if err != nil || metrics.Totals.Requests != 2 {
 		t.Fatalf("refreshed metrics: got %v", err)
 	}
 }
@@ -220,12 +222,12 @@ func TestClosedHistoryNeverServesCachedMetrics(t *testing.T) {
 
 	store.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()), Result: "success"})
 	metrics, err := store.DashboardMetrics(0, 0, 24, "", "")
-	if err != nil || metrics["totals"].(map[string]any)["requests"] != 1 {
+	if err != nil || metrics.Totals.Requests != 1 {
 		t.Fatalf("initial metrics: got %v", err)
 	}
 	store.Close()
 	metrics, err = store.DashboardMetrics(0, 0, 24, "", "")
-	if err != nil || metrics["totals"].(map[string]any)["requests"] != 0 {
+	if err != nil || metrics.Totals.Requests != 0 {
 		t.Fatalf("closed history served stale metrics (err=%v)", err)
 	}
 }

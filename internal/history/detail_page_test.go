@@ -246,8 +246,8 @@ func TestUnknownDurationsDoNotLowerPercentiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	totals := stats["totals"].(map[string]any)
-	if totals["requests"] != len(values) || totals["latency_p50_ms"] != 50.0 || totals["first_byte_p95_ms"] != 95.0 {
+	totals := stats.Totals
+	if totals.Requests != len(values) || totals.LatencyP50 != 50.0 || totals.FirstByteP95 != 95.0 {
 		t.Fatalf("wrong counts or percentiles: %v", totals)
 	}
 }

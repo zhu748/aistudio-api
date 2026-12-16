@@ -84,14 +84,14 @@ func TestSQLiteHistoryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	totals := m["totals"].(map[string]any)
-	if totals["requests"] != 2 {
-		t.Fatalf("metrics requests: %v", totals["requests"])
+	totals := m.Totals
+	if totals.Requests != 2 {
+		t.Fatalf("metrics requests: %v", totals.Requests)
 	}
-	if _, ok := totals["latency_p50_ms"]; !ok {
+	if totals.LatencyP50 != 510.0 {
 		t.Fatal("missing latency percentile")
 	}
-	if len(m["series"].([]any)) == 0 {
+	if len(m.Series) == 0 {
 		t.Fatal("missing series")
 	}
 }
@@ -111,8 +111,8 @@ func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	account := metrics["accounts"].(map[string]any)["fixture"].(map[string]any)
-	if account["name"] != "New name" || account["requests"] != 3 || account["latency_p95_ms"] != 10.0 {
+	account := metrics.Accounts["fixture"]
+	if account.Name != "New name" || account.Requests != 3 || account.LatencyP95 != 10.0 {
 		t.Fatalf("account metrics: %+v", account)
 	}
 }
@@ -131,9 +131,9 @@ func TestMetricsDoesNotReuseOptionalFieldsFromPreviousRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	totals := metrics["totals"].(map[string]any)
-	if totals["requests"] != 2 || totals["total_tokens"] != 7 || totals["first_byte_p50_ms"] != 120.0 ||
-		totals["finish_reasons"].(map[string]int)["STOP"] != 1 {
+	totals := metrics.Totals
+	if totals.Requests != 2 || totals.TotalTokens != 7 || totals.FirstByteP50 != 120.0 ||
+		totals.FinishReasons["STOP"] != 1 {
 		t.Fatalf("unexpected aggregate: %+v", totals)
 	}
 }
