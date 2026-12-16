@@ -1,5 +1,6 @@
 import { inject, nextTick, onBeforeUnmount, shallowRef, watch, watchEffect, type InjectionKey } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useDirectoryReading } from './directoryReading.ts'
 import { validProfileRevision } from '@/api/accounts.ts'
 import { visibleLink } from '@/composables/accountLink.ts'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from '@/composables/historyEntry.ts'
@@ -21,7 +22,8 @@ export function createQuotaReturn() {
 export const quotaReturnKey: InjectionKey<ReturnType<typeof createQuotaReturn>> = Symbol()
 
 export function useQuotaReturn(
-  accounts: ReturnType<typeof useAccountsStore>, system: ReturnType<typeof useSystemStore>, shown: (id: string) => boolean,
+  accounts: ReturnType<typeof useAccountsStore>, system: ReturnType<typeof useSystemStore>,
+  shown: (id: string) => boolean, detailOpen: () => boolean,
 ) {
   const slot = inject(quotaReturnKey, null)
   const directory = shallowRef<HTMLElement>()
@@ -63,11 +65,21 @@ export function useQuotaReturn(
       intent = { origin, anchor: el }
     }
   }
-  const bindings = { directory, restored, activateQuota, clearQuota, forceExpandAllModels, quotaVisit }
+  let toggled = false
+  function toggleQuota(id: string) {
+    toggled = true
+    if (restored.value?.id === id) restored.value = undefined
+  }
+  const bindings = { directory, restored, activateQuota, clearQuota, forceExpandAllModels, quotaVisit, toggleQuota }
   if (!slot) return bindings
   const route = useRoute()
   let source: HistoryEntry | undefined
   let pending: { target: ScrollTarget; origin: Origin; cancel: () => void } | undefined
+
+  useDirectoryReading(directory, account,
+    () => accounts.listReady && !detailOpen() && !intent && !pending?.target.focus,
+    () => toggled || forceExpandAllModels.value || !!restored.value,
+  )
 
   function valid(o: Origin) {
     const row = account(o.id)

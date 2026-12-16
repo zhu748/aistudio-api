@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, provide, watch, onMounted, onBeforeUnmount, useId } from 'vue'
+import { provideDirectoryReading } from '@/components/accounts/directoryReading.ts'
 import { createQuotaReturn, quotaReturnKey } from '@/components/accounts/quotaReturn.ts'
 import { createDetailReturn, detailReturnKey } from '@/components/accounts/detailReturn.ts'
 import { directoryFiltersKey, createDirectoryFilters } from '@/components/accounts/directoryFilters.ts'
@@ -32,7 +33,9 @@ const accountsStore = useAccountsStore()
 accountsStore.syncReadSession()
 const toast = useToastStore()
 const systemStore = useSystemStore()
-provide(directoryFiltersKey, createDirectoryFilters())
+const filters = createDirectoryFilters()
+provide(directoryFiltersKey, filters)
+const directoryReading = provideDirectoryReading(filters)
 const quota = createQuotaReturn()
 provide(quotaReturnKey, quota)
 const accountDetail = createDetailReturn()
@@ -46,7 +49,7 @@ provide(proxyOverviewKey, { scroll: proxyScroll })
 const logReturn = createLogReturn()
 const requestReturn = createRequestReturn()
 const settingsReturn = createSettingsReturn()
-trackHistoryBranches(router, logReturn, requestReturn, settingsReturn, proxyScroll, dashboardReturn, stats, accountDetail, quota)
+trackHistoryBranches(router, logReturn, requestReturn, settingsReturn, proxyScroll, dashboardReturn, stats, accountDetail, quota, directoryReading)
 const logViewKey = provideLogReturn(logReturn)
 provide(requestReturnKey, requestReturn)
 const { key: settingsViewKey, active: settingsTab } = provideSettingsReturn(settingsReturn)

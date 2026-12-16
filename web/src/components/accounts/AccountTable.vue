@@ -304,15 +304,12 @@ const {
 } = useAccountBatch(cookieGroups, collapsedCookieIds)
 
 const {
-  directory, restored: quotaOrigin, activateQuota, clearQuota, forceExpandAllModels, quotaVisit,
+  directory, restored: quotaOrigin, activateQuota, clearQuota, forceExpandAllModels, quotaVisit, toggleQuota,
 } = useQuotaReturn(
   accountsStore, systemStore,
   id => cookieGroups.value.some(g => !isGroupCollapsed(g.id) && g.accounts.some(a => a.id === id)),
+  () => !!detailsId.value,
 )
-
-function toggleQuota(id: string) {
-  if (quotaOrigin.value?.id === id) quotaOrigin.value = undefined
-}
 
 // Global expand/collapse per-model quota grid
 function toggleAllModels() {

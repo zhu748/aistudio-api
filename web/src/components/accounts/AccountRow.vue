@@ -123,7 +123,7 @@ async function handleDetectTier() {
     ]"
   >
     <!-- Sub-Account Blade Row -->
-    <div class="flex min-w-0 flex-col justify-between gap-3 2xl:flex-row 2xl:items-center">
+    <div class="account-summary flex min-w-0 flex-col justify-between gap-3 2xl:flex-row 2xl:items-center">
       <!-- Left Zone: Switch + Index + Identity + Badges -->
       <div class="flex min-w-0 items-start gap-2.5">
         <!-- 换实例时只重建复选框，避免按下鼠标或空格后松开选中新账号。 -->

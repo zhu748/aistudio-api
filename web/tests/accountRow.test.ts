@@ -188,3 +188,19 @@ test.each(['/console/', '/ui/#/admin', '/custom'])('quota href and successive cl
     }
   } finally { stop() }
 })
+
+test('the directory reading marker covers the account identity but not its expanded quota', async () => {
+  const { root, account, controls, stop } = mount()
+  try {
+    const card = root.find('div')[0]
+    const summary = card.find('div')[0]
+    expect(String(summary.props.class).split(' ')).toContain('account-summary')
+    expect(summary.find('button').some(b => b.props.id === 'account-detail-' + account.id)).toBe(true)
+    const expand = controls()[2].props.onClick as () => void
+    expand()
+    await nextTick()
+    expect(card.find('div')[0]).toBe(summary)
+    expect(card.label).toContain('模型用量暂不可用')
+    expect(summary.label).not.toContain('模型用量暂不可用')
+  } finally { stop() }
+})

@@ -97,6 +97,7 @@ const panelId = useId()
 
     <div
       :id="panelId"
+      data-account-rows
       :hidden="collapsed"
       class="space-y-2 border-t border-slate-100 bg-slate-50/80 px-2.5 py-2.5 sm:px-5"
     >
