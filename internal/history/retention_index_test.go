@@ -29,7 +29,7 @@ func TestRetentionKeepsNewestFinishedRowsAcrossTies(t *testing.T) {
 	}
 
 	want := []string{"done-z", "done-c"}
-	items, n, err := s.QuerySummaries(t.Context(), 1, 10, QueryFilters{})
+	items, n, err := s.encodedSummaryPage(t.Context(), 1, 10, QueryFilters{})
 	if err != nil || len(items) != len(want) || n != len(want) {
 		t.Fatalf("finished page: len=%d total=%d err=%v", len(items), n, err)
 	}

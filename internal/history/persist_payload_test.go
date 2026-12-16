@@ -57,8 +57,9 @@ func TestActiveRecordWithoutOpenDatabase(t *testing.T) {
 	closed.Close()
 	for _, s := range []*Store{New(dir, false, 7, 100), New(dir, true, 7, 100), closed} {
 		t.Cleanup(s.Close)
-		if got := s.Options()["enabled"]; got != (s == closed) {
-			t.Fatalf("enabled=%v after close=%v", got, s == closed)
+		opts, err := s.OptionsContext(t.Context())
+		if err != nil || opts["enabled"] != (s == closed) {
+			t.Fatalf("enabled=%v after close=%v err=%v", opts["enabled"], s == closed, err)
 		}
 		rec := Record{RequestID: "live", Result: "running"}
 		s.Begin(rec)

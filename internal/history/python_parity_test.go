@@ -43,7 +43,7 @@ func TestPythonJournalSurvivesUpgrade(t *testing.T) {
 	if err != nil || !found || rec.RequestID != "req_interrupted" || rec.Result != "interrupted" || rec.AccountID != "local" {
 		t.Fatalf("invalid in-flight JSON not recovered from SQL columns: %+v, %v, %v", rec, found, err)
 	}
-	summary, total, err := s.QuerySummaries(t.Context(), 1, 50, QueryFilters{Result: "interrupted"})
+	summary, total, err := s.encodedSummaryPage(t.Context(), 1, 50, QueryFilters{Result: "interrupted"})
 	if err != nil || total != 1 || len(summary) != 1 || !strings.Contains(string(summary[0]), `"elapsed_ms":null`) {
 		t.Fatalf("unknown recovery duration should not become zero: %+v, %v", summary, err)
 	}

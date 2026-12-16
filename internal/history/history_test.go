@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+// Keep the per-row JSON assertions and the encoding cost in the existing
+// benchmarks. The server reads QuerySummaryPage and encodes the whole page.
+func (s *Store) encodedSummaryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
+	items, total, err := s.QuerySummaryPage(ctx, page, pageSize, filters)
+	if err != nil {
+		return nil, 0, err
+	}
+	encoded := make([]json.RawMessage, len(items))
+	for i := range items {
+		encoded[i], err = json.Marshal(&items[i])
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return encoded, total, nil
+}
+
 func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
 	defer s.Close()
@@ -32,7 +49,7 @@ func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
 	}
 	retried := true
 	filter := QueryFilters{Protocol: "openai", Retried: &retried}
-	items, total, err := s.QuerySummaries(context.Background(), 1, 1, filter)
+	items, total, err := s.encodedSummaryPage(t.Context(), 1, 1, filter)
 	if err != nil || len(items) != 1 || total != 1 {
 		t.Fatalf("summary page: rows=%d total=%d err=%v", len(items), total, err)
 	}
@@ -40,7 +57,7 @@ func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
 	if json.Unmarshal(items[0], &got) != nil || json.Unmarshal(wantJSON, &want) != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("projected summary = %s; want %s", items[0], wantJSON)
 	}
-	empty, count, err := s.QuerySummaries(context.Background(), 2, 1, filter)
+	empty, count, err := s.encodedSummaryPage(t.Context(), 2, 1, filter)
 	if err != nil || len(empty) != 0 || count != total {
 		t.Fatalf("out-of-range page: rows=%d total=%d err=%v", len(empty), count, err)
 	}
@@ -53,30 +70,21 @@ func TestSQLiteHistoryRoundTrip(t *testing.T) {
 	s.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()) - 100, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "success", StatusCode: 200, Protocol: "gemini", ElapsedMs: new(120.0)})
 	s.Finish(Record{RequestID: "r2", StartedAt: float64(time.Now().Unix()) - 50, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "error", StatusCode: 500, Protocol: "openai", ElapsedMs: new(900.0)})
 
-	items, total := s.Query(1, 10, "", "", "", "", "", "", nil, 0)
-	if total != 2 || len(items) != 2 {
-		t.Fatalf("expected 2 rows, got %d/%d", len(items), total)
-	}
-	if items[0].RequestID != "r2" {
-		t.Fatalf("expected newest first, got %v", items[0].RequestID)
-	}
-
-	// Search filter.
-	items, _ = s.Query(1, 10, "", "", "", "", "r1", "", nil, 0)
-	if len(items) != 1 || items[0].RequestID != "r1" {
-		t.Fatalf("search failed: %+v", items)
-	}
-
-	// Failed filter excludes success.
-	items, total = s.Query(1, 10, "", "", "", "failed", "", "", nil, 0)
-	if total != 1 || items[0].RequestID != "r2" {
-		t.Fatalf("failed filter: %+v total=%d", items, total)
-	}
-
-	// Min elapsed.
-	_, total = s.Query(1, 10, "", "", "", "", "", "", nil, 500)
-	if total != 1 {
-		t.Fatalf("min elapsed filter expected 1, got %d", total)
+	for _, tc := range []struct {
+		filter QueryFilters
+		total  int
+		first  string
+	}{
+		{QueryFilters{}, 2, "r2"}, // newest first
+		{QueryFilters{Search: "r1"}, 1, "r1"},
+		{QueryFilters{Result: "failed"}, 1, "r2"},
+		{QueryFilters{MinElapsed: 500}, 1, "r2"},
+		{QueryFilters{MinElapsed: 120.5}, 1, "r2"},
+	} {
+		items, total, err := s.QueryPage(t.Context(), 1, 10, tc.filter)
+		if err != nil || total != tc.total || len(items) != tc.total || items[0].RequestID != tc.first {
+			t.Fatalf("filter %+v: rows=%+v total=%d err=%v", tc.filter, items, total, err)
+		}
 	}
 
 	// Metrics.
@@ -292,6 +300,15 @@ func TestFullHistoryPageSharesFiltersAndHonorsCancellation(t *testing.T) {
 	cancel()
 	if _, _, err := s.QueryPage(ctx, 1, 1, filter); err != context.Canceled {
 		t.Fatalf("cancelled full history query returned %v", err)
+	}
+	if _, _, err := s.QuerySummaryPage(ctx, 1, 1, filter); err != context.Canceled {
+		t.Fatalf("cancelled summary query returned %v", err)
+	}
+	if _, err := s.OptionsContext(ctx); err != context.Canceled {
+		t.Fatalf("cancelled options query returned %v", err)
+	}
+	if _, err := s.ModelKeyOptionsContext(ctx); err != context.Canceled {
+		t.Fatalf("cancelled dashboard options query returned %v", err)
 	}
 	if _, err := s.DashboardMetricsContext(ctx, 0, 0, 24, "", ""); err != context.Canceled {
 		t.Fatalf("cancelled dashboard query returned %v", err)

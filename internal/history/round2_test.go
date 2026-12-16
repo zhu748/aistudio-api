@@ -48,8 +48,11 @@ func TestHistoryUpdateDeliveryAndOptionsNormalize(t *testing.T) {
 		t.Fatalf("UpdateDelivery did not persist first_byte_ms: %+v", got.FirstByteMs)
 	}
 
-	// Options() should normalize and deduplicate "models/gemini-3.8-flash" and "gemini-3.8-flash".
-	opts := s.Options()
+	// OptionsContext should normalize and deduplicate "models/gemini-3.8-flash" and "gemini-3.8-flash".
+	opts, err := s.OptionsContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	models, _ := opts["models"].([]string)
 	if len(models) != 1 || models[0] != "gemini-3.8-flash" {
 		t.Fatalf("expected deduplicated models [gemini-3.8-flash], got %#v", opts["models"])

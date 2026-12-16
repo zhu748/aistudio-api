@@ -114,9 +114,9 @@ func TestPanicRecoveryFinalizesHistoryAndReturns500(t *testing.T) {
 	if len(active) != 0 {
 		t.Fatalf("expected 0 active history rows after panic recovery, got %d", len(active))
 	}
-	rows, total := srv.History.Query(1, 10, "", "", "", "", "", "", nil, 0)
-	if total != 1 || len(rows) != 1 || rows[0].StatusCode != 500 || rows[0].Result != "error" {
-		t.Fatalf("expected finalized error history row, got total=%d rows=%#v", total, rows)
+	rows, total, err := srv.History.QueryPage(t.Context(), 1, 10, history.QueryFilters{})
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].StatusCode != 500 || rows[0].Result != "error" {
+		t.Fatalf("expected finalized error history row, got total=%d rows=%#v err=%v", total, rows, err)
 	}
 }
 

@@ -39,6 +39,8 @@ func TestOptionsIncludesDistinctTailAndRunningRequests(t *testing.T) {
 	// Duplicate the last model with a prefix, but keep the running key and account.
 	store.Begin(Record{RequestID: "active", StartedAt: now, Model: "models/m129", KeyID: "密钥", AccountID: "账号", Result: "running"})
 	check(models, append(keys, "密钥"), append(accounts, "账号"))
-	store.Clear()
+	if removed, err := store.ClearContext(t.Context()); err != nil || removed != 131 {
+		t.Fatalf("cleared %d finished rows, want 131: %v", removed, err)
+	}
 	check([]string{"m129"}, []string{"密钥"}, []string{"账号"})
 }

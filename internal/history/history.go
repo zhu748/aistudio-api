@@ -873,25 +873,6 @@ func decodeRecord(payload []byte) (Record, bool) {
 	return record, true
 }
 
-// Query filters history with pagination.
-func (s *Store) Query(page, pageSize int, model, accountID, keyID, result, search, protocol string, retried *bool, minElapsed int64) ([]Record, int) {
-	return s.QueryRange(page, pageSize, model, accountID, keyID, result, search, protocol, retried, minElapsed, 0, 0)
-}
-
-// QueryRange filters history with pagination and optional time window.
-func (s *Store) QueryRange(page, pageSize int, model, accountID, keyID, result, search, protocol string, retried *bool, minElapsed int64, since, until float64) ([]Record, int) {
-	filters := QueryFilters{
-		Model: model, AccountID: accountID, KeyID: keyID, Result: result,
-		Search: search, Protocol: protocol, Retried: retried, MinElapsed: float64(minElapsed),
-		Since: since, Until: until,
-	}
-	if pageSize <= 0 {
-		pageSize = 50
-	}
-	rows, total, _ := s.QueryPage(context.Background(), page, pageSize, filters)
-	return rows, total
-}
-
 // QueryPage reads full records and the matching total from the same SQLite snapshot.
 func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters QueryFilters) ([]Record, int, error) {
 	var record Record
@@ -974,22 +955,6 @@ func (s *Store) QuerySummaryPage(ctx context.Context, page, pageSize int, filter
 		})
 		return row, true, nil
 	})
-}
-
-// QuerySummaries is the encoded form for callers that consume individual JSON rows.
-func (s *Store) QuerySummaries(ctx context.Context, page, pageSize int, filters QueryFilters) ([]json.RawMessage, int, error) {
-	items, total, err := s.QuerySummaryPage(ctx, page, pageSize, filters)
-	if err != nil {
-		return nil, 0, err
-	}
-	encoded := make([]json.RawMessage, len(items))
-	for i := range items {
-		encoded[i], err = json.Marshal(&items[i])
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-	return encoded, total, nil
 }
 
 // Decode before Scan returns so the SQLite driver can lend us the bytes.
@@ -1156,12 +1121,6 @@ func (s *Store) GetContext(ctx context.Context, requestID string) (Record, bool,
 	return record, true, nil
 }
 
-// Clear removes all finished history.
-func (s *Store) Clear() int {
-	removed, _ := s.ClearContext(context.Background())
-	return removed
-}
-
 // ClearContext removes finished history and reports the number of rows deleted.
 func (s *Store) ClearContext(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -1188,12 +1147,6 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 	s.mu.Unlock()
 	count, err := result.RowsAffected()
 	return int(count), err
-}
-
-// Options returns filter options.
-func (s *Store) Options() map[string]any {
-	options, _ := s.OptionsContext(context.Background())
-	return options
 }
 
 // Both Go and Python use indexed BINARY TEXT columns: nonempty values

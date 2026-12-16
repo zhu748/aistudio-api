@@ -573,20 +573,20 @@ func TestWave3DPreBodyFailureRecordedWithZeroAttempts(t *testing.T) {
 		t.Fatalf("expected 413 on oversized request, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	items, total, err := srv.History.QuerySummaries(context.Background(), 1, 10, history.QueryFilters{})
-	if err != nil || total != 1 || len(items) != 1 {
-		t.Fatalf("QuerySummaries err=%v total=%d len=%d", err, total, len(items))
+	page := historyV2Request(h, "/api/requests?summary=true", "pw")
+	var result struct {
+		Total int `json:"total"`
+		Items []struct {
+			StatusCode   int    `json:"status_code"`
+			Result       string `json:"result"`
+			AttemptCount *int   `json:"attempt_count"`
+		} `json:"items"`
 	}
-	var summary struct {
-		StatusCode   int    `json:"status_code"`
-		Result       string `json:"result"`
-		AttemptCount int    `json:"attempt_count"`
-		Error        string `json:"error"`
+	if err := json.Unmarshal(page.Body.Bytes(), &result); err != nil || page.Code != 200 || result.Total != 1 || len(result.Items) != 1 {
+		t.Fatalf("history summary: status=%d total=%d len=%d err=%v", page.Code, result.Total, len(result.Items), err)
 	}
-	if err := json.Unmarshal(items[0], &summary); err != nil {
-		t.Fatal(err)
-	}
-	if summary.StatusCode != 413 || summary.Result != "error" || summary.AttemptCount != 0 {
-		t.Fatalf("unexpected pre-body history summary: %+v", summary)
+	summary := result.Items[0]
+	if summary.StatusCode != 413 || summary.Result != "error" || summary.AttemptCount == nil || *summary.AttemptCount != 0 {
+		t.Fatalf("unexpected pre-body history summary: %s", page.Body.Bytes())
 	}
 }

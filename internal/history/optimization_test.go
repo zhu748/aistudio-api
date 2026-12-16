@@ -1,7 +1,6 @@
 package history
 
 import (
-	"context"
 	"encoding/json"
 	"path/filepath"
 	"testing"
@@ -34,9 +33,9 @@ func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
 	store.Begin(rec)
 	store.Finish(rec)
 
-	items, total, err := store.QuerySummaries(context.Background(), 1, 20, QueryFilters{})
+	items, total, err := store.encodedSummaryPage(t.Context(), 1, 20, QueryFilters{})
 	if err != nil || total != 1 || len(items) != 1 {
-		t.Fatalf("QuerySummaries err=%v total=%d items=%d", err, total, len(items))
+		t.Fatalf("encodedSummaryPage err=%v total=%d items=%d", err, total, len(items))
 	}
 	var summary struct {
 		AttemptCount int `json:"attempt_count"`
@@ -45,7 +44,7 @@ func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	if summary.AttemptCount != 0 {
-		t.Fatalf("QuerySummaries attempt_count = %d, want 0", summary.AttemptCount)
+		t.Fatalf("encodedSummaryPage attempt_count = %d, want 0", summary.AttemptCount)
 	}
 
 	metrics, err := store.Metrics(now-60, now+60, "", "")

@@ -76,7 +76,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 	b.Run("filtered_page", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			items, total, err := store.QuerySummaries(b.Context(), 5, 50, QueryFilters{
+			items, total, err := store.encodedSummaryPage(b.Context(), 5, 50, QueryFilters{
 				Protocol: "openai", Search: "fixture", MinElapsed: 100,
 			})
 			if err != nil || total != count || len(items) != 50 {

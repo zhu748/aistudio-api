@@ -42,7 +42,7 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 		t.Cleanup(store.Close)
 		retried := true
 		filter := QueryFilters{AccountID: "__unknown__", Protocol: "openai", Search: "Legacy", Retried: &retried, MinElapsed: 100}
-		items, total, err := store.QuerySummaries(t.Context(), 1, 50, filter)
+		items, total, err := store.encodedSummaryPage(t.Context(), 1, 50, filter)
 		if err != nil || len(items) != 1 || total != 1 || strings.Contains(string(items[0]), "client request") {
 			t.Fatalf("migrated summary: count=%d total=%d err=%v", len(items), total, err)
 		}
@@ -66,7 +66,7 @@ func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
 	record := Record{RequestID: "fixture", StartedAt: now, Result: "success", StatusCode: 200}
 	check := func(result string, want int) {
 		t.Helper()
-		items, total, err := store.QuerySummaries(t.Context(), 1, 50, QueryFilters{Result: result})
+		items, total, err := store.encodedSummaryPage(t.Context(), 1, 50, QueryFilters{Result: result})
 		if err != nil || len(items) != want || total != want {
 			t.Fatalf("summary with result %q: count=%d total=%d err=%v", result, len(items), total, err)
 		}
@@ -107,7 +107,7 @@ func TestHistorySummariesExposeDeliveryState(t *testing.T) {
 		if !has || fromRecord != want {
 			t.Fatalf("Record.Summary delivery state = %v (present %v), want %v", fromRecord, has, want)
 		}
-		items, count, err := s.QuerySummaries(t.Context(), 1, 10, QueryFilters{})
+		items, count, err := s.encodedSummaryPage(t.Context(), 1, 10, QueryFilters{})
 		if err != nil || count != 1 || len(items) != 1 {
 			t.Fatalf("summary: len=%d count=%d err=%v", len(items), count, err)
 		}

@@ -52,7 +52,7 @@ func TestDetailReadsPreserveTextAndBorrowedRows(t *testing.T) {
 			if err != nil || total != 5 || len(details) != 4 {
 				t.Fatalf("details: %d/%d %v", len(details), total, err)
 			}
-			summaries, total, err := s.QuerySummaries(t.Context(), 1, 50, QueryFilters{Result: "success"})
+			summaries, total, err := s.encodedSummaryPage(t.Context(), 1, 50, QueryFilters{Result: "success"})
 			if err != nil || total != 4 || len(summaries) != 4 {
 				t.Fatalf("summaries: %d/%d %v", len(summaries), total, err)
 			}
@@ -102,7 +102,7 @@ func BenchmarkHistoryDetailPage(b *testing.B) {
 			b.Run("summaries", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					items, total, err := s.QuerySummaries(b.Context(), 1, count, QueryFilters{})
+					items, total, err := s.encodedSummaryPage(b.Context(), 1, count, QueryFilters{})
 					if err != nil || total != count || len(items) != count {
 						b.Fatal(err)
 					}
