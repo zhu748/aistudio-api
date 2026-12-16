@@ -3,6 +3,7 @@ package application
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -521,61 +522,6 @@ const (
 	maxSchemaExpansionNodes = 10000
 )
 
-var declarationLossyKeys = map[string]bool{
-	"additionalProperties":  true,
-	"additional_properties": true,
-	"prefixItems":           true,
-	"prefix_items":          true,
-	"propertyNames":         true,
-	"property_names":        true,
-	"exclusiveMinimum":      true,
-	"exclusive_minimum":     true,
-	"exclusiveMaximum":      true,
-	"exclusive_maximum":     true,
-	"uniqueItems":           true,
-	"unique_items":          true,
-	"multipleOf":            true,
-	"multiple_of":           true,
-	"patternProperties":     true,
-	"pattern_properties":    true,
-	"dependentSchemas":      true,
-	"dependent_schemas":     true,
-	"dependentRequired":     true,
-	"dependent_required":    true,
-	"contains":              true,
-	"minContains":           true,
-	"min_contains":          true,
-	"maxContains":           true,
-	"max_contains":          true,
-	"$ref":                  true,
-}
-
-var responseLossyKeys = map[string]bool{
-	"prefixItems":        true,
-	"prefix_items":       true,
-	"propertyNames":      true,
-	"property_names":     true,
-	"exclusiveMinimum":   true,
-	"exclusive_minimum":  true,
-	"exclusiveMaximum":   true,
-	"exclusive_maximum":  true,
-	"uniqueItems":        true,
-	"unique_items":       true,
-	"multipleOf":         true,
-	"multiple_of":        true,
-	"patternProperties":  true,
-	"pattern_properties": true,
-	"dependentSchemas":   true,
-	"dependent_schemas":  true,
-	"dependentRequired":  true,
-	"dependent_required": true,
-	"contains":           true,
-	"minContains":        true,
-	"min_contains":       true,
-	"maxContains":        true,
-	"max_contains":       true,
-}
-
 var shapeKeyAliases = map[string]string{
 	"minLength":        "min_length",
 	"maxLength":        "max_length",
@@ -668,78 +614,54 @@ func defineRequiredProperties(schema map[string]any) {
 	}
 }
 
-func schemaHasLossyKeys(node any, response bool) bool {
-	switch x := node.(type) {
-	case map[string]any:
-		for key, val := range x {
-			if response {
-				if responseLossyKeys[key] {
-					return true
-				}
-				if key == "additionalProperties" || key == "additional_properties" {
-					if b, ok := val.(bool); !ok || b {
-						return true
-					}
-				}
-			} else if declarationLossyKeys[key] {
-				if key == "additionalProperties" || key == "additional_properties" {
-					if b, ok := val.(bool); !ok || b {
-						return true
-					}
-				} else {
-					return true
-				}
+// Both encoders drop the same constraints and empty enum strings. A
+// resolved $ref alone only warrants a note for a function declaration.
+func schemaNeedsNote(schema map[string]any, response bool) bool {
+	for key, val := range schema {
+		switch key {
+		case "prefixItems", "prefix_items", "propertyNames", "property_names",
+			"exclusiveMinimum", "exclusive_minimum", "exclusiveMaximum", "exclusive_maximum",
+			"uniqueItems", "unique_items", "multipleOf", "multiple_of",
+			"patternProperties", "pattern_properties", "dependentSchemas", "dependent_schemas",
+			"dependentRequired", "dependent_required", "contains",
+			"minContains", "min_contains", "maxContains", "max_contains":
+			return true
+		case "$ref":
+			if !response {
+				return true
 			}
-			if schemaHasLossyKeys(val, response) {
+		case "additionalProperties", "additional_properties":
+			if b, ok := val.(bool); !ok || b {
 				return true
 			}
 		}
-		return false
-	case []any:
-		for _, item := range x {
-			if schemaHasLossyKeys(item, response) {
-				return true
-			}
+		if schemaValueNeedsNote(key, val, response) {
+			return true
 		}
-		return false
-	default:
-		return false
 	}
+	return false
 }
 
-func schemaHasEmptyEnum(node any) bool {
-	switch x := node.(type) {
+// Only direct enum entries count as empty strings. Nested arrays and
+// objects may still contain independent constraints or enums.
+func schemaValueNeedsNote(key string, val any, response bool) bool {
+	switch x := val.(type) {
 	case map[string]any:
-		switch enum := x["enum"].(type) {
-		case []any:
-			for _, v := range enum {
-				if s, ok := v.(string); ok && s == "" {
-					return true
-				}
-			}
-		case []string:
-			for _, s := range enum {
-				if s == "" {
-					return true
-				}
-			}
-		}
-		for _, val := range x {
-			if schemaHasEmptyEnum(val) {
-				return true
-			}
-		}
-		return false
+		return schemaNeedsNote(x, response)
+	case []string:
+		return key == "enum" && slices.Contains(x, "")
 	case []any:
 		for _, item := range x {
-			if schemaHasEmptyEnum(item) {
+			if s, ok := item.(string); ok {
+				if s == "" && key == "enum" {
+					return true
+				}
+			} else if schemaValueNeedsNote("", item, response) {
 				return true
 			}
 		}
-		return false
-	default:
-		return false
 	}
+	return false
 }
 
 type schemaExpandStatus struct {
@@ -948,7 +870,6 @@ func compactSchemaJSON(schema map[string]any) string {
 
 func encodeSchemaWithFallback(schema map[string]any) ([]any, bool) {
 	status := checkSchemaExpandable(schema)
-	failed := status.cyclicOrUnresolved || status.exceededBudget
 	if status.exceededBudget {
 		shape := toolSchemaShape(schema)
 		if shapeStatus := checkSchemaExpandable(shape); !shapeStatus.exceededBudget && !shapeStatus.cyclicOrUnresolved {
@@ -956,7 +877,7 @@ func encodeSchemaWithFallback(schema map[string]any) ([]any, bool) {
 		}
 		return []any{6}, true
 	}
-	return EncodeSchemaToWire(schema), failed
+	return EncodeSchemaToWire(schema), status.cyclicOrUnresolved
 }
 
 // EncodeFunctionDeclaration encodes one function declaration.
@@ -987,7 +908,7 @@ func EncodeFunctionDeclaration(decl map[string]any) ([]any, error) {
 		normalized := deepCopySchemaMap(paramsMap)
 		defineRequiredProperties(normalized)
 		paramsWire, encFailed := encodeSchemaWithFallback(normalized)
-		needsNote := encFailed || strict || schemaHasLossyKeys(normalized, false) || schemaHasEmptyEnum(normalized)
+		needsNote := encFailed || strict || schemaNeedsNote(normalized, false)
 		if needsNote && !strings.Contains(description, toolArgumentsSchemaNote) {
 			note := toolArgumentsSchemaNote + compactSchemaJSON(normalized)
 			if description != "" {
@@ -1019,7 +940,7 @@ func EncodeResponseSchema(schema map[string]any, note string) []any {
 			effectiveNote = ""
 		}
 	}
-	needsNote := encFailed || schemaHasLossyKeys(schema, true) || schemaHasEmptyEnum(schema)
+	needsNote := encFailed || schemaNeedsNote(schema, true)
 	if needsNote || effectiveNote != "" {
 		var existing string
 		if len(encoded) > wire.SchemaDescription {
