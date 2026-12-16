@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue'
-import type { ModelOverrideMap, ModelOverrideItem, ThinkingConfig } from './types.ts'
+import type { ModelOverrideMap, ModelOverrideItem, GenerationConfigDefaults } from './types.ts'
+import { thinkingLocked, withThinkingLevel, withThinkingLock, type ThinkingSelection } from './thinkingRule.ts'
 import {
   TOOL_SUGGESTIONS,
   IMAGE_MODE_OPTIONS,
@@ -94,41 +95,16 @@ function updateModelField<K extends keyof ModelOverrideItem>(
   emit('update:models', { ...props.models, [modelKey]: item })
 }
 
-function updateModelGenField(modelKey: string, key: string, val: unknown) {
+function updateModelGenField<K extends keyof GenerationConfigDefaults>(
+  modelKey: string, key: K, val: GenerationConfigDefaults[K],
+) {
   const currentGen = { ...props.models[modelKey]?.generation_config_defaults }
   if (val === null || val === undefined) {
-    delete (currentGen as Record<string, unknown>)[key]
+    delete currentGen[key]
   } else {
-    ;(currentGen as Record<string, unknown>)[key] = val
+    currentGen[key] = val
   }
   updateModelField(modelKey, 'generation_config_defaults', Object.keys(currentGen).length ? currentGen : undefined)
-}
-
-function updateModelThinkingConfig(modelKey: string, level: string | null) {
-  const currentGen = { ...props.models[modelKey]?.generation_config_defaults }
-  if (level === null) {
-    delete currentGen.thinking_config
-  } else {
-    const prevThinking = currentGen.thinking_config || { mode: 1 }
-    currentGen.thinking_config = { ...prevThinking, level: level as ThinkingConfig['level'] }
-  }
-  updateModelField(modelKey, 'generation_config_defaults', Object.keys(currentGen).length ? currentGen : undefined)
-}
-
-// 思考强度所在的 wire 下标（generationConfig[16]）。锁定后客户端传入的
-// thinkingLevel / reasoningEffort 会被忽略，始终按该模型的档案档位下发。
-const THINKING_CONFIG_SLOT = 16
-
-function isSlotLocked(indexes: number[] | undefined, slot: number): boolean {
-  return (indexes || []).includes(slot)
-}
-
-function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
-  const current = props.models?.[modelKey]?.lock_generation_config_indexes || []
-  const next = on
-    ? [...current.filter((idx) => idx !== slot), slot].sort((a, b) => a - b)
-    : current.filter((idx) => idx !== slot)
-  updateModelField(modelKey, 'lock_generation_config_indexes', next)
 }
 </script>
 
@@ -253,7 +229,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="图片输出模式"
                 :options="IMAGE_MODE_OPTIONS"
                 schema-key="generation.image_output_mode"
-                @update:model-value="updateModelGenField(modelKey, 'image_output_mode', $event)"
+                @update:model-value="updateModelGenField(modelKey, 'image_output_mode', $event as string | null)"
               />
 
               <ConfigSelect
@@ -261,7 +237,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="思考强度等级"
                 :options="THINKING_LEVEL_OPTIONS"
                 schema-key="generation.thinking_level"
-                @update:model-value="updateModelThinkingConfig(modelKey, $event as string | null)"
+                @update:model-value="updateModelGenField(modelKey, 'thinking_config', withThinkingLevel(models[modelKey], $event as ThinkingSelection))"
               />
 
               <ConfigSelect
@@ -269,18 +245,18 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
                 label="多模态输入分辨率"
                 :options="MEDIA_RESOLUTION_OPTIONS"
                 schema-key="generation.media_resolution"
-                @update:model-value="updateModelGenField(modelKey, 'media_resolution', $event)"
+                @update:model-value="updateModelGenField(modelKey, 'media_resolution', $event as GenerationConfigDefaults['media_resolution'])"
               />
             </div>
 
             <div class="pt-1">
               <ConfigSwitch
-                :model-value="isSlotLocked(override.lock_generation_config_indexes, THINKING_CONFIG_SLOT)"
+                :model-value="thinkingLocked(override)"
                 :disabled="!override.generation_config_defaults?.thinking_config?.level"
                 label="锁定思考强度"
                 description="忽略客户端传入的档位，始终按上方「思考强度等级」下发（需先选择等级）"
                 schema-key="generation.lock_thinking_level"
-                @update:model-value="toggleLockedSlot(modelKey, THINKING_CONFIG_SLOT, $event)"
+                @update:model-value="updateModelField(modelKey, 'lock_generation_config_indexes', withThinkingLock(models[modelKey], $event))"
               />
             </div>
 

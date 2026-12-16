@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { ModelProfileItem, ThinkingConfig, GenerationConfigDefaults } from './types.ts'
+import type { ModelProfileItem, GenerationConfigDefaults } from './types.ts'
+import { thinkingLocked, withThinkingLevel, withThinkingLock, type ThinkingSelection } from './thinkingRule.ts'
 import {
   TOOL_SUGGESTIONS,
   IMAGE_MODE_OPTIONS,
@@ -66,37 +67,8 @@ function updateField<K extends keyof ModelProfileItem>(key: K, val: ModelProfile
 }
 
 function updateGenerationConfig<K extends keyof GenerationConfigDefaults>(key: K, val: GenerationConfigDefaults[K]) {
-  const currentGen = props.profile.generation_config_defaults || {}
-  const nextGen = { ...currentGen, [key]: val }
+  const nextGen = { ...props.profile.generation_config_defaults, [key]: val }
   updateField('generation_config_defaults', nextGen)
-}
-
-type ThinkingSelection = NonNullable<ThinkingConfig['level']> | null
-
-function updateThinkingConfig(level: ThinkingSelection) {
-  const currentGen = props.profile.generation_config_defaults || {}
-  const currentThinking = currentGen.thinking_config || { mode: 1 }
-  if (level === null) {
-    updateGenerationConfig('thinking_config', null)
-  } else {
-    updateGenerationConfig('thinking_config', { ...currentThinking, level })
-  }
-}
-
-// 思考强度所在的 wire 下标（generationConfig[16]）。锁定后客户端传入的
-// thinkingLevel / reasoningEffort 会被忽略，始终按档案档位下发。
-const THINKING_CONFIG_SLOT = 16
-
-function isSlotLocked(indexes: number[] | undefined, slot: number): boolean {
-  return (indexes || []).includes(slot)
-}
-
-function toggleLockedSlot(slot: number, on: boolean) {
-  const current = props.profile.lock_generation_config_indexes || []
-  const next = on
-    ? [...current.filter((idx) => idx !== slot), slot].sort((a, b) => a - b)
-    : current.filter((idx) => idx !== slot)
-  updateField('lock_generation_config_indexes', next)
 }
 </script>
 
@@ -269,7 +241,7 @@ function toggleLockedSlot(slot: number, on: boolean) {
             label="思考强度等级"
             :options="THINKING_LEVEL_OPTIONS"
             schema-key="generation.thinking_level"
-            @update:model-value="updateThinkingConfig($event as ThinkingSelection)"
+            @update:model-value="updateGenerationConfig('thinking_config', withThinkingLevel(profile, $event as ThinkingSelection))"
           />
 
           <ConfigSelect
@@ -283,12 +255,12 @@ function toggleLockedSlot(slot: number, on: boolean) {
 
         <div class="pt-1">
           <ConfigSwitch
-            :model-value="isSlotLocked(profile.lock_generation_config_indexes, THINKING_CONFIG_SLOT)"
+            :model-value="thinkingLocked(profile)"
             :disabled="!profile.generation_config_defaults?.thinking_config?.level"
             label="锁定思考强度"
             description="忽略客户端传入的档位，始终按上方「思考强度等级」下发（需先选择等级）"
             schema-key="generation.lock_thinking_level"
-            @update:model-value="toggleLockedSlot(THINKING_CONFIG_SLOT, $event)"
+            @update:model-value="updateField('lock_generation_config_indexes', withThinkingLock(profile, $event))"
           />
         </div>
 

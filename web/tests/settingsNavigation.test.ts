@@ -6,6 +6,7 @@ import { matchedRouteKey, routeLocationKey } from 'vue-router'
 import { createSettingsReturn, provideSettingsReturn } from '../src/composables/settingsReturn.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { systemApi } from '../src/api/system.ts'
+import { parseConfig } from '../src/components/config/configYamlDraft.ts'
 import { operationsApi } from '../src/api/operations.ts'
 import { ApiError, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -17,7 +18,7 @@ const siblings = new Map<string, Component>()
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
-    (importer.endsWith('/ModelOverrideCard.vue') && !path.endsWith('/AddModelOverride.vue')) ||
+    (/\/(ProfileCard|ModelOverrideCard)\.vue$/.test(importer) && !path.endsWith('/AddModelOverride.vue')) ||
     /\/(ApiKeyManagerCard|VisualConfigEditor|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard|ConfigInput|ConfigSelect|ConfigTagList)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
@@ -28,7 +29,7 @@ plugin({ name: 'settings-nav-fixture', setup(build) {
       return card ? h(card) : h('section', { 'data-card': name }, name === 'Button.vue' ? this.$slots.default?.() : this.$slots.actions?.())
     } } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ModelOverrideCard|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard|ConfigInput|ConfigSelect|ConfigTagList)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ProfileCard|ModelOverrideCard|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard|ConfigInput|ConfigSelect|ConfigTagList)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -1597,6 +1598,30 @@ test('a revealed rule stays visible while editing fields, generation defaults an
   for (const field of ['is_image_model: true', 'image_output_mode: "image_only"', 'level: "HIGH"', 'hidden: {}']) {
     expect(yaml).toContain(field)
   }
+})
+
+test.each(['profile', 'override'])('%s preserves other locks and clears thinking at its own scope', async scope => {
+  const profile = scope === 'profile'
+  const rule = '{ lock_generation_config_indexes: [20, 16, 7, 16], generation_config_defaults: { thinking_config: { level: 2, mode: 0, extra: 1 } } }'
+  if (profile) siblings.set('ProfileCard.vue', (await import('../src/components/config/ProfileCard.vue')).default)
+  const source = profile ? `profiles: [${rule}]` : `models: { demo: ${rule} }`
+  const { root, openYaml, write } = await overrideEditor(`model_defaults: { ${source} }\n`)
+  if (!profile) overrideToggle(root, 'demo')!.parent!.parent!.fire('onClick')
+  await nextTick()
+  const level = root.find(n => n.props.label === '思考强度等级')!
+  const lock = root.find(n => n.props.label === '锁定思考强度')!
+  expect(level.props['model-value']).toBe('MEDIUM')
+  expect(lock.props['model-value']).toBeTrue()
+  lock.fire('onUpdate:modelValue', false)
+  await nextTick()
+  level.fire('onUpdate:modelValue', null)
+  await nextTick()
+  expect(lock.props.disabled).toBeTrue()
+  const defaults = parseConfig((await openYaml()).value).model_defaults!
+  const row = profile ? defaults.profiles![0] : defaults.models!.demo
+  expect(row.lock_generation_config_indexes).toEqual([20, 7])
+  expect(row.generation_config_defaults).toEqual(profile ? { thinking_config: null } : undefined)
+  expect(write).not.toHaveBeenCalled()
 })
 
 test('a rejected alias edit restores the select to the actual YAML level', async () => {
