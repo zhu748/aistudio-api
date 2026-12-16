@@ -49,7 +49,7 @@ export const systemApi = {
   },
 
   getConfig(signal?: AbortSignal): Promise<SystemConfig> {
-    return request<SystemConfig>('/config', { signal })
+    return request<SystemConfig>('/config', { signal, expectedStatus: 200 })
   },
 
   updateConfigYaml(yamlContent: string, baseRevision: string): Promise<{ ok: boolean; message: string; yaml_revision: string }> {

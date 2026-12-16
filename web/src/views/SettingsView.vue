@@ -38,6 +38,7 @@ const toast = useToastStore()
 
 const config = ref<SystemConfig | null>(null)
 const loading = ref(true)
+const staleConfig = ref(false)
 
 const activeTab = useSettingsReturn(() => loading.value ? undefined : !!config.value)
 // 懒挂载 + 保活：切回已访问过的 Tab 不再销毁重建组件（原先每个 Tab 用
@@ -118,6 +119,20 @@ const session = getTokenGeneration()
 const yaml = shallowRef<ConfigYamlSource>()
 let requested = 0, receivedYaml = 0
 
+// Older servers may omit log settings. A malformed value must not look
+// like a default or acknowledge an edit in either of the mounted forms.
+function validRuntimeConfig(cfg: SystemConfig) {
+  const keep = cfg.upstream_snapshot_keep
+  // Keep the existing zero-port default for embedded servers.
+  return Number.isInteger(cfg.port) && cfg.port >= 0 && cfg.port <= 65535 &&
+    typeof cfg.auth_enabled === 'boolean' && typeof cfg.proxy_configured === 'boolean' &&
+    [cfg.web_password_set, cfg.dump_requests, cfg.dump_to_file, cfg.debug_env_active]
+      .every(flag => flag === undefined || typeof flag === 'boolean') &&
+    (cfg.log_level === undefined || (typeof cfg.log_level === 'string' && cfg.log_level.trim() !== '')) &&
+    (cfg.dump_dir === undefined || typeof cfg.dump_dir === 'string') &&
+    (keep === undefined || (Number.isInteger(keep) && keep >= 0 && keep <= 1000))
+}
+
 async function readConfig(signal: AbortSignal, editorOnly = false) {
   const order = ++requested
   const latest = await systemApi.getConfig(signal)
@@ -127,7 +142,11 @@ async function readConfig(signal: AbortSignal, editorOnly = false) {
     (revision != null && revision !== '' && (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) {
     throw new Error('配置原文或版本不完整，请重新读取')
   }
-  if (!editorOnly) config.value = latest
+  if (!validRuntimeConfig(latest)) throw new Error('系统配置响应不完整，请重新读取')
+  if (!editorOnly) {
+    config.value = latest
+    staleConfig.value = false
+  }
   if (order > receivedYaml) {
     receivedYaml = order
     yaml.value = latest
@@ -150,6 +169,7 @@ async function loadConfig(sameVisit: () => boolean) {
     return current() ? true : refreshSuperseded
   } catch (err: unknown) {
     if (!current()) return refreshSuperseded
+    staleConfig.value = !!config.value
     if (sameVisit()) toast.error(errorMessage(err, '获取系统配置失败'))
     return false
   } finally {
@@ -175,6 +195,13 @@ watch([
 <template>
   <div class="min-w-0 space-y-5">
     <SettingsOverview :config="config" />
+    <p
+      v-if="staleConfig"
+      role="alert"
+      class="text-sm text-amber-800"
+    >
+      系统配置读取失败，概览仍显示上次读取的结果。请用顶部刷新按钮重试。
+    </p>
 
     <div class="settings-workspace">
       <div class="settings-nav surface-card self-start rounded-2xl p-2.5">

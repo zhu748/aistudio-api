@@ -1998,11 +1998,12 @@ test.each(['draft', 'server', 'identical'])('discard YAML confirmation checks th
   expect(write).toHaveBeenCalledTimes(1)
 })
 
-test.each(['text', 'revision', 'missing'])('an invalid recovery %s cannot replace the draft, confirm, or trigger a PUT', async kind => {
+test.each(['text', 'revision', 'missing', 'runtime'])('an invalid recovery %s cannot replace the draft, confirm, or trigger a PUT', async kind => {
   const { conflict, read, recover, field, dialog, primary, write } = await conflictEditor()
   await conflict()
   const invalid = yamlSnapshot('b')
   if (kind === 'text') invalid.yaml_content = undefined as never
+  else if (kind === 'runtime') invalid.proxy_configured = 'no' as never
   else invalid.yaml_revision = kind === 'revision' ? 'bad' : ''
   read.mockResolvedValueOnce(invalid).mockResolvedValueOnce(yamlSnapshot('c'))
   const task = recover()
@@ -2090,6 +2091,75 @@ const logged = { ok: true, log_level: 'WARNING', dump_requests: false, debug_env
   dump_to_file: false, dump_dir: 'dumps', upstream_snapshot_keep: 10 }
 const updated = { ...logged, port: 8080, auth_enabled: true, proxy_configured: false, yaml_revision: null, yaml_content: '' }
 const cleared = { ok: true, scope: 'all', removed: { success: 8, error: 2 } }
+
+test('a partial config status is not a full read, even with a plausible document', async () => {
+  const send = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(updated, { status: 206 }))
+    .mockResolvedValueOnce(Response.json(updated))
+  try {
+    await expect(systemApi.getConfig()).rejects.toMatchObject({ status: 206 })
+    expect(await systemApi.getConfig()).toEqual(updated)
+  } finally { send.mockRestore() }
+})
+
+test('an incomplete initial config cannot create a default form; a compatible retry works', async () => {
+  const ui = await mountLogging()
+  ui.read.mockResolvedValueOnce({ yaml_content: 'logging: {}', yaml_revision: 'a'.repeat(64) } as never)
+  await ui.remount()
+  expect(ui.section().content).toContain('暂时无法读取配置')
+  expect(ui.section().content).not.toContain('免密访问模式')
+  expect(!!ui.directory()).toBeFalse()
+  ui.read.mockResolvedValueOnce({ port: 65535, proxy_configured: false, auth_enabled: true, yaml_content: '', yaml_revision: null })
+  expect(await refreshCurrentPage()).toBeTrue()
+  expect(ui.select().props['model-value']).toBe('INFO')
+  expect(ui.directory().props['model-value']).toBe('')
+  expect(ui.inventory).toHaveBeenCalledTimes(3)
+})
+
+test('invalid runtime fields cannot consume a matching draft or replace the last configuration', async () => {
+  const ui = await mountLogging()
+  ui.read.mockResolvedValue(updated)
+  await refreshCurrentPage()
+  ui.directory().fire('onUpdate:modelValue', 'my-edit')
+  await nextTick()
+  const alert = () => ui.root.find(n => n.props.role === 'alert' && n.content.includes('上次读取'))
+  for (const patch of [
+    { port: undefined }, { port: -1 }, { port: 65536 }, { port: 8.5 }, { port: '8080' },
+    { auth_enabled: undefined }, { proxy_configured: null }, { web_password_set: 0 }, { log_level: '  ' },
+    { dump_requests: 1 }, { dump_to_file: 'false' }, { debug_env_active: [] }, { dump_dir: {} },
+    { upstream_snapshot_keep: -1 }, { upstream_snapshot_keep: 1001 }, { upstream_snapshot_keep: 2.5 },
+  ]) {
+    ui.read.mockResolvedValueOnce({ ...updated, log_level: 'ERROR', dump_dir: 'my-edit', ...patch } as never)
+    expect(await refreshCurrentPage()).toBeFalse()
+    expect(!!alert()).toBeTrue()
+    expect(ui.select().props['model-value']).toBe('WARNING')
+    expect(ui.directory().props['model-value']).toBe('my-edit')
+  }
+  ui.read.mockResolvedValueOnce({ ...updated, port: 0, dump_dir: '', upstream_snapshot_keep: 0 })
+  expect(await refreshCurrentPage()).toBeTrue()
+  expect(!!alert()).toBeFalse()
+  expect(ui.directory().props['model-value']).toBe('my-edit')
+  await ui.submit()
+  expect(ui.save.mock.calls).toEqual([[{ dump_dir: 'my-edit' }]])
+})
+
+test('a late incomplete page read cannot change a hidden YAML editor or acknowledge its text', async () => {
+  const { openYaml, read, show, primary, write, panel } = await mountEditor()
+  const field = await openYaml()
+  field.type('# unsaved\n')
+  const pending = Promise.withResolvers<typeof updated>()
+  read.mockReturnValueOnce(pending.promise)
+  const job = refreshCurrentPage()
+  await show('general')
+  pending.resolve({ ...yamlSnapshot('c'), yaml_content: field.value, auth_enabled: null } as never)
+  expect(await job).toBeFalse()
+  await show('models')
+  expect(panel('models').find(n => n.tag === 'textarea')).toBe(field)
+  expect(field.value).toBe('# unsaved\n')
+  expect(useToastStore().toasts).toHaveLength(0)
+  expect(await refreshCurrentPage()).toBeTrue()
+  await primary('models').fire('onClick')
+  expect(write.mock.calls).toEqual([['# unsaved\n', 'a'.repeat(64)]])
+})
 
 async function mountLogging() {
   siblings.set('LogConfigCard.vue', (await import('../src/components/settings/LogConfigCard.vue')).default)
