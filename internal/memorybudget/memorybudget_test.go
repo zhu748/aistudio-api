@@ -41,6 +41,12 @@ func TestDetectCgroupV2WalksAncestors(t *testing.T) {
 	if !got.HasCur || got.CurrentMB != 128 {
 		t.Fatalf("expected current 128 MiB, got %+v", got)
 	}
+	if err := os.WriteFile(filepath.Join(root, "memory.max"), []byte("1048575"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectCgroupFrom(procCgroup, root); !got.HasLimit || got.LimitMB != 1 {
+		t.Fatalf("sub-MiB root must win over the parent: %+v", got)
+	}
 }
 
 func TestDetectCgroupV1HierarchicalAndSubMiBFloor(t *testing.T) {
@@ -69,6 +75,13 @@ func TestDetectCgroupV1HierarchicalAndSubMiBFloor(t *testing.T) {
 	}
 	if !got.HasCur || got.CurrentMB != 2 {
 		t.Fatalf("expected current 2 MiB, got %+v", got)
+	}
+	// A known v2 usage of zero still prevents falling through to v1.
+	if err := os.WriteFile(filepath.Join(root, "memory.current"), []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectCgroupFrom(procCgroup, root); got != (CgroupMemory{HasCur: true}) {
+		t.Fatalf("mixed v2 usage and v1 limit: %+v", got)
 	}
 }
 

@@ -451,3 +451,17 @@ func TestConcurrentAccountGroupChangeHasOneWinner(t *testing.T) {
 		t.Fatalf("concurrent moves from one source: %v", counts)
 	}
 }
+
+func TestMemoryReportSeparatesOverrideFromReservations(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	t.Setenv("AISTUDIO_MEMORY_BUDGET_MB", " +384 ")
+	limit := s.Settings.InflightMemoryBytes
+	if !s.Memory.Reserve(200) || s.Memory.Reserve(limit) {
+		t.Fatal("expected the second reservation to exceed the original limit")
+	}
+	code, got := settingsCall(t, s.Handler(), "GET", "/memory", "", "sk-test-key")
+	if code != 200 || got["budget_mb"] != 384.0 || got["inflight_memory_bytes"] != float64(limit) ||
+		got["inflight_memory_used_bytes"] != 200.0 || got["inflight_memory_rejections"] != 1.0 {
+		t.Fatalf("memory report: %d %v", code, got)
+	}
+}

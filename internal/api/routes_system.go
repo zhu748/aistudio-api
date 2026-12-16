@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"math"
 	"net/http"
 	"os"
@@ -126,7 +127,7 @@ func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	var rssMB, peakMB any
 	if data, err := os.ReadFile("/proc/self/status"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
+		for line := range strings.SplitSeq(string(data), "\n") {
 			if strings.HasPrefix(line, "VmRSS:") {
 				if fields := strings.Fields(line); len(fields) >= 2 {
 					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
@@ -151,25 +152,20 @@ func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
 	if cg.HasLimit {
 		cgroupLimit = cg.LimitMB
 	}
-	budgetMB := memorybudget.DetectMB()
+	// Report the same cgroup sample as cgroup_limit_mb, even if limits change.
+	budgetMB := cmp.Or(memorybudget.OverrideMB(), cg.LimitMB)
 	if budgetMB == 0 && s.Settings != nil {
 		budgetMB = s.Settings.InflightMemoryBytes / (1024 * 1024)
-	}
-	var inflightLimit, inflightUsed int
-	var inflightRejects int64
-	if s.Memory != nil {
-		inflightLimit = s.Memory.Limit()
-		inflightUsed = s.Memory.Used()
-		inflightRejects = int64(s.Memory.Rejections())
 	}
 	s.writeJSON(w, 200, map[string]any{
 		"pid": os.Getpid(), "rss_mb": rssMB, "rss_peak_mb": peakMB, "children": []any{},
 		"cgroup_current_mb": cgroupCurrent, "cgroup_limit_mb": cgroupLimit,
 		"budget_mb":                  budgetMB,
 		"malloc_arena_max":           os.Getenv("MALLOC_ARENA_MAX"),
-		"inflight_memory_bytes":      inflightLimit,
-		"inflight_memory_used_bytes": inflightUsed, "inflight_memory_rejections": inflightRejects,
-		"goroutines": runtime.NumGoroutine(),
+		"inflight_memory_bytes":      s.Memory.Limit(),
+		"inflight_memory_used_bytes": s.Memory.Used(),
+		"inflight_memory_rejections": s.Memory.Rejections(),
+		"goroutines":                 runtime.NumGoroutine(),
 	})
 }
 

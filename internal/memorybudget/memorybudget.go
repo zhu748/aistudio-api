@@ -16,21 +16,25 @@ const maxReasonableBytes int64 = 1 << 45 // 32 TiB sentinel ceiling for "unlimit
 type CgroupMemory struct {
 	CurrentMB int
 	HasCur    bool
-	LimitMB   int
+	LimitMB   int // zero when no finite limit was found
 	HasLimit  bool
 }
 
 // DetectMB returns the container memory budget in MB, or 0 when unlimited or
 // undetectable. An explicit AISTUDIO_MEMORY_BUDGET_MB wins over cgroup reads.
 func DetectMB() int {
+	if mb := OverrideMB(); mb > 0 {
+		return mb
+	}
+	return DetectCgroup().LimitMB
+}
+
+// OverrideMB returns the explicit positive budget or zero, without probing cgroups.
+func OverrideMB() int {
 	if override := strings.TrimSpace(os.Getenv("AISTUDIO_MEMORY_BUDGET_MB")); override != "" {
 		if value, err := strconv.Atoi(override); err == nil && value > 0 {
 			return value
 		}
-	}
-	info := DetectCgroup()
-	if info.HasLimit {
-		return info.LimitMB
 	}
 	return 0
 }
@@ -42,54 +46,37 @@ func DetectCgroup() CgroupMemory {
 }
 
 func detectCgroupFrom(procCgroupPath, cgroupRoot string) CgroupMemory {
-	var out CgroupMemory
 	v2Rel, v1Rel := parseProcCgroup(procCgroupPath)
+	v2 := readHierarchy(cgroupRoot, v2Rel, false)
+	if v2.HasCur || v2.HasLimit {
+		return v2
+	}
+	return readHierarchy(filepath.Join(cgroupRoot, "memory"), v1Rel, true)
+}
 
-	// cgroup v2: walk from process cgroup up to root taking minimum finite limit.
-	v2Dirs := ancestorDirs(cgroupRoot, v2Rel)
-	for i, dir := range v2Dirs {
-		if i == 0 {
-			if cur, ok := readPositiveBytes(filepath.Join(dir, "memory.current")); ok {
-				out.CurrentMB = bytesToMB(cur)
-				out.HasCur = true
-			}
-		}
-		if lim, ok := readCgroupLimitBytes(filepath.Join(dir, "memory.max")); ok {
-			mb := bytesToMBFloor1(lim)
-			if !out.HasLimit || mb < out.LimitMB {
-				out.LimitMB = mb
-				out.HasLimit = true
-			}
+func readHierarchy(root, rel string, v1 bool) CgroupMemory {
+	usageFile, limitFile := "memory.current", "memory.max"
+	if v1 {
+		usageFile, limitFile = "memory.usage_in_bytes", "memory.limit_in_bytes"
+	}
+	dirs := ancestorDirs(root, rel) // always includes at least the root
+	cur, ok := readNonnegativeBytes(filepath.Join(dirs[0], usageFile))
+	out := CgroupMemory{CurrentMB: bytesToMB(cur), HasCur: ok}
+
+	// Usage is local. For the limit, take the smallest finite byte count
+	// before converting to MiB, so even a sub-MiB limit stays nonzero.
+	limit := maxReasonableBytes
+	if v1 {
+		limit = readHierarchicalLimit(filepath.Join(dirs[0], "memory.stat"))
+	}
+	for _, dir := range dirs {
+		if n, ok := readNonnegativeBytes(filepath.Join(dir, limitFile)); ok && n > 0 {
+			limit = min(limit, n)
 		}
 	}
-	if out.HasLimit || out.HasCur {
-		return out
-	}
-
-	// cgroup v1 fallback.
-	v1Base := filepath.Join(cgroupRoot, "memory")
-	v1Dirs := ancestorDirs(v1Base, v1Rel)
-	for i, dir := range v1Dirs {
-		if i == 0 {
-			if cur, ok := readPositiveBytes(filepath.Join(dir, "memory.usage_in_bytes")); ok {
-				out.CurrentMB = bytesToMB(cur)
-				out.HasCur = true
-			}
-			if hlim, ok := readHierarchicalLimit(filepath.Join(dir, "memory.stat")); ok {
-				mb := bytesToMBFloor1(hlim)
-				if !out.HasLimit || mb < out.LimitMB {
-					out.LimitMB = mb
-					out.HasLimit = true
-				}
-			}
-		}
-		if lim, ok := readCgroupLimitBytes(filepath.Join(dir, "memory.limit_in_bytes")); ok {
-			mb := bytesToMBFloor1(lim)
-			if !out.HasLimit || mb < out.LimitMB {
-				out.LimitMB = mb
-				out.HasLimit = true
-			}
-		}
+	if limit < maxReasonableBytes {
+		out.LimitMB = max(1, bytesToMB(limit))
+		out.HasLimit = true
 	}
 	return out
 }
@@ -99,12 +86,8 @@ func parseProcCgroup(path string) (v2Rel string, v1Rel string) {
 	if err != nil {
 		return "", ""
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 3)
+	for line := range strings.SplitSeq(string(data), "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
 		if len(parts) != 3 {
 			continue
 		}
@@ -113,7 +96,7 @@ func parseProcCgroup(path string) (v2Rel string, v1Rel string) {
 			v2Rel = rel
 			continue
 		}
-		for _, ctrl := range strings.Split(controllers, ",") {
+		for ctrl := range strings.SplitSeq(controllers, ",") {
 			if ctrl == "memory" {
 				v1Rel = rel
 				break
@@ -149,19 +132,7 @@ func ancestorDirs(root, rel string) []string {
 	return dirs
 }
 
-func readPositiveBytes(path string) (int64, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	val, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || val < 0 {
-		return 0, false
-	}
-	return val, true
-}
-
-func readCgroupLimitBytes(path string) (int64, bool) {
+func readNonnegativeBytes(path string) (int64, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, false
@@ -171,27 +142,27 @@ func readCgroupLimitBytes(path string) (int64, bool) {
 		return 0, false
 	}
 	val, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || val <= 0 || val >= maxReasonableBytes {
+	if err != nil || val < 0 {
 		return 0, false
 	}
 	return val, true
 }
 
-func readHierarchicalLimit(statPath string) (int64, bool) {
+func readHierarchicalLimit(statPath string) int64 {
 	data, err := os.ReadFile(statPath)
 	if err != nil {
-		return 0, false
+		return maxReasonableBytes
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == "hierarchical_memory_limit" {
 			val, err := strconv.ParseInt(fields[1], 10, 64)
 			if err == nil && val > 0 && val < maxReasonableBytes {
-				return val, true
+				return val
 			}
 		}
 	}
-	return 0, false
+	return maxReasonableBytes
 }
 
 func bytesToMB(b int64) int {
@@ -200,12 +171,4 @@ func bytesToMB(b int64) int {
 		return math.MaxInt
 	}
 	return int(mb)
-}
-
-func bytesToMBFloor1(b int64) int {
-	mb := bytesToMB(b)
-	if mb < 1 {
-		return 1
-	}
-	return mb
 }
