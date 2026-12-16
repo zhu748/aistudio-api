@@ -1980,6 +1980,23 @@ test('same-session dashboard failures still report, while a renewed login cannot
   } finally { stop() }
 })
 
+test('dashboard success rate follows validated counts, not a supplied percentage or an incomplete refresh', async () => {
+  const { data } = poolFixture()
+  const { vm, stop } = await mount(Dashboard)
+  try {
+    expect(vm.successRate.value).toBe('—')
+    for (const [requests, success, rate] of [
+      [3, 2, '66.7%'], [3, null, '66.7%'], [3, 0, '0.0%'], [0, 0, '—'], [7, 7, '100.0%'],
+    ] as const) {
+      data['/api/requests/stats'] = { ...emptyStats, totals: { ...emptyStats.totals, requests, success, success_rate: 42 } }
+      expect(await refreshCurrentPage()).toBe(success !== null)
+      expect(vm.successRate.value).toBe(rate)
+    }
+    vm.systemStore.resetSessionSnapshots()
+    expect(vm.successRate.value).toBe('—')
+  } finally { stop() }
+})
+
 test('dashboard refresh reports unusable statistics but still publishes the new account health', async () => {
   const { data, hold, calls } = poolFixture()
   const { vm, stop } = await mount(Dashboard)

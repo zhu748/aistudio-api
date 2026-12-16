@@ -32,8 +32,8 @@ const period = computed(() => {
 const checkedAt = computed(() => systemStore.statsUpdatedAt === undefined
   ? '' : new Date(systemStore.statsUpdatedAt).toLocaleTimeString('zh-CN', { hourCycle: 'h23' }))
 const successRate = computed(() => {
-  const total = systemStore.totalRequests
-  return formatPercent(total ? (systemStore.totalSuccess / total) * 100 : null)
+  const totals = stats.value?.totals
+  return formatPercent(totals?.requests ? (totals.success / totals.requests) * 100 : null)
 })
 
 async function handleQuickSwitch() {

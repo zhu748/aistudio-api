@@ -16,7 +16,6 @@ import type {
   KeepaliveConfig,
   ReconnectConfig,
   UpdateKeepaliveConfigRequest,
-  LogsResponse,
 } from '@/types'
 
 
@@ -137,21 +136,6 @@ export const systemApi = {
       method: 'PUT',
       body: JSON.stringify(req),
     })
-  },
-
-  getLogs(params: {
-    level?: string
-    limit?: number
-    search?: string
-    order?: string
-  }): Promise<LogsResponse> {
-    const q = new URLSearchParams()
-    if (params.level) q.set('level', params.level)
-    if (params.limit) q.set('limit', String(params.limit))
-    if (params.search && params.search.trim()) q.set('search', params.search.trim())
-    if (params.order) q.set('order', params.order)
-    const qs = q.toString()
-    return request<LogsResponse>(`/api/logs${qs ? `?${qs}` : ''}`)
   },
 
   clearLogs(): Promise<{

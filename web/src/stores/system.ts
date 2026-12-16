@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, reactive, shallowReactive, shallowRef, computed, type Ref } from 'vue'
+import { ref, reactive, shallowReactive, shallowRef, type Ref } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import type { AccountRotationStats, RotationStatusResponse, RotationSummaryResponse, ClearCooldownRequest } from '@/types'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
@@ -80,14 +80,6 @@ export const useSystemStore = defineStore('system', () => {
   const statsError = ref<string | null>(null)
   const resettingCooldown = ref(false)
   const switchingNext = ref(false)
-
-  const totalRequests = computed(() => stats.value?.totals?.requests ?? 0)
-  const totalRateLimited = computed(() => stats.value?.totals?.rate_limited ?? 0)
-  const totalSuccess = computed(() => stats.value?.totals?.success ?? 0)
-  const totalErrors = computed(() => stats.value?.totals?.errors ?? 0)
-  const totalTokens = computed(() => stats.value?.totals?.total_tokens ?? 0)
-  const promptTokens = computed(() => stats.value?.totals?.prompt_tokens ?? 0)
-  const completionTokens = computed(() => stats.value?.totals?.completion_tokens ?? 0)
 
   function resetMetrics() {
     pendingStats?.abort()
@@ -356,13 +348,6 @@ export const useSystemStore = defineStore('system', () => {
     loading,
     resettingCooldown,
     switchingNext,
-    totalRequests,
-    totalRateLimited,
-    totalSuccess,
-    totalErrors,
-    totalTokens,
-    promptTokens,
-    completionTokens,
     statsError,
     statsUpdatedAt,
     initialStatsDelay,

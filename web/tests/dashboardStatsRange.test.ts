@@ -157,7 +157,7 @@ test('only a successful clear drops cached metrics and supersedes an in-flight r
   expect(await store.fetchStats()).toBe(true)
   pending.resolve(result)
   expect(await old).toBe(false)
-  expect(store.totalRequests).toBe(0)
+  expect(store.stats?.totals.requests).toBe(0)
 })
 
 test('short dashboard revisits honor the completed read deadline, not the navigation or draft time', async () => {
@@ -325,6 +325,6 @@ test('a partial dashboard cannot replace a good read, extend its deadline or tri
   metrics.mockResolvedValueOnce({ ...result, history_enabled: false, history_days: 0,
     totals: { ...row, requests: 0, success: 0, retry_rate: null, latency_p95_ms: null, attempts: 0 } })
   expect(await store.fetchStats()).toBe(true)
-  expect([store.statsError, store.statsUpdatedAt, store.totalRequests]).toEqual([null, 2000, 0])
+  expect([store.statsError, store.statsUpdatedAt, store.stats?.totals.requests]).toEqual([null, 2000, 0])
   expect(store.initialStatsDelay(30000)).toBeGreaterThan(0)
 })

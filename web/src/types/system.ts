@@ -120,14 +120,6 @@ export interface LogEntry {
   message: string
 }
 
-export interface LogsResponse {
-  ok: boolean
-  count: number
-  total: number
-  capacity: number
-  logs: LogEntry[]
-}
-
 export interface AntiTruncationConfig {
   yaml_revision: string | null
   enabled: boolean
