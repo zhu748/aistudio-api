@@ -211,7 +211,6 @@ const failedHref = custom ? failed : computed(() => history.createHref(fullPath.
               <td class="p-3">
                 <UsageBreakdownLink
                   :id="account.account_id"
-                  by="model"
                   :name="account.name"
                   :query="to.query"
                 />

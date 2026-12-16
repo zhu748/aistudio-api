@@ -24,9 +24,11 @@ function mount(base = '') {
     } : {}),
   })
   const app = renderer.createApp({ render: () => h(Usage, props) }).use(router)
+  let mounts = 0
+  app.mixin({ mounted() { mounts++ } })
   app.mount(root)
   unmount = () => app.unmount()
-  return { router, props, root, stats }
+  return { router, props, root, stats, mounts: () => mounts }
 }
 
 test('fresh snapshots keep unchanged distribution links and do not rematch a rolling window', async () => {
@@ -103,4 +105,82 @@ test.each(['', '/custom'])('activation after switching tables uses the current k
   expect(await click({ detail: 0 })).toBe(true)
   expect(router.currentRoute.value.href).toBe(String(link.props.href))
   expect(router.currentRoute.value.query).toEqual({ since: '1.25', until: '2', key_id: 'a' })
+})
+
+test.each(['accounts', 'keys'] as const)('a growing %s table reuses navigation without losing real links', async by => {
+  const { props, root, router, mounts } = mount()
+  props.by = by
+  await nextTick()
+  const initial = mounts()
+  const rows = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`id+${i}`, { ...value }]))
+  Object.assign(props.stats, { [by]: rows })
+  await nextTick()
+  const links = root.find('a')
+  expect(links).toHaveLength(64)
+  expect(links[42].props.href).toBe(`/requests?since=1&until=2&${by === 'accounts' ? 'account' : 'key'}_id=id%2B42`)
+  expect(mounts()).toBe(initial)
+  const create = spyOn(router.options.history, 'createHref')
+  Object.assign(props.stats, { [by]: structuredClone(rows) })
+  await nextTick()
+  expect(create).not.toHaveBeenCalled()
+  expect(root.find('a')[42]).toBe(links[42])
+  Object.assign(props.stats, { [by]: {} })
+  await nextTick()
+  expect(root.find('a')).toHaveLength(0)
+  Object.assign(props.stats, { [by]: { 'new id': { ...value } } })
+  await nextTick()
+  expect(root.find('a')[0].props.href).toEndWith('=new+id')
+  expect(mounts()).toBe(initial)
+})
+
+test('a fixed range still updates each displayed field and a new ID with identical values', async () => {
+  const { props, root } = mount()
+  const [a] = root.find('a')
+  const cells = () => root.find('tr')[1].find('td').map(cell => cell.label)
+  props.stats.accounts.a.name = 'renamed'
+  await nextTick()
+  expect(a.props.title).toBe('renamed')
+  expect(cells()[0]).toBe('renamed')
+  props.stats.accounts.a.requests++
+  await nextTick()
+  expect(cells()[1]).toBe('9')
+  props.stats.accounts.a.success_rate = null
+  await nextTick()
+  expect(cells()[2]).toBe('—')
+  props.stats.accounts.a.total_tokens = 42
+  await nextTick()
+  expect(cells()[3]).toBe('42')
+  Object.assign(props.stats, { accounts: { c: props.stats.accounts.a, b: props.stats.accounts.b } })
+  await nextTick()
+  expect(root.find('a')[0]).not.toBe(a)
+  expect(root.find('a')[0].props.href).toBe('/requests?since=1&until=2&account_id=c')
+})
+
+test.each(['', '/custom'])('pending navigation keeps the activated filter during a reorder and another click (%s)', async base => {
+  const { props, root, router } = mount(base)
+  const [a, b] = root.find('a')
+  const first = a.props.href
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  router.beforeEach(async () => { entered.resolve(); await resume.promise })
+  const click = (link: Node, detail: number, ctrlKey = false) => {
+    const event = Object.assign(new Event('click', { cancelable: true }), { detail, ctrlKey })
+    const done = (link.props.onClick as (event: Event) => Promise<unknown>)(event)
+    expect(event.defaultPrevented).toBe(!ctrlKey)
+    return done
+  }
+  const opening = click(a, 0)
+  await entered.promise
+  props.stats.accounts.b.requests++
+  props.stats.until = 8.125
+  await nextTick()
+  expect(root.find('a')[0]).toBe(b)
+  expect(a.props.href).not.toBe(first)
+  await click(b, 1, true)
+  resume.resolve()
+  await opening
+  expect(router.currentRoute.value.href).toBe(first)
+  await click(b, 1)
+  expect(router.currentRoute.value.href).toBe(b.props.href)
+  expect(router.currentRoute.value.query).toEqual({ since: '1', until: '8.125', account_id: 'b' })
 })

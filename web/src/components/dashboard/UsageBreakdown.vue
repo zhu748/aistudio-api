@@ -2,13 +2,16 @@
 import { computed } from 'vue'
 import type { RequestMetricsResponse } from '@/types/stats.ts'
 import { formatCount, formatPercent } from './metricFormat.ts'
-import UsageBreakdownLink from './UsageBreakdownLink.vue'
+import { useUsageLinks } from './useUsageLinks.ts'
 
 const props = defineProps<{ stats: RequestMetricsResponse; by: 'accounts' | 'keys' }>()
 const isAccount = computed(() => props.by === 'accounts')
 const rows = computed(() =>
   Object.entries(props.stats[props.by]).sort(([, a], [, b]) => b.requests - a.requests),
 )
+const links = useUsageLinks(() => props.by, () => ({
+  since: String(props.stats.since), until: String(props.stats.until),
+}))
 </script>
 
 <template>
@@ -35,20 +38,28 @@ const rows = computed(() =>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100">
+          <!-- Key handles identity. Compare the visible cells and filters;
+               a fixed-window refresh replaces even unchanged records. -->
           <tr
             v-for="[id, item] in rows"
             :key="id"
+            v-memo="[
+              by, stats.since, stats.until, isAccount && stats.accounts[id].name,
+              item.requests, item.success_rate, item.total_tokens,
+            ]"
             :data-stats-row="id"
             class="hover:bg-slate-50"
           >
             <td class="max-w-24 sm:max-w-48 truncate px-2 py-4 sm:px-5">
-              <UsageBreakdownLink
-                :id="id"
-                :by="by"
-                :name="isAccount ? stats.accounts[id].name : id"
-                :since="stats.since"
-                :until="stats.until"
-              />
+              <a
+                :href="links.href(id)"
+                :title="isAccount ? stats.accounts[id].name : id"
+                :data-stats-link="by"
+                class="text-brand-700 hover:underline inline-block max-w-full truncate align-top font-medium"
+                @click="links.open($event, id)"
+              >
+                {{ isAccount ? stats.accounts[id].name : id }}
+              </a>
             </td>
             <td class="px-2 py-3 sm:px-3 text-right">
               {{ formatCount(item.requests) }}
