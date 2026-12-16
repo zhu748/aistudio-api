@@ -1004,12 +1004,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, message, statusStr string) {
-	if statusStr == "" {
-		statusStr = domain.GeminiStatus(status)
-	}
-	s.writeJSON(w, status, map[string]any{"error": map[string]any{
-		"code": status, "message": message, "status": statusStr,
-	}})
+	s.writeJSON(w, status, application.GeminiErrorBody(status, message, statusStr))
 }
 
 func (s *Server) writeCompatError(w http.ResponseWriter, r *http.Request, status int, message, _ string) {
@@ -1018,42 +1013,15 @@ func (s *Server) writeCompatError(w http.ResponseWriter, r *http.Request, status
 
 func modelErrorBody(r *http.Request, status int, message, statusStr string) map[string]any {
 	if strings.HasPrefix(r.URL.Path, "/v1beta/") {
-		if statusStr == "" {
-			statusStr = domain.GeminiStatus(status)
-		}
-		return map[string]any{"error": map[string]any{"code": status, "message": message, "status": statusStr}}
+		return application.GeminiErrorBody(status, message, statusStr)
 	}
 	if isClaudeRequest(r) {
-		return map[string]any{
-			"type":  "error",
-			"error": map[string]any{"type": claudeErrorType(status), "message": message},
-		}
+		return application.ClaudeErrorBody(status, message)
 	}
 	return map[string]any{
 		"error": map[string]any{
 			"message": message, "type": domain.OpenAIErrorType(status), "param": nil, "code": status,
 		},
-	}
-}
-
-func claudeErrorType(status int) string {
-	switch status {
-	case 400:
-		return "invalid_request_error"
-	case 401:
-		return "authentication_error"
-	case 403:
-		return "permission_error"
-	case 404:
-		return "not_found_error"
-	case 413:
-		return "request_too_large"
-	case 429:
-		return "rate_limit_error"
-	case 503, 529:
-		return "overloaded_error"
-	default:
-		return "api_error"
 	}
 }
 

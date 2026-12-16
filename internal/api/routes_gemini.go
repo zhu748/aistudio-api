@@ -809,42 +809,28 @@ func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]
 			}
 		}()
 		started, terminalSent := false, false
-		send := func(frame map[string]any) bool {
-			if !started {
-				code, message, status, _ := extractFrameError(frame)
-				ready <- streamStart{code, message, status}
-				started = true
-			}
-			select {
-			case out <- frame:
-				return true
-			case <-delivery.Done():
-				return false
-			}
-		}
-		finish := func() {
-			if terminalSent {
-				return
-			}
-			err := ctx.Err()
-			if err == nil {
-				err = domain.TransportErrorf("upstream stream closed without a terminal response")
-			}
-			status, message, _ := domain.ClassifyPayload(err)
-			requestctx.GetTracker(ctx).SetFailure(status, message)
-			send(application.StreamFailureFrame(err))
-		}
 		relay := func(frame map[string]any) bool {
-			code, message, _, terminalError := extractFrameError(frame)
+			code, message, status, terminalError := extractFrameError(frame)
 			if terminalError {
 				if terminalSent {
 					return false
 				}
 				requestctx.GetTracker(ctx).SetFailure(code, message)
+			} else if !terminalSent {
+				terminalSent = hasFinishReason(frame)
 			}
-			terminalSent = terminalSent || hasFinishReason(frame)
-			return send(frame) && !terminalError
+			if !started {
+				ready <- streamStart{code, message, status}
+				started = true
+			}
+			select {
+			case out <- frame:
+				return !terminalError
+			case <-delivery.Done():
+				return false
+			}
 		}
+	forward:
 		for {
 			select {
 			case <-delivery.Done():
@@ -853,32 +839,36 @@ func forwardModelFrames(ctx, delivery context.Context, source <-chan map[string]
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					// Drain only the frames already queued at the deadline.
 					// A queued finish or error owns the terminal outcome.
-				drain:
 					for range len(source) {
 						select {
 						case frame, ok := <-source:
 							if !ok {
-								break drain
+								break forward
 							}
 							if !relay(frame) {
 								return
 							}
 						default:
-							break drain
+							break forward
 						}
 					}
 				}
-				finish()
-				return
+				break forward
 			case frame, ok := <-source:
 				if !ok {
-					finish()
-					return
+					break forward
 				}
 				if !relay(frame) {
 					return
 				}
 			}
+		}
+		if !terminalSent {
+			err := ctx.Err()
+			if err == nil {
+				err = domain.TransportErrorf("upstream stream closed without a terminal response")
+			}
+			relay(application.StreamFailureFrame(err))
 		}
 	}()
 	return out, ready

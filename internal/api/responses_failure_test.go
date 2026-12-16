@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -130,6 +131,38 @@ func TestUnaryEncodingFailure(t *testing.T) {
 		}
 		if (!late && w.Code != 500) || (late && (w.Code != 200 || got.Status != "failed")) {
 			t.Errorf("late=%v: HTTP %d, body=%s", late, w.Code, w.Body)
+		}
+	}
+}
+
+func TestClaudeHTTPAndStreamErrors(t *testing.T) {
+	for status, kind := range map[int]string{
+		400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
+		404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error",
+		500: "api_error", 503: "overloaded_error", 529: "overloaded_error",
+	} {
+		want := map[string]any{"type": "error", "error": map[string]any{"type": kind, "message": "fixture"}}
+		err := domain.RequestError(status, "fixture")
+		r := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		w := httptest.NewRecorder()
+		new(Server).serveUnary(w, r, func(context.Context) (map[string]any, error) { return nil, err }, nil)
+		var body map[string]any
+		if w.Code != status || json.Unmarshal(w.Body.Bytes(), &body) != nil || !reflect.DeepEqual(body, want) {
+			t.Errorf("want %d %s, got %d %s", status, kind, w.Code, w.Body)
+		}
+		frames := make(chan map[string]any, 1)
+		frames <- application.StreamFailureFrame(err)
+		close(frames)
+		var last application.StreamEvent
+		failures := 0
+		for event := range application.ClaudeStream(frames, "fixture") {
+			last = event
+			if event.Event == "error" {
+				failures++
+			}
+		}
+		if failures != 1 || last.Event != "error" || !reflect.DeepEqual(last.Data, want) {
+			t.Errorf("SSE %d: %+v", status, last)
 		}
 	}
 }

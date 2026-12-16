@@ -1310,12 +1310,19 @@ func partHasContent(part map[string]any) bool {
 	return false
 }
 
-// StreamFailureFrame keeps a local interruption distinct from an upstream failure.
-func StreamFailureFrame(err error) map[string]any {
-	status, message, statusStr := domain.ClassifyPayload(err)
-	frame := map[string]any{"error": map[string]any{
+// GeminiErrorBody preserves a more specific status supplied by the caller.
+func GeminiErrorBody(status int, message, statusStr string) map[string]any {
+	if statusStr == "" {
+		statusStr = domain.GeminiStatus(status)
+	}
+	return map[string]any{"error": map[string]any{
 		"code": status, "message": message, "status": statusStr,
 	}}
+}
+
+// StreamFailureFrame keeps a local interruption distinct from an upstream failure.
+func StreamFailureFrame(err error) map[string]any {
+	frame := GeminiErrorBody(domain.ClassifyPayload(err))
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		frame[streamInterrupted] = true
 	}

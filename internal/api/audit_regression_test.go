@@ -17,6 +17,7 @@ import (
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/history"
 	"aistudioapi/internal/logging"
+	"aistudioapi/internal/requestctx"
 )
 
 func TestWebSessionsHashedPersistencePasswordInvalidationAndLogout(t *testing.T) {
@@ -499,17 +500,22 @@ func TestProducerDeadlinePreservesQueuedStreamOutcome(t *testing.T) {
 			// A producer may still be cleaning up when the deadline fires.
 			defer close(source)
 			count, errorCode := 0, 0
+			var errorMessage string
+			tracker := requestctx.NewTracker(time.Now())
 			// The heartbeat may have already committed the stream. A late
 			// first frame must flow even if nobody reads the startup status.
-			frames, ready := forwardModelFrames(ctx, t.Context(), source)
+			frames, ready := forwardModelFrames(requestctx.WithTracker(ctx, tracker), t.Context(), source)
 			for frame := range frames {
 				count++
-				if code, _, _, ok := extractFrameError(frame); ok {
-					errorCode = code
+				if code, message, _, ok := extractFrameError(frame); ok {
+					errorCode, errorMessage = code, message
 				}
 			}
 			if first, ok := <-ready; !ok || first.code != tt.wantStart {
 				t.Fatalf("unexpected first-frame status: %+v", first)
+			}
+			if got := tracker.Outcome(); got.ErrorCode != tt.wantError || got.Error != errorMessage {
+				t.Errorf("unexpected recorded outcome: %+v", got)
 			}
 			if count != tt.wantCount || errorCode != tt.wantError {
 				t.Fatalf("got %d frames and error %d, want %d frames and error %d", count, errorCode, tt.wantCount, tt.wantError)

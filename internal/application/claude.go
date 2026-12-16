@@ -513,6 +513,14 @@ func claudeUsageFromGemini(um map[string]any) map[string]any {
 	return out
 }
 
+// ClaudeErrorBody builds the same error for HTTP responses and SSE events.
+func ClaudeErrorBody(status int, message string) map[string]any {
+	return map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": claudeErrorType(status), "message": message},
+	}
+}
+
 func claudeErrorType(status int) string {
 	switch status {
 	case 400:
@@ -824,12 +832,7 @@ func ClaudeStreamWithContext(ctx context.Context, frames <-chan map[string]any, 
 					return
 				}
 				code, _ := asInt(errMap["code"])
-				emitStreamEvent(ctx, out, StreamEvent{Event: "error", Data: map[string]any{
-					"type": "error", "error": map[string]any{
-						"type":    claudeErrorType(code),
-						"message": pickString(errMap, "message"),
-					},
-				}})
+				emitStreamEvent(ctx, out, StreamEvent{Event: "error", Data: ClaudeErrorBody(code, pickString(errMap, "message"))})
 				return
 			}
 			if um := pickMap(frame, "usageMetadata"); um != nil {
