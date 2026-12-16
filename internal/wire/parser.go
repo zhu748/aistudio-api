@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -1106,132 +1107,92 @@ func audioPayload(img domain.GeneratedImage) []byte {
 	return b
 }
 
-// MergeAudioImages merges raw PCM chunks into WAV.
-func MergeAudioImages(images []domain.GeneratedImage) []domain.GeneratedImage {
-	return mergeAudioImages(images)
-}
-
 func mergeAudioImages(images []domain.GeneratedImage) []domain.GeneratedImage {
-	has := false
-	for _, img := range images {
-		if isPCMAudio(img.Mime) {
-			has = true
-			break
-		}
-	}
-	if !has {
+	if !slices.ContainsFunc(images, func(img domain.GeneratedImage) bool { return isPCMAudio(img.Mime) }) {
 		return images
 	}
 	var merged []domain.GeneratedImage
 	var pcm []byte
 	var first *domain.GeneratedImage
-	lastSig := ""
+	var sig string
 	flush := func() {
 		if first == nil {
 			return
 		}
-		sig := first.ThoughtSignature
-		if lastSig != "" {
-			sig = lastSig
-		}
+		item := *first
 		if len(pcm) > 0 {
-			merged = append(merged, domain.GeneratedImage{
-				Mime:             "audio/wav",
-				RawB64:           base64.StdEncoding.EncodeToString(PCMToWAV(pcm)),
-				ThoughtSignature: sig,
-			})
-		} else {
-			item := *first
-			item.ThoughtSignature = sig
-			merged = append(merged, item)
+			item.Mime = "audio/wav"
+			item.RawB64 = base64.StdEncoding.EncodeToString(PCMToWAV(pcm))
 		}
-		pcm = nil
-		first = nil
-		lastSig = ""
+		item.ThoughtSignature = sig
+		merged = append(merged, item)
+		pcm, first, sig = nil, nil, ""
 	}
-	for i := range images {
-		img := images[i]
-		if isPCMAudio(img.Mime) {
-			payload := audioPayload(img)
-			if payload == nil {
-				continue
-			}
-			if first == nil {
-				first = &img
-			}
-			if img.ThoughtSignature != "" {
-				lastSig = img.ThoughtSignature
-			}
-			pcm = append(pcm, payload...)
-		} else {
+	for i, img := range images {
+		if !isPCMAudio(img.Mime) {
 			flush()
 			merged = append(merged, img)
+			continue
 		}
+		// The image lists skip undecodable chunks, including their metadata.
+		payload := audioPayload(img)
+		if payload == nil {
+			continue
+		}
+		if first == nil {
+			first = &images[i]
+		}
+		if img.ThoughtSignature != "" {
+			sig = img.ThoughtSignature
+		}
+		pcm = append(pcm, payload...)
 	}
 	flush()
 	return merged
 }
 
 func mergeAudioResponseParts(parts []domain.ResponsePart) []domain.ResponsePart {
-	has := false
-	for _, p := range parts {
-		if p.Image != nil && isPCMAudio(p.Image.Mime) {
-			has = true
-			break
-		}
-	}
-	if !has {
+	isPCM := func(p domain.ResponsePart) bool { return p.Image != nil && isPCMAudio(p.Image.Mime) }
+	if !slices.ContainsFunc(parts, isPCM) {
 		return parts
 	}
 	var result []domain.ResponsePart
-	var buffer []domain.ResponsePart
-	flush := func() {
-		if len(buffer) == 0 {
+	flush := func(run []domain.ResponsePart) {
+		if len(run) == 0 {
 			return
 		}
-		var payloads []byte
-		lastSig := ""
-		for _, b := range buffer {
-			if b.ThoughtSignature != "" {
-				lastSig = b.ThoughtSignature
+		// Only consecutive PCM parts reach here. Keep the head even if none decode.
+		head := run[0]
+		var pcm []byte
+		var sig string
+		for _, p := range run {
+			if p.ThoughtSignature != "" {
+				sig = p.ThoughtSignature
 			}
-			if b.Image == nil {
-				continue
+			if p.Image.ThoughtSignature != "" {
+				sig = p.Image.ThoughtSignature
 			}
-			if b.Image.ThoughtSignature != "" {
-				lastSig = b.Image.ThoughtSignature
-			}
-			if data := audioPayload(*b.Image); data != nil {
-				payloads = append(payloads, data...)
-			}
+			pcm = append(pcm, audioPayload(*p.Image)...)
 		}
-		head := buffer[0]
-		if head.Image != nil {
-			sig := head.Image.ThoughtSignature
-			if lastSig != "" {
-				sig = lastSig
+		if len(pcm) > 0 {
+			head.Image = &domain.GeneratedImage{
+				Mime:             "audio/wav",
+				RawB64:           base64.StdEncoding.EncodeToString(PCMToWAV(pcm)),
+				ThoughtSignature: sig,
 			}
-			if len(payloads) > 0 {
-				head.Image = &domain.GeneratedImage{
-					Mime:             "audio/wav",
-					RawB64:           base64.StdEncoding.EncodeToString(PCMToWAV(payloads)),
-					ThoughtSignature: sig,
-				}
-				head.InlineData = &[2]string{head.Image.Mime, head.Image.RawB64}
-				head.ThoughtSignature = sig
-			}
-			result = append(result, head)
+			head.InlineData = &[2]string{head.Image.Mime, head.Image.RawB64}
+			head.ThoughtSignature = sig
 		}
-		buffer = nil
+		result = append(result, head)
 	}
-	for _, p := range parts {
-		if p.Image != nil && isPCMAudio(p.Image.Mime) {
-			buffer = append(buffer, p)
-		} else {
-			flush()
+	start := 0
+	for i, p := range parts {
+		if !isPCM(p) {
+			flush(parts[start:i])
 			result = append(result, p)
+			start = i + 1
 		}
 	}
-	flush()
+	flush(parts[start:])
 	return result
 }

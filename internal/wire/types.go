@@ -569,6 +569,3 @@ type Request struct {
 	Location          []any
 	RawBody           []any
 }
-
-// EncodeJSON is a helper to marshal arbitrary values compactly.
-func EncodeJSON(v any) string { return CompactJSON(v) }

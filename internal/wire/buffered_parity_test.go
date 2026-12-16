@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -62,5 +63,33 @@ func TestSurrogateEscapesAfterPlainText(t *testing.T) {
 				t.Errorf("suffix=%q eof=%v: %v", tc.suffix, tc.eof, err)
 			}
 		}
+	}
+}
+
+func TestBufferedPCMRuns(t *testing.T) {
+	inline := func(mime, data, sig string) []any {
+		var p []any
+		SetAt(&p, PartInlineData, []any{mime, data})
+		SetAt(&p, PartThoughtSignature, sig)
+		return p
+	}
+	parts := []any{
+		inline("audio/pcm", "AQI=", "first"), inline("audio/L16", "AwQ=", "last"), inline("audio/raw", "!", "bad"),
+		inline("audio/wav", "BQY=", ""), inline("audio/pcm", "!", "empty"), inline("audio/pcm", "", ""),
+	}
+	var row, cand []any
+	SetAt(&cand, CandContent, []any{parts, "model"})
+	SetAt(&row, ChunkCandidates, []any{cand})
+	out, err := ParseTextOutput(CompactJSON(row))
+	if err != nil || len(out.Candidates) != 1 {
+		t.Fatalf("parse: %v, %v", out, err)
+	}
+	ordered, images := out.Candidates[0].OrderedParts, out.Images()
+	wav := base64.StdEncoding.EncodeToString(PCMToWAV([]byte{1, 2, 3, 4}))
+	if len(ordered) != 3 || len(images) != 2 || ordered[0].InlineData == nil ||
+		*ordered[0].InlineData != [2]string{"audio/wav", wav} || ordered[0].ThoughtSignature != "bad" ||
+		images[0].RawB64 != wav || images[0].ThoughtSignature != "last" || images[1].RawB64 != "BQY=" ||
+		ordered[2].ThoughtSignature != "empty" {
+		t.Fatalf("ordered=%+v images=%+v", ordered, images)
 	}
 }
