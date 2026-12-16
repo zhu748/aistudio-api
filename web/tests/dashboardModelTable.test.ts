@@ -19,19 +19,18 @@ function mount(pinia = createPinia(), options: Partial<RouterOptions> = {}) {
   const root = new Node('root')
   const router = createRouter({ history: createMemoryHistory(), ...options, routes: [{ path: '/requests', component: {} }] })
   const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia).use(router)
-  const updates: string[] = []
-  const rowCaches = new Map<string, unknown[]>()
   let mounts = 0
-  app.mixin({ mounted() { mounts++ }, updated() {
-    if ('details' in this.$props) rowCaches.set(this.$props.name, this.$.renderCache)
-    if (typeof this.$props.name === 'string') updates.push(this.$props.name)
-  } })
+  const caches = new Map<unknown[], string | undefined>()
+  app.mixin({
+    mounted() { mounts++; caches.set(this.$.renderCache, this.$props.name) },
+    beforeUnmount() { caches.delete(this.$.renderCache) },
+  })
   app.mount(root)
   unmount = () => app.unmount()
   const [input] = root.find('input'), [select] = root.find('select')
   const order = () => root.find('button').map(node => node.label)
   const toggle = async (index = 0) => { (root.find('button')[index].props.onClick as () => void)(); await nextTick() }
-  return { root, router, props, input, select, order, toggle, updates, rowCaches, mounts: () => mounts }
+  return { root, router, props, input, select, order, toggle, caches, mounts: () => mounts }
 }
 
 test('drill-down survives returning to the dashboard but not clearing history or changing sessions', async () => {
@@ -180,23 +179,35 @@ test.each(['/console/', '/ui/#/admin', '/custom'])('stats links match router res
 })
 
 test('replacement snapshots update only changed summaries, not fresh but hidden breakdowns', async () => {
-  const { props, root, updates, toggle } = mount()
+  const { props, root, toggle } = mount()
+  // Watch the actual text as well as new event bindings. Even when the
+  // server replaces every object, untouched summaries should skip both.
+  const snapshot = () => new Map(root.find('tr').filter(row => 'data-stats-row' in row.props)
+    .map(row => [row.props['data-stats-row'], { label: row.label, click: row.find('button')[0]?.props.onClick }]))
+  let previous = snapshot()
+  const updates = () => {
+    const next = snapshot()
+    const changed = [...next.keys()].filter(name => previous.get(name)?.label !== next.get(name)?.label ||
+      previous.get(name)?.click !== next.get(name)?.click)
+    previous = next
+    return changed
+  }
   const breakdown = (name: string) => ({
     ...item(8, 8), finish_reasons: { [name]: 8 }, accounts: [{ ...item(8, 8), account_id: name, name }],
   })
   props.stats = { alpha: item(3, 1), beta: item(6, 6), other: breakdown('fresh') }
   await nextTick()
-  expect(updates).toEqual([])
+  expect(updates()).toEqual([])
   props.stats = { alpha: item(4, 2), beta: item(6, 6), other: breakdown('newer') }
   await nextTick()
-  expect(updates.splice(0)).toEqual(['alpha'])
+  expect(updates()).toEqual(['alpha'])
   await toggle()
   expect(root.label).toContain('newer · 8')
   expect(root.find('a')[3].label).toBe('newer')
-  expect(updates.splice(0)).toEqual(['other'])
+  expect(updates()).toEqual(['other'])
   props.stats = { alpha: item(4, 2), beta: item(6, 6), other: breakdown('current') }
   await nextTick()
-  expect(updates).toEqual(['other'])
+  expect(updates()).toEqual(['other'])
   expect(root.label).not.toContain('newer')
   expect(root.label).toContain('current · 8')
   expect(root.find('a')[3].props.href).toContain('account_id=current')
@@ -280,7 +291,7 @@ test('summary totals can use the left gutter without changing the header or nest
 const account = (id: string, name = id) => ({ ...item(8, 8), account_id: id, name })
 
 test.each(['collapse', 'switch model', 'empty accounts'])('discard the old account table on %s', async change => {
-  const { props, root, toggle, rowCaches } = mount()
+  const { props, root, toggle, caches } = mount()
   const snapshot = { ...item(8, 8), accounts: [account('a'), account('b')] }
   const empty = { ...snapshot, accounts: [] }
   const beta = { ...item(6, 6), accounts: [account('c')] }
@@ -294,16 +305,17 @@ test.each(['collapse', 'switch model', 'empty accounts'])('discard the old accou
   await nextTick()
   expect(nested()?.find('a').map(link => link.label)).toEqual(change === 'switch model' ? ['c'] : undefined)
 
-  // A cached header's children can keep a mounted el in production,
-  // while development builds may clone them. Check both cases without GC.
-  function retained(value: unknown): boolean {
-    if (Array.isArray(value)) return value.some(retained)
+  // Inspect every still mounted cache, including the parent fragment list.
+  // Another visible table can legitimately have a header of its own.
+  function retained(value: unknown, original: boolean): boolean {
+    if (Array.isArray(value)) return value.some(item => retained(item, original))
     if (!isVNode(value)) return false
     for (let el = value.el; el; el = el.parent) if (el === table) return true
-    return value.type === 'thead' || retained(value.children)
+    // In development even a cached header can be cloned without an el.
+    return (original && value.type === 'thead') || retained(value.children, original)
   }
-  expect(rowCaches.has('other')).toBe(true)
-  expect(retained(rowCaches.get('other'))).toBe(false)
+  expect(caches.size).toBeGreaterThan(0)
+  expect([...caches].some(([cache, name]) => retained(cache, name === 'other'))).toBe(false)
 
   if (change === 'empty accounts') props.stats.other = snapshot
   else await toggle()
@@ -498,4 +510,88 @@ test.each(['', '/custom'])('a pending model account activation keeps its origina
   await click(b)
   expect(router.currentRoute.value.href).toBe(b.props.href)
   expect(router.currentRoute.value.query).toEqual({ model: 'other', since: '3', until: '8.125', account_id: 'b' })
+})
+
+test('extra summaries add native links without mounting components; filtered names lose their URLs', async () => {
+  const { root, props, router, input, mounts, toggle } = mount()
+  const before = mounts()
+  const create = spyOn(router.options.history, 'createHref')
+  const more = Array.from({ length: 64 }, (_, i) => ['extra+' + i, item(4, 3)])
+  Object.assign(props.stats, Object.fromEntries(more))
+  await nextTick()
+  expect(mounts()).toBe(before)
+  expect(create).toHaveBeenCalledTimes(128)
+  const links = root.find('a')
+  expect(links).toHaveLength(134)
+  const target = links[4 + 2 * 42]
+  expect(target.props.href).toBe('/requests?model=extra%2B42&since=3&until=5')
+  create.mockClear()
+  input.value = 'extra+42'
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  expect(root.find('a')[0]).toBe(target)
+  expect(create).not.toHaveBeenCalled()
+  input.value = ''
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  expect(root.find('a')[4 + 2 * 42]).toBe(target)
+  expect(create).toHaveBeenCalledTimes(132)
+  expect(mounts()).toBe(before)
+  await toggle(2 + 42)
+  expect(root.find('a')[6 + 2 * 42].props.href).toBe(target.props.href)
+})
+
+test.each(['', '/custom'])('pending failure link keeps its model on reorder and range change (%s)', async base => {
+  const { root, router, props } = mount(createPinia(), {
+    history: createMemoryHistory(base),
+    ...(base ? {
+      stringifyQuery: (query: LocationQueryRaw) => stringifyQuery(Object.fromEntries(Object.entries(query).reverse())),
+    } : {}),
+  })
+  const [, failed, beta] = root.find('a')
+  const original = failed.props.href
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  router.beforeEach(async () => { entered.resolve(); await resume.promise })
+  const click = (link: Node, ctrlKey = false) => {
+    const event = Object.assign(new Event('click', { cancelable: true }), { ctrlKey })
+    const done = (link.props.onClick as (event: Event) => Promise<unknown>)(event)
+    expect(event.defaultPrevented).toBe(!ctrlKey)
+    return done
+  }
+  const first = click(failed)
+  await entered.promise
+  props.stats = { ...props.stats, beta: item(10, 9) }
+  props.until = 7
+  await nextTick()
+  expect(root.find('a')[0]).toBe(beta)
+  expect(root.find('a')[3]).toBe(failed)
+  expect(failed.props.href).not.toBe(original)
+  await click(beta, true)
+  resume.resolve()
+  await first
+  expect(router.currentRoute.value.href).toBe(original)
+  await click(beta)
+  expect(router.currentRoute.value.href).toBe(beta.props.href)
+  expect(router.currentRoute.value.query).toEqual({ model: 'beta', since: '3', until: '7' })
+})
+
+test('same metrics in a replacement row cannot carry over expansion, labels, or keyboard targets', async () => {
+  const { props, root, toggle, router } = mount()
+  const details = (id: string) => ({ ...item(8, 8), accounts: [account(id)] })
+  props.stats.other = details('id-A')
+  await toggle()
+  const old = root.find('a')[0]
+  const { alpha, beta } = props.stats
+  Object.assign(props, { stats: { alpha, beta, next: details('id-B') } })
+  await nextTick()
+  expect(root.label).not.toContain('id-A')
+  expect(root.find('button')[0].props['aria-expanded']).toBe(false)
+  const current = root.find('a')[0]
+  expect(current).not.toBe(old)
+  expect(current.props['aria-label']).toContain('next')
+  await toggle()
+  expect(root.find('a')[3].label).toBe('id-B')
+  await (current.props.onClick as (event: Event) => Promise<unknown>)(new Event('click', { cancelable: true }))
+  expect(router.currentRoute.value.query).toEqual({ model: 'next', since: '3', until: '5' })
 })
