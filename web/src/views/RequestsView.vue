@@ -535,6 +535,21 @@ const enterRequest = useRequestReturn(() => {
   hasActive: () => !!activeSection.value,
   activeReady,
   historyTop: () => historySection.value?.getBoundingClientRect().top,
+  historyRows: () => {
+    const prefix = historyResults.value?.rowPrefix
+    const section = historySection.value
+    if (!prefix || !section || !rows.value.length) return
+    const edge = document.querySelector('header.sticky')?.getBoundingClientRect().bottom ?? 0
+    if (edge >= window.innerHeight) return
+    return {
+      rows: rows.value,
+      edge,
+      box(id) {
+        const button = document.getElementById(prefix + id)
+        if (button && section.contains(button)) return (button.closest('tr') ?? button).getBoundingClientRect()
+      },
+    }
+  },
   table: () => historyResults.value?.table,
 })
 const viewSession = getTokenGeneration()

@@ -20,7 +20,8 @@ export type RequestOpener = { id: string; active: boolean }
 
 export type LogPosition = { page: number; top: number }
 
-type Position = { top: number; left: number; needsActive: boolean; historyTop?: number }
+type Reading = { id: string; started: number; fraction: number }
+type Position = { top: number; left: number; needsActive: boolean; historyTop?: number; reading?: Reading }
 
 type Controls = {
   filters: typeof emptyFilters
@@ -36,7 +37,7 @@ export function createRequestReturn() {
   return createHistoryReturns<Controls & { position: Position; generation: number }>(controls => {
     let size = (controls.opener?.id.length ?? 0) + controls.shownMinutes.since.length + controls.shownMinutes.until.length
     for (const value of Object.values(controls.filters)) size += value?.length ?? 0
-    return size
+    return size + (controls.position.reading?.id.length ?? 0)
   })
 }
 
@@ -49,6 +50,11 @@ export function useRequestReturn(
     hasActive: () => boolean
     activeReady: Ready
     historyTop: () => number | undefined
+    historyRows: () => {
+      rows: readonly { request_id: string; started_at: number }[]
+      edge: number
+      box: (id: string) => DOMRect | undefined
+    } | undefined
     table: () => HTMLElement | undefined
   },
 ) {
@@ -59,9 +65,41 @@ export function useRequestReturn(
   let displayed: Ready | undefined
   let pending: { target: ScrollTarget; position: Position; cancel: () => void } | undefined
 
+  // Measure only on departure. A table and a stack of cards can have
+  // very different heights, even when the same snapshot is still warm.
+  function reading() {
+    const list = layout.historyRows()
+    if (!list) return
+    const { rows, edge, box } = list
+    let low = 0, high = rows.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      const { request_id: id, started_at: started } = rows[mid]
+      const rect = box(id)
+      if (!rect || !rect.height) return
+      if (rect.bottom <= edge) low = mid + 1
+      else if (rect.top > edge) high = mid
+      else return { id, started, fraction: (edge - rect.top) / rect.height }
+    }
+  }
+
+  function readingTop(mark: Reading) {
+    const list = layout.historyRows()
+    // Only validated lists with distinct IDs can be displayed. A missing
+    // row (including one pushed onto another page) keeps the section offset.
+    if (!list?.rows.some(row => row.request_id === mark.id && row.started_at === mark.started)) return
+    const rect = list.box(mark.id)
+    if (!rect || rect.height < 1) return
+    // At either edge a subpixel can round onto the neighbouring row.
+    // Clamp to scroll positions inside this row, not to its bottom border.
+    const start = window.scrollY + rect.top - list.edge
+    const last = Math.ceil(start + rect.height) - 1
+    return Math.max(Math.ceil(start), Math.min(last, start + rect.height * mark.fraction))
+  }
+
   // A failed or unfinished page turn still shows the previous page. Never
   // attach its offset to the new URL, or lose a pending target on quick Forward.
-  function position(): Position {
+  function position(opener?: RequestOpener): Position {
     if (pending?.target.top !== undefined) return pending.position
     if (!displayed?.()) return { top: 0, left: 0, needsActive: false }
     const top = window.scrollY
@@ -72,10 +110,17 @@ export function useRequestReturn(
     // this visit and another entry now shows one above the same rows.
     const historyTop = layout.historyTop()
     return historyTop !== undefined && historyTop <= 0
-      ? { top, left, needsActive: false, historyTop }
+      ? { top, left, needsActive: false, historyTop, reading: opener ? undefined : reading() }
       : { top, left, needsActive: layout.hasActive() }
   }
-  const capture = () => ({ ...read(), generation: generation(), position: position() })
+  const capture = () => {
+    const controls = read()
+    const saved = { ...controls, generation: generation(), position: position(controls.opener) }
+    // Never evict a recoverable draft just to remember a row.
+    if (source && saved.position.reading && !slot.fits(source.path, saved))
+      saved.position = { ...saved.position, reading: undefined }
+    return saved
+  }
   onBeforeUnmount(() => {
     slot.leave(source, capture)
     pending?.cancel()
@@ -102,12 +147,14 @@ export function useRequestReturn(
       const table = layout.table()
       if (table?.scrollLeft) table.scrollLeft = 0
       if (controls && (controls.position.top > 0 || controls.position.left) && controls.generation === generation()) {
-        const { top, left, needsActive, historyTop } = controls.position
+        const { top, left, needsActive, historyTop, reading } = controls.position
         const target: ScrollTarget = { ...next, top, guardPageFocus: needsActive || historyTop !== undefined || !!left }
         if (left) target.horizontal = { box: layout.table, left }
         // Rebase once, against the actual rendered section. A later live
         // response can then use native anchoring without a second scroll.
         if (historyTop !== undefined) target.resolveTop = () => {
+          const row = reading && readingTop(reading)
+          if (row !== undefined) return row
           const current = layout.historyTop()
           return current === undefined ? top : window.scrollY + current - historyTop
         }

@@ -2772,3 +2772,80 @@ test('direct jumps between identical URLs capture the outgoing pane before chang
     expect(await jump(3, { ...route, model: 'other' })).toEqual({ page: 1, top: 0 })
     expect(ui.historyParams).toHaveLength(2)
   }))
+
+test.each(['cards', 'table', 'start', 'end', 'preview', 'rapid', 'exact budget', 'full draft',
+  'missing', 'reused id', 'detached', 'duplicate', 'changed query', 'clear', 'session', 'wheel', 'focusin'])(
+  'deep history returns follow the request at the header, not a row number: %s', kind => withReturn(async visit => {
+    const first = await visit.enter()
+    const draft = 'x'.repeat(kind === 'full draft' ? 8192 : kind === 'exact budget' ? 8192 - 'row_22'.length : 5)
+    first.state.filters.value.search = draft
+    Object.assign(visit.browser, { scrollY: 2250, innerHeight: 844 })
+    let returning = false
+    const edge = () => returning ? 80 : 77
+    const clip = kind === 'start' ? 0 : kind === 'end' ? 99.75 : 25
+    const measures = mock((id: string) => {
+      const index = Number(id.slice('list-row_'.length))
+      const height = returning ? 60 : 100
+      const top = returning ? 650.25 + (index + 7) * height : edge() - clip + (index - 22) * height
+      return { top, height, bottom: top + height }
+    })
+    Object.assign(document, {
+      querySelector: () => ({ getBoundingClientRect: () => ({ bottom: edge() }) }),
+      getElementById: (id: string) => {
+        const box = { getBoundingClientRect: () => measures(id) }
+        return (returning ? kind === 'table' : kind !== 'table')
+          ? { closest: () => box, getBoundingClientRect() { throw new Error('measure the row, not the action') } }
+          : { ...box, closest: () => null }
+      },
+    })
+    first.state.historyResults.value = { rowPrefix: 'list-' }
+    first.state.historySection.value = { getBoundingClientRect: () => ({ top: -1500 }), contains: () => true }
+    visit.leave()
+    expect(measures.mock.calls.length).toBeLessThanOrEqual(6)
+    measures.mockClear()
+    returning = true
+    visit.browser.scrollY = 0
+    if (kind === 'rapid') {
+      visit.back()
+      await nextTick()
+      visit.leave()
+    }
+    const back = visit.back(kind === 'changed query' ? { model: 'other' } : {})
+    back.state.historyResults.value = { rowPrefix: 'list-' }
+    back.state.historySection.value = { getBoundingClientRect: () => ({ top: 530 }), contains: () => kind !== 'detached' }
+    const list = page(1, 71)
+    list.items = [...Array.from({ length: 7 }, (_, i) => ({ ...saved, request_id: 'new_' + i })), ...list.items.slice(0, 43)]
+    if (kind === 'missing') list.items[29].request_id = 'different'
+    if (kind === 'reused id') list.items[29].started_at++
+    if (kind === 'duplicate') list.items[28] = list.items[29]
+    if (kind === 'clear') visit.system.historyGeneration++
+    if (kind === 'session') setToken('')
+    if (kind === 'focusin') Object.assign(document, { activeElement: { closest: () => ({}) } })
+    if (kind === 'wheel' || kind === 'focusin') visit.browser.dispatchEvent(new Event(kind))
+    if (kind === 'preview') {
+      back.state.displayed.value = { ...list, scope: back.state.submitted.value.scope }
+      await nextTick()
+      expect(visit.stops).toEqual([2325.25])
+      visit.browser.scrollY = 400
+      visit.browser.dispatchEvent(new Event('scroll'))
+    }
+    await nextTick()
+    back.history.at(-1)?.reply(kind === 'preview' ? page(1, 80) : list)
+    await flush()
+    if (['clear', 'session', 'wheel', 'focusin', 'duplicate', 'changed query'].includes(kind)) {
+      expect(visit.stops).toEqual([])
+      expect(measures).not.toHaveBeenCalled()
+      return
+    }
+    expect(back.state.filters.value.search).toBe(draft)
+    expect(back.state.needsReview.value).toBe(false)
+    if (['missing', 'reused id', 'detached', 'full draft'].includes(kind)) {
+      expect(visit.stops).toEqual([2030])
+      expect(measures).not.toHaveBeenCalled()
+    } else {
+      expect(visit.stops).toEqual([kind === 'start' ? 2311 : kind === 'end' ? 2370 : 2325.25])
+      expect(measures.mock.calls).toEqual([['list-row_22']])
+    }
+    if (kind === 'preview') expect(visit.browser.scrollY).toBe(400)
+    expect(back.history).toHaveLength(1)
+  }))
