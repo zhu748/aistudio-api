@@ -486,7 +486,7 @@ func QueryArchiveContext(ctx context.Context, level, search, order, category, re
 // Dropped counts failed writes for that archive session, before any filters.
 // Partial means a file was unavailable when pinning this particular snapshot.
 type ArchivePage struct {
-	Entries         []Entry
+	Entries         []Entry // Always non-nil on success, including empty or out-of-range pages.
 	Total, Capacity int
 	Source          string
 	Dropped         int64
@@ -521,7 +521,7 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 	end := start + min(pageSize, math.MaxInt-start)
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 	filter := archiveFilter{newEntryFilter(level, search, category, requestID, model, accountID), asc}
-	var writerSeed archiveSeed
+	var writerSeed archiveIndex
 	// Pin both the files and their lengths under the archive lock so concurrent
 	// appends and rotation cannot change the contents seen by this query.
 	type archiveSnapshot struct {
@@ -602,17 +602,19 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 			// Choose the index while the writer length is still pinned. A
 			// newer append and read could otherwise replace our prefix with
 			// a longer one. All scanning and verification stay outside the lock.
-			writerSeed.index, writerSeed.hit = cachedArchiveIndex(files[writerSlot].info, filter, end, true)
+			writerSeed = cachedArchiveIndex(files[writerSlot].info, filter)
 		}
 	}
 	std.archiveMu.RUnlock()
 
 	if dir == "" {
 		entries, total, cursor := querySnapshot(filter.entryFilter, 0, order, true)
-		return ArchivePage{
-			Entries: paginateEntries(entries, page, pageSize), Total: total, Capacity: cursor.Capacity,
-			Source: "memory",
-		}, nil
+		if start >= len(entries) {
+			entries = []Entry{}
+		} else {
+			entries = entries[start:min(end, len(entries))]
+		}
+		return ArchivePage{Entries: entries, Total: total, Capacity: cursor.Capacity, Source: "memory"}, nil
 	}
 	defer func() {
 		for _, f := range files {
@@ -630,7 +632,7 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 		if err := ctx.Err(); err != nil {
 			return ArchivePage{}, err
 		}
-		var seed *archiveSeed
+		var seed *archiveIndex
 		if i == writerSlot {
 			seed = &writerSeed
 		}
@@ -750,15 +752,6 @@ func archivePageOffset(page, pageSize int) int {
 	return (page - 1) * pageSize
 }
 
-func paginateEntries(entries []Entry, page, pageSize int) []Entry {
-	start := archivePageOffset(page, pageSize)
-	if start >= len(entries) {
-		return []Entry{}
-	}
-	end := start + min(pageSize, len(entries)-start)
-	return entries[start:end]
-}
-
 // Log writes a record.
 func Log(level, name, message string, args ...any) {
 	emit(Entry{Level: level, Name: name}, message, args...)
@@ -860,20 +853,29 @@ func (f *entryMatcher) contains(text string) bool {
 	if i == len(text) {
 		return false
 	}
-	buf := slices.Grow(f.lower[:0], len(text))
-	buf = append(buf, text[:i]...)
-	for _, r := range text[i:] {
-		if r < utf8.RuneSelf {
-			if 'A' <= r && r <= 'Z' {
-				r += 'a' - 'A'
+	return f.containsLower([]byte(text), i)
+}
+
+// Reuse the same scratch space for raw archive lines and decoded fields.
+// Bytes before start are already lowercase and valid UTF-8.
+func (f *entryMatcher) containsLower(line []byte, start int) bool {
+	lower := slices.Grow(f.lower[:0], len(line))
+	lower = append(lower, line[:start]...)
+	for i := start; i < len(line); {
+		if c := line[i]; c < utf8.RuneSelf {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
 			}
-			buf = append(buf, byte(r))
+			lower = append(lower, c)
+			i++
 		} else {
-			buf = utf8.AppendRune(buf, unicode.ToLower(r))
+			r, n := utf8.DecodeRune(line[i:])
+			lower = utf8.AppendRune(lower, unicode.ToLower(r))
+			i += n
 		}
 	}
-	f.lower = buf
-	return bytes.Contains(buf, []byte(f.search))
+	f.lower = lower
+	return bytes.Contains(lower, []byte(f.search))
 }
 
 func (f *entryMatcher) matches(e *Entry) bool {

@@ -48,6 +48,22 @@ func TestArchiveIndexTracksAppendRotationAndFilters(t *testing.T) {
 	check("desc", "first", 1, 1, "first")
 }
 
+func TestArchiveTinyFirstReadCoversFullIndexDepth(t *testing.T) {
+	if err := StartArchive(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopArchive)
+	for i := range 501 {
+		std.appendArchive(Entry{Level: "INFO", TSMs: int64(i), Message: "中Key Ⱥ Σς"})
+	}
+	for _, page := range []int{1, 500, 501, 2} {
+		rows, total, _, err := QueryArchiveContext(t.Context(), "INFO", "中key ⱥ σς", "desc", "", "", "", "", page, 1)
+		if err != nil || total != 501 || len(rows) != 1 || rows[0].TSMs != int64(501-page) {
+			t.Fatalf("page %d: rows=%v total=%d err=%v", page, rows, total, err)
+		}
+	}
+}
+
 // A growing archive may have been externally rewritten, or may have ended
 // midway through a record. In either case the shallow page must be rebuilt.
 func TestArchivePageAfterNonAppendGrowth(t *testing.T) {

@@ -129,14 +129,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		slice := result.Entries
-		if slice == nil {
-			slice = []logging.Entry{}
-		}
 		resp := map[string]any{
 			"ok":              true,
-			"items":           slice,
-			"count":           len(slice),
+			"items":           result.Entries,
+			"count":           len(result.Entries),
 			"total":           result.Total,
 			"capacity":        result.Capacity,
 			"page":            page,
@@ -158,7 +154,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			resp["partial"] = true
 		}
 		if !itemsOnly {
-			resp["logs"] = slice // Legacy alias; the console already reads items.
+			resp["logs"] = result.Entries // Legacy alias; the console already reads items.
 		}
 		s.writeReportJSON(w, r, resp)
 	case path == "/stream":

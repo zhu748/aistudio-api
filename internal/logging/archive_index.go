@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -42,25 +41,25 @@ var archiveIndexes struct {
 	generation uint64
 }
 
-// Prefer an exact hit; otherwise return the largest cached complete prefix
-// of the same active file. The caller verifies every prefix byte before reuse.
-func cachedArchiveIndex(info os.FileInfo, filter archiveFilter, end int, active bool) (archiveIndex, bool) {
-	archiveIndexes.Lock()
-	defer archiveIndexes.Unlock()
-	var prefix archiveIndex
-	for _, index := range archiveIndexes.slots {
-		if index.info == nil || index.filter != filter || !os.SameFile(info, index.info) {
-			continue
-		}
-		size := index.info.Size()
-		if info.Size() == size && len(index.items) >= min(end, index.total) && info.ModTime().Equal(index.info.ModTime()) {
-			return index, true
-		}
-		if active && index.canExtend && size < info.Size() && (prefix.info == nil || size > prefix.info.Size()) {
-			prefix = index
+// Keep one slot per file and filter. Every cached heap covers the first
+// min(total, archiveIndexDepth) matches, regardless of the requested page.
+func archiveSlotLocked(info os.FileInfo, filter archiveFilter) *archiveIndex {
+	for i := range archiveIndexes.slots {
+		slot := &archiveIndexes.slots[i]
+		if slot.info != nil && slot.filter == filter && os.SameFile(slot.info, info) {
+			return slot
 		}
 	}
-	return prefix, false
+	return nil
+}
+
+func cachedArchiveIndex(info os.FileInfo, filter archiveFilter) archiveIndex {
+	archiveIndexes.Lock()
+	defer archiveIndexes.Unlock()
+	if index := archiveSlotLocked(info, filter); index != nil {
+		return *index
+	}
+	return archiveIndex{}
 }
 
 func rememberArchiveIndex(index archiveIndex) uint64 {
@@ -70,14 +69,12 @@ func rememberArchiveIndex(index archiveIndex) uint64 {
 		archiveIndexes.generation++
 		index.lineage = archiveIndexes.generation
 	}
-	for i, prior := range archiveIndexes.slots {
-		if prior.info != nil && prior.filter == index.filter && os.SameFile(prior.info, index.info) {
-			archiveIndexes.slots[i] = index
-			return index.lineage
-		}
+	slot := archiveSlotLocked(index.info, index.filter)
+	if slot == nil {
+		slot = &archiveIndexes.slots[archiveIndexes.next]
+		archiveIndexes.next = (archiveIndexes.next + 1) % len(archiveIndexes.slots)
 	}
-	archiveIndexes.slots[archiveIndexes.next] = index
-	archiveIndexes.next = (archiveIndexes.next + 1) % len(archiveIndexes.slots)
+	*slot = index
 	return index.lineage
 }
 
@@ -105,7 +102,7 @@ func verifyArchivePrefix(ctx context.Context, file *os.File, index archiveIndex,
 func (h *archiveLocators) offer(loc archiveLocator, end int) {
 	if len(h.items) < end {
 		heap.Push(h, loc)
-	} else if end > 0 && h.compare(loc, h.items[0]) < 0 {
+	} else if h.compare(loc, h.items[0]) < 0 {
 		h.items[0] = loc
 		heap.Fix(h, 0)
 	}
@@ -115,46 +112,22 @@ func (h *archiveLocators) offer(loc archiveLocator, end int) {
 // decoding, so a hit in a key, duplicate field or metadata is not enough.
 func (f *entryMatcher) archiveMayMatch(line []byte) bool {
 	// Don't size scratch space to an unusually large legacy record.
-	if len(line) > 64<<10 || bytes.Contains(line, []byte(f.search)) {
-		return true
-	}
-	lower := slices.Grow(f.lower[:0], len(line))
-	for len(line) > 0 {
-		if c := line[0]; c < utf8.RuneSelf {
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			lower = append(lower, c)
-			line = line[1:]
-		} else {
-			r, n := utf8.DecodeRune(line)
-			lower = utf8.AppendRune(lower, unicode.ToLower(r))
-			line = line[n:]
-		}
-	}
-	f.lower = lower
-	return bytes.Contains(lower, []byte(f.search))
-}
-
-type archiveSeed struct {
-	index archiveIndex
-	hit   bool
+	return len(line) > 64<<10 || bytes.Contains(line, []byte(f.search)) || f.containsLower(line, 0)
 }
 
 func (filter archiveFilter) cacheable(end int) bool {
 	return end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.categoryExact)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
 }
 
-func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int, active bool, pinned *archiveSeed) (int, uint64, error) {
+func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int, active bool, pinned *archiveIndex) (int, uint64, error) {
 	cacheable := filter.cacheable(end)
 	var index archiveIndex
-	var hit bool
 	if pinned != nil {
-		index, hit = pinned.index, pinned.hit
+		index = *pinned
 	} else if cacheable {
-		index, hit = cachedArchiveIndex(info, filter, end, active)
+		index = cachedArchiveIndex(info, filter)
 	}
-	if !hit {
+	if index.info == nil || index.info.Size() != info.Size() || !index.info.ModTime().Equal(info.ModTime()) {
 		prefix := index
 		index = archiveIndex{filter: filter, info: info}
 		// For deep pages stream directly into the global heap. A cached heap
@@ -169,7 +142,7 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 		var start int64
 		if cacheable && active {
 			digest = sha256.New()
-			if prefix.info != nil {
+			if prefix.canExtend && prefix.info.Size() < info.Size() {
 				matched, err := verifyArchivePrefix(ctx, file, prefix, digest)
 				if err != nil {
 					return 0, 0, err

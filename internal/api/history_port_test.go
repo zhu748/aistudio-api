@@ -137,7 +137,7 @@ func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
 		var page map[string]any
 		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
 			page["source"] != source || page["dropped"] != dropped || page["total"] != rows ||
-			page["count"] != rows || !reflect.DeepEqual(page["logs"], page["items"]) {
+			page["count"] != rows || page["items"] == nil || !reflect.DeepEqual(page["logs"], page["items"]) {
 			t.Fatalf("want %s, rows=%v, dropped=%v; got %d %s", source, rows, dropped, w.Code, w.Body)
 		}
 	}
@@ -152,6 +152,7 @@ func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
 	if err := logging.StartArchive(good); err != nil {
 		t.Fatal(err)
 	}
+	check("archive", 0, 0)
 	logging.WithContext("INFO", "requests", "source-test", "", "", "on disk")
 	logging.Clear()
 	check("archive", 1, 0)
