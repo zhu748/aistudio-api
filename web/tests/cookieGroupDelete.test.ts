@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createPinia, setActivePinia } from 'pinia'
 import { effectScope } from 'vue'
 import { accountsApi, type CookieGroupPreview } from '../src/api/accounts.ts'
-import { getToken, setToken } from '../src/api/client.ts'
+import { getToken, setToken, setUnauthorizedHandler } from '../src/api/client.ts'
 import { useCookieGroupDelete } from '../src/components/accounts/useCookieGroupDelete.ts'
 import { systemApi } from '../src/api/system.ts'
 import { useToastStore } from '../src/stores/toast.ts'
@@ -67,6 +67,67 @@ for (const late of ['success', 'failure'] as const) {
   })
 }
 
+for (const id of ['inside', 'other']) {
+  test(`closing aborts only the dismissed GET; a late 401 cannot retire the new ${id} read`, async () => {
+    const ui = setup()
+    ui.preview.mockRestore() // Use the real request path, including the 401 handler.
+    const old = gate<Response>(), current = gate<Response>()
+    const fetch = spyOn(globalThis, 'fetch').mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+    const unauthorized = mock(() => {})
+    setUnauthorizedHandler(unauthorized)
+    try {
+      const first = ui.previewGroupDelete('inside')
+      ui.cancelGroupDelete()
+      const stopped = fetch.mock.calls[0]![1]?.signal?.aborted
+      const next = ui.previewGroupDelete(id)
+      old.resolve(new Response(null, { status: 401 }))
+      await first
+      const pending = ui.groupDelete.value
+      current.resolve(Response.json({ ...snapshot(), profiles_checked: true }))
+      await next
+      expect(unauthorized).not.toHaveBeenCalled()
+      expect(stopped).toBe(true)
+      expect(fetch.mock.calls.map(([url, init]) => [init?.method ?? 'GET', url, init?.signal?.aborted])).toEqual([
+        ['GET', '/api/accounts/group/inside/members', true],
+        ['GET', `/api/accounts/group/${id}/members`, false],
+      ])
+      expect(pending?.id).toBe(id)
+      expect(pending?.preview).toBeUndefined()
+      expect(ui.groupDelete.value?.preview?.members).toEqual(snapshot().members)
+      expect(ui.errors()).toHaveLength(0)
+      expect(ui.write).not.toHaveBeenCalled()
+    } finally {
+      setUnauthorizedHandler(null)
+      ui.scope.stop()
+    }
+  })
+}
+
+test('a late body cannot detach the next read from its cancel button', async () => {
+  const ui = setup()
+  ui.preview.mockRestore()
+  const body = gate<string>(), reading = gate<void>(), next = gate<Response>()
+  const response = new Response()
+  spyOn(response, 'text').mockImplementation(() => { reading.resolve(); return body.promise })
+  const fetch = spyOn(globalThis, 'fetch').mockResolvedValueOnce(response).mockReturnValueOnce(next.promise)
+  try {
+    const first = ui.previewGroupDelete('inside')
+    await reading.promise
+    ui.cancelGroupDelete()
+    const second = ui.previewGroupDelete('inside')
+    body.resolve(JSON.stringify({ ...snapshot(), profiles_checked: true }))
+    await first
+    expect(ui.groupDelete.value?.preview).toBeUndefined()
+    ui.cancelGroupDelete()
+    next.resolve(Response.json({ detail: 'late failure' }, { status: 503 }))
+    await second
+    expect(fetch.mock.calls.map(([, init]) => init?.signal?.aborted)).toEqual([true, true])
+    expect(ui.groupDelete.value).toBeNull()
+    expect(ui.errors()).toHaveLength(0)
+    expect(ui.write).not.toHaveBeenCalled()
+  } finally { ui.scope.stop() }
+})
+
 for (const fault of ['read fails', 'empty members', 'missing revision']) {
   test(`${fault}: no fallback to cached table or unconditional DELETE`, async () => {
     const ui = setup()
@@ -128,8 +189,12 @@ test('navigating away while the preview is pending cannot reopen or authorize a 
   ui.preview.mockReturnValueOnce(read.promise)
   const p = ui.previewGroupDelete('inside')
   ui.scope.stop()
+  const stopped = ui.preview.mock.calls[0]![1]?.aborted
   read.resolve(snapshot())
   await p
+  await ui.previewGroupDelete('other')
+  expect(stopped).toBe(true)
+  expect(ui.preview).toHaveBeenCalledTimes(1)
   expect(ui.groupDelete.value).toBeNull()
   await ui.confirmGroupDelete()
   expect(ui.write).not.toHaveBeenCalled()

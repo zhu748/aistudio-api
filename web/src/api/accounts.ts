@@ -151,8 +151,8 @@ export const accountsApi = {
       body: JSON.stringify(req),
     })
   },
-  async previewCookieGroup(cookieId: string): Promise<unknown> {
-    const preview = await request<{ profiles_checked?: boolean }>(groupMembersPath(cookieId))
+  async previewCookieGroup(cookieId: string, signal?: AbortSignal): Promise<unknown> {
+    const preview = await request<{ profiles_checked?: boolean }>(groupMembersPath(cookieId), { signal })
     if (preview?.profiles_checked !== true) throw new Error('无法核对整组账号资料，请升级服务后再删除。')
     return preview
   },
