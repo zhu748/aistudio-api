@@ -957,6 +957,63 @@ test('a broken active list never replaces the previous snapshot, even across loc
   expect(ui.state.visibleActive.value).toEqual([])
 })
 
+test('typing in the request filter and receiving unrelated results leave live rows alone', () =>
+  withReturn(async () => {
+    let reads = 0
+    const item = { ...current, get elapsed_ms() { reads++; return 123 } }
+    const active = spyOn(operationsApi, 'active').mockResolvedValueOnce({ items: [item], total: 1 })
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    await flush()
+    expect(root.label).toContain('123ms')
+    expect(reads).toBeGreaterThan(0)
+    reads = 0
+
+    const input = root.find('form')[0].find('input')[0]
+    for (const letter of 'draft') {
+      input.value += letter
+      input.dispatchEvent(new Event('input'))
+      await nextTick()
+    }
+    ui.options[0].reply(choices)
+    await flush()
+    ui.history[0].reply(page(1, 2))
+    await flush()
+    expect(root.label).toContain('筛选条件已修改')
+    expect(root.label).toContain('row_0')
+    expect(root.label).toContain('123ms')
+    expect(active).toHaveBeenCalledTimes(1)
+    expect(reads).toBe(0)
+  }))
+
+test('a failed read marks unchanged live rows stale; a fresh snapshot updates the same button', () =>
+  withReturn(async () => {
+    const root = new Node('root')
+    const ui = setup({}, createPinia(), undefined, root)
+    const live = () => root.find('section').find(n => n.props['aria-labelledby'] === 'active-requests-title')!
+    ui.active[0].reply({ total: 1, items: [current] })
+    ui.history[0].reply(page(1, 0))
+    ui.options[0].reply(opts)
+    await flush()
+    const row = live().find('button')[0]
+    expect(row.label).not.toContain('上次状态')
+    const retry = refreshCurrentPage()
+    ui.active[1].fail(new Error('offline'))
+    ui.history[1].reply(page(1, 0))
+    ui.options[1].reply(opts)
+    expect(await retry).toBe(false)
+    expect(row.label).toContain('上次状态')
+    expect(live().find('h2')[0].label).toContain('上次读取')
+    const recover = refreshCurrentPage()
+    ui.active[2].reply({ total: 1, items: [{ ...current, elapsed_ms: 32000, stage: 'streaming' }] })
+    ui.history[2].reply(page(1, 0))
+    ui.options[2].reply(opts)
+    expect(await recover).toBe(true)
+    expect(live().find('button')[0] === row).toBe(true)
+    expect(live().label).not.toContain('上次')
+    expect(row.label).toContain('流式输出 · 32.00s')
+  }))
+
 test.each(['refresh', 'poll'])('a failed active %s labels old rows, removes completed IDs and keeps the right detail', mode =>
   withReturn(async () => {
     const root = new Node('root')

@@ -1078,9 +1078,11 @@ usePageRefresh(refresh)
     >
       执行中状态暂不可用：{{ activeError }}
     </p>
+    <!-- Rows are immutable. A failed refresh relabels the last good rows in place. -->
     <section
       v-if="visibleActive.length"
       ref="activeSection"
+      v-memo="[visibleActive, activeError]"
       tabindex="-1"
       class="space-y-3 rounded-2xl border border-brand-100 bg-brand-50/70 p-4 sm:p-5 focus:[overflow-anchor:none]"
       aria-labelledby="active-requests-title"

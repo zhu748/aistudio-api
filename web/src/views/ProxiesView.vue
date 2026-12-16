@@ -407,8 +407,10 @@ usePageRefresh(refresh)
         </SettingsCardHeader>
       </div>
 
+      <!-- Only a new status or a diagnostic state change affects the grouped rows. -->
       <div
         v-if="exitGroups.length"
+        v-memo="[exitGroups, testing]"
         class="overflow-x-auto"
         role="region"
         aria-label="账号出口路由表"

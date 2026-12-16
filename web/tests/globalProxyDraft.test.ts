@@ -83,6 +83,8 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
   const diagnostics = () => nodes.filter(n => n.tag === 'button' && n.attached && n !== refresh && n !== button)
   return { read, edit, link, initialReads,
     test: (index = 0) => diagnostics()[index].fire('onClick', {}),
+    groupTitles: () => nodes.filter(n => n.attached && n.tag === 'span' && n.props.title).map(n => n.props.title),
+    groupButtons: () => diagnostics().slice(2).map(n => n.props.loading ? 'loading' : n.props.disabled ? 'disabled' : 'ready'),
     testBusy: () => diagnostics().some(n => n.props.loading),
     compose: () => form.fire('onCompositionstart', { target: input }), locked: () => !!(button.props.disabled || button.props.loading),
     model: () => field.props.modelValue, saving: () => button.props.loading,
@@ -794,6 +796,45 @@ test('same URL jump restores only the originating link, not the visit sharing it
 type Diagnostic = Awaited<ReturnType<typeof operationsApi.testProxy>>
 const report = (proxy: string): Diagnostic => ({
   proxy, effective_proxy: proxy, checks: [{ name: 'route', ok: true, elapsed_ms: 0.5 }],
+})
+
+test('editing the input does not rebuild exit titles; the next status owns names and diagnostic targets', async () => {
+  let reads = 0
+  const accounts = shared.accounts.map(item => ({
+    ...item, get name() { reads++; return item.name },
+  }))
+  const ui = await form(Promise.resolve({ ...shared, accounts }))
+  expect(ui.groupTitles()).toEqual(['example-first（启用）、example-second（启用）'])
+  expect(reads).toBeGreaterThan(0)
+  reads = 0
+  for (const draft of [b, '', a]) await ui.edit(draft)
+  expect(reads).toBe(0)
+  expect(ui.read).not.toHaveBeenCalled()
+
+  const changed = [{ ...shared.accounts[0], enabled: false, name: 'other' }, shared.accounts[1]]
+  ui.read.mockResolvedValueOnce({ ...shared, accounts: changed })
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(ui.groupTitles()).toEqual(['other（停用）、example-second（启用）'])
+  const api = spyOn(operationsApi, 'testProxy').mockResolvedValueOnce(report(a))
+  await ui.test(2)
+  expect(api.mock.calls[0][0]).toEqual({ account_id: 'second' })
+})
+
+test.each([0, 1, 2, 3])('exit rows reflect diagnostic %i and its completion, even while editing', async index => {
+  const accounts = [shared.accounts[0], { ...shared.accounts[1], proxy: b }]
+  const ui = await form(Promise.resolve({ ...shared, accounts }))
+  const check = Promise.withResolvers<Diagnostic>()
+  spyOn(operationsApi, 'testProxy').mockReturnValueOnce(check.promise)
+  const pending = ui.test(index)
+  await nextTick()
+  const busy = [2, 3].map(i => i === index ? 'loading' : 'disabled')
+  expect(ui.groupButtons()).toEqual(busy)
+  await ui.edit(b)
+  const ready = ['ready', 'ready']
+  expect(ui.groupButtons()).toEqual(index === 0 ? ready : busy)
+  check.resolve(report(a))
+  await pending; await nextTick()
+  expect(ui.groupButtons()).toEqual(ready)
 })
 
 test.each([true, false])('editing the tested draft releases the button; only its replacement owns the result (old first %p)', async oldFirst => {
