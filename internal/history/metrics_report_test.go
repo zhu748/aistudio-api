@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func TestMetricsEpochAndUnnamedGroups(t *testing.T) {
@@ -72,5 +73,33 @@ func BenchmarkDashboardEncode(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestMetricsAccountPairOutcomes(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
+	t.Cleanup(s.Close)
+	now := float64(time.Now().Unix())
+	for i, r := range []struct{ model, account, result string }{
+		{"x", "a", "success"}, {"x", "b", "Success"}, {"models/x", "a", "rate_limited"},
+		{"x", "b", "other"}, {"x", "a", ""}, {"y", "a", "success"},
+	} {
+		s.Finish(Record{RequestID: strconv.Itoa(i), StartedAt: now, Model: r.model, AccountID: r.account, Result: r.result})
+	}
+	m, err := s.Metrics(now, now, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := m.Models["x"]
+	if x == nil || x.Success != 1 || x.RateLimited != 1 || x.Errors != 3 || x.SuccessRate != 20.0 || len(x.Accounts) != 2 {
+		t.Fatalf("model: %+v", x)
+	}
+	pairs := map[string]MetricRow{}
+	for _, p := range x.Accounts {
+		pairs[p.AccountID] = p
+	}
+	if a, b := pairs["a"], pairs["b"]; a.Success != 1 || a.RateLimited != 1 || a.Errors != 1 || a.Results["error"] != 1 ||
+		b.Success != 0 || b.RateLimited != 0 || b.Errors != 2 || b.Results["Success"] != 1 || len(b.Results) != 2 {
+		t.Fatalf("pairs: %+v", pairs)
 	}
 }
