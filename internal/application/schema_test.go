@@ -55,3 +55,36 @@ func TestNestedSchemaNotes(t *testing.T) {
 		check(EncodeResponseSchema(schema, "")[wire.SchemaDescription], responseSchemaNote, tc.response)
 	}
 }
+
+func TestSchemaPointerResolution(t *testing.T) {
+	target := map[string]any{"type": "integer", "description": "from target"}
+	defs := map[string]any{"a/b": []any{
+		map[string]any{"~1": map[string]any{"~": map[string]any{"": target}}},
+		map[string]any{"$ref": "#/$defs/a~1b/1"},
+	}}
+	for _, tc := range []struct {
+		ref, description, want string
+	}{
+		{"#/$defs/a~1b/0/~01/~0/", "  ", "from target"},
+		{"#/$defs/a~1b/0/~01/~0/", "override", "override"},
+		{"#/$defs/a~1b/1", "", ""},        // cycle
+		{"#/$defs/a~1b/2", "", ""},        // missing index
+		{"#/$defs/a~1b/0/~1/~0/", "", ""}, // slash is not the literal ~1
+		{"other#/$defs/a~1b/0/~01/~0/", "", ""},
+	} {
+		schema := map[string]any{"$ref": tc.ref, "$defs": defs, "description": tc.description}
+		out := EncodeResponseSchema(schema, "")
+		if tc.want == "" {
+			raw, err := json.Marshal(schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.want = responseSchemaNote + string(raw)
+		} else if out[wire.SchemaType] != 3 {
+			t.Errorf("%s: missing integer target: %v", tc.ref, out)
+		}
+		if len(out) <= wire.SchemaDescription || out[wire.SchemaDescription] != tc.want {
+			t.Errorf("%s: got %v, want %s", tc.ref, out, tc.want)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package application
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -27,18 +28,15 @@ func EncodeSchemaToWire(schema map[string]any) []any {
 	return encodeSchema(schema, schema, map[string]bool{}, 0)
 }
 
-func unescapeJSONPointer(token string) string {
-	return strings.NewReplacer("~1", "/", "~0", "~").Replace(token)
-}
-
-func lookupJSONPointer(root map[string]any, ref string) (map[string]any, bool) {
-	if root == nil || !strings.HasPrefix(ref, "#/") {
+func lookupJSONPointer(root map[string]any, ref string, active map[string]bool) (map[string]any, bool) {
+	path, local := strings.CutPrefix(ref, "#/")
+	if !local || active[ref] {
 		return nil, false
 	}
-	parts := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
 	var cur any = root
-	for _, raw := range parts {
-		token := unescapeJSONPointer(raw)
+	for token := range strings.SplitSeq(path, "/") {
+		// Split before unescaping, and decode ~1 first so ~01 stays a literal ~1.
+		token = strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
 		switch node := cur.(type) {
 		case map[string]any:
 			v, ok := node[token]
@@ -68,28 +66,25 @@ func resolveSchemaRef(schema, root map[string]any, visiting map[string]bool) (ma
 		if !ok {
 			ref, ok = firstString(cur["ref"])
 		}
-		if !ok || !strings.HasPrefix(ref, "#/") || visiting[ref] {
+		if !ok {
 			break
 		}
-		target, found := lookupJSONPointer(root, ref)
+		target, found := lookupJSONPointer(root, ref, visiting)
 		if !found {
 			break
 		}
 		visiting[ref] = true
 		refs = append(refs, ref)
 		merged := make(map[string]any, len(target)+len(cur))
-		for k, v := range target {
-			merged[k] = v
-		}
+		maps.Copy(merged, target)
 		for k, v := range cur {
-			if k == "$ref" || k == "ref" || k == "$defs" || k == "definitions" || k == "defs" {
+			switch k {
+			case "$ref", "ref", "$defs", "definitions", "defs":
 				continue
-			}
-			if k == "description" {
-				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-					merged[k] = v
+			case "description":
+				if s, _ := v.(string); strings.TrimSpace(s) == "" {
+					continue
 				}
-				continue
 			}
 			merged[k] = v
 		}
@@ -134,9 +129,7 @@ func collapseNullableCombiner(schema map[string]any) (map[string]any, bool) {
 		}
 		if len(nonNull) == 1 {
 			merged := make(map[string]any, len(nonNull[0])+len(schema))
-			for k, v := range nonNull[0] {
-				merged[k] = v
-			}
+			maps.Copy(merged, nonNull[0])
 			for k, v := range schema {
 				if k == key {
 					continue
@@ -150,9 +143,7 @@ func collapseNullableCombiner(schema map[string]any) (map[string]any, bool) {
 		}
 		if len(nonNull) > 1 {
 			cp := make(map[string]any, len(schema)+1)
-			for k, v := range schema {
-				cp[k] = v
-			}
+			maps.Copy(cp, schema)
 			kept := make([]any, len(nonNull))
 			for i, b := range nonNull {
 				kept[i] = b
@@ -692,15 +683,7 @@ func checkSchemaExpandable(schema map[string]any) schemaExpandStatus {
 			}
 		case map[string]any:
 			if ref, ok := x["$ref"].(string); ok && ref != "" {
-				if !strings.HasPrefix(ref, "#/") {
-					status.cyclicOrUnresolved = true
-					return
-				}
-				if active[ref] {
-					status.cyclicOrUnresolved = true
-					return
-				}
-				target, found := lookupJSONPointer(schema, ref)
+				target, found := lookupJSONPointer(schema, ref, active)
 				if !found {
 					status.cyclicOrUnresolved = true
 					return
