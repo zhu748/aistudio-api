@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, shallowReactive } from 'vue'
+import { createRenderer, h, isVNode, nextTick, shallowReactive } from 'vue'
 import { routeLocationKey, type RouteLocationNormalizedLoaded } from 'vue-router'
 import { createHistoryReturns } from '../src/composables/historyEntry.ts'
 import { compileScript, parse } from 'vue/compiler-sfc'
@@ -65,7 +65,8 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
   const app = renderer.createApp(Page)
   if (slot) app.provide(proxyOverviewKey, slot)
   if (route) app.provide(routeLocationKey, route as RouteLocationNormalizedLoaded)
-  app.use(createPinia()); app.component('RouterLink', { render: () => h('a') }); app.mount(new Host('root'))
+  app.use(createPinia()); app.component('RouterLink', { render: () => h('a') })
+  const page = app.mount(new Host('root'))
   unmount = () => { app.unmount(); unmount = undefined }
   await nextTick()
   const initialReads = read.mock.calls.length
@@ -94,6 +95,8 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
     displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
     facts: () => nodes.filter(n => n.attached && n.tag === 'dd').map(n => n.text.trim()),
     text: () => nodes.filter(n => n.attached).map(n => n.text).join(' '),
+    renderCache: page.$.renderCache,
+    headers: () => nodes.filter(n => n.attached && n.tag === 'th'),
     table: () => nodes.find(n => n.attached && n.props.role === 'region'),
     rowAction: () => diagnostics()[2],
     hasRows: () => nodes.some(n => n.attached && n.tag === 'tbody'),
@@ -431,6 +434,40 @@ const shared = {
     account_id: id, name: 'example-' + id, proxy: a, source: 'global', enabled: true,
   })),
 }
+
+test('a confirmed empty pool releases the old route table; late rows cannot restore it', async () => {
+  const ui = await form(Promise.resolve(shared))
+  const table = ui.table()!
+  expect(table).toBeDefined()
+  const late = Promise.withResolvers<ProxyStatus>()
+  ui.read.mockReturnValueOnce(late.promise).mockResolvedValueOnce(status)
+  const pending = ui.localRefresh()
+  await nextTick()
+  expect(ui.table()).toBe(table)
+  expect(await refreshCurrentPage()).toBe(true)
+  late.resolve(shared)
+  expect(await pending).toBe(refreshSuperseded)
+  await nextTick()
+  expect(ui.table()).toBeUndefined()
+  expect(ui.text()).toContain('导入账号后')
+
+  // Even after removal, a cached static header can hold a descendant's el
+  // in production. Development builds can clone the header before mounting.
+  function retainsTable(value: unknown): boolean {
+    if (Array.isArray(value)) return value.some(retainsTable)
+    if (!isVNode(value)) return false
+    return value.type === 'thead' || table.contains(value.el) || retainsTable(value.children)
+  }
+  expect(ui.renderCache.some(retainsTable)).toBe(false)
+
+  ui.read.mockResolvedValueOnce({ ...shared, accounts: [shared.accounts[1]] })
+  expect(await refreshCurrentPage()).toBe(true)
+  await nextTick()
+  expect(ui.table()).not.toBe(table)
+  expect(ui.headers().map(h => h.text.trim())).toEqual(['有效出口', '来源', '共用账号', '诊断'])
+  expect(ui.headers().every(h => h.props.scope === 'col')).toBe(true)
+  expect(ui.groupTitles()).toEqual(['example-second（启用）'])
+})
 
 test('first load and failed read show no assumed route, bridge installation, or empty pool', async () => {
   const first = Promise.withResolvers<ProxyStatus>()

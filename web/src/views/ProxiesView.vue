@@ -23,6 +23,15 @@ const { testing: checking, source, checks, checkedProxy, run, reset } = useProxy
 const testing = computed(() => checking.value ? source.value : undefined)
 const error = ref('')
 
+// A static header can keep the detached route table and its row actions
+// alive after a successful read returns no accounts.
+const routeColumns = [
+  ['有效出口', 'p-3 pl-4 sm:pl-5'],
+  ['来源', 'whitespace-nowrap p-3'],
+  ['共用账号', 'whitespace-nowrap p-3'],
+  ['诊断', 'whitespace-nowrap p-3 pr-4 sm:pr-5'],
+] as const
+
 /** 出口分组：同一有效出口（含「直连」）聚合为一行，避免多账号共用
  * 一条代理时表格里出现大量重复行；enabledCount 供徽标展示，
  * probeAccountId 取组内首个启用账号用于实际路由诊断。 */
@@ -421,28 +430,12 @@ usePageRefresh(refresh)
           <thead class="bg-slate-50 text-slate-600">
             <tr>
               <th
+                v-for="[label, style] in routeColumns"
+                :key="label"
                 scope="col"
-                class="p-3 pl-4 sm:pl-5"
+                :class="style"
               >
-                有效出口
-              </th>
-              <th
-                scope="col"
-                class="whitespace-nowrap p-3"
-              >
-                来源
-              </th>
-              <th
-                scope="col"
-                class="whitespace-nowrap p-3"
-              >
-                共用账号
-              </th>
-              <th
-                scope="col"
-                class="whitespace-nowrap p-3 pr-4 sm:pr-5"
-              >
-                诊断
+                {{ label }}
               </th>
             </tr>
           </thead>
