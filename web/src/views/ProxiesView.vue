@@ -65,7 +65,7 @@ const totalAccounts = computed(() => status.value?.accounts.length ?? 0)
 
 const reads = useReadOwner()
 const slot = inject(proxyOverviewKey, null)
-const { editor, activateEditor, clearEditor } = useProxyScroll(
+const { routeTable, editor, activateEditor, clearEditor } = useProxyScroll(
   slot?.scroll, () => loading.value ? undefined : !!status.value && !error.value,
 )
 const session = getTokenGeneration()
@@ -410,6 +410,7 @@ usePageRefresh(refresh)
       <!-- Only a new status or a diagnostic state change affects the grouped rows. -->
       <div
         v-if="exitGroups.length"
+        ref="routeTable"
         v-memo="[exitGroups, testing]"
         class="overflow-x-auto"
         role="region"

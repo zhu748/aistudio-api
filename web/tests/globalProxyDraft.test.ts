@@ -35,8 +35,10 @@ afterEach(() => { unmount?.(); cleanup?.(); cleanup = undefined; mock.restore() 
 
 async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, route?: ReturnType<typeof navigation>['route']) {
   const input = { value: '' }, select = { value: 'auto' }
-  class Host {
-    constructor(readonly tag: string) {}
+  class Host extends EventTarget {
+    constructor(readonly tag: string) { super() }
+    scrollLeft = 0
+    contains(node: Host | null): boolean { return node === this || !!node?.parent && this.contains(node.parent) }
     parent: Host | null = null
     get attached(): boolean { return this.tag === 'root' || !!this.parent?.attached }
     text = ''
@@ -92,6 +94,8 @@ async function form(initial?: Promise<ProxyStatus>, slot?: ProxyOverviewSlot, ro
     displayed: () => displayed.text, alert: () => nodes.find(n => n.parent && n.props.role === 'alert')?.text,
     facts: () => nodes.filter(n => n.attached && n.tag === 'dd').map(n => n.text.trim()),
     text: () => nodes.filter(n => n.attached).map(n => n.text).join(' '),
+    table: () => nodes.find(n => n.attached && n.props.role === 'region'),
+    rowAction: () => diagnostics()[2],
     hasRows: () => nodes.some(n => n.attached && n.tag === 'tbody'),
     summary: () => nodes.find(n => n.attached && n.props.title === '账号出口路由')?.props.description,
     submit: () => form.fire('onSubmit', { currentTarget: form, preventDefault() {} }),
@@ -586,10 +590,11 @@ function navigation() {
   }
 }
 
-async function delayedReturn() {
+async function delayedReturn(left = 0, top = 2191) {
   const nav = navigation()
-  await nav.mount()
-  nav.viewport.scrollY = 2191
+  const first = await nav.mount()
+  first.table()!.scrollLeft = left
+  nav.viewport.scrollY = top
   await nav.go(2, '/accounts', true)
   nav.viewport.scrollY = 0
   await nav.go(1)
@@ -599,6 +604,99 @@ async function delayedReturn() {
   expect(nav.stops).toEqual([])
   return { ...nav, ui, pending }
 }
+
+test.each([[0, 92], [2191, -52]])('restore top %i and signed table offset %i only once', async (top, left) => {
+  const { ui, pending, viewport } = await delayedReturn(left, top)
+  pending.resolve(shared)
+  await pending.promise; await nextTick()
+  const table = ui.table()!
+  expect([viewport.scrollY, table.scrollLeft]).toEqual([top, left])
+  table.scrollLeft = 23
+  ui.read.mockResolvedValueOnce(shared)
+  await refreshCurrentPage(); await nextTick()
+  expect(ui.table()?.scrollLeft).toBe(23)
+  expect(ui.read).toHaveBeenCalledTimes(1)
+})
+
+test.each(['main', 'navigation', 'blur'])('pending table return after %s focus', async mode => {
+  const { ui, pending, doc, viewport } = await delayedReturn(92)
+  doc.activeElement = { closest: (tag: string) => tag === 'main' && mode === 'main' }
+  viewport.dispatchEvent(new Event(mode === 'blur' ? 'blur' : 'focusin'))
+  doc.activeElement = doc.body
+  pending.resolve(shared)
+  await pending.promise; await nextTick()
+  expect([viewport.scrollY, ui.table()?.scrollLeft]).toEqual(mode === 'navigation' ? [2191, 92] : [0, 0])
+})
+
+test('an empty result consumes both offsets; no delayed pan when routes appear', async () => {
+  const { ui, pending } = await delayedReturn(92)
+  pending.resolve(status)
+  await pending.promise; await nextTick()
+  expect(ui.table()).toBeUndefined()
+  ui.read.mockResolvedValueOnce(shared)
+  await refreshCurrentPage(); await nextTick()
+  expect(ui.table()?.scrollLeft).toBe(0)
+})
+
+test('a rapid traversal preserves a pending horizontal-only return, not the empty placeholder', async () => {
+  const { go, mount, pending } = await delayedReturn(91, 0)
+  await go(2, '/accounts')
+  await go(1)
+  const ui = await mount()
+  pending.resolve(shared)
+  await pending.promise; await nextTick()
+  expect(ui.table()?.scrollLeft).toBe(91)
+  expect(ui.read).not.toHaveBeenCalled()
+})
+
+async function secondListing(left: number) {
+  const nav = navigation()
+  const first = await nav.mount()
+  first.table()!.scrollLeft = left
+  nav.viewport.scrollY = 1320
+  await nav.go(2, '/accounts', true)
+  nav.viewport.scrollY = 0
+  await nav.go(3, '/proxies', true)
+  const ui = await nav.mount()
+  const table = ui.table()!
+  table.scrollLeft = 38
+  return { ...nav, ui, table }
+}
+
+test.each([0, 92])('same URL traversals keep each table offset (%i) without another read', async left => {
+  const { go, ui, table } = await secondListing(left)
+  await go(1)
+  expect(table.scrollLeft).toBe(left)
+  await go(3)
+  expect(table.scrollLeft).toBe(38)
+  expect(ui.read).not.toHaveBeenCalled()
+})
+
+test('a direct jump does not pan away from a focused diagnostic button', async () => {
+  const { go, ui, doc, table } = await secondListing(0)
+  doc.activeElement = ui.rowAction()
+  await go(1)
+  expect(table.scrollLeft).toBe(38)
+  expect(doc.activeElement).toBe(ui.rowAction())
+})
+
+test.each(['unchanged', 'moved', 'back at zero'])('direct jump during refresh respects the reused table (%s)', async mode => {
+  const { go, ui, viewport, table } = await secondListing(92)
+  const result = Promise.withResolvers<ProxyStatus>()
+  ui.read.mockReturnValueOnce(result.promise)
+  const refresh = refreshCurrentPage()
+  await go(1)
+  expect(table.scrollLeft).toBe(0)
+  if (mode !== 'unchanged') table.scrollLeft = 36
+  if (mode === 'back at zero') {
+    table.dispatchEvent(new Event('scroll'))
+    table.scrollLeft = 0
+  }
+  result.resolve(shared)
+  await refresh; await nextTick()
+  expect([viewport.scrollY, table.scrollLeft]).toEqual(mode === 'unchanged' ? [1320, 92] : [0, mode === 'moved' ? 36 : 0])
+  expect(ui.read).toHaveBeenCalledTimes(1)
+})
 
 test('restore only after the validated rows render, never again on refresh', async () => {
   const { ui, pending, viewport } = await delayedReturn()
