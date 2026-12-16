@@ -147,7 +147,7 @@ test('only paging and retries reuse sent filters; delayed scope queries and row 
   props.model = ' B '; await nextTick()
   d.search.value = 'first'; d.level.value = 'WARNING'
   jest.advanceTimersByTime(300); await nextTick()
-  expect(sent()).toEqual({ page: '1', search: 'first', level: 'WARNING', model: ' B ', category: 'model', request_id: '', account_id: '' })
+  expect(sent()).toEqual({ page: '1', with_positions: '1', search: 'first', level: 'WARNING', model: ' B ', category: 'model', request_id: '', account_id: '' })
   d.search.value = 'draft'; d.level.value = 'ERROR'
   read.mockResolvedValueOnce(archiveResult(2)).mockResolvedValueOnce(archiveResult(2))
   expect(await d.turn(1)).toBe(true)
@@ -2597,10 +2597,11 @@ const previewPage = () => ({ ...archiveResult(2), source: 'archive' as const })
 
 test('only a small settled file page can pass to the live tab; never a draft, partial page or response envelope', async () => {
   const page = previewPage()
-  const { d, read } = panel(bookmark, Promise.resolve({ ...page, alias: ['ignored'] }))
+  const { d, read } = panel(bookmark, Promise.resolve({ ...page, alias: ['ignored'], positions: ['x'.repeat(22)] }))
   await flushRefreshFeedback()
   expect(d.preview()).toMatchObject({ page, filters: applied })
   expect(d.preview().page).not.toHaveProperty('alias')
+  expect(d.preview().page).not.toHaveProperty('positions')
   d.search.value = 'unsent'; expect(d.preview()).toBeUndefined()
   d.search.value = bookmark.search
   for (const change of [
@@ -2699,3 +2700,134 @@ test.each(['once', 'expired', 'session', 'filter', 'clear', 'command', 'ring', '
     expect(d.takePreview()).toBeUndefined()
   },
 )
+
+const mark = (n: number) => String(n).padStart(22, '0')
+function markedArchive(start = 0) {
+  return {
+    ...archivedPage(), source: 'archive' as const,
+    // Even the full contents, timestamps and request links can repeat.
+    items: Array.from({ length: 3 }, () => archived('private note')),
+    positions: [3 + start, 2 + start, 1 + start].map(mark),
+  }
+}
+async function readingVisit(before = markedArchive(), scroll = 345) {
+  const browser = logWindow()
+  Object.assign(browser.history.state, { current: '/logs' })
+  const doc = { hidden: false }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  const pane = { scrollTop: scroll, getBoundingClientRect: () => ({ top: 20 }), querySelector: () => null, focus: mock() }
+  const rows = Object.freeze({
+    querySelector: () => null,
+    children: Array.from({ length: 3 }, (_, i) => ({
+      getBoundingClientRect() {
+        const top = 20 + i * 300 - pane.scrollTop
+        return { top, bottom: top + 300, height: 300 }
+      },
+    })),
+  })
+  const source = panel(archiveBookmark, Promise.resolve(before))
+  await flushRefreshFeedback()
+  source.d.panel.value = { offsetHeight: 800 }
+  source.d.pane.value = pane
+  source.d.rows.value = rows
+  expect(source.d.position().reading).toBeUndefined()
+  expect(source.d.position('req-A').reading).toBeUndefined()
+  const saved = source.d.position('')
+  expect(JSON.stringify(saved)).not.toMatch(/req-A|private note|positions/)
+  source.read.mockRestore()
+  stop?.()
+  stop = undefined
+  pane.scrollTop = 0
+  const reply = Promise.withResolvers<ReturnType<typeof markedArchive>>()
+  const { d, read, props } = panel(saved, reply.promise)
+  d.panel.value = { offsetHeight: 300 }
+  d.pane.value = pane
+  d.rows.value = rows
+  const finish = async (after = markedArchive(1)) => {
+    reply.resolve(after)
+    await flushRefreshFeedback()
+    expect(pane.focus).not.toHaveBeenCalled()
+  }
+  return { d, read, props, browser, doc, pane, reply, saved, finish }
+}
+
+test.each(['prepend', 'unchanged', 'move up', 'top', 'source duplicate', 'source partial', 'source memory', 'source backup',
+  'legacy', 'target duplicate', 'target partial', 'dropped', 'bad shape', 'bad type', 'bad width', 'short', 'long', 'missing',
+  'wrong store', 'page size', 'new writer', 'target backup'])('archive reading position requires the same unique mark: %s', async mode => {
+  const before = markedArchive()
+  if (mode === 'source duplicate') before.positions[0] = mark(2)
+  if (mode === 'source partial') Object.assign(before, { partial: true })
+  if (mode === 'source memory') Object.assign(before, { source: 'memory' })
+  if (mode === 'source backup') before.positions[1] = ''
+  if (mode === 'legacy') Reflect.deleteProperty(before, 'positions')
+  const top = mode === 'top' ? 0 : 345
+  const { read, pane, saved, finish } = await readingVisit(before, top)
+  if (mode.startsWith('source') || !top || mode === 'legacy') expect(saved.reading).toBeUndefined()
+  else expect(saved.reading).toEqual({ mark: mark(2), offset: -45, top: 310, pageSize: 3 })
+  const after = markedArchive(mode === 'unchanged' ? 0 : mode === 'move up' ? -1 : 1)
+  if (mode === 'target duplicate') after.positions[0] = mark(2)
+  if (mode === 'target partial') Object.assign(after, { partial: true })
+  if (mode === 'dropped') Object.assign(after, { dropped: 1 })
+  if (mode === 'bad shape') Object.assign(after, { positions: 'bad' })
+  if (mode === 'bad type') Object.assign(after.positions, { 0: false })
+  if (mode === 'bad width') after.positions[1] = 'x'.repeat(23)
+  if (mode === 'short') after.positions.pop()
+  if (mode === 'long') after.positions.push(mark(9))
+  if (mode === 'missing') Reflect.deleteProperty(after, 'positions')
+  if (mode === 'wrong store') Object.assign(after, { source: 'memory' })
+  if (mode === 'page size') Object.assign(after, { page_size: 5, total: 8 })
+  if (mode === 'new writer') after.positions = markedArchive(8).positions
+  if (mode === 'target backup') after.positions[2] = ''
+  await finish(after)
+  expect(pane.scrollTop).toBe(mode === 'prepend' ? 645 : mode === 'move up' ? 45 : top)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(Object.fromEntries(read.mock.calls[0]![0])).toMatchObject({ page: '2', with_positions: '1', search: saved.search })
+  pane.scrollTop = 101
+  read.mockResolvedValueOnce(markedArchive())
+  expect(await refreshCurrentPage()).toBe(true)
+  expect(pane.scrollTop).toBe(101)
+})
+
+test.each(['keydown', 'wheel', 'focusin', 'pointerdown', 'touchmove', 'scroll', 'pane', 'session', 'hidden', 'branch', 'replace', 'retry'])(
+  'no late archive row adjustment after %s', async mode => {
+    const { browser, doc, pane, reply, finish, read } = await readingVisit()
+    if (mode === 'session') spyOn(client, 'getTokenGeneration').mockReturnValue(client.getTokenGeneration() + 1)
+    else if (mode === 'hidden') doc.hidden = true
+    else if (mode === 'branch') browser.history.state.position++
+    else if (mode === 'replace') Object.assign(browser.history.state, { current: '/logs?different' })
+    else if (mode === 'pane') pane.scrollTop = 85
+    else if (mode === 'scroll') browser.scrollY = 30
+    else if (mode === 'retry') {
+      reply.reject(new Error('offline'))
+      await flushRefreshFeedback()
+      read.mockResolvedValueOnce(markedArchive(1))
+      expect(await refreshCurrentPage()).toBe(true)
+    } else browser.dispatchEvent(new Event(mode))
+    await finish()
+    expect(pane.scrollTop).toBe(mode === 'pane' ? 85 : 345)
+  })
+
+test.each(['forward', 'input', 'scope', 'submit'])('archive placeholder carries only an unclaimed position: %s', async mode => {
+  const { browser, d, props, saved } = await readingVisit()
+  if (mode === 'input') browser.dispatchEvent(new Event('input'))
+  if (mode === 'scope') { props.model = 'other'; await nextTick() }
+  if (mode === 'submit') await d.submitDraft()
+  browser.history.state.position++
+  expect(d.position('').reading).toEqual(mode === 'forward' ? saved.reading : undefined)
+})
+
+test('a mark that exceeds the history budget cannot displace otherwise valid archive filters', () =>
+  withLogHistory((entry, move) => {
+    const path = '/logs'
+    const reading = { mark: mark(2), offset: -45, top: 310, pageSize: 3 }
+    const size = Object.values(archiveReturn).reduce<number>((n, v) => n + (typeof v === 'string' ? v.length : 0), 0)
+    const query = { ...archiveReturn, search: archiveReturn.search + 'x'.repeat(8192 - path.length - size) }
+    move(1, path)
+    entry.take(path)
+    move(2, '/requests')
+    entry.displace(() => ({ ...query, reading }))
+    move(1, path, '/requests')
+    expect(entry.take(path)).toEqual(query)
+    expect(JSON.stringify(window.history.state)).not.toContain(reading.mark)
+  }))

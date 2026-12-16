@@ -8,6 +8,7 @@ import ArchiveNotice from '@/components/logs/ArchiveNotice.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
+import { alignLog, firstVisibleLog, restoredTop } from '@/components/logs/logViewport.ts'
 import { captureArchiveFocus, archiveFocusTarget } from '@/components/logs/archiveFocus.ts'
 import { useArchivePager } from '@/components/logs/useArchivePager.ts'
 import { unconfirmedArchive, type ArchivePosition } from '@/components/logs/logReturn.ts'
@@ -42,7 +43,7 @@ if (props.previous) {
 }
 const { displayed, displayedFilters, ready, loading, error, load, refresh, turn, clear, invalidate, returnTarget } = useArchivePager(
   initial,
-  (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), ...filters }), signal),
+  (page, filters, signal) => operationsApi.logs(new URLSearchParams({ page: String(page), with_positions: '1', ...filters }), signal),
 )
 const panel = ref<HTMLElement>()
 // An empty loading or error pane cannot describe where the reader left off.
@@ -67,12 +68,46 @@ function returnFocus(request: string) {
   return captureArchiveFocus(rows.value, displayed.value, request)
 }
 
-function position(request = ''): ArchivePosition | undefined {
+// Blank slots are backups. Neither a malformed marker nor a repeated one
+// identifies a row. Ignore the optional extension, not the page, on failure.
+function positions(page: LogPage) {
+  const marks = page.positions
+  if (page.source !== 'archive' || page.partial || page.dropped || !Array.isArray(marks)
+    || marks.length !== page.items.length || !marks.every(mark => typeof mark === 'string'
+      && (!mark || (mark.length === 22 && /^[A-Za-z0-9_-]+$/.test(mark))))) return
+  return marks
+}
+
+let pendingReading: { claim: () => boolean; entry: number; path: string } | undefined
+function takeReading() {
+  const pending = pendingReading
+  pendingReading = undefined
+  if (pending?.claim()) return pending
+}
+
+function readingPosition(pane: HTMLElement) {
+  // On a rapid Forward the router has already moved to another entry.
+  // Preserve only an unclaimed mark for this outgoing history item.
+  if (restoring.value) return takeReading() ? restoring.value.reading : undefined
+  if (!rows.value || !pane.scrollTop || loading.value || error.value) return
+  const page = displayed.value
+  const marks = positions(page)
+  if (!marks || rows.value.children.length !== page.items.length) return
+  const hit = firstVisibleLog(pane, rows.value.children)
+  const mark = hit && marks[hit.index]
+  if (mark && marks.indexOf(mark) === marks.lastIndexOf(mark))
+    return { mark, offset: hit.offset, top: window.scrollY, pageSize: page.page_size }
+}
+
+// The live sibling omits request; an ordinary history departure passes ''.
+// A request link has its own focus proof and never uses a reading mark.
+function position(request?: string): ArchivePosition | undefined {
   if (needsQuery.value) return unconfirmedArchive(search.value, level.value)
   if (!panel.value || !pane.value) return
   const { page, filters: { search: applied, level: severity } } = returnTarget()
   return {
-    focus: returnFocus(request),
+    focus: returnFocus(request ?? ''),
+    reading: request === '' ? readingPosition(pane.value) : undefined,
     page,
     top: restoring.value?.top ?? pane.value.scrollTop,
     height: restoring.value?.height ?? panel.value.offsetHeight,
@@ -121,8 +156,21 @@ watch([displayed, displayedFilters], ([page, filters], [previous, old]) => {
   const saved = restoring.value
   restoring.value = undefined
   if (!pane.value) return
-  if (saved?.page === page.page && page.items.length) pane.value.scrollTop = saved.top
-  else if (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level)
+  const pending = takeReading()
+  const reading = pending && pending.entry === window.history.state?.position
+    && pending.path === window.history.state?.current && saved?.reading
+  if (saved?.page === page.page && page.items.length) {
+    if (saved.reading && pane.value.scrollTop) return
+    if (reading && page.page_size === reading.pageSize && rows.value?.children.length === page.items.length) {
+      const marks = positions(page)
+      const index = marks?.indexOf(reading.mark)
+      if (index !== undefined && index >= 0 && index === marks?.lastIndexOf(reading.mark)) {
+        alignLog(pane.value, rows.value.children[index]!, reading.offset)
+        return
+      }
+    }
+    pane.value.scrollTop = saved.top
+  } else if (page.page !== previous.page || filters.search !== old.search || filters.level !== old.level)
     pane.value.scrollTop = 0
 }, { flush: 'post' })
 
@@ -171,6 +219,7 @@ function cancelScopeQuery() {
 function submitDraft() {
   // Submitting already reads the current scope; never sample the draft again later.
   cancelScopeQuery()
+  takeReading()
   restoring.value = undefined
   turnError.value = false
   needsQuery.value = false
@@ -198,7 +247,17 @@ onMounted(async () => {
     displayed.value = last.page
   pendingFocus = saved && reserveReveal({ top: saved.top })
   const entry = saved && window.history.state?.position
+  const reading = props.previous?.reading
+  if (reading && !saved && !last) {
+    const entry = window.history.state?.position
+    const path = window.history.state?.current
+    if (Number.isSafeInteger(entry) && typeof path === 'string') {
+      pendingReading = { entry, path, claim: reserveReveal({ pane: pane.value, top: () => restoredTop(reading.top) }) }
+    }
+  }
   const ok = await load(props.previous?.page)
+  // A manual retry keeps the old pixel fallback, not an unclaimed mark.
+  takeReading()
   const claim = pendingFocus
   pendingFocus = undefined
   if (!claim || !saved) return
@@ -221,6 +280,7 @@ watch(
     // Archive search can be an unsubmitted local draft. Unrelated URL fields don't own it.
     if (text !== oldText || linked !== oldLinked) search.value = text ?? ''
     if (needsQuery.value) return
+    takeReading()
     restoring.value = undefined
     clear(archiveFilters())
     if (scopeTimer === undefined && scope.every((value, i) => value === previous[i])) {
@@ -347,7 +407,7 @@ onUnmounted(() => {
         aria-label="归档日志内容"
         :aria-busy="loading"
       >
-        <!-- Archive rows are stateless slots: the API has no unique row ID. -->
+        <!-- Marks are optional reading hints, not persistent row keys. -->
         <div
           ref="rows"
           v-memo="[displayed.items]"

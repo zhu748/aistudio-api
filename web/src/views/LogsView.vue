@@ -19,6 +19,7 @@ import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import Button from '@/components/ui/Button.vue'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import LogRow from '@/components/logs/LogRow.vue'
+import { firstVisibleLog, alignLog, restoredTop } from '@/components/logs/logViewport.ts'
 import { validLogFields } from '@/components/logs/validLogPage.ts'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
@@ -371,14 +372,8 @@ function captureViewport() {
   const rows = logRows.value?.children
   if (!pane || !rows || !pane.scrollTop || (order.value === 'asc' && autoScroll.value)
     || searchTerm.value !== searchInput.value.trim().toLowerCase()) return
-  const top = pane.getBoundingClientRect().top
-  let low = 0, high = rows.length
-  while (low < high) {
-    const mid = (low + high) >>> 1
-    if (rows[mid]!.getBoundingClientRect().bottom <= top) low = mid + 1
-    else high = mid
-  }
-  if (rows[low]) return rowAnchor(low, rows[low].getBoundingClientRect().top - top)
+  const hit = firstVisibleLog(pane, rows)
+  if (hit) return rowAnchor(hit.index, hit.offset)
 }
 
 function alignViewport(pane: HTMLElement, target: LogAnchor) {
@@ -387,13 +382,7 @@ function alignViewport(pane: HTMLElement, target: LogAnchor) {
     pane.scrollTop = 0
     return false
   }
-  const rect = row.getBoundingClientRect()
-  // Wrapping can make the old offset taller than the entire row. Aim
-  // just inside its top edge: rounding scrollTop to a device pixel must
-  // not leave a sliver of the previous row as our next bookmark.
-  const offset = rect.height + target.offset > 0 ? target.offset : -0.5 / (window.devicePixelRatio || 1)
-  const shift = rect.top - pane.getBoundingClientRect().top - offset
-  if (shift) pane.scrollTop += shift
+  alignLog(pane, row, target.offset)
   return true
 }
 
@@ -564,16 +553,7 @@ function startRestore(position: LivePosition, pane?: HTMLElement) {
   const saved = position.anchor
   if (!saved) return
   restoreEntry = window.history.state?.position
-  claim = reserve({
-    pane,
-    top() {
-      // The router scrolls after mount. A wider layout can put the
-      // original offset beyond the bottom of the page.
-      const page = document.scrollingElement
-      if (!page || window.scrollY === saved.top) return saved.top
-      return Math.min(saved.top, page.scrollHeight - page.clientHeight)
-    },
-  })
+  claim = reserve({ pane, top: () => restoredTop(saved.top) })
 }
 
 function finishRestore() {

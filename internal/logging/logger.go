@@ -73,6 +73,7 @@ type Logger struct {
 	fileSize       int64
 	archiveDir     string
 	archiveFile    *os.File
+	archiveOpen    uint64
 	archiveSize    int64
 	archivePartial bool
 	archiveDropped atomic.Int64
@@ -365,6 +366,7 @@ func (l *Logger) rotateArchiveLocked() bool {
 			return false
 		}
 	}
+	l.archiveOpen++ // A failed rename may also reopen the file.
 	_ = l.archiveFile.Close()
 	if used > 0 {
 		if err := os.Rename(paths[0], paths[1]); err != nil {
@@ -422,6 +424,7 @@ func StartArchive(dir string) error {
 	old := std.archiveFile
 	std.archiveDir = dir
 	std.archiveFile = f
+	std.archiveOpen++
 	std.archiveDropped.Store(0)
 	std.archiveSize = size
 	std.archivePartial = false
@@ -508,10 +511,17 @@ type ArchivePage struct {
 	Source          string
 	Dropped         int64
 	Partial         bool
+	Positions       []string
 }
 
 // QueryArchivePage reports the source and read/write status of the returned snapshot.
 func QueryArchivePage(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) (ArchivePage, error) {
+	return QueryArchivePageWithPositions(ctx, level, search, order, category, requestID, model, accountID, page, pageSize, false)
+}
+
+// QueryArchivePageWithPositions optionally identifies rows on a shallow page
+// of the open writer. Positions are opaque hints, never query parameters.
+func QueryArchivePageWithPositions(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int, withPositions bool) (ArchivePage, error) {
 	select {
 	case archiveScans <- struct{}{}:
 		defer func() { <-archiveScans }()
@@ -527,6 +537,11 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 	if pageSize <= 0 {
 		pageSize = 100
 	}
+	start := archivePageOffset(page, pageSize)
+	end := start + min(pageSize, math.MaxInt-start)
+	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
+	filter := archiveFilter{newEntryFilter(level, search, category, requestID, model, accountID), asc}
+	var writerSeed archiveSeed
 	// Pin both the files and their lengths under the archive lock so concurrent
 	// appends and rotation cannot change the contents seen by this query.
 	type archiveSnapshot struct {
@@ -536,6 +551,7 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 	}
 	std.archiveMu.RLock()
 	dir := std.archiveDir
+	open, writerSlot := std.archiveOpen, -1
 	// A restart or failed write during the scan belongs to a later snapshot.
 	dropped := std.archiveDropped.Load()
 	names := [...]string{pythonArchiveName, archiveFileName}
@@ -590,19 +606,31 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 						continue
 					}
 					writerSeen = true
+					// Only the active writer has a known open lifetime. Bound
+					// optional hashing even on oversized legacy archives.
+					if withPositions && filter.cacheable(end) && i == 0 && name == filepath.Base(std.archiveFile.Name()) &&
+						info.Size() == std.archiveSize && info.Size() <= archiveMaxFileBytes && !std.archivePartial {
+						writerSlot = len(files)
+					}
 				}
 				files = append(files, archiveSnapshot{f, info, i == 0})
 			}
 		}
 		partial = partial || (writer != nil && !writerSeen)
 		_ = root.Close()
+		if writerSlot >= 0 {
+			// Choose the index while the writer length is still pinned. A
+			// newer append and read could otherwise replace our prefix with
+			// a longer one. All scanning and verification stay outside the lock.
+			writerSeed.index, writerSeed.hit = cachedArchiveIndex(files[writerSlot].info, filter, end, true)
+		}
 	}
 	std.archiveMu.RUnlock()
 
 	if dir == "" {
-		entries, total, capacity := Query(level, 0, search, order, category, requestID, model, accountID)
+		entries, total, cursor := querySnapshot(filter.entryFilter, 0, order, true)
 		return ArchivePage{
-			Entries: paginateEntries(entries, page, pageSize), Total: total, Capacity: capacity,
+			Entries: paginateEntries(entries, page, pageSize), Total: total, Capacity: cursor.Capacity,
 			Source: "memory",
 		}, nil
 	}
@@ -612,27 +640,32 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 		}
 	}()
 
-	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
-
-	start := archivePageOffset(page, pageSize)
-	end := start + min(pageSize, math.MaxInt-start)
 	// Concurrent producers can write timestamps out of order across rotations.
 	// Keep only small ranked locators, not all matched messages, and reread the
 	// requested page from the same pinned files and lengths.
 	best := archiveLocators{asc: asc}
-	filter := archiveFilter{newEntryFilter(level, search, category, requestID, model, accountID), asc}
+	var lineage uint64
 	total := 0
 	for i, f := range files {
 		if err := ctx.Err(); err != nil {
 			return ArchivePage{}, err
 		}
-		n, err := best.addFile(ctx, f.file, f.info, i, filter, end, f.active)
+		var seed *archiveSeed
+		if i == writerSlot {
+			seed = &writerSeed
+		}
+		n, generation, err := best.addFile(ctx, f.file, f.info, i, filter, end, f.active, seed)
 		if err != nil {
 			return ArchivePage{}, err
 		}
 		total += n
+		if i == writerSlot {
+			lineage = generation
+		}
 	}
 	out := make([]Entry, max(0, len(best.items)-start))
+	var positions []string
+	var marker *archiveMarker
 	var line []byte
 	for i := len(out) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
@@ -650,11 +683,18 @@ func QueryArchivePage(ctx context.Context, level, search, order, category, reque
 		if !decodeArchiveLine(line, &out[i]) {
 			return ArchivePage{}, errors.New("archive entry changed while reading")
 		}
+		if lineage != 0 && loc.file == writerSlot && !partial && dropped == 0 {
+			if positions == nil {
+				positions = make([]string, len(out))
+				marker = newArchiveMarker(open, lineage)
+			}
+			positions[i] = marker.row(loc.offset, line)
+		}
 	}
 	_, _, _, capacity := RingState()
 	return ArchivePage{
 		Entries: out, Total: total, Capacity: capacity,
-		Source: "archive", Dropped: dropped, Partial: partial,
+		Source: "archive", Dropped: dropped, Partial: partial, Positions: positions,
 	}, nil
 }
 

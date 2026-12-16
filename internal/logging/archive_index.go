@@ -32,12 +32,14 @@ type archiveIndex struct {
 	items     []archiveLocator
 	digest    [sha256.Size]byte
 	canExtend bool
+	lineage   uint64 // inherited only after verifying the whole cached prefix
 }
 
 var archiveIndexes struct {
 	sync.Mutex
-	slots [24]archiveIndex
-	next  int
+	slots      [24]archiveIndex
+	next       int
+	generation uint64
 }
 
 // Prefer an exact hit; otherwise return the largest cached complete prefix
@@ -61,17 +63,22 @@ func cachedArchiveIndex(info os.FileInfo, filter archiveFilter, end int, active 
 	return prefix, false
 }
 
-func rememberArchiveIndex(index archiveIndex) {
+func rememberArchiveIndex(index archiveIndex) uint64 {
 	archiveIndexes.Lock()
 	defer archiveIndexes.Unlock()
+	if index.canExtend && index.lineage == 0 {
+		archiveIndexes.generation++
+		index.lineage = archiveIndexes.generation
+	}
 	for i, prior := range archiveIndexes.slots {
 		if prior.info != nil && prior.filter == index.filter && os.SameFile(prior.info, index.info) {
 			archiveIndexes.slots[i] = index
-			return
+			return index.lineage
 		}
 	}
 	archiveIndexes.slots[archiveIndexes.next] = index
 	archiveIndexes.next = (archiveIndexes.next + 1) % len(archiveIndexes.slots)
+	return index.lineage
 }
 
 // Copy the prefix in chunks so cancellation also interrupts verification.
@@ -129,11 +136,22 @@ func (f *entryMatcher) archiveMayMatch(line []byte) bool {
 	return bytes.Contains(lower, []byte(f.search))
 }
 
-func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int, active bool) (int, error) {
-	cacheable := end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.categoryExact)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
+type archiveSeed struct {
+	index archiveIndex
+	hit   bool
+}
+
+func (filter archiveFilter) cacheable(end int) bool {
+	return end <= archiveIndexDepth && len(filter.search)+len(filter.category)+len(filter.categoryExact)+len(filter.requestID)+len(filter.model)+len(filter.accountID) <= 1024
+}
+
+func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.FileInfo, slot int, filter archiveFilter, end int, active bool, pinned *archiveSeed) (int, uint64, error) {
+	cacheable := filter.cacheable(end)
 	var index archiveIndex
 	var hit bool
-	if cacheable {
+	if pinned != nil {
+		index, hit = pinned.index, pinned.hit
+	} else if cacheable {
 		index, hit = cachedArchiveIndex(info, filter, end, active)
 	}
 	if !hit {
@@ -154,11 +172,12 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 			if prefix.info != nil {
 				matched, err := verifyArchivePrefix(ctx, file, prefix, digest)
 				if err != nil {
-					return 0, err
+					return 0, 0, err
 				}
 				if matched {
 					start = prefix.info.Size()
 					index.total = prefix.total
+					index.lineage = prefix.lineage
 					target.items = slices.Clone(prefix.items)
 				} else {
 					digest.Reset()
@@ -212,19 +231,21 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 			target.offer(archiveLocator{stamp: entry.TSMs, file: locatorFile, offset: start + offset, size: len(line)}, limit)
 		})
 		if err != nil || !cacheable {
-			return index.total, err
+			return index.total, 0, err
 		}
 		index.canExtend = digest != nil && index.canExtend
 		if index.canExtend {
 			digest.Sum(index.digest[:0])
+		} else {
+			index.lineage = 0
 		}
 		index.items = target.items
 
-		rememberArchiveIndex(index)
+		index.lineage = rememberArchiveIndex(index)
 	}
 	for _, loc := range index.items {
 		loc.file = slot
 		h.offer(loc, end)
 	}
-	return index.total, nil
+	return index.total, index.lineage, nil
 }

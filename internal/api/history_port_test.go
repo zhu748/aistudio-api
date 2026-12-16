@@ -282,3 +282,42 @@ func TestRelatedLogsSampleOnlyTheRequestedActiveRun(t *testing.T) {
 		}
 	}
 }
+
+func TestLogArchivePositionsAreOptionalAndNotCached(t *testing.T) {
+	s, _ := newTestServer(t, "log-fixture")
+	h := s.Handler()
+	t.Cleanup(logging.Clear)
+	t.Cleanup(logging.StopArchive)
+	read := func(query string, marked bool) {
+		t.Helper()
+		w := historyV2Request(h, "/api/logs/history?items_only=true&request_id=position-test"+query, "log-fixture")
+		var page map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 || page["count"] != float64(1) || page["logs"] != nil {
+			t.Fatalf("unexpected page %d %s", w.Code, w.Body)
+		}
+		pos, ok := page["positions"].([]any)
+		if ok != marked || (marked && (len(pos) != 1 || pos[0] == "")) || bytes.Contains(w.Body.Bytes(), []byte("logs.jsonl")) {
+			t.Fatalf("unexpected position for %q", query)
+		}
+		if query == "&with_positions=1" && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("cacheable position query")
+		}
+	}
+	logging.WithContext("INFO", "requests", "position-test", "", "", "memory only")
+	read("&with_positions=1", false)
+	dir := t.TempDir()
+	if err := logging.StartArchive(dir); err != nil {
+		t.Fatal(err)
+	}
+	logging.WithContext("INFO", "requests", "position-test", "", "", "writer")
+	read("", false)
+	read("&with_positions=1&with_positions=0", false)
+	read("&with_positions=1", true)
+	if w := historyV2Request(h, "/api/logs/history?with_positions=bad", "log-fixture"); w.Code != 400 {
+		t.Fatal("invalid positions option accepted")
+	}
+	if err := os.Mkdir(filepath.Join(dir, "logs.jsonl.1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	read("&with_positions=1", false)
+}

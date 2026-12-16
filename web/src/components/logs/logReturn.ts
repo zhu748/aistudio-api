@@ -13,6 +13,7 @@ export interface ArchivePosition {
   draftLevel: string
   needsQuery?: boolean
   focus?: ArchiveFocus
+  reading?: { mark: string; offset: number; top: number; pageSize: number }
 }
 
 // Missing history must not turn a tab switch into a broader query. Retain
@@ -61,7 +62,9 @@ export function createLogReturn() {
   const history = createHistoryReturns<LogReturn>(query => {
     const anchor = 'live' in query ? query.anchor : query.viewport
     const controls = 'page' in query ? query.standby : query.archive
-    return stringLength(query) + (controls ? stringLength(controls) : 0) + (anchor?.ring.length ?? 0)
+    const reading = 'page' in query ? query.reading : undefined
+    return stringLength(query) + (controls ? stringLength(controls) : 0)
+      + (anchor?.ring.length ?? 0) + (reading?.mark.length ?? 0)
   })
   let mounted: HistoryEntry | undefined
   let reuse: Reuse | undefined
@@ -69,6 +72,8 @@ export function createLogReturn() {
   // An optional reading cursor must not turn previously restorable filters
   // into a paused visit. The remaining controls still face the same limit.
   function bookmark(query: LogReturn) {
+    if (mounted && 'page' in query && query.reading && !history.fits(mounted.path, query))
+      return { ...query, reading: undefined }
     if (mounted && 'live' in query && query.anchor?.viewport && !history.fits(mounted.path, query))
       return { ...query, anchor: undefined }
     return query

@@ -97,6 +97,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		search := query.text("search", 256)
 		itemsOnly := query.boolean("items_only")
 		withRunning := query.boolean("with_running")
+		withPositions := query.boolean("with_positions")
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
@@ -108,7 +109,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		// Sample before pinning the log page: the request may finish during
 		// the scan. Do not read SQLite or hold a history lock while scanning.
 		sampledRunning := withRunning && reqID != "" && s.History != nil && s.History.IsActive(reqID)
-		result, err := logging.QueryArchivePage(
+		result, err := logging.QueryArchivePageWithPositions(
 			r.Context(),
 			level,
 			search,
@@ -117,7 +118,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			reqID,
 			query.text("model", 0),
 			query.text("account_id", 0),
-			page, pageSize,
+			page, pageSize, withPositions,
 		)
 		if err != nil {
 			switch {
@@ -144,11 +145,14 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"source":          result.Source,
 			"dropped":         result.Dropped,
 		}
-		if withRunning {
+		if withRunning || withPositions {
 			w.Header().Set("Cache-Control", "no-store")
-			if sampledRunning {
-				resp["sampled_running"] = true
-			}
+		}
+		if sampledRunning {
+			resp["sampled_running"] = true
+		}
+		if result.Positions != nil {
+			resp["positions"] = result.Positions
 		}
 		if result.Partial {
 			resp["partial"] = true

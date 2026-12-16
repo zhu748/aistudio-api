@@ -177,6 +177,7 @@ export interface Page<T> {
 
 export interface LogPage extends Page<LogEntry> {
   source?: 'archive' | 'memory'
+  positions?: string[]
   dropped?: number
   partial?: boolean
   sampled_running?: boolean
