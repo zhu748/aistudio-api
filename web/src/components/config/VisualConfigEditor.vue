@@ -156,14 +156,6 @@ async function loadExternalYaml() {
   }
 }
 
-function switchTab(tab: 'visual' | 'yaml') {
-  try {
-    draft.selectTab(tab)
-  } catch (err) {
-    toast.error('当前 YAML 无法切换至可视化视图: ' + errorMessage(err, 'YAML 解析失败'))
-  }
-}
-
 function updateForm(next: ParsedConfigYaml): boolean {
   try {
     draft.updateForm(next)
@@ -374,6 +366,43 @@ const lineNumbers = computed(() => {
 
 const yamlTextareaRef = ref<HTMLTextAreaElement | null>(null)
 const yamlGutterRef = ref<HTMLDivElement | null>(null)
+
+// Local to this editor. A visual edit or a newly accepted document (even
+// one that fails to parse) invalidates the old LF-based offsets.
+let yamlPosition: Pick<HTMLTextAreaElement,
+  'scrollTop' | 'scrollLeft' | 'selectionStart' | 'selectionEnd' | 'selectionDirection'> | undefined
+watch([parsedConfig, yamlParseError], () => { yamlPosition = undefined }, { flush: 'sync' })
+
+function switchTab(tab: 'visual' | 'yaml') {
+  if (tab === activeTab.value) return
+  try {
+    draft.selectTab(tab)
+  } catch (err) {
+    toast.error('当前 YAML 无法切换至可视化视图: ' + errorMessage(err, 'YAML 解析失败'))
+    return
+  }
+  // Capture after a successful parse, before unmount. Uncommitted IME
+  // text may have different offsets from the draft we just parsed.
+  const source = yamlTextareaRef.value
+  if (tab === 'visual' && source && source.value === editorText.value) {
+    const { scrollTop, scrollLeft, selectionStart, selectionEnd, selectionDirection } = source
+    yamlPosition = { scrollTop, scrollLeft, selectionStart, selectionEnd, selectionDirection }
+  }
+}
+
+watch(yamlTextareaRef, source => {
+  if (!source || !yamlPosition) return
+  const pos = yamlPosition
+  yamlPosition = undefined
+  if (!ownsEditor() || !props.isVisible()) return
+  // v-model must finish setting the value first. Leave focus on the switch.
+  source.setSelectionRange(pos.selectionStart, pos.selectionEnd, pos.selectionDirection)
+  if (pos.scrollLeft) source.scrollLeft = pos.scrollLeft
+  if (pos.scrollTop) {
+    source.scrollTop = pos.scrollTop
+    syncYamlScroll()
+  }
+}, { flush: 'post' })
 
 function syncYamlScroll() {
   if (yamlGutterRef.value && yamlTextareaRef.value) {

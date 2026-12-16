@@ -44,6 +44,7 @@ class Host extends EventTarget {
   get content(): string { return this.text + this.children.map(child => child.content).join('') }
   constructor(readonly tag: string, private focused: (el: Host) => void) { super() }
   scrollLeft = 0
+  scrollTop = 0
   top = 0
   getBoundingClientRect() { return { top: this.top } }
   headerBottom = 0
@@ -1487,6 +1488,99 @@ test('unsupported model rule containers keep the YAML draft accessible without e
   await primary('models').fire('onClick')
   expect(write).not.toHaveBeenCalled()
 })
+
+const yamlPosition = (field: Host) => [
+  field.scrollTop, field.scrollLeft, field.selectionStart, field.selectionEnd, field.selectionDirection,
+]
+
+async function switchableSource(source: string) {
+  const ui = await profileEditor(source)
+  const visual = async () => {
+    ui.root.find(n => n.props['data-card'] === 'SegmentedControl.vue')!.fire('onUpdate:modelValue', 'visual')
+    await nextTick()
+  }
+  const field = await ui.openYaml()
+  field.scrollTop = 371
+  field.scrollLeft = 86
+  field.setSelectionRange(2, 6, 'backward')
+  return { ...ui, field, visual }
+}
+
+test('returning from the visual form restores the latest LF selection, both axes and the gutter without a read', async () => {
+  const source = '# 📌 note\r\n# next\r\n'.repeat(50)
+  const { field, root, read, write, visual, openYaml, primary } = await switchableSource(source)
+  const calls = read.mock.calls.length
+  let previous = field
+  for (const [top, left, start, end, direction] of [[0, 44, 0, 0, 'none'], [850, 0, 2, 13, 'forward']] as const) {
+    await visual()
+    expect(root.find(n => n.tag === 'textarea')).toBeUndefined()
+    const current = await openYaml()
+    expect(current === previous).toBeFalse()
+    expect(current.value).toBe(source.replaceAll('\r\n', '\n'))
+    expect(yamlPosition(current)).toEqual(yamlPosition(previous))
+    expect(current.parent!.children.find(n => n.props['aria-hidden'] === 'true')!.scrollTop).toBe(previous.scrollTop)
+    current.scrollTop = top
+    current.scrollLeft = left
+    current.setSelectionRange(start, end, direction)
+    previous = current
+  }
+  await visual()
+  expect(yamlPosition(await openYaml())).toEqual(yamlPosition(previous))
+  await primary('models').fire('onClick')
+  expect(read).toHaveBeenCalledTimes(calls)
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('a failed parse stays in the same textarea; a corrected local draft can round-trip with its own caret', async () => {
+  const { field, visual, openYaml, root, primary, write } = await switchableSource(profileSource)
+  field.type('oops: [\n')
+  await visual()
+  expect(root.find(n => n.tag === 'textarea') === field).toBeTrue()
+  field.type('# corrected\n' + profileSource)
+  field.setSelectionRange(9, 9, 'forward')
+  await visual()
+  const current = await openYaml()
+  expect(yamlPosition(current)).toEqual(yamlPosition(field))
+  expect(current.value).toBe(field.value)
+  expect(write).not.toHaveBeenCalled()
+  await primary('models').fire('onClick')
+  expect(write.mock.calls).toEqual([[field.value, 'a'.repeat(64)]])
+})
+
+test.each(['same', 'conflict', 'replacement', 'revision', 'parse failure', 'visual edit', 'session', 'composition'])(
+  'only the original editor and same parsed draft own the YAML position: %s', async mode => {
+    const { field, openYaml, visual, card, read, write, root } = await switchableSource(profileSource)
+    if (mode === 'conflict') field.type('# local\n' + profileSource)
+    if (mode === 'composition') field.value = '# composing\n' + field.value
+    await visual()
+    if (mode === 'session') setToken('')
+    else if (mode === 'visual edit') {
+      const first = card(0)!
+      first.fire('onUpdate:profile', { ...first.props.profile as object, name: 'Edited' })
+      await nextTick()
+    } else if (mode !== 'composition') {
+      if (mode !== 'same') {
+        const text = mode === 'parse failure' ? 'oops: [\n' : mode === 'revision' ? profileSource : '# external\n' + profileSource
+        read.mockResolvedValueOnce({ ...yamlSnapshot('b'), yaml_content: text })
+      }
+      await refreshCurrentPage()
+      await nextTick()
+    }
+    const current = await openYaml()
+    if (mode === 'same' || mode === 'conflict') {
+      expect(current.value).toBe(field.value)
+      expect(yamlPosition(current)).toEqual(yamlPosition(field))
+      if (mode === 'conflict') expect(root.content).toContain('尚未覆盖本地草稿')
+    } else {
+      expect(yamlPosition(current)).toEqual([0, 0, 0, 0, 'none'])
+      if (mode === 'replacement') expect(current.value).toBe('# external\n' + profileSource)
+      if (mode === 'parse failure') expect(current.value).toBe('oops: [\n')
+      if (mode === 'visual edit') expect(current.value).toContain('Edited')
+    }
+    expect(write).not.toHaveBeenCalled()
+  },
+)
+
 
 function indent(editor: Host, options = {}) {
   let prevented = false
