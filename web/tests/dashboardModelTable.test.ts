@@ -21,7 +21,8 @@ function mount(pinia = createPinia(), options: Partial<RouterOptions> = {}) {
   const app = renderer.createApp({ render: () => h(Table, props) }).use(pinia).use(router)
   const updates: string[] = []
   const rowCaches = new Map<string, unknown[]>()
-  app.mixin({ updated() {
+  let mounts = 0
+  app.mixin({ mounted() { mounts++ }, updated() {
     if ('details' in this.$props) rowCaches.set(this.$props.name, this.$.renderCache)
     if (typeof this.$props.name === 'string') updates.push(this.$props.name)
   } })
@@ -30,7 +31,7 @@ function mount(pinia = createPinia(), options: Partial<RouterOptions> = {}) {
   const [input] = root.find('input'), [select] = root.find('select')
   const order = () => root.find('button').map(node => node.label)
   const toggle = async (index = 0) => { (root.find('button')[index].props.onClick as () => void)(); await nextTick() }
-  return { root, router, props, input, select, order, toggle, updates, rowCaches }
+  return { root, router, props, input, select, order, toggle, updates, rowCaches, mounts: () => mounts }
 }
 
 test('drill-down survives returning to the dashboard but not clearing history or changing sessions', async () => {
@@ -400,4 +401,101 @@ test.each(['/console/', '/ui/#/admin', '/custom'])('expanded links and clicks re
       expect(router.currentRoute.value.query).toEqual(query)
     }
   }
+})
+
+test('a growing model breakdown shares navigation and forgets removed account URLs', async () => {
+  const { props, root, toggle, router, mounts } = mount()
+  const show = async (ids: string[]) => {
+    Object.assign(props.stats, { other: { ...item(8, 8), accounts: ids.map(id => account(id, '同名')) } })
+    await nextTick()
+    return root.find('table')[0].find('table')[0].find('a')
+  }
+  Object.assign(props.stats, { other: { ...item(8, 8), accounts: [account('first')] } })
+  await toggle()
+  const before = mounts()
+  const create = spyOn(router.options.history, 'createHref')
+  const ids = Array.from({ length: 64 }, (_, i) => 'id+' + i)
+  const anchors = await show(ids)
+  expect(anchors).toHaveLength(64)
+  expect(anchors[42].props.href).toBe('/requests?model=other&since=3&until=5&account_id=id%2B42')
+  expect(create).toHaveBeenCalledTimes(64)
+  create.mockClear()
+  const kept = await show([ids[42], ids[0]])
+  expect(kept[0]).toBe(anchors[42])
+  expect(create).not.toHaveBeenCalled()
+  const latest = await show([ids[63], ids[0]])
+  expect(latest[0]).not.toBe(kept[0])
+  expect(latest[1]).toBe(anchors[0])
+  expect(latest[0].props['data-stats-link']).toBe('account:id+63')
+  expect(latest[0].props.href).toEndWith('=id%2B63')
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(mounts()).toBe(before)
+})
+
+test.each([
+  ['name', '改名', 0, '改名'],
+  ['requests', 10, 1, '10'],
+  ['success_rate', 0, 2, '0.0%'],
+  ['latency_p95_ms', 0, 3, '0.00s'],
+  ['total_tokens', 123456, 4, (123456).toLocaleString()],
+] as const)('fixed model filters still refresh the account %s cell independently', async (key, value, col, expected) => {
+  const { props, root, toggle, router } = mount()
+  const row = account('same')
+  const put = (data: typeof row) => Object.assign(props.stats, { other: { ...item(8, 8), accounts: [data] } })
+  put(row)
+  await toggle()
+  const table = root.find('table')[0].find('table')[0]
+  const cell = () => table.find('td')[col].label
+  const before = cell()
+  const [link] = table.find('a')
+  const create = spyOn(router.options.history, 'createHref')
+  put({ ...row, [key]: value })
+  await nextTick()
+  expect(cell()).toBe(expected)
+  expect(cell()).not.toBe(before)
+  put(row)
+  await nextTick()
+  expect(cell()).toBe(before)
+  expect(table.find('a')[0]).toBe(link)
+  expect(create).not.toHaveBeenCalled()
+})
+
+test.each(['', '/custom'])('a pending model account activation keeps its original filter on reorder (%s)', async base => {
+  const { props, root, router, toggle } = mount(createPinia(), {
+    history: createMemoryHistory(base),
+    ...(base ? {
+      stringifyQuery: (query: LocationQueryRaw) => stringifyQuery(Object.fromEntries(Object.entries(query).reverse())),
+    } : {}),
+  })
+  const show = (ids: string[]) => Object.assign(props.stats, {
+    other: { ...item(8, 8), accounts: ids.map(id => account(id, '同名')) },
+  })
+  show(['a', 'b'])
+  await toggle()
+  const table = root.find('table')[0].find('table')[0]
+  const [a, b] = table.find('a')
+  const first = a.props.href
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  router.beforeEach(async () => { entered.resolve(); await resume.promise })
+  const click = (node: Node, ctrlKey = false) => {
+    const event = Object.assign(new Event('click', { cancelable: true }), { ctrlKey })
+    const done = (node.props.onClick as (event: Event) => Promise<unknown>)(event)
+    expect(event.defaultPrevented).toBe(!ctrlKey)
+    return done
+  }
+  const pending = click(a)
+  await entered.promise
+  show(['b', 'a'])
+  props.until = 8.125
+  await nextTick()
+  expect(table.find('a')[0]).toBe(b)
+  expect(a.props.href).not.toBe(first)
+  await click(b, true)
+  resume.resolve()
+  await pending
+  expect(router.currentRoute.value.href).toBe(first)
+  await click(b)
+  expect(router.currentRoute.value.href).toBe(b.props.href)
+  expect(router.currentRoute.value.query).toEqual({ model: 'other', since: '3', until: '8.125', account_id: 'b' })
 })

@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { stringifyQuery, useLink, useRouter } from 'vue-router'
 import { ArrowUpRight } from 'lucide-vue-next'
 import type { ModelStatItem } from '@/types/stats.ts'
-import UsageBreakdownLink from './UsageBreakdownLink.vue'
+import ModelAccounts from './ModelAccounts.vue'
 import { formatCount, formatMsAsSeconds, formatPercent } from './metricFormat.ts'
 
 const props = defineProps<{
@@ -187,49 +187,10 @@ const failedHref = custom ? failed : computed(() => history.createHref(fullPath.
         v-if="details.accounts?.length"
         class="mt-4 overflow-x-auto rounded-lg border border-slate-200 bg-white"
       >
-        <table class="w-full text-xs whitespace-nowrap">
-          <thead class="bg-slate-50 text-slate-500">
-            <tr>
-              <!-- A cached static header can retain a detached table and
-                   its links for every previously expanded model. -->
-              <th
-                v-for="(label, index) in ['最终服务账号', '调用', '成功率', '耗时 P95', 'Token']"
-                :key="label"
-                scope="col"
-                class="p-3"
-                :class="{ 'text-right': index > 0 }"
-              >
-                {{ label }}
-              </th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr
-              v-for="account in details.accounts"
-              :key="account.account_id"
-            >
-              <td class="p-3">
-                <UsageBreakdownLink
-                  :id="account.account_id"
-                  :name="account.name"
-                  :query="to.query"
-                />
-              </td>
-              <td class="p-3 text-right">
-                {{ account.requests }}
-              </td>
-              <td class="p-3 text-right">
-                {{ formatPercent(account.success_rate) }}
-              </td>
-              <td class="p-3 text-right">
-                {{ formatMsAsSeconds(account.latency_p95_ms) }}
-              </td>
-              <td class="p-3 text-right">
-                {{ formatCount(account.total_tokens) }}
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <ModelAccounts
+          :accounts="details.accounts"
+          :query="to.query"
+        />
       </div>
     </td>
   </tr>
