@@ -17,7 +17,8 @@ const siblings = new Map<string, Component>()
 plugin({ name: 'settings-nav-fixture', setup(build) {
   build.onResolve({ filter: /\.vue$/ }, ({ importer, path }) =>
     (importer.endsWith('/SettingsView.vue') && !/\/(ApiKeyManagerCard|VisualConfigEditor)\.vue$/.test(path)) ||
-    /\/(ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/.test(importer)
+    (importer.endsWith('/ModelOverrideCard.vue') && !path.endsWith('/AddModelOverride.vue')) ||
+    /\/(ApiKeyManagerCard|VisualConfigEditor|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/.test(importer)
       ? { path, namespace: 'settings-nav-card' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'settings-nav-card' }, ({ path }) => ({
     loader: 'object',
@@ -27,7 +28,7 @@ plugin({ name: 'settings-nav-fixture', setup(build) {
       return card ? h(card) : h('section', { 'data-card': name }, name === 'Button.vue' ? this.$slots.default?.() : this.$slots.actions?.())
     } } },
   }))
-  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/ }, async ({ path }) => {
+  build.onLoad({ filter: /\/(SettingsView|ApiKeyManagerCard|VisualConfigEditor|ModelOverrideCard|AddModelOverride|ThinkingLevelsCard|ReconnectCard|KeepaliveCard|LogConfigCard)\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
     return { contents: compileScript(descriptor, { id: 'settings-nav', inlineTemplate: true }).content, loader: 'ts' }
   })
@@ -1407,6 +1408,129 @@ async function profileEditor(source = profileSource) {
   }
   return { ...actions, root, filter, card }
 }
+
+const overrides = 'model_defaults:\n  models:\n    old: {label: "original"}\n    hidden: {}\n'
+
+async function overrideEditor(source = overrides) {
+  siblings.set('ModelOverrideCard.vue', (await import('../src/components/config/ModelOverrideCard.vue')).default)
+  const ui = await profileEditor(source)
+  const name = ui.root.find(n => n.props.placeholder === '例如: gemini-3.7-flash')!
+  const add = name.parent!.find(n => n.props.variant === 'primary')!
+  async function enter(options = {}) {
+    let prevented = false
+    name.fire('onKeydown', { key: 'Enter', preventDefault() { prevented = true }, ...options })
+    await nextTick()
+    return prevented
+  }
+  return { ...ui, name, add, enter }
+}
+
+test.each([{ isComposing: true }, { keyCode: 229 }])(
+  'an IME confirmation must not add the unfinished override name: %p', async event => {
+    const { name, enter, write, openYaml } = await overrideEditor()
+    name.type('Models/Pre-')
+    expect(await enter(event)).toBeFalse()
+    expect(name.value).toBe('Models/Pre-')
+    name.type('Models/Pre-Name')
+    expect(await enter()).toBeTrue()
+    expect(name.value).toBe('')
+    const yaml = (await openYaml()).value
+    expect(yaml).toContain('pre-name: {}')
+    expect(yaml).not.toContain('pre-:')
+    expect(write).not.toHaveBeenCalled()
+  },
+)
+
+test.each(['onCompositionend', 'onBlur'])('no add via button or unmarked Enter until %s', async end => {
+  const { name, add, enter, openYaml } = await overrideEditor()
+  name.type('base')
+  name.fire('onCompositionstart')
+  await nextTick()
+  expect(add.props.disabled).toBeTrue()
+  add.fire('onClick')
+  expect(await enter()).toBeFalse()
+  expect(name.value).toBe('base')
+  name.fire(end)
+  name.type('  Models/Completed ')
+  await nextTick()
+  expect(add.props.disabled).toBeFalse()
+  add.fire('onClick')
+  await nextTick()
+  expect(name.value).toBe('')
+  expect(add.props.disabled).toBeTrue()
+  const yaml = (await openYaml()).value
+  expect(yaml).not.toContain('base:')
+  expect(yaml).toContain('completed: {}')
+})
+
+test('an override entered after a category visit still uses the full list, not the filter', async () => {
+  const { filter, name, enter, show, openYaml, write, root } = await overrideEditor()
+  await filter('old')
+  name.type(' Models/Hidden ')
+  await show('general')
+  await show('models')
+  expect(name.value).toBe(' Models/Hidden ')
+  await enter()
+  expect(name.value).toBe('')
+  name.type('models/old-new')
+  await enter()
+  expect(root.content).toContain('old-new')
+  expect(root.content).not.toContain('hidden')
+  const yaml = (await openYaml()).value
+  expect(yaml).toContain('old: { label: "original" }')
+  expect(yaml).toContain('hidden: {}')
+  expect(yaml).toContain('old-new: {}')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('a refreshed override with the pending name wins without rewriting it', async () => {
+  const { name, enter, read, openYaml, primary, write } = await overrideEditor()
+  name.type('fresh')
+  const latest = overrides + '    fresh: {label: "keep"}\n'
+  read.mockResolvedValueOnce({ ...yamlSnapshot('c'), yaml_content: latest })
+  await refreshCurrentPage()
+  await enter()
+  expect(name.value).toBe('')
+  expect((await openYaml()).value).toBe(latest)
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('adding to a local override draft cannot dismiss a concurrent replacement', async () => {
+  const { name, add, enter, read, openYaml, write, primary, root } = await overrideEditor()
+  name.type('one')
+  await enter()
+  name.type('two')
+  read.mockResolvedValueOnce({ ...yamlSnapshot('c'), yaml_content: overrides + '    other: {}\n' })
+  await refreshCurrentPage()
+  add.fire('onClick')
+  await nextTick()
+  expect(root.content).toContain('尚未覆盖本地草稿')
+  const yaml = (await openYaml()).value
+  expect(yaml).toContain('one: {}')
+  expect(yaml).toContain('two: {}')
+  expect(yaml).not.toContain('other:')
+  await primary('models').fire('onClick')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('typing the next override does not traverse the saved model map', async () => {
+  const { default: Card } = await import('../src/components/config/ModelOverrideCard.vue')
+  let scans = 0
+  const models = new Proxy({ existing: {} }, {
+    ownKeys(target) { scans++; return Reflect.ownKeys(target) },
+  })
+  const { root } = await mount(Card, { models })
+  expect(root.content).toContain('existing')
+  const name = root.find(n => n.props.placeholder === '例如: gemini-3.7-flash')!
+  const initial = scans
+  for (const part of ['n', 'ne', 'new', '']) {
+    name.type(part)
+    await nextTick()
+    expect(name.parent!.find(n => n.props.variant === 'primary')!.props.disabled).toBe(!part)
+  }
+  expect(scans).toBe(initial)
+})
 
 test('unnamed rules are searchable by each condition without changing the source', async () => {
   const { filter, card, openYaml, primary, write } = await profileEditor()

@@ -13,8 +13,8 @@ import ConfigTagList from './ConfigTagList.vue'
 import ConfigSafetyGrid from './ConfigSafetyGrid.vue'
 import ConfigSwitch from './ConfigSwitch.vue'
 import FieldHelpTip from './FieldHelpTip.vue'
-import Button from '@/components/ui/Button.vue'
-import { Plus, Trash2, ChevronDown, ChevronRight, Layers, Cpu, Wrench } from 'lucide-vue-next'
+import AddModelOverride from './AddModelOverride.vue'
+import { Trash2, ChevronDown, ChevronRight, Layers, Cpu, Wrench } from 'lucide-vue-next'
 
 const props = defineProps<{
   /** 全量覆盖表：变更操作基于它构造 next 后整体 emit（过滤仅作展示层，
@@ -29,7 +29,6 @@ const emit = defineEmits<{
   delete: [key: string]
 }>()
 
-const newModelName = ref('')
 const expandedMap = ref<Record<string, boolean>>({})
 
 /** 展示层过滤：仅决定列表渲染哪些键；所有变更操作仍基于全量 props.models */
@@ -49,17 +48,10 @@ function toggleExpand(modelKey: string) {
   expandedMap.value[modelKey] = !expandedMap.value[modelKey]
 }
 
-function handleAddModel() {
-  const name = newModelName.value.trim().toLowerCase().replace(/^models\//, '')
-  if (!name) return
-
-  const next: ModelOverrideMap = { ...(props.models || {}) }
-  if (!next[name]) {
-    next[name] = {}
-    expandedMap.value[name] = true
-    emit('update:models', next)
-  }
-  newModelName.value = ''
+function handleAddModel(name: string) {
+  if (props.models?.[name]) return
+  expandedMap.value[name] = true
+  emit('update:models', { ...props.models, [name]: {} })
 }
 
 function updateModelField<K extends keyof ModelOverrideItem>(
@@ -133,25 +125,7 @@ function toggleLockedSlot(modelKey: string, slot: number, on: boolean) {
         </h4>
       </div>
 
-      <!-- Add Input -->
-      <div class="flex items-center gap-2">
-        <input
-          v-model="newModelName"
-          type="text"
-          placeholder="例如: gemini-3.7-flash"
-          class="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"
-          @keydown.enter.prevent="handleAddModel"
-        >
-        <Button
-          variant="primary"
-          size="xs"
-          :disabled="!newModelName.trim()"
-          @click="handleAddModel"
-        >
-          <Plus class="w-3.5 h-3.5" />
-          <span>添加覆盖</span>
-        </Button>
-      </div>
+      <AddModelOverride @add="handleAddModel" />
     </div>
 
     <!-- Override List -->
