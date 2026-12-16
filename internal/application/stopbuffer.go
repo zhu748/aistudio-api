@@ -11,6 +11,16 @@ type kmpStopPattern struct {
 	prefix []int
 }
 
+func (p *kmpStopPattern) advance(matched int, ch byte) int {
+	for matched > 0 && ch != p.seq[matched] {
+		matched = p.prefix[matched-1]
+	}
+	if ch == p.seq[matched] {
+		matched++
+	}
+	return matched
+}
+
 // StopSequenceBuffer enforces client stop_sequences across streaming text
 // frames using KMP prefix matching so only a possibly matching suffix is held.
 // Ported from Python application/stream_utils.py:StopSequenceBuffer.
@@ -19,32 +29,34 @@ type StopSequenceBuffer struct {
 	prefixes  []kmpStopPattern
 	pending   string
 	hit       string
-	matched   bool
 }
 
 // NewStopSequenceBuffer creates a StopSequenceBuffer for the given stop strings.
 func NewStopSequenceBuffer(sequences []string) *StopSequenceBuffer {
 	b := &StopSequenceBuffer{}
+	multi := 0
 	for _, seq := range sequences {
-		if seq == "" {
-			continue
+		if seq != "" {
+			b.sequences = append(b.sequences, seq)
 		}
-		b.sequences = append(b.sequences, seq)
-		if len(seq) <= 1 {
-			continue
+		if len(seq) > 1 {
+			multi++
 		}
-		prefix := make([]int, len(seq))
-		matched := 0
-		for i := 1; i < len(seq); i++ {
-			for matched > 0 && seq[i] != seq[matched] {
-				matched = prefix[matched-1]
+	}
+	if multi == 0 {
+		return b
+	}
+	b.prefixes = make([]kmpStopPattern, 0, multi)
+	for _, seq := range b.sequences {
+		if len(seq) > 1 {
+			p := kmpStopPattern{seq: seq, prefix: make([]int, len(seq))}
+			matched := 0
+			for i := 1; i < len(seq); i++ {
+				matched = p.advance(matched, seq[i])
+				p.prefix[i] = matched
 			}
-			if seq[i] == seq[matched] {
-				matched++
-			}
-			prefix[i] = matched
+			b.prefixes = append(b.prefixes, p)
 		}
-		b.prefixes = append(b.prefixes, kmpStopPattern{seq: seq, prefix: prefix})
 	}
 	return b
 }
@@ -56,7 +68,7 @@ func (b *StopSequenceBuffer) Active() bool {
 
 // Matched reports whether a stop sequence has been matched.
 func (b *StopSequenceBuffer) Matched() bool {
-	return b != nil && b.matched
+	return b.Hit() != ""
 }
 
 // Hit returns the matched stop sequence ("" if none).
@@ -80,84 +92,51 @@ func (b *StopSequenceBuffer) Flush() string {
 // Feed consumes text and returns the safe prefix ready for emission.
 // Pass final=true at stream end to flush any non-matching held suffix.
 func (b *StopSequenceBuffer) Feed(text string, final bool) string {
-	if b == nil || len(b.sequences) == 0 {
+	if !b.Active() {
 		return text
 	}
-	if b.matched {
+	if b.Matched() {
 		return ""
 	}
-	combined := b.pending + text
-	bestEnd := -1
-	bestStart := -1
-	bestSeq := ""
+	combined := b.Flush() + text
+	// Search only up to the first completion. At the same end, the longer
+	// match starts earlier; exact ties keep the first declared sequence.
+	// Stop sequences are nonempty, so the first hit always beats "".
+	end := len(combined)
 	for _, seq := range b.sequences {
-		start := strings.Index(combined, seq)
-		if start >= 0 {
-			end := start + len(seq)
-			// First completion wins even inside one frame: compare exclusive
-			// end, then start; exact ties keep the first declared sequence.
-			if bestEnd < 0 || end < bestEnd || (end == bestEnd && start < bestStart) {
-				bestEnd = end
-				bestStart = start
-				bestSeq = seq
+		if start := strings.Index(combined[:end], seq); start >= 0 {
+			if stop := start + len(seq); stop < end || len(seq) > len(b.hit) {
+				end, b.hit = stop, seq
 			}
 		}
 	}
-	if bestEnd >= 0 {
-		b.pending = ""
-		b.hit = bestSeq
-		b.matched = true
-		return combined[:bestStart]
+	if final || b.Matched() {
+		return combined[:end-len(b.hit)]
 	}
 	hold := 0
-	if !final && len(combined) > 0 {
-		for _, pat := range b.prefixes {
-			maxSuffix := len(pat.seq) - 1
-			if maxSuffix <= hold {
-				continue
-			}
-			start := len(combined) - maxSuffix
-			if start < 0 {
-				start = 0
-			}
-			matched := 0
-			for i := start; i < len(combined); i++ {
-				ch := combined[i]
-				for matched > 0 && ch != pat.seq[matched] {
-					matched = pat.prefix[matched-1]
-				}
-				if ch == pat.seq[matched] {
-					matched++
-				}
-			}
-			if matched > hold {
-				hold = matched
-			}
+	for _, p := range b.prefixes {
+		// A partial match can cover at most len(seq)-1 trailing bytes.
+		maxSuffix := len(p.seq) - 1
+		if maxSuffix <= hold {
+			continue
 		}
+		matched := 0
+		for i := max(0, len(combined)-maxSuffix); i < len(combined); i++ {
+			matched = p.advance(matched, combined[i])
+		}
+		hold = max(hold, matched)
 	}
 	if hold > 0 {
 		cut := len(combined) - hold
 		b.pending = combined[cut:]
 		return combined[:cut]
 	}
-	b.pending = ""
 	return combined
-}
-
-// ApplyStopSequences trims text at the earliest completed stop sequence and
-// returns (trimmedText, matchedSequence).
-func ApplyStopSequences(text string, sequences []string) (string, string) {
-	if len(sequences) == 0 || text == "" {
-		return text, ""
-	}
-	buf := NewStopSequenceBuffer(sequences)
-	trimmed := buf.Feed(text, true)
-	return trimmed, buf.Hit()
 }
 
 // ExtractStopSequences extracts configured stop sequences from a GeminiRequest.
 func ExtractStopSequences(req *GeminiRequest) []string {
-	if req == nil || req.GenerationConfig == nil {
+	if req == nil {
 		return nil
 	}
 	raw := pickList(req.GenerationConfig, "stopSequences", "stop_sequences")

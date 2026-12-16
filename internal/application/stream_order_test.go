@@ -376,3 +376,21 @@ func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestStopSequencePriorityAndPreview(t *testing.T) {
+	const text = "ok!结束了"
+	for cut := 0; cut <= len(text); cut++ {
+		b := NewStopSequenceBuffer([]string{"", "结束了", "束", "结束", "结束"})
+		got := b.Feed(text[:cut], false)
+		preview := *b
+		if tail := preview.Feed(text[cut:], true); got+tail != "ok!" || preview.Hit() != "结束" {
+			t.Fatalf("cut %d: preview %q, hit %q", cut, got+tail, preview.Hit())
+		}
+		if cut < len("ok!结束") && (b.Matched() || got+b.Flush() != text[:cut]) {
+			t.Fatalf("cut %d: preview consumed the live prefix", cut)
+		}
+		if preview.Feed("!", true) != "" || preview.Flush() != "" {
+			t.Fatalf("cut %d: emitted text after stop", cut)
+		}
+	}
+}
