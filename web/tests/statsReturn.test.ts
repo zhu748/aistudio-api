@@ -74,6 +74,7 @@ async function visit() {
   const buttons = () => tables.find('button')
   const controls = () => [...links(), ...buttons()]
   function blur() { doc.activeElement = body; (tables.props.onBlurCapture as () => void)?.() }
+  let detailParent: unknown
   function wire() {
     // Identify model controls by raw row and role, never URL or count.
     const selector = (el: Node) => {
@@ -89,7 +90,8 @@ async function visit() {
     controls().forEach((el, index) => {
       const { statsLink, statsRow } = selector(el)
       Object.assign(el, {
-        dataset: { statsLink }, closest: () => ({ dataset: { statsRow } }),
+        dataset: { statsLink },
+        closest: (query: string) => query === 'table' ? { parentElement: detailParent } : { dataset: { statsRow } },
         getAttribute: (key: string) => el.props[key],
         contains: (node: Node) => el === node,
         getBoundingClientRect: () => ({ left: 4, top: layout.top, width: layout.width, height: 20 }),
@@ -105,6 +107,8 @@ async function visit() {
     Object.assign(tables, {
       getBoundingClientRect: () => ({ top: layout.table - win.scrollY }),
       contains: (node: Node) => controls().includes(node),
+      querySelector: (query: string) => query === 'a[data-stats-link^="account:"]'
+        ? links().find(el => String(el.props['data-stats-link']).startsWith('account:')) : undefined,
       querySelectorAll: (query: string) => controls().filter(el => selector(el).query === query),
     })
   }
@@ -119,14 +123,15 @@ async function visit() {
     app.mount(parent)
     unmount = () => app.unmount()
     tables = parent.find('div')[0]
+    wire()
     Object.assign(parent.find('input')[0], { getRootNode: () => doc })
   }
   Object.assign(system.modelTable, first)
   mount()
   await nextTick()
-  wire()
   return {
     win, doc, props, focused, system, links, moves, layout, blur,
+    detailParent(box: unknown) { detailParent = box },
     // The test renderer moves keyed nodes like Vue but has no native blur
     // or layout. Apply those effects inside the same update, not on fetch.
     async refresh(change: () => void) {
@@ -742,4 +747,88 @@ test('refresh of a partly clipped live row uses the latest visible slice', async
   expect(ui.moves).toEqual([-215])
   expect(inner.scrollLeft).toBe(650)
   expect(ui.doc.activeElement === el).toBe(true)
+})
+
+test.each([155, -155, 722, -722])('sidebar return to the account columns at %i without taking focus', async left => {
+  const ui = await visit()
+  const { inner, outer } = overflow(ui)
+  ui.detailParent(inner)
+  inner.scrollLeft = left
+  await ui.go(2, '/requests', true)
+  inner.scrollLeft = 0
+  if (left > 0) {
+    inner.clientWidth = 1044
+    outer.clientWidth = 590
+  } else inner.clientWidth = 590
+  ui.props.stats.models.alpha.accounts.reverse()
+  ui.system.loading = true
+  await ui.go(1)
+  const expected = Math.abs(left) === 722 ? Math.sign(left) * 454 : left
+  expect(outer.scrollLeft).toBe(Math.max(0, expected))
+  expect(inner.scrollLeft).toBe(Math.min(0, expected))
+  const pane = left > 0 ? outer : inner
+  pane.scrollLeft = 31
+  ui.system.loading = false
+  await ui.refresh(() => {})
+  expect(pane.scrollLeft).toBe(31)
+  expect(ui.moves).toEqual([])
+  expect(ui.focused).toEqual([])
+})
+
+test.each(['session', 'generation', 'range', 'hidden', 'missing', 'moved', 'filter', 'focus', 'no overflow'])(
+  'skip account column return after %s', async mode => {
+    const ui = await visit()
+    const { inner } = overflow(ui)
+    ui.detailParent(inner)
+    inner.scrollLeft = 200
+    await ui.go(2, '/requests', true)
+    inner.scrollLeft = mode === 'moved' ? 27 : 0
+    const token = getToken()
+    try {
+      if (mode === 'session') setToken(token)
+      if (mode === 'generation') ui.system.historyGeneration++
+      if (mode === 'range') ui.system.appliedStatsRange = '7d'
+      if (mode === 'hidden') ui.doc.hidden = true
+      if (mode === 'missing') ui.props.stats.models.alpha.accounts.splice(0)
+      if (mode === 'no overflow') inner.clientWidth = inner.scrollWidth
+      const back = ui.go(1)
+      if (mode === 'filter') ui.system.modelTable.search = ''
+      if (mode === 'focus') ui.focus(3)
+      await back
+      expect(inner.scrollLeft).toBe(mode === 'moved' ? 27 : 0)
+      expect(ui.moves).toEqual([])
+      expect(ui.focused).toEqual([])
+    } finally { if (mode === 'session') setToken(token) }
+  },
+)
+
+test('two visits to the same model remember independent columns, including zero', async () => {
+  const ui = await visit()
+  const { inner } = overflow(ui)
+  ui.detailParent(inner)
+  await ui.go(2, '/requests', true)
+  await ui.go(3, '/', true)
+  inner.scrollLeft = -155
+  await ui.go(1)
+  expect(inner.scrollLeft).toBe(0)
+  await ui.go(3)
+  expect(inner.scrollLeft).toBe(-155)
+  await ui.go(1)
+  expect(inner.scrollLeft).toBe(0)
+})
+
+test('an optional column does not evict settings at the history entry limit', async () => {
+  const ui = await visit()
+  const { inner } = overflow(ui)
+  ui.detailParent(inner)
+  const search = first.search.padStart(8192 - '/'.length - first.sort.length - first.expanded.length)
+  ui.system.modelTable.search = search
+  await nextTick()
+  inner.scrollLeft = 140
+  await ui.go(2, '/requests', true)
+  Object.assign(ui.system.modelTable, second)
+  inner.scrollLeft = 0
+  await ui.go(1)
+  expect(ui.system.modelTable).toEqual({ ...first, search })
+  expect(inner.scrollLeft).toBe(0)
 })

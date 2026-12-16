@@ -1,4 +1,4 @@
-import { inject, onBeforeUnmount, onBeforeUpdate, onUpdated, shallowRef, watch, type InjectionKey } from 'vue'
+import { inject, nextTick, onBeforeUnmount, onBeforeUpdate, onUpdated, shallowRef, watch, type InjectionKey } from 'vue'
 import { useRoute } from 'vue-router'
 import { emptyModelTable, type useSystemStore } from '@/stores/system.ts'
 import { topModal } from './modalScroll.ts'
@@ -10,12 +10,13 @@ type Control = HTMLAnchorElement | HTMLButtonElement
 type Locator = Link | { row: string; link: null }
 type Position = { top: number; left: number }
 type Origin = Link & Position & { keyboard: boolean; range: string }
-type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin }
+type Column = { left: number; end: boolean; range: string }
+type Visit = { controls: ReturnType<typeof emptyModelTable>; generation: number; origin?: Origin; column?: Column }
 
 export function createStatsReturn() {
-  return createHistoryReturns<Visit>(({ controls, origin }) =>
+  return createHistoryReturns<Visit>(({ controls, origin, column }) =>
     controls.search.length + controls.sort.length + controls.expanded.length +
-    (origin ? origin.row.length + origin.link.length + origin.range.length : 0))
+    (origin ? origin.row.length + origin.link.length + origin.range.length : column?.range.length ?? 0))
 }
 
 export const statsReturnKey: InjectionKey<ReturnType<typeof createStatsReturn>> = Symbol()
@@ -41,19 +42,23 @@ function originOf(el: Control): Locator | undefined {
 // At narrow widths the detail grid scrolls; in table layout a long name
 // expands its parent and the outer model table scrolls instead. Keep only
 // the signed offset, never a DOM node or an index into the old rows.
-function tableViewport(el: Control) {
+function scrollBox(el: Control) {
   let table = el.closest('table')
   while (table?.parentElement) {
     const box = table.parentElement
-    if (box.clientWidth && box.scrollWidth > box.clientWidth) {
-      // Client and scroll offsets are unscaled even under CSS zoom.
-      const rect = box.getBoundingClientRect()
-      const scale = rect.width / box.offsetWidth
-      const left = rect.left + box.clientLeft * scale
-      return { box, scale, left, right: left + box.clientWidth * scale }
-    }
+    if (box.clientWidth && box.scrollWidth > box.clientWidth) return box
     table = box.closest('table')
   }
+}
+
+function tableViewport(el: Control) {
+  const box = scrollBox(el)
+  if (!box) return
+  // Client and scroll offsets are unscaled even under CSS zoom.
+  const rect = box.getBoundingClientRect()
+  const scale = rect.width / box.offsetWidth
+  const left = rect.left + box.clientLeft * scale
+  return { box, scale, left, right: left + box.clientWidth * scale }
 }
 
 // A wide link can fill the grid with its centre outside it. Hit-test
@@ -179,12 +184,33 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     }
   }
 
+  // A sidebar trip has no activated stats link. Sample the one expanded
+  // detail grid before the drawer removes inert; never listen during scroll.
+  function detailBox() {
+    if (!system.modelTable.expanded) return
+    const link = tables.value?.querySelector<HTMLAnchorElement>('a[data-stats-link^="account:"]')
+    if (link && originOf(link)?.row === system.modelTable.expanded) return scrollBox(link)
+  }
+  let outgoing: Column | undefined
+  watch(() => route.query, () => {
+    outgoing = undefined
+    if (!source || intent?.href === route.fullPath || pending?.target.focus) return
+    const box = detailBox()
+    if (!box) return
+    const left = box.scrollLeft
+    // At the last column, follow the edge if the viewport changes width.
+    if (left) outgoing = { left, end: Math.abs(left) >= box.scrollWidth - box.clientWidth - 0.5, range: range() }
+  }, { flush: 'sync' })
+
   const leave = () => {
     live = undefined
     slot.leave(source, () => {
       const to = historyEntry(route.fullPath)
       const origin = leaving(to, !!to && slot.traversing(to))
-      return { controls: { ...system.modelTable }, generation: generation(), origin }
+      const saved: Visit = { controls: { ...system.modelTable }, generation: generation(), origin }
+      // Never evict the existing controls just to remember a column.
+      if (!origin && outgoing && source && slot.fits(source.path, { ...saved, column: outgoing })) saved.column = outgoing
+      return saved
     })
     pending?.cancel()
     pending = undefined
@@ -207,6 +233,25 @@ export function useStatsReturn(system: ReturnType<typeof useSystemStore>) {
     const saved = visit?.generation === generation() ? visit : undefined
     Object.assign(system.modelTable, saved?.controls ?? emptyModelTable())
     const origin = saved?.origin
+    if (!origin && saved?.controls.expanded) {
+      const { column, controls } = saved
+      const previous = outgoing?.left ?? 0
+      if (!column && !previous) return
+      // Align the displayed snapshot once, before paint. Recheck identity,
+      // focus and an already moved scrollbar. Never pan again on refresh.
+      void nextTick(() => {
+        const current = system.modelTable
+        if (!slot.owns() || source !== next || historyEntry(next.path)?.position !== next.position ||
+          saved.generation !== generation() || (column && column.range !== range()) ||
+          controls.expanded !== current.expanded || controls.sort !== current.sort || controls.search !== current.search ||
+          document.hidden || topModal() || tables.value?.contains(document.activeElement)) return
+        const box = detailBox()
+        if (!box || (box.scrollLeft && box.scrollLeft !== previous)) return
+        const left = column?.end ? Math.sign(column.left) * (box.scrollWidth - box.clientWidth) : column?.left ?? 0
+        if (box.scrollLeft !== left) box.scrollLeft = left
+      })
+      return
+    }
     if (!origin || origin.range !== range()) return
 
     const focus = () => {
