@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from 'bun:test'
-import { h, nextTick } from 'vue'
+import { h, isVNode, nextTick, shallowRef } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
 
 const { default: Results } = await import('../src/components/logs/RequestHistoryResults.vue')
@@ -88,11 +88,12 @@ function fixture(wide: boolean) {
     document: doc, HTMLButtonElement: Action, IntersectionObserver: Observer, CSSTransition: Transition,
     window: win,
   }
-  const rows = ['A', 'B'].map(request_id => ({ request_id, result: 'success', started_at: 1 }))
+  const rows = shallowRef(['A', 'B'].map(request_id => ({ request_id, result: 'success', started_at: 1 })))
+  const results = shallowRef<InstanceType<typeof Results>>()
   const opened: string[] = []
   const app = renderer.createApp({ render: () => h(Results, {
-    rows, confirmedEmpty: false, showingSnapshot: false, loading: false,
-    onShow: (row: typeof rows[number]) => opened.push(row.request_id),
+    ref: results, rows: rows.value, confirmedEmpty: false, showingSnapshot: false, loading: false,
+    onShow: (row: typeof rows.value[number]) => opened.push(row.request_id),
   }) })
   const region = () => root.find('div').find(node => node.find('button').length)!.props
   function hold(index: number) {
@@ -109,6 +110,7 @@ function fixture(wide: boolean) {
     await nextTick(); await nextTick()
   }
   return {
+    rows, cache: () => results.value!.$.renderCache,
     root, app, remove, actions, focus, opened, region, doc, hold, cross, observers, globals,
     finished, reduced, media, viewport, resize, added, win,
   }
@@ -334,3 +336,43 @@ test('passing focus and a non-visible action do not arm window listeners', async
     expect(added.mock.calls).toHaveLength(count)
   })
 })
+
+// A detached table can be absent from the rendered tree and still reachable
+// from a cached descendant. Inspect static vnodes, not the timing of GC.
+function holdsTable(item: unknown, table: Node): boolean {
+  if (Array.isArray(item)) return item.some(child => holdsTable(child, table))
+  if (!isVNode(item)) return false
+  for (let el = item.el; el instanceof Node; el = el.parent) {
+    if (el === table) return true
+  }
+  return holdsTable(item.children, table)
+}
+
+for (const change of ['empty', 'cards']) {
+  test('discard the detached table when showing ' + change, async () => {
+    await layout(true, async ({ rows, root, cache, cross, actions }) => {
+      const page = rows.value
+      for (let i = 0; i < 2; i++) {
+        const table = root.find('table')[0]
+        expect(table.find('th').map(node => [node.label.trim(), node.props.scope])).toEqual(
+          ['时间 / 请求 ID', '模型 / 协议', '账号', '结果 / HTTP', '首包 / 总耗时', '尝试 / Token', '操作']
+            .map(label => [label, 'col']),
+        )
+        if (change === 'cards') await cross()
+        else rows.value = []
+        await nextTick()
+        expect(root.find('table')).toHaveLength(0)
+        expect(actions()).toHaveLength(change === 'cards' ? 2 : 0)
+        // Dev clones static children. Production can share them, leaving
+        // a cached child's el pointing back to the discarded table.
+        expect(holdsTable(cache(), table)).toBe(false)
+        expect(cache().some(node => isVNode(node) && node.type === 'thead')).toBe(false)
+
+        if (change === 'cards') await cross()
+        else rows.value = page
+        await nextTick()
+        expect(actions()).toHaveLength(2)
+      }
+    })
+  })
+}

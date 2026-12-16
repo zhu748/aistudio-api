@@ -123,6 +123,18 @@ onScopeDispose(() => {
   stopTracking()
 })
 
+// Render the headings from data. Caching the <thead> DOM here can keep
+// a detached table (including every row) alive after switching layouts.
+const columns = [
+  ['时间 / 请求 ID', 'p-4'],
+  ['模型 / 协议', 'p-3'],
+  ['账号', 'p-3'],
+  ['结果 / HTTP', 'p-3'],
+  ['首包 / 总耗时', 'p-3 text-right'],
+  ['尝试 / Token', 'p-3 text-right'],
+  ['操作', 'p-4 text-right'],
+] as const
+
 function shortId(id: string) {
   return id.length > 16 ? `${id.slice(0, 16)}…` : id
 }
@@ -159,46 +171,12 @@ function shortId(id: string) {
       <thead class="border-y border-slate-100 bg-slate-50/90 text-xs text-slate-600">
         <tr>
           <th
+            v-for="[label, style] in columns"
+            :key="label"
             scope="col"
-            class="p-4"
+            :class="style"
           >
-            时间 / 请求 ID
-          </th>
-          <th
-            scope="col"
-            class="p-3"
-          >
-            模型 / 协议
-          </th>
-          <th
-            scope="col"
-            class="p-3"
-          >
-            账号
-          </th>
-          <th
-            scope="col"
-            class="p-3"
-          >
-            结果 / HTTP
-          </th>
-          <th
-            scope="col"
-            class="p-3 text-right"
-          >
-            首包 / 总耗时
-          </th>
-          <th
-            scope="col"
-            class="p-3 text-right"
-          >
-            尝试 / Token
-          </th>
-          <th
-            scope="col"
-            class="p-4 text-right"
-          >
-            操作
+            {{ label }}
           </th>
         </tr>
       </thead>
