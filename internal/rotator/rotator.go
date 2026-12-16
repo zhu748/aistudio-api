@@ -1383,8 +1383,3 @@ func quotaRuleMatchPriority(ruleKey string, match any, normModel string) (int, b
 		return 0, false
 	}
 }
-
-func quotaRuleMatches(match any, model string) bool {
-	_, ok := quotaRuleMatchPriority("", match, normalizeModelKey(model))
-	return ok
-}
