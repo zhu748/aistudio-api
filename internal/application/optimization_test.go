@@ -646,3 +646,46 @@ func TestWave3CCluster2ContinuationCodeTextOpenAIClaudeResponses(t *testing.T) {
 		t.Fatalf("missing Responses receipts/tools: %#v", respNoEnc)
 	}
 }
+
+func TestNativeBuiltinToolTemplates(t *testing.T) {
+	const body = `{"contents":[{"parts":[{"text":"ok"}]}],"tools":[
+		{"code_execution":{}},{"googleSearch":{}},{"google_maps":{}},{"urlContext":{}}
+	]}`
+	req, err := ParseGeminiRequest("gemini-fixture", []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, _, _, err := BuildWireRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []any{
+		wire.ToolsTemplates["code_execution"], wire.ToolsTemplates["google_search"],
+		wire.ToolsTemplates["google_maps"], wire.ToolsTemplates["url_context"],
+	}
+	if got := wire.CompactJSON(w.Tools); got != wire.CompactJSON(want) {
+		t.Fatalf("built-in tools: %s, want %v", got, want)
+	}
+}
+
+func TestBlockedToolKeepsOnlyCaption(t *testing.T) {
+	a := NewOutToolAssembler()
+	parts := []OutPart{{
+		Part:             map[string]any{"text": "caption", "functionCall": map[string]any{"name": "lookup"}, "thoughtSignature": "fixture"},
+		ThoughtSignature: "fixture",
+	}}
+	if got := a.Feed(parts); len(got) != 0 {
+		t.Fatalf("premature delivery: %#v", got)
+	}
+	check := func(got []OutPart) {
+		t.Helper()
+		if len(got) != 1 || len(got[0].Part) != 1 || got[0].Part["text"] != "caption" || got[0].ThoughtSignature != "" {
+			t.Fatalf("blocked: %#v", got)
+		}
+	}
+	check(a.BlockTools())
+	check(a.Feed(parts))
+	if got := a.Finish(wire.FinishStop, true); len(got) != 0 {
+		t.Fatalf("replayed blocked call: %#v", got)
+	}
+}
