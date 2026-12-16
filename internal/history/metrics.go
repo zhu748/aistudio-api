@@ -179,12 +179,15 @@ func (r MetricsReport) withActive(active int) *MetricsReport {
 // Sort their actual samples (not their percentiles) in a shared workspace.
 // Only scalar results escape; latency and first byte can reuse the same space.
 func (g *metricsGroup) export(scratch []float64) MetricRow {
+	if g.requests == 0 {
+		return MetricRow{Results: g.results, FinishReasons: g.finishReasons}
+	}
+	parts := g.parts
+	if len(parts) == 0 {
+		parts = []*metricsGroup{g}
+	}
 	percentiles := func(values func(*metricsGroup) metricSamples) (any, any) {
 		samples := scratch[:0]
-		parts := g.parts
-		if len(parts) == 0 {
-			parts = []*metricsGroup{g}
-		}
 		for _, part := range parts {
 			for _, block := range values(part) {
 				samples = append(samples, block...)
@@ -197,11 +200,7 @@ func (g *metricsGroup) export(scratch []float64) MetricRow {
 	first50, first95 := percentiles(func(part *metricsGroup) metricSamples { return part.firstByte })
 	// Each request contributes exactly one result, including unknown legacy values.
 	success, limited := g.results["success"], g.results["rate_limited"]
-	var successRate, retryRate any
-	if g.requests > 0 {
-		successRate = roundMetric(float64(success) / float64(g.requests) * 100)
-		retryRate = roundMetric(float64(g.retried) / float64(g.requests) * 100)
-	}
+	rate := func(n int) float64 { return roundMetric(float64(n) / float64(g.requests) * 100) }
 	var lastUsed any
 	if g.lastUsed > 0 {
 		seconds, frac := math.Modf(g.lastUsed)
@@ -215,7 +214,7 @@ func (g *metricsGroup) export(scratch []float64) MetricRow {
 	return MetricRow{
 		Requests: g.requests, Success: success, RateLimited: limited,
 		Errors: g.requests - success - limited, Attempts: g.attempts, Retried: g.retried,
-		SuccessRate: successRate, RetryRate: retryRate,
+		SuccessRate: rate(success), RetryRate: rate(g.retried),
 		LatencyP50: p50, LatencyP95: p95, FirstByteP50: first50, FirstByteP95: first95,
 		PromptTokens: g.promptTokens, CompletionTokens: g.completionTok,
 		TotalTokens: g.totalTokens, ReasoningTokens: g.reasoningTok, CachedTokens: g.cachedTokens,
@@ -345,6 +344,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	if until-since > 2*86400 {
 		interval = 86400
 	}
+	bucketID := func(t float64) int64 { return int64(math.Floor(t / float64(interval))) }
 	series := map[int64]*metricsGroup{}
 
 	// Scan overwrites all fields, including NULL scalars. Reuse the destinations
@@ -367,7 +367,7 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 				labels[accountKey] = accountLabel{name, row.startedAt}
 			}
 		}
-		bucket := int64(math.Floor(row.startedAt/float64(interval))) * interval
+		bucket := bucketID(row.startedAt) * interval
 		byModel, ok := models[modelKey]
 		if !ok {
 			byModel = modelMetrics{newMetricsGroup(), map[string]*metricsGroup{}}
@@ -398,16 +398,6 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		return nil, err
 	}
 
-	// Include empty buckets so idle periods remain visible, bounded to avoid OOM on extreme ranges.
-	const maxEmptyBuckets = 5000
-	startBucket := int64(math.Floor(since/float64(interval))) * interval
-	endBucket := int64(math.Floor(until/float64(interval))) * interval
-	if startBucket <= endBucket && (endBucket-startBucket)/interval <= maxEmptyBuckets {
-		for bucket := startBucket; bucket <= endBucket; bucket += interval {
-			groupAt(series, bucket)
-		}
-	}
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -426,15 +416,14 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	nameFor := func(id string) string { return cmp.Or(labels[id].name, id) }
 	modelsOut := make(map[string]*MetricRow, len(models))
 	for key, value := range models {
-		pairsOut := make([]MetricRow, 0, len(value.group.parts))
-		for _, pair := range value.group.parts {
+		pairsOut := make([]MetricRow, len(value.group.parts))
+		for i, pair := range value.group.parts {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			entry := export(pair)
-			entry.AccountID = pair.accountID
-			entry.Name = nameFor(pair.accountID)
-			pairsOut = append(pairsOut, entry)
+			pairsOut[i] = export(pair)
+			pairsOut[i].AccountID = pair.accountID
+			pairsOut[i].Name = nameFor(pair.accountID)
 		}
 		entry := export(value.group)
 		entry.Accounts = pairsOut
@@ -456,16 +445,32 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 		}
 		keysOut[key] = new(export(value))
 	}
-	seriesList := make([]MetricRow, 0, len(series))
-	buckets := slices.AppendSeq(make([]int64, 0, len(series)), maps.Keys(series))
-	slices.Sort(buckets)
-	for _, bucket := range buckets {
+	// Generate bounded windows in order, without aggregating or sorting idle
+	// buckets. Check the indices before converting them to seconds: even the
+	// last step past a valid timestamp could overflow.
+	const maxBucketSpan = 5000
+	first, last := bucketID(since), bucketID(until)
+	var buckets []int64
+	if first <= last && first >= math.MinInt64/interval && last <= math.MaxInt64/interval && last-first <= maxBucketSpan {
+		buckets = make([]int64, last-first+1)
+		for i := range buckets {
+			buckets[i] = (first + int64(i)) * interval
+		}
+	} else {
+		buckets = slices.AppendSeq(make([]int64, 0, len(series)), maps.Keys(series))
+		slices.Sort(buckets)
+	}
+	seriesList := make([]MetricRow, len(buckets))
+	for i, bucket := range buckets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entry := export(series[bucket])
-		entry.Timestamp = &bucket
-		seriesList = append(seriesList, entry)
+		if g := series[bucket]; g != nil {
+			seriesList[i] = export(g)
+		} else {
+			seriesList[i] = emptyMetricRow()
+		}
+		seriesList[i].Timestamp = &buckets[i]
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -486,10 +491,14 @@ func groupAt[V comparable](m map[V]*metricsGroup, key V) *metricsGroup {
 	return g
 }
 
+func emptyMetricRow() MetricRow {
+	return MetricRow{Results: map[string]int{}, FinishReasons: map[string]int{}}
+}
+
 func emptyMetrics(since, until float64, days int, enabled bool, active int) *MetricsReport {
 	return &MetricsReport{
 		HistoryDays: days, HistoryEnabled: enabled, Active: active,
-		Totals: newMetricsGroup().export(nil), Models: map[string]*MetricRow{}, Accounts: map[string]*MetricRow{},
+		Totals: emptyMetricRow(), Models: map[string]*MetricRow{}, Accounts: map[string]*MetricRow{},
 		Keys: map[string]*MetricRow{}, Series: []MetricRow{}, Since: since, Until: until,
 		IntervalSeconds: 3600, Basis: "final_client_outcome",
 	}

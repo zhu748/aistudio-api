@@ -103,3 +103,32 @@ func TestMetricsAccountPairOutcomes(t *testing.T) {
 		t.Fatalf("pairs: %+v", pairs)
 	}
 }
+
+func TestMetricsBucketSpan(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
+	t.Cleanup(s.Close)
+	const day = 86400
+	s.Finish(Record{RequestID: "one", Result: "success", StartedAt: 1})
+	m, err := s.Metrics(-1, 4999*day, "", "")
+	if err != nil || len(m.Series) != 5001 {
+		t.Fatalf("inclusive window: %v", err)
+	}
+	for i, row := range m.Series {
+		want := 0
+		if i == 1 {
+			want = 1
+		}
+		if row.Timestamp == nil || *row.Timestamp != int64(i-1)*day || row.Requests != want {
+			t.Fatalf("bucket %d: %+v", i, row)
+		}
+	}
+	first, last := m.Series[0], m.Series[5000]
+	first.Results["other"], first.FinishReasons["stop"] = 1, 1
+	if last.Results == nil || last.FinishReasons == nil || len(last.Results)+len(last.FinishReasons) != 0 || last.SuccessRate != nil || last.RetryRate != nil {
+		t.Fatalf("idle buckets must have independent, empty counters: %+v", last)
+	}
+	m, err = s.Metrics(-1, 5000*day, "", "")
+	if err != nil || len(m.Series) != 1 || m.Series[0].Timestamp == nil || *m.Series[0].Timestamp != 0 || m.Series[0].Requests != 1 {
+		t.Fatalf("only populated buckets beyond the limit: %v", err)
+	}
+}
