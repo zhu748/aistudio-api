@@ -35,7 +35,6 @@ type Request struct {
 	body     int
 	response int
 	reserved int
-	closed   bool
 }
 
 type contextKey int
@@ -54,27 +53,22 @@ func (r *Request) Context(ctx context.Context) context.Context {
 
 // FromContext extracts the request reservation (nil when absent).
 func FromContext(ctx context.Context) *Request {
-	if r, ok := ctx.Value(memoryKey).(*Request); ok {
-		return r
-	}
-	return nil
+	r, _ := ctx.Value(memoryKey).(*Request)
+	return r
 }
 
 // Reserve applies a delta to the process budget; false means it does not fit.
 func (b *Budget) Reserve(delta int) bool {
-	if b == nil || b.limit <= 0 || delta == 0 {
+	if b.Limit() <= 0 || delta == 0 {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if delta > 0 && delta > b.limit-b.used {
+	if delta > b.limit-b.used {
 		b.rejections++
 		return false
 	}
-	b.used += delta
-	if b.used < 0 {
-		b.used = 0
-	}
+	b.used = max(0, b.used+delta)
 	return true
 }
 
@@ -106,14 +100,26 @@ func (b *Budget) Limit() int {
 	return b.limit
 }
 
-func (r *Request) reserveLocked(size, factor int) error {
-	if size <= 0 || r.closed || r.budget == nil || r.budget.limit <= 0 {
+// reserve charges the full size for additive buffers, or only growth above
+// the last successful peak for a cumulative size.
+func (r *Request) reserve(size, factor int, peak *int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var previous int
+	if peak != nil {
+		previous = *peak
+	}
+	if size <= previous || r.budget.Limit() <= 0 {
 		return nil
 	}
-	if size > math.MaxInt/factor || !r.budget.Reserve(size*factor) {
+	delta := size - previous
+	if delta > math.MaxInt/factor || !r.budget.Reserve(delta*factor) {
 		return ErrLimitExceeded
 	}
-	r.reserved += size * factor
+	r.reserved += delta * factor
+	if peak != nil {
+		*peak = size
+	}
 	return nil
 }
 
@@ -123,15 +129,7 @@ func (r *Request) ReserveBody(size int) error {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if size > r.body {
-		if err := r.reserveLocked(size-r.body, 4); err != nil {
-			return err
-		}
-		r.body = size
-	}
-	return nil
+	return r.reserve(size, 4, &r.body)
 }
 
 // AddRemoteMedia accounts a downloaded media buffer (download, base64 and the
@@ -140,9 +138,7 @@ func (r *Request) AddRemoteMedia(size int) error {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.reserveLocked(size, 4)
+	return r.reserve(size, 4, nil)
 }
 
 // ReserveResponse retains the high-water response reservation through
@@ -151,15 +147,7 @@ func (r *Request) ReserveResponse(size int) error {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if size > r.response {
-		if err := r.reserveLocked(size-r.response, 4); err != nil {
-			return err
-		}
-		r.response = size
-	}
-	return nil
+	return r.reserve(size, 4, &r.response)
 }
 
 // AddBufferedOutput accounts deltas retained for the terminal snapshot.
@@ -167,9 +155,7 @@ func (r *Request) AddBufferedOutput(size int) error {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.reserveLocked(size, 3)
+	return r.reserve(size, 3, nil)
 }
 
 // ReadAll reserves the consumed size before the reader accepts another chunk.
@@ -246,16 +232,11 @@ func (r *Request) Close() {
 		return
 	}
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return
-	}
-	released := r.reserved
-	r.reserved = 0
-	r.closed = true
-	budget := r.budget
+	budget, released := r.budget, r.reserved
+	// Detach under the same lock as reserve so no later call can charge it.
+	r.budget, r.reserved = nil, 0
 	r.mu.Unlock()
-	if budget != nil && released > 0 {
+	if released > 0 {
 		budget.Reserve(-released)
 	}
 }

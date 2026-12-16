@@ -39,6 +39,34 @@ func TestBudgetReserveReleaseAndReject(t *testing.T) {
 	}
 }
 
+func TestIndependentPeaksAndAdditiveReservations(t *testing.T) {
+	b := NewBudget(44)
+	req, other := NewRequest(b), NewRequest(b)
+	check := func(err, want error, used int) {
+		t.Helper()
+		if err != want || b.Used() != used {
+			t.Fatalf("got %v, used=%d; want %v, used=%d", err, b.Used(), want, used)
+		}
+	}
+	check(other.ReserveBody(2), nil, 8)
+	check(req.ReserveBody(3), nil, 20)
+	check(req.ReserveResponse(2), nil, 28)
+	check(req.ReserveResponse(1), nil, 28)
+	check(req.ReserveResponse(7), ErrLimitExceeded, 28)
+	check(req.ReserveResponse(3), nil, 32)
+	for i := 1; i <= 2; i++ {
+		check(req.AddBufferedOutput(2), nil, 32+3*2*i)
+	}
+	req.Close()
+	check(req.AddRemoteMedia(1), nil, 8)
+	req.Close()
+	check(other.ReserveResponse(9), nil, 44)
+	other.Close()
+	if b.Used() != 0 || b.Rejections() != 1 {
+		t.Fatalf("used=%d rejections=%d", b.Used(), b.Rejections())
+	}
+}
+
 func TestReadAllSizedPreservesReadErrorsAndAccountsForExtraBytes(t *testing.T) {
 	prefix := bytes.Repeat([]byte("x"), 1024)
 	reject := errors.New("budget exhausted")
