@@ -64,15 +64,15 @@ func TestWave2ScalarOverridesSiblingsRemoveAndCleanupGhosts(t *testing.T) {
 	}
 
 	stats := rot.AllStats()
-	st := stats["acc1"]
-	if st == nil {
+	st, ok := stats["acc1"]
+	if !ok {
 		t.Fatal("missing acc1 stats")
 	}
-	if reqs, _ := st["requests"].(int); reqs != 1 {
-		t.Fatalf("requests = %#v, want 1", st["requests"])
+	if st.Requests != 1 {
+		t.Fatalf("requests = %#v, want 1", st.Requests)
 	}
-	if errs, _ := st["errors"].(int); errs != 0 {
-		t.Fatalf("429 must not inflate errors, got %#v", st["errors"])
+	if st.Errors != 0 {
+		t.Fatalf("429 must not inflate errors, got %#v", st.Errors)
 	}
 
 	removedCount, removedIDs := rot.CleanupGhosts()
@@ -93,7 +93,7 @@ func TestWave2ScalarOverridesSiblingsRemoveAndCleanupGhosts(t *testing.T) {
 	if _, exists := rot.stats["acc1"]; exists {
 		t.Fatal("expected acc1 stats entry deleted from rotator map")
 	}
-	if reqs, _ := rot.AllStats()["acc1"]["requests"].(int); reqs != 0 {
-		t.Fatalf("expected acc1 stats reset to 0 after RemoveAccount, got %d", reqs)
+	if row, ok := rot.AllStats()["acc1"]; !ok || row.Requests != 0 {
+		t.Fatalf("expected acc1 stats reset to 0 after RemoveAccount, got %+v (exists %t)", row, ok)
 	}
 }

@@ -56,29 +56,21 @@ tier_quotas:
 	if !ok {
 		t.Fatalf("missing free_a stats: %#v", all)
 	}
-	if st["availability"] != "partial" {
-		t.Fatalf("expected availability=partial when model cooldown active, got %v", st["availability"])
+	if st.Availability != "partial" {
+		t.Fatalf("expected availability=partial when model cooldown active, got %v", st.Availability)
 	}
-	if avail, _ := st["is_available"].(bool); !avail {
-		t.Fatalf("expected is_available=true for partial model cooldown, got %v", st["is_available"])
+	if !st.IsAvailable {
+		t.Fatalf("expected is_available=true for partial model cooldown, got %v", st.IsAvailable)
 	}
-	if cd, ok := st["model_cooldowns"].(map[string]int); !ok || cd == nil {
-		t.Fatalf("model_cooldowns must be a non-nil map[string]int, got %T (%#v)", st["model_cooldowns"], st["model_cooldowns"])
+	if st.ModelCooldowns == nil || st.ModelDripMode == nil {
+		t.Fatalf("missing cooldown or drip mode maps: %+v", st)
 	}
-	mr, ok := st["model_requests"].(map[string]int)
-	if !ok || mr["gemini-3.8-flash"] != 1 {
-		t.Fatalf("expected model_requests[gemini-3.8-flash]=1, got %#v", st["model_requests"])
-	}
-	mrl, ok := st["model_rate_limited"].(map[string]int)
-	if !ok || mrl["gemini-3.8-flash"] != 1 {
-		t.Fatalf("expected model_rate_limited[gemini-3.8-flash]=1, got %#v", st["model_rate_limited"])
-	}
-	if _, ok := st["model_drip_mode"].(map[string]bool); !ok {
-		t.Fatalf("expected model_drip_mode map[string]bool, got %T", st["model_drip_mode"])
+	if st.ModelRequests["gemini-3.8-flash"] != 1 || st.ModelRateLimited["gemini-3.8-flash"] != 1 {
+		t.Fatalf("missing request or rate limit counts: %+v", st)
 	}
 
 	// Check the actual wire representation, not the Go container type.
-	data, err := json.Marshal(st["today_models"])
+	data, err := json.Marshal(st.TodayModels)
 	if err != nil {
 		t.Fatal(err)
 	}

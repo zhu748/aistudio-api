@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"aistudioapi/internal/accounts"
@@ -18,6 +20,106 @@ import (
 	"aistudioapi/internal/rotator"
 	"aistudioapi/internal/waa"
 )
+
+// Keep the account object byte-compatible across all three report shapes.
+// The virtual clock fixes the displayed cooldown and distinguishes the two timestamps.
+func TestRotationAccountJSON(t *testing.T) {
+	srv, _ := newTestServer(t, "dashboard")
+	if err := config.WriteYAML("tier_quotas: {overrides: {m: 7}}\nrotator: {cooldowns: {rate_limited_short: 41}}\n"); err != nil {
+		t.Fatal(err)
+	}
+	email := "fixture@example.invalid"
+	for _, m := range []accounts.Meta{
+		{ID: "idle", VerificationRequired: true},
+		{ID: "active", Enabled: true, Email: &email, AuthUser: "2", Tier: "Pro", Group: "g",
+			Name: "甲 <&>", Notes: "\n\\\"\u2028", CookieID: &email},
+	} {
+		if err := srv.Store.Create(m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := srv.Handler()
+	synctest.Test(t, func(t *testing.T) {
+		used := time.Now().UTC()
+		srv.Rotator.RecordOutcome("active", "m", true, map[string]any{"total_tokens": 37, "reasoning_tokens": 11})
+		srv.Rotator.RecordAuthError("active", "m")
+		time.Sleep(time.Second)
+		srv.Rotator.RecordRateLimited("active", "m")
+		limited := time.Now().UTC()
+		rows := map[string]any{
+			"active": map[string]any{
+				"name": "甲 <&>", "notes": "\n\\\"\u2028", "email": email, "auth_user": "2", "group": "g", "tier": "Pro",
+				"enabled": true, "verification_required": false, "session_expired": false, "auth_errors": 1,
+				"requests": 2, "success": 1, "errors": 1, "rate_limited": 1,
+				"last_used": used.Format(time.DateTime), "last_rate_limited": limited.Format(time.DateTime),
+				"availability": "partial", "is_available": true, "cooldown_remaining": 41,
+				"model_cooldowns": map[string]int{"m": 41}, "model_drip_mode": map[string]bool{},
+				"model_requests": map[string]int{"m": 2}, "model_rate_limited": map[string]int{"m": 1},
+				"today_total_requests": 2, "today_total_success": 1, "today_total_rate_limited": 1,
+				"today_total_tokens": 37, "today_total_reasoning_tokens": 11,
+				"today_models": map[string]rotator.ModelReport{
+					"m": {Requests: 2, Success: 1, RateLimited: 1, Errors: 1, ReasoningTokens: 11, TotalTokens: 37,
+						Quota: 7, UsedPercent: 28.6, Cooldown: 41, CooldownUntil: float64(limited.Unix() + 41)},
+				},
+			},
+			"idle": map[string]any{
+				"name": "", "notes": "", "email": nil, "auth_user": "0", "group": "default", "tier": "Free",
+				"enabled": false, "verification_required": true, "session_expired": false, "auth_errors": 0,
+				"requests": 0, "success": 0, "errors": 0, "rate_limited": 0, "last_used": nil, "last_rate_limited": nil,
+				"availability": "disabled", "is_available": false, "cooldown_remaining": 0,
+				"model_cooldowns": map[string]int{}, "model_drip_mode": map[string]bool{},
+				"model_requests": map[string]int{}, "model_rate_limited": map[string]int{},
+				"today_total_requests": 0, "today_total_success": 0, "today_total_rate_limited": 0,
+				"today_total_tokens": 0, "today_total_reasoning_tokens": 0, "today_models": map[string]any{},
+			},
+		}
+		var want bytes.Buffer
+		enc := json.NewEncoder(&want)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(rows); err != nil {
+			t.Fatal(err)
+		}
+		for path, field := range map[string]string{"/rotation/accounts": "", "/rotation": "accounts", "/stats": "rotation"} {
+			rec := historyV2Request(h, path, "dashboard")
+			got := bytes.TrimSpace(rec.Body.Bytes())
+			if field != "" {
+				var body map[string]json.RawMessage
+				if err := json.Unmarshal(got, &body); err != nil {
+					t.Fatal(err)
+				}
+				got = body[field]
+			}
+			if rec.Code != http.StatusOK || !bytes.Equal(got, bytes.TrimSpace(want.Bytes())) {
+				t.Fatalf("%s: %d\ngot %s\nwant %s", path, rec.Code, got, want.Bytes())
+			}
+		}
+	})
+}
+
+func TestStatsWithoutSchedulerKeepsIdleRows(t *testing.T) {
+	srv, _ := newTestServer(t, "dashboard")
+	if err := srv.Store.Create(accounts.Meta{ID: "one", Enabled: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.Rotator = nil
+	srv.Stats.Record("m", "success", nil, "STOP")
+	rec := historyV2Request(srv.Handler(), "/stats", "dashboard")
+	var got struct {
+		Rotation json.RawMessage
+		Accounts []statsRow
+		Models   map[string]struct {
+			Rows []statsRow `json:"account_breakdown"`
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 200 || string(got.Rotation) != "{}" {
+		t.Fatalf("stats-only response: %v %d %s", err, rec.Code, rec.Body)
+	}
+	for _, rows := range [][]statsRow{got.Accounts, got.Models["m"].Rows} {
+		if len(rows) != 1 || rows[0].AccountID != "one" || !rows[0].Available || rows[0].Quota != 20 || rows[0].Requests != 0 {
+			t.Fatalf("stats-only account row: %+v", rows)
+		}
+	}
+}
 
 func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
 	srv, _ := newTestServer(t, "dashboard")
@@ -221,10 +323,15 @@ func TestRotationReportDoesNotBlockUpdates(t *testing.T) {
 	<-updated
 	srv.Rotator.SetQuotaSiblingsProvider(nil)
 	var body struct {
-		Accounts map[string]struct{ Requests int }
+		Accounts map[string]struct {
+			Requests int
+			Today    map[string]rotator.ModelReport `json:"today_models"`
+		}
 	}
+	latest := srv.Rotator.AllStats()["one"]
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 ||
-		body.Accounts["one"].Requests != 1 || srv.Rotator.AllStats()["one"]["requests"] != 2 {
+		body.Accounts["one"].Requests != 1 || body.Accounts["one"].Today["fixture"].Requests != 1 ||
+		latest.Requests != 2 {
 		t.Fatalf("expected a stable report and an independent update: %d %+v %v", w.Code, body, err)
 	}
 }

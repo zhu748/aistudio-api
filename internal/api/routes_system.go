@@ -89,15 +89,14 @@ func statsRows(all []accounts.Meta, rotation *rotator.AccountReport, model strin
 			row.UsedPercent = daily.UsedPercent
 		} else {
 			status := rotation.Accounts[m.ID]
-			expired, _ := status["session_expired"].(bool)
 			row.Quota = rotation.Quota(m.Tier, model)
-			row.Requests = intFromAny(status["today_total_requests"])
-			row.Success = intFromAny(status["today_total_success"])
-			row.RateLimited = intFromAny(status["today_total_rate_limited"])
-			row.Tokens = intFromAny(status["today_total_tokens"])
-			row.Reasoning = intFromAny(status["today_total_reasoning_tokens"])
-			row.Cooldown = intFromAny(status["cooldown_remaining"])
-			row.Available = m.Enabled && !m.VerificationRequired && !expired && row.Cooldown == 0
+			row.Requests = status.TodayTotalRequests
+			row.Success = status.TodayTotalSuccess
+			row.RateLimited = status.TodayTotalRateLimited
+			row.Tokens = status.TodayTotalTokens
+			row.Reasoning = status.TodayTotalReasoningTokens
+			row.Cooldown = status.CooldownRemaining
+			row.Available = m.Enabled && !m.VerificationRequired && !status.SessionExpired && row.Cooldown == 0
 			if row.Quota > 0 {
 				row.UsedPercent = math.Min(100, math.Round(float64(row.Requests)*1000/float64(row.Quota))/10)
 			}

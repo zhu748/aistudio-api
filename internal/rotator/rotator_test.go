@@ -3,6 +3,7 @@ package rotator
 import (
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"aistudioapi/internal/accounts"
 )
@@ -35,8 +36,8 @@ func TestRotatorFallbackRespectsTierAndSessionExpired(t *testing.T) {
 
 	// Verify TotalRateLimited incremented and ClearCooldown deduplicates IDs.
 	all := rot.AllStats()
-	if rl, _ := all["pro_1"]["rate_limited"].(int); rl != 1 {
-		t.Fatalf("expected rate_limited=1, got %v", all["pro_1"]["rate_limited"])
+	if all["pro_1"].RateLimited != 1 {
+		t.Fatalf("expected rate_limited=1, got %v", all["pro_1"].RateLimited)
 	}
 	rot.RecordRateLimited("free_1", "model-a")
 	rot.RecordRateLimited("free_1", "model-b")
@@ -59,8 +60,41 @@ func TestRotatorStaleDayResetsInAllStats(t *testing.T) {
 	rot.mu.Unlock()
 
 	all := rot.AllStats()
-	dm := all["a1"]["today_models"].(map[string]ModelReport)
-	if len(dm) != 0 {
+	dm := all["a1"].TodayModels
+	if dm == nil || len(dm) != 0 {
 		t.Fatalf("expected stale today_models to reset, got %v", dm)
 	}
+}
+
+// A caller owns its report. Editing one model cannot change another account,
+// another model, a previously returned report, or the scheduler's counters.
+func TestAccountReportOwnsModelRows(t *testing.T) {
+	r := New(nil, "", false)
+	all := []accounts.Meta{{ID: "one"}, {ID: "two"}}
+	synctest.Test(t, func(t *testing.T) {
+		for _, m := range all {
+			for _, model := range []string{"a", "b"} {
+				r.RecordRequest(m.ID, model, true)
+			}
+		}
+		first, second := r.ReportAccounts(all), r.ReportAccounts(all)
+		changed := first.Accounts["one"].TodayModels["a"]
+		if changed == nil {
+			t.Fatal("missing model a")
+		}
+		changed.Requests = 99
+		for _, report := range []*AccountReport{first, second, r.ReportAccounts(all)} {
+			for _, m := range all {
+				for _, model := range []string{"a", "b"} {
+					want := 1
+					if report == first && m.ID == "one" && model == "a" {
+						want = 99
+					}
+					if got := report.DailyUsage(&m, model).Requests; got != want {
+						t.Fatalf("%s/%s requests = %d, want %d", m.ID, model, got, want)
+					}
+				}
+			}
+		}
+	})
 }

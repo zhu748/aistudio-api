@@ -25,11 +25,11 @@ func TestLateSuccessKeepsNewerAccountCooldownAndAuthState(t *testing.T) {
 	r.RecordAuthError("fixture", model)
 	r.RecordAttemptOutcome("fixture", model, started, true, map[string]any{"total_tokens": 9})
 	report := r.AllStats()["fixture"]
-	if r.IsAccountAvailable("fixture", model) || report["auth_errors"] != 1 || report["today_total_tokens"] != 9 || report["today_total_success"] != 1 {
+	if r.IsAccountAvailable("fixture", model) || report.AuthErrors != 1 || report.TodayTotalTokens != 9 || report.TodayTotalSuccess != 1 {
 		t.Fatalf("delayed output erased new account health or lost quota usage: %+v", report)
 	}
 	r.RecordAttemptOutcome("fixture", model, time.Now(), true, nil)
-	if !r.IsAccountAvailable("fixture", model) || r.AllStats()["fixture"]["auth_errors"] != 0 {
+	if status, ok := r.AllStats()["fixture"]; !ok || !r.IsAccountAvailable("fixture", model) || status.AuthErrors != 0 {
 		t.Fatal("a genuinely newer successful attempt did not clear the cooldown")
 	}
 }
@@ -56,7 +56,7 @@ func TestClearCooldownClearsSessionExpiredWhenDailyModelsEmpty(t *testing.T) {
 
 	// Confirm SessionExpired is set while DailyModels is empty.
 	before := rot.AllStats()[meta.ID]
-	if expired, _ := before["session_expired"].(bool); !expired {
+	if !before.SessionExpired {
 		t.Fatalf("expected session_expired=true before ClearCooldown, got %#v", before)
 	}
 
@@ -64,8 +64,8 @@ func TestClearCooldownClearsSessionExpiredWhenDailyModelsEmpty(t *testing.T) {
 	if len(cleared) == 0 {
 		t.Fatalf("expected ClearCooldown to report cleared account %q", meta.ID)
 	}
-	after := rot.AllStats()[meta.ID]
-	if expired, _ := after["session_expired"].(bool); expired {
+	after, ok := rot.AllStats()[meta.ID]
+	if !ok || after.SessionExpired {
 		t.Fatalf("expected session_expired=false after ClearCooldown, got %#v", after)
 	}
 }
@@ -135,13 +135,13 @@ func TestDailyTokenTotalsWithPartialUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := New(nil, path, true).ReportAccounts([]accounts.Meta{account})
-	daily := report.Accounts[account.ID]["today_models"].(map[string]ModelReport)
+	daily := report.Accounts[account.ID].TodayModels
 	for model, want := range map[string]int{"input": 17, "output": 5, "reported": 15, "partial": 7} {
-		if got := daily[model].TotalTokens; got != want {
-			t.Errorf("%s: total tokens = %d, want %d", model, got, want)
+		if row := daily[model]; row == nil || row.TotalTokens != want {
+			t.Errorf("%s: got %+v, want %d total tokens", model, row, want)
 		}
 	}
-	if got := report.Accounts[account.ID]["today_total_tokens"]; got != 44 {
+	if got := report.Accounts[account.ID].TodayTotalTokens; got != 44 {
 		t.Errorf("account: total tokens = %v, want 44", got)
 	}
 }

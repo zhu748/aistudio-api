@@ -1081,8 +1081,42 @@ func (r *Rotator) HealthSummary(all []accounts.HealthMeta) map[string]AccountHea
 	return out
 }
 
+// AccountStatus is the full account row shared by /rotation and /stats.
+// Keep fields in sorted JSON key order, including nulls and empty maps.
+type AccountStatus struct {
+	AuthErrors                int                     `json:"auth_errors"`
+	AuthUser                  string                  `json:"auth_user"`
+	Availability              string                  `json:"availability"`
+	CooldownRemaining         int                     `json:"cooldown_remaining"`
+	Email                     *string                 `json:"email"`
+	Enabled                   bool                    `json:"enabled"`
+	Errors                    int                     `json:"errors"`
+	Group                     string                  `json:"group"`
+	IsAvailable               bool                    `json:"is_available"`
+	LastRateLimited           *string                 `json:"last_rate_limited"`
+	LastUsed                  *string                 `json:"last_used"`
+	ModelCooldowns            map[string]int          `json:"model_cooldowns"`
+	ModelDripMode             map[string]bool         `json:"model_drip_mode"`
+	ModelRateLimited          map[string]int          `json:"model_rate_limited"`
+	ModelRequests             map[string]int          `json:"model_requests"`
+	Name                      string                  `json:"name"`
+	Notes                     string                  `json:"notes"`
+	RateLimited               int                     `json:"rate_limited"`
+	Requests                  int                     `json:"requests"`
+	SessionExpired            bool                    `json:"session_expired"`
+	Success                   int                     `json:"success"`
+	Tier                      string                  `json:"tier"`
+	TodayModels               map[string]*ModelReport `json:"today_models"`
+	TodayTotalRateLimited     int                     `json:"today_total_rate_limited"`
+	TodayTotalReasoningTokens int                     `json:"today_total_reasoning_tokens"`
+	TodayTotalRequests        int                     `json:"today_total_requests"`
+	TodayTotalSuccess         int                     `json:"today_total_success"`
+	TodayTotalTokens          int                     `json:"today_total_tokens"`
+	VerificationRequired      bool                    `json:"verification_required"`
+}
+
 // AllStats returns the full scheduling report.
-func (r *Rotator) AllStats() map[string]map[string]any {
+func (r *Rotator) AllStats() map[string]AccountStatus {
 	return r.ReportAccounts(nil).Accounts
 }
 
@@ -1111,7 +1145,7 @@ type ModelReport struct {
 // tier/model pair across the scheduling report and its dashboard projections.
 // It belongs to the caller of ReportAccounts and is not shared across requests.
 type AccountReport struct {
-	Accounts map[string]map[string]any
+	Accounts map[string]AccountStatus
 	Strategy string
 	rules    map[string]any
 	quotas   map[[2]string]int
@@ -1161,16 +1195,14 @@ func (p *AccountReport) cooldown(s *Stats, model string, until float64) (int, fl
 // used today. Never invent requests or add idle models to today_models.
 func (p *AccountReport) DailyUsage(m *accounts.Meta, model string) ModelReport {
 	status := p.Accounts[m.ID]
-	rows, _ := status["today_models"].(map[string]ModelReport)
-	if row, ok := rows[model]; ok {
-		return row
+	if row := status.TodayModels[model]; row != nil {
+		return *row
 	}
 	idle := ModelReport{Quota: p.Quota(m.Tier, model)}
-	if maxCooldown, _ := status["cooldown_remaining"].(int); maxCooldown > 0 {
+	if status.CooldownRemaining > 0 {
 		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[m.ID], model, 0)
 	}
-	expired, _ := status["session_expired"].(bool)
-	idle.Available = m.Enabled && !m.VerificationRequired && !expired && idle.Cooldown == 0
+	idle.Available = m.Enabled && !m.VerificationRequired && !status.SessionExpired && idle.Cooldown == 0
 	return idle
 }
 
@@ -1181,7 +1213,7 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 	if all == nil && r != nil {
 		all = r.store.List()
 	}
-	report := &AccountReport{Accounts: make(map[string]map[string]any, len(all)), Strategy: "sticky"}
+	report := &AccountReport{Accounts: make(map[string]AccountStatus, len(all)), Strategy: "sticky"}
 	if r == nil {
 		if len(all) > 0 {
 			report.rules, _ = config.Get()["tier_quotas"].(map[string]any)
@@ -1209,7 +1241,10 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 
 	for _, m := range all {
 		s := report.snapshot[m.ID]
-		today := make(map[string]ModelReport, len(s.DailyModels))
+		// The report owns these rows together. Index one contiguous slice
+		// rather than allocating and copying a large map value per model.
+		rows := make([]ModelReport, 0, len(s.DailyModels))
+		today := make(map[string]*ModelReport, len(s.DailyModels))
 		modelCooldowns := map[string]int{}
 		modelRequests := make(map[string]int, len(s.DailyModels))
 		modelRateLimited := map[string]int{}
@@ -1235,12 +1270,13 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			if rlCount == 0 && d.RateLimited > 0 {
 				rlCount = d.RateLimited
 			}
-			today[key] = ModelReport{
+			rows = append(rows, ModelReport{
 				Requests: d.Requests, Success: d.Success, RateLimited: rlCount, Errors: d.Errors,
 				PromptTokens: d.PromptTokens, CompletionTokens: d.CompletionTokens, ReasoningTokens: d.ReasoningTokens,
 				CachedTokens: d.CachedTokens, TotalTokens: d.TotalTokens, Quota: quota, UsedPercent: quotaPct,
 				Cooldown: rem, CooldownUntil: effectiveUntil, SharedFrom: source, DripMode: d.DripMode, Available: accountReady && rem == 0,
-			}
+			})
+			today[key] = &rows[len(rows)-1]
 			modelRequests[key] = d.Requests
 			if rlCount > 0 {
 				modelRateLimited[key] = rlCount
@@ -1255,20 +1291,20 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			todayReasoningTokens += d.ReasoningTokens
 		}
 		availability, isAvail := accountAvailability(m.HealthMeta(), s, len(modelCooldowns) > 0)
-		report.Accounts[m.ID] = map[string]any{
-			"name": m.Name, "email": m.Email, "auth_user": m.AuthUser, "tier": m.Tier,
-			"enabled": m.Enabled, "verification_required": m.VerificationRequired,
-			"group": m.Group, "notes": m.Notes, "requests": s.TotalRequests,
-			"success": s.TotalSuccess, "rate_limited": s.TotalRateLimited, "errors": s.TotalErrors,
-			"today_total_requests": todayRequests, "today_total_success": todaySuccess,
-			"today_total_rate_limited": todayRateLimited, "today_total_tokens": todayTokens,
-			"today_total_reasoning_tokens": todayReasoningTokens,
-			"last_used":                    s.LastUsed, "last_rate_limited": s.LastRateLimited,
-			"is_available": isAvail, "availability": availability,
-			"session_expired": s.SessionExpired, "auth_errors": s.AuthErrors,
-			"cooldown_remaining": maxCooldown, "model_cooldowns": modelCooldowns,
-			"model_requests": modelRequests, "model_rate_limited": modelRateLimited,
-			"model_drip_mode": modelDripMode, "today_models": today,
+		report.Accounts[m.ID] = AccountStatus{
+			Name: m.Name, Email: m.Email, AuthUser: m.AuthUser, Tier: m.Tier,
+			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
+			Group: m.Group, Notes: m.Notes, Requests: s.TotalRequests,
+			Success: s.TotalSuccess, RateLimited: s.TotalRateLimited, Errors: s.TotalErrors,
+			TodayTotalRequests: todayRequests, TodayTotalSuccess: todaySuccess,
+			TodayTotalRateLimited: todayRateLimited, TodayTotalTokens: todayTokens,
+			TodayTotalReasoningTokens: todayReasoningTokens,
+			LastUsed:                  s.LastUsed, LastRateLimited: s.LastRateLimited,
+			IsAvailable: isAvail, Availability: availability,
+			SessionExpired: s.SessionExpired, AuthErrors: s.AuthErrors,
+			CooldownRemaining: maxCooldown, ModelCooldowns: modelCooldowns,
+			ModelRequests: modelRequests, ModelRateLimited: modelRateLimited,
+			ModelDripMode: modelDripMode, TodayModels: today,
 		}
 	}
 	return report

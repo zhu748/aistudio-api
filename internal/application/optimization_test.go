@@ -213,7 +213,7 @@ func TestWave3B403ReplayEmptyStreamDiagnosticAndCancelCredit(t *testing.T) {
 
 	// 3. Client cancel after yielded output credits Rotator + Stats as success.
 	mode.Store(2)
-	beforeSuccess, _ := rot.AllStats()["a1"]["success"].(int)
+	beforeSuccess := rot.AllStats()["a1"].Success
 	cctx, cancel := context.WithCancel(context.Background())
 	stream2, err := svc.StreamGenerateContent(cctx, "gemini-2.5-flash", &GeminiRequest{
 		Contents: []GeminiContent{{Role: "user", Parts: []map[string]any{{"text": "hi"}}}},
@@ -228,7 +228,7 @@ func TestWave3B403ReplayEmptyStreamDiagnosticAndCancelCredit(t *testing.T) {
 	cancel()
 	for range stream2 {
 	}
-	afterSuccess, _ := rot.AllStats()["a1"]["success"].(int)
+	afterSuccess := rot.AllStats()["a1"].Success
 	if afterSuccess != beforeSuccess+1 {
 		t.Fatalf("expected client cancel after output to credit success (%d -> %d)", beforeSuccess, afterSuccess)
 	}
