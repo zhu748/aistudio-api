@@ -64,7 +64,6 @@ type Logger struct {
 	archiveMu      sync.RWMutex
 	ring           []Entry // len is the live count, cap is the fixed limit
 	head           int     // oldest row; zero until the full ring wraps
-	level          string
 	minRank        atomic.Int32
 	file           *os.File
 	fileDir        string
@@ -91,33 +90,29 @@ func newRingID() string {
 var std = newLogger(5000)
 
 func newLogger(capacity int) *Logger {
-	l := &Logger{ring: make([]Entry, 0, capacity), level: "INFO", ringID: newRingID()}
-	l.minRank.Store(20)
+	l := &Logger{ring: make([]Entry, 0, capacity), ringID: newRingID()}
+	l.minRank.Store(levelRank["INFO"])
 	return l
 }
 
-var levelRank = map[string]int{"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40, "CRITICAL": 50, "FATAL": 50}
-
-func normalizeLevel(level string) string {
-	upper := strings.ToUpper(strings.TrimSpace(level))
-	switch upper {
-	case "WARN":
-		return "WARNING"
-	case "FATAL":
-		return "CRITICAL"
+// Rank zero is reserved for ALL queries and unrecognized archive rows.
+// Only canonical names are written. Legacy aliases keep their original rank.
+var levelNames = [...]string{"", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+var levelRank = func() map[string]int32 {
+	ranks := make(map[string]int32)
+	for i := 1; i < len(levelNames); i++ {
+		ranks[levelNames[i]] = int32(i)
 	}
-	if _, ok := levelRank[upper]; !ok {
-		return "INFO"
-	}
-	return upper
-}
+	ranks["WARN"], ranks["FATAL"] = ranks["WARNING"], ranks["CRITICAL"]
+	return ranks
+}()
 
-func queryMinRank(level string) int {
+func parseRank(level string, allowAll bool) int32 {
 	upper := strings.ToUpper(strings.TrimSpace(level))
-	if upper == "ALL" {
+	if allowAll && upper == "ALL" {
 		return 0
 	}
-	if rank, ok := levelRank[upper]; ok {
+	if rank := levelRank[upper]; rank != 0 {
 		return rank
 	}
 	return levelRank["INFO"]
@@ -125,18 +120,12 @@ func queryMinRank(level string) int {
 
 // SetLevel updates the minimum level.
 func SetLevel(level string) {
-	norm := normalizeLevel(level)
-	std.mu.Lock()
-	std.level = norm
-	std.minRank.Store(int32(levelRank[norm]))
-	std.mu.Unlock()
+	std.minRank.Store(parseRank(level, false))
 }
 
 // Level returns the current level.
 func Level() string {
-	std.mu.Lock()
-	defer std.mu.Unlock()
-	return std.level
+	return levelNames[std.minRank.Load()]
 }
 
 func classifyCategory(name, requestID, model string, sigMeta map[string]any) string {
@@ -182,10 +171,11 @@ func (l *Logger) snapshotSinceLocked(afterSeq int64) []Entry {
 }
 
 func emit(e Entry, message string, args ...any) {
-	e.Level = normalizeLevel(e.Level)
-	if levelRank[e.Level] < int(std.minRank.Load()) {
+	rank := parseRank(e.Level, false)
+	if rank < std.minRank.Load() {
 		return
 	}
+	e.Level = levelNames[rank]
 	if len(args) > 0 {
 		message = fmt.Sprintf(message, args...)
 	}
@@ -772,14 +762,14 @@ func WithMeta(level, name, requestID, model, accountID, stage string, sigMeta ma
 }
 
 type entryFilter struct {
-	minRank                                                      int
+	minRank                                                      int32
 	search, category, categoryExact, requestID, model, accountID string
 	hasModel                                                     bool
 }
 
 func newEntryFilter(level, search, category, requestID, model, accountID string) entryFilter {
 	f := entryFilter{
-		minRank: queryMinRank(level), search: strings.ToLower(strings.TrimSpace(search)),
+		minRank: parseRank(level, true), search: strings.ToLower(strings.TrimSpace(search)),
 		requestID: requestID, model: strings.TrimPrefix(model, "models/"), hasModel: model != "", accountID: accountID,
 	}
 	switch normalized := strings.ToLower(strings.TrimSpace(category)); normalized {

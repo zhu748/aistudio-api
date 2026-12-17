@@ -181,3 +181,43 @@ func TestMemoryLogPageCountsBeforeSlicing(t *testing.T) {
 		}
 	}
 }
+
+func TestLevelChangesAndQueryAliases(t *testing.T) {
+	fillAuditRing(t, 0)
+	if got := Level(); got != "INFO" {
+		t.Fatalf("initial level = %q", got)
+	}
+	for _, tc := range []struct{ input, below, want string }{
+		{" WARN ", "INFO", "WARNING"},
+		{"fatal", "ERROR", "CRITICAL"},
+		{"error", "warn", "ERROR"},
+		{"unknown", "DEBUG", "INFO"},
+		{" debug ", "", "DEBUG"},
+		{"ALL", "DEBUG", "INFO"},
+	} {
+		SetLevel(tc.input)
+		if got := Level(); got != tc.want {
+			t.Fatalf("SetLevel(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+		if tc.below != "" {
+			Log(tc.below, "fixture", "below threshold")
+		}
+		Log(tc.input, "fixture", "at threshold")
+	}
+	// ALL includes DEBUG only as a read filter, not as a write threshold.
+	for level, want := range map[string]string{
+		" all ":   "WARNING CRITICAL ERROR INFO DEBUG INFO",
+		"bad":     "WARNING CRITICAL ERROR INFO INFO",
+		"warn":    "WARNING CRITICAL ERROR",
+		" Fatal ": "CRITICAL",
+	} {
+		rows, _ := QuerySinceSeq(0, level, "", "", "", "", "")
+		var got []string
+		for _, row := range rows {
+			got = append(got, row.Level)
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("query %q: got %v, want %s", level, got, want)
+		}
+	}
+}
