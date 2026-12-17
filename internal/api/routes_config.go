@@ -606,7 +606,8 @@ func extractThinkingConfigLevel(raw any) string {
 	return ""
 }
 
-func extractThinkingIntLevels(raw any) []int {
+// Display [] even without a declaration. Only a declared list constrains edits.
+func extractThinkingIntLevels(raw any) ([]int, bool) {
 	out := []int{}
 	switch list := raw.(type) {
 	case []int:
@@ -622,9 +623,11 @@ func extractThinkingIntLevels(raw any) []int {
 				out = append(out, int(n))
 			}
 		}
+	default:
+		return out, false
 	}
 	sort.Ints(out)
-	return out
+	return out, true
 }
 
 func isThinkingLock(v any) bool { return intFromAny(v) == wire.GCThinkingConfig }
@@ -688,9 +691,10 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 		resolved := modeldefs.ResolveDefaultsFrom(snapshot, id)
 		effLevel := extractThinkingConfigLevel(modeldefs.EffectiveGenerationConfigOverrides(resolved)["thinking_config"])
 		_, effLocked := modeldefs.LockedGenerationConfigOverrides(resolved)["thinking_config"]
+		levels, _ := extractThinkingIntLevels(m["thinkingLevels"])
 		row := thinkingLevelRow{
 			ID: id, DefaultLevel: m["defaultThinkingLevel"],
-			SupportedLevels: extractThinkingIntLevels(m["thinkingLevels"]),
+			SupportedLevels: levels,
 			EffectiveLocked: effLocked, Source: "default",
 		}
 		row.DisplayName, _ = m["displayName"].(string)
@@ -740,15 +744,13 @@ func thinkingLevelCode(name string) wire.ThinkingLevel {
 	return 0
 }
 
-// Only a declared list limits choices. An empty list allows no named level.
 func supportedThinkingLevels(catalog []map[string]any) map[string][]int {
 	supported := make(map[string][]int, len(catalog))
 	for _, m := range catalog {
 		id, _ := m["id"].(string)
 		if key := modeldefs.NormalizeModelName(id); key != "" {
-			switch m["thinkingLevels"].(type) {
-			case []any, []int:
-				supported[key] = extractThinkingIntLevels(m["thinkingLevels"])
+			if levels, declared := extractThinkingIntLevels(m["thinkingLevels"]); declared {
+				supported[key] = levels
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"aistudioapi/internal/config"
@@ -112,9 +113,18 @@ func TestThinkingPanelCatalogProjection(t *testing.T) {
 		image, _ := m["is_image_model"].(bool)
 		audio, _ := m["is_audio_model"].(bool)
 		video, _ := m["is_video_model"].(bool)
+		// The fixture catalog contains integer lists or no declaration.
+		levels := []int{}
+		if raw := m["thinkingLevels"]; raw != nil {
+			data, err := json.Marshal(raw)
+			if err != nil || json.Unmarshal(data, &levels) != nil {
+				t.Fatalf("invalid fixture levels for %s: %v", id, raw)
+			}
+			slices.Sort(levels)
+		}
 		want = append(want, map[string]any{
 			"id": id, "displayName": display,
-			"supportedLevels": extractThinkingIntLevels(m["thinkingLevels"]), "defaultLevel": m["defaultThinkingLevel"],
+			"supportedLevels": levels, "defaultLevel": m["defaultThinkingLevel"],
 			"level": nil, "locked": nil, "effectiveLevel": nil, "effectiveLocked": false, "source": "default",
 			"isImageModel": image, "isAudioModel": audio, "isVideoModel": video,
 		})
@@ -141,7 +151,11 @@ func TestThinkingPanelMixedBatch(t *testing.T) {
 		code, _ := settingsCall(t, h, "PUT", "/config/thinking-levels", body, "admin-fixture")
 		return code
 	}
-	for _, bad := range []string{`{"model":"gemini-3.8-flash-tts","level":"LOW"}`, `{"model":"local","level":0}`} {
+	for _, bad := range []string{
+		`{"model":"gemini-3.8-flash-tts","level":"LOW"}`,
+		`{"model":"local","level":0}`,
+		`{"model":"local","level":1.5}`,
+	} {
 		if code := put(bad); code != 400 || config.Read().Raw != raw {
 			t.Fatalf("late invalid level: %d, %s", code, config.Read().Raw)
 		}
@@ -153,5 +167,22 @@ func TestThinkingPanelMixedBatch(t *testing.T) {
 	got, err := json.Marshal(models)
 	if err != nil || string(got) != `{"models/Local":{"generation_config_defaults":{"thinking_config":[1,64,null,6]},"lock_generation_config_indexes":[3,9]}}` {
 		t.Fatalf("saved models: %s (%v)", got, err)
+	}
+}
+
+func TestThinkingPanelDeclaredLists(t *testing.T) {
+	raw := []int{3, 1}
+	levels := supportedThinkingLevels([]map[string]any{
+		{"id": "missing"},
+		{"id": "blank", "thinkingLevels": []any(nil)},
+		{"id": "typed", "thinkingLevels": []any{6}},
+		{"id": "typed", "thinkingLevels": raw},
+		{"id": "models/TYPED", "thinkingLevels": "invalid"},
+		{"id": "mixed", "thinkingLevels": []any{3.9, 1, int64(2), "4", nil, false, 0, 1}},
+	})
+	if len(levels) != 3 || levels["blank"] == nil || len(levels["blank"]) != 0 ||
+		!slices.Equal(levels["typed"], []int{1, 3}) || !slices.Equal(raw, []int{3, 1}) ||
+		!slices.Equal(levels["mixed"], []int{0, 1, 1, 2, 3}) {
+		t.Fatalf("declared levels = %v, input = %v", levels, raw)
 	}
 }
