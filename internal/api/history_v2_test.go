@@ -61,7 +61,11 @@ func TestPythonPortInvalidHistoryFiltersNeverBroadenRead(t *testing.T) {
 			}
 		})
 	}
-	w := historyV2Request(h, "/api/requests?retried=no&retried=t&page_size=1.0&summary=on", "admin-fixture")
+	w := historyV2Request(h, "/api/requests/export?retried=true&retried=&search="+strings.Repeat("x", 257), "admin-fixture")
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "invalid query parameter retried") {
+		t.Fatalf("expected the last retry value to fail before the overlong search: %d %s", w.Code, w.Body)
+	}
+	w = historyV2Request(h, "/api/requests?retried=no&retried=t&page_size=1.0&summary=on", "admin-fixture")
 	var filtered struct {
 		Total    int `json:"total"`
 		PageSize int `json:"page_size"`

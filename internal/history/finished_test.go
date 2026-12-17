@@ -40,8 +40,7 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 	for range 2 {
 		store := New(path, true, 7, 1000)
 		t.Cleanup(store.Close)
-		retried := true
-		filter := QueryFilters{AccountID: "__unknown__", Protocol: "openai", Search: "Legacy", Retried: &retried, MinElapsed: 100}
+		filter := QueryFilters{AccountID: "__unknown__", Protocol: "openai", Search: "Legacy", Retried: true, MinElapsed: 100}
 		items, total, err := store.encodedSummaryPage(t.Context(), 1, 50, filter)
 		if err != nil || len(items) != 1 || total != 1 || strings.Contains(string(items[0]), "client request") {
 			t.Fatalf("migrated summary: count=%d total=%d err=%v", len(items), total, err)

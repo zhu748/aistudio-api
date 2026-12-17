@@ -31,9 +31,11 @@ func TestHistorySearchCombinesCurrentAndStoredLabelsWithKeys(t *testing.T) {
 	now := float64(time.Now().Unix())
 	for _, row := range []history.Record{
 		{RequestID: "current", AccountID: "one", Protocol: "openai"},
-		{RequestID: "stored", AccountID: "deleted", AccountName: keyword, Protocol: "openai"},
+		{RequestID: "stored", AccountID: "deleted", AccountName: keyword, Protocol: "openai", Attempts: []history.Attempt{{}, {}}},
 		{RequestID: "key", KeyID: "id-team!_%", Protocol: "openai"},
 		{RequestID: "not-literal", AccountName: "Team!abc", Protocol: "openai"},
+		{RequestID: "underscore", AccountName: "Team!x%", Protocol: "openai"},
+		{RequestID: "percent", AccountName: "Team!_x", Protocol: "openai"},
 		{RequestID: "other", AccountID: "one", Protocol: "claude"},
 	} {
 		row.StartedAt, row.Result = now, "success"
@@ -48,7 +50,8 @@ func TestHistorySearchCombinesCurrentAndStoredLabelsWithKeys(t *testing.T) {
 		t.Fatalf("account choices: %d %v %v", w.Code, options, err)
 	}
 	for _, path := range []string{"?", "?summary=true&", "/export?"} {
-		w := historyV2Request(h, "/api/requests"+path+"protocol=openai&search="+url.QueryEscape(keyword), "dashboard")
+		target := "/api/requests" + path + "protocol=openai&search=" + url.QueryEscape(keyword)
+		w := historyV2Request(h, target, "dashboard")
 		var page struct {
 			Items []history.Record
 			Total int
@@ -62,6 +65,16 @@ func TestHistorySearchCombinesCurrentAndStoredLabelsWithKeys(t *testing.T) {
 		}
 		if !slices.Equal(ids, []string{"stored", "key", "current"}) {
 			t.Fatalf("%s: %v", path, ids)
+		}
+		all := historyV2Request(h, target+"&retried=true&retried=off", "dashboard")
+		if all.Code != 200 || all.Body.String() != w.Body.String() {
+			t.Fatalf("%s: disabling the retry filter changed the unfiltered response", path)
+		}
+		retried := historyV2Request(h, target+"&retried=true", "dashboard")
+		page.Items = nil
+		if err := json.Unmarshal(retried.Body.Bytes(), &page); err != nil || retried.Code != 200 ||
+			page.Total != 1 || len(page.Items) != 1 || page.Items[0].RequestID != "stored" {
+			t.Fatalf("%s: retried: %d %s", path, retried.Code, retried.Body)
 		}
 	}
 }

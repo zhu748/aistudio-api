@@ -31,12 +31,15 @@ func (f QueryFilters) hasUnorderedFilter() bool {
 		(f.Model != "" || (f.Result != "" && f.Result != "failed"))
 }
 
+func (f QueryFilters) hasPayloadFilter() bool {
+	return f.Protocol != "" || f.Search != "" || f.MinElapsed > 0 || f.Retried
+}
+
 // With one equality index and a payload filter, counting a common model
 // or result can mean a primary-key lookup for almost every row. Only test
 // density for that case. Leave competing indexes and ANALYZE plans alone.
 func (f QueryFilters) denseCount(ctx context.Context, tx *sql.Tx) (bool, error) {
-	needsPayload := f.Protocol != "" || f.Search != "" || f.MinElapsed > 0 || (f.Retried != nil && *f.Retried)
-	if !needsPayload || !f.hasUnorderedFilter() || (f.Model != "" && f.Result != "") || f.Since > 0 || f.Until > 0 {
+	if !f.hasPayloadFilter() || !f.hasUnorderedFilter() || (f.Model != "" && f.Result != "") || f.Since > 0 || f.Until > 0 {
 		return false, nil
 	}
 	index := "finished_requests_model"
@@ -144,13 +147,9 @@ func (f QueryFilters) recentDetails(ctx context.Context, tx *sql.Tx, column, whe
 // least eight skipped pages and two full-size pages of keys. QueryPage
 // also has non-HTTP callers; don't introduce an unbounded page sort.
 func (f QueryFilters) deepIndexedPage(offset, size int) bool {
-	if size > maxSummaryPageSize || offset < max(2*maxSummaryPageSize, 8*size) ||
-		f.Model != "" || f.Result != "" || f.Search != "" || f.Protocol != "" ||
-		(f.Retried != nil && *f.Retried) || f.MinElapsed > 0 ||
-		(f.KeyID != "" && f.AccountID != "") {
-		return false
-	}
-	return true
+	return size <= maxSummaryPageSize && offset >= max(2*maxSummaryPageSize, 8*size) &&
+		f.Model == "" && f.Result == "" && !f.hasPayloadFilter() &&
+		(f.KeyID == "" || f.AccountID == "")
 }
 
 func (f QueryFilters) summaryPage(projection, where string, offset, size int) string {

@@ -583,7 +583,7 @@ func (s *Store) Active() []Record {
 type QueryFilters struct {
 	Model, AccountID, KeyID, Result, Search, Protocol string
 	SearchAccountIDs                                  []string
-	Retried                                           *bool
+	Retried                                           bool // true requires multiple attempts; false leaves them unrestricted
 	MinElapsed                                        float64
 	Since, Until                                      float64
 }
@@ -719,37 +719,36 @@ func exportSuffix(itemsOnly bool, result ExportResult) string {
 	return fmt.Sprintf("],\"total\":%d,\"page\":1,\"page_size\":%d,\"truncated\":%t}\n", result.Total, maxExportRows, result.Truncated)
 }
 
+var escapeLike = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
 func (f QueryFilters) conditions(preferTime bool) (string, []any) {
 	var clauses []string
 	var params []any
-	for _, column := range []struct {
-		name, value, emptyValue string
-	}{
-		{"model", f.Model, "__unknown__"},
-		{"account_id", f.AccountID, "__unassigned__"},
-		{"key_id", f.KeyID, "__anonymous__"},
-	} {
-		if column.value == "" {
-			continue
+	addColumn := func(name, value, emptyValue string) {
+		if value == "" {
+			return
 		}
-		if column.value == column.emptyValue {
-			column.value = ""
-		} else if column.name == "model" {
-			clean := strings.TrimPrefix(column.value, "models/")
+		if value == emptyValue {
+			value = ""
+		} else if name == "model" {
+			clean := strings.TrimPrefix(value, "models/")
 			clauses = append(clauses, "(model = ? OR model = ?)")
 			params = append(params, clean, "models/"+clean)
-			continue
+			return
 		}
-		term := column.name + " = ?"
-		if column.name != "model" && f.Result != "" && f.Result != "success" && f.Result != "failed" {
+		term := name + " = ?"
+		if name != "model" && f.Result != "" && f.Result != "success" && f.Result != "failed" {
 			// An individual failure can be much rarer than the key or account.
 			// Let SQLite prefer the result index over scanning the entire time
 			// range for that identity. likely() does not change the predicate.
 			term = "likely(" + term + ")"
 		}
 		clauses = append(clauses, term)
-		params = append(params, column.value)
+		params = append(params, value)
 	}
+	addColumn("model", f.Model, "__unknown__")
+	addColumn("account_id", f.AccountID, "__unassigned__")
+	addColumn("key_id", f.KeyID, "__anonymous__")
 	if f.Result != "" {
 		if f.Result == "failed" {
 			clauses = append(clauses, "result != 'success'")
@@ -776,14 +775,12 @@ func (f QueryFilters) conditions(preferTime bool) (string, []any) {
 		addTime("started_at <= ?", f.Until)
 	}
 	if f.Search != "" {
-		term := "%"
-		like := "LIKE ?"
-		if strings.ContainsAny(f.Search, "%_") {
-			term = "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(f.Search) + "%"
+		text, like := f.Search, "LIKE ?"
+		if strings.ContainsAny(text, "%_") {
+			text = escapeLike.Replace(text)
 			like = "LIKE ? ESCAPE '!'"
-		} else {
-			term = "%" + f.Search + "%"
 		}
+		term := "%" + text + "%"
 		// Let SQLite short-circuit on direct columns or current account
 		// labels before decoding the historical label from JSON.
 		search := "request_id " + like + " OR model " + like + " OR account_id " + like + " OR key_id " + like
@@ -801,7 +798,7 @@ func (f QueryFilters) conditions(preferTime bool) (string, []any) {
 		clauses = append(clauses, "json_extract(payload, '$.protocol') = ?")
 		params = append(params, f.Protocol)
 	}
-	if f.Retried != nil && *f.Retried {
+	if f.Retried {
 		clauses = append(clauses, "COALESCE(json_extract(payload, '$.attempt_count'), 0) > 1")
 	}
 	if f.MinElapsed > 0 {

@@ -47,8 +47,7 @@ func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retried := true
-	filter := QueryFilters{Protocol: "openai", Retried: &retried}
+	filter := QueryFilters{Protocol: "openai", Retried: true}
 	items, total, err := s.encodedSummaryPage(t.Context(), 1, 1, filter)
 	if err != nil || len(items) != 1 || total != 1 {
 		t.Fatalf("summary page: rows=%d total=%d err=%v", len(items), total, err)

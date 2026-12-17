@@ -314,9 +314,8 @@ func TestCompoundSummaryPrefix(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			retry := true
 			f := QueryFilters{Model: "models/m", Result: "success", Since: 1000.25, Until: 1249.25,
-				Protocol: "openai", MinElapsed: 30000, Retried: &retry, Search: "%_!", SearchAccountIDs: []string{"current"}}
+				Protocol: "openai", MinElapsed: 30000, Retried: true, Search: "%_!", SearchAccountIDs: []string{"current"}}
 			rows, total, err := s.QuerySummaryPage(t.Context(), 2, 50, f)
 			if err != nil || total != 1994 || len(rows) != 50 {
 				t.Fatalf("page = %d/%d, err=%v", len(rows), total, err)
@@ -651,8 +650,9 @@ func TestCountDensityRequiresLargeMajorityOnOneIndex(t *testing.T) {
 	exec("DELETE FROM finished_requests WHERE request_id = '401'")
 	check(model, true)
 	check(result, true)
+	check(QueryFilters{Model: "m", Retried: true}, true)
 	for _, f := range []QueryFilters{
-		{Model: "m"}, {Model: "m", Retried: new(false)}, {Model: "m", Result: "success", Search: "a"},
+		{Model: "m"}, {Model: "m", Result: "success", Search: "a"},
 		{Result: "failed", Protocol: "openai"}, {Model: "m", MinElapsed: 1, Since: 1},
 		{Model: "m", KeyID: "k", Search: "a"}, {AccountID: "a", Result: "success", MinElapsed: 1},
 	} {

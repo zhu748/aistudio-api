@@ -534,12 +534,12 @@ func (s *Server) writeHistoryError(w http.ResponseWriter, ctx context.Context, e
 }
 
 func (s *Server) requestHistoryFilters(query *operationalQuery) history.QueryFilters {
-	retried := query.boolean("retried")
 	filters := history.QueryFilters{
-		Model: query.text("model", 0), AccountID: query.text("account_id", 0), KeyID: query.text("key_id", 0),
+		Retried: query.boolean("retried"),
+		Model:   query.text("model", 0), AccountID: query.text("account_id", 0), KeyID: query.text("key_id", 0),
 		Result: query.text("result", 0), Search: query.text("search", 256), Protocol: query.text("protocol", 0),
-		Retried: &retried, MinElapsed: query.nonnegative("min_elapsed_ms"),
-		Since: query.nonnegative("since"), Until: query.nonnegative("until"),
+		MinElapsed: query.nonnegative("min_elapsed_ms"),
+		Since:      query.nonnegative("since"), Until: query.nonnegative("until"),
 	}
 	if query.err == nil && s.Store != nil && filters.Search != "" {
 		term := strings.ToLower(filters.Search)
