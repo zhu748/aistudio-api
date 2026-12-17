@@ -8,7 +8,6 @@ package logging
 import (
 	"bytes"
 	"encoding/json"
-	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -238,18 +237,11 @@ func DiagnosticHeaderValue(name, value string) string {
 	return RedactText(value)
 }
 
-// MaskJSONValue recursively masks credential fields inside parsed JSON structures.
-func MaskJSONValue(value any) any {
-	return maskJSONTree(value, make(map[string]bool), false)
-}
-
-func maskJSONTree(value any, cache map[string]bool, owned bool) any {
+// Only walk trees decoded here with UseNumber. Maps and slices are private
+// to the decoder, and numbers remain json.Number, never float64.
+func maskJSONTree(value any, cache map[string]bool) any {
 	switch v := value.(type) {
 	case map[string]any:
-		out := v
-		if !owned {
-			out = make(map[string]any, len(v))
-		}
 		for k, entry := range v {
 			hidden, ok := cache[k]
 			if !ok {
@@ -259,31 +251,19 @@ func maskJSONTree(value any, cache map[string]bool, owned bool) any {
 				}
 			}
 			if hidden {
-				out[k] = "***"
+				v[k] = "***"
 			} else {
-				out[k] = maskJSONTree(entry, cache, owned)
+				v[k] = maskJSONTree(entry, cache)
 			}
 		}
-		return out
 	case []any:
-		out := v
-		if !owned {
-			out = make([]any, len(v))
-		}
 		for i, entry := range v {
-			out[i] = maskJSONTree(entry, cache, owned)
+			v[i] = maskJSONTree(entry, cache)
 		}
-		return out
 	case string:
-		return redactText(v, owned)
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil
-		}
-		return v
-	default:
-		return value
+		return redactText(v, true)
 	}
+	return value
 }
 
 // MaskJSONBytes parses raw JSON, masks sensitive keys and string spans, and re-marshals it.
@@ -294,9 +274,7 @@ func MaskJSONBytes(raw []byte) ([]byte, bool) {
 	if err := decoder.Decode(&parsed); err != nil || len(bytes.Trim(raw[decoder.InputOffset():], " \n\r\t")) != 0 {
 		return nil, false
 	}
-	// This tree belongs only to the decoder. Unlike MaskJSONValue we
-	// can reuse its strings, maps and lists without affecting the caller.
-	masked := maskJSONTree(parsed, make(map[string]bool), true)
+	masked := maskJSONTree(parsed, make(map[string]bool))
 	out, err := json.Marshal(masked)
 	if err != nil {
 		return nil, false

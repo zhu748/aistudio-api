@@ -1,7 +1,6 @@
 package logging
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -124,21 +123,33 @@ func BenchmarkRedactDiagnosticText(b *testing.B) {
 }
 
 func TestMaskJSONRespectsInputOwnership(t *testing.T) {
-	inner := map[string]any{"password": "fixture", "note": "Bearer fixture", "id": json.Number("9007199254740993")}
-	input := []any{inner}
-	original, _ := json.Marshal(input)
-	out := MaskJSONValue(input).([]any)
-	want := `[{"id":9007199254740993,"note":"Bearer ***","password":"***"}]`
-	if body, err := json.Marshal(out); err != nil || string(body) != want {
-		t.Fatalf("masked object: %s (%v)", body, err)
+	for _, tc := range []struct{ input, want string }{
+		{`[{"pass\u0077ord":{"x":"fixture"},"note":"Bearer fixture","id":9007199254740993}]`,
+			`[{"id":9007199254740993,"note":"Bearer ***","password":"***"}]`},
+		{`["plain",null,true,-0.00,[],{}]`, `["plain",null,true,-0.00,[],{}]`},
+	} {
+		raw := []byte(tc.input)
+		masked, ok := MaskJSONBytes(raw)
+		if !ok || string(masked) != tc.want || string(raw) != tc.input {
+			t.Fatalf("masked bytes: %s (%t), input: %s", masked, ok, raw)
+		}
+		clear(raw)
+		if string(masked) != tc.want {
+			t.Fatal("result aliases caller's buffer")
+		}
 	}
-	out[0].(map[string]any)["id"] = "changed"
-	out[0] = nil
-	masked, ok := MaskJSONBytes(original)
-	if !ok || string(masked) != want {
-		t.Fatalf("masked bytes: %s (%t)", masked, ok)
-	}
-	if body, err := json.Marshal(input); err != nil || string(body) != string(original) {
-		t.Fatal("masking changed caller-owned data")
+}
+
+func TestMaskJSONNestedAndScalarValues(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`"Bearer fixture"`, `"Bearer ***"`},
+		{`1.25e+900`, `1.25e+900`},
+		{`null`, `null`},
+		{`{"a":[["Bearer fixture",{"password":false}],{"password":null}]}`,
+			`{"a":[["Bearer ***",{"password":"***"}],{"password":"***"}]}`},
+	} {
+		if got, ok := MaskJSONBytes([]byte(tc.input)); !ok || string(got) != tc.want {
+			t.Errorf("mask %s = %s (%t), want %s", tc.input, got, ok, tc.want)
+		}
 	}
 }
