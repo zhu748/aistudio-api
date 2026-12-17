@@ -265,7 +265,7 @@ test.each([404, 405])('an older server (%i) cannot silently accept an unconditio
 })
 
 test.each([{}, { account_ids: ['A', 'B'] }, { account_ids: ['C', 'C'] },
-  { id: 'other' }, { name: 'other' }, { description: 'other' }, { is_system: true }, { target_groups: ['all'] },
+  { id: 'other' }, { name: 'other' }, { description: 'other' }, { action: 'enable_all' }, { is_system: true }, { target_groups: ['all'] },
   { target_groups: '' }, { target_tiers: { length: 0 } }])(
   'an incomplete or mismatched 200 response is not a successful snapshot: %p', async fields => {
     const { d, post, list, preset, stop } = setup(false)
@@ -296,7 +296,7 @@ test.each(['unchanged', 'whitespace', 'edit back', 'new name', 'new note', 'new 
       d.accountsStore.listReady = true
       post.mockRestore()
       const requests: Record<string, unknown>[] = []
-      spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+      const fetch = spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
         const body = JSON.parse(String(init?.body))
         requests.push(body)
         if (requests.length === 1) throw new TypeError('Failed to fetch')
@@ -324,6 +324,8 @@ test.each(['unchanged', 'whitespace', 'edit back', 'new name', 'new note', 'new 
       if (change === 'reopen') { d.snapshotModalOpen.value = false; d.snapshotModalOpen.value = true }
       await d.handleSaveSnapshot()
       expect(requests).toHaveLength(2)
+      expect(fetch.mock.calls.map(([path, init]) => [path, init?.method]))
+        .toEqual(Array(2).fill(['/api/accounts/presets/snapshot/once', 'POST']))
       for (const req of requests) expect(req.request_id).toMatch(/^[a-f0-9]{32}$/)
       expect(requests[0]!.request_id === requests[1]!.request_id)
         .toBe(['unchanged', 'whitespace', 'edit back'].includes(change))

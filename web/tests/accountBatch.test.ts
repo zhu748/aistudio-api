@@ -462,6 +462,27 @@ for (const status of [404, 405]) {
   })
 }
 
+test('a mixed first chunk stops at an unsupported toggle without replaying the group', async () => {
+  const { ui, writes, ids, refresh, toast, stop } = mount(6)
+  try {
+    writes.mockRestore()
+    const fetch = spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+      const { id } = JSON.parse(String(init?.body))
+      if (id === '1') return new Response(null, { status: 405 })
+      if (id === '2') return Response.json({ ok: true, count: 6, group: 'A', enabled: false })
+      return Response.json(receipt(row(+id), false))
+    })
+    ui.selectVisible()
+    ui.previewBatch('disable')
+    await ui.confirmBatch()
+    expect(fetch.mock.calls.map(([path, init]) => [path, init?.method, JSON.parse(String(init?.body)).id]))
+      .toEqual(['0', '1', '2', '3'].map(id => ['/api/accounts/toggle/checked', 'POST', id]))
+    expect(ids()).toEqual(['1', '2', '4', '5'])
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(toast.toasts.at(-1)?.message).toContain('已完成 2 个，批次已停止')
+  } finally { stop() }
+})
+
 for (const fault of ['disconnect', 'empty', 'wrong id', 'wrong state', 'wrong revision', 'wrong code', 'wrong ok']) {
   test('an unconfirmed toggle is not counted as success or replayed: ' + fault, async () => {
     const { ui, ids, writes, toast, refresh, stop } = mount(2)

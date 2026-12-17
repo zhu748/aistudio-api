@@ -47,15 +47,6 @@ export interface AccountPreset {
   updated_at?: string
 }
 
-export interface CreatePresetRequest {
-  name: string
-  description?: string
-  action?: string
-  account_ids?: string[]
-  target_tiers?: string[]
-  target_groups?: string[]
-}
-
 export interface SnapshotPresetRequest {
   request_id: string
   expected_account_ids: string[]

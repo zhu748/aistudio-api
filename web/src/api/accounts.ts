@@ -8,7 +8,6 @@ import type {
   ImportBundleRequest,
   ImportBundleResponse,
   AccountPreset,
-  CreatePresetRequest,
   SnapshotPresetRequest,
   ApplyPresetResponse,
   PresetPreview,
@@ -202,13 +201,6 @@ export const accountsApi = {
     return groups
   },
 
-  batchToggleGroup(group: string, enabled: boolean): Promise<{ ok: boolean; count: number; group: string; enabled: boolean }> {
-    return request(`/api/accounts/groups/${encodeURIComponent(group)}/toggle`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
-    })
-  },
-
   async listPresets(signal?: AbortSignal): Promise<AccountPreset[]> {
     const rows = await request<AccountPreset[]>('/api/accounts/presets/list', { signal, expectedStatus: 200 })
     const strings = (list: unknown) => Array.isArray(list) && list.every(item => typeof item === 'string')
@@ -224,13 +216,6 @@ export const accountsApi = {
       ids.add(row.id)
     }
     return rows
-  },
-
-  createPreset(req: CreatePresetRequest): Promise<AccountPreset> {
-    return request<AccountPreset>('/api/accounts/presets', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    })
   },
 
   async createSnapshotPreset(req: SnapshotPresetRequest): Promise<AccountPreset> {
