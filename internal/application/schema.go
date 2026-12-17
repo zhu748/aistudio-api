@@ -324,9 +324,9 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 	}
 	if def, ok := schema["default"]; ok && def != nil {
 		if desc == "" {
-			desc = "(default: " + compactValue(def) + ")"
+			desc = "(default: " + wire.CompactJSON(def) + ")"
 		} else {
-			desc += " (default: " + compactValue(def) + ")"
+			desc += " (default: " + wire.CompactJSON(def) + ")"
 		}
 	}
 	if desc != "" {
@@ -340,18 +340,15 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 				enumHasNull = true
 				continue
 			}
-			sv := stringOrValue(v)
-			if s, ok := sv.(string); ok && s == "" {
-				continue
+			if sv := schemaValueText(v); sv != "" {
+				vals = append(vals, sv)
 			}
-			vals = append(vals, sv)
 		}
 		if len(vals) > 0 {
 			wire.SetAt(&out, wire.SchemaEnum, vals)
 		}
 	} else if cv, ok := schema["const"]; ok && cv != nil {
-		sv := stringOrValue(cv)
-		if s, ok := sv.(string); !ok || s != "" {
+		if sv := schemaValueText(cv); sv != "" {
 			wire.SetAt(&out, wire.SchemaEnum, []any{sv})
 		}
 	}
@@ -411,7 +408,7 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 	if required := asList(schema["required"]); len(required) > 0 {
 		vals := make([]any, 0, len(required))
 		for _, v := range required {
-			vals = append(vals, stringOrValue(v))
+			vals = append(vals, schemaValueText(v))
 		}
 		wire.SetAt(&out, wire.SchemaRequired, vals)
 	}
@@ -437,7 +434,7 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 		wire.SetAt(&out, wire.SchemaPattern, v)
 	}
 	if v, ok := schema["example"]; ok {
-		wire.SetAt(&out, wire.SchemaExample, stringOrValue(v))
+		wire.SetAt(&out, wire.SchemaExample, schemaValueText(v))
 	}
 	for _, pair := range []struct {
 		idx  int
@@ -470,14 +467,10 @@ func firstString(v any) (string, bool) {
 	return s, ok && s != ""
 }
 
-func stringOrValue(v any) any {
+func schemaValueText(v any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
-	return compactValue(v)
-}
-
-func compactValue(v any) string {
 	return wire.CompactJSON(v)
 }
 
@@ -749,7 +742,7 @@ func toolSchemaShape(v any) map[string]any {
 	}
 	if constant, hasConst := m["const"]; hasConst && constant != nil {
 		prevDesc, _ := res["description"].(string)
-		res["description"] = prevDesc + "\nThe value must be: " + compactValue(constant)
+		res["description"] = prevDesc + "\nThe value must be: " + wire.CompactJSON(constant)
 		switch cv := constant.(type) {
 		case bool:
 			res["type"] = "boolean"

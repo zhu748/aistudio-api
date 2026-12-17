@@ -88,3 +88,18 @@ func TestSchemaPointerResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactSchemaAndTranscriptValues(t *testing.T) {
+	n := json.Number("9007199254740993")
+	bad := json.Number("00")
+	row := EncodeSchemaToWire(map[string]any{"type": "string", "enum": []any{nil, "", bad, "<&>", n, false}})
+	if got := wire.CompactJSON(wire.GetAt(row, wire.SchemaEnum)); got != `["<&>","9007199254740993","false"]` || wire.GetAt(row, wire.SchemaNullable) != true {
+		t.Fatalf("unexpected enum: %#v", row)
+	}
+	if got := compatTranscript("tool_result", "f", "", []any{n, "<&>\n"}); got != `{"tool_result":{"name":"f","id":null,"payload":[9007199254740993,"<&>\n"]}}` {
+		t.Fatalf("transcript: %q", got)
+	}
+	if got := compatTranscript("tool_result", "f", "id", bad); got != "f" {
+		t.Fatalf("encoding error: %q", got)
+	}
+}

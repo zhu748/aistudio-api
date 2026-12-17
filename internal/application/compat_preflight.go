@@ -3,6 +3,7 @@
 package application
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"unicode"
 
 	"aistudioapi/internal/domain"
+	"aistudioapi/internal/wire"
 )
 
 func nonblank(v any) bool {
@@ -456,13 +458,7 @@ func compatTranscript(kind, name, id string, payload any) string {
 	if id != "" {
 		entry.ID = &id
 	}
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(map[string]record{kind: entry}); err != nil {
-		return name
-	}
-	return strings.TrimSuffix(b.String(), "\n")
+	return cmp.Or(wire.CompactJSON(map[string]record{kind: entry}), name)
 }
 
 func ambiguousCompatID(names map[string]string, id string) bool {

@@ -1,7 +1,10 @@
 // Package wire implements the AI Studio Protobuf-over-JSON (JSPB) codec.
 package wire
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 // Top-level request indexes.
 const (
@@ -159,31 +162,22 @@ func TrimTrailingNil(arr []any) []any {
 }
 
 // CompactJSON serializes with compact separators and no HTML escaping.
+// It returns an empty string on failure; even an empty JSON string encodes as "".
 func CompactJSON(v any) string {
-	var b []byte
-	buf := bytesBuffer{}
+	var buf compactText
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return ""
 	}
-	b = buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
-	return string(b)
+	return string(buf)
 }
 
-type bytesBuffer struct {
-	b []byte
-}
+type compactText string
 
-func (w *bytesBuffer) Write(p []byte) (int, error) {
-	w.b = append(w.b, p...)
+// Encode writes one compact value. Its only literal newline is the final
+// delimiter. Omit it before copying to avoid retaining a larger allocation.
+func (s *compactText) Write(p []byte) (int, error) {
+	*s += compactText(bytes.TrimSuffix(p, []byte{'\n'}))
 	return len(p), nil
 }
-
-func (w *bytesBuffer) Bytes() []byte { return w.b }
-
-// Number is a JSON number preserving its literal form.
-type Number = json.Number
