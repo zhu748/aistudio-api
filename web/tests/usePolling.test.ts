@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import { createRenderer } from 'vue'
-import { usePolling, type PollingHandle, type PollingOptions } from '../src/composables/usePolling.ts'
+import { usePolling, type PollingOptions } from '../src/composables/usePolling.ts'
 
 // Exercise the real component lifecycle without a browser or wall-clock timers.
 const renderer = createRenderer<object, object>({
@@ -9,49 +9,18 @@ const renderer = createRenderer<object, object>({
   parentNode: () => null, nextSibling: () => null,
 })
 
-function mountPoll(fn: () => Promise<unknown>, options: PollingOptions = { immediate: false }) {
-  let handle!: PollingHandle
+function mountPoll(fn: () => Promise<unknown>, options?: PollingOptions) {
   const app = renderer.createApp({
     setup() {
-      handle = usePolling(fn, 1000, options)
+      usePolling(fn, 1000, options)
       return () => null
     },
   })
   app.mount({})
-  return { handle, unmount: () => app.unmount() }
+  return () => app.unmount()
 }
 
-test('only the live registration replays queued runs, even with the same callback', async () => {
-  const calls: (() => void)[] = []
-  const fn = () => new Promise<void>(resolve => calls.push(resolve))
-  const old = mountPoll(fn)
-  old.handle.run()
-  old.handle.run()
-  old.unmount()
-
-  const live = mountPoll(fn)
-  try {
-    live.handle.pause() // Pause stops timers, not manual runs.
-    live.handle.run()
-    live.handle.run()
-    live.handle.run()
-    expect(calls).toHaveLength(2)
-    calls[0]() // Old completion must not start a third call.
-    await Promise.resolve()
-    expect(calls).toHaveLength(2)
-    calls[1]() // Live completion owes exactly one coalesced run.
-    await Promise.resolve()
-    expect(calls).toHaveLength(3)
-    calls[2]()
-    await Promise.resolve()
-    expect(calls).toHaveLength(3)
-  } finally {
-    live.unmount()
-    for (const finish of calls) finish()
-  }
-})
-
-test('visibility refresh and queued manual refresh schedule only after they finish', async () => {
+function clock() {
   const saved = ['window', 'document', 'clearTimeout'].map(
     key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
   )
@@ -61,51 +30,152 @@ test('visibility refresh and queued manual refresh schedule only after they fini
   const visibility = Object.assign(new EventTarget(), { hidden: false })
   const attach = spyOn(visibility, 'addEventListener')
   const detach = spyOn(visibility, 'removeEventListener')
-  const timers = new Map<number, number>()
+  const timers = new Map<number, { fn: () => void; delay: number }>()
   let nextTimer = 0
-  const calls: ((result: boolean) => void)[] = []
   install('window', {
     location: { protocol: 'https:' },
-    setTimeout: (_: () => void, delay: number) => {
+    setTimeout: (fn: () => void, delay: number) => {
       const id = nextTimer++
-      timers.set(id, delay)
+      timers.set(id, { fn, delay })
       return id
     },
   })
   install('document', visibility)
   install('clearTimeout', (id: number) => timers.delete(id))
-  const poll = mountPoll(() => new Promise(resolve => calls.push(resolve)), { initialDelayMs: 350 })
+  return {
+    attach, detach,
+    delays: () => Array.from(timers.values(), t => t.delay),
+    hide(hidden: boolean) {
+      visibility.hidden = hidden
+      visibility.dispatchEvent(new Event('visibilitychange'))
+    },
+    tick() {
+      expect(timers.size).toBe(1)
+      const [id, { fn }] = [...timers][0]
+      timers.delete(id)
+      fn()
+    },
+    restore() {
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+        else Reflect.deleteProperty(globalThis, key)
+      }
+    },
+  }
+}
+
+test('only the live registration replays queued returns to the tab, even with the same callback', async () => {
+  const page = clock()
+  const calls: (() => void)[] = []
+  const fn = () => new Promise<void>(resolve => calls.push(resolve))
+  const unmountOld = mountPoll(fn)
+  page.hide(true)
+  page.hide(false)
+  unmountOld()
+
+  const unmountLive = mountPoll(fn)
   try {
-    const sibling = mountPoll(async () => {})
-    sibling.unmount()
-    expect(attach).toHaveBeenCalledTimes(1)
-    expect(detach).not.toHaveBeenCalled()
+    for (let i = 0; i < 3; i++) {
+      page.hide(true)
+      page.hide(false)
+    }
+    expect(calls).toHaveLength(2)
+    calls[0]() // Old completion must not start a third call.
+    await Promise.resolve()
+    expect(calls).toHaveLength(2)
+    calls[1]() // Live completion owes exactly one coalesced run.
+    await Promise.resolve()
+    expect(calls).toHaveLength(3)
+    expect(page.delays()).toEqual([])
+    calls[2]()
+    await Promise.resolve()
+    expect(calls).toHaveLength(3)
+    expect(page.delays()).toEqual([1000])
+  } finally {
+    unmountLive()
+    page.restore()
+    for (const finish of calls) finish()
+  }
+})
+
+test('visibility refresh and its queued rerun schedule only after they finish', async () => {
+  const page = clock()
+  const calls: ((result: boolean) => void)[] = []
+  let retired = 0
+  const unmount = mountPoll(() => new Promise(resolve => calls.push(resolve)), {
+    initialDelayMs: 350, onHidden: () => retired++,
+  })
+  try {
+    const unmountSibling = mountPoll(async () => {}, { immediate: false })
+    unmountSibling()
+    expect(page.attach).toHaveBeenCalledTimes(1)
+    expect(page.detach).not.toHaveBeenCalled()
     expect(calls).toHaveLength(0)
-    expect([...timers.values()]).toEqual([350])
-    visibility.hidden = true
-    visibility.dispatchEvent(new Event('visibilitychange'))
-    expect(timers.size).toBe(0)
-    visibility.hidden = false
-    visibility.dispatchEvent(new Event('visibilitychange'))
+    expect(page.delays()).toEqual([350])
+    page.hide(true)
+    expect(page.delays()).toEqual([])
+    expect(retired).toBe(0)
+    page.hide(false)
     expect(calls).toHaveLength(1)
-    expect(timers.size).toBe(0)
-    poll.handle.run()
+    expect(page.delays()).toEqual([])
+    page.hide(true)
+    page.hide(false)
+    expect(retired).toBe(1)
     calls[0](false)
     await Promise.resolve()
     expect(calls).toHaveLength(2)
-    expect(timers.size).toBe(0)
+    expect(page.delays()).toEqual([])
     calls[1](false)
     await Promise.resolve()
-    expect([...timers.values()]).toEqual([1500])
-    poll.handle.pause()
-    expect(timers.size).toBe(0)
+    expect(page.delays()).toEqual([1500])
+    page.hide(true)
+    expect(page.delays()).toEqual([])
   } finally {
-    poll.unmount()
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else Reflect.deleteProperty(globalThis, key)
-    }
+    unmount()
+    page.restore()
   }
-  expect(detach).toHaveBeenCalledTimes(1)
-  expect(detach.mock.calls[0]).toEqual(attach.mock.calls[0])
+  expect(page.detach).toHaveBeenCalledTimes(1)
+  expect(page.detach.mock.calls[0]).toEqual(page.attach.mock.calls[0])
+})
+
+test('deferred polls cap consecutive failures at one minute and reset on success', async () => {
+  const page = clock()
+  let calls = 0
+  const unmount = mountPoll(async () => ++calls > 13, { immediate: false })
+  try {
+    expect(calls).toBe(0)
+    expect(page.delays()).toEqual([1000])
+    for (let i = 1; i <= 13; i++) {
+      page.tick()
+      await Promise.resolve()
+      expect(page.delays()).toEqual([Math.min(1000 * 1.5 ** (i - 1), 60000)])
+    }
+    page.tick()
+    await Promise.resolve()
+    expect(page.delays()).toEqual([1000])
+  } finally {
+    unmount()
+    page.restore()
+  }
+  expect(page.delays()).toEqual([])
+})
+
+test('visibility refresh during initial delay lookup does not arm a second timer', async () => {
+  const page = clock()
+  const unmount = mountPoll(async () => true, {
+    immediate: false,
+    get initialDelayMs() {
+      page.hide(true)
+      page.hide(false)
+      return 350
+    },
+  })
+  try {
+    expect(page.delays()).toEqual([])
+    await Promise.resolve()
+    expect(page.delays()).toEqual([1000])
+  } finally {
+    unmount()
+    page.restore()
+  }
 })
