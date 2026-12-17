@@ -205,15 +205,20 @@ test('closing a lower modal leaves the top dialog focused and body locked', asyn
 test('replacement, cancel and confirm settle exactly the requested confirmation', async () => {
   const dialog = useConfirm()
   const first = dialog.confirm('first')
-  expect(dialog.options.value).toEqual({
-    title: '操作确认', message: 'first', confirmText: '确认执行', cancelText: '取消', variant: 'danger',
+  expect(dialog.options.value).toMatchObject({
+    title: '操作确认', message: 'first', confirmText: '确认执行', variant: 'danger',
   })
-  const second = dialog.confirm({ title: 'next', message: 'second', variant: 'warning' })
+  const next = { title: 'next', message: 'second', confirmText: 'Proceed', variant: 'warning' as const }
+  const second = dialog.confirm(next)
+  next.message = 'changed after opening'
   expect(await first).toBe(false)
-  expect(dialog.options.value).toMatchObject({ title: 'next', variant: 'warning' })
+  expect(dialog.options.value).toMatchObject({ ...next, message: 'second' })
   dialog.handleCancel()
   expect(await second).toBe(false)
-  const third = dialog.confirm('third')
+  const third = dialog.confirm({ title: '', message: 'third', confirmText: '' })
+  expect(dialog.options.value).toMatchObject({
+    title: '操作确认', message: 'third', confirmText: '确认执行', variant: 'danger',
+  })
   dialog.handleConfirm()
   expect(await third).toBe(true)
   expect(dialog.isOpen.value).toBe(false)

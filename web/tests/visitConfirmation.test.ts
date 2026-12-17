@@ -31,8 +31,8 @@ plugin({ name: 'visit-confirm', setup(build) {
     importer.startsWith('visit-confirm:') ? { path, namespace: 'visit-confirm-child' } : undefined)
   build.onLoad({ filter: /.*/, namespace: 'visit-confirm-child' }, ({ path }) => {
     const child = path === './Modal.vue' ? defineComponent({
-      props: ['modelValue', 'focusOwner'], setup(props, { slots }) {
-        return () => h('dialog', { owner: props.focusOwner }, props.modelValue ? slots.footer?.() : [])
+      props: ['modelValue', 'focusOwner', 'title'], setup(props, { slots }) {
+        return () => h('dialog', { owner: props.focusOwner, title: props.title }, props.modelValue ? slots.footer?.() : [])
       },
     }) : () => null
     return { exports: { default: child }, loader: 'object' }
@@ -81,6 +81,7 @@ async function mount(action: Action) {
   }
   return {
     path, router, open, buttons, accept, jump, write,
+    title: () => root.find('dialog')[0].props.title,
     owner: () => root.find('dialog')[0].props.owner,
     stop() { app.unmount(); disposePinia(pinia) },
   }
@@ -95,6 +96,11 @@ for (const action of ['clear', 'reset', 'delete'] as const) {
         await nextTick()
         const owner = ui.owner()
         expect(ui.buttons()).toHaveLength(2)
+        const [cancel, confirm] = ui.buttons()
+        expect(cancel.label.trim()).toBe('取消')
+        expect(confirm.label.trim()).toBe({ clear: '确认执行', reset: '确认重置', delete: '确认删除' }[action])
+        expect(confirm.props.class).toContain(action === 'reset' ? 'bg-brand-600' : 'bg-rose-50')
+        expect(ui.title()).toBe({ clear: '操作确认', reset: '重置全部 429 冷却锁定', delete: '删除子账号' }[action])
         await ui.jump(delta)
         await nextTick()
         expect(ui.buttons()).toHaveLength(0)

@@ -1,21 +1,25 @@
-import { getCurrentScope, onScopeDispose, ref, type EffectScope } from 'vue'
+import { getCurrentScope, onScopeDispose, ref, shallowRef, type EffectScope } from 'vue'
 
 export interface ConfirmOptions {
   title?: string
   message: string
   confirmText?: string
-  cancelText?: string
-  variant?: 'danger' | 'warning' | 'primary'
+  variant?: 'danger' | 'warning'
+}
+
+// Snapshot the caller's values once. Keep them during the closing transition.
+function resolveOptions(opts: ConfirmOptions | string): Readonly<Required<ConfirmOptions>> {
+  const config = typeof opts === 'string' ? { message: opts } : opts
+  return {
+    title: config.title || '操作确认',
+    message: config.message,
+    confirmText: config.confirmText || '确认执行',
+    variant: config.variant || 'danger',
+  }
 }
 
 const isOpen = ref(false)
-const options = ref<ConfirmOptions>({
-  title: '操作确认',
-  message: '',
-  confirmText: '确认',
-  cancelText: '取消',
-  variant: 'danger',
-})
+const options = shallowRef(resolveOptions(''))
 
 let pending: { owner: EffectScope | undefined; visit: boolean; resolve: (value: boolean) => void } | undefined
 
@@ -39,16 +43,7 @@ export function useConfirm(lifetime: 'component' | 'visit' = 'component') {
   function confirm(opts: ConfirmOptions | string): Promise<boolean> {
     if (owner && !owner.active) return Promise.resolve(false)
     pending?.resolve(false)
-
-    const config = typeof opts === 'string' ? { message: opts } : opts
-    options.value = {
-      title: config.title || '操作确认',
-      message: config.message,
-      confirmText: config.confirmText || '确认执行',
-      cancelText: config.cancelText || '取消',
-      variant: config.variant || 'danger',
-    }
-
+    options.value = resolveOptions(opts)
     return new Promise<boolean>((resolve) => {
       pending = { owner, resolve, visit: lifetime === 'visit' }
       isOpen.value = true
