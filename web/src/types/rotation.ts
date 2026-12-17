@@ -1,8 +1,6 @@
-export interface ModelDailyDetail {
-  requests: number
-  success: number
-  rate_limited: number
-  errors: number
+type RotationOutcomeCounts = Record<'requests' | 'success' | 'rate_limited' | 'errors', number>
+
+export interface ModelDailyDetail extends RotationOutcomeCounts {
   prompt_tokens: number
   completion_tokens: number
   reasoning_tokens: number
@@ -16,7 +14,7 @@ export interface ModelDailyDetail {
   is_available: boolean
 }
 
-export interface AccountRotationStats {
+export interface AccountRotationStats extends RotationOutcomeCounts {
   availability?: 'ready' | 'partial' | 'expired' | 'disabled'
   name?: string
   email?: string | null
@@ -26,10 +24,6 @@ export interface AccountRotationStats {
   verification_required?: boolean
   group?: string
   notes?: string
-  requests: number
-  success: number
-  rate_limited: number
-  errors: number
   today_total_requests?: number
   today_total_tokens?: number
   last_used?: string | null
