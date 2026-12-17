@@ -45,7 +45,7 @@ func TestTraceEmitsStructuredSigMeta(t *testing.T) {
 	tr.RecordCacheStore(true, false, "saved", "ok")
 	tr.EmitInboundLog()
 
-	entries, _, _ := logging.Query("INFO", 10, "", "desc", "thought_signature", "req_sig_test_1", "gemini-3.7-flash", "acct_1")
+	entries, _ := logging.RecentSnapshot("INFO", 10, "", "desc", "thought_signature", "req_sig_test_1", "gemini-3.7-flash", "acct_1")
 	if len(entries) == 0 {
 		t.Fatalf("expected thought_signature log entry")
 	}

@@ -41,7 +41,7 @@ func TestBootstrapSecretNotRetainedByManagementLogs(t *testing.T) {
 	if len(s.WebPassword) < 12 {
 		t.Fatal("bootstrap did not configure a password")
 	}
-	es, _, _ := logging.Query("ALL", 100, "", "desc", "", "", "", "")
+	es, _ := logging.RecentSnapshot("ALL", 100, "", "desc", "", "", "", "")
 	for _, e := range es {
 		if strings.Contains(e.Message, s.WebPassword) {
 			t.Error("bootstrap secret retained in log ring")

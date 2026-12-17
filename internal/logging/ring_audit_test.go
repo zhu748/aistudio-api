@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -46,11 +47,33 @@ func TestClearWrappedRingAndRefill(t *testing.T) {
 	}
 }
 
-func TestQuerySnapshotBoundedFilterKeepsNewestAcrossWrap(t *testing.T) {
+// Compare the bounded read with a chronological scan from sequence zero.
+// Return the full match count for fixtures that also check selectivity.
+func checkRecent(t *testing.T, level string, limit int, search, order, category, model string) ([]Entry, int, RingCursor) {
+	t.Helper()
+	got, cursor := RecentSnapshot(level, limit, search, order, category, "", model, "")
+	want, full := QuerySinceSeq(0, level, search, category, "", model, "")
+	total := len(want)
+	if limit > 0 && total > limit {
+		want = want[total-limit:]
+	}
+	if strings.ToLower(strings.TrimSpace(order)) != "asc" {
+		slices.Reverse(want)
+	}
+	if want == nil {
+		want = []Entry{}
+	}
+	if cursor != full || !reflect.DeepEqual(got, want) {
+		t.Fatalf("recent rows differ for %q %d %q %q %q %q: %d vs %d, %+v vs %+v", level, limit, search, order, category, model, len(got), len(want), cursor, full)
+	}
+	return got, total, cursor
+}
+
+func TestRecentSnapshotBoundedFilterKeepsNewestAcrossWrap(t *testing.T) {
 	fillAuditRing(t, 5010)
 	// The ring spans [11,5010], of which 1667 have DEBUG level.
 	for _, order := range []string{"asc", "desc"} {
-		items, total, cursor := QuerySnapshot("INFO", 4, "", order, " MODEL ", "", "fixture", "")
+		items, total, cursor := checkRecent(t, "INFO", 4, "", order, " MODEL ", "fixture")
 		if total != 3333 || cursor.ID != "fixture" || cursor.Seq != 5010 || cursor.Size != 5000 {
 			t.Fatalf("total=%d, cursor=%+v", total, cursor)
 		}
@@ -66,24 +89,24 @@ func TestQuerySnapshotBoundedFilterKeepsNewestAcrossWrap(t *testing.T) {
 			t.Fatalf("%s got %v, want %v", order, got, want)
 		}
 	}
-	items, total, _ := QuerySnapshot("INFO", 4, "", "asc", "system", "", "", "")
+	items, total, _ := checkRecent(t, "INFO", 4, "", "asc", "system", "")
 	if items == nil || len(items) != 0 || total != 0 {
 		t.Fatalf("no match returned items=%+v total=%d", items, total)
 	}
 	Clear()
-	items, total, cursor := QuerySnapshot("INFO", 4, "", "asc", "", "", "", "")
+	items, total, cursor := checkRecent(t, "INFO", 4, "", "asc", "", "")
 	if items == nil || len(items) != 0 || total != 0 || cursor.ClearedThrough != 5010 {
 		t.Fatalf("cleared ring returned items=%+v total=%d cursor=%+v", items, total, cursor)
 	}
 }
 
-func BenchmarkQuerySnapshotFullRing(b *testing.B) {
+func BenchmarkRecentSnapshotFullRing(b *testing.B) {
 	fillAuditRing(b, 5010)
 	for _, level := range []string{"INFO", "ALL"} {
 		b.Run(level, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				items, _, _ := QuerySnapshot(level, 100, "", "desc", "", "", "", "")
+				items, _ := RecentSnapshot(level, 100, "", "desc", "", "", "", "")
 				if len(items) != 100 || items[0].RingSeq < 5009 {
 					b.Fatal("expected recent records")
 				}
@@ -94,16 +117,12 @@ func BenchmarkQuerySnapshotFullRing(b *testing.B) {
 
 func TestRecentSnapshotMatchesCountedRowsAndCursor(t *testing.T) {
 	fillAuditRing(t, 5010)
-	for _, limit := range []int{1, 103, 5000, 0} {
-		for _, order := range []string{"asc", "desc"} {
+	for _, limit := range []int{1, 103, 5000, 5001, 0, -1} {
+		for _, order := range []string{"asc", "desc", " AsC "} {
 			for _, filter := range []struct{ level, search, category string }{
 				{"ALL", "", ""}, {"INFO", "", "model"}, {"INFO", "49", "model"}, {"INFO", "", "system"},
 			} {
-				want, _, cursor := QuerySnapshot(filter.level, limit, filter.search, order, filter.category, "", "", "")
-				got, recent := RecentSnapshot(filter.level, limit, filter.search, order, filter.category, "", "", "")
-				if recent != cursor || !reflect.DeepEqual(got, want) {
-					t.Fatalf("recent rows differ for %+v %s %d: %d vs %d, %+v vs %+v", filter, order, limit, len(got), len(want), recent, cursor)
-				}
+				checkRecent(t, filter.level, limit, filter.search, order, filter.category, "")
 			}
 		}
 	}
@@ -128,4 +147,31 @@ func BenchmarkLiveRingMixedWrites(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestMemoryLogPageCountsBeforeSlicing(t *testing.T) {
+	fillAuditRing(t, 5010)
+	for _, tc := range []struct {
+		order string
+		page  int
+		want  []int64
+	}{
+		{"desc", 1, []int64{5009, 5008}},
+		{"desc", 2, []int64{5006, 5005}},
+		{"desc", 1667, []int64{11}},
+		{"desc", 1668, []int64{}},
+		{" AsC ", 2, []int64{14, 16}},
+	} {
+		page, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", tc.order, "model", "", "fixture", "", tc.page, 2, true)
+		if err != nil || page.Source != "memory" || page.Total != 3333 || page.Capacity != 5000 || page.Entries == nil {
+			t.Fatalf("page %d: %+v, %v", tc.page, page, err)
+		}
+		got := make([]int64, len(page.Entries))
+		for i := range page.Entries {
+			got[i] = page.Entries[i].RingSeq
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("page %d: got %v, want %v", tc.page, got, tc.want)
+		}
+	}
 }

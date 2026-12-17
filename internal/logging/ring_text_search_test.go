@@ -40,11 +40,9 @@ func TestRecentTextSearchKeepsNewestMatchesAcrossWrap(t *testing.T) {
 			if order == "asc" {
 				slices.Reverse(want)
 			}
-			rows, cursor := RecentSnapshot("INFO", 3, c.search, order, "model", "", "", "")
-			full, total, countedCursor := QuerySnapshot("INFO", 3, c.search, order, "model", "", "", "")
-			if rows == nil || len(rows) != len(want) || !slices.EqualFunc(rows, full, func(a, b Entry) bool { return a.RingSeq == b.RingSeq }) || total != c.total ||
-				cursor != countedCursor || cursor.Seq != 5010 || cursor.Size != 5000 {
-				t.Fatalf("search %q order %s returned %d recent, %d counted, %d total and cursor %+v", c.search, order, len(rows), len(full), total, cursor)
+			rows, total, cursor := checkRecent(t, "INFO", 3, c.search, order, "model", "")
+			if len(rows) != len(want) || total != c.total || cursor.Seq != 5010 || cursor.Size != 5000 {
+				t.Fatalf("search %q order %s returned %d recent, %d total and cursor %+v", c.search, order, len(rows), total, cursor)
 			}
 			for i, seq := range want {
 				if rows[i].RingSeq != seq {

@@ -586,11 +586,12 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 	std.archiveMu.RUnlock()
 
 	if dir == "" {
-		entries, total, cursor := querySnapshot(filter.entryFilter, 0, order, true)
-		if start >= len(entries) {
+		entries, cursor := querySnapshot(filter.entryFilter, 0, asc)
+		total := len(entries) // Count all matches before paging, not the ring size.
+		if start >= total {
 			entries = []Entry{}
 		} else {
-			entries = entries[start:min(end, len(entries))]
+			entries = entries[start:min(end, total)]
 		}
 		return ArchivePage{Entries: entries, Total: total, Capacity: cursor.Capacity, Source: "memory"}, nil
 	}
@@ -903,15 +904,6 @@ func RingState() (ringID string, seq int64, size int, capacity int) {
 	return std.ringID, std.seq, len(std.ring), cap(std.ring)
 }
 
-// Query filters the log ring. Entries are stored chronologically (oldest -> newest).
-// When order is "asc", returns the most recent `limit` matching entries in ascending
-// chronological order; when order is "desc" (default), returns the most recent
-// `limit` matching entries newest-first.
-func Query(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, int) {
-	entries, total, cursor := QuerySnapshot(level, limit, search, order, category, requestID, model, accountID)
-	return entries, total, cursor.Capacity
-}
-
 // RingCursor describes the ring state at the instant a snapshot was taken.
 type RingCursor struct {
 	ID             string
@@ -929,39 +921,30 @@ func (l *Logger) cursorLocked() RingCursor {
 // match count, so a limited query may stop at the last row it needs.
 func RecentSnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, RingCursor) {
 	filter := newEntryFilter(level, search, category, requestID, model, accountID)
-	entries, _, cursor := querySnapshot(filter, limit, order, false)
-	return entries, cursor
+	return querySnapshot(filter, limit, strings.ToLower(strings.TrimSpace(order)) == "asc")
 }
 
-// QuerySnapshot additionally counts every match, including those outside limit.
-func QuerySnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, int, RingCursor) {
-	filter := newEntryFilter(level, search, category, requestID, model, accountID)
-	return querySnapshot(filter, limit, order, true)
-}
-
-func querySnapshot(filter entryFilter, limit int, order string, countAll bool) ([]Entry, int, RingCursor) {
-	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
+func querySnapshot(filter entryFilter, limit int, asc bool) ([]Entry, RingCursor) {
 	std.mu.Lock()
 	cursor := std.cursorLocked()
 	if limit <= 0 || limit > cursor.Size {
 		limit = cursor.Size
 	}
 	var out []Entry
-	var total int
 	switch {
 	case filter.all():
-		out, total = std.snapshotFromLocked(cursor.Size-limit), cursor.Size
+		out = std.snapshotFromLocked(cursor.Size - limit)
 		std.mu.Unlock()
 	case filter.search == "" && limit < cursor.Size:
 		// Cheap bounded queries need not copy the whole ring.
-		out, total = recentMatches(std.ring, std.head, make([]Entry, limit), filter, countAll, !asc)
+		out = recentMatches(std.ring, std.head, make([]Entry, limit), filter, !asc)
 		std.mu.Unlock()
-		return out, total, cursor
+		return out, cursor
 	default:
 		// Keep text search outside the writer lock.
 		entries := std.snapshotFromLocked(0)
 		std.mu.Unlock()
-		out, total = recentMatches(entries, 0, entries[cursor.Size-limit:], filter, countAll, false)
+		out = recentMatches(entries, 0, entries[cursor.Size-limit:], filter, false)
 	}
 	if !asc {
 		slices.Reverse(out)
@@ -969,15 +952,15 @@ func querySnapshot(filter entryFilter, limit int, order string, countAll bool) (
 	if out == nil {
 		out = []Entry{}
 	}
-	return out, total, cursor
+	return out, cursor
 }
 
 // Scan newest first. A separate dst can be filled directly in either order.
 // When reusing a chronological snapshot's suffix, fill backwards (asc) so
 // no copy overwrites an unread row.
-func recentMatches(rows []Entry, head int, dst []Entry, filter entryFilter, countAll, desc bool) ([]Entry, int) {
+func recentMatches(rows []Entry, head int, dst []Entry, filter entryFilter, desc bool) []Entry {
 	matcher := entryMatcher{entryFilter: filter}
-	total := 0
+	n := 0
 	i := head
 	for range rows {
 		if i == 0 {
@@ -987,23 +970,20 @@ func recentMatches(rows []Entry, head int, dst []Entry, filter entryFilter, coun
 		if !matcher.matches(&rows[i]) {
 			continue
 		}
-		if total < len(dst) {
-			j := len(dst) - 1 - total
-			if desc {
-				j = total
-			}
-			dst[j] = rows[i]
+		j := len(dst) - 1 - n
+		if desc {
+			j = n
 		}
-		total++
-		if !countAll && total == len(dst) {
+		dst[j] = rows[i]
+		n++
+		if n == len(dst) {
 			break
 		}
 	}
-	n := min(total, len(dst))
 	if desc {
-		return dst[:n], total
+		return dst[:n]
 	}
-	return dst[len(dst)-n:], total
+	return dst[len(dst)-n:]
 }
 
 // QuerySinceSeq returns matching entries in ascending order and the cursor of

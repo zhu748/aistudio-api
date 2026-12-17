@@ -14,7 +14,7 @@ func TestMemoryAndArchiveUseDifferentBoundedMessageWindows(t *testing.T) {
 	defer StopArchive()
 	msg := strings.Repeat("测", 9000) + "END-STORAGE-MARKER"
 	WithContext("INFO", "requests", "req_longmessage", "", "", "%s", msg)
-	live, _, _ := Query("INFO", 1, "", "desc", "model", "req_longmessage", "", "")
+	live, _ := RecentSnapshot("INFO", 1, "", "desc", "model", "req_longmessage", "", "")
 	page, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "desc", "model", "req_longmessage", "", "", 1, 1, false)
 	if err != nil {
 		t.Fatal(err)

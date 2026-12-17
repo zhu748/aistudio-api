@@ -156,7 +156,7 @@ func TestModelRequestObservabilityWhileRunning(t *testing.T) {
 		rec.RequestParameters["messages"] != nil || rec.FirstByteMs != nil {
 		t.Fatalf("generation parameters or first-byte timing while signing: %+v", rec)
 	}
-	logs, _, _ := logging.Query("INFO", 20, "", "asc", "thought_signature", initial.ID, "", "")
+	logs, _ := logging.RecentSnapshot("INFO", 20, "", "asc", "thought_signature", initial.ID, "", "")
 	if len(logs) < 2 || logs[0].Stage != "received" || logs[1].Stage != "outbound" {
 		t.Fatalf("thought signature logs before signer returns: %+v", logs)
 	}
@@ -188,7 +188,7 @@ func TestModelRequestObservabilityWhileRunning(t *testing.T) {
 	if rec.FirstThoughtMs == nil || rec.FirstContentMs != nil || rec.Attempts[0].StatusCode != 200 {
 		t.Fatalf("live thought output before completion: %+v", rec)
 	}
-	logs, _, _ = logging.Query("INFO", 20, "", "asc", "thought_signature", initial.ID, "", "")
+	logs, _ = logging.RecentSnapshot("INFO", 20, "", "asc", "thought_signature", initial.ID, "", "")
 	if len(logs) != 3 || logs[2].Stage != "inbound" || strings.Contains(logs[2].Message, signature) {
 		t.Fatalf("first upstream signature log: %+v", logs)
 	}
