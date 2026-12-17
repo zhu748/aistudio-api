@@ -71,11 +71,16 @@ func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
 			t.Fatalf("summary with result %q: count=%d total=%d err=%v", result, len(items), total, err)
 		}
 	}
+	record.ProducerResult = "success"
+	record.DeliveryState = "awaiting_delivery"
 	store.Finish(record)
 	check("success", 1)
-	store.UpdateDelivery(record.RequestID, "cancelled", 499, nil, "expired")
+	if err := store.SyncResumeReceipt(record.RequestID, 499, nil, "expired"); err != nil {
+		t.Fatal(err)
+	}
 	check("success", 0)
 	check("cancelled", 1)
+	record.ProducerResult, record.DeliveryState = "", ""
 	record.Result = "running"
 	store.Begin(record)
 	check("", 0)
@@ -86,6 +91,33 @@ func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
 		t.Fatalf("clear: count=%d err=%v", deleted, err)
 	}
 	check("", 0)
+}
+
+func TestResumeReceiptPreservesFirstByteAndRespectsClear(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
+	defer s.Close()
+	r := Record{RequestID: "pending", StartedAt: float64(time.Now().Unix()), FirstByteMs: new(0.0),
+		Result: "awaiting_delivery", ProducerResult: "error", DeliveryState: "awaiting_delivery"}
+	s.Finish(r)
+	receive := func() {
+		t.Helper()
+		if err := s.SyncResumeReceipt(r.RequestID, 502, new(42.5), "delivered"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receive()
+	got, ok, err := s.GetContext(t.Context(), r.RequestID)
+	if err != nil || !ok || got.Result != "error" || got.StatusCode != 502 || got.DeliveryState != "delivered" ||
+		got.FirstByteMs == nil || *got.FirstByteMs != 0 {
+		t.Fatalf("delivered error: %+v, found=%v err=%v", got, ok, err)
+	}
+	if n, err := s.ClearContext(t.Context()); err != nil || n != 1 {
+		t.Fatalf("clear: count=%d err=%v", n, err)
+	}
+	receive()
+	if _, found, err := s.GetContext(t.Context(), r.RequestID); err != nil || found {
+		t.Fatalf("after late receipt: found=%v err=%v", found, err)
+	}
 }
 
 func TestHistorySummariesExposeDeliveryState(t *testing.T) {

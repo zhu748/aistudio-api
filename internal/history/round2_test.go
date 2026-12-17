@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestHistoryUpdateDeliveryAndOptionsNormalize(t *testing.T) {
+func TestHistorySyncReceiptAndOptionsNormalize(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.sqlite3")
 	s := New(path, true, 7, 1000)
 	defer s.Close()
@@ -33,19 +33,17 @@ func TestHistoryUpdateDeliveryAndOptionsNormalize(t *testing.T) {
 		Protocol:   "openai",
 	})
 
-	// UpdateDelivery previously failed silently due to dead json_type(payload, '$.producer_result') = 'text' predicate.
-	fb := 42.5
-	s.UpdateDelivery("req_deliv_1", "error", 502, &fb, "broken")
-
-	got, ok := s.Get("req_deliv_1")
-	if !ok {
-		t.Fatalf("expected req_deliv_1 to exist")
+	// Legacy rows without producer_result still get delivery metadata.
+	// A broken delivery must not overwrite the recorded producer outcome.
+	if err := s.SyncResumeReceipt("req_deliv_1", 502, new(42.5), "broken"); err != nil {
+		t.Fatal(err)
 	}
-	if got.Result != "error" || got.StatusCode != 502 || got.DeliveryState != "broken" {
-		t.Fatalf("UpdateDelivery did not persist changes: %+v", got)
+	got, ok, err := s.GetContext(t.Context(), "req_deliv_1")
+	if err != nil || !ok || got.Result != "success" || got.StatusCode != 502 || got.DeliveryState != "broken" {
+		t.Fatalf("receipt: %+v, found=%v err=%v", got, ok, err)
 	}
 	if got.FirstByteMs == nil || *got.FirstByteMs != 42.5 {
-		t.Fatalf("UpdateDelivery did not persist first_byte_ms: %+v", got.FirstByteMs)
+		t.Fatalf("missing or incorrect first_byte_ms: %v", got.FirstByteMs)
 	}
 
 	// ModelKeyOptionsContext should normalize and deduplicate "models/gemini-3.8-flash" and "gemini-3.8-flash".

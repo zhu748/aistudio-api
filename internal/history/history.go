@@ -501,24 +501,6 @@ func (s *Store) Finish(r Record) {
 	}
 }
 
-// UpdateDelivery refreshes an existing logical run's delivery receipt.
-func (s *Store) UpdateDelivery(requestID, result string, status int, firstByteMs *float64, state string) {
-	s.lockWrite()
-	defer s.unlockWrite()
-	if s.db == nil {
-		return
-	}
-	_, err := s.db.Exec(
-		"UPDATE requests SET result = ?, status_code = ?, payload = json_set(payload, '$.result', ?, '$.status_code', ?, '$.first_byte_ms', json(?), '$.delivery_state', ?) WHERE request_id = ? AND json_valid(payload)",
-		result, status, result, status, firstByteJSON(firstByteMs), state, requestID,
-	)
-	if err != nil {
-		logging.Warning("history", "更新请求交付状态失败: %v", err)
-	} else {
-		s.invalidateMetrics()
-	}
-}
-
 // SyncResumeReceipt records downstream status and delivery without re-inserting
 // a request deleted by retention or by the administrator.
 func (s *Store) SyncResumeReceipt(requestID string, status int, firstByteMs *float64, state string) error {
