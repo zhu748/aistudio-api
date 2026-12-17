@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"aistudioapi/internal/accounts"
 )
@@ -119,6 +120,35 @@ func TestConcurrentOutcomesCountEachAttemptOnce(t *testing.T) {
 		if m == nil || m.Requests != 24 || m.Success != 16 || m.Errors != 8 || m.PromptTokens != 48 ||
 			m.CompletionTokens != 64 || m.ReasoningTokens != 16 || m.CachedTokens != 32 || m.TotalTokens != 112 {
 			t.Fatalf("model: %+v", m)
+		}
+	})
+}
+
+func TestSuccessRespectsModelSpecificRateLimitTimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(nil, "", false)
+		account := accounts.Meta{ID: "fixture", Enabled: true}
+		for range 3 {
+			r.RecordRateLimited(account.ID, "older")
+		}
+		started := time.Now()
+		time.Sleep(time.Millisecond)
+		r.RecordRateLimited(account.ID, "newer")
+
+		// Both requests started together. Only the older cooldown may clear.
+		for _, model := range []string{"newer", "older"} {
+			r.RecordAttemptOutcome(account.ID, model, started, true, map[string]any{"total_tokens": 7})
+		}
+		status := r.ReportAccounts([]accounts.Meta{account}).Accounts[account.ID]
+		older, newer := status.TodayModels["older"], status.TodayModels["newer"]
+		if older == nil || !older.Available || older.Cooldown != 0 || !older.DripMode || older.RateLimited != 3 {
+			t.Fatalf("older: %+v", older)
+		}
+		if newer == nil || newer.Available || newer.Cooldown <= 0 || newer.DripMode || newer.RateLimited != 1 {
+			t.Fatalf("newer: %+v", newer)
+		}
+		if status.Requests != 2 || status.Success != 2 || status.TodayTotalTokens != 14 || status.RateLimited != 4 {
+			t.Fatalf("account: %+v", status)
 		}
 	})
 }

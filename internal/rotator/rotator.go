@@ -756,20 +756,6 @@ func (r *Rotator) RecordRateLimited(accountID, model string) {
 	r.mu.Unlock()
 }
 
-// RecordSuccess clears cooldown state.
-func (r *Rotator) RecordSuccess(accountID, model string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	d := r.daily(accountID, model)
-	d.CooldownUntil = 0
-	if !d.DripMode {
-		d.RateLimited = 0
-	}
-	s := r.ensure(accountID)
-	s.AuthErrors = 0
-	r.stateGen++
-}
-
 // RecordAuthError increments the auth error penalty and failed attempt counters.
 func (r *Rotator) RecordAuthError(accountID, model string) {
 	r.mu.Lock()
