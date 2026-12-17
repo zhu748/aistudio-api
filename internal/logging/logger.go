@@ -994,18 +994,25 @@ func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, ac
 	entries := std.snapshotSinceLocked(afterSeq)
 	std.mu.Unlock()
 
-	filter := newEntryFilter(level, search, category, requestID, model, accountID)
-	matcher := entryMatcher{entryFilter: filter}
-	out := entries[:0]
-	for i := range entries {
-		if matcher.matches(&entries[i]) {
-			out = append(out, entries[i])
-		}
-	}
-	if len(out) == 0 {
+	// Idle streams still need the unfiltered cursor (including clears), but
+	// needn't normalize a potentially large search string every half second.
+	if len(entries) == 0 {
 		return nil, cursor
 	}
-	return out, cursor
+	matcher := entryMatcher{entryFilter: newEntryFilter(level, search, category, requestID, model, accountID)}
+	n := 0
+	for i := range entries {
+		if matcher.matches(&entries[i]) {
+			if n != i {
+				entries[n] = entries[i]
+			}
+			n++
+		}
+	}
+	if n == 0 {
+		return nil, cursor
+	}
+	return entries[:n], cursor
 }
 
 // Clear removes all entries.
@@ -1066,11 +1073,4 @@ func StopFileLogging() {
 	if f != nil {
 		_ = f.Close()
 	}
-}
-
-// Snapshot returns all entries in chronological order.
-func Snapshot() []Entry {
-	std.mu.Lock()
-	defer std.mu.Unlock()
-	return std.snapshotFromLocked(0)
 }

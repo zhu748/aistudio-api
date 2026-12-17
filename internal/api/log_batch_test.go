@@ -34,11 +34,13 @@ func TestLogStreamFlushesCompleteEventsWithinAPoll(t *testing.T) {
 	defer logging.SetLevel(logging.Level())
 	logging.SetLevel("INFO")
 	defer logging.Clear()
-	logging.Info("model", "before clear")
+	logging.HTTPRequest("INFO", "requests", "batch-id", false, "system before clear")
+	logging.WithContext("INFO", "model", "batch-id", "", "", "model before clear")
 	w := &logFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
 	want := httptest.NewRecorder()
 	w.onSnapshot = func() {
 		logging.Clear()
+		logging.HTTPRequest("INFO", "requests", "batch-id", false, "system after clear")
 		for i := range 6 {
 			var meta map[string]any
 			switch i {
@@ -51,8 +53,9 @@ func TestLogStreamFlushesCompleteEventsWithinAPoll(t *testing.T) {
 			logging.WithMeta("INFO", "model", "batch-id", "", "", "", meta, "entry %d <>&\n新", i)
 		}
 		single := &sseWriter{w: want}
-		for _, entry := range logging.Snapshot() {
-			if entry.RequestID == "batch-id" && entry.SigMeta["bad"] == nil {
+		entries, _ := logging.RecentSnapshot("ALL", 0, "", "asc", "", "", "", "")
+		for _, entry := range entries {
+			if entry.Category == "model" && entry.RequestID == "batch-id" && entry.SigMeta["bad"] == nil {
 				if err := single.event("log", entry); err != nil {
 					t.Fatal(err)
 				}
@@ -61,11 +64,17 @@ func TestLogStreamFlushesCompleteEventsWithinAPoll(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, "GET", "/api/logs/stream?request_id=batch-id&with_cursor=1", nil)
+	req := httptest.NewRequestWithContext(ctx, "GET", "/api/logs/stream?request_id=batch-id&category=+&with_cursor=1", nil)
 	req.Header.Set("Authorization", "Bearer fixture")
 	app.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK || len(w.frames) != 6 || !strings.HasPrefix(w.frames[2], "event: clear\n") {
 		t.Fatalf("expected ready, snapshot, clear, two batches and a direct write; HTTP %d, %d flushes", w.Code, len(w.frames))
+	}
+	// A blank category defaults to model rows both before and after the clear.
+	_, data, _ := strings.Cut(w.frames[1], "data: ")
+	var snapshot struct{ Logs []logging.Entry }
+	if json.Unmarshal([]byte(data), &snapshot) != nil || len(snapshot.Logs) != 1 || snapshot.Logs[0].Message != "model before clear" {
+		t.Fatal("snapshot did not apply the default model filter")
 	}
 	if got := strings.Join(w.frames[3:], ""); got != want.Body.String() || strings.Count(got, "event: log\n") != 5 {
 		t.Fatal("batch changed event framing, ordering, escaping or cursor")

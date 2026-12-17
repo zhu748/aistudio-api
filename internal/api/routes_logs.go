@@ -23,16 +23,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			removed, cursor := logging.ClearWithCursor()
-			resp := map[string]any{
-				"ok":       true,
-				"removed":  removed,
-				"total":    cursor.Size,
-				"capacity": cursor.Capacity,
-			}
+			resp := logRingStats(cursor, withCursor)
+			resp["removed"] = removed
 			if withCursor {
-				resp["ring_id"] = cursor.ID
 				resp["cleared_through"] = cursor.ClearedThrough
-				resp["ring_seq"] = cursor.Seq
 			}
 			s.writeJSON(w, 200, resp)
 			return
@@ -47,15 +41,11 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		level := cleanRuntimeLogLevel(query.text("level", 0))
-		category := query.text("category", 0)
-		if strings.TrimSpace(category) == "" {
-			category = "model"
-		}
 		entries, cursor := logging.RecentSnapshot(
 			level, limit,
 			query.text("search", 0),
 			query.text("order", 0),
-			category,
+			query.logCategory(),
 			query.text("request_id", 0),
 			query.text("model", 0),
 			query.text("account_id", 0),
@@ -63,17 +53,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if !withCursor {
 			omitLogPositions(entries)
 		}
-		resp := map[string]any{
-			"ok":       true,
-			"count":    len(entries),
-			"total":    cursor.Size,
-			"capacity": cursor.Capacity,
-			"logs":     entries,
-		}
-		if withCursor {
-			resp["ring_id"] = cursor.ID
-			resp["ring_seq"] = cursor.Seq
-		}
+		resp := logRingStats(cursor, withCursor)
+		resp["count"] = len(entries)
+		resp["logs"] = entries
 		s.writeReportJSON(w, r, resp)
 	case path == "/stream-ticket":
 		if r.Method != http.MethodPost {
@@ -99,10 +81,6 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
-		category := query.text("category", 0)
-		if strings.TrimSpace(category) == "" {
-			category = "model"
-		}
 		reqID := query.text("request_id", 0)
 		// Sample before pinning the log page: the request may finish during
 		// the scan. Do not read SQLite or hold a history lock while scanning.
@@ -112,7 +90,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			level,
 			search,
 			query.text("order", 0),
-			category,
+			query.logCategory(),
 			reqID,
 			query.text("model", 0),
 			query.text("account_id", 0),
@@ -165,6 +143,14 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (q *operationalQuery) logCategory() string {
+	category := q.text("category", 0)
+	if strings.TrimSpace(category) == "" {
+		return "model"
+	}
+	return category
+}
+
 func cleanRuntimeLogLevel(raw string) string {
 	switch level := strings.ToUpper(strings.TrimSpace(raw)); level {
 	case "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL":
@@ -178,6 +164,15 @@ func omitLogPositions(entries []logging.Entry) {
 	for i := range entries {
 		entries[i].RingSeq = 0
 	}
+}
+
+// Unlike heartbeats, snapshots and clear receipts also identify the ring.
+func logRingStats(cursor logging.RingCursor, withCursor bool) map[string]any {
+	frame := logStreamStats(cursor.Size, cursor.Capacity, cursor.Seq, withCursor)
+	if withCursor {
+		frame["ring_id"] = cursor.ID
+	}
+	return frame
 }
 
 func logStreamStats(size, capacity int, seq int64, withCursor bool) map[string]any {
@@ -198,10 +193,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	}
 	level := cleanRuntimeLogLevel(query.text("level", 0))
 	search := query.text("search", 0)
-	category := query.text("category", 0)
-	if strings.TrimSpace(category) == "" {
-		category = "model"
-	}
+	category := query.logCategory()
 	reqID := query.text("request_id", 0)
 	model := query.text("model", 0)
 	accountID := query.text("account_id", 0)
@@ -221,11 +213,8 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 
 	// Frontend LogsView expects snapshot logs in ascending chronological order.
 	entries, cursor := logging.RecentSnapshot(level, limit, search, "asc", category, reqID, model, accountID)
-	ready := logStreamStats(cursor.Size, cursor.Capacity, cursor.Seq, withCursor)
+	ready := logRingStats(cursor, withCursor)
 	ready["level"] = level
-	if withCursor {
-		ready["ring_id"] = cursor.ID
-	}
 	if err := sw.event("ready", ready); err != nil {
 		return
 	}

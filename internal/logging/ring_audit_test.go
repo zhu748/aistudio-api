@@ -37,6 +37,12 @@ func TestClearWrappedRingAndRefill(t *testing.T) {
 		!reflect.DeepEqual(storage, make([]Entry, 3)) {
 		t.Fatalf("cleared %d rows, cursor %+v, storage %+v", removed, cleared, storage)
 	}
+	// Idle polls must still observe a clear, even with a stale watermark.
+	for _, after := range []int64{0, cleared.Seq} {
+		if rows, cur := QuerySinceSeq(after, "INFO", "KeY", "model", "", "", ""); rows != nil || cur != cleared {
+			t.Fatalf("after %d: got %v, %+v; want no rows, %+v", after, rows, cur, cleared)
+		}
+	}
 	for range 4 {
 		Info("server", "after clear")
 	}
