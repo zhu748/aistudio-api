@@ -168,7 +168,7 @@ func TestResolveDefaultsMergeOrderAndResultIsolation(t *testing.T) {
 	snapshot := config.Snapshot{Document: doc, Revision: "merge"}
 	for range 2 {
 		d := ResolveDefaultsFrom(snapshot, "sample-test")
-		if d.DropUnsupportedParams || !d.SpecifiedFields["drop_unsupported_params"] ||
+		if d.DropUnsupportedParams ||
 			!reflect.DeepEqual(d.DefaultTools, []string{"a", "b", "c"}) ||
 			!reflect.DeepEqual(d.ClearGenerationConfigIndexes, []int{3, 6, 9}) ||
 			!reflect.DeepEqual(d.LockGenerationConfigIndexes, []int{}) ||
@@ -177,8 +177,39 @@ func TestResolveDefaultsMergeOrderAndResultIsolation(t *testing.T) {
 		}
 		d.DefaultTools[0] = "edited"
 		d.ClearGenerationConfigIndexes[0] = 99
-		delete(d.SpecifiedFields, "drop_unsupported_params")
 		d.GenerationConfigDefaults["max_tokens"] = 0
+	}
+}
+
+func TestModelOverridesDistinguishOmittedAndResetFields(t *testing.T) {
+	doc, err := config.ParseYAML([]byte(`model_defaults:
+  profiles:
+    - match: {prefixes: [demo-]}
+      is_image_model: true
+      default_tools: [google_search]
+      generation_config_defaults: {top_k: 7}
+      clear_generation_config_indexes: [4]
+      lock_generation_config_indexes: [6]
+      safety_settings: {hate: block_low_and_above}
+      disable_safety_settings: true
+      drop_unsupported_params: true
+  models:
+    demo-a: {is_image_model: false, clear_generation_config_indexes: null, safety_settings: null, drop_unsupported_params: false}
+    demo-b: {default_tools: [], generation_config_defaults: null, lock_generation_config_indexes: [], disable_safety_settings: false}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := config.Snapshot{Document: doc, Revision: "model-resets"}
+	for model, want := range map[string]Defaults{
+		"demo-a": {DefaultTools: []string{"google_search"}, LockGenerationConfigIndexes: []int{6}, DisableSafetySettings: true},
+		"demo-b": {IsImageModel: true, DefaultTools: []string{}, ClearGenerationConfigIndexes: []int{4}, LockGenerationConfigIndexes: []int{},
+			SafetySettings: [][]any{{nil, nil, 8, 1}}, DropUnsupportedParams: true},
+	} {
+		want.GenerationConfigDefaults = map[string]any{"top_k": 7}
+		if got := ResolveDefaultsFrom(s, model); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %+v, want %+v", model, got, want)
+		}
 	}
 }
 

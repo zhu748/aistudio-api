@@ -115,21 +115,24 @@ type Defaults struct {
 	SafetySettings               [][]any
 	DisableSafetySettings        bool
 	DropUnsupportedParams        bool
-	SpecifiedFields              map[string]bool
+}
+
+// Only cached inputs need presence bits: an explicit zero, null or empty
+// list can override an inherited value. Generation settings merge by key.
+type defaultsPatch struct {
+	Defaults
+	hasImage, hasTools, hasClear, hasLocks bool
+	hasSafety, hasDisableSafety, hasDrop   bool
 }
 
 // Apply profiles in order into one request-owned result. Profile lists are
 // additive, while an explicit model entry may replace them with an empty list.
-func (d *Defaults) apply(other Defaults, override bool) {
+func (d *Defaults) apply(other defaultsPatch, override bool) {
 	if d.GenerationConfigDefaults == nil {
 		d.GenerationConfigDefaults = make(map[string]any, len(other.GenerationConfigDefaults))
 	}
-	if d.SpecifiedFields == nil {
-		d.SpecifiedFields = make(map[string]bool, len(other.SpecifiedFields))
-	}
 	maps.Copy(d.GenerationConfigDefaults, other.GenerationConfigDefaults)
-	maps.Copy(d.SpecifiedFields, other.SpecifiedFields)
-	if other.SpecifiedFields["drop_unsupported_params"] {
+	if other.hasDrop {
 		d.DropUnsupportedParams = other.DropUnsupportedParams
 	}
 	if !override {
@@ -143,22 +146,22 @@ func (d *Defaults) apply(other Defaults, override bool) {
 		d.LockGenerationConfigIndexes = appendUnique(d.LockGenerationConfigIndexes, other.LockGenerationConfigIndexes)
 		return
 	}
-	if other.SpecifiedFields["is_image_model"] {
+	if other.hasImage {
 		d.IsImageModel = other.IsImageModel
 	}
-	if other.SpecifiedFields["default_tools"] {
+	if other.hasTools {
 		d.DefaultTools = slices.Clone(other.DefaultTools)
 	}
-	if other.SpecifiedFields["clear_generation_config_indexes"] {
+	if other.hasClear {
 		d.ClearGenerationConfigIndexes = slices.Clone(other.ClearGenerationConfigIndexes)
 	}
-	if other.SpecifiedFields["lock_generation_config_indexes"] {
+	if other.hasLocks {
 		d.LockGenerationConfigIndexes = slices.Clone(other.LockGenerationConfigIndexes)
 	}
-	if other.SpecifiedFields["safety_settings"] {
+	if other.hasSafety {
 		d.SafetySettings = other.SafetySettings
 	}
-	if other.SpecifiedFields["disable_safety_settings"] {
+	if other.hasDisableSafety {
 		d.DisableSafetySettings = other.DisableSafetySettings
 	}
 }
@@ -179,7 +182,7 @@ type profile struct {
 	exact    []string
 	prefixes []string
 	contains []string
-	defaults Defaults
+	defaults defaultsPatch
 }
 
 func (p profile) matches(model string) bool {
@@ -200,12 +203,11 @@ func (p profile) matches(model string) bool {
 }
 
 var (
-	cacheMu           sync.Mutex
-	cachedRev         string
-	cachedProf        []profile
-	cachedOver        map[string]Defaults
-	cachedTopDrop     bool
-	cachedTopDropSpec bool
+	cacheMu       sync.Mutex
+	cachedRev     string
+	cachedProf    []profile
+	cachedOver    map[string]defaultsPatch
+	cachedTopDrop bool
 )
 
 func lowerStringSlice(v any) []string {
@@ -223,16 +225,15 @@ func lowerStringSlice(v any) []string {
 	return out
 }
 
-func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bool, bool) {
+func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]defaultsPatch, bool) {
 	rev := snapshot.Revision
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
 	if rev != "" && cachedRev == rev {
-		return cachedProf, cachedOver, cachedTopDrop, cachedTopDropSpec
+		return cachedProf, cachedOver, cachedTopDrop
 	}
 	md, _ := snapshot.Document["model_defaults"].(map[string]any)
-	drop, topDropSpec := md["drop_unsupported_params"]
-	topDrop := boolField(drop)
+	topDrop := boolField(md["drop_unsupported_params"])
 	profiles := []profile{}
 	if rawList, ok := md["profiles"].([]any); ok {
 		for _, item := range rawList {
@@ -250,7 +251,7 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 			profiles = append(profiles, p)
 		}
 	}
-	overrides := map[string]Defaults{}
+	overrides := map[string]defaultsPatch{}
 	if models, ok := md["models"].(map[string]any); ok {
 		for key, spelling := range ConfiguredModelKeys(models) {
 			if mm, ok := models[spelling].(map[string]any); ok {
@@ -260,9 +261,9 @@ func parseProfiles(snapshot config.Snapshot) ([]profile, map[string]Defaults, bo
 	}
 	if rev != "" {
 		cachedProf, cachedOver, cachedRev = profiles, overrides, rev
-		cachedTopDrop, cachedTopDropSpec = topDrop, topDropSpec
+		cachedTopDrop = topDrop
 	}
-	return profiles, overrides, topDrop, topDropSpec
+	return profiles, overrides, topDrop
 }
 
 // ConfiguredModelKeys gives the panel and the runtime the same config entry.
@@ -341,41 +342,22 @@ func boolField(v any) bool {
 	return b
 }
 
-func defaultsFromMapping(m map[string]any) Defaults {
-	d := Defaults{SpecifiedFields: map[string]bool{}}
-	if v, ok := m["is_image_model"]; ok {
-		d.IsImageModel = boolField(v)
-		d.SpecifiedFields["is_image_model"] = true
+func defaultsFromMapping(m map[string]any) defaultsPatch {
+	var d defaultsPatch
+	field := func(key string, present *bool) any {
+		v, ok := m[key]
+		*present = ok
+		return v
 	}
-	if v, ok := m["default_tools"]; ok {
-		d.DefaultTools = stringSlice(v)
-		d.SpecifiedFields["default_tools"] = true
-	}
-	if v, ok := m["generation_config_defaults"]; ok {
-		if mm, ok := v.(map[string]any); ok {
-			d.GenerationConfigDefaults = coerceGenerationDefaults(mm)
-		}
-		d.SpecifiedFields["generation_config_defaults"] = true
-	}
-	if v, ok := m["clear_generation_config_indexes"]; ok {
-		d.ClearGenerationConfigIndexes = intSlice(v)
-		d.SpecifiedFields["clear_generation_config_indexes"] = true
-	}
-	if v, ok := m["lock_generation_config_indexes"]; ok {
-		d.LockGenerationConfigIndexes = intSlice(v)
-		d.SpecifiedFields["lock_generation_config_indexes"] = true
-	}
-	if v, ok := m["safety_settings"]; ok {
-		d.SafetySettings = coerceSafetySettings(v)
-		d.SpecifiedFields["safety_settings"] = true
-	}
-	if v, ok := m["disable_safety_settings"]; ok {
-		d.DisableSafetySettings = boolField(v)
-		d.SpecifiedFields["disable_safety_settings"] = true
-	}
-	if v, ok := m["drop_unsupported_params"]; ok {
-		d.DropUnsupportedParams = boolField(v)
-		d.SpecifiedFields["drop_unsupported_params"] = true
+	d.IsImageModel = boolField(field("is_image_model", &d.hasImage))
+	d.DefaultTools = stringSlice(field("default_tools", &d.hasTools))
+	d.ClearGenerationConfigIndexes = intSlice(field("clear_generation_config_indexes", &d.hasClear))
+	d.LockGenerationConfigIndexes = intSlice(field("lock_generation_config_indexes", &d.hasLocks))
+	d.SafetySettings = coerceSafetySettings(field("safety_settings", &d.hasSafety))
+	d.DisableSafetySettings = boolField(field("disable_safety_settings", &d.hasDisableSafety))
+	d.DropUnsupportedParams = boolField(field("drop_unsupported_params", &d.hasDrop))
+	if mm, ok := m["generation_config_defaults"].(map[string]any); ok {
+		d.GenerationConfigDefaults = coerceGenerationDefaults(mm)
 	}
 	return d
 }
@@ -549,14 +531,10 @@ func ResolveDefaults(model string) Defaults {
 
 // ResolveDefaultsFrom resolves a model against the given config revision.
 func ResolveDefaultsFrom(snapshot config.Snapshot, model string) Defaults {
-	profiles, overrides, topDrop, topDropSpec := parseProfiles(snapshot)
+	profiles, overrides, topDrop := parseProfiles(snapshot)
 	plain := NormalizeModelName(model)
 	canonical := CanonicalizeModelAlias(model)
-	result := Defaults{}
-	if topDropSpec {
-		result.DropUnsupportedParams = topDrop
-		result.SpecifiedFields = map[string]bool{"drop_unsupported_params": true}
-	}
+	result := Defaults{DropUnsupportedParams: topDrop}
 	for _, p := range profiles {
 		if p.matches(plain) || (canonical != plain && p.matches(canonical)) {
 			result.apply(p.defaults, false)
