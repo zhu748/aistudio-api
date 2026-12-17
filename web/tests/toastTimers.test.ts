@@ -4,10 +4,12 @@ import { useToastStore } from '../src/stores/toast.ts'
 
 test('a thousand notifications keep at most five expiry timers and dismissals cancel them', () => {
   const pending = new Map<number, () => void>()
+  const delays: number[] = []
   let index = 0
   const originalSet = globalThis.setTimeout
   const originalClear = globalThis.clearTimeout
-  globalThis.setTimeout = ((fn: () => void) => {
+  globalThis.setTimeout = ((fn: () => void, delay: number) => {
+    delays.push(delay)
     pending.set(++index, fn)
     return index
   }) as unknown as typeof setTimeout
@@ -31,6 +33,21 @@ test('a thousand notifications keep at most five expiry timers and dismissals ca
     expect(pending.size).toBe(0)
     store.info('new session')
     expect(pending.size).toBe(1)
+    const stale = pending.values().next().value!
+    store.clear()
+    delays.length = 0
+    store.info('a')
+    store.warning('b')
+    store.error('c')
+    store.success('d')
+    store.error('e', 17)
+    expect(delays).toEqual([3000, 3500, 4000, 3000, 17])
+    const newest = pending.get(index)!
+    stale()
+    expect(store.visible.map(t => t.type)).toEqual(['error', 'success', 'error', 'warning', 'info'])
+    newest()
+    expect(store.visible.map(t => t.message)).toEqual(['d', 'c', 'b', 'a'])
+    expect(pending.size).toBe(4)
   } finally {
     store.$dispose()
     globalThis.setTimeout = originalSet
