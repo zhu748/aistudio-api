@@ -93,43 +93,59 @@ func resolveSchemaRef(schema, root map[string]any, visiting map[string]bool) (ma
 	return cur, refs
 }
 
-func isNullBranch(m map[string]any) bool {
-	if t, ok := firstString(m["type"]); ok && strings.EqualFold(t, "null") {
-		return true
+func isNullBranch(item any) bool {
+	typ := asMap(item)["type"]
+	if list, ok := typ.([]any); ok && len(list) == 1 {
+		typ = list[0]
 	}
-	if list, ok := m["type"].([]any); ok && len(list) == 1 {
-		if s, ok := list[0].(string); ok && strings.EqualFold(s, "null") {
-			return true
-		}
-	}
-	return false
+	name, _ := typ.(string)
+	return strings.EqualFold(name, "null")
 }
 
-func collapseNullableCombiner(schema map[string]any) (map[string]any, bool) {
+// Keep schema objects in order. Only a nullable combiner lifts null to the parent.
+func schemaBranches(list []any, omitNull bool) []any {
+	keep := func(item any) bool {
+		_, ok := item.(map[string]any)
+		return ok && (!omitNull || !isNullBranch(item))
+	}
+	count, last := 0, 0
+	for i, item := range list {
+		if keep(item) {
+			count++
+			last = i
+		}
+	}
+	switch count {
+	case 0:
+		return nil
+	case len(list):
+		return list
+	case 1:
+		return list[last : last+1]
+	}
+	branches := make([]any, 0, count)
+	for _, item := range list {
+		if keep(item) {
+			branches = append(branches, item)
+		}
+	}
+	return branches
+}
+
+func collapseNullableCombiner(schema map[string]any) map[string]any {
 	for _, key := range []string{"anyOf", "any_of", "oneOf", "one_of"} {
-		list, ok := schema[key].([]any)
-		if !ok || len(list) < 2 {
+		list, _ := schema[key].([]any)
+		if len(list) < 2 || !slices.ContainsFunc(list, isNullBranch) {
 			continue
 		}
-		hasNull := false
-		var nonNull []map[string]any
-		for _, item := range list {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			if isNullBranch(m) {
-				hasNull = true
-				continue
-			}
-			nonNull = append(nonNull, m)
-		}
-		if !hasNull {
+		nonNull := schemaBranches(list, true)
+		switch len(nonNull) {
+		case 0:
 			continue
-		}
-		if len(nonNull) == 1 {
-			merged := make(map[string]any, len(nonNull[0])+len(schema))
-			maps.Copy(merged, nonNull[0])
+		case 1:
+			branch := asMap(nonNull[0])
+			merged := make(map[string]any, len(branch)+len(schema))
+			maps.Copy(merged, branch)
 			for k, v := range schema {
 				if k == key {
 					continue
@@ -139,21 +155,15 @@ func collapseNullableCombiner(schema map[string]any) (map[string]any, bool) {
 				}
 			}
 			merged["nullable"] = true
-			return merged, true
+			return merged
 		}
-		if len(nonNull) > 1 {
-			cp := make(map[string]any, len(schema)+1)
-			maps.Copy(cp, schema)
-			kept := make([]any, len(nonNull))
-			for i, b := range nonNull {
-				kept[i] = b
-			}
-			cp[key] = kept
-			cp["nullable"] = true
-			return cp, true
-		}
+		cp := make(map[string]any, len(schema)+1)
+		maps.Copy(cp, schema)
+		cp[key] = nonNull
+		cp["nullable"] = true
+		return cp
 	}
-	return schema, false
+	return nil
 }
 
 func hasSchemaCombiner(schema map[string]any) bool {
@@ -277,9 +287,8 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 		defer delete(visiting, ref)
 	}
 	schema = resolved
-	if collapsed, ok := collapseNullableCombiner(schema); ok {
-		schema = collapsed
-		resolved2, refs2 := resolveSchemaRef(schema, root, visiting)
+	if collapsed := collapseNullableCombiner(schema); collapsed != nil {
+		resolved2, refs2 := resolveSchemaRef(collapsed, root, visiting)
 		for _, ref := range refs2 {
 			defer delete(visiting, ref)
 		}
@@ -294,22 +303,10 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 		out[wire.SchemaItems] = encodeSchema(items, root, visiting, depth+1)
 	} else if items, ok := schema["items"].(bool); ok && items {
 		out[wire.SchemaItems] = []any{6}
-	} else if prefixItems := asList(schema["prefixItems"]); len(prefixItems) > 0 {
-		var itemSchemas []map[string]any
-		for _, item := range prefixItems {
-			if m, ok := item.(map[string]any); ok {
-				itemSchemas = append(itemSchemas, m)
-			}
-		}
-		if len(itemSchemas) == 1 {
-			out[wire.SchemaItems] = encodeSchema(itemSchemas[0], root, visiting, depth+1)
-		} else if len(itemSchemas) > 1 {
-			anyList := make([]any, len(itemSchemas))
-			for i, s := range itemSchemas {
-				anyList[i] = s
-			}
-			out[wire.SchemaItems] = encodeSchema(map[string]any{"anyOf": anyList}, root, visiting, depth+1)
-		}
+	} else if prefix := schemaBranches(asList(schema["prefixItems"]), false); len(prefix) == 1 {
+		out[wire.SchemaItems] = encodeSchema(asMap(prefix[0]), root, visiting, depth+1)
+	} else if len(prefix) > 1 {
+		out[wire.SchemaItems] = encodeSchema(map[string]any{"anyOf": prefix}, root, visiting, depth+1)
 	}
 	if props, ok := schema["properties"].(map[string]any); ok {
 		keys := sortedKeys(props)

@@ -130,3 +130,30 @@ func TestSchemaTypeAndSlotBoundaries(t *testing.T) {
 		t.Fatalf("response schemas must be independent: %v, %v", second, schema)
 	}
 }
+
+func TestSchemaBranchLists(t *testing.T) {
+	type schema = map[string]any
+	str, num := schema{"type": "string"}, schema{"type": "integer"}
+	null := schema{"type": []any{"NuLl"}}
+	for _, tc := range []struct {
+		input schema
+		want  string
+	}{
+		{schema{"one_of": []any{str, null, false, num, str}}, "[null,null,null,true,null,null,null,null,null,null,null,null,null,null,null,null,[[1],[3],[1]]]"},
+		{schema{"any_of": []any{null, null}}, "[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[6,null,null,true],[6,null,null,true]]]"},
+		{schema{"oneOf": []any{schema{"type": []any{"null", "string"}}, num}}, "[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[1,null,null,true],[3]]]"},
+		{schema{"anyOf": []any{schema{"type": "null"}, schema{"$ref": "#/$defs/k"}}, "$defs": schema{"k": num}}, "[3,null,null,true]"},
+		{schema{"oneOf": []any{null, schema(nil)}}, "[6,null,null,true]"},
+		{schema{"prefixItems": []any{false, null}}, "[5,null,null,null,null,[6,null,null,true]]"},
+		{schema{"prefixItems": []any{nil, str, "junk", null, num, num}}, "[5,null,null,null,null,[null,null,null,true,null,null,null,null,null,null,null,null,null,null,null,null,null,[[1],[3],[3]]]]"},
+		{schema{"prefixItems": []any{str, null}, "items": true}, "[5,null,null,null,null,[6]]"},
+	} {
+		before := wire.CompactJSON(tc.input)
+		if got := wire.CompactJSON(EncodeSchemaToWire(tc.input)); got != tc.want {
+			t.Errorf("%s: got %s, want %s", before, got, tc.want)
+		}
+		if wire.CompactJSON(tc.input) != before {
+			t.Errorf("modified input: %s", before)
+		}
+	}
+}
