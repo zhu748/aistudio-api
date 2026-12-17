@@ -526,6 +526,31 @@ test('equal full reports reuse rows; a late single quota change follows its acco
   }
 })
 
+test('the directory only reuses rows from the last displayed pool, including an empty pool', async () => {
+  const { data, pool, hold } = poolFixture()
+  const store = useAccountsStore(createPinia())
+  async function read(...ids: string[]) {
+    data[pool[0]] = ids.map(account)
+    if (ids.length) data[pool[1]] = account(ids[0])
+    else hold(pool[1]).resolve(Response.json({ detail: '没有活跃账号' }, { status: 404 }))
+    expect(await store.fetchAll()).toBe(true)
+    return store.accountRows
+  }
+  const first = await read('A', 'B', 'C')
+  expect(await read('A', 'B', 'C')).toBe(first)
+  const pair = await read('C', 'A')
+  expect(pair[0]).toBe(first[2])
+  expect(pair[1]).toBe(first[0])
+  const restored = await read('B', 'A', 'C')
+  expect(restored[0]).not.toBe(first[1])
+  expect(restored[1]).toBe(pair[1])
+  expect(restored[2]).toBe(pair[0])
+  expect(await read()).toEqual([])
+  const fresh = await read('B', 'A', 'C')
+  expect(fresh).toEqual(restored)
+  fresh.forEach((row, i) => expect(row).not.toBe(restored[i]))
+})
+
 test.each(['', 'missing'])('directory distinguishes unread data from an empty result (keyword "%s")', async keyword => {
   const { default: Directory } = await import('account-refresh:components/accounts/AccountTable?render')
   const { calls, hold, pool } = poolFixture()

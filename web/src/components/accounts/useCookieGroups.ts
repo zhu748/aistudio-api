@@ -22,53 +22,33 @@ export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref
     if (!rawAccounts || rawAccounts.length === 0) return []
 
     const groups = new Map<string, AccountWithStats[]>()
-
-    for (let i = 0; i < rawAccounts.length; i++) {
-      const acc = rawAccounts[i]
-      const cid =
-        acc.cookie_id ||
-        `cookie_${acc.created_at ? acc.created_at.slice(0, 16) : acc.id}`
-      const group = groups.get(cid)
-      if (group) group.push(acc)
-      else groups.set(cid, [acc])
+    for (const acc of rawAccounts) {
+      const id = acc.cookie_id || `cookie_${acc.created_at ? acc.created_at.slice(0, 16) : acc.id}`
+      const members = groups.get(id)
+      if (members) members.push(acc)
+      else groups.set(id, [acc])
     }
 
     const currentActiveId = activeId.value
     const result: CookieGroup[] = []
-
-    for (const [cid, accList] of groups) {
+    for (const [id, members] of groups) {
       let totalRequests: number | null = 0
       let totalRateLimited: number | null = 0
       let hasActive = false
-      for (let j = 0; j < accList.length; j++) {
-        const a = accList[j]
-        totalRequests = addKnown(totalRequests, a.requests)
-        totalRateLimited = addKnown(totalRateLimited, a.rate_limited)
-        if (a.id === currentActiveId) {
-          hasActive = true
-        }
+      for (const row of members) {
+        totalRequests = addKnown(totalRequests, row.requests)
+        totalRateLimited = addKnown(totalRateLimited, row.rate_limited)
+        if (row.id === currentActiveId) hasActive = true
       }
-
-      accList.sort((a, b) => {
-        const uA = parseInt(a.auth_user || '0', 10)
-        const uB = parseInt(b.auth_user || '0', 10)
-        return uA - uB
-      })
-
-      const earliestCreatedAt = accList[0]?.created_at || ''
-      const sessionTitle = `Cookie 凭据组 #${result.length + 1}`
-
+      if (members.length > 1) {
+        members.sort((a, b) => parseInt(a.auth_user || '0', 10) - parseInt(b.auth_user || '0', 10))
+      }
+      // 每组至少有一人。导入时间取显示顺序的首行，不是最早的时间。
       result.push({
-        id: cid,
-        name: sessionTitle,
-        createdAt: earliestCreatedAt,
-        accounts: accList,
-        totalRequests,
-        totalRateLimited,
-        hasActive,
+        id, name: `Cookie 凭据组 #${result.length + 1}`, createdAt: members[0].created_at || '',
+        accounts: members, totalRequests, totalRateLimited, hasActive,
       })
     }
-
     return result
   })
 

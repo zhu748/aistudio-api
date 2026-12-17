@@ -219,8 +219,9 @@ export const useAccountsStore = defineStore('accounts', () => {
   function sameRow(fresh: Record<string, unknown>, prev: Record<string, unknown>): boolean {
     // 键数前置：只遍历 fresh 键检测不到「字段从有值变为消失」（prev 独有键），
     // 后端一旦引入 exclude_none 类优化就会出现 429 徽标永久残留式 UI 停更。
-    if (Object.keys(fresh).length !== Object.keys(prev).length) return false
-    for (const k of Object.keys(fresh)) {
+    const keys = Object.keys(fresh)
+    if (keys.length !== Object.keys(prev).length) return false
+    for (const k of keys) {
       if (fresh[k] === prev[k]) continue
       if (!NESTED_ROW_FIELDS.includes(k)) return false
       if (!sameValue(fresh[k], prev[k], 3)) return false
@@ -229,7 +230,6 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   const accountRows = computed<AccountWithStats[]>((previous) => {
-    const nextCache = new Map<string, AccountWithStats>()
     const details = rotationAccounts.value
     const health = systemStore.rotationHealth
     const rows = accounts.value.map((a) => {
@@ -240,18 +240,14 @@ export const useAccountsStore = defineStore('accounts', () => {
       if (rot && Object.prototype.hasOwnProperty.call(rot, 'last_used')) row.last_used = rot.last_used
       applyAccountHealth(row, a, health[a.id])
       const prev = rowCache.get(a.id)
-      if (prev && sameRow(row as unknown as Record<string, unknown>, prev as unknown as Record<string, unknown>)) {
-        nextCache.set(a.id, prev)
-        return prev
-      }
-      nextCache.set(a.id, row)
-      return row
+      return prev && sameRow(row, prev) ? prev : row
     })
     if (previous?.length === rows.length && rows.every((row, index) => row === previous[index])) {
       return previous
     }
+    // 全部行比较完才能替换旧索引；等值刷新不需要另建一份。
     rowCache.clear()
-    for (const [k, v] of nextCache) rowCache.set(k, v)
+    for (const row of rows) rowCache.set(row.id, row)
     return rows
   })
 
