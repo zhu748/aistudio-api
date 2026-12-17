@@ -1,18 +1,18 @@
 import { expect, test } from 'bun:test'
 import { plugin } from 'bun'
-import { createRenderer, nextTick } from 'vue'
+import { createRenderer, nextTick, Teleport, type VNode } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { CONFIG_SCHEMA, SCHEMA_FIELDS, searchFields } from '../src/components/config/schema.ts'
 
 plugin({ name: 'field-help-fixture', setup(build) {
   build.onLoad({ filter: /\/FieldHelpTip\.vue$/ }, async ({ path }) => {
     const { descriptor } = parse(await Bun.file(path).text(), { filename: path })
-    return { contents: compileScript(descriptor, { id: 'field-help' }).content, loader: 'ts' }
+    return { contents: compileScript(descriptor, { id: 'field-help', inlineTemplate: true }).content, loader: 'ts' }
   })
 } })
 const { default: Tip } = await import('../src/components/config/FieldHelpTip.vue')
 
-test('only an open help tip follows scrolling and it releases listeners on close or unmount', async () => {
+test('help tip ignores stationary cursor entries on dismissal and follows scroll only while open', async () => {
   const renderer = createRenderer<object, object>({
     createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
     remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
@@ -29,22 +29,63 @@ test('only an open help tip follows scrolling and it releases listeners on close
       if (type === 'scroll' && capture) listeners.delete(fn)
     },
   }
-  let d!: ReturnType<typeof Tip.setup>
+  type Handlers = Record<string, () => void>
+  let trigger!: Handlers, popup!: Handlers
+  let button!: { onFocus(): void; onBlur(): void; onClick(e: Event): void; 'aria-expanded': boolean; 'aria-describedby'?: string }
   const app = renderer.createApp({ setup() {
-    d = Tip.setup({}, { expose() {} })
-    return () => null
+    const render = Tip.setup({}, { expose() {} })
+    return () => {
+      // Capture the compiled event bindings, including the popup still fading out after Escape.
+      const root = render({}, [])
+      trigger = root.props
+      button = root.children.find((v: VNode) => v.type === 'button').props
+      const [transition] = root.children.find((v: VNode) => v.type === Teleport).children
+      popup = transition.children.default()[0].props
+      return null
+    }
   } })
+  const escape = () => events.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }))
   try {
     Object.defineProperty(globalThis, 'document', { configurable: true, value: events })
     Object.defineProperty(globalThis, 'window', { configurable: true, value: viewport })
     app.mount({})
     expect(listeners.size).toBe(0)
-    d.openTip(); await nextTick()
+    button.onFocus(); await nextTick()
     expect(listeners.size).toBe(1)
-    events.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }))
-    await nextTick()
+    const fading = popup
+    escape(); await nextTick()
     expect(listeners.size).toBe(0)
-    d.openTip(); await nextTick()
+    fading.onMouseenter()
+    trigger.onMouseenter?.()
+    await nextTick()
+    expect(button['aria-expanded']).toBe(false)
+    expect(button['aria-describedby']).toBeUndefined()
+    expect(listeners.size).toBe(0)
+
+    trigger.onMousemove(); await nextTick()
+    expect(listeners.size).toBe(1)
+    escape(); await nextTick()
+    trigger.onMousemove(); await nextTick()
+    expect(listeners.size).toBe(0)
+    trigger.onMouseleave()
+    trigger.onMousemove(); await nextTick()
+    expect(listeners.size).toBe(1)
+    trigger.onMouseleave()
+    popup.onMouseenter()
+    await Bun.sleep(125)
+    expect(listeners.size).toBe(1)
+    popup.onMouseleave()
+    await Bun.sleep(125)
+    expect(listeners.size).toBe(0)
+    button.onFocus(); await nextTick()
+    button.onBlur()
+    const click = () => button.onClick(new Event('click'))
+    click()
+    await Bun.sleep(125)
+    expect(listeners.size).toBe(1)
+    click(); await nextTick()
+    expect(listeners.size).toBe(0)
+    button.onFocus(); await nextTick()
     expect(listeners.size).toBe(1)
   } finally {
     app.unmount()

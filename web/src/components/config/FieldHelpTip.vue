@@ -11,7 +11,8 @@ const triggerRef = ref<HTMLElement | null>(null)
 const tooltipRef = ref<HTMLElement | null>(null)
 const tooltipId = useId()
 const boxStyle = ref<{ top: string; left: string }>({ top: '0px', left: '0px' })
-let hideTimer: ReturnType<typeof setTimeout> | null = null
+let hideTimer: ReturnType<typeof setTimeout> | undefined
+let hoveringTrigger = false
 
 const fieldDef = props.schemaKey ? CONFIG_SCHEMA[props.schemaKey] : null
 const displayTitle = fieldDef?.title || ''
@@ -34,7 +35,13 @@ function updatePosition() {
   }
 }
 
+function cancelHide() {
+  clearTimeout(hideTimer)
+  hideTimer = undefined
+}
+
 function closeTip() {
+  cancelHide()
   pinned.value = false
   show.value = false
 }
@@ -44,32 +51,35 @@ function handleKeydown(e: KeyboardEvent) {
 }
 
 function openTip() {
-  if (hideTimer) {
-    clearTimeout(hideTimer)
-    hideTimer = null
-  }
+  cancelHide()
   updatePosition()
   show.value = true
   void nextTick(updatePosition)
 }
 
 function scheduleHide() {
-  if (pinned.value) return
-  if (hideTimer) clearTimeout(hideTimer)
-  hideTimer = setTimeout(() => {
-    if (!pinned.value) {
-      show.value = false
-    }
-  }, 100)
+  if (!show.value || pinned.value) return
+  cancelHide()
+  hideTimer = setTimeout(closeTip, 100)
+}
+
+// Fading tips can cover and uncover a stationary cursor. Only the first
+// mouse move on the trigger opens it; Escape holds until the cursor leaves.
+function hoverTrigger() {
+  if (hoveringTrigger) return
+  hoveringTrigger = true
+  openTip()
+}
+
+function leaveTrigger() {
+  hoveringTrigger = false
+  scheduleHide()
 }
 
 function toggleTip() {
-  if (show.value && pinned.value) {
-    closeTip()
-  } else {
-    pinned.value = true
-    openTip()
-  }
+  if (pinned.value) return closeTip()
+  openTip()
+  pinned.value = true
 }
 
 function handleDocumentClick(e: MouseEvent) {
@@ -100,22 +110,20 @@ watch(show, (visible, _, onCleanup) => {
   })
 })
 
-onUnmounted(() => {
-  if (hideTimer) clearTimeout(hideTimer)
-})
+onUnmounted(cancelHide)
 </script>
 
 <template>
   <div
     ref="triggerRef"
     class="relative inline-flex items-center"
-    @mouseenter="openTip"
-    @mouseleave="scheduleHide"
+    @mousemove="hoverTrigger"
+    @mouseleave="leaveTrigger"
   >
     <button
       type="button"
       class="text-slate-400 hover:text-brand-600 transition-colors p-0.5 rounded cursor-pointer"
-      :class="{ 'text-brand-600': show && pinned }"
+      :class="{ 'text-brand-600': pinned }"
       :title="displayTitle"
       :aria-label="displayTitle"
       :aria-describedby="show ? tooltipId : undefined"
@@ -144,7 +152,7 @@ onUnmounted(() => {
           role="tooltip"
           class="fixed z-50 w-72 sm:w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-24px)] overflow-y-auto break-words bg-slate-900 text-slate-100 p-3.5 rounded-xl shadow-2xl border border-slate-700 text-xs space-y-2 pointer-events-auto"
           :style="boxStyle"
-          @mouseenter="openTip"
+          @mouseenter="cancelHide"
           @mouseleave="scheduleHide"
         >
           <div class="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5 font-bold text-brand-300">
