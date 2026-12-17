@@ -47,7 +47,7 @@ func TestPythonCompatibilityPreflight(t *testing.T) {
 }
 
 func TestPythonClaudeDocumentToolOutput(t *testing.T) {
-	r, _, err := (&Service{}).ClaudeGeminiRequest(context.Background(), []byte(`{"model":"fixture","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"id_1","content":[{"type":"text","text":"one"},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"two"},{"type":"text","text":"three"}]}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}]}`))
+	r, _, err := (&Service{}).ClaudeRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"id_1","content":[{"type":"text","text":"one"},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"two"},{"type":"text","text":"three"}]}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestPythonResponsesMetadataBounds(t *testing.T) {
 	}
 }
 func TestPythonResponsesRoundTripThought(t *testing.T) {
-	r, _, err := (&Service{}).ResponsesGeminiRequest(context.Background(), []byte(`{"model":"fixture","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"a"},{"type":"summary_text","text":"b"}],"extra_content":{"google":{"thought_signature":"aGVsbG8="}}},{"role":"user","content":"continue"}]}`))
+	r, _, err := (&Service{}).ResponsesRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"a"},{"type":"summary_text","text":"b"}],"extra_content":{"google":{"thought_signature":"aGVsbG8="}}},{"role":"user","content":"continue"}]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestPythonClaudeStartUsage(t *testing.T) {
 	frames <- map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}, "usageMetadata": map[string]any{"promptTokenCount": 23, "candidatesTokenCount": 2}}
 	close(frames)
 	var first, last map[string]any
-	for e := range ClaudeStream(frames, "fixture") {
+	for e := range ClaudeStreamWithContext(t.Context(), frames, "fixture") {
 		switch e.Event {
 		case "message_start":
 			first = pickMap(pickMap(e.Data, "message"), "usage")
@@ -100,15 +100,15 @@ func TestPythonClaudeStartUsage(t *testing.T) {
 func TestPythonIncompleteTerminal(t *testing.T) {
 	// Neither a syntactically complete call nor EOF is a model confirmation.
 	body := map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "partial"}, map[string]any{"functionCall": map[string]any{"id": "a", "name": "read", "args": map[string]any{}}}}}}}}
-	chat := asMap(pickList(OpenAIResponse(body, "fixture"), "choices")[0])
+	chat := asMap(pickList(OpenAIResponseWithContext(t.Context(), body, "fixture"), "choices")[0])
 	if chat["finish_reason"] != "length" || pickMap(chat, "message")["tool_calls"] != nil {
 		t.Errorf("unconfirmed Chat call: %v", chat)
 	}
-	claude := ClaudeResponse(body, "fixture")
+	claude := ClaudeResponseWithContext(t.Context(), body, "fixture")
 	if claude["stop_reason"] != "max_tokens" || len(pickList(claude, "content")) != 1 {
 		t.Errorf("unconfirmed Claude call: %v", claude)
 	}
-	res := ResponsesResponse(body, "fixture")
+	res := ResponsesResponseWithContext(t.Context(), body, "fixture")
 	if res["status"] != "incomplete" || len(pickList(res, "output")) != 1 {
 		t.Errorf("unconfirmed Responses call: %v", res)
 	}
@@ -117,7 +117,7 @@ func TestPythonIncompleteTerminal(t *testing.T) {
 	}} {
 		src := func() chan map[string]any { ch := make(chan map[string]any, 1); ch <- mk(); close(ch); return ch }
 		rs := ""
-		for e := range ResponsesStream(src(), "fixture") {
+		for e := range ResponsesStreamWithContext(t.Context(), src(), "fixture") {
 			if strings.HasPrefix(e.Event, "response.") {
 				rs = e.Event
 			}
@@ -126,7 +126,7 @@ func TestPythonIncompleteTerminal(t *testing.T) {
 			t.Errorf("Responses delivered %q at EOF", rs)
 		}
 		cs := ""
-		for e := range ClaudeStream(src(), "fixture") {
+		for e := range ClaudeStreamWithContext(t.Context(), src(), "fixture") {
 			if e.Event == "message_delta" {
 				cs = pickString(pickMap(e.Data, "delta"), "stop_reason")
 			}
@@ -135,7 +135,7 @@ func TestPythonIncompleteTerminal(t *testing.T) {
 			t.Errorf("Claude delivered %q at EOF", cs)
 		}
 		ch := ""
-		for e := range OpenAIStream(src(), "fixture", false) {
+		for e := range OpenAIStreamWithContext(t.Context(), src(), "fixture", false) {
 			choices := pickList(e.Data, "choices")
 			if len(choices) > 0 {
 				if x := pickString(asMap(choices[0]), "finish_reason"); x != "" {
@@ -156,12 +156,12 @@ func TestPythonTerminalReasoningSummary(t *testing.T) {
 	ch <- frame
 	close(ch)
 	var stream map[string]any
-	for e := range ResponsesStream(ch, "fixture") {
+	for e := range ResponsesStreamWithContext(t.Context(), ch, "fixture") {
 		if e.Event == "response.incomplete" {
 			stream = pickMap(e.Data, "response")
 		}
 	}
-	for _, result := range []map[string]any{ResponsesResponse(frame, "fixture"), stream} {
+	for _, result := range []map[string]any{ResponsesResponseWithContext(t.Context(), frame, "fixture"), stream} {
 		items := pickList(result, "output")
 		if len(items) != 2 {
 			t.Fatalf("items=%v", items)
@@ -177,14 +177,14 @@ func TestPythonTerminalReasoningSummary(t *testing.T) {
 func TestPythonSupportedCompatibilityInputs(t *testing.T) {
 	svc := &Service{}
 	body := `{"model":"fixture","conversation":{},"prompt":{},"instructions":"flat","max_output_tokens":"37","input":[{"type":"item_reference","id":""},{"type":"compaction","encrypted_content":" "},{"type":"file_search_call","status":"incomplete","results":[{"text":"draft"}]},{"type":"message","role":"developer","content":"rules"},{"type":"message","role":"user","content":"hi"}],"tools":[],"text":{"format":{"type":"json_schema","schema":{"type":"object"},"description":"wrapper guidance"}}}`
-	r, _, err := svc.ResponsesGeminiRequest(context.Background(), []byte(body))
+	r, _, err := svc.ResponsesRequestFromObject(context.Background(), mustCompatObject(t, []byte(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.Tools == nil || r.GenerationConfig["maxOutputTokens"] != 37 || r.GenerationConfig["_response_schema_note"] != "wrapper guidance" || !BuildResponsesOptions(r.Raw, r).HasMaxOutputTokens {
 		t.Fatalf("valid Responses receipt or config lost %+v", r)
 	}
-	chat, _, err := svc.OpenAIGeminiRequest(context.Background(), []byte(`{"model":"fixture","messages":[{"role":"assistant","content":"known","refusal":"known"},{"role":"assistant","content":"text","refusal":"reason"}],"tools":[{"type":"function","name":"read","function":{"description":"query"},"parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"custom","name":"wrong"},{"type":"function","function":{"name":"read"}}]}},"max_completion_tokens":null,"max_tokens":12,"logprobs":false,"top_logprobs":2}`))
+	chat, _, err := svc.OpenAIRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[{"role":"assistant","content":"known","refusal":"known"},{"role":"assistant","content":"text","refusal":"reason"}],"tools":[{"type":"function","name":"read","function":{"description":"query"},"parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"custom","name":"wrong"},{"type":"function","function":{"name":"read"}}]}},"max_completion_tokens":null,"max_tokens":12,"logprobs":false,"top_logprobs":2}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestPythonSupportedCompatibilityInputs(t *testing.T) {
 	if decl["name"] != "read" || decl["description"] != "query" || decl["parameters"] == nil {
 		t.Fatal(decl)
 	}
-	_, _, err = svc.ClaudeGeminiRequest(context.Background(), []byte(`{"model":"fixture","tools":[{"name":"blocked","strict":true,"input_schema":{"type":"object"}},{"name":"selected","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"selected"},"messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}]}`))
+	_, _, err = svc.ClaudeRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","tools":[{"name":"blocked","strict":true,"input_schema":{"type":"object"}},{"name":"selected","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"selected"},"messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}]}`)))
 	if err != nil {
 		t.Fatal("unselected declaration should not reject", err)
 	}
@@ -206,7 +206,7 @@ func TestPythonSupportedCompatibilityInputs(t *testing.T) {
 func TestPythonClaudeBinaryOutputIsANotice(t *testing.T) {
 	for _, media := range []string{"image/png", "audio/wav"} {
 		frame := map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]any{"text": "caption"}, map[string]any{"inlineData": map[string]any{"mimeType": media, "data": "ZW5jb2RlZC1maXh0dXJl"}}, map[string]any{"text": "followup"}}}}}}
-		blocks := pickList(ClaudeResponse(frame, "fixture"), "content")
+		blocks := pickList(ClaudeResponseWithContext(t.Context(), frame, "fixture"), "content")
 		if len(blocks) != 3 || !strings.Contains(pickString(asMap(blocks[1]), "text"), "native Gemini endpoint") {
 			t.Fatalf("expected separate text notice: %v", blocks)
 		}
@@ -214,7 +214,7 @@ func TestPythonClaudeBinaryOutputIsANotice(t *testing.T) {
 		c <- frame
 		close(c)
 		var texts []string
-		for e := range ClaudeStream(c, "fixture") {
+		for e := range ClaudeStreamWithContext(t.Context(), c, "fixture") {
 			if e.Event == "content_block_delta" {
 				texts = append(texts, pickString(pickMap(e.Data, "delta"), "text"))
 			}
@@ -227,14 +227,14 @@ func TestPythonClaudeBinaryOutputIsANotice(t *testing.T) {
 }
 
 func TestPythonLegacyChatAndAmbiguousOutput(t *testing.T) {
-	r, _, err := (&Service{}).OpenAIGeminiRequest(context.Background(), []byte(`{"model":"fixture","messages":[{"role":"assistant","function_call":{"name":"read","arguments":"{}"}},{"role":"function","name":"read","content":"old result"},{"role":"assistant","tool_calls":[{"id":"id1","function":{"name":"fresh","arguments":"{}"}}]},{"role":"tool","tool_call_id":"id1","name":"obsolete","content":"new result"}]}`))
+	r, _, err := (&Service{}).OpenAIRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[{"role":"assistant","function_call":{"name":"read","arguments":"{}"}},{"role":"function","name":"read","content":"old result"},{"role":"assistant","tool_calls":[{"id":"id1","function":{"name":"fresh","arguments":"{}"}}]},{"role":"tool","tool_call_id":"id1","name":"obsolete","content":"new result"}]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.Contents[0].Parts[0]["text"] != `{"tool_call":{"name":"read","id":null,"payload":"{}"}}` || r.Contents[1].Parts[0]["text"] != `{"tool_result":{"name":"read","id":null,"payload":{"result":"old result"}}}` || pickMap(r.Contents[3].Parts[0], "functionResponse")["name"] != "fresh" {
 		t.Fatal(r.Contents)
 	}
-	r, _, err = (&Service{}).ResponsesGeminiRequest(context.Background(), []byte(`{"model":"fixture","input":[{"type":"function_call","call_id":"c","name":"A","arguments":"{}"},{"type":"function_call","call_id":"c","name":"B","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ambiguous result"}]}`))
+	r, _, err = (&Service{}).ResponsesRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","input":[{"type":"function_call","call_id":"c","name":"A","arguments":"{}"},{"type":"function_call","call_id":"c","name":"B","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ambiguous result"}]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,14 +248,14 @@ func TestPythonLegacyChatAndAmbiguousOutput(t *testing.T) {
 // solely to imitate the old Python rejection or projection-only behavior.
 func TestCompatRetainedGoExtensions(t *testing.T) {
 	s := &Service{}
-	r, _, err := s.ResponsesGeminiRequest(context.Background(), []byte(`{"model":"fixture","input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}}]}]}`))
+	r, _, err := s.ResponsesRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}}]}]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p := pickMap(r.Contents[0].Parts[0], "inlineData"); p["data"] != "QUJD" || p["mimeType"] != "audio/wav" {
 		t.Fatal(p)
 	}
-	c, _, err := s.ClaudeGeminiRequest(context.Background(), []byte(`{"model":"fixture","messages":[{"role":"user","content":"hello"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"a":{"type":"string"}}}}}}`))
+	c, _, err := s.ClaudeRequestFromObject(context.Background(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[{"role":"user","content":"hello"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"a":{"type":"string"}}}}}}`)))
 	if err != nil || c.GenerationConfig["responseSchema"] == nil || c.GenerationConfig["responseMimeType"] != "application/json" {
 		t.Fatal(c, err)
 	}

@@ -155,7 +155,7 @@ func TestClaudeHTTPAndStreamErrors(t *testing.T) {
 		close(frames)
 		var last application.StreamEvent
 		failures := 0
-		for event := range application.ClaudeStream(frames, "fixture") {
+		for event := range application.ClaudeStreamWithContext(r.Context(), frames, "fixture") {
 			last = event
 			if event.Event == "error" {
 				failures++

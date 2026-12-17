@@ -9,15 +9,6 @@ import (
 	"aistudioapi/internal/domain"
 )
 
-// ClaudeGeminiRequest converts an Anthropic Messages request to Gemini.
-func (s *Service) ClaudeGeminiRequest(ctx context.Context, body []byte) (*GeminiRequest, string, error) {
-	raw, err := decodeObject(body)
-	if err != nil {
-		return nil, "", err
-	}
-	return s.ClaudeRequestFromObject(ctx, raw)
-}
-
 // HasUnsupportedClaudeThread reports whether raw carries a stateful thread directive.
 func HasUnsupportedClaudeThread(raw map[string]any) bool {
 	thread := pickMap(raw, "thread")
@@ -33,6 +24,7 @@ func HasUnsupportedClaudeThread(raw map[string]any) bool {
 	return false
 }
 
+// ClaudeRequestFromObject converts an Anthropic Messages request to Gemini.
 func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]any) (*GeminiRequest, string, error) {
 	requestedModel := pickString(raw, "model")
 	if requestedModel == "" {
@@ -529,11 +521,7 @@ func claudeErrorType(status int) string {
 	}
 }
 
-// ClaudeResponse builds an Anthropic message response.
-func ClaudeResponse(gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
-	return ClaudeResponseWithContext(context.Background(), gemini, requestedModel, stopSequences...)
-}
-
+// ClaudeResponseWithContext builds an Anthropic message response.
 func ClaudeResponseWithContext(ctx context.Context, gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
 	trace := traceFromContext(ctx)
 	if trace != nil {
@@ -724,11 +712,6 @@ func decodeSignatureEnvelope(value string) string {
 		return payload.Signature
 	}
 	return ""
-}
-
-// ClaudeStream converts Gemini stream frames to Anthropic SSE events.
-func ClaudeStream(frames <-chan map[string]any, requestedModel string, stopSequences ...string) <-chan StreamEvent {
-	return ClaudeStreamWithContext(context.Background(), frames, requestedModel, stopSequences...)
 }
 
 // ClaudeStreamWithContext converts Gemini stream frames to Anthropic SSE

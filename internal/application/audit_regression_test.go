@@ -40,7 +40,7 @@ func TestStopSequenceBufferCrossChunkAndUnaryAdapters(t *testing.T) {
 			},
 		},
 	}
-	oai := OpenAIResponse(geminiResp, "gpt-4o", "STOP!")
+	oai := OpenAIResponseWithContext(t.Context(), geminiResp, "gpt-4o", "STOP!")
 	choices := oai["choices"].([]any)
 	msg := choices[0].(map[string]any)["message"].(map[string]any)
 	if msg["content"] != "Alpha Beta " {
@@ -48,7 +48,7 @@ func TestStopSequenceBufferCrossChunkAndUnaryAdapters(t *testing.T) {
 	}
 
 	// 3. Claude unary stop sequence truncation + stop_sequence field.
-	cl := ClaudeResponse(geminiResp, "claude-3-5-sonnet", "STOP!")
+	cl := ClaudeResponseWithContext(t.Context(), geminiResp, "claude-3-5-sonnet", "STOP!")
 	if cl["stop_reason"] != "stop_sequence" || cl["stop_sequence"] != "STOP!" {
 		t.Fatalf("Claude unary stop metadata got reason=%v seq=%v", cl["stop_reason"], cl["stop_sequence"])
 	}
@@ -70,7 +70,7 @@ func TestStopSequenceBufferCrossChunkAndUnaryAdapters(t *testing.T) {
 	}
 	close(frames)
 	var oaiText strings.Builder
-	for ev := range OpenAIStream(frames, "gpt-4o", false, "STOP!") {
+	for ev := range OpenAIStreamWithContext(t.Context(), frames, "gpt-4o", false, "STOP!") {
 		if ev.Data == nil {
 			continue
 		}
@@ -106,7 +106,7 @@ func TestStopSequenceBufferCrossChunkAndUnaryAdapters(t *testing.T) {
 	close(cFrames)
 	var clText strings.Builder
 	var finalStopReason, finalStopSeq string
-	for ev := range ClaudeStream(cFrames, "claude-3-5-sonnet", "END") {
+	for ev := range ClaudeStreamWithContext(t.Context(), cFrames, "claude-3-5-sonnet", "END") {
 		switch ev.Event {
 		case "content_block_delta":
 			if d, ok := ev.Data["delta"].(map[string]any); ok && d["type"] == "text_delta" {
@@ -166,7 +166,7 @@ func TestClaudeKeepsSignedThinkingSeparateAndCoalescesUnsignedBlocks(t *testing.
 			},
 		},
 	}
-	cl := ClaudeResponse(geminiResp, "claude-3-7-sonnet")
+	cl := ClaudeResponseWithContext(t.Context(), geminiResp, "claude-3-7-sonnet")
 	blocks := toMapSlice(t, cl["content"])
 	if len(blocks) != 4 {
 		t.Fatalf("expected three thinking blocks and one text block, got %#v", blocks)
@@ -185,7 +185,7 @@ func TestClaudeKeepsSignedThinkingSeparateAndCoalescesUnsignedBlocks(t *testing.
 	frames <- geminiResp
 	close(frames)
 	var streamed []string
-	for event := range ClaudeStream(frames, "claude-3-7-sonnet") {
+	for event := range ClaudeStreamWithContext(t.Context(), frames, "claude-3-7-sonnet") {
 		switch event.Event {
 		case "content_block_start":
 			streamed = append(streamed, "")
@@ -220,7 +220,7 @@ func TestResponsesOutputOrderingAndStreamLifecycle(t *testing.T) {
 			},
 		},
 	}
-	resp := ResponsesResponse(geminiResp, "gpt-5")
+	resp := ResponsesResponseWithContext(t.Context(), geminiResp, "gpt-5")
 	output := toMapSlice(t, resp["output"])
 	if len(output) != 4 {
 		t.Fatalf("expected 4 interleaved output items [reasoning, message, function_call, message], got %#v", output)
@@ -235,7 +235,7 @@ func TestResponsesOutputOrderingAndStreamLifecycle(t *testing.T) {
 		t.Fatalf("second message content = %#v, want After call", c3)
 	}
 
-	// Verify ResponsesStream emits reasoning_summary_part.added lazily (only when reasoning arrives)
+	// Verify ResponsesStreamWithContext emits reasoning_summary_part.added lazily (only when reasoning arrives)
 	// and emits full function_call lifecycle events.
 	frames := make(chan map[string]any, 3)
 	frames <- map[string]any{
@@ -249,7 +249,7 @@ func TestResponsesOutputOrderingAndStreamLifecycle(t *testing.T) {
 	close(frames)
 
 	var events []string
-	for ev := range ResponsesStream(frames, "gpt-5") {
+	for ev := range ResponsesStreamWithContext(t.Context(), frames, "gpt-5") {
 		events = append(events, ev.Event)
 	}
 	joined := strings.Join(events, ",")

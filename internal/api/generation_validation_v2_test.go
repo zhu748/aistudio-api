@@ -119,3 +119,24 @@ func TestResponsesHTTPRejectsMalformedToolResultFileData(t *testing.T) {
 		t.Fatalf("malformed file_data should fail validation before dispatch: HTTP %d: %s", w.Code, w.Body)
 	}
 }
+
+func TestCompatGenerationRejectsInvalidJSONBeforeShape(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
+		for _, tc := range []struct{ body, want string }{
+			{"null", "request body must contain exactly one JSON object"},
+			{`{"stream":true} {}`, "request body must contain exactly one JSON object"},
+			{`{"model":"` + "\xff" + `"}`, "request body must be valid UTF-8"},
+		} {
+			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			new(Server).handleCompat(w, r)
+			var got struct {
+				Error struct{ Type, Message string }
+			}
+			if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil ||
+				got.Error.Type != "invalid_request_error" || got.Error.Message != tc.want {
+				t.Errorf("%s %q: HTTP %d: %s", path, tc.body, w.Code, w.Body)
+			}
+		}
+	}
+}

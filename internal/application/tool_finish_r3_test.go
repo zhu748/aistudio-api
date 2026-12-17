@@ -40,7 +40,7 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 				wantSequence = "<END>"
 			}
 
-			chat := asMap(pickList(OpenAIResponse(v, "fixture", "<END>"), "choices")[0])
+			chat := asMap(pickList(OpenAIResponseWithContext(t.Context(), v, "fixture", "<END>"), "choices")[0])
 			message := pickMap(chat, "message")
 			if chat["finish_reason"] != tc.chat || message["content"] != "visible " ||
 				(len(pickList(message, "tool_calls")) > 0) != tc.hasTool {
@@ -48,7 +48,7 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 			}
 			var chatText, chatFinish string
 			var chatTool bool
-			for ev := range OpenAIStream(newStream(), "fixture", false, "<END>") {
+			for ev := range OpenAIStreamWithContext(t.Context(), newStream(), "fixture", false, "<END>") {
 				choice := asMap(pickList(ev.Data, "choices")[0])
 				delta := pickMap(choice, "delta")
 				chatText += pickString(delta, "content")
@@ -61,7 +61,7 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 				t.Errorf("streamed Chat text=%q tool=%t finish=%q", chatText, chatTool, chatFinish)
 			}
 
-			claude := ClaudeResponse(v, "fixture", "<END>")
+			claude := ClaudeResponseWithContext(t.Context(), v, "fixture", "<END>")
 			var claudeText string
 			var claudeTool bool
 			for _, x := range pickList(claude, "content") {
@@ -75,7 +75,7 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 			}
 			claudeText, claudeTool = "", false
 			var claudeFinish, claudeSequence any
-			for ev := range ClaudeStream(newStream(), "fixture", "<END>") {
+			for ev := range ClaudeStreamWithContext(t.Context(), newStream(), "fixture", "<END>") {
 				switch ev.Event {
 				case "content_block_start":
 					claudeTool = claudeTool || pickMap(ev.Data, "content_block")["type"] == "tool_use"

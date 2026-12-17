@@ -8,7 +8,7 @@ import (
 )
 
 func TestChatToolResultTurnBoundaries(t *testing.T) {
-	req, _, err := (&Service{}).OpenAIGeminiRequest(t.Context(), []byte(`{"model":"fixture","messages":[
+	req, _, err := (&Service{}).OpenAIRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[
 		{"role":"assistant","function_call":{"name":"old","arguments":"{}"},"tool_calls":[
 			{"id":"a","function":{"name":"first","arguments":"{}"}},
 			{"id":"b","function":{"name":"second","arguments":"{}"}},
@@ -22,7 +22,7 @@ func TestChatToolResultTurnBoundaries(t *testing.T) {
 		{"role":"tool","tool_call_id":"c","content":"third result"},
 		{"role":"user","content":""},
 		{"role":"tool","tool_call_id":"missing","content":"last"}
-	]}`))
+	]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestChatToolResultTurnBoundaries(t *testing.T) {
 }
 
 func TestResponsesToolTranscriptClosesTurnAfterAttachments(t *testing.T) {
-	req, _, err := (&Service{}).ResponsesGeminiRequest(t.Context(), []byte(`{"model":"fixture","input":[
+	req, _, err := (&Service{}).ResponsesRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","input":[
 		{"type":"function_call","call_id":"a","name":"first"},
 		{"type":"function_call","call_id":"dup","name":"left"},
 		{"type":"function_call","call_id":"dup","name":"right"},
@@ -55,7 +55,7 @@ func TestResponsesToolTranscriptClosesTurnAfterAttachments(t *testing.T) {
 			{"type":"input_image","image_url":"data:image/png;base64,QUJD"}
 		]},
 		{"type":"function_call_output","call_id":"b","output":"two"}
-	]}`))
+	]}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,9 +137,9 @@ func TestOpenAIHistoryArguments(t *testing.T) {
 				t.Fatalf("arguments %s: want %#v, got %#v", tc.input, want, part)
 			}
 		}
-		chat, _, err := s.OpenAIGeminiRequest(t.Context(), []byte(`{"model":"fixture","messages":[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":`+tc.input+`}}]}]}`))
+		chat, _, err := s.OpenAIRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":`+tc.input+`}}]}]}`)))
 		check(tc.chat, chat, err)
-		resp, _, err := s.ResponsesGeminiRequest(t.Context(), []byte(`{"model":"fixture","input":[{"type":"function_call","name":"f","call_id":"c","id":"ignored","arguments":`+tc.input+`}]}`))
+		resp, _, err := s.ResponsesRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","input":[{"type":"function_call","name":"f","call_id":"c","id":"ignored","arguments":`+tc.input+`}]}`)))
 		check(tc.responses, resp, err)
 	}
 }

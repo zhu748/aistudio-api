@@ -481,16 +481,16 @@ func TestWave3CCluster2ContinuationCodeTextOpenAIClaudeResponses(t *testing.T) {
 			},
 		}},
 	}
-	oaiCode := OpenAIResponse(codeGemini, "gpt-5")
+	oaiCode := OpenAIResponseWithContext(t.Context(), codeGemini, "gpt-5")
 	oaiMsg := asMap(pickList(oaiCode, "choices")[0])["message"].(map[string]any)
 	if c, _ := oaiMsg["content"].(string); !strings.Contains(c, "print(2+2)") || !strings.Contains(c, "4") {
-		t.Fatalf("OpenAIResponse dropped code execution output: %q", c)
+		t.Fatalf("OpenAIResponseWithContext dropped code execution output: %q", c)
 	}
 	if calls := pickList(oaiMsg, "tool_calls"); len(calls) != 1 {
 		t.Fatalf("expected co-located tool_call after presentation, got %#v", oaiMsg)
 	}
 
-	clCode := ClaudeResponse(codeGemini, "claude-sonnet-4")
+	clCode := ClaudeResponseWithContext(t.Context(), codeGemini, "claude-sonnet-4")
 	clBlocks := toMapSlice(t, clCode["content"])
 	if len(clBlocks) != 2 || !strings.Contains(pickString(clBlocks[0], "text"), "print(2+2)") || clBlocks[1]["type"] != "tool_use" {
 		t.Fatalf("unexpected Claude code+call blocks: %#v", clBlocks)

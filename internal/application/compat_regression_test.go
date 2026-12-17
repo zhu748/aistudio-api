@@ -18,6 +18,15 @@ import (
 	"aistudioapi/internal/requestmemory"
 )
 
+func mustCompatObject(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	raw, err := ParseRawMap(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestBufferedOutputChecksOnlyEmittedParts(t *testing.T) {
 	for _, out := range []*domain.ModelOutput{nil, {}} {
 		if got := BuildGeminiResponse(out, ""); !reflect.DeepEqual(got, map[string]any{"candidates": []any{}}) {
@@ -95,7 +104,7 @@ func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) 
 
 	var created, failed map[string]any
 	var done []map[string]any
-	for event := range ResponsesStream(frames, "fixture-model") {
+	for event := range ResponsesStreamWithContext(t.Context(), frames, "fixture-model") {
 		switch event.Event {
 		case "response.created":
 			created = pickMap(event.Data, "response")
@@ -187,15 +196,15 @@ func TestReasoningEffortProtocolPrecedence(t *testing.T) {
 		{ClaudeMessageShape, `"thinking":{"type":"enabled","effort":"high"},"output_config":{"effort":"off"}`, "none", []any{0}},
 		{ClaudeMessageShape, `"thinking":{"type":"disabled","effort":"max"},"output_config":{"effort":"9"}`, "xhigh", []any{0}},
 	} {
-		convert := svc.OpenAIGeminiRequest
+		convert := svc.OpenAIRequestFromObject
 		body := `{"model":"gemini-3.7-flash","messages":[{"role":"user","content":"hi"}],`
 		switch tc.shape {
 		case ResponseShape:
-			convert, body = svc.ResponsesGeminiRequest, `{"model":"gemini-3.7-flash","input":"hi",`
+			convert, body = svc.ResponsesRequestFromObject, `{"model":"gemini-3.7-flash","input":"hi",`
 		case ClaudeMessageShape:
-			convert = svc.ClaudeGeminiRequest
+			convert = svc.ClaudeRequestFromObject
 		}
-		req, _, err := convert(t.Context(), []byte(body+tc.options+"}"))
+		req, _, err := convert(t.Context(), mustCompatObject(t, []byte(body+tc.options+"}")))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,9 +237,9 @@ func TestOpenAICompatRegressions(t *testing.T) {
 			{"role": "tool", "tool_call_id": "c2", "content": "ok"}
 		]
 	}`)
-	req, requestedModel, err := svc.OpenAIGeminiRequest(context.Background(), body)
+	req, requestedModel, err := svc.OpenAIRequestFromObject(context.Background(), mustCompatObject(t, body))
 	if err != nil {
-		t.Fatalf("OpenAIGeminiRequest: %v", err)
+		t.Fatalf("OpenAIRequestFromObject: %v", err)
 	}
 	if requestedModel != "gpt-4o" {
 		t.Fatalf("requestedModel = %q, want gpt-4o", requestedModel)
@@ -286,17 +295,17 @@ func TestOpenAICompatRegressions(t *testing.T) {
 		}},
 		"usageMetadata": encodedUsage,
 	}
-	resp := OpenAIResponse(gemini, "gpt-4o")
+	resp := OpenAIResponseWithContext(t.Context(), gemini, "gpt-4o")
 	usage := resp["usage"].(map[string]any)
 	if usage["completion_tokens"] != 50 {
 		t.Fatalf("expected completion_tokens=50 (visible 30 + thoughts 20, no double-count), got %v", usage["completion_tokens"])
 	}
-	// OpenAIStream must set finish_reason="tool_calls" when tools were streamed.
+	// OpenAIStreamWithContext must set finish_reason="tool_calls" when tools were streamed.
 	frames := make(chan map[string]any, 2)
 	frames <- gemini
 	close(frames)
 	var lastFinish any
-	for ev := range OpenAIStream(frames, "gpt-4o", false) {
+	for ev := range OpenAIStreamWithContext(t.Context(), frames, "gpt-4o", false) {
 		if choices, ok := ev.Data["choices"].([]any); ok && len(choices) > 0 {
 			if fr := choices[0].(map[string]any)["finish_reason"]; fr != nil {
 				lastFinish = fr
@@ -304,7 +313,7 @@ func TestOpenAICompatRegressions(t *testing.T) {
 		}
 	}
 	if lastFinish != "tool_calls" {
-		t.Fatalf("OpenAIStream finish_reason = %v, want tool_calls", lastFinish)
+		t.Fatalf("OpenAIStreamWithContext finish_reason = %v, want tool_calls", lastFinish)
 	}
 }
 
@@ -321,9 +330,9 @@ func TestClaudeCompatRegressions(t *testing.T) {
 			{"role": "user", "content": "hi"}
 		]
 	}`)
-	req, _, err := svc.ClaudeGeminiRequest(context.Background(), body)
+	req, _, err := svc.ClaudeRequestFromObject(context.Background(), mustCompatObject(t, body))
 	if err != nil {
-		t.Fatalf("ClaudeGeminiRequest: %v", err)
+		t.Fatalf("ClaudeRequestFromObject: %v", err)
 	}
 	if req.SystemInstruction == nil || len(req.SystemInstruction.Parts) != 1 || req.SystemInstruction.Parts[0]["text"] != "Sys A" {
 		t.Fatalf("claudeTexts system block lost: %+v", req.SystemInstruction)
@@ -340,7 +349,7 @@ func TestClaudeCompatRegressions(t *testing.T) {
 		t.Fatalf("adaptive thinking expected level 3, got %#v", req.GenerationConfig["thinkingConfig"])
 	}
 
-	// ClaudeResponse clamps negative input_tokens and ClaudeStream returns tool_use stop_reason.
+	// ClaudeResponseWithContext clamps negative input_tokens and ClaudeStreamWithContext returns tool_use stop_reason.
 	gemini := map[string]any{
 		"candidates": []any{map[string]any{
 			"finishReason": "STOP",
@@ -355,7 +364,7 @@ func TestClaudeCompatRegressions(t *testing.T) {
 			"candidatesTokenCount":    5,
 		},
 	}
-	cresp := ClaudeResponse(gemini, "claude-test")
+	cresp := ClaudeResponseWithContext(t.Context(), gemini, "claude-test")
 	if cresp["usage"].(map[string]any)["input_tokens"] != 0 {
 		t.Fatalf("expected input_tokens clamped to 0, got %v", cresp["usage"])
 	}
@@ -363,13 +372,13 @@ func TestClaudeCompatRegressions(t *testing.T) {
 	frames <- gemini
 	close(frames)
 	stopReason := ""
-	for ev := range ClaudeStream(frames, "claude-test") {
+	for ev := range ClaudeStreamWithContext(t.Context(), frames, "claude-test") {
 		if ev.Event == "message_delta" {
 			stopReason, _ = ev.Data["delta"].(map[string]any)["stop_reason"].(string)
 		}
 	}
 	if stopReason != "tool_use" {
-		t.Fatalf("ClaudeStream stop_reason = %q, want tool_use", stopReason)
+		t.Fatalf("ClaudeStreamWithContext stop_reason = %q, want tool_use", stopReason)
 	}
 }
 
@@ -384,9 +393,9 @@ func TestResponsesCompatRegressions(t *testing.T) {
 			{"type": "function_call_output", "call_id": "call_9", "output": "{\"ok\":true}"}
 		]
 	}`)
-	req, _, err := svc.ResponsesGeminiRequest(context.Background(), body)
+	req, _, err := svc.ResponsesRequestFromObject(context.Background(), mustCompatObject(t, body))
 	if err != nil {
-		t.Fatalf("ResponsesGeminiRequest: %v", err)
+		t.Fatalf("ResponsesRequestFromObject: %v", err)
 	}
 	if req.SystemInstruction == nil || req.SystemInstruction.Parts[0]["text"] != "Dev rules" {
 		t.Fatalf("developer message not added to SystemInstruction: %+v", req.SystemInstruction)
@@ -399,7 +408,7 @@ func TestResponsesCompatRegressions(t *testing.T) {
 		t.Fatalf("function_call_output failed to resolve call name from call_id: %+v", fr)
 	}
 
-	// ResponsesStream: stable msgID, incrementing output_index, and done events.
+	// ResponsesStreamWithContext: stable msgID, incrementing output_index, and done events.
 	frames := make(chan map[string]any, 2)
 	frames <- map[string]any{
 		"candidates": []any{map[string]any{
@@ -422,7 +431,7 @@ func TestResponsesCompatRegressions(t *testing.T) {
 	sawPartDone := false
 	sawMsgItemDone := false
 	fcOutputIdx := -1
-	for ev := range ResponsesStream(frames, "gpt-5") {
+	for ev := range ResponsesStreamWithContext(t.Context(), frames, "gpt-5") {
 		switch ev.Event {
 		case "response.output_item.added":
 			item := ev.Data["item"].(map[string]any)

@@ -30,7 +30,7 @@ func TestClaudeStopMatchingRespectsContentBlockBoundaries(t *testing.T) {
 			frames <- map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}}
 			close(frames)
 			var kinds, texts []string
-			for event := range ClaudeStream(frames, "fixture", "STOP") {
+			for event := range ClaudeStreamWithContext(t.Context(), frames, "fixture", "STOP") {
 				switch event.Event {
 				case "content_block_start":
 					kinds = append(kinds, pickString(pickMap(event.Data, "content_block"), "type"))
@@ -68,7 +68,7 @@ func TestChatStopDoesNotPublishLaterParts(t *testing.T) {
 	unary := makeFrame("MAX_TOKENS", map[string]any{"text": "public <END>private"},
 		map[string]any{"text": "private thought", "thought": true},
 		map[string]any{"functionCall": map[string]any{"name": "unreachable"}})
-	response := OpenAIResponse(unary, "fixture", "<END>")
+	response := OpenAIResponseWithContext(t.Context(), unary, "fixture", "<END>")
 	choice := asMap(pickList(response, "choices")[0])
 	if got := pickMap(choice, "message"); got["content"] != "public " || got["reasoning_content"] != nil || got["tool_calls"] != nil || choice["finish_reason"] != "length" {
 		t.Fatalf("unary response leaked stop suffix or changed upstream status: %#v", choice)
@@ -78,7 +78,7 @@ func TestChatStopDoesNotPublishLaterParts(t *testing.T) {
 	frames <- last
 	close(frames)
 	var text, finish string
-	for event := range OpenAIStream(frames, "fixture", false, "<END>") {
+	for event := range OpenAIStreamWithContext(t.Context(), frames, "fixture", false, "<END>") {
 		choice := asMap(pickList(event.Data, "choices")[0])
 		delta := pickMap(choice, "delta")
 		if delta["reasoning_content"] != nil || delta["tool_calls"] != nil {
@@ -107,7 +107,7 @@ func TestChatStopPrefixIsFlushedBeforeATool(t *testing.T) {
 	frames <- frame
 	close(frames)
 	var sequence []string
-	for event := range OpenAIStream(frames, "fixture", false, "<END>") {
+	for event := range OpenAIStreamWithContext(t.Context(), frames, "fixture", false, "<END>") {
 		delta := pickMap(asMap(pickList(event.Data, "choices")[0]), "delta")
 		if text := pickString(delta, "content"); text != "" {
 			sequence = append(sequence, text)
@@ -119,7 +119,7 @@ func TestChatStopPrefixIsFlushedBeforeATool(t *testing.T) {
 	if !reflect.DeepEqual(sequence, []string{"first ", "<EN", "tool", "D> last"}) {
 		t.Fatalf("stop prefix crossed the tool boundary: %q", sequence)
 	}
-	response := OpenAIResponse(frame, "fixture", "<END>")
+	response := OpenAIResponseWithContext(t.Context(), frame, "fixture", "<END>")
 	choice := asMap(pickList(response, "choices")[0])
 	if msg := pickMap(choice, "message"); msg["content"] != "first <END> last" || msg["tool_calls"] == nil || choice["finish_reason"] != "tool_calls" {
 		t.Fatalf("unary stop crossed the tool boundary: %#v", choice)
@@ -147,7 +147,7 @@ func TestCompatibilityAdaptersHandleHeldStopPrefixOnStreamFailure(t *testing.T) 
 		}
 		var text string
 		var chatError bool
-		for event := range OpenAIStream(newFrames(), "fixture", false, "<END>") {
+		for event := range OpenAIStreamWithContext(t.Context(), newFrames(), "fixture", false, "<END>") {
 			if event.Data["error"] != nil {
 				chatError = true
 				continue
@@ -163,7 +163,7 @@ func TestCompatibilityAdaptersHandleHeldStopPrefixOnStreamFailure(t *testing.T) 
 		}
 		text = ""
 		var kinds []string
-		for event := range ClaudeStream(newFrames(), "fixture", "<END>") {
+		for event := range ClaudeStreamWithContext(t.Context(), newFrames(), "fixture", "<END>") {
 			kinds = append(kinds, event.Event)
 			if event.Event == "content_block_delta" {
 				text += pickString(pickMap(event.Data, "delta"), "text")
@@ -200,9 +200,9 @@ func TestCompatibilityToolCallsRequireConfirmedFinish(t *testing.T) {
 				}
 			}
 			unary := frame(finish, tool, text)
-			check("chat unary", OpenAIResponse(unary, "fixture"))
-			check("Claude unary", ClaudeResponse(unary, "fixture"))
-			check("Responses unary", ResponsesResponse(unary, "fixture"))
+			check("chat unary", OpenAIResponseWithContext(t.Context(), unary, "fixture"))
+			check("Claude unary", ClaudeResponseWithContext(t.Context(), unary, "fixture"))
+			check("Responses unary", ResponsesResponseWithContext(t.Context(), unary, "fixture"))
 			for name, adapter := range map[string]func(context.Context, <-chan map[string]any) <-chan StreamEvent{
 				"openai": func(ctx context.Context, in <-chan map[string]any) <-chan StreamEvent {
 					return OpenAIStreamWithContext(ctx, in, "fixture", false)
@@ -245,7 +245,7 @@ func TestChatPreservesOrderOfMultimodalContent(t *testing.T) {
 		{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},
 		{"type":"text","text":"after"}]}
 	]}`)
-	request, _, err := (&Service{}).OpenAIGeminiRequest(context.Background(), body)
+	request, _, err := (&Service{}).OpenAIRequestFromObject(context.Background(), mustCompatObject(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +329,7 @@ func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
 			ctx := requestctx.WithTracker(t.Context(), tracker)
 			result := frame("STOP", parts...)
 			err := ValidateSingleChatToolCall(ctx, result, stops)
-			response := OpenAIResponse(result, "fixture", stops...)
+			response := OpenAIResponseWithContext(t.Context(), result, "fixture", stops...)
 			message := pickMap(asMap(pickList(response, "choices")[0]), "message")
 			if tc.unaryBoundary {
 				if err == nil || tracker.Outcome().ErrorCode != 502 || message["content"] != visible+"<END> after thought" || len(pickList(message, "tool_calls")) != 2 {

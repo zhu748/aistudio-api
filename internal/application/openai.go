@@ -224,15 +224,7 @@ func reasoningTextMatches(details []map[string]any, remaining string) bool {
 	return remaining == ""
 }
 
-// OpenAIGeminiRequest converts an OpenAI chat request to Gemini.
-func (s *Service) OpenAIGeminiRequest(ctx context.Context, body []byte) (*GeminiRequest, string, error) {
-	raw, err := decodeObject(body)
-	if err != nil {
-		return nil, "", err
-	}
-	return s.OpenAIRequestFromObject(ctx, raw)
-}
-
+// OpenAIRequestFromObject converts an OpenAI chat request to Gemini.
 func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]any) (*GeminiRequest, string, error) {
 	requestedModel := pickString(raw, "model")
 	if requestedModel == "" {
@@ -863,7 +855,6 @@ func openAIReasoningEffort(raw map[string]any) string {
 	return ""
 }
 
-// OpenAIResponse builds a chat.completion response.
 type chatReasoning struct {
 	trace      *signatures.Trace
 	count      int
@@ -967,10 +958,7 @@ func chatSignatureExtra(signature string) map[string]any {
 	return map[string]any{"google": map[string]any{"thought_signature": signature}}
 }
 
-func OpenAIResponse(gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
-	return OpenAIResponseWithContext(context.Background(), gemini, requestedModel, stopSequences...)
-}
-
+// OpenAIResponseWithContext builds a chat.completion response.
 func OpenAIResponseWithContext(ctx context.Context, gemini map[string]any, requestedModel string, stopSequences ...string) map[string]any {
 	trace := traceFromContext(ctx)
 	if trace != nil {
@@ -1238,11 +1226,6 @@ func emitStreamEvent(ctx context.Context, out chan<- StreamEvent, ev StreamEvent
 	case <-ctx.Done():
 		return false
 	}
-}
-
-// OpenAIStream converts Gemini stream frames to chat.completion.chunk events.
-func OpenAIStream(frames <-chan map[string]any, requestedModel string, includeUsage bool, stopSequences ...string) <-chan StreamEvent {
-	return OpenAIStreamWithContext(context.Background(), frames, requestedModel, includeUsage, stopSequences...)
 }
 
 // OpenAIStreamWithContext converts Gemini stream frames to chat.completion.chunk

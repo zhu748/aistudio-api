@@ -108,7 +108,7 @@ func TestCompatProtocolsRound2Regressions(t *testing.T) {
 		`{"model":"gpt-4o","input":"hi","conversation":"conv_123"}`,
 		`{"model":"gpt-4o","input":"hi","background":true}`,
 	} {
-		if _, _, err := svc.ResponsesGeminiRequest(context.Background(), []byte(payload)); err == nil {
+		if _, _, err := svc.ResponsesRequestFromObject(context.Background(), mustCompatObject(t, []byte(payload))); err == nil {
 			t.Fatalf("expected error for unsupported stateful payload: %s", payload)
 		}
 	}
@@ -122,9 +122,9 @@ func TestCompatProtocolsRound2Regressions(t *testing.T) {
 		},
 		"messages": [{"role": "user", "content": "hi"}]
 	}`)
-	creq, _, err := svc.ClaudeGeminiRequest(context.Background(), claudeBody)
+	creq, _, err := svc.ClaudeRequestFromObject(context.Background(), mustCompatObject(t, claudeBody))
 	if err != nil {
-		t.Fatalf("ClaudeGeminiRequest: %v", err)
+		t.Fatalf("ClaudeRequestFromObject: %v", err)
 	}
 	if creq.GenerationConfig["responseMimeType"] != "application/json" {
 		t.Fatalf("expected output_config.format -> responseMimeType=application/json, got %#v", creq.GenerationConfig)
@@ -154,28 +154,28 @@ func TestCompatProtocolsRound2Regressions(t *testing.T) {
 	}
 
 	// OpenAI renders inlineData as markdown and sums candidates+thoughts into completion_tokens.
-	oa := OpenAIResponse(geminiWithImageAndUsage, "gpt-4o")
+	oa := OpenAIResponseWithContext(t.Context(), geminiWithImageAndUsage, "gpt-4o")
 	oaMsg := oa["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
 	if !strings.Contains(oaMsg["content"].(string), "data:image/png;base64,QUJD") {
-		t.Fatalf("OpenAIResponse missing inlineData markdown: %v", oaMsg["content"])
+		t.Fatalf("OpenAIResponseWithContext missing inlineData markdown: %v", oaMsg["content"])
 	}
 	if oa["usage"].(map[string]any)["completion_tokens"] != 20 {
-		t.Fatalf("OpenAIResponse completion_tokens = %v, want 20", oa["usage"])
+		t.Fatalf("OpenAIResponseWithContext completion_tokens = %v, want 20", oa["usage"])
 	}
 
 	// An absent finish is incomplete; inlineData and usage are still delivered.
-	cl := ClaudeResponse(geminiWithImageAndUsage, "claude-3-7-sonnet")
+	cl := ClaudeResponseWithContext(t.Context(), geminiWithImageAndUsage, "claude-3-7-sonnet")
 	if cl["stop_reason"] != "max_tokens" {
-		t.Fatalf("ClaudeResponse stop_reason = %v, want max_tokens", cl["stop_reason"])
+		t.Fatalf("ClaudeResponseWithContext stop_reason = %v, want max_tokens", cl["stop_reason"])
 	}
 	if cl["usage"].(map[string]any)["output_tokens"] != 20 {
-		t.Fatalf("ClaudeResponse output_tokens = %v, want 20", cl["usage"])
+		t.Fatalf("ClaudeResponseWithContext output_tokens = %v, want 20", cl["usage"])
 	}
 
 	// Responses unary & stream: output_tokens sums candidates+thoughts, stream emits consistent item IDs and reasoning summary.
-	rr := ResponsesResponse(geminiWithImageAndUsage, "gpt-4o")
+	rr := ResponsesResponseWithContext(t.Context(), geminiWithImageAndUsage, "gpt-4o")
 	if rr["usage"].(map[string]any)["output_tokens"] != 20 {
-		t.Fatalf("ResponsesResponse output_tokens = %v, want 20", rr["usage"])
+		t.Fatalf("ResponsesResponseWithContext output_tokens = %v, want 20", rr["usage"])
 	}
 	frames := make(chan map[string]any, 1)
 	frames <- geminiWithImageAndUsage

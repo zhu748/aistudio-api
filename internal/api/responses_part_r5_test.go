@@ -38,7 +38,7 @@ func TestResponsesOutputTextPartWireShape(t *testing.T) {
 	// synthetic frames instead of connecting to the provider.
 	s, _ := newTestServer(t, "admin-fixture")
 	unary := httptest.NewRecorder()
-	s.writeJSON(unary, 200, application.ResponsesResponse(frame, "fixture"))
+	s.writeJSON(unary, 200, application.ResponsesResponseWithContext(t.Context(), frame, "fixture"))
 	var decoded response
 	if err := json.Unmarshal(unary.Body.Bytes(), &decoded); err != nil {
 		t.Fatal(err)

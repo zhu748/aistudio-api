@@ -139,12 +139,12 @@ func TestResponsesKeepsSignaturesOnTheirOwnReasoningItems(t *testing.T) {
 			}
 		}
 	}
-	check(toMapSlice(t, ResponsesResponse(frame, "fixture")["output"]))
+	check(toMapSlice(t, ResponsesResponseWithContext(t.Context(), frame, "fixture")["output"]))
 	frames := make(chan map[string]any, 1)
 	frames <- frame
 	close(frames)
 	var streamed []map[string]any
-	for event := range ResponsesStream(frames, "fixture") {
+	for event := range ResponsesStreamWithContext(t.Context(), frames, "fixture") {
 		if event.Event == "response.output_item.done" {
 			streamed = append(streamed, pickMap(event.Data, "item"))
 		}

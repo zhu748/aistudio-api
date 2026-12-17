@@ -47,7 +47,7 @@ func TestResponsesImageBoundaries(t *testing.T) {
 					t.Errorf("got %s %q, want completed %q", resp["status"], messages, tc.want)
 				}
 			}
-			check(ResponsesResponse(frame("STOP", tc.parts...), "fixture"))
+			check(ResponsesResponseWithContext(t.Context(), frame("STOP", tc.parts...), "fixture"))
 			frames := make(chan map[string]any, len(tc.parts)+1)
 			for _, p := range tc.parts {
 				frames <- frame("", p)

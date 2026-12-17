@@ -45,7 +45,7 @@ func TestChatSSEKeepsUnaryInlineImageLineBoundary(t *testing.T) {
 					return
 				}
 				if !streamRequested(raw) {
-					s.writeJSON(w, http.StatusOK, application.OpenAIResponse(
+					s.writeJSON(w, http.StatusOK, application.OpenAIResponseWithContext(r.Context(),
 						frame("STOP", tc.parts...), "fixture", "<END>"))
 					return
 				}

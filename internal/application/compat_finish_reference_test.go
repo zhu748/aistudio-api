@@ -46,16 +46,16 @@ func TestPythonCompatFinishMatrix(t *testing.T) {
 			var chatCalls, claudeCalls int
 			var resp map[string]any
 			if row[2] == "unary" {
-				choice := asMap(pickList(OpenAIResponse(frame, "fixture"), "choices")[0])
+				choice := asMap(pickList(OpenAIResponseWithContext(t.Context(), frame, "fixture"), "choices")[0])
 				chatFinish = pickString(choice, "finish_reason")
 				chatCalls = len(pickList(pickMap(choice, "message"), "tool_calls"))
-				claude := ClaudeResponse(frame, "fixture")
+				claude := ClaudeResponseWithContext(t.Context(), frame, "fixture")
 				claudeStop = pickString(claude, "stop_reason")
 				claudeCalls = countCompatItems(pickList(claude, "content"), "tool_use")
-				resp = ResponsesResponse(frame, "fixture")
+				resp = ResponsesResponseWithContext(t.Context(), frame, "fixture")
 			} else {
 				src := func() chan map[string]any { ch := make(chan map[string]any, 1); ch <- frame; close(ch); return ch }
-				for e := range OpenAIStream(src(), "fixture", false) {
+				for e := range OpenAIStreamWithContext(t.Context(), src(), "fixture", false) {
 					if e.Data["error"] != nil {
 						chatFinish = "error"
 					}
@@ -67,7 +67,7 @@ func TestPythonCompatFinishMatrix(t *testing.T) {
 						chatCalls += len(pickList(pickMap(choice, "delta"), "tool_calls"))
 					}
 				}
-				for e := range ClaudeStream(src(), "fixture") {
+				for e := range ClaudeStreamWithContext(t.Context(), src(), "fixture") {
 					switch e.Event {
 					case "error":
 						claudeStop = "error"
@@ -79,7 +79,7 @@ func TestPythonCompatFinishMatrix(t *testing.T) {
 						}
 					}
 				}
-				for e := range ResponsesStream(src(), "fixture") {
+				for e := range ResponsesStreamWithContext(t.Context(), src(), "fixture") {
 					switch e.Event {
 					case "response.completed", "response.incomplete", "response.failed":
 						resp = pickMap(e.Data, "response")

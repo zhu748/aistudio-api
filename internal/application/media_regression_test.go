@@ -13,32 +13,32 @@ func TestMalformedInlineMediaFailsBeforeUpstream(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
 		name string
-		run  func() error
+		run  func(*testing.T) error
 	}{
-		{"Gemini inline data", func() error {
+		{"Gemini inline data", func(t *testing.T) error {
 			_, err := ParseGeminiRequest("gemini-fixture", []byte(`{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"not!base64"}}]}]}`))
 			return err
 		}},
-		{"Gemini inline data type", func() error {
+		{"Gemini inline data type", func(t *testing.T) error {
 			_, err := ParseGeminiRequest("gemini-fixture", []byte(`{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":1234}}]}]}`))
 			return err
 		}},
-		{"OpenAI image data URL", func() error {
-			_, _, err := svc.OpenAIGeminiRequest(ctx, []byte(`{"model":"gemini-fixture","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,not!base64"}}]}]}`))
+		{"OpenAI image data URL", func(t *testing.T) error {
+			_, _, err := svc.OpenAIRequestFromObject(ctx, mustCompatObject(t, []byte(`{"model":"gemini-fixture","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,not!base64"}}]}]}`)))
 			return err
 		}},
-		{"Claude image without data", func() error {
-			_, _, err := svc.ClaudeGeminiRequest(ctx, []byte(`{"model":"gemini-fixture","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}]}`))
+		{"Claude image without data", func(t *testing.T) error {
+			_, _, err := svc.ClaudeRequestFromObject(ctx, mustCompatObject(t, []byte(`{"model":"gemini-fixture","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}]}`)))
 			return err
 		}},
-		{"Responses file without data", func() error {
-			_, _, err := svc.ResponsesGeminiRequest(ctx, []byte(`{"model":"gemini-fixture","input":[{"role":"user","content":[{"type":"input_file","filename":"fixture.pdf"}]}]}`))
+		{"Responses file without data", func(t *testing.T) error {
+			_, _, err := svc.ResponsesRequestFromObject(ctx, mustCompatObject(t, []byte(`{"model":"gemini-fixture","input":[{"role":"user","content":[{"type":"input_file","filename":"fixture.pdf"}]}]}`)))
 			return err
 		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.run()
+			err := tt.run(t)
 			var typed *domain.Error
 			if !errors.As(err, &typed) || typed.Status != 400 {
 				t.Fatalf("expected a client request error, got %v", err)
@@ -76,7 +76,7 @@ func TestResponsesReplaysCompletedToolsAndTheirInlineAttachments(t *testing.T) {
 		]},
 		{"type":"function_call_output","call_id":"second","output":"also found"}
 	]}`)
-	req, _, err := (&Service{}).ResponsesGeminiRequest(context.Background(), body)
+	req, _, err := (&Service{}).ResponsesRequestFromObject(context.Background(), mustCompatObject(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestClaudeToolResultImageFollowsItsResult(t *testing.T) {
 			{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}
 		]}]}
 	]}`)
-	request, _, err := (&Service{}).ClaudeGeminiRequest(ctx, body)
+	request, _, err := (&Service{}).ClaudeRequestFromObject(ctx, mustCompatObject(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestResponsesToolResultAcceptsInlineFileData(t *testing.T) {
 			{"type":"input_image","image_url":"https://fixture.invalid/remote.png"}
 		]}
 	]}`)
-	req, _, err := (&Service{}).ResponsesGeminiRequest(t.Context(), body)
+	req, _, err := (&Service{}).ResponsesRequestFromObject(t.Context(), mustCompatObject(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}

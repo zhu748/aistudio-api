@@ -14,15 +14,6 @@ import (
 	"aistudioapi/internal/requestmemory"
 )
 
-// ResponsesGeminiRequest converts an OpenAI Responses request to Gemini.
-func (s *Service) ResponsesGeminiRequest(ctx context.Context, body []byte) (*GeminiRequest, string, error) {
-	raw, err := decodeObject(body)
-	if err != nil {
-		return nil, "", err
-	}
-	return s.ResponsesRequestFromObject(ctx, raw)
-}
-
 func validateResponsesInput(input any) error {
 	switch data := input.(type) {
 	case string:
@@ -90,6 +81,7 @@ func validateResponsesInput(input any) error {
 	}
 }
 
+// ResponsesRequestFromObject converts an OpenAI Responses request to Gemini.
 func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string]any) (*GeminiRequest, string, error) {
 	if pickString(raw, "previous_response_id") != "" {
 		return nil, "", domain.RequestError(400, "previous_response_id is not supported: this stateless proxy cannot load prior response state; send conversation history inline in input")
@@ -623,11 +615,7 @@ func responsesTextPart(text string) map[string]any {
 	}
 }
 
-// ResponsesResponse builds an OpenAI Responses API object.
-func ResponsesResponse(gemini map[string]any, requestedModel string) map[string]any {
-	return ResponsesResponseWithContext(context.Background(), gemini, requestedModel)
-}
-
+// ResponsesResponseWithContext builds an OpenAI Responses API object.
 func ResponsesResponseWithContext(ctx context.Context, gemini map[string]any, requestedModel string) map[string]any {
 	trace := traceFromContext(ctx)
 	if trace != nil {
@@ -763,11 +751,6 @@ func responsesReasoningItem(text, sig string, includeEncrypted bool, status stri
 		}
 	}
 	return item
-}
-
-// ResponsesStream converts Gemini frames to Responses API events.
-func ResponsesStream(frames <-chan map[string]any, requestedModel string) <-chan StreamEvent {
-	return ResponsesStreamWithContext(context.Background(), frames, requestedModel)
 }
 
 // ResponsesStreamWithContext converts Gemini frames to Responses API events,

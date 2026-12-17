@@ -1,6 +1,7 @@
 package application
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -19,13 +20,13 @@ func BenchmarkUnaryCompatMultipart(b *testing.B) {
 	b.Run("openai", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			OpenAIResponse(response, "model")
+			OpenAIResponseWithContext(context.Background(), response, "model")
 		}
 	})
 	b.Run("claude", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			ClaudeResponse(response, "model")
+			ClaudeResponseWithContext(context.Background(), response, "model")
 		}
 	})
 }
@@ -48,13 +49,13 @@ func BenchmarkInlineImageOutput(b *testing.B) {
 		b.Run(tc.name+"/ResponsesJSON", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				ResponsesResponse(frame, "model")
+				ResponsesResponseWithContext(context.Background(), frame, "model")
 			}
 		})
 		b.Run(tc.name+"/ChatJSON", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				OpenAIResponse(frame, "model")
+				OpenAIResponseWithContext(context.Background(), frame, "model")
 			}
 		})
 		b.Run(tc.name+"/ResponsesSSE", func(b *testing.B) {
@@ -63,7 +64,7 @@ func BenchmarkInlineImageOutput(b *testing.B) {
 				frames := make(chan map[string]any, 1)
 				frames <- frame
 				close(frames)
-				for range ResponsesStream(frames, "model") {
+				for range ResponsesStreamWithContext(context.Background(), frames, "model") {
 				}
 			}
 		})
