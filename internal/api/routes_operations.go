@@ -390,9 +390,8 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
-		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-		if len(parts) >= 1 && len(parts) <= 2 && strings.HasPrefix(parts[0], "req_") {
-			id := parts[0]
+		id, action, hasAction := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+		if strings.HasPrefix(id, "req_") && !strings.Contains(action, "/") {
 			if !upstreamdump.IsValidRequestID(id) {
 				s.writeJSON(w, 400, map[string]any{"detail": "无效的请求 ID"})
 				return
@@ -406,62 +405,60 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 				s.writeJSON(w, 404, map[string]any{"detail": "请求记录不存在或已过保留期"})
 				return
 			}
-			if len(parts) >= 2 {
-				switch parts[1] {
-				case "payload":
-					s.handleRequestPayload(w, r, rec)
-				case "upstream":
-					query := parseOperationalQuery(r)
-					download := query.boolean("download")
-					if !s.validOperationalQuery(w, query) {
-						return
-					}
-					if download {
-						file, err := upstreamdump.OpenFile(id)
-						if err != nil {
-							s.writeJSON(w, 404, map[string]any{"detail": "此请求无上游交换快照"})
-							return
-						}
-						defer file.Close()
-						info, err := file.Stat()
-						if err != nil {
-							s.writeJSON(w, 500, map[string]any{"detail": "无法读取上游交换快照"})
-							return
-						}
-						w.Header().Set("Content-Type", "application/json")
-						w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(file.Name())+"\"")
-						w.Header().Set("Cache-Control", "no-store")
-						s.writeDownload(w, r, func(out http.ResponseWriter) {
-							http.ServeContent(out, r, file.Name(), info.ModTime(), file)
-						})
-						return
-					}
-					w.Header().Set("Cache-Control", "no-store")
-					snapshot, ok := upstreamdump.ReadPreview(id)
-					if !ok {
-						s.writeJSON(w, 200, map[string]any{
-							"available":       false,
-							"note":            "此请求无上游交换快照",
-							"sampled_running": rec.Result == "running",
-						})
-						return
-					}
-					// The parallel detail read may see a newer record. Only the
-					// history lookup, not the archive file, owns this marker.
-					snapshot["sampled_running"] = rec.Result == "running"
-					s.writeReportJSON(w, r, snapshot)
-				default:
-					s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
+			switch {
+			case !hasAction:
+				if rec.Result == "running" {
+					s.applyLiveProgress(&rec, time.Now().UnixMilli())
 				}
+				labels.prepareDetail(&rec)
+				w.Header().Set("Cache-Control", "no-store")
+				s.writeReportJSON(w, r, rec)
+				return
+			case action == "payload":
+				s.handleRequestPayload(w, r, rec)
+				return
+			case action == "upstream":
+				query := parseOperationalQuery(r)
+				download := query.boolean("download")
+				if !s.validOperationalQuery(w, query) {
+					return
+				}
+				if download {
+					file, err := upstreamdump.OpenFile(id)
+					if err != nil {
+						s.writeJSON(w, 404, map[string]any{"detail": "此请求无上游交换快照"})
+						return
+					}
+					defer file.Close()
+					info, err := file.Stat()
+					if err != nil {
+						s.writeJSON(w, 500, map[string]any{"detail": "无法读取上游交换快照"})
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(file.Name())+"\"")
+					w.Header().Set("Cache-Control", "no-store")
+					s.writeDownload(w, r, func(out http.ResponseWriter) {
+						http.ServeContent(out, r, file.Name(), info.ModTime(), file)
+					})
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				snapshot, ok := upstreamdump.ReadPreview(id)
+				if !ok {
+					s.writeJSON(w, 200, map[string]any{
+						"available":       false,
+						"note":            "此请求无上游交换快照",
+						"sampled_running": rec.Result == "running",
+					})
+					return
+				}
+				// The parallel detail read may see a newer record. Only the
+				// history lookup, not the archive file, owns this marker.
+				snapshot["sampled_running"] = rec.Result == "running"
+				s.writeReportJSON(w, r, snapshot)
 				return
 			}
-			if rec.Result == "running" {
-				s.applyLiveProgress(&rec, time.Now().UnixMilli())
-			}
-			labels.prepareDetail(&rec)
-			w.Header().Set("Cache-Control", "no-store")
-			s.writeReportJSON(w, r, rec)
-			return
 		}
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
 	}

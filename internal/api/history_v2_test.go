@@ -425,6 +425,37 @@ func TestDashboardExcludesPendingReceiptsWithoutHidingHistory(t *testing.T) {
 	}
 }
 
+func TestRequestDetailRouteSegments(t *testing.T) {
+	s, dir := newTestServer(t, "admin-fixture")
+	upstreamdump.SetDir(dir)
+	s.History.Finish(history.Record{RequestID: "req_one", Result: "success", StartedAt: float64(time.Now().Unix())})
+	h := s.Handler()
+	for _, tc := range []struct {
+		path     string
+		code     int
+		contains string
+	}{
+		{"req_one", 200, `"request_id":"req_one"`},
+		{"req_one/", 200, `"request_id":"req_one"`},
+		{"req_one/unknown", 404, "Not found"},
+		{"req_one%2Fpayload", 200, `"available":false`},
+		{"req_one/upstream", 200, `"sampled_running":false`},
+		{"req_one/payload%2Fextra", 404, "Not found"},
+		{"req_one/upstream/", 200, `"sampled_running":false`},
+		{"req_one%252Fpayload", 400, "无效的请求 ID"},
+		{"req_bad!/unknown", 400, "无效的请求 ID"},
+		{"req_bad!/unknown/extra", 404, "Not found"},
+		{"req_absent/unknown", 404, "请求记录不存在"},
+		{"req_absent/payload/extra", 404, "Not found"},
+		{"other/payload", 404, "Not found"},
+	} {
+		w := historyV2Request(h, "/api/requests/"+tc.path, "admin-fixture")
+		if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.contains) {
+			t.Errorf("%s: got %d %s, want %d containing %q", tc.path, w.Code, w.Body, tc.code, tc.contains)
+		}
+	}
+}
+
 func TestRequestPreviewRunningSampleIsNotAnArchiveField(t *testing.T) {
 	s, dir := newTestServer(t, "admin-fixture")
 	upstreamdump.SetDir(dir)
