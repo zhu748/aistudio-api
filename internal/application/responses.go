@@ -165,30 +165,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 			if unfinishedResponseToolItem(m) {
 				continue
 			}
-			args := map[string]any{}
-			argsRewritten := false
-			if rawArgs, ok := m["arguments"].(string); ok {
-				if strings.TrimSpace(rawArgs) != "" {
-					if parsed, err := decodeObject([]byte(rawArgs)); err == nil {
-						args = parsed
-					} else {
-						argsRewritten = true
-						args = map[string]any{"raw_arguments": rawArgs}
-					}
-				}
-			} else if pm, ok := m["arguments"].(map[string]any); ok {
-				args = pm
-			} else if m["arguments"] != nil {
-				argsRewritten = true
-			}
-			call := map[string]any{"name": pickString(m, "name"), "args": args}
-			if id := pickString(m, "call_id", "id"); id != "" {
-				call["id"] = id
-			}
-			part := map[string]any{"functionCall": call}
-			if argsRewritten {
-				part["_compat_args_rewritten"] = true
-			}
+			part := openAIHistoryCall(m, pickString(m, "call_id", "id"), true)
 			if sig := claudeBlockSignature(m); sig != "" {
 				part["thoughtSignature"] = sig
 				hasExplicitSig = true

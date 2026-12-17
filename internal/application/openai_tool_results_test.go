@@ -2,6 +2,7 @@ package application
 
 import (
 	"encoding/json"
+	"reflect"
 	"strconv"
 	"testing"
 )
@@ -106,5 +107,39 @@ func BenchmarkToolBatchConversion(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestOpenAIHistoryArguments(t *testing.T) {
+	s := &Service{}
+	empty := map[string]any{}
+	large := map[string]any{"n": json.Number("9007199254740993")}
+	for _, tc := range []struct {
+		input           string
+		chat, responses map[string]any
+		rewritten       bool
+	}{
+		{`null`, empty, empty, false},
+		{`"  "`, empty, empty, false},
+		{`{"n":9007199254740993}`, large, large, false},
+		{`"{\"n\":9007199254740993}"`, large, large, false},
+		{`[]`, empty, empty, true},
+		{`" {} {} "`, empty, map[string]any{"raw_arguments": " {} {} "}, true},
+	} {
+		check := func(want map[string]any, req *GeminiRequest, err error) {
+			t.Helper()
+			if err != nil || len(req.Contents) != 1 || len(req.Contents[0].Parts) != 1 {
+				t.Fatalf("arguments %s: %#v, %v", tc.input, req, err)
+			}
+			part := req.Contents[0].Parts[0]
+			call := pickMap(part, "functionCall")
+			if call["id"] != "c" || call["name"] != "f" || !reflect.DeepEqual(call["args"], want) || (part["_compat_args_rewritten"] == true) != tc.rewritten {
+				t.Fatalf("arguments %s: want %#v, got %#v", tc.input, want, part)
+			}
+		}
+		chat, _, err := s.OpenAIGeminiRequest(t.Context(), []byte(`{"model":"fixture","messages":[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":`+tc.input+`}}]}]}`))
+		check(tc.chat, chat, err)
+		resp, _, err := s.ResponsesGeminiRequest(t.Context(), []byte(`{"model":"fixture","input":[{"type":"function_call","name":"f","call_id":"c","id":"ignored","arguments":`+tc.input+`}]}`))
+		check(tc.responses, resp, err)
 	}
 }

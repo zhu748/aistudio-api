@@ -348,30 +348,8 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 				if fn == nil {
 					continue
 				}
-				args := map[string]any{}
-				argsRewritten := false
-				if rawArgs, ok := fn["arguments"].(string); ok {
-					if strings.TrimSpace(rawArgs) != "" {
-						if parsed, err := decodeObject([]byte(rawArgs)); err == nil {
-							args = parsed
-						} else {
-							argsRewritten = true
-						}
-					}
-				} else if m, ok := fn["arguments"].(map[string]any); ok {
-					args = m
-				} else if fn["arguments"] != nil {
-					argsRewritten = true
-				}
 				id := pickString(tcm, "id")
-				call := map[string]any{"name": pickString(fn, "name"), "args": args}
-				if id != "" {
-					call["id"] = id
-				}
-				part := map[string]any{"functionCall": call}
-				if argsRewritten {
-					part["_compat_args_rewritten"] = true
-				}
+				part := openAIHistoryCall(fn, id, false)
 				sig := claudeBlockSignature(tcm)
 				if sig == "" && id != "" {
 					sig = detailToolSigs[id]
@@ -421,6 +399,39 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 	req.GenerationConfig = openAIGenerationConfig(raw)
 	req.ReasoningEffort = openAIReasoningEffort(raw)
 	return req, requestedModel, nil
+}
+
+func openAIHistoryCall(fn map[string]any, id string, keepRaw bool) map[string]any {
+	args, rewritten := openAIHistoryArgs(fn["arguments"], keepRaw)
+	call := map[string]any{"name": pickString(fn, "name"), "args": args}
+	if id != "" {
+		call["id"] = id
+	}
+	part := map[string]any{"functionCall": call}
+	if rewritten {
+		part["_compat_args_rewritten"] = true
+	}
+	return part
+}
+
+// Only Responses preserves malformed argument text. Both protocols flag
+// replacements, but treat missing, null and blank arguments as an empty object.
+func openAIHistoryArgs(value any, keepRaw bool) (map[string]any, bool) {
+	switch v := value.(type) {
+	case map[string]any:
+		return v, false
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return map[string]any{}, false
+		}
+		if args, err := decodeObject([]byte(v)); err == nil {
+			return args, false
+		}
+		if keepRaw {
+			return map[string]any{"raw_arguments": v}, true
+		}
+	}
+	return map[string]any{}, value != nil
 }
 
 // Chat and Responses build append-only histories. Only appendTo can extend
