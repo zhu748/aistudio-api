@@ -121,6 +121,35 @@ func TestManagementRouteBoundaries(t *testing.T) {
 	}
 }
 
+func TestConsoleMethodErrors(t *testing.T) {
+	srv, _ := newTestServer(t, "local-fixture")
+	h := srv.Handler()
+	for _, path := range []string{
+		"/stats", "/memory", "/rotation", "/rotation/summary", "/rotation/accounts",
+		"/rotation/clear-cooldown", "/rotation/cleanup-ghosts", "/rotation/next",
+		"/api/requests", "/api/requests/active", "/api/requests/stats", "/api/requests/options",
+		"/api/requests/upstream-snapshots", "/api/requests/req_missing", "/api/requests/export",
+		"/api/logs", "/api/logs/history", "/api/logs/stream",
+		"/config/reconnect", "/config/keepalive", "/config/anti-truncation", "/config/thinking-levels",
+	} {
+		wrong := "POST"
+		switch path {
+		case "/rotation/clear-cooldown", "/rotation/cleanup-ghosts", "/rotation/next":
+			wrong = "GET"
+		}
+		for _, method := range []string{"HEAD", wrong} {
+			req := httptest.NewRequest(method, path+"?page=invalid", nil)
+			req.Header.Set("Authorization", "Bearer local-fixture")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Content-Type") != "application/json" ||
+				(method != "HEAD" && w.Body.String() != "{\"detail\":\"Method not allowed\"}\n") {
+				t.Errorf("%s %s = %d, %v, %q", method, path, w.Code, w.Header(), w.Body.String())
+			}
+		}
+	}
+}
+
 func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
 	srv, _ := newTestServer(t, "log-fixture")
 	h := srv.Handler()

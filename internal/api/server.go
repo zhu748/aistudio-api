@@ -189,6 +189,17 @@ func browserNavigation(r *http.Request) bool {
 	return r.Method == http.MethodGet && strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json")
 }
 
+// Unlike readOnly, these console routes match one method exactly and return JSON.
+func (s *Server) requireJSONMethod(w http.ResponseWriter, r *http.Request, want string) bool {
+	if r.Method == want {
+		return true
+	}
+	s.writeJSON(w, http.StatusMethodNotAllowed, struct {
+		Detail string `json:"detail"`
+	}{"Method not allowed"})
+	return false
+}
+
 func readOnly(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return true

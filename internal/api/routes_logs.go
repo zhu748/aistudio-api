@@ -37,8 +37,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 200, resp)
 			return
 		}
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -83,8 +82,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeJSON(w, 200, map[string]any{"ok": true, "ticket": s.newStreamTicket()})
 	case path == "/history":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -158,8 +156,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, resp)
 	case path == "/stream":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		s.handleLogStream(w, r)

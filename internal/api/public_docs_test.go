@@ -36,10 +36,15 @@ func TestPythonPublicDocsPaths(t *testing.T) {
 			} else if !strings.Contains(w.Body.String(), "/openapi.json") || !strings.Contains(w.Body.String(), "/v1/messages") {
 				t.Errorf("expected standalone API reference, not the dashboard")
 			}
+			head := httptest.NewRecorder()
+			h.ServeHTTP(head, httptest.NewRequest("HEAD", path, nil))
+			if head.Code != 200 || head.Body.Len() != 0 || head.Header().Get("Content-Type") != w.Header().Get("Content-Type") {
+				t.Errorf("HEAD %s = %d, %d bytes, %v", path, head.Code, head.Body.Len(), head.Header())
+			}
 			wr := httptest.NewRecorder()
 			h.ServeHTTP(wr, httptest.NewRequest("POST", path, nil))
-			if wr.Code != http.StatusMethodNotAllowed {
-				t.Errorf("POST %s = %d", path, wr.Code)
+			if wr.Code != http.StatusMethodNotAllowed || wr.Header().Get("Allow") != "GET, HEAD" || wr.Body.String() != "Method not allowed\n" {
+				t.Errorf("POST %s = %d, %v, %q", path, wr.Code, wr.Header(), wr.Body.String())
 			}
 		})
 	}

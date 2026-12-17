@@ -402,8 +402,7 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, s.protectRevision(r, reconnectPayload(config.Read()), "base_revision"))
 		return
 	}
-	if r.Method != http.MethodPut {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
 		return
 	}
 	var fields map[string]json.RawMessage
@@ -506,8 +505,7 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, s.protectRevision(r, s.buildAntiTruncationPayload(config.Read()), "yaml_revision"))
 		return
 	}
-	if r.Method != http.MethodPut {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
 		return
 	}
 	var body struct {
@@ -767,8 +765,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, s.buildThinkingLevelsPayload(config.Read()))
 		return
 	}
-	if r.Method != http.MethodPut {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
 		return
 	}
 	var body struct {
@@ -958,8 +955,7 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, payload)
 		return
 	}
-	if r.Method != http.MethodPut {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
 		return
 	}
 	var body struct {

@@ -33,9 +33,7 @@ var docsHTML = sync.OnceValues(func() ([]byte, error) {
 
 func registerPublicDocs(mux *http.ServeMux) {
 	handler := func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		if !readOnly(w, r) {
 			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")

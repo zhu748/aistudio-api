@@ -17,8 +17,7 @@ import (
 )
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodGet) {
 		return
 	}
 	collector := s.Stats
@@ -147,8 +146,7 @@ func intFromAny(v any) int {
 }
 
 func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodGet) {
 		return
 	}
 	var rssMB, peakMB any
@@ -203,8 +201,7 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "" {
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		report := s.Rotator.ReportAccounts(nil)
@@ -213,14 +210,12 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 	}
 	switch path {
 	case "summary":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		s.writeJSON(w, 200, map[string]any{"enabled": true, "mode": s.Rotator.Strategy(), "accounts": s.Rotator.HealthSummary(nil), "upstream_keepalive": transport.H2PingStatus()})
 	case "clear-cooldown":
-		if r.Method != http.MethodPost {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodPost) {
 			return
 		}
 		var body struct {
@@ -234,21 +229,18 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 		touched := s.Rotator.ClearCooldown(body.AccountID, body.Model)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "cleared": touched, "accounts": s.Rotator.AllStats()})
 	case "cleanup-ghosts":
-		if r.Method != http.MethodPost {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodPost) {
 			return
 		}
 		count, ids := s.Rotator.CleanupGhosts()
 		s.writeJSON(w, 200, map[string]any{"ok": true, "cleaned_count": count, "cleaned_ids": ids, "accounts": s.Rotator.AllStats()})
 	case "accounts":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		s.writeJSON(w, 200, s.Rotator.AllStats())
 	case "next":
-		if r.Method != http.MethodPost {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodPost) {
 			return
 		}
 		if s.Store == nil {

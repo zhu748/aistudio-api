@@ -255,8 +255,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 200, map[string]any{"removed": removed})
 			return
 		}
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -298,8 +297,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
 	case path == "/active":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -325,8 +323,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
 	case path == "/stats":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		// Dashboard metrics: latency percentiles, token totals and series.
@@ -347,8 +344,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, result)
 	case path == "/options":
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		options, err := s.History.ModelKeyOptionsContext(r.Context())
@@ -382,14 +378,12 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 200, map[string]any{"ok": true, "scope": scope, "removed": upstreamdump.Clear(scope)})
 			return
 		}
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		s.handleSnapshotInventory(w, r)
 	default:
-		if r.Method != http.MethodGet {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
@@ -559,8 +553,7 @@ func (s *Server) requestHistoryFilters(query *operationalQuery) history.QueryFil
 }
 
 func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+	if !s.requireJSONMethod(w, r, http.MethodGet) {
 		return
 	}
 	query := parseOperationalQuery(r)
