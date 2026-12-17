@@ -1170,38 +1170,28 @@ const optionValuesSQL = `SELECT '%[1]s', value FROM (
 var modelKeyOptionsSQL = fmt.Sprintf(optionValuesSQL, "models", "model") + " UNION ALL " +
 	fmt.Sprintf(optionValuesSQL, "keys", "key_id")
 
-var optionsSQL = modelKeyOptionsSQL + " UNION ALL " + fmt.Sprintf(optionValuesSQL, "accounts", "account_id")
-
-// OptionsContext reads all distinct filter values from the same SQL snapshot.
-func (s *Store) OptionsContext(ctx context.Context) (map[string]any, error) {
-	return s.options(ctx, optionsSQL)
-}
-
 // ModelKeyOptionsContext leaves accounts empty for the dashboard, which
 // uses the live registry instead of the historical account IDs.
 func (s *Store) ModelKeyOptionsContext(ctx context.Context) (map[string]any, error) {
-	return s.options(ctx, modelKeyOptionsSQL)
-}
-
-func (s *Store) options(ctx context.Context, query string) (map[string]any, error) {
 	s.mu.RLock()
 	db := s.db
+	empty := any([]string{}) // Empty choices must encode as [] rather than null.
 	out := map[string]any{
-		"models": []string{}, "keys": []string{}, "accounts": []string{},
+		"models": empty, "keys": empty, "accounts": empty,
 		"history_days": s.days, "enabled": s.enabled,
 	}
 	s.mu.RUnlock()
 	if err := ctx.Err(); err != nil || db == nil {
 		return out, err
 	}
-	rows, err := db.QueryContext(ctx, query)
+	rows, err := db.QueryContext(ctx, modelKeyOptionsSQL)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
-	values := map[string][]string{"models": {}, "keys": {}, "accounts": {}}
+	values := map[string][]string{"models": {}, "keys": {}}
+	var field, value string
 	for rows.Next() {
-		var field, value string
 		if err := rows.Scan(&field, &value); err != nil {
 			return out, err
 		}

@@ -57,7 +57,7 @@ func TestActiveRecordWithoutOpenDatabase(t *testing.T) {
 	closed.Close()
 	for _, s := range []*Store{New(dir, false, 7, 100), New(dir, true, 7, 100), closed} {
 		t.Cleanup(s.Close)
-		opts, err := s.OptionsContext(t.Context())
+		opts, err := s.ModelKeyOptionsContext(t.Context())
 		if err != nil || opts["enabled"] != (s == closed) {
 			t.Fatalf("enabled=%v after close=%v err=%v", opts["enabled"], s == closed, err)
 		}

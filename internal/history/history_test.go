@@ -304,9 +304,6 @@ func TestFullHistoryPageSharesFiltersAndHonorsCancellation(t *testing.T) {
 	if _, _, err := s.QuerySummaryPage(ctx, 1, 1, filter); err != context.Canceled {
 		t.Fatalf("cancelled summary query returned %v", err)
 	}
-	if _, err := s.OptionsContext(ctx); err != context.Canceled {
-		t.Fatalf("cancelled options query returned %v", err)
-	}
 	if _, err := s.ModelKeyOptionsContext(ctx); err != context.Canceled {
 		t.Fatalf("cancelled dashboard options query returned %v", err)
 	}
