@@ -580,6 +580,15 @@ func RestoreOutPartFunctionNames(part map[string]any, restore map[string]string)
 	}
 }
 
+func setCompatSampling(gc, raw map[string]any) {
+	if v, ok := asFloat(raw["temperature"]); ok {
+		gc["temperature"] = v
+	}
+	if v, ok := asFloat(raw["top_p"]); ok {
+		gc["topP"] = v
+	}
+}
+
 func generationOverrides(req *GeminiRequest) map[string]any {
 	gc := req.GenerationConfig
 	out := map[string]any{}

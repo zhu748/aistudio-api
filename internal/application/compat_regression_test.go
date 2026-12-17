@@ -614,3 +614,43 @@ func TestCompatibilityListErrorOrderAndCount(t *testing.T) {
 		t.Fatalf("responses: %v, store %v", err, body["store"])
 	}
 }
+
+func TestCompatGenerationOptions(t *testing.T) {
+	svc := &Service{}
+	format := map[string]any{"type": "json_schema", "schema": map[string]any{"type": "string"}, "description": " note "}
+	raw := map[string]any{
+		"model": "fixture", "messages": []any{map[string]any{"role": "user", "content": "hi"}}, "input": "hi",
+		"temperature": 0, "top_p": json.Number("0.25"), "stop": []any{"", " ", "end", "end"}, "stop_sequences": []any{"quit"},
+		"response_format": map[string]any{"type": "json_schema", "json_schema": format},
+		"text":            map[string]any{"format": format}, "output_config": map[string]any{"format": format},
+	}
+	for _, tc := range []struct {
+		name    string
+		convert func(context.Context, map[string]any) (*GeminiRequest, string, error)
+		stops   []string
+	}{
+		{"chat", svc.OpenAIRequestFromObject, []string{" ", "end", "end"}},
+		{"responses", svc.ResponsesRequestFromObject, nil},
+		{"messages", svc.ClaudeRequestFromObject, []string{"quit"}},
+	} {
+		req, _, err := tc.convert(t.Context(), raw)
+		if err != nil {
+			t.Fatal(tc.name, err)
+		}
+		want := map[string]any{"temperature": 0.0, "topP": 0.25, "responseMimeType": "application/json", "responseSchema": format["schema"]}
+		if tc.name != "messages" {
+			want["_response_schema_note"] = " note "
+		}
+		stops := ExtractStopSequences(req)
+		if !reflect.DeepEqual(stops, tc.stops) {
+			t.Fatal(tc.name, stops)
+		}
+		if len(stops) > 0 {
+			want["stopSequences"] = tc.stops
+			stops[0] = "mutated"
+		}
+		if !reflect.DeepEqual(req.GenerationConfig, want) {
+			t.Errorf("%s: %#v", tc.name, req.GenerationConfig)
+		}
+	}
+}

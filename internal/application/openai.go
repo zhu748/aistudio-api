@@ -746,12 +746,7 @@ func openAIToolChoice(choice any) map[string]any {
 
 func openAIGenerationConfig(raw map[string]any) map[string]any {
 	gc := map[string]any{}
-	if v, ok := asFloat(raw["temperature"]); ok {
-		gc["temperature"] = v
-	}
-	if v, ok := asFloat(raw["top_p"]); ok {
-		gc["topP"] = v
-	}
+	setCompatSampling(gc, raw)
 	maxTokens := raw["max_completion_tokens"]
 	if maxTokens == nil {
 		maxTokens = raw["max_tokens"]
@@ -759,23 +754,13 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 	if n, ok := compatInteger(maxTokens); ok {
 		gc["maxOutputTokens"] = n
 	}
-	if stop := raw["stop"]; stop != nil {
-		switch v := stop.(type) {
-		case string:
-			if v != "" {
-				gc["stopSequences"] = []string{v}
-			}
-		case []any:
-			var list []string
-			for _, x := range v {
-				if s, ok := x.(string); ok && s != "" {
-					list = append(list, s)
-				}
-			}
-			if len(list) > 0 {
-				gc["stopSequences"] = list
-			}
+	switch stop := raw["stop"].(type) {
+	case string:
+		if stop != "" {
+			gc["stopSequences"] = []string{stop}
 		}
+	case []any:
+		setCompatStopList(gc, stop)
 	}
 	if v, ok := asFloat(raw["frequency_penalty"]); ok {
 		gc["frequencyPenalty"] = v
@@ -792,23 +777,27 @@ func openAIGenerationConfig(raw map[string]any) map[string]any {
 			gc["logprobs"] = n
 		}
 	}
-	if rf := pickMap(raw, "response_format"); rf != nil {
-		switch pickString(rf, "type") {
-		case "json_object":
-			gc["responseMimeType"] = "application/json"
-		case "json_schema":
-			if schema := pickMap(rf, "json_schema"); schema != nil {
-				gc["responseMimeType"] = "application/json"
-				if s := pickMap(schema, "schema"); len(s) > 0 {
-					gc["responseSchema"] = s
-					if desc, ok := schema["description"].(string); ok && len(desc) <= 4096 && nonblank(desc) {
-						gc["_response_schema_note"] = desc
-					}
-				}
-			}
+	rf := pickMap(raw, "response_format")
+	switch pickString(rf, "type") {
+	case "json_object":
+		gc["responseMimeType"] = "application/json"
+	case "json_schema":
+		if format := pickMap(rf, "json_schema"); format != nil {
+			setOpenAIJSONSchema(gc, format)
 		}
 	}
 	return gc
+}
+
+// Chat nests this object under json_schema; Responses uses text.format itself.
+func setOpenAIJSONSchema(gc, format map[string]any) {
+	gc["responseMimeType"] = "application/json"
+	if schema := pickMap(format, "schema"); len(schema) > 0 {
+		gc["responseSchema"] = schema
+		if desc, ok := format["description"].(string); ok && len(desc) <= 4096 && strings.TrimSpace(desc) != "" {
+			gc["_response_schema_note"] = desc
+		}
+	}
 }
 
 func enabledEffort(enabled bool) string {

@@ -421,25 +421,12 @@ func claudeGenerationConfig(raw map[string]any) (map[string]any, string) {
 	if n, ok := asInt(raw["max_tokens"]); ok {
 		gc["maxOutputTokens"] = n
 	}
-	if v, ok := asFloat(raw["temperature"]); ok {
-		gc["temperature"] = v
-	}
-	if v, ok := asFloat(raw["top_p"]); ok {
-		gc["topP"] = v
-	}
+	setCompatSampling(gc, raw)
 	if n, ok := asInt(raw["top_k"]); ok {
 		gc["topK"] = n
 	}
 	if stop, ok := raw["stop_sequences"].([]any); ok {
-		var list []string
-		for _, x := range stop {
-			if s, ok := x.(string); ok && s != "" {
-				list = append(list, s)
-			}
-		}
-		if len(list) > 0 {
-			gc["stopSequences"] = list
-		}
+		setCompatStopList(gc, stop)
 	}
 	output := pickMap(raw, "output_config")
 	thinking := pickMap(raw, "thinking")

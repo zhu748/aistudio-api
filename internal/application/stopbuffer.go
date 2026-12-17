@@ -1,6 +1,9 @@
 package application
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 func upstreamStoppedNormally(finish string) bool {
 	return finish == "STOP"
@@ -152,11 +155,26 @@ func ExtractStopSequences(req *GeminiRequest) []string {
 	if req == nil {
 		return nil
 	}
-	raw := pickList(req.GenerationConfig, "stopSequences", "stop_sequences")
+	value := pick(req.GenerationConfig, "stopSequences", "stop_sequences")
+	// Compatibility adapters already store []string. Keep the result independent
+	// without boxing every entry into []any and unboxing it again.
+	if stops, ok := value.([]string); ok && len(stops) > 0 {
+		return slices.DeleteFunc(slices.Clone(stops), func(s string) bool { return s == "" })
+	}
+	raw := asList(value)
 	if len(raw) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(raw))
+	return appendStopStrings(make([]string, 0, len(raw)), raw)
+}
+
+func setCompatStopList(gc map[string]any, items []any) {
+	if stops := appendStopStrings(nil, items); len(stops) > 0 {
+		gc["stopSequences"] = stops
+	}
+}
+
+func appendStopStrings(out []string, raw []any) []string {
 	for _, item := range raw {
 		if s, ok := item.(string); ok && s != "" {
 			out = append(out, s)

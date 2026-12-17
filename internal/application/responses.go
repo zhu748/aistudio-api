@@ -305,27 +305,13 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 	if n, ok := compatInteger(raw["max_output_tokens"]); ok {
 		gc["maxOutputTokens"] = n
 	}
-	if v, ok := asFloat(raw["temperature"]); ok {
-		gc["temperature"] = v
-	}
-	if v, ok := asFloat(raw["top_p"]); ok {
-		gc["topP"] = v
-	}
-	if text := pickMap(raw, "text"); text != nil {
-		if format := pickMap(text, "format"); format != nil {
-			switch pickString(format, "type") {
-			case "json_object":
-				gc["responseMimeType"] = "application/json"
-			case "json_schema":
-				gc["responseMimeType"] = "application/json"
-				if schema := pickMap(format, "schema"); len(schema) > 0 {
-					gc["responseSchema"] = schema
-					if desc, ok := format["description"].(string); ok && len(desc) <= 4096 && nonblank(desc) {
-						gc["_response_schema_note"] = desc
-					}
-				}
-			}
-		}
+	setCompatSampling(gc, raw)
+	format := pickMap(pickMap(raw, "text"), "format")
+	switch pickString(format, "type") {
+	case "json_object":
+		gc["responseMimeType"] = "application/json"
+	case "json_schema":
+		setOpenAIJSONSchema(gc, format)
 	}
 	req.GenerationConfig = gc
 	reasoning := pickMap(raw, "reasoning")
