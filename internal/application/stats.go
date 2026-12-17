@@ -36,8 +36,8 @@ type Stats struct {
 	persist  bool
 	models   map[string]*ModelStatsItem // Load and Record initialize each row and its FinishReasons.
 	tz       *time.Location
-	stateGen uint64
-	savedGen uint64
+	stateGen uint64 // Protected by mu with models.
+	savedGen uint64 // Only Save accesses this, under saveMu.
 }
 
 const maxTrackedModels = 1000
@@ -71,19 +71,19 @@ func (s *Stats) Load() {
 	sanitized := make(map[string]*ModelStatsItem)
 	for d.More() && len(sanitized) < maxTrackedModels {
 		token, err := d.Token()
-		if err != nil {
-			return
-		}
 		key, ok := token.(string)
-		if !ok {
-			return
-		}
-		var raw json.RawMessage
-		if err := d.Decode(&raw); err != nil {
+		if err != nil || !ok {
 			return
 		}
 		var row *ModelStatsItem
-		if err := json.Unmarshal(raw, &row); err != nil || row == nil {
+		if err := d.Decode(&row); err != nil {
+			// A type mismatch consumes the row. Syntax and read errors invalidate the snapshot.
+			if _, ok := err.(*json.UnmarshalTypeError); ok {
+				continue
+			}
+			return
+		}
+		if row == nil {
 			continue
 		}
 		if row.FinishReasons == nil {
@@ -146,11 +146,7 @@ func (s *Stats) Save() error {
 	if err := accounts.AtomicWriteJSON(s.path, snapshot, true); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if gen > s.savedGen {
-		s.savedGen = gen
-	}
-	s.mu.Unlock()
+	s.savedGen = gen
 	return nil
 }
 

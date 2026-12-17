@@ -12,8 +12,8 @@ import (
 func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "stats.json")
 	const saved = `{
-		"first":{"requests":4,"finish_reasons":{"STOP":4}},
-		"broken":{"requests":{}}, "nil":null,
+		"first":{"last_used":"2026-12-10 01:02:03","requests":4,"finish_reasons":{"STOP":4}},
+		"broken":{"requests":{}},"partial":{"requests":7,"finish_reasons":{"STOP":[]}}, "nil":null,
 		"missing":{"requests":1}, "last":{"requests":2,"finish_reasons":null}
 	}`
 	if err := os.WriteFile(p, []byte(saved), 0600); err != nil {
@@ -23,8 +23,16 @@ func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 	active.Load()
 	snap := active.Snapshot()
 	if len(snap) != 3 || snap["first"].Requests != 4 || snap["last"].Requests != 2 ||
-		snap["missing"].FinishReasons == nil || snap["last"].FinishReasons == nil {
+		snap["first"].LastUsed == nil || *snap["first"].LastUsed != "2026-12-10 01:02:03" ||
+		snap["missing"].FinishReasons == nil || snap["last"].FinishReasons == nil || snap["last"].LastUsed != nil {
 		t.Errorf("valid Python records not independently restored: %#v", snap)
+	}
+	if err := os.WriteFile(p, []byte(`{"first":{"requests":99},"broken":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	active.Load()
+	if got := active.Snapshot()["first"].Requests; got != 4 {
+		t.Fatalf("truncated file replaced previous snapshot: %d", got)
 	}
 	active.Record("models/last", "success", map[string]any{"prompt_tokens": 9, "completion_tokens": 4}, " stop ")
 	if got := active.Snapshot()["last"]; got.Requests != 3 || got.TotalTokens != 13 || got.FinishReasons["STOP"] != 1 {
@@ -76,5 +84,29 @@ func TestPythonStatsOptOutDoesNotReadOldSnapshot(t *testing.T) {
 	disabled.Load()
 	if n := len(disabled.Snapshot()); n != 0 {
 		t.Errorf("disabled persistence restored %d models", n)
+	}
+}
+
+func TestStatsSaveRetriesFailedReplacement(t *testing.T) {
+	// The temporary file can be written, but it cannot replace a directory.
+	path := filepath.Join(t.TempDir(), "stats.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStats(path, true, "UTC")
+	s.Record("model", "success", nil, "stop")
+	if s.Save() == nil {
+		t.Fatal("replacement unexpectedly succeeded")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewStats(path, true, "UTC")
+	restarted.Load()
+	if got := restarted.Snapshot()["model"]; got.Requests != 1 || got.FinishReasons["STOP"] != 1 {
+		t.Fatalf("retry lost counters: %+v", got)
 	}
 }
