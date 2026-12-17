@@ -2,11 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +54,50 @@ func fixtureCompatModelRequest(t *testing.T, s *httptest.Server, method, query s
 		t.Fatalf("HTTP %d: %v", resp.StatusCode, err)
 	}
 	return resp.StatusCode, body
+}
+
+func TestCompatModelMetadataAndEmptyCursors(t *testing.T) {
+	srv, _ := newTestServer(t, "pw")
+	h := srv.Handler()
+	read := func(suffix string, claude bool, dest any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/models"+suffix, nil)
+		req.Header.Set("x-api-key", "sk-test-key")
+		if claude {
+			req.Header.Set("anthropic-version", "2023-06-01")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), dest) != nil {
+			t.Fatalf("%q: HTTP %d: %s", suffix, w.Code, w.Body.String())
+		}
+	}
+	var list struct{ Data []map[string]any }
+	read("?limit=1&before_id=ignored", false, &list)
+	// OpenAI keeps the original order and duplicates.
+	rows := srv.listModelsWithVariants()
+	if len(list.Data) == 0 || len(list.Data) != len(rows) {
+		t.Fatalf("got %d models, catalog has %d", len(list.Data), len(rows))
+	}
+	for i, row := range list.Data {
+		id := strings.TrimPrefix(rows[i]["name"].(string), "models/")
+		if len(row) != 4 || row["id"] != id || row["created"] != 1735689600.0 || row["object"] != "model" || row["owned_by"] != "google" {
+			t.Fatalf("row %d: %v", i, row)
+		}
+	}
+	var single map[string]any
+	read("/"+url.PathEscape(list.Data[0]["id"].(string)), false, &single)
+	if !maps.Equal(single, list.Data[0]) {
+		t.Fatalf("lookup %v, list %v", single, list.Data[0])
+	}
+
+	// Empty Claude pages must include both null cursors and a non-null array.
+	var page map[string]json.RawMessage
+	read("?lifecycle%5B%5D=retired", true, &page)
+	if len(page) != 4 || string(page["data"]) != "[]" || string(page["has_more"]) != "false" ||
+		string(page["first_id"]) != "null" || string(page["last_id"]) != "null" {
+		t.Fatalf("empty page: %v", page)
+	}
 }
 
 func TestClaudeModelCursorWalk(t *testing.T) {
@@ -109,6 +155,8 @@ func TestClaudeModelCursorWalk(t *testing.T) {
 	page("?limit=1000", ids, false)
 	page("?limit=2&before_id="+url.QueryEscape(ids[4]), ids[2:4], true)
 	page("?limit=2&before_id="+url.QueryEscape(ids[1]), ids[:1], false)
+	page("?limit=2&before_id="+url.QueryEscape(ids[2]), ids[:2], false)
+	page("?limit=2&after_id="+url.QueryEscape(ids[len(ids)-3]), ids[len(ids)-2:], false)
 	page("?before_id="+url.QueryEscape(ids[0]), nil, false)
 	page("?after_id="+url.QueryEscape(ids[len(ids)-1]), nil, false)
 	query := "?limit=1"
@@ -125,7 +173,7 @@ func TestClaudeModelCursorValidation(t *testing.T) {
 	invalid := []string{
 		"?limit=", "?limit=0", "?limit=-1", "?limit=1.5", "?limit=1001",
 		"?limit=" + strconv.FormatUint(^uint64(0), 10) + "0", "?limit=1&limit=2",
-		"?after_id=", "?after_id=not-in-catalog", "?before_id=not-in-catalog",
+		"?before_id=", "?after_id=", "?after_id=not-in-catalog", "?before_id=not-in-catalog",
 		"?after_id=x&before_id=y", "?after_id=x&after_id=y", "?limit=%XX",
 	}
 	for _, query := range invalid {

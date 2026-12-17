@@ -1,11 +1,32 @@
 package api
 
 import (
+	"cmp"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 )
+
+func compatModelID(row map[string]any) string {
+	return strings.TrimPrefix(stringValue(row["name"]), "models/")
+}
+
+type openAIModel struct {
+	Created int64  `json:"created"`
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	OwnedBy string `json:"owned_by"`
+}
+
+type openAIModelList struct {
+	Data   []openAIModel `json:"data"`
+	Object string        `json:"object"`
+}
+
+func openAIModelInfo(id string) openAIModel {
+	return openAIModel{Created: 1735689600, ID: id, Object: "model", OwnedBy: "google"}
+}
 
 // Lifecycle reflects availability in the gateway's catalog, not the status of
 // a model at its provider. We do not maintain a retirement or deprecation list.
@@ -17,6 +38,13 @@ type claudeModel struct {
 	DisplayName string `json:"display_name"`
 	CreatedAt   string `json:"created_at"`
 	Lifecycle   string `json:"lifecycle"`
+}
+
+type claudeModelPage struct {
+	Data    []claudeModel `json:"data"`
+	FirstID *string       `json:"first_id"`
+	HasMore bool          `json:"has_more"`
+	LastID  *string       `json:"last_id"`
 }
 
 func claudeModelInfo(id, displayName string) claudeModel {
@@ -83,7 +111,7 @@ func (s *Server) handleClaudeModels(w http.ResponseWriter, r *http.Request) {
 	models := make([]model, 0, len(catalog))
 	byID := make(map[string]int, len(catalog))
 	for _, row := range catalog {
-		id := strings.TrimPrefix(stringValue(row["name"]), "models/")
+		id := compatModelID(row)
 		// A model ID is itself the cursor. Keep the first occurrence so
 		// identical IDs in the catalog cannot make a page repeat or skip.
 		if _, exists := byID[id]; id == "" || exists {
@@ -93,40 +121,34 @@ func (s *Server) handleClaudeModels(w http.ResponseWriter, r *http.Request) {
 		models = append(models, model{id, stringValue(row["displayName"])})
 	}
 
-	first, end := 0, len(models)
 	if before || after {
-		cursor := q.Get("after_id")
-		if before {
-			cursor = q.Get("before_id")
-		}
+		cursor := cmp.Or(q.Get("before_id"), q.Get("after_id"))
 		pos, ok := byID[cursor]
 		if !ok {
 			s.writeCompatError(w, r, http.StatusBadRequest, "Unknown pagination cursor", "")
 			return
 		}
 		if before {
-			end = pos
+			models = models[:pos]
 		} else {
-			first = pos + 1
+			models = models[pos+1:]
 		}
 	}
-	var hasMore bool
-	if before {
-		first = max(0, end-limit)
-		hasMore = first > 0
-	} else {
-		end = first + min(limit, end-first)
-		hasMore = end < len(models)
+	page := claudeModelPage{HasMore: len(models) > limit}
+	if page.HasMore {
+		if before {
+			models = models[len(models)-limit:]
+		} else {
+			models = models[:limit]
+		}
 	}
 
-	data := make([]claudeModel, 0, end-first)
-	for _, m := range models[first:end] {
-		data = append(data, claudeModelInfo(m.id, m.name))
+	page.Data = make([]claudeModel, len(models))
+	for i, m := range models {
+		page.Data[i] = claudeModelInfo(m.id, m.name)
 	}
-	var firstID, lastID any
-	if first < end {
-		firstID = models[first].id
-		lastID = models[end-1].id
+	if len(page.Data) > 0 {
+		page.FirstID, page.LastID = &page.Data[0].ID, &page.Data[len(page.Data)-1].ID
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"data": data, "first_id": firstID, "has_more": hasMore, "last_id": lastID})
+	s.writeJSON(w, http.StatusOK, page)
 }

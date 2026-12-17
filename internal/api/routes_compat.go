@@ -419,14 +419,11 @@ func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	models := s.listModelsWithVariants()
-	data := make([]any, 0, len(models))
-	for _, m := range models {
-		data = append(data, map[string]any{
-			"id":     strings.TrimPrefix(stringValue(m["name"]), "models/"),
-			"object": "model", "created": 1735689600, "owned_by": "google",
-		})
+	data := make([]openAIModel, len(models))
+	for i, m := range models {
+		data[i] = openAIModelInfo(compatModelID(m))
 	}
-	s.writeJSON(w, 200, map[string]any{"object": "list", "data": data})
+	s.writeJSON(w, 200, openAIModelList{Data: data, Object: "list"})
 }
 
 func (s *Server) handleCompatModel(w http.ResponseWriter, r *http.Request) {
@@ -440,14 +437,12 @@ func (s *Server) handleCompatModel(w http.ResponseWriter, r *http.Request) {
 		s.writeCompatError(w, r, 404, "model not found", "not_found_error")
 		return
 	}
-	if clean := strings.TrimPrefix(stringValue(model["name"]), "models/"); clean != "" {
+	if clean := compatModelID(model); clean != "" {
 		id = clean
 	}
 	if isClaudeRequest(r) {
 		s.writeJSON(w, 200, claudeModelInfo(id, stringValue(model["displayName"])))
 		return
 	}
-	s.writeJSON(w, 200, map[string]any{
-		"id": id, "object": "model", "created": 1735689600, "owned_by": "google",
-	})
+	s.writeJSON(w, 200, openAIModelInfo(id))
 }
