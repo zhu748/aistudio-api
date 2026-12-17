@@ -103,3 +103,30 @@ func TestCompactSchemaAndTranscriptValues(t *testing.T) {
 		t.Fatalf("encoding error: %q", got)
 	}
 }
+
+func TestSchemaTypeAndSlotBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		schema map[string]any
+		want   string
+	}{
+		{map[string]any{"type": []string{" ", " NULL ", "Int", "float"}}, "[3,null,null,true]"},
+		{map[string]any{"type": []any{false, "other", "string", "null"}, "const": false}, `[4,null,null,true,["false"]]`},
+		{map[string]any{"type": "null", "items": true}, "[5,null,null,true,null,[6]]"},
+		{map[string]any{"type": "bool", "enum": []any{nil, "x"}}, `[4,null,null,true,["x"]]`},
+		{map[string]any{"enum": []any{nil, 2, json.Number("3e0")}}, `[2,null,null,true,["2","3e0"]]`},
+		{map[string]any{"oneOf": []any{false}}, "[]"},
+		{map[string]any{"anyOf": []any{map[string]any{"type": "string"}}}, "[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[1]]]"},
+		{map[string]any{"properties": map[string]any{}, "min_items": 0}, "[6,null,null,null,null,null,[],null,null,null,null,null,null,null,null,null,null,null,null,null,null,0,[]]"},
+	} {
+		if got := wire.CompactJSON(EncodeSchemaToWire(tc.schema)); got != tc.want {
+			t.Errorf("%v: got %s, want %s", tc.schema, got, tc.want)
+		}
+	}
+	schema := map[string]any{"type": "string"}
+	first := EncodeResponseSchema(schema, "note")
+	second := EncodeResponseSchema(schema, "another")
+	first[wire.SchemaType] = 5
+	if wire.CompactJSON(second) != `[1,null,"another"]` || wire.CompactJSON(schema) != `{"type":"string"}` {
+		t.Fatalf("response schemas must be independent: %v, %v", second, schema)
+	}
+}

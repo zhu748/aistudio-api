@@ -15,7 +15,7 @@ import (
 
 var schemaTypeCodes = map[string]int{
 	"string": 1, "number": 2, "float": 2, "integer": 3, "int": 3,
-	"boolean": 4, "bool": 4, "array": 5, "object": 6, "null": 7,
+	"boolean": 4, "bool": 4, "array": 5, "object": 6,
 }
 
 var supportedWireFormats = map[string]bool{
@@ -165,83 +165,70 @@ func hasSchemaCombiner(schema map[string]any) bool {
 	return false
 }
 
-func inferTypeCode(schema map[string]any) (int, bool, bool) {
+// Zero leaves the type slot unset for a combiner. Null only sets nullable;
+// the first nonempty, non-null type wins, even if it is unrecognized.
+func inferTypeCode(schema map[string]any) (int, bool) {
+	var chosen string
 	nullable := false
-	rawType := schema["type"]
-	switch t := rawType.(type) {
-	case string:
-		low := strings.ToLower(strings.TrimSpace(t))
-		if low == "null" {
+	consider := func(s string) {
+		name := strings.ToLower(strings.TrimSpace(s))
+		if name == "null" {
 			nullable = true
-		} else if code, ok := schemaTypeCodes[low]; ok {
-			return code, false, true
+		} else if chosen == "" {
+			chosen = name
 		}
+	}
+	switch t := schema["type"].(type) {
+	case string:
+		consider(t)
 	case []any:
-		var chosen string
 		for _, item := range t {
 			if s, ok := item.(string); ok {
-				low := strings.ToLower(strings.TrimSpace(s))
-				if low == "null" {
-					nullable = true
-				} else if chosen == "" {
-					chosen = low
-				}
+				consider(s)
 			}
-		}
-		if code, ok := schemaTypeCodes[chosen]; ok && code != 7 {
-			return code, nullable, true
 		}
 	case []string:
-		var chosen string
 		for _, s := range t {
-			low := strings.ToLower(strings.TrimSpace(s))
-			if low == "null" {
-				nullable = true
-			} else if chosen == "" {
-				chosen = low
-			}
+			consider(s)
 		}
-		if code, ok := schemaTypeCodes[chosen]; ok && code != 7 {
-			return code, nullable, true
-		}
+	}
+	if code := schemaTypeCodes[chosen]; code != 0 {
+		return code, nullable
 	}
 	if _, ok := schema["properties"]; ok {
-		return 6, nullable, true
+		return 6, nullable
 	}
 	if _, ok := schema["items"]; ok {
-		return 5, nullable, true
+		return 5, nullable
 	}
 	if _, ok := schema["prefixItems"]; ok {
-		return 5, nullable, true
+		return 5, nullable
 	}
-	if cv, ok := schema["const"]; ok && cv != nil {
-		switch cv.(type) {
-		case string:
-			return 1, nullable, true
-		case bool:
-			return 4, nullable, true
-		case int, int64:
-			return 3, nullable, true
-		case float64:
-			return 2, nullable, true
-		case json.Number:
-			if strings.ContainsAny(cv.(json.Number).String(), ".eE") {
-				return 2, nullable, true
-			}
-			return 3, nullable, true
-		case []any:
-			return 5, nullable, true
-		case map[string]any:
-			return 6, nullable, true
+	switch cv := schema["const"].(type) {
+	case string:
+		return 1, nullable
+	case bool:
+		return 4, nullable
+	case int, int64:
+		return 3, nullable
+	case float64:
+		return 2, nullable
+	case json.Number:
+		if strings.ContainsAny(cv.String(), ".eE") {
+			return 2, nullable
 		}
+		return 3, nullable
+	case []any:
+		return 5, nullable
+	case map[string]any:
+		return 6, nullable
 	}
 	if enum, ok := schema["enum"].([]any); ok && len(enum) > 0 {
 		allStr, allBool, allInt, allNum := true, true, true, true
 		nonNullCount := 0
 		for _, v := range enum {
 			if v == nil {
-				nullable = true
-				continue
+				continue // encodeSchema handles null for every enum, even with an explicit type.
 			}
 			nonNullCount++
 			switch x := v.(type) {
@@ -265,20 +252,20 @@ func inferTypeCode(schema map[string]any) (int, bool, bool) {
 		if nonNullCount > 0 {
 			switch {
 			case allStr:
-				return 1, nullable, true
+				return 1, nullable
 			case allBool:
-				return 4, nullable, true
+				return 4, nullable
 			case allInt:
-				return 3, nullable, true
+				return 3, nullable
 			case allNum:
-				return 2, nullable, true
+				return 2, nullable
 			}
 		}
 	}
 	if hasSchemaCombiner(schema) {
-		return 0, nullable, false
+		return 0, nullable
 	}
-	return 6, nullable, true
+	return 6, nullable
 }
 
 func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth int) []any {
@@ -299,66 +286,14 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 		schema = resolved2
 	}
 
-	out := make([]any, 0, 23)
-	typeCode, inferredNullable, hasType := inferTypeCode(schema)
-	if hasType {
-		if typeCode < 1 || typeCode > 6 {
-			typeCode = 6
-		}
-		wire.SetAt(&out, wire.SchemaType, typeCode)
-	}
-	desc := ""
-	if v, ok := firstString(schema["description"]); ok {
-		desc = v
-	}
-	if v, ok := firstString(schema["format"]); ok {
-		if supportedWireFormats[strings.ToLower(strings.TrimSpace(v))] {
-			wire.SetAt(&out, wire.SchemaFormat, v)
-		} else {
-			if desc == "" {
-				desc = "(format: " + v + ")"
-			} else {
-				desc += " (format: " + v + ")"
-			}
-		}
-	}
-	if def, ok := schema["default"]; ok && def != nil {
-		if desc == "" {
-			desc = "(default: " + wire.CompactJSON(def) + ")"
-		} else {
-			desc += " (default: " + wire.CompactJSON(def) + ")"
-		}
-	}
-	if desc != "" {
-		wire.SetAt(&out, wire.SchemaDescription, desc)
-	}
-	enumHasNull := false
-	if enum, ok := schema["enum"].([]any); ok && len(enum) > 0 {
-		vals := make([]any, 0, len(enum))
-		for _, v := range enum {
-			if v == nil {
-				enumHasNull = true
-				continue
-			}
-			if sv := schemaValueText(v); sv != "" {
-				vals = append(vals, sv)
-			}
-		}
-		if len(vals) > 0 {
-			wire.SetAt(&out, wire.SchemaEnum, vals)
-		}
-	} else if cv, ok := schema["const"]; ok && cv != nil {
-		if sv := schemaValueText(cv); sv != "" {
-			wire.SetAt(&out, wire.SchemaEnum, []any{sv})
-		}
-	}
-	if nullable, ok := schema["nullable"].(bool); (ok && nullable) || inferredNullable || enumHasNull {
-		wire.SetAt(&out, wire.SchemaNullable, true)
-	}
+	// The final field is propertyOrdering. Copy only the occupied prefix
+	// so small nested schemas don't retain a full row.
+	var out [wire.SchemaPropertyOrdering + 1]any
+	encodeSchemaFields(schema, &out)
 	if items, ok := schema["items"].(map[string]any); ok {
-		wire.SetAt(&out, wire.SchemaItems, encodeSchema(items, root, visiting, depth+1))
+		out[wire.SchemaItems] = encodeSchema(items, root, visiting, depth+1)
 	} else if items, ok := schema["items"].(bool); ok && items {
-		wire.SetAt(&out, wire.SchemaItems, []any{6})
+		out[wire.SchemaItems] = []any{6}
 	} else if prefixItems := asList(schema["prefixItems"]); len(prefixItems) > 0 {
 		var itemSchemas []map[string]any
 		for _, item := range prefixItems {
@@ -367,13 +302,13 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 			}
 		}
 		if len(itemSchemas) == 1 {
-			wire.SetAt(&out, wire.SchemaItems, encodeSchema(itemSchemas[0], root, visiting, depth+1))
+			out[wire.SchemaItems] = encodeSchema(itemSchemas[0], root, visiting, depth+1)
 		} else if len(itemSchemas) > 1 {
 			anyList := make([]any, len(itemSchemas))
 			for i, s := range itemSchemas {
 				anyList[i] = s
 			}
-			wire.SetAt(&out, wire.SchemaItems, encodeSchema(map[string]any{"anyOf": anyList}, root, visiting, depth+1))
+			out[wire.SchemaItems] = encodeSchema(map[string]any{"anyOf": anyList}, root, visiting, depth+1)
 		}
 	}
 	if props, ok := schema["properties"].(map[string]any); ok {
@@ -386,7 +321,7 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 				encoded = append(encoded, []any{k, []any{6}})
 			}
 		}
-		wire.SetAt(&out, wire.SchemaProperties, encoded)
+		out[wire.SchemaProperties] = encoded
 		if explicitOrder := asList(pick(schema, "propertyOrdering", "property_ordering")); len(explicitOrder) > 0 {
 			order := make([]any, 0, len(explicitOrder))
 			for _, item := range explicitOrder {
@@ -395,46 +330,15 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 				}
 			}
 			if len(order) > 0 {
-				wire.SetAt(&out, wire.SchemaPropertyOrdering, order)
+				out[wire.SchemaPropertyOrdering] = order
 			}
 		} else {
 			order := make([]any, 0, len(keys))
 			for _, k := range keys {
 				order = append(order, k)
 			}
-			wire.SetAt(&out, wire.SchemaPropertyOrdering, order)
+			out[wire.SchemaPropertyOrdering] = order
 		}
-	}
-	if required := asList(schema["required"]); len(required) > 0 {
-		vals := make([]any, 0, len(required))
-		for _, v := range required {
-			vals = append(vals, schemaValueText(v))
-		}
-		wire.SetAt(&out, wire.SchemaRequired, vals)
-	}
-	setNumeric := func(idx int, keys ...string) {
-		for _, k := range keys {
-			if v, ok := schema[k]; ok {
-				if n, ok := numberValue(v); ok {
-					wire.SetAt(&out, idx, n)
-					return
-				}
-			}
-		}
-	}
-	setNumeric(wire.SchemaMinProperties, "minProperties", "min_properties")
-	setNumeric(wire.SchemaMaxProperties, "maxProperties", "max_properties")
-	setNumeric(wire.SchemaMinimum, "minimum", "min")
-	setNumeric(wire.SchemaMaximum, "maximum", "max")
-	setNumeric(wire.SchemaMinLength, "minLength", "min_length")
-	setNumeric(wire.SchemaMaxLength, "maxLength", "max_length")
-	setNumeric(wire.SchemaMaxItems, "maxItems", "max_items")
-	setNumeric(wire.SchemaMinItems, "minItems", "min_items")
-	if v, ok := firstString(schema["pattern"]); ok {
-		wire.SetAt(&out, wire.SchemaPattern, v)
-	}
-	if v, ok := schema["example"]; ok {
-		wire.SetAt(&out, wire.SchemaExample, schemaValueText(v))
 	}
 	for _, pair := range []struct {
 		idx  int
@@ -452,14 +356,97 @@ func encodeSchema(schema, root map[string]any, visiting map[string]bool, depth i
 				}
 			}
 			if len(encoded) > 0 {
-				wire.SetAt(&out, pair.idx, encoded)
+				out[pair.idx] = encoded
 			}
 		}
 	}
 	if not, ok := schema["not"].(map[string]any); ok {
-		wire.SetAt(&out, wire.SchemaNot, encodeSchema(not, root, visiting, depth+1))
+		out[wire.SchemaNot] = encodeSchema(not, root, visiting, depth+1)
 	}
-	return wire.Compact(out, wire.SchemaPropertyOrdering)
+	return slices.Clone(wire.TrimTrailingNil(out[:]))
+}
+
+// Keep non-recursive fields out of the stack frame retained by each nested schema.
+func encodeSchemaFields(schema map[string]any, out *[wire.SchemaPropertyOrdering + 1]any) {
+	typeCode, nullable := inferTypeCode(schema)
+	if typeCode != 0 {
+		out[wire.SchemaType] = typeCode
+	}
+	desc, _ := schema["description"].(string)
+	if v, ok := firstString(schema["format"]); ok {
+		if supportedWireFormats[strings.ToLower(strings.TrimSpace(v))] {
+			out[wire.SchemaFormat] = v
+		} else {
+			if desc == "" {
+				desc = "(format: " + v + ")"
+			} else {
+				desc += " (format: " + v + ")"
+			}
+		}
+	}
+	if def := schema["default"]; def != nil {
+		if desc == "" {
+			desc = "(default: " + wire.CompactJSON(def) + ")"
+		} else {
+			desc += " (default: " + wire.CompactJSON(def) + ")"
+		}
+	}
+	if desc != "" {
+		out[wire.SchemaDescription] = desc
+	}
+	if enum, ok := schema["enum"].([]any); ok && len(enum) > 0 {
+		vals := make([]any, 0, len(enum))
+		for _, v := range enum {
+			if v == nil {
+				nullable = true
+				continue
+			}
+			if sv := schemaValueText(v); sv != "" {
+				vals = append(vals, sv)
+			}
+		}
+		if len(vals) > 0 {
+			out[wire.SchemaEnum] = vals
+		}
+	} else if cv := schema["const"]; cv != nil {
+		if sv := schemaValueText(cv); sv != "" {
+			out[wire.SchemaEnum] = []any{sv}
+		}
+	}
+	if nullable || asBool(schema["nullable"]) {
+		out[wire.SchemaNullable] = true
+	}
+	if required := asList(schema["required"]); len(required) > 0 {
+		vals := make([]any, 0, len(required))
+		for _, v := range required {
+			vals = append(vals, schemaValueText(v))
+		}
+		out[wire.SchemaRequired] = vals
+	}
+	setNumeric := func(idx int, keys ...string) {
+		for _, k := range keys {
+			if v, ok := schema[k]; ok {
+				if n, ok := numberValue(v); ok {
+					out[idx] = n
+					return
+				}
+			}
+		}
+	}
+	setNumeric(wire.SchemaMinProperties, "minProperties", "min_properties")
+	setNumeric(wire.SchemaMaxProperties, "maxProperties", "max_properties")
+	setNumeric(wire.SchemaMinimum, "minimum", "min")
+	setNumeric(wire.SchemaMaximum, "maximum", "max")
+	setNumeric(wire.SchemaMinLength, "minLength", "min_length")
+	setNumeric(wire.SchemaMaxLength, "maxLength", "max_length")
+	setNumeric(wire.SchemaMaxItems, "maxItems", "max_items")
+	setNumeric(wire.SchemaMinItems, "minItems", "min_items")
+	if v, ok := firstString(schema["pattern"]); ok {
+		out[wire.SchemaPattern] = v
+	}
+	if v, ok := schema["example"]; ok {
+		out[wire.SchemaExample] = schemaValueText(v)
+	}
 }
 
 func firstString(v any) (string, bool) {
@@ -900,7 +887,7 @@ func EncodeFunctionDeclaration(decl map[string]any) ([]any, error) {
 	if description != "" {
 		out[1] = description
 	}
-	return wire.Compact(out, -1), nil
+	return wire.TrimTrailingNil(out), nil
 }
 
 // EncodeResponseSchema encodes a response schema with an optional description note
@@ -918,10 +905,7 @@ func EncodeResponseSchema(schema map[string]any, note string) []any {
 	}
 	needsNote := encFailed || schemaNeedsNote(schema, true)
 	if needsNote || effectiveNote != "" {
-		var existing string
-		if len(encoded) > wire.SchemaDescription {
-			existing, _ = encoded[wire.SchemaDescription].(string)
-		}
+		existing, _ := wire.GetAt(encoded, wire.SchemaDescription).(string)
 		desc := existing
 		if needsNote && !strings.Contains(desc, responseSchemaNote) {
 			suffix := responseSchemaNote + compactSchemaJSON(schema)
@@ -939,9 +923,8 @@ func EncodeResponseSchema(schema map[string]any, note string) []any {
 			}
 		}
 		if desc != existing {
-			cp := append([]any{}, encoded...)
-			wire.SetAt(&cp, wire.SchemaDescription, desc)
-			encoded = wire.Compact(cp, wire.SchemaPropertyOrdering)
+			// The encoder returns an owned, already trimmed row.
+			wire.SetAt(&encoded, wire.SchemaDescription, desc)
 		}
 	}
 	return encoded
