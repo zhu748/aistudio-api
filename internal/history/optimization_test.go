@@ -47,7 +47,7 @@ func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
 		t.Fatalf("encodedSummaryPage attempt_count = %d, want 0", summary.AttemptCount)
 	}
 
-	metrics, err := store.Metrics(now-60, now+60, "", "")
+	metrics, err := store.scanMetrics(t.Context(), now-60, now+60, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

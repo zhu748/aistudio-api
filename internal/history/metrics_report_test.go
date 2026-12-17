@@ -14,7 +14,7 @@ func TestMetricsEpochAndUnnamedGroups(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
 	t.Cleanup(s.Close)
 	s.Finish(Record{RequestID: "unnamed", Result: "error"})
-	m, err := s.Metrics(0, 0, "", "")
+	m, err := s.scanMetrics(t.Context(), 0, 0, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestMetricsEpochAndUnnamedGroups(t *testing.T) {
 		t.Fatalf("wrong dimensions: %s", got)
 	}
 	s.Close()
-	empty, err := s.Metrics(0, 0, "", "")
+	empty, err := s.scanMetrics(t.Context(), 0, 0, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func BenchmarkDashboardEncode(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			m, err := s.Metrics(0, 86400, "", "")
+			m, err := s.scanMetrics(b.Context(), 0, 86400, "", "")
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -86,7 +86,7 @@ func TestMetricsAccountPairOutcomes(t *testing.T) {
 	} {
 		s.Finish(Record{RequestID: strconv.Itoa(i), StartedAt: now, Model: r.model, AccountID: r.account, Result: r.result})
 	}
-	m, err := s.Metrics(now, now, "", "")
+	m, err := s.scanMetrics(t.Context(), now, now, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestMetricsBucketSpan(t *testing.T) {
 	t.Cleanup(s.Close)
 	const day = 86400
 	s.Finish(Record{RequestID: "one", Result: "success", StartedAt: 1})
-	m, err := s.Metrics(-1, 4999*day, "", "")
+	m, err := s.scanMetrics(t.Context(), -1, 4999*day, "", "")
 	if err != nil || len(m.Series) != 5001 {
 		t.Fatalf("inclusive window: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestMetricsBucketSpan(t *testing.T) {
 	if last.Results == nil || last.FinishReasons == nil || len(last.Results)+len(last.FinishReasons) != 0 || last.SuccessRate != nil || last.RetryRate != nil {
 		t.Fatalf("idle buckets must have independent, empty counters: %+v", last)
 	}
-	m, err = s.Metrics(-1, 5000*day, "", "")
+	m, err = s.scanMetrics(t.Context(), -1, 5000*day, "", "")
 	if err != nil || len(m.Series) != 1 || m.Series[0].Timestamp == nil || *m.Series[0].Timestamp != 0 || m.Series[0].Requests != 1 {
 		t.Fatalf("only populated buckets beyond the limit: %v", err)
 	}

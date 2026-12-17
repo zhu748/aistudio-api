@@ -84,7 +84,7 @@ func TestDashboardWaiterDoesNotCachePreWriteWindow(t *testing.T) {
 	// A waiter used to recompute with its old end but the new revision,
 	// hiding the finished row from all following readers for 15 seconds.
 	for range 2 {
-		got, err := s.DashboardMetrics(0, 0, 24, "", "")
+		got, err := s.DashboardMetricsContext(t.Context(), 0, 0, 24, "", "")
 		if err != nil || got.Totals.Requests != 1 {
 			t.Fatalf("newly committed row missing: %v, %v", got, err)
 		}

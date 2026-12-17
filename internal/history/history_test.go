@@ -88,7 +88,7 @@ func TestSQLiteHistoryRoundTrip(t *testing.T) {
 	}
 
 	// Metrics.
-	m, err := s.Metrics(0, float64(time.Now().Unix())+10, "", "")
+	m, err := s.scanMetrics(t.Context(), 0, float64(time.Now().Unix())+10, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
 			Model: "fixture-model", ElapsedMs: new(10.0),
 		})
 	}
-	metrics, err := store.Metrics(now-10, now, "", "fixture")
+	metrics, err := store.scanMetrics(t.Context(), now-10, now, "", "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestMetricsDoesNotReuseOptionalFieldsFromPreviousRow(t *testing.T) {
 		FirstByteMs: &firstByte, FinishReason: "STOP", Usage: map[string]any{"total_tokens": 7},
 	})
 	store.Finish(Record{RequestID: "sparse", StartedAt: now - 2, AccountID: "fixture", Result: "success"})
-	metrics, err := store.Metrics(now-10, now, "", "")
+	metrics, err := store.scanMetrics(t.Context(), now-10, now, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

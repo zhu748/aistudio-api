@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"testing"
 	"time"
 
@@ -71,5 +72,9 @@ func TestDashboardReportWire(t *testing.T) {
 	check()
 	s.History.Begin(history.Record{RequestID: "active", Result: "running", StartedAt: float64(hour.Unix())})
 	want["active"] = 1
+	check()
+	// A fresh, filtered scan must also report the global active count,
+	// even though the running request does not match this account.
+	path += "&account_id=" + url.QueryEscape(id)
 	check()
 }

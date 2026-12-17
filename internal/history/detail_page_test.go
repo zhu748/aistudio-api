@@ -242,7 +242,7 @@ func TestUnknownDurationsDoNotLowerPercentiles(t *testing.T) {
 			t.Errorf("sample %s should be unknown", values[i])
 		}
 	}
-	stats, err := s.Metrics(float64(now-10), float64(now), "", "")
+	stats, err := s.scanMetrics(t.Context(), float64(now-10), float64(now), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

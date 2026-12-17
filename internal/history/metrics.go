@@ -268,13 +268,9 @@ func (g *metricsGroup) add(sample metricsSample) {
 	}
 }
 
-// Metrics aggregates final client outcomes and latency distributions over a
-// time window (basis: final client outcome, independent of retry penalties).
-func (s *Store) Metrics(since, until float64, model, accountID string) (*MetricsReport, error) {
-	return s.metrics(context.Background(), since, until, model, accountID)
-}
-
-func (s *Store) metrics(ctx context.Context, since, until float64, model, accountID string) (*MetricsReport, error) {
+// scanMetrics aggregates final client outcomes. The active count belongs
+// to each dashboard reader, not to this potentially shared scan.
+func (s *Store) scanMetrics(ctx context.Context, since, until float64, model, accountID string) (*MetricsReport, error) {
 	if s.metricsGate != nil {
 		select {
 		case s.metricsGate <- struct{}{}:
@@ -288,12 +284,9 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	}
 	s.mu.RLock()
 	db := s.db
-	days := s.days
-	enabled := s.enabled
-	activeCount := len(s.active)
 	s.mu.RUnlock()
 	if db == nil {
-		return emptyMetrics(since, until, days, enabled, activeCount), nil
+		return s.emptyMetrics(since, until, 0), nil
 	}
 	// A detached producer can finish before delivery. Ignore both legacy
 	// result markers and separate pending receipts, even on producer errors.
@@ -477,8 +470,8 @@ func (s *Store) metrics(ctx context.Context, since, until float64, model, accoun
 	}
 	return &MetricsReport{
 		Totals: totalsOut, Models: modelsOut, Accounts: accountsOut, Keys: keysOut, Series: seriesList,
-		Since: since, Until: until, IntervalSeconds: interval, HistoryDays: days,
-		HistoryEnabled: enabled, Active: activeCount, Basis: "final_client_outcome",
+		Since: since, Until: until, IntervalSeconds: interval, HistoryDays: s.days,
+		HistoryEnabled: s.enabled, Basis: "final_client_outcome",
 	}, nil
 }
 
@@ -495,23 +488,17 @@ func emptyMetricRow() MetricRow {
 	return MetricRow{Results: map[string]int{}, FinishReasons: map[string]int{}}
 }
 
-func emptyMetrics(since, until float64, days int, enabled bool, active int) *MetricsReport {
+func (s *Store) emptyMetrics(since, until float64, active int) *MetricsReport {
 	return &MetricsReport{
-		HistoryDays: days, HistoryEnabled: enabled, Active: active,
+		HistoryDays: s.days, HistoryEnabled: s.enabled, Active: active,
 		Totals: emptyMetricRow(), Models: map[string]*MetricRow{}, Accounts: map[string]*MetricRow{},
 		Keys: map[string]*MetricRow{}, Series: []MetricRow{}, Since: since, Until: until,
 		IntervalSeconds: 3600, Basis: "final_client_outcome",
 	}
 }
 
-// DashboardMetrics serves the dashboard's moving windows with a short cache.
-// Callers receive a shallow top-level clone so per-request mutations never race
-// against cached entries.
-func (s *Store) DashboardMetrics(since, until float64, lookbackHours int, model, accountID string) (*MetricsReport, error) {
-	return s.DashboardMetricsContext(context.Background(), since, until, lookbackHours, model, accountID)
-}
-
-// DashboardMetricsContext stops reading and aggregating when the request is cancelled.
+// DashboardMetricsContext caches dashboard windows briefly. Each reader
+// gets a private top-level copy with the current active count.
 func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float64, lookbackHours int, model, accountID string) (*MetricsReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -544,7 +531,7 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 		if end < cutoff {
 			active := len(s.active)
 			s.mu.Unlock()
-			return emptyMetrics(start, end, s.days, s.enabled, active), nil
+			return s.emptyMetrics(start, end, active), nil
 		}
 		if cached, ok := s.metricsCache[key]; ok && time.Now().Before(cached.expires) {
 			active := len(s.active)
@@ -584,7 +571,7 @@ func (s *Store) DashboardMetricsContext(ctx context.Context, since, until float6
 }
 
 func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *metricsFlight, start, end float64) (*MetricsReport, error) {
-	result, err := s.metrics(ctx, start, end, key.model, key.accountID)
+	result, err := s.scanMetrics(ctx, start, end, key.model, key.accountID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer close(flight.done)
@@ -597,7 +584,6 @@ func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *
 	if err != nil {
 		return nil, err
 	}
-	result.Active = len(s.active)
 	if s.metricsRev == flight.revision {
 		s.metricsCache[key] = metricsCacheEntry{expires: time.Now().Add(15 * time.Second), value: result}
 		if len(s.metricsCache) > 16 {
@@ -607,7 +593,7 @@ func (s *Store) loadDashboard(ctx context.Context, key metricsCacheKey, flight *
 			}
 		}
 	}
-	return new(*result), nil
+	return result.withActive(len(s.active)), nil
 }
 
 // ErrBadRange indicates that the requested metrics window is invalid.

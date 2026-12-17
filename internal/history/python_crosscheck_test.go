@@ -86,7 +86,7 @@ finally:
 			}
 		}
 	}
-	report, err := store.Metrics(python.Now-20, python.Now+20, "", "")
+	report, err := store.scanMetrics(t.Context(), python.Now-20, python.Now+20, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

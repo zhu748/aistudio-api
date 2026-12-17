@@ -59,9 +59,9 @@ func TestDashboardMetricsConcurrentAccessNoMapRace(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			for j := 0; j < 20; j++ {
-				m, err := store.DashboardMetrics(now-3600, now+60, 24, "", "")
+				m, err := store.DashboardMetricsContext(t.Context(), now-3600, now+60, 24, "", "")
 				if err != nil {
-					t.Errorf("DashboardMetrics error: %v", err)
+					t.Errorf("DashboardMetricsContext error: %v", err)
 					return
 				}
 				// A caller must not be able to overwrite the shared active count.
@@ -198,7 +198,7 @@ func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
 	// Two dashboard windows exercise invalidation of entries that won't
 	// necessarily be requested again.
 	for _, hours := range []int{24, 48} {
-		metrics, err := store.DashboardMetrics(0, 0, hours, "", "")
+		metrics, err := store.DashboardMetricsContext(t.Context(), 0, 0, hours, "", "")
 		if err != nil || metrics.Totals.Requests != 1 {
 			t.Fatalf("initial metrics: got %v", err)
 		}
@@ -210,7 +210,7 @@ func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
 	if got := len(store.metricsCache); got != 0 {
 		t.Fatalf("invalidated revisions retain %d unreachable snapshots", got)
 	}
-	metrics, err := store.DashboardMetrics(0, 0, 24, "", "")
+	metrics, err := store.DashboardMetricsContext(t.Context(), 0, 0, 24, "", "")
 	if err != nil || metrics.Totals.Requests != 2 {
 		t.Fatalf("refreshed metrics: got %v", err)
 	}
@@ -221,12 +221,12 @@ func TestClosedHistoryNeverServesCachedMetrics(t *testing.T) {
 	t.Cleanup(store.Close)
 
 	store.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()), Result: "success"})
-	metrics, err := store.DashboardMetrics(0, 0, 24, "", "")
+	metrics, err := store.DashboardMetricsContext(t.Context(), 0, 0, 24, "", "")
 	if err != nil || metrics.Totals.Requests != 1 {
 		t.Fatalf("initial metrics: got %v", err)
 	}
 	store.Close()
-	metrics, err = store.DashboardMetrics(0, 0, 24, "", "")
+	metrics, err = store.DashboardMetricsContext(t.Context(), 0, 0, 24, "", "")
 	if err != nil || metrics.Totals.Requests != 0 {
 		t.Fatalf("closed history served stale metrics (err=%v)", err)
 	}

@@ -23,7 +23,7 @@ func TestMetricWindowKeepsExactPercentilesAcrossBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := s.Metrics(float64(now), float64(now), "", "")
+	report, err := s.scanMetrics(t.Context(), float64(now), float64(now), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func BenchmarkHistoryMetricWindow(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				m, err := s.Metrics(float64(now)-float64(n), float64(now), "", "")
+				m, err := s.scanMetrics(b.Context(), float64(now)-float64(n), float64(now), "", "")
 				if err != nil || m.Totals.Requests != n {
 					b.Fatalf("report: %v", err)
 				}
@@ -80,7 +80,7 @@ func TestWholeWindowGroupsKeepIndependentFields(t *testing.T) {
 		RequestID: "done", StartedAt: now, Model: "model", AccountID: "a", KeyID: "k",
 		Result: "success", ElapsedMs: new(12.0), FinishReason: "stop",
 	})
-	m, err := s.Metrics(now-1, now, "", "")
+	m, err := s.scanMetrics(t.Context(), now-1, now, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func BenchmarkMetricsSingleCohort(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		m, err := s.Metrics(float64(now), float64(now)+n, "", "")
+		m, err := s.scanMetrics(b.Context(), float64(now), float64(now)+n, "", "")
 		if err != nil || m.Totals.Requests != n {
 			b.Fatalf("report: %v", err)
 		}

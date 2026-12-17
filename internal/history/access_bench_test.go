@@ -50,7 +50,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 	b.Run("metrics", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			result, err := store.Metrics(now-count, now, "", "")
+			result, err := store.scanMetrics(b.Context(), now-count, now, "", "")
 			if err != nil || result.Totals.Requests != count {
 				b.Fatalf("unexpected metrics result: %v", err)
 			}
