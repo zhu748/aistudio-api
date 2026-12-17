@@ -1,9 +1,10 @@
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, reactive } from 'vue'
+import { createRenderer, createSSRApp, h, nextTick, reactive } from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { routeLocationKey } from 'vue-router'
+import { createMemoryHistory, createRouter, routeLocationKey } from 'vue-router'
 import * as client from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
@@ -33,6 +34,33 @@ plugin({ name: 'log-route-fixture', setup(build) {
 const { default: View } = await import('log-scope:views/LogsView')
 const { default: Archive } = await import('log-scope:components/HistoricalLogsPanel')
 const { default: RenderedArchive } = await import('log-scope:components/HistoricalLogsPanel?render')
+
+const { default: LogRow } = await import('log-scope:components/logs/LogRow?render')
+
+test('log rows link only eligible requests, with a short live label but the full destination', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
+  const id = '0123456789abcdef+雪'
+  const render = (category: string, options = {}, request_id = id) => renderToString(createSSRApp(LogRow, {
+    entry: { ts: 'now', message: 'hello', level: 'WARNING', category, request_id }, ...options,
+  }).use(router))
+  const href = 'href="/requests?request_id=0123456789abcdef%2B%E9%9B%AA"'
+  const live = await render('model')
+  expect(live).toContain(href)
+  expect(live).toContain(`aria-label="查看请求 ${id}"`)
+  expect(live).toContain('0123456789abcdef… ↗')
+  expect(await render('model', {}, id.slice(0, 16))).toContain('0123456789abcdef ↗')
+  const archive = await render('system', { variant: 'archive' })
+  expect(archive).toContain(href)
+  expect(archive).toContain(id + ' ↗')
+  const compact = await render('model', { compact: true })
+  expect(compact).toContain('hello')
+  expect(compact).not.toContain(id)
+  for (const row of [live, archive, compact]) expect(row).toContain('text-amber-300')
+  expect(live).toContain('border-l-amber-400')
+  const noLinks = [compact, await render('system'), await render('model', {}, ''), await render('model', { variant: 'archive' }, '')]
+  for (const row of noLinks) expect(row).not.toContain('<a ')
+})
+
 const renderer = createRenderer<object, object>({
   createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
   remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,

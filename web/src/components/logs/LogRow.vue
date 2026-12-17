@@ -1,27 +1,5 @@
-<script setup lang="ts">
-import ThoughtSignatureBadges from '@/components/ThoughtSignatureBadges.vue'
-import type { LogEntry } from '@/types'
-import { stageLabels } from '@/utils/requests.ts'
-import { requestLogRoute, SHORT_REQUEST_ID } from '@/utils/thoughtSignature.ts'
-
-withDefaults(
-  defineProps<{
-    entry: LogEntry
-    /** 是否渲染跳转到请求详情的链接 */
-    linkToRequest?: boolean
-    /** 请求详情里的极简单行渲染（无徽章、无链接） */
-    compact?: boolean
-    /** inline：运行日志列表行；archive：历史归档行 */
-    variant?: 'inline' | 'archive'
-  }>(),
-  { linkToRequest: true, compact: false, variant: 'inline' },
-)
-
-const emit = defineEmits<{
-  filterFp: [fp: string]
-}>()
-
-const levelBadgeClass: Record<string, string> = {
+<script lang="ts">
+const levelBadgeClass: Readonly<Record<string, string>> = {
   ERROR: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
   CRITICAL: 'bg-rose-500/25 text-rose-300 border-rose-500/40',
   WARNING: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
@@ -29,12 +7,29 @@ const levelBadgeClass: Record<string, string> = {
   DEBUG: 'bg-slate-800 text-slate-400 border-slate-700',
 }
 
-const rowAccentClass: Record<string, string> = {
+const rowAccentClass: Readonly<Record<string, string>> = {
   ERROR: 'border-l-2 border-l-rose-500 bg-rose-950/20',
   CRITICAL: 'border-l-2 border-l-rose-500 bg-rose-950/30',
   WARNING: 'border-l-2 border-l-amber-400 bg-amber-950/15',
 }
+</script>
 
+<script setup lang="ts">
+import ThoughtSignatureBadges from '@/components/ThoughtSignatureBadges.vue'
+import type { LogEntry } from '@/types'
+import { stageLabels } from '@/utils/requests.ts'
+import { requestLogRoute, SHORT_REQUEST_ID } from '@/utils/thoughtSignature.ts'
+
+const { entry, compact, variant = 'inline' } = defineProps<{
+  entry: LogEntry
+  /** 请求详情中的简洁行，不显示链接。 */
+  compact?: boolean
+  variant?: 'inline' | 'archive'
+}>()
+
+const emit = defineEmits<{
+  filterFp: [fp: string]
+}>()
 </script>
 
 <template>
@@ -79,7 +74,7 @@ const rowAccentClass: Record<string, string> = {
         {{ stageLabels[entry.stage] || entry.stage }}
       </span>
       <router-link
-        v-if="variant === 'inline' && linkToRequest && entry.request_id && entry.category === 'model'"
+        v-if="variant === 'inline' && entry.request_id && entry.category === 'model'"
         :to="requestLogRoute(entry)"
         class="max-w-full text-xs text-sky-300 hover:underline"
         :title="entry.request_id"
