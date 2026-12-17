@@ -6,7 +6,7 @@ export interface FieldDefinition {
   description: string
   explanation: string
   recommendedValue?: unknown
-  tags?: string[]
+  tags: string[]
 }
 
 export const TOOL_SUGGESTIONS = [
@@ -70,8 +70,8 @@ export const MEDIA_RESOLUTION_OPTIONS = [
   { value: null, label: '遵循默认 (Null)' },
 ]
 
-export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
-  'profile.name': {
+export const SCHEMA_FIELDS: readonly FieldDefinition[] = [
+  {
     key: 'profile.name',
     title: '规则分组名称',
     category: 'profiles',
@@ -79,7 +79,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '名称不参与模型匹配。未命名或同名的规则组也可以通过匹配条件搜索。',
     tags: ['基础项'],
   },
-  'profile.is_image_model': {
+  {
     key: 'profile.is_image_model',
     title: '作为生图模型',
     category: 'profiles',
@@ -88,7 +88,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     recommendedValue: true,
     tags: ['生图模型', '核心开关'],
   },
-  'match.contains': {
+  {
     key: 'match.contains',
     title: '包含关键词匹配',
     category: 'match',
@@ -96,7 +96,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '例如配置 ["image"] 时，凡是包含 image 的模型（如 gemini-3.1-flash-image-preview）都会自动应用该组配置。',
     tags: ['匹配规则'],
   },
-  'match.prefixes': {
+  {
     key: 'match.prefixes',
     title: '前缀匹配',
     category: 'match',
@@ -104,7 +104,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '例如配置 ["gemini-", "gemma-"]，系统会自动匹配该系列的所有模型，方便大类统一设置。',
     tags: ['匹配规则'],
   },
-  'match.exact': {
+  {
     key: 'match.exact',
     title: '精确匹配',
     category: 'match',
@@ -112,7 +112,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '适合对特定版本模型进行精确指定（如 gemini-3.7-flash）。',
     tags: ['匹配规则'],
   },
-  'match.rules': {
+  {
     key: 'match.rules',
     title: '模型匹配规则',
     category: 'match',
@@ -120,7 +120,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '支持前缀匹配、关键词包含与全称精确匹配。',
     tags: ['匹配规则'],
   },
-  'profile.default_tools': {
+  {
     key: 'profile.default_tools',
     title: '默认内置工具',
     category: 'tools',
@@ -128,7 +128,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: 'Google AI Studio 原生支持搜索、代码执行等内置工具。注意生图模型仅支持 google_search_and_image_search / google_search / image_search。',
     tags: ['工具能力', '联网搜索'],
   },
-  'generation.image_output_mode': {
+  {
     key: 'generation.image_output_mode',
     title: '图片输出模式',
     category: 'generation',
@@ -136,7 +136,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: 'image_only 会过滤模型多余文本只输出图片；text_and_image 则同时保留模型生成图片的解说文本与图片实体。',
     tags: ['生图模型', '响应格式'],
   },
-  'generation.thinking_level': {
+  {
     key: 'generation.thinking_level',
     title: '思考强度等级',
     category: 'generation',
@@ -144,7 +144,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '生图模型推荐 MINIMAL 避免生成冗长思考过程；深度数学或代码推理推荐 HIGH。',
     tags: ['思考模型', '推理速度'],
   },
-  'generation.lock_thinking_level': {
+  {
     key: 'generation.lock_thinking_level',
     title: '锁定思考强度',
     category: 'generation',
@@ -153,7 +153,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
       '默认行为是「档案值只作为默认值」：客户端显式传 thinkingLevel / reasoningEffort 时以客户端为准。开启锁定后，无论客户端传 HIGH、MEDIUM 还是不传，发给 AI Studio 的都是档案里设定的档位（wire 下标 16 被强制覆盖）。',
     tags: ['思考模型', '强制生效'],
   },
-  'generation.media_resolution': {
+  {
     key: 'generation.media_resolution',
     title: '多模态输入分辨率',
     category: 'generation',
@@ -161,7 +161,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: 'HIGH 能看清高清图片细节与文字 OCR，但消耗 Token 略多。',
     tags: ['多模态', '视觉分析'],
   },
-  'generation.clear_indexes': {
+  {
     key: 'generation.clear_indexes',
     title: '清空特定字段下标',
     category: 'generation',
@@ -169,7 +169,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '请求发送给 Google 前，从内部 wire 数组中强制清空的字段下标。部分生图模型携带特定下标（当前配置清空 3/4/5/6/13/16）会报错 400 Bad Request，清空这些下标可确保生图请求成功。',
     tags: ['高级项', '生图兼容'],
   },
-  'generation.defaults': {
+  {
     key: 'generation.defaults',
     title: '生成参数默认值',
     category: 'generation',
@@ -177,7 +177,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '可为整组或单个模型定义专用的生成与多模态配置，下发请求时自动注入。',
     tags: ['生成配置'],
   },
-  'safety.disable_safety_settings': {
+  {
     key: 'safety.disable_safety_settings',
     title: '完全关闭安全规则',
     category: 'safety',
@@ -186,7 +186,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     recommendedValue: true,
     tags: ['安全策略', '生图推荐'],
   },
-  'safety.settings': {
+  {
     key: 'safety.settings',
     title: '安全拦截等级',
     category: 'safety',
@@ -195,7 +195,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     recommendedValue: { Harassment: 5, Hate: 5, 'Sexually Explicit': 5, 'Dangerous Content': 5 },
     tags: ['安全策略', '防拦截'],
   },
-  'profile.drop_unsupported_params': {
+  {
     key: 'profile.drop_unsupported_params',
     title: '自动过滤不支持参数',
     category: 'safety',
@@ -204,7 +204,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     recommendedValue: true,
     tags: ['兼容性', '容错', '防拦截'],
   },
-  'system.drop_unsupported_params': {
+  {
     key: 'system.drop_unsupported_params',
     title: '全局过滤不支持参数',
     category: 'system',
@@ -213,7 +213,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     recommendedValue: true,
     tags: ['全局配置', '防拦截'],
   },
-  'model.override': {
+  {
     key: 'model.override',
     title: '单模型覆盖规则',
     category: 'overrides',
@@ -221,6 +221,20 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     explanation: '支持单独配置生图模式、思考强度、多模态清晰度、专用工具集与独立安全规则。',
     tags: ['精确覆盖'],
   },
+]
+
+// 字典按声明顺序展示，气泡按同一份字段的键名查找。
+export const CONFIG_SCHEMA: Record<string, FieldDefinition> = Object.fromEntries(SCHEMA_FIELDS.map(f => [f.key, f]))
+
+export function searchFields(text: string, category: string) {
+  const query = text.trim().toLowerCase()
+  if (!query && category === 'all') return SCHEMA_FIELDS
+  const matches = (value: string) => value.toLowerCase().includes(query)
+  return SCHEMA_FIELDS.filter(f => {
+    if (category !== 'all' && f.category !== category) return false
+    return !query || matches(f.title) || matches(f.key) || matches(f.description) ||
+      matches(f.explanation) || f.tags.some(matches)
+  })
 }
 
 export const SCHEMA_CATEGORIES = [

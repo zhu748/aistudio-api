@@ -2,7 +2,7 @@
 import { ref, computed } from 'vue'
 import Modal from '@/components/ui/Modal.vue'
 import Button from '@/components/ui/Button.vue'
-import { CONFIG_SCHEMA, SCHEMA_CATEGORIES, type FieldDefinition } from './schema.ts'
+import { SCHEMA_CATEGORIES, SCHEMA_FIELDS, searchFields } from './schema.ts'
 import { Search, BookOpen, CheckCircle2, Tag } from 'lucide-vue-next'
 
 defineProps<{
@@ -16,23 +16,7 @@ const emit = defineEmits<{
 const searchQuery = ref('')
 const selectedCategory = ref<string>('all')
 
-const allFields = computed<FieldDefinition[]>(() => Object.values(CONFIG_SCHEMA))
-
-const filteredFields = computed(() => {
-  const query = searchQuery.value.trim().toLowerCase()
-  return allFields.value.filter((f) => {
-    if (selectedCategory.value !== 'all' && f.category !== selectedCategory.value) {
-      return false
-    }
-    if (!query) return true
-    const inTitle = f.title.toLowerCase().includes(query)
-    const inKey = f.key.toLowerCase().includes(query)
-    const inDesc = f.description.toLowerCase().includes(query)
-    const inExp = f.explanation.toLowerCase().includes(query)
-    const inTags = f.tags?.some((t) => t.toLowerCase().includes(query))
-    return inTitle || inKey || inDesc || inExp || inTags
-  })
-})
+const filteredFields = computed(() => searchFields(searchQuery.value, selectedCategory.value))
 </script>
 
 <template>
@@ -64,7 +48,7 @@ const filteredFields = computed(() => {
             :class="selectedCategory === 'all' ? 'bg-slate-900 text-white font-semibold' : 'text-slate-600 hover:bg-slate-100'"
             @click="selectedCategory = 'all'"
           >
-            全部 ({{ allFields.length }})
+            全部 ({{ SCHEMA_FIELDS.length }})
           </button>
           <button
             v-for="cat in SCHEMA_CATEGORIES"
@@ -97,7 +81,7 @@ const filteredFields = computed(() => {
 
             <div class="flex items-center gap-1.5">
               <span
-                v-for="t in field.tags || []"
+                v-for="t in field.tags"
                 :key="t"
                 class="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium"
               >
