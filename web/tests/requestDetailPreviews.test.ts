@@ -928,6 +928,38 @@ test.each([
   expect(previewText(ui)).toEqual([literal, '{}', literal, '（空）', response, '{}'])
 })
 
+test('wire preview keeps large integers unquoted and leaves strings and ordinary values alone', async () => {
+  const ui = fixture()
+  const wire = '[{"ids":[9007199254740993,-9007199254740995,"9007199254740993"],"n":1.2300e-2}]'
+  ui.calls[0].respond(Response.json({ payload: { client_request: { body: wire, body_bytes: wire.length } } }))
+  ui.calls[1].respond(new Response(`{"upstream":{"headers":{},"body_bytes":42,"wire_body":${wire}}}`))
+  await flush()
+  expect(previewText(ui)).toContain(wire)
+  expect(previewText(ui)).toContain(`[
+ {
+  "ids": [
+   9007199254740993,
+   -9007199254740995,
+   "9007199254740993"
+  ],
+  "n": 0.0123
+ }
+]`)
+})
+
+test.each([
+  ['dense', `[${'1,'.repeat(33000)}9007199254740993]`],
+  ['deep', `${'['.repeat(9500)}9007199254740993${']'.repeat(9500)}`],
+])('%s wire snapshots offer the original download instead of a rounded ID', async (_, wire) => {
+  const ui = fixture()
+  ui.calls[0].reply()
+  ui.calls[1].respond(new Response(`{"upstream":{"headers":{},"body_bytes":${wire.length},"wire_body":${wire}}}`))
+  await flush()
+  expect(ui.root.label).toContain('请点击「下载快照」查看原文')
+  expect(ui.root.label).not.toContain('9007199254740992')
+  expect(ui.button(upstream)).toBeDefined()
+})
+
 test('switching tabs or records unmounts previews and ignores late replacements', async () => {
   const ui = fixture()
   const snapshot = (id: string) => Response.json({ upstream: { headers: {}, body_bytes: 1, wire_body: { id } } })

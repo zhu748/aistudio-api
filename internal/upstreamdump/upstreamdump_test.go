@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -43,6 +44,38 @@ func TestUpstreamDumpRejectsTraversalAndFormatsPreview(t *testing.T) {
 	}
 	if _, ok := ReadPreview("../req_preview_1"); ok {
 		t.Fatalf("traversal preview read must fail")
+	}
+}
+
+func TestPreviewPreservesWireNumbers(t *testing.T) {
+	SetDir(t.TempDir())
+	const wire = `[{"ids":[9007199254740993,-9007199254740995,"9007199254740993"],"n":1.2300e-2}]`
+	const id = "req_numbers"
+	path := Save(Exchange{RequestID: id, Status: 500, Body: wire, CapturedBody: []byte("sample")}, 0)
+	if path == "" {
+		t.Fatal("snapshot not saved")
+	}
+	check := func() {
+		t.Helper()
+		preview, ok := ReadPreview(id)
+		up, _ := preview["upstream"].(map[string]any)
+		got, err := json.Marshal(up["wire_body"])
+		if !ok || err != nil || string(got) != wire || preview["response_body_base64"] != nil {
+			t.Fatalf("wire preview: %s, %v", got, err)
+		}
+	}
+	check()
+	// Legacy multi-line files take the bounded whole-file path.
+	legacy := "{\n" + `"upstream":{"wire_body":` + wire + `}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := os.WriteFile(path, []byte(legacy+" {}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ReadPreview(id); ok {
+		t.Fatal("accepted trailing JSON")
 	}
 }
 

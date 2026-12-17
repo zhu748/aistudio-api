@@ -224,6 +224,41 @@ export interface ProxyCheck {
   error?: string
 }
 
+// A JSON reviver visits every value on the UI thread. Bound a second
+// pass on dense snapshots by counting separators, including those in strings.
+function withinPreviewBudget(text: string) {
+  let offset = 0
+  for (let i = 0; i < 32768; i++) {
+    offset = text.indexOf(',', offset) + 1
+    if (!offset) return true
+  }
+  return false
+}
+
+// Use original integer tokens only for display, never for numeric metadata.
+function parseSnapshot(text: string) {
+  const snapshot = JSON.parse(text)
+  const up = snapshot?.upstream
+  if (up?.wire_body == null || !/[[,:]\s*-?\d{16}/.test(text)) return snapshot
+
+  const raw = (JSON as JSON & { rawJSON?: (source: string) => unknown }).rawJSON
+  const supported = raw && JSON.parse('1', (_, __, context?: { source: string }) => context?.source) === '1'
+  if (supported && withinPreviewBudget(text)) {
+    try {
+      up.wire_body = JSON.parse(text, (_, value, context?: { source?: string }) =>
+        typeof value === 'number' && !Number.isSafeInteger(value) && context?.source && /^-?\d+$/.test(context.source)
+          ? raw(context.source) : value,
+      ).upstream.wire_body
+      return snapshot
+    } catch (error) {
+      // Valid, deeply nested JSON can exceed the reviver's call stack.
+      if (!(error instanceof RangeError)) throw error
+    }
+  }
+  up.wire_body = '为避免大整数显示不准确，请点击「下载快照」查看原文。'
+  return snapshot
+}
+
 function isJsonFile(blob: Blob) {
   return blob.size >= 2 && /^application\/json(?:;|$)/i.test(blob.type)
 }
@@ -299,7 +334,7 @@ export const operationsApi = {
         body_encoding?: string
         body_capture_reason?: string
       }
-    }>(`/api/requests/${encodeURIComponent(id)}/upstream`, { signal })
+    }>(`/api/requests/${encodeURIComponent(id)}/upstream`, { signal }, parseSnapshot)
   },
   upstreamBlob(id: string, signal?: AbortSignal) {
     return detailFile(id, 'upstream', signal)

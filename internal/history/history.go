@@ -25,6 +25,7 @@ import (
 	// Pure-Go SQLite driver (no cgo).
 	_ "modernc.org/sqlite"
 
+	"aistudioapi/internal/jsonfields"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/requestctx"
 )
@@ -371,7 +372,7 @@ func (row *exportRow) protect(buf *bytes.Buffer) []byte {
 			return raw
 		}
 	}
-	fields := exportFields(raw)
+	fields := jsonfields.Parse(raw)
 	if fields == nil {
 		return nil
 	}

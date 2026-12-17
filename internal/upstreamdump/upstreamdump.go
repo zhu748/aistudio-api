@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"aistudioapi/internal/jsonfields"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/wire"
 )
@@ -607,6 +608,26 @@ func Clear(scope string) map[string]int {
 	return removed
 }
 
+// Leave one field as JSON so the already sanitized wire body can be
+// forwarded without building a second tree or rounding integers to float64.
+func previewFields(data []byte, keep string) map[string]any {
+	fields := jsonfields.Parse(data)
+	if fields == nil {
+		return nil
+	}
+	out := make(map[string]any, len(fields))
+	for name, field := range fields {
+		var value any
+		if name == keep {
+			value = field
+		} else if json.Unmarshal(field, &value) != nil {
+			return nil
+		}
+		out[name] = value
+	}
+	return out
+}
+
 // ReadPreview loads the bounded metadata of a snapshot for the detail drawer.
 func ReadPreview(requestID string) (map[string]any, bool) {
 	file, err := OpenFile(requestID)
@@ -623,23 +644,29 @@ func ReadPreview(requestID string) (map[string]any, bool) {
 	if bytes.HasPrefix(header, []byte("{")) && bytes.HasSuffix(header, []byte(",")) {
 		header[len(header)-1] = '}'
 	}
-	var snapshot map[string]any
-	if json.Unmarshal(header, &snapshot) != nil {
+	snapshot := previewFields(header, "upstream")
+	if snapshot == nil {
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return nil, false
 		}
 		data, err := io.ReadAll(io.LimitReader(file, previewBytes+1))
-		if err != nil || len(data) > previewBytes || json.Unmarshal(data, &snapshot) != nil {
+		if err != nil || len(data) > previewBytes {
+			return nil, false
+		}
+		snapshot = previewFields(data, "upstream")
+		if snapshot == nil {
 			return nil, false
 		}
 	}
-	if snapshot == nil {
-		return nil, false
-	}
 	delete(snapshot, "response_body_base64")
 	snapshot["available"] = true
-	if up, ok := snapshot["upstream"].(map[string]any); ok {
+	if raw, ok := snapshot["upstream"].(json.RawMessage); ok && raw[0] == '{' {
+		up := previewFields(raw, "wire_body")
+		if up == nil {
+			return nil, false
+		}
 		up["headers"] = headersListToMap(up["headers"])
+		snapshot["upstream"] = up
 	}
 	if resp, ok := snapshot["response"].(map[string]any); ok {
 		resp["headers"] = headersListToMap(resp["headers"])

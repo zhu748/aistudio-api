@@ -179,11 +179,13 @@ async function readResponse<T>(
   }
 }
 
-export function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
+export function request<T>(
+  url: string, options: RequestOptions = {}, parse: (text: string) => unknown = JSON.parse,
+): Promise<T> {
   return readResponse(url, options, async (response) => {
     if (response.status === 204) return {} as T
     const text = await response.text()
-    return text.trim() ? JSON.parse(text) as T : {} as T
+    return text.trim() ? parse(text) as T : {} as T
   })
 }
 
