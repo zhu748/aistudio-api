@@ -455,6 +455,42 @@ func TestResponsesCompatRegressions(t *testing.T) {
 	}
 }
 
+func TestResponseCodeTupleFields(t *testing.T) {
+	type object = map[string]any
+	for _, tc := range []struct {
+		code, result any
+		want         object
+	}{
+		{"", "ok", object{
+			"executableCode":      object{"language": "PYTHON", "code": ""},
+			"codeExecutionResult": object{"outcome": "OUTCOME_OK", "output": "ok"},
+		}},
+		{[]any{}, []any(nil), object{"executableCode": object{}, "codeExecutionResult": object{}}},
+		{[]any{"1"}, []any{"2", nil, "r"}, object{
+			"executableCode":      object{"language": "PYTHON"},
+			"codeExecutionResult": object{"outcome": "OUTCOME_FAILED", "output": nil, "id": "r"},
+		}},
+		{[]any{2, "a", "c"}, []any{json.Number("3"), 0, 9}, object{
+			"executableCode":      object{"language": "LANGUAGE_UNSPECIFIED", "code": "a", "id": "c"},
+			"codeExecutionResult": object{"outcome": "OUTCOME_DEADLINE_EXCEEDED", "output": 0},
+		}},
+		{[]any{"2", nil, ""}, []any{0}, object{
+			"executableCode":      object{"language": "2", "code": nil},
+			"codeExecutionResult": object{"outcome": "OUTCOME_UNSPECIFIED"},
+		}},
+		{true, []any{"03"}, object{"codeExecutionResult": object{"outcome": "03"}}},
+		{[]any{nil}, []any{nil}, object{
+			"executableCode":      object{"language": "PYTHON"},
+			"codeExecutionResult": object{"outcome": "OUTCOME_OK"},
+		}},
+	} {
+		got := EncodeResponsePart(domain.ResponsePart{ExecutableCode: tc.code, CodeExecutionResult: tc.result})
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("code=%#v result=%#v: got %#v, want %#v", tc.code, tc.result, got, tc.want)
+		}
+	}
+}
+
 func TestMediaSSRFAndDataURLAndResponseEnumsAndStats(t *testing.T) {
 	// SSRF protection: loopback server must be blocked.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

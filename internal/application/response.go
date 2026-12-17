@@ -174,45 +174,17 @@ func EncodeResponsePart(part domain.ResponsePart) map[string]any {
 		}
 		out["functionResponse"] = resp
 	}
-	if part.ExecutableCode != nil {
-		switch v := part.ExecutableCode.(type) {
-		case []any:
-			m := map[string]any{}
-			if len(v) > 0 {
-				m["language"] = encodeExecutableCodeLanguage(v[0])
-			}
-			if len(v) > 1 {
-				m["code"] = v[1]
-			}
-			if len(v) > 2 {
-				if id, ok := v[2].(string); ok && id != "" {
-					m["id"] = id
-				}
-			}
-			out["executableCode"] = m
-		case string:
-			out["executableCode"] = map[string]any{"language": "PYTHON", "code": v}
-		}
+	switch v := part.ExecutableCode.(type) {
+	case []any:
+		out["executableCode"] = encodeCodeTuple(v, "language", "code", encodeExecutableCodeLanguage)
+	case string:
+		out["executableCode"] = map[string]any{"language": "PYTHON", "code": part.ExecutableCode}
 	}
-	if part.CodeExecutionResult != nil {
-		switch v := part.CodeExecutionResult.(type) {
-		case []any:
-			m := map[string]any{}
-			if len(v) > 0 {
-				m["outcome"] = encodeCodeExecutionOutcome(v[0])
-			}
-			if len(v) > 1 {
-				m["output"] = v[1]
-			}
-			if len(v) > 2 {
-				if id, ok := v[2].(string); ok && id != "" {
-					m["id"] = id
-				}
-			}
-			out["codeExecutionResult"] = m
-		case string:
-			out["codeExecutionResult"] = map[string]any{"outcome": "OUTCOME_OK", "output": v}
-		}
+	switch v := part.CodeExecutionResult.(type) {
+	case []any:
+		out["codeExecutionResult"] = encodeCodeTuple(v, "outcome", "output", encodeCodeExecutionOutcome)
+	case string:
+		out["codeExecutionResult"] = map[string]any{"outcome": "OUTCOME_OK", "output": part.CodeExecutionResult}
 	}
 	if part.ThoughtSignature != "" {
 		out["thoughtSignature"] = part.ThoughtSignature
@@ -220,41 +192,45 @@ func EncodeResponsePart(part domain.ResponsePart) map[string]any {
 	return out
 }
 
-func encodeExecutableCodeLanguage(v any) string {
-	if s, ok := v.(string); ok && s != "" {
-		if s == "1" {
-			return "PYTHON"
-		}
-		return s
+// Code and result tuples share [enum, payload, optional ID]. Preserve
+// an explicit null payload; a missing slot must stay absent. Enum helpers
+// return strings already boxed for the JSON map.
+func encodeCodeTuple(v []any, enumKey, payloadKey string, encodeEnum func(any) any) map[string]any {
+	out := map[string]any{}
+	if len(v) > 0 {
+		out[enumKey] = encodeEnum(v[0])
 	}
-	if n, ok := asInt(v); ok {
-		switch n {
-		case 1:
-			return "PYTHON"
-		default:
-			return "LANGUAGE_UNSPECIFIED"
+	if len(v) > 1 {
+		out[payloadKey] = v[1]
+	}
+	if len(v) > 2 {
+		if id, ok := v[2].(string); ok && id != "" {
+			out["id"] = id
 		}
+	}
+	return out
+}
+
+func encodeExecutableCodeLanguage(v any) any {
+	if s, ok := v.(string); ok && s != "" && s != "1" {
+		return v
+	}
+	if n, ok := asInt(v); ok && n != 1 {
+		return "LANGUAGE_UNSPECIFIED"
 	}
 	return "PYTHON"
 }
 
-func encodeCodeExecutionOutcome(v any) string {
+func encodeCodeExecutionOutcome(v any) any {
 	if s, ok := v.(string); ok && s != "" {
-		switch s {
-		case "1":
-			return "OUTCOME_OK"
-		case "2":
-			return "OUTCOME_FAILED"
-		case "3":
-			return "OUTCOME_DEADLINE_EXCEEDED"
-		default:
-			return s
+		// Only exact single-digit codes are aliases. Preserve other strings.
+		if len(s) != 1 || s[0] < '1' || s[0] > '3' {
+			return v
 		}
+		v = int(s[0] - '0')
 	}
-	if n, ok := asInt(v); ok {
+	if n, ok := asInt(v); ok && n != 1 {
 		switch n {
-		case 1:
-			return "OUTCOME_OK"
 		case 2:
 			return "OUTCOME_FAILED"
 		case 3:
