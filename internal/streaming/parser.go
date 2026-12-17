@@ -64,8 +64,10 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 		p.buf = bytes.TrimPrefix(p.buf, []byte(prefix))
 	}
 	var out []any
-	for p.pos < len(p.buf) {
-		if p.chunkStart >= 0 && p.pos-p.chunkStart+1 > p.maxChunk {
+	for ; p.pos < len(p.buf); p.pos++ {
+		// Include the closing byte, before parsing it. This also covers
+		// an unfinished row, even when it spans multiple reads.
+		if p.chunkStart >= 0 && p.pos-p.chunkStart >= p.maxChunk {
 			return out, ErrChunkTooLarge
 		}
 		c := p.buf[p.pos]
@@ -77,13 +79,11 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 			} else if c == '"' {
 				p.inString = false
 			}
-			p.pos++
 			continue
 		}
 		switch c {
 		case '"':
 			p.inString = true
-			p.pos++
 		case '[', '{':
 			closer := byte(']')
 			if c == '{' {
@@ -96,7 +96,6 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 			if c == '[' && len(p.stack) == 3 {
 				p.chunkStart = p.pos
 			}
-			p.pos++
 		case ']', '}':
 			if len(p.stack) == 0 || p.stack[len(p.stack)-1] != c {
 				return out, fmt.Errorf("upstream JSON stream is unbalanced")
@@ -104,9 +103,6 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 			p.stack = p.stack[:len(p.stack)-1]
 			if c == ']' && len(p.stack) == 2 && p.chunkStart >= 0 {
 				raw := p.buf[p.chunkStart : p.pos+1]
-				if len(raw) > p.maxChunk {
-					return out, ErrChunkTooLarge
-				}
 				p.emitFrom = p.pos + 1
 				p.chunkStart = -1
 				if !utf8.Valid(raw) {
@@ -117,9 +113,7 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 					return out, err
 				}
 				var chunk any
-				dec := json.NewDecoder(bytes.NewReader(raw))
-				dec.UseNumber()
-				if err := dec.Decode(&chunk); err != nil {
+				if err := decodeChunk(raw, &chunk); err != nil {
 					// Some providers send an actual LF/TAB inside a string. This is
 					// a structurally closed row: escape controls, but never salvage
 					// by dropping elements (that is only safe at physical EOF).
@@ -130,27 +124,26 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 						return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
 					}
 					fixed := closeJSONFragment(raw)
-					repaired := json.NewDecoder(bytes.NewReader(fixed))
-					repaired.UseNumber()
-					if err2 := repaired.Decode(&chunk); err2 != nil {
+					if err2 := decodeChunk(fixed, &chunk); err2 != nil {
 						return out, fmt.Errorf("invalid upstream JSON chunk: %w", err)
 					}
 				}
 				out = append(out, chunk)
 			}
-			p.pos++
-		default:
-			p.pos++
 		}
 	}
 	p.compact()
-	if p.chunkStart >= 0 && len(p.buf)-p.chunkStart > p.maxChunk {
-		return out, ErrChunkTooLarge
-	}
+	// Outside a row, still bound unconsumed framing and garbage.
 	if p.chunkStart < 0 && len(p.buf) > p.maxChunk {
 		return out, ErrChunkTooLarge
 	}
 	return out, nil
+}
+
+func decodeChunk(raw []byte, chunk *any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(chunk)
 }
 
 func (p *Parser) compact() {
@@ -264,9 +257,7 @@ func repairTruncatedJSON(fragment []byte) (any, error) {
 		if !json.Valid(closed) {
 			return false
 		}
-		dec := json.NewDecoder(bytes.NewReader(closed))
-		dec.UseNumber()
-		return dec.Decode(&chunk) == nil
+		return decodeChunk(closed, &chunk) == nil
 	}
 	if try(fragment) {
 		return chunk, nil

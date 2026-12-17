@@ -173,3 +173,31 @@ func TestEOFRecoveryCutOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedChunkSizeAcrossReads(t *testing.T) {
+	for _, tc := range []struct {
+		tail string
+		rows int
+		err  error
+	}{
+		{`["abcd"]]]`, 2, nil}, // closing bracket is byte eight
+		{`["abcdef`, 1, nil},
+		{`["abcde"]]]`, 1, ErrChunkTooLarge},
+		{`["abcdefg`, 1, ErrChunkTooLarge},
+		{`["abcde"}`, 1, ErrChunkTooLarge}, // size error before delimiter error
+	} {
+		data := []byte(`[[[1],` + tc.tail)
+		for split := 0; split <= len(data); split++ {
+			p := New(8)
+			rows, err := p.Feed(data[:split])
+			if err == nil {
+				var more []any
+				more, err = p.Feed(data[split:])
+				rows = append(rows, more...)
+			}
+			if err != tc.err || len(rows) != tc.rows || rows[0].([]any)[0] != json.Number("1") {
+				t.Fatalf("split %d of %q: got %v, %v", split, data, rows, err)
+			}
+		}
+	}
+}
