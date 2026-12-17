@@ -12,32 +12,38 @@ func TestPythonPortQuarantineSurvivesRestartAndMigration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			file := filepath.Join(dir, name+".json")
-			const broken = "{bad data"
-			if err := os.WriteFile(file, []byte(broken), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := NewStore(dir); err == nil {
-				t.Fatal("corrupt store was silently accepted")
-			}
-			if _, err := NewStore(dir); err == nil {
-				t.Fatal("restart mistook quarantine for a new empty store")
+			// A failed repair must not replace an earlier backup.
+			broken := []string{"{bad data", "", " \t\r\n", "null"}
+			for _, original := range broken {
+				if err := os.WriteFile(file, []byte(original), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := NewStore(dir); err == nil {
+					t.Fatal("corrupt store was silently accepted")
+				}
+				if _, err := NewStore(dir); err == nil {
+					t.Fatal("restart mistook quarantine for a new empty store")
+				}
 			}
 			backups, err := os.ReadDir(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			protected := false
+			protected := make(map[string]bool)
 			for _, entry := range backups {
 				if !strings.Contains(entry.Name(), "corrupt") {
 					continue
 				}
 				b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-				if err == nil && string(b) == broken {
-					protected = true
+				if err != nil {
+					t.Fatal(err)
 				}
+				protected[string(b)] = true
 			}
-			if !protected {
-				t.Fatal("original bytes not preserved in quarantine")
+			for _, original := range broken {
+				if !protected[original] {
+					t.Fatalf("original %q not preserved in quarantine", original)
+				}
 			}
 			valid := "{}"
 			if name == "registry" {

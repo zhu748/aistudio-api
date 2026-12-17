@@ -295,17 +295,6 @@ func (s *Store) Dir() string { return s.dir }
 func (s *Store) registryPath() string { return filepath.Join(s.dir, "registry.json") }
 func (s *Store) presetsPath() string  { return filepath.Join(s.dir, "presets.json") }
 
-func readJSON(path string, v any) error {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(b))) == 0 {
-		return fmt.Errorf("empty JSON document")
-	}
-	return json.Unmarshal(b, v)
-}
-
 // AtomicWriteJSON writes JSON atomically with 0600 permissions.
 func AtomicWriteJSON(path string, v any, compact bool) error {
 	var data []byte
