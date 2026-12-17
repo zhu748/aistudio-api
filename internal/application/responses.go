@@ -143,9 +143,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 			continue
 		}
 		replayableCalls[id] = true
-		if name := pickString(m, "name"); name != "" {
-			indexCompatCall(results.names, id, name)
-		}
+		indexCompatCall(results.names, id, pickString(m, "name"))
 	}
 	for _, item := range items {
 		m := asMap(item)
@@ -157,7 +155,7 @@ func (s *Service) ResponsesRequestFromObject(ctx context.Context, raw map[string
 			if unfinishedResponseToolItem(m) {
 				continue
 			}
-			part := openAIHistoryCall(m, pickString(m, "call_id", "id"), true)
+			part := compatHistoryCall(pickString(m, "name"), pickString(m, "call_id", "id"), m["arguments"], true)
 			if sig := claudeBlockSignature(m); sig != "" {
 				part["thoughtSignature"] = sig
 				hasExplicitSig = true

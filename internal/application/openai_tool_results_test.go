@@ -110,7 +110,7 @@ func BenchmarkToolBatchConversion(b *testing.B) {
 	}
 }
 
-func TestOpenAIHistoryArguments(t *testing.T) {
+func TestCompatHistoryArguments(t *testing.T) {
 	s := &Service{}
 	empty := map[string]any{}
 	large := map[string]any{"n": json.Number("9007199254740993")}
@@ -141,5 +141,35 @@ func TestOpenAIHistoryArguments(t *testing.T) {
 		check(tc.chat, chat, err)
 		resp, _, err := s.ResponsesRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","input":[{"type":"function_call","name":"f","call_id":"c","id":"ignored","arguments":`+tc.input+`}]}`)))
 		check(tc.responses, resp, err)
+		claude, _, err := s.ClaudeRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"f","id":"c","input":`+tc.input+`}]}]}`)))
+		check(tc.chat, claude, err)
+	}
+}
+
+func TestClaudeToolResultOwnership(t *testing.T) {
+	req, _, err := (&Service{}).ClaudeRequestFromObject(t.Context(), mustCompatObject(t, []byte(`{"model":"fixture","messages":[
+		{"role":"assistant","content":[
+			{"type":"tool_use","id":"a","name":"first"},
+			{"type":"tool_use","id":"dup","name":"left"},
+			{"type":"tool_use","id":"dup","name":"right"},
+			{"type":"tool_use","id":"","name":"unbound"}
+		]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"a","tool_name":"wrong","content":""},
+			{"type":"tool_result","tool_use_id":"dup","tool_name":"hint","is_error":true,"content":"err"},
+			{"type":"tool_result","tool_name":"unknown","content":[{"type":"text","text":""}]},
+			{"type":"tool_result","tool_use_id":"missing","content":"{}"}
+		]}
+	]}`)))
+	if err != nil || len(req.Contents) != 2 || len(req.Contents[1].Parts) != 4 {
+		t.Fatalf("unexpected history: %#v, %v", req, err)
+	}
+	p := req.Contents[1].Parts
+	first, hinted, missing := pickMap(p[0], "functionResponse"), pickMap(p[2], "functionResponse"), pickMap(p[3], "functionResponse")
+	if first["name"] != "first" || first["id"] != "a" || pickMap(first, "response")["result"] != "" ||
+		p[1]["functionResponse"] != nil || p[1]["text"] != `{"tool_result":{"name":"hint","id":"dup","payload":{"is_error":true,"result":"err"}}}` ||
+		hinted["name"] != "unknown" || hinted["id"] != nil || pickMap(hinted, "response")["result"] != nil || p[2]["_compat_name_rewritten"] != nil ||
+		missing["name"] != "unknown" || p[3]["_compat_name_rewritten"] != true || pickMap(missing, "response")["result"] != "{}" {
+		t.Fatalf("tool result lost ownership or payload: %#v", p)
 	}
 }

@@ -341,7 +341,7 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 					continue
 				}
 				id := pickString(tcm, "id")
-				part := openAIHistoryCall(fn, id, false)
+				part := compatHistoryCall(pickString(fn, "name"), id, fn["arguments"], false)
 				sig := claudeBlockSignature(tcm)
 				if sig == "" && id != "" {
 					sig = detailToolSigs[id]
@@ -393,39 +393,6 @@ func (s *Service) OpenAIRequestFromObject(ctx context.Context, raw map[string]an
 	return req, requestedModel, nil
 }
 
-func openAIHistoryCall(fn map[string]any, id string, keepRaw bool) map[string]any {
-	args, rewritten := openAIHistoryArgs(fn["arguments"], keepRaw)
-	call := map[string]any{"name": pickString(fn, "name"), "args": args}
-	if id != "" {
-		call["id"] = id
-	}
-	part := map[string]any{"functionCall": call}
-	if rewritten {
-		part["_compat_args_rewritten"] = true
-	}
-	return part
-}
-
-// Only Responses preserves malformed argument text. Both protocols flag
-// replacements, but treat missing, null and blank arguments as an empty object.
-func openAIHistoryArgs(value any, keepRaw bool) (map[string]any, bool) {
-	switch v := value.(type) {
-	case map[string]any:
-		return v, false
-	case string:
-		if strings.TrimSpace(v) == "" {
-			return map[string]any{}, false
-		}
-		if args, err := decodeObject([]byte(v)); err == nil {
-			return args, false
-		}
-		if keepRaw {
-			return map[string]any{"raw_arguments": v}, true
-		}
-	}
-	return map[string]any{}, value != nil
-}
-
 // Chat and Responses build append-only histories. Only appendTo can extend
 // a user turn in place, so a new message invalidates openTurn automatically.
 // Skipped items and system instructions do not break a group of tool results.
@@ -447,22 +414,12 @@ func (r *openAIToolResults) appendTo(req *GeminiRequest, id, hint, text string, 
 	if r.openTurn == 0 || r.openTurn != len(req.Contents) {
 		req.Contents = append(req.Contents, GeminiContent{Role: "user"})
 	}
-	name, rewritten := compatResultName(r.names, id, hint)
-	var part map[string]any
-	if legacy || ambiguousCompatID(r.names, id) {
+	part, transcript := compatHistoryResult(r.names, id, hint, response, legacy)
+	if transcript {
 		// A transcript joins the preceding batch but closes it, even when
 		// followed by inline attachments belonging to this same result.
-		part = map[string]any{"text": compatTranscript("tool_result", name, id, response)}
 		r.openTurn = 0
 	} else {
-		result := map[string]any{"name": name, "response": response}
-		if id != "" {
-			result["id"] = id
-		}
-		part = map[string]any{"functionResponse": result}
-		if rewritten {
-			part["_compat_name_rewritten"] = true
-		}
 		r.openTurn = len(req.Contents)
 	}
 	turn := &req.Contents[len(req.Contents)-1]

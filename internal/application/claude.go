@@ -60,9 +60,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 				continue
 			}
 			if pickString(bm, "type") == "tool_use" {
-				if id := pickString(bm, "id"); id != "" {
-					indexCompatCall(toolNames, id, pickString(bm, "name"))
-				}
+				indexCompatCall(toolNames, pickString(bm, "id"), pickString(bm, "name"))
 			}
 		}
 	}
@@ -169,42 +167,21 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 					content.Parts = append(content.Parts, inline)
 				}
 			case "tool_use":
-				args := map[string]any{}
-				argsRewritten := false
-				switch v := bm["input"].(type) {
-				case nil:
-				case map[string]any:
-					args = v
-				case string:
-					if strings.TrimSpace(v) != "" {
-						if parsed, err := decodeObject([]byte(v)); err == nil {
-							args = parsed
-						} else {
-							argsRewritten = true
-						}
-					}
-				default:
-					argsRewritten = true
-				}
-				call := map[string]any{"name": pickString(bm, "name"), "args": args}
-				if id := pickString(bm, "id"); id != "" {
-					call["id"] = id
-				}
-				part := map[string]any{"functionCall": call}
-				if argsRewritten {
-					part["_compat_args_rewritten"] = true
-				}
+				part := compatHistoryCall(pickString(bm, "name"), pickString(bm, "id"), bm["input"], false)
 				if sig := claudeBlockSignature(bm); sig != "" {
 					part["thoughtSignature"] = sig
 					hasExplicitSig = true
 				}
 				content.Parts = append(content.Parts, part)
 			case "tool_result":
-				name, nameRewritten := compatResultName(toolNames, pickString(bm, "tool_use_id"), pickString(bm, "tool_name"))
-				var texts []string
+				response := map[string]any{}
 				var media []map[string]any
-				if contentList, ok := bm["content"].([]any); ok {
-					for _, item := range contentList {
+				switch value := bm["content"].(type) {
+				case string:
+					response["result"] = value
+				case []any:
+					var texts []string
+					for _, item := range value {
 						im := asMap(item)
 						if im == nil {
 							continue
@@ -236,13 +213,6 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 							media = append(media, inline)
 						}
 					}
-				} else if s, ok := bm["content"].(string); ok {
-					texts = append(texts, s)
-				}
-				response := map[string]any{}
-				if text, ok := bm["content"].(string); ok {
-					response["result"] = text
-				} else {
 					nonempty := texts[:0]
 					for _, text := range texts {
 						if text != "" {
@@ -256,16 +226,7 @@ func (s *Service) ClaudeRequestFromObject(ctx context.Context, raw map[string]an
 				if isError, _ := bm["is_error"].(bool); isError {
 					response["is_error"] = true
 				}
-				resp := map[string]any{"name": name, "response": response}
-				if id := pickString(bm, "tool_use_id"); id != "" {
-					resp["id"] = id
-				}
-				part := map[string]any{"functionResponse": resp}
-				if ambiguousCompatID(toolNames, pickString(bm, "tool_use_id")) {
-					part = map[string]any{"text": compatTranscript("tool_result", name, pickString(bm, "tool_use_id"), response)}
-				} else if nameRewritten {
-					part["_compat_name_rewritten"] = true
-				}
+				part, _ := compatHistoryResult(toolNames, pickString(bm, "tool_use_id"), pickString(bm, "tool_name"), response, false)
 				content.Parts = append(content.Parts, part)
 				content.Parts = append(content.Parts, media...)
 			}

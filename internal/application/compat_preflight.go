@@ -421,20 +421,57 @@ func indexCompatCall(names map[string]string, id, name string) {
 		names[id] = ""
 	}
 }
-func compatResultName(names map[string]string, id, hint string) (string, bool) {
-	if name, seen := names[id]; id != "" && seen {
-		if name != "" {
-			return name, false
-		}
-		if hint == "" {
-			hint = "unknown"
-		}
-		return hint, true
+
+func compatHistoryCall(name, id string, input any, keepRaw bool) map[string]any {
+	args, rewritten := compatHistoryArgs(input, keepRaw)
+	call := map[string]any{"name": name, "args": args}
+	if id != "" {
+		call["id"] = id
 	}
-	if hint != "" {
-		return hint, false
+	part := map[string]any{"functionCall": call}
+	if rewritten {
+		part["_compat_args_rewritten"] = true
 	}
-	return "unknown", true
+	return part
+}
+
+// Only Responses preserves malformed argument text. All three adapters flag
+// replacements, but treat missing, null and blank arguments as an empty object.
+func compatHistoryArgs(value any, keepRaw bool) (map[string]any, bool) {
+	switch v := value.(type) {
+	case map[string]any:
+		return v, false
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return map[string]any{}, false
+		}
+		if args, err := decodeObject([]byte(v)); err == nil {
+			return args, false
+		}
+		if keepRaw {
+			return map[string]any{"raw_arguments": v}, true
+		}
+	}
+	return map[string]any{}, value != nil
+}
+
+// A missing ID or an unindexed call can still use a hint. A conflicting
+// ID has an empty entry in names and must never produce a function response.
+func compatHistoryResult(names map[string]string, id, hint string, response map[string]any, legacy bool) (part map[string]any, transcript bool) {
+	owner, seen := names[id]
+	name := cmp.Or(owner, hint, "unknown")
+	if legacy || (seen && owner == "") {
+		return map[string]any{"text": compatTranscript("tool_result", name, id, response)}, true
+	}
+	result := map[string]any{"name": name, "response": response}
+	if id != "" {
+		result["id"] = id
+	}
+	part = map[string]any{"functionResponse": result}
+	if owner == "" && hint == "" {
+		part["_compat_name_rewritten"] = true
+	}
+	return part, false
 }
 
 // The Python request models also accept numeric strings for integer budgets.
@@ -459,9 +496,4 @@ func compatTranscript(kind, name, id string, payload any) string {
 		entry.ID = &id
 	}
 	return cmp.Or(wire.CompactJSON(map[string]record{kind: entry}), name)
-}
-
-func ambiguousCompatID(names map[string]string, id string) bool {
-	name, ok := names[id]
-	return id != "" && ok && name == ""
 }
