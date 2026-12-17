@@ -2,6 +2,7 @@ package wire
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -140,5 +141,37 @@ func TestEncodePreservesRawExtensionWithoutMutatingInput(t *testing.T) {
 	}
 	if CompactJSON(raw) != before {
 		t.Fatal("Encode modified the caller's raw slots")
+	}
+}
+
+func TestBuildRequestToolSelection(t *testing.T) {
+	long := strings.Repeat("天气", 12)
+	short := WireFunctionName(long)
+	builtin := []any{[]any{}}
+	first, second := []any{short, "first"}, []any{long, "second"}
+	group := func(decls ...any) []any { return []any{nil, decls, "extra"} }
+	tools := []any{group(first, []any{"omit"}, second), builtin, group([]any{"other"})}
+	before := CompactJSON(tools)
+	for _, tc := range []struct {
+		mode  int
+		names []any
+		want  []any
+	}{
+		{3, []any{long}, nil},
+		{1, []any{}, tools},
+		{2, []any{long, long}, []any{group(first, second), builtin}},
+		{2, []any{short}, []any{group(first, second), builtin}},
+		{2, []any{"absent"}, []any{builtin}},
+	} {
+		req, err := BuildRequest(BuildRequestParams{Tools: tools, ToolConfig: []any{nil, []any{tc.mode, tc.names}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := CompactJSON(req.Tools), CompactJSON(tc.want); got != want {
+			t.Errorf("mode %d names %v: got %s, want %s", tc.mode, tc.names, got, want)
+		}
+		if CompactJSON(tools) != before {
+			t.Fatal("modified the original tools")
+		}
 	}
 }

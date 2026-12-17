@@ -64,6 +64,15 @@ const (
 	GCUnknownFlag45      = 45
 )
 
+// Function calling configuration and declaration indexes.
+const (
+	toolCallingConfig = 1
+	callingMode       = 0
+	callingNames      = 1
+	toolDeclarations  = 1
+	declarationName   = 0
+)
+
 // Schema indexes.
 const (
 	SchemaType             = 0

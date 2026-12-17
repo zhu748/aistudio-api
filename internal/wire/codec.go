@@ -3,6 +3,7 @@ package wire
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 
 	"aistudioapi/internal/modeldefs"
@@ -129,18 +130,19 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 		gc.Set(GCThinkingConfig, modeldefs.BrowserDefaultThinkingWire(model))
 	}
 	if !lockedThinking {
-		if snapped := modeldefs.SnapThinkingWireToModel(model, toAnySlice(gc.Get(GCThinkingConfig))); len(snapped) == 0 {
+		thinking, _ := gc.Get(GCThinkingConfig).([]any)
+		if snapped := modeldefs.SnapThinkingWireToModel(model, thinking); len(snapped) == 0 {
 			gc.Set(GCThinkingConfig, nil)
 		} else {
 			gc.Set(GCThinkingConfig, snapped)
 		}
 	}
-	if gc.Get(GCUnknownFlag13) == nil && !intInSlice(defaults.ClearGenerationConfigIndexes, GCUnknownFlag13) {
+	if gc.Get(GCUnknownFlag13) == nil && !slices.Contains(defaults.ClearGenerationConfigIndexes, GCUnknownFlag13) {
 		if flag, ok := modeldefs.ModelUnknownFlag13(model); ok {
 			gc.Set(GCUnknownFlag13, flag)
 		}
 	}
-	if gc.Get(GCUnknownFlag45) == nil && !intInSlice(defaults.ClearGenerationConfigIndexes, GCUnknownFlag45) {
+	if gc.Get(GCUnknownFlag45) == nil && !slices.Contains(defaults.ClearGenerationConfigIndexes, GCUnknownFlag45) {
 		if flag, ok := modeldefs.ModelUnknownFlag45(model); ok {
 			gc.Set(GCUnknownFlag45, flag)
 		}
@@ -158,65 +160,6 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 	}
 	gc.Values = TrimTrailingNil(gc.Values)
 
-	effectiveTools := p.Tools
-	if p.ToolConfig != nil {
-		noneMode := false
-		var allowedNames []string
-		if len(p.ToolConfig) > 1 {
-			if inner, ok := p.ToolConfig[1].([]any); ok && len(inner) > 0 {
-				if mode, ok := asInt(inner[0]); ok && mode == 3 {
-					noneMode = true
-				} else if len(inner) > 1 {
-					if names, ok := inner[1].([]any); ok {
-						for _, n := range names {
-							allowedNames = append(allowedNames, stringValue(n))
-						}
-					}
-				}
-			}
-		}
-		if noneMode {
-			effectiveTools = nil
-		} else if allowedNames != nil && effectiveTools != nil {
-			allowedSet := map[string]bool{}
-			for _, n := range allowedNames {
-				allowedSet[n] = true
-				allowedSet[WireFunctionName(n)] = true
-			}
-			var filtered []any
-			for _, t := range effectiveTools {
-				list, ok := t.([]any)
-				if !ok || len(list) <= 1 {
-					filtered = append(filtered, t)
-					continue
-				}
-				decls, ok := list[1].([]any)
-				if !ok {
-					filtered = append(filtered, t)
-					continue
-				}
-				var kept []any
-				for _, d := range decls {
-					if dl, ok := d.([]any); ok && len(dl) > 0 {
-						name := stringValue(dl[0])
-						if allowedSet[name] || allowedSet[WireFunctionName(name)] {
-							kept = append(kept, d)
-						}
-					}
-				}
-				if len(kept) > 0 {
-					entry := append([]any{}, list...)
-					entry[1] = kept
-					filtered = append(filtered, entry)
-				}
-			}
-			effectiveTools = filtered
-			if len(filtered) == 0 {
-				effectiveTools = nil
-			}
-		}
-	}
-
 	return &Request{
 		Model:             model,
 		Contents:          contents,
@@ -224,10 +167,58 @@ func BuildRequest(p BuildRequestParams) (*Request, error) {
 		GenerationConfig:  gc,
 		Snapshot:          p.Snapshot,
 		SystemInstruction: sys,
-		Tools:             effectiveTools,
+		Tools:             configuredTools(p.Tools, p.ToolConfig),
 		SessionToken:      p.SessionToken,
 		Location:          p.Location,
 	}, nil
+}
+
+// Filter declaration groups without rewriting the caller's full tool list.
+// NONE takes precedence; an empty name list does not restrict selection.
+func configuredTools(tools, config []any) []any {
+	if tools == nil || config == nil {
+		return tools
+	}
+	calling, _ := GetAt(config, toolCallingConfig).([]any)
+	if mode, ok := asInt(GetAt(calling, callingMode)); ok && mode == 3 {
+		return nil
+	}
+	names, _ := GetAt(calling, callingNames).([]any)
+	if len(names) == 0 {
+		return tools
+	}
+	allowed := map[string]bool{}
+	for _, raw := range names {
+		name := stringValue(raw)
+		allowed[name] = true
+		allowed[WireFunctionName(name)] = true
+	}
+	var filtered []any
+	for _, tool := range tools {
+		row, _ := tool.([]any)
+		decls, ok := GetAt(row, toolDeclarations).([]any)
+		if !ok {
+			filtered = append(filtered, tool)
+			continue
+		}
+		var kept []any
+		for _, decl := range decls {
+			fields, _ := decl.([]any)
+			if len(fields) == 0 {
+				continue
+			}
+			name := stringValue(fields[declarationName])
+			if allowed[name] || allowed[WireFunctionName(name)] {
+				kept = append(kept, decl)
+			}
+		}
+		if len(kept) > 0 {
+			entry := slices.Clone(row)
+			entry[toolDeclarations] = kept
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
 }
 
 func safetyToAny(settings [][]any) []any {
@@ -239,16 +230,6 @@ func safetyToAny(settings [][]any) []any {
 		out = append(out, s)
 	}
 	return out
-}
-
-func toAnySlice(v any) []any {
-	if v == nil {
-		return nil
-	}
-	if s, ok := v.([]any); ok {
-		return s
-	}
-	return nil
 }
 
 func asInt(v any) (int, bool) {
@@ -265,15 +246,6 @@ func asInt(v any) (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-func intInSlice(list []int, v int) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
 
 func equalAny(a, b any) bool {
