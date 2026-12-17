@@ -4,6 +4,8 @@ import { integerInput } from './integerInput.ts'
 
 type LoggingConfig = Partial<UpdateLoggingConfigResponse>
 
+export const defaultSnapshotKeep = 10
+
 // Match Go's strings.TrimSpace for blank input; leave nonblank paths to the server.
 const blankDirectory = (text: string) => /^\p{White_Space}*$/u.test(text)
 
@@ -14,7 +16,7 @@ function formValues(cfg: LoggingConfig) {
     dump_to_file: Boolean(cfg.dump_to_file),
     // Unset on the server is valid and distinct from an unfinished edit ('').
     dump_dir: cfg.dump_dir && !blankDirectory(cfg.dump_dir) ? cfg.dump_dir : undefined,
-    upstream_snapshot_keep: String(cfg.upstream_snapshot_keep ?? 10),
+    upstream_snapshot_keep: String(cfg.upstream_snapshot_keep ?? defaultSnapshotKeep),
   }
 }
 
@@ -58,11 +60,6 @@ export function useLoggingDraft(initial: LoggingConfig) {
     edit('upstream_snapshot_keep', String(keep ?? text))
     // Both empty and badInput block saving. Only an actual clear offers a reset.
     snapshotEdit.value = { text, invalid: keep === undefined, cleared: value === null }
-  }
-
-  function editSnapshotKeep(value: string | number | null) {
-    // Only an explicit reset, not deleting the last digit, requests the default.
-    inputSnapshotKeep(value ?? 10)
   }
 
   function receive(cfg: LoggingConfig, saved = false) {
@@ -124,6 +121,6 @@ export function useLoggingDraft(initial: LoggingConfig) {
 
   return {
     form, debugEnvActive, edit, directoryInvalid, undoDirectory,
-    editSnapshotKeep, snapshotEdit, inputSnapshotKeep, receive, beginSave, endSave,
+    snapshotEdit, inputSnapshotKeep, receive, beginSave, endSave,
   }
 }

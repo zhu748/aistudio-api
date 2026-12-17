@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { useLoggingDraft } from '../src/components/settings/useLoggingDraft.ts'
+import { defaultSnapshotKeep, useLoggingDraft } from '../src/components/settings/useLoggingDraft.ts'
 
 const initial = {
   log_level: 'INFO', dump_requests: false, dump_to_file: false,
@@ -189,31 +189,38 @@ test('fractional or incomplete retention never saves, even when Number rounds to
     '-0.1', '1.5', '1000.9', '0.0000001', '1e-999', '-1e-400', '2.0000000000000001',
     '1000.00000000000001', '1001', '1e100000', '', '-', '+1', '1e', '17x', '0x11',
   ]) {
-    d.editSnapshotKeep(raw)
+    d.inputSnapshotKeep(raw)
     expect(() => d.beginSave()).toThrow('0-1000')
     d.endSave()
     expect(d.form.value.upstream_snapshot_keep).toBe(raw)
   }
-  d.editSnapshotKeep('1e2')
+  d.inputSnapshotKeep('1e2')
   expect(d.beginSave()).toEqual({ level: 'WARNING', upstream_snapshot_keep: 100 })
 })
 
 test('exact retention equivalents stay clean, including during a save; clearing is explicit', () => {
   const d = useLoggingDraft(initial)
   for (const raw of ['17.0', '0017', '1700e-2', '.17e2']) {
-    d.editSnapshotKeep(raw)
+    d.inputSnapshotKeep(raw)
     expect(d.beginSave()).toBeUndefined()
   }
-  d.editSnapshotKeep('1.000e3')
+  d.inputSnapshotKeep('1.000e3')
   expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 1000 })
-  d.editSnapshotKeep('170e-1') // Later edit returns to the pre-save count.
+  d.inputSnapshotKeep('170e-1') // Later edit returns to the pre-save count.
   d.receive({ ...initial, upstream_snapshot_keep: 1000 }, true)
   d.endSave()
   expect(d.form.value.upstream_snapshot_keep).toBe('17')
-  d.editSnapshotKeep('-0.00')
+  d.inputSnapshotKeep('-0.00')
   expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 0 })
   d.endSave()
-  d.editSnapshotKeep(null) // Only a genuinely empty native input emits null.
+  d.inputSnapshotKeep('')
+  expect(d.snapshotEdit.value).toEqual({ text: '', invalid: true, cleared: false })
+  expect(() => d.beginSave()).toThrow('0-1000')
+  d.inputSnapshotKeep(null) // Only a genuinely empty native input emits null.
+  expect(d.snapshotEdit.value).toEqual({ text: '', invalid: true, cleared: true })
+  expect(() => d.beginSave()).toThrow('0-1000')
+  d.inputSnapshotKeep(defaultSnapshotKeep) // Reset is an explicit action, not a clear.
+  expect(d.snapshotEdit.value).toEqual({ text: '10', invalid: false, cleared: false })
   expect(d.beginSave()).toEqual({ upstream_snapshot_keep: 10 })
 })
 

@@ -6,7 +6,7 @@ import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.
 import { useLoggingWrites, type LoggingAction } from '@/stores/loggingWrites.ts'
 import { systemApi } from '@/api/system.ts'
 import { operationsApi } from '@/api/operations.ts'
-import { useLoggingDraft } from './useLoggingDraft.ts'
+import { defaultSnapshotKeep, useLoggingDraft } from './useLoggingDraft.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { SystemConfig } from '@/types/system.ts'
 import SettingsCardHeader from './SettingsCardHeader.vue'
@@ -354,9 +354,9 @@ async function handleWrite(action: LoggingAction) {
               请输入条数，或
               <Button
                 size="xs"
-                @click="draft.editSnapshotKeep(null)"
+                @click="draft.inputSnapshotKeep(defaultSnapshotKeep)"
               >
-                使用默认值 10
+                使用默认值 {{ defaultSnapshotKeep }}
               </Button>
             </template>
             <template v-else>

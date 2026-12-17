@@ -7,34 +7,28 @@ export interface ReconnectConfig {
   source: 'default' | 'yaml' | 'env' | 'invalid'
   base_revision: string | null
 }
-export interface SystemConfig extends ConfigYamlSource {
+interface LoggingWriteFields {
+  dump_requests: boolean
+  dump_to_file: boolean
+  dump_dir: string
+  upstream_snapshot_keep: number
+}
+interface LoggingConfig extends LoggingWriteFields {
+  log_level: string
+  debug_env_active: boolean
+}
+export interface SystemConfig extends ConfigYamlSource, Partial<LoggingConfig> {
   port: number
   proof_server_url?: string
   proxy_configured: boolean
   auth_enabled: boolean
   web_password_set?: boolean
-  log_level?: string
-  dump_requests?: boolean
-  debug_env_active?: boolean
-  dump_to_file?: boolean
-  dump_dir?: string
-  upstream_snapshot_keep?: number
 }
-export interface UpdateLoggingConfigRequest {
+export interface UpdateLoggingConfigRequest extends Partial<LoggingWriteFields> {
   level?: string
-  dump_requests?: boolean
-  dump_to_file?: boolean
-  dump_dir?: string
-  upstream_snapshot_keep?: number
 }
-export interface UpdateLoggingConfigResponse {
+export interface UpdateLoggingConfigResponse extends LoggingConfig {
   ok: boolean
-  log_level: string
-  dump_requests: boolean
-  debug_env_active: boolean
-  dump_to_file: boolean
-  dump_dir: string
-  upstream_snapshot_keep: number
 }
 
 export interface HealthCheckResponse {
