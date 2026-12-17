@@ -46,16 +46,11 @@ func streamRequested(raw map[string]any) bool {
 }
 
 func compatTruthy(v any) bool {
-	if flag, ok := v.(bool); ok {
+	if s, ok := v.(string); ok {
+		flag, _ := application.CompatBoolString(strings.TrimSpace(s))
 		return flag
 	}
-	if s, ok := v.(string); ok {
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "1", "true", "yes", "on", "y", "t":
-			return true
-		}
-	}
-	return false
+	return v == true
 }
 
 // Only generation requests use this preflight. Claude token counting has

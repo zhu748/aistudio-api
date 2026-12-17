@@ -267,35 +267,36 @@ func (c *shapeCheck) list(v any, path shapePath, kind fieldKind) {
 	}
 }
 
-// CompatStreamFlag mirrors Pydantic's non-strict bool, which accepts exact
-// words with any case but does not trim or accept numeric values other than 0/1.
+// CompatBoolString accepts the same exact words in query and body fields.
+// Only callers whose field permits surrounding spaces should trim them.
+func CompatBoolString(s string) (bool, bool) {
+	// EqualFold alone also accepts non-ASCII equivalents such as "yeſ".
+	is := func(word string) bool { return len(s) == len(word) && strings.EqualFold(s, word) }
+	switch {
+	case s == "1", is("true"), is("t"), is("yes"), is("y"), is("on"):
+		return true, true
+	case s == "0", is("false"), is("f"), is("no"), is("n"), is("off"):
+		return false, true
+	}
+	return false, false
+}
+
+// CompatStreamFlag also accepts literal booleans and numeric zero or one.
 func CompatStreamFlag(v any) (bool, bool) {
 	switch x := v.(type) {
 	case bool:
 		return x, true
 	case string:
-		switch strings.ToLower(x) {
-		case "1", "true", "t", "yes", "y", "on":
-			return true, true
-		case "0", "false", "f", "no", "n", "off":
-			return false, true
-		}
+		return CompatBoolString(x)
 	case json.Number:
-		if n, err := x.Float64(); err == nil && (n == 0 || n == 1) {
-			return n == 1, true
-		}
+		n, err := x.Float64()
+		return n == 1, err == nil && (n == 0 || n == 1)
 	case int:
-		if x == 0 || x == 1 {
-			return x == 1, true
-		}
+		return x == 1, x == 0 || x == 1
 	case int64:
-		if x == 0 || x == 1 {
-			return x == 1, true
-		}
+		return x == 1, x == 0 || x == 1
 	case float64:
-		if x == 0 || x == 1 {
-			return x == 1, true
-		}
+		return x == 1, x == 0 || x == 1
 	}
 	return false, false
 }
@@ -345,6 +346,17 @@ func shapeNumber(v any) (float64, string) {
 	return n, ""
 }
 
+// CompatIntegerDigits normalizes signed decimal text or returns "" for
+// invalid syntax. Callers apply their own range and overflow rules.
+func CompatIntegerDigits(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !shapeInteger.MatchString(s) {
+		return ""
+	}
+	digits, _, _ := strings.Cut(s, ".")
+	return strings.ReplaceAll(digits, "_", "")
+}
+
 func shapeInt(v any, countOnly bool) (any, string) {
 	const integer = "Input should be a valid integer"
 	var digits string
@@ -360,12 +372,10 @@ func shapeInt(v any, countOnly bool) (any, string) {
 	case int64:
 		digits = strconv.FormatInt(x, 10)
 	case string:
-		s := strings.TrimSpace(x)
-		if !shapeInteger.MatchString(s) {
+		digits = CompatIntegerDigits(x)
+		if digits == "" {
 			return nil, integer + ", unable to parse string as an integer"
 		}
-		digits, _, _ = strings.Cut(s, ".")
-		digits = strings.ReplaceAll(digits, "_", "")
 	case json.Number:
 		if !strings.ContainsAny(x.String(), ".eE") {
 			digits = x.String()
@@ -378,9 +388,9 @@ func shapeInt(v any, countOnly bool) (any, string) {
 		return nil, integer
 	}
 	if digits != "" {
-		n, err := strconv.ParseInt(digits, 10, strconv.IntSize)
+		n, err := strconv.Atoi(digits)
 		if err == nil {
-			return int(n), ""
+			return n, ""
 		}
 		if countOnly {
 			return v, ""

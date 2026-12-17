@@ -140,3 +140,39 @@ func TestCompatGenerationRejectsInvalidJSONBeforeShape(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryAndBodyScalarBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		raw             string
+		want            int
+		queryOK, bodyOK bool
+	}{
+		{" +1_2.00 ", 12, true, true}, {"0", 0, false, true}, {"201", 201, false, true},
+		{"1__2", 0, false, false}, {"12.0_0", 0, false, false}, {"1e2", 0, false, false},
+	} {
+		q := operationalQuery{values: map[string]string{"page_size": tc.raw}}
+		size := q.intRange("page_size", 50, 1, 200)
+		body := map[string]any{"model": "fixture", "max_output_tokens": tc.raw}
+		err := application.NormalizeGenerationShape(body, application.ResponseShape)
+		if (q.err == nil) != tc.queryOK || (tc.queryOK && size != tc.want) ||
+			(err == nil) != tc.bodyOK || (tc.bodyOK && body["max_output_tokens"] != tc.want) {
+			t.Errorf("%q: size=%d (%v), body=%v (%v)", tc.raw, size, q.err, body, err)
+		}
+	}
+	q := operationalQuery{values: map[string]string{"summary": " ON "}}
+	if q.boolean("summary") || q.err == nil || !compatTruthy(" ON ") || compatTruthy(json.Number("1")) {
+		t.Error("only include_usage trims spaces, and it does not accept JSON numbers")
+	}
+	for _, bad := range []string{" ON ", "yeſ", "falſe"} {
+		if _, ok := application.CompatStreamFlag(bad); ok {
+			t.Errorf("unexpected boolean alias %q", bad)
+		}
+	}
+	q = operationalQuery{values: map[string]string{"summary": "YeS", "since": "1e999"}}
+	if !q.boolean("summary") || q.err != nil {
+		t.Error("mixed-case boolean rejected")
+	}
+	if q.nonnegative("since") != 0 || q.err == nil {
+		t.Error("overflowed query number accepted")
+	}
+}
