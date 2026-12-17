@@ -517,18 +517,11 @@ func TestMediaSSRFAndDataURLAndResponseEnumsAndStats(t *testing.T) {
 		t.Fatalf("unexpected code execution encoding: %#v", part)
 	}
 
-	// Stats.Report models must be a map keyed by model ID.
+	// Recorded model IDs must be normalized before taking a snapshot.
 	st := NewStats("", false, "UTC")
 	st.Record("models/gemini-3.7-flash", "success", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, "STOP")
-	report := st.Report()
-	raw, _ := json.Marshal(report)
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
-	}
-	modelsMap, ok := decoded["models"].(map[string]any)
-	if !ok || modelsMap["gemini-3.7-flash"] == nil {
-		t.Fatalf("expected models as map keyed by model id, got %T: %#v", decoded["models"], decoded["models"])
+	if got := st.Snapshot()["gemini-3.7-flash"]; got.TotalTokens != 15 || got.Requests != 1 {
+		t.Fatalf("expected counters for normalized model id, got %#v", got)
 	}
 }
 

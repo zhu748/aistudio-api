@@ -208,37 +208,3 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 	item.LastUsed = &now
 	s.stateGen++
 }
-
-// StatsReport keeps the snapshot typed so consumers can add their own
-// breakdown without allocating a separate field map for every model.
-type StatsReport struct {
-	Models map[string]ModelStatsItem `json:"models"`
-	Totals map[string]int            `json:"totals"`
-}
-
-// Report returns model usage and totals from a single snapshot.
-func (s *Stats) Report() StatsReport {
-	snap := s.Snapshot()
-	if s == nil {
-		return StatsReport{Models: snap, Totals: map[string]int{}}
-	}
-	var total ModelStatsItem
-	for _, v := range snap {
-		total.Requests += v.Requests
-		total.Success += v.Success
-		total.RateLimited += v.RateLimited
-		total.Errors += v.Errors
-		total.PromptTokens += v.PromptTokens
-		total.CompletionTokens += v.CompletionTokens
-		total.ReasoningTokens += v.ReasoningTokens
-		total.CachedTokens += v.CachedTokens
-		total.TotalTokens += v.TotalTokens
-	}
-	return StatsReport{Models: snap, Totals: map[string]int{
-		"requests": total.Requests, "success": total.Success,
-		"rate_limited": total.RateLimited, "errors": total.Errors,
-		"prompt_tokens": total.PromptTokens, "completion_tokens": total.CompletionTokens,
-		"reasoning_tokens": total.ReasoningTokens, "cached_tokens": total.CachedTokens,
-		"total_tokens": total.TotalTokens,
-	}}
-}

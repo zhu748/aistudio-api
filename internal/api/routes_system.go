@@ -21,7 +21,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 		return
 	}
-	stats := s.Stats.Report()
+	collector := s.Stats
+	stats := collector.Snapshot()
 	var allAccounts []accounts.Meta
 	if s.Store != nil {
 		allAccounts = s.Store.List()
@@ -31,16 +32,41 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		AccountBreakdown []statsRow `json:"account_breakdown"`
 		application.ModelStatsItem
 	}
-	models := make(map[string]modelReport, len(stats.Models))
-	for name, value := range stats.Models {
+	models := make(map[string]modelReport, len(stats))
+	var total struct {
+		CachedTokens     int `json:"cached_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		Errors           int `json:"errors"`
+		PromptTokens     int `json:"prompt_tokens"`
+		RateLimited      int `json:"rate_limited"`
+		ReasoningTokens  int `json:"reasoning_tokens"`
+		Requests         int `json:"requests"`
+		Success          int `json:"success"`
+		TotalTokens      int `json:"total_tokens"`
+	}
+	for name, value := range stats {
+		total.CachedTokens += value.CachedTokens
+		total.CompletionTokens += value.CompletionTokens
+		total.Errors += value.Errors
+		total.PromptTokens += value.PromptTokens
+		total.RateLimited += value.RateLimited
+		total.ReasoningTokens += value.ReasoningTokens
+		total.Requests += value.Requests
+		total.Success += value.Success
+		total.TotalTokens += value.TotalTokens
 		key := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "models/")
 		models[name] = modelReport{
 			AccountBreakdown: statsRows(allAccounts, rotation, key, true),
 			ModelStatsItem:   value,
 		}
 	}
+	// A missing collector historically returns {}, not nine zero counters.
+	var totals any = struct{}{}
+	if collector != nil {
+		totals = total
+	}
 	s.writeJSON(w, 200, map[string]any{
-		"models": models, "totals": stats.Totals,
+		"models": models, "totals": totals,
 		"accounts": statsRows(allAccounts, rotation, "", false),
 		"enabled":  true, "mode": rotation.Strategy, "rotation": rotation.Accounts,
 		"upstream_keepalive": transport.H2PingStatus(),

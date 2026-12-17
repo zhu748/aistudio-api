@@ -37,7 +37,7 @@ func TestStatsReasoningPrefersPresentDetails(t *testing.T) {
 	for _, details := range []any{nil, map[string]any{}, map[string]any{"reasoning_tokens": 2}} {
 		stats.Record("m", "success", map[string]any{"reasoning_tokens": 7, "completion_tokens_details": details}, "")
 	}
-	if got := stats.Report().Totals["reasoning_tokens"]; got != 7+0+2 {
+	if got := stats.Snapshot()["m"].ReasoningTokens; got != 7+0+2 {
 		t.Fatalf("reasoning tokens: got %d, want 9", got)
 	}
 }

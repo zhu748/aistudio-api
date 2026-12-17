@@ -177,6 +177,40 @@ func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
 	}
 }
 
+func TestStatsModelTotals(t *testing.T) {
+	srv := &Server{}
+	check := func(want map[string]int, names ...string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.handleStats(w, httptest.NewRequest(http.MethodGet, "/stats", nil))
+		var got struct {
+			Models map[string]application.ModelStatsItem
+			Totals map[string]int
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK ||
+			!reflect.DeepEqual(got.Totals, want) || got.Models == nil || len(got.Models) != len(names) {
+			t.Fatalf("stats: %d %v %s", w.Code, err, w.Body)
+		}
+		for _, name := range names {
+			if got.Models[name].Requests == 0 {
+				t.Errorf("missing model %q", name)
+			}
+		}
+	}
+	check(map[string]int{})
+	srv.Stats = application.NewStats("", false, "UTC")
+	check(map[string]int{"cached_tokens": 0, "completion_tokens": 0, "errors": 0,
+		"prompt_tokens": 0, "rate_limited": 0, "reasoning_tokens": 0, "requests": 0,
+		"success": 0, "total_tokens": 0})
+	srv.Stats.Record("models/Foo", "success", map[string]any{"prompt_tokens": 11, "completion_tokens": 6, "cached_tokens": 4, "total_tokens": 23}, "STOP")
+	srv.Stats.Record("Bar", "rate_limited", nil, "")
+	srv.Stats.Record("foo", "error", nil, "")
+	srv.Stats.Record("bar", "success", map[string]any{"completion_tokens": 3, "reasoning_tokens": 2}, "STOP")
+	check(map[string]int{"cached_tokens": 4, "completion_tokens": 9, "errors": 1,
+		"prompt_tokens": 11, "rate_limited": 1, "reasoning_tokens": 2, "requests": 4,
+		"success": 2, "total_tokens": 26}, "foo", "bar")
+}
+
 // Persisted stats keep their original model keys. Match them against
 // normalized daily counters, even after a quota edit puts usage above 100%.
 func TestStatsRestoredModelAndDailyUsageAgree(t *testing.T) {
