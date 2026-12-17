@@ -51,6 +51,16 @@ func TestSurrogateEscapesAfterPlainText(t *testing.T) {
 		{`\ud800\uDC`, true, false},
 		{`\ud800\uDC`, false, true},
 		{`\ud800\uDB`, true, true},
+		{`\ud7FF\uE000`, false, false},
+		{`\uD8Af\udCaF\udBff\uDf00`, false, false},
+		{`\udbff\uDc00\uDC00`, true, true},
+		{`\udBff\uDg00`, true, true},
+		{`\uDbff\uDF0x`, false, true},
+		{`\uD800\uDCg`, true, true},
+		{`\uD80\uDc00`, false, true}, // Re-scan inside a malformed escape.
+		{`\ud800\\udc00`, true, true},
+		{`\ud800\uDC00\ud800\udc0`, true, false},
+		{`\ud800\uDC00\ud800\udc0`, false, true},
 	} {
 		raw := prefix + tc.suffix
 		for _, err := range []error{

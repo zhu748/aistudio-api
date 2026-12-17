@@ -34,88 +34,53 @@ func ValidateJSONSurrogates[T ~string | ~[]byte](text T, allowEOF bool) error {
 			i += 2
 			continue
 		}
-		if i+6 > len(text) || !isHex4(text[i+2:i+6]) {
+		// Leave malformed escapes to the JSON decoder. Never skip
+		// another backslash among the invalid digits.
+		if i+6 > len(text) || !validHexDigits(text[i+2:i+6]) {
 			i++
 			continue
 		}
-		code := hexVal(text[i+2])<<12 | hexVal(text[i+3])<<8 | hexVal(text[i+4])<<4 | hexVal(text[i+5])
-		if code >= 0xDC00 && code <= 0xDFFF {
-			return fmt.Errorf("Invalid upstream JSON: unpaired Unicode surrogate")
-		}
-		if code >= 0xD800 && code <= 0xDBFF {
-			// High surrogate must be immediately followed by a low surrogate escape.
-			if i+12 <= len(text) && text[i+6] == '\\' && text[i+7] == 'u' && isHex4(text[i+8:i+12]) {
-				low := hexVal(text[i+8])<<12 | hexVal(text[i+9])<<8 | hexVal(text[i+10])<<4 | hexVal(text[i+11])
-				if low >= 0xDC00 && low <= 0xDFFF {
-					i += 12
-					continue
-				}
-			}
-			if allowEOF && i+6 == len(text) {
-				i += 6
-				continue
-			}
-			if allowEOF {
-				// Allow only a genuine truncated low-surrogate escape prefix at physical EOF.
-				rest := text[i+6:]
-				if isLowSurrogatePrefix(rest) {
-					i = len(text)
-					continue
-				}
-			}
-			return fmt.Errorf("Invalid upstream JSON: unpaired Unicode surrogate")
-		}
+		first, second := text[i+2], text[i+3]
 		i += 6
+		// Only D8xx–DBxx (high) and DCxx–DFxx (low) need pairing.
+		// All verified hex digits other than 0–7 sort at or above 8.
+		if (first != 'd' && first != 'D') || second < '8' {
+			continue
+		}
+		rest := text[i:]
+		if isLowSurrogateDigit(second) || !matchesLowSurrogate(rest, allowEOF) {
+			return fmt.Errorf("Invalid upstream JSON: unpaired Unicode surrogate")
+		}
+		i += min(6, len(rest))
 	}
 	return nil
 }
 
-func isLowSurrogatePrefix[T ~string | ~[]byte](rest T) bool {
-	if len(rest) == 0 || len(rest) >= 6 {
-		return false
-	}
-	if rest[0] != '\\' {
-		return false
-	}
-	if len(rest) >= 2 && rest[1] != 'u' {
-		return false
-	}
-	if len(rest) >= 3 && rest[2] != 'd' && rest[2] != 'D' {
-		return false
-	}
-	if len(rest) >= 4 {
-		c := rest[3]
-		if !((c >= 'c' && c <= 'f') || (c >= 'C' && c <= 'F')) {
-			return false
-		}
-	}
-	if len(rest) >= 5 {
-		c := rest[4]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+// At physical EOF a low surrogate may be incomplete, but every available
+// byte must match the same escape as in a complete pair.
+func matchesLowSurrogate[T ~string | ~[]byte](s T, allowEOF bool) bool {
+	return (len(s) >= 6 || allowEOF) &&
+		(len(s) == 0 || s[0] == '\\') &&
+		(len(s) < 2 || s[1] == 'u') &&
+		(len(s) < 3 || s[2] == 'd' || s[2] == 'D') &&
+		(len(s) < 4 || isLowSurrogateDigit(s[3])) &&
+		(len(s) < 5 || isHex(s[4])) &&
+		(len(s) < 6 || isHex(s[5]))
+}
+
+func isLowSurrogateDigit(c byte) bool {
+	return c >= 'c' && c <= 'f' || c >= 'C' && c <= 'F'
+}
+
+func validHexDigits[T ~string | ~[]byte](s T) bool {
+	for i := 0; i < len(s); i++ {
+		if !isHex(s[i]) {
 			return false
 		}
 	}
 	return true
 }
 
-func isHex4[T ~string | ~[]byte](s T) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
-			return false
-		}
-	}
-	return len(s) == 4
-}
-
-func hexVal(c byte) int {
-	switch {
-	case c >= '0' && c <= '9':
-		return int(c - '0')
-	case c >= 'a' && c <= 'f':
-		return int(c-'a') + 10
-	case c >= 'A' && c <= 'F':
-		return int(c-'A') + 10
-	}
-	return 0
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
