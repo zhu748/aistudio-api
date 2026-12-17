@@ -87,18 +87,21 @@ func (s *Server) applyLiveProgress(rec *history.Record, nowMs int64) {
 
 func (s *Server) liveSummary(rec *history.Record, nowMs int64) history.RequestSummary {
 	tracker := s.liveObservation(rec, nowMs).tracker
-	var attempts int
-	var tokens any
-	if tracker != nil {
-		var progress requestctx.Progress
-		progress, attempts, tokens = tracker.LiveSummary()
-		applyProgress(rec, progress)
+	if tracker == nil {
+		return rec.Summary()
 	}
-	summary := rec.Summary()
-	if tracker != nil {
-		summary.AttemptCount, summary.TotalTokens = attempts, tokens
-	}
-	return summary
+	progress, attempts, tokens := tracker.LiveSummary()
+	applyProgress(rec, progress)
+	return rec.SummaryWithUsage(attempts, tokens)
+}
+
+// Only finished requests are paginated. Keep field order in sync with
+// writeCapturedPage, which streams large pages one record at a time.
+type requestList[T any] struct {
+	Items    []T `json:"items"`
+	Page     int `json:"page,omitempty"`
+	PageSize int `json:"page_size,omitempty"`
+	Total    int `json:"total"`
 }
 
 type accountNames struct{ original, display string }
@@ -275,7 +278,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			for i := range items {
 				labels.prepareSummary(&items[i])
 			}
-			s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
+			s.writeReportJSON(w, r, requestList[history.RequestSummary]{items, page, pageSize, total})
 			return
 		}
 		items, total, err := s.History.QueryPage(r.Context(), page, pageSize, filters)
@@ -288,14 +291,15 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			labels.prepareDetail(&items[i])
 			captureBytes += len(items[i].Payload) + len(items[i].ClientBody)
 		}
+		result := requestList[history.Record]{items, page, pageSize, total}
 		// Keep the ordinary path for pages with at most one capture's worth of data.
 		if len(items) > 1 && captureBytes > maxStoredPayload {
 			s.writeDownload(w, r, func(out http.ResponseWriter) {
-				writeCapturedPage(out, items, page, pageSize, total)
+				writeCapturedPage(out, result)
 			})
 			return
 		}
-		s.writeReportJSON(w, r, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize})
+		s.writeReportJSON(w, r, result)
 	case path == "/active":
 		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
@@ -314,14 +318,14 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 				out[i] = s.liveSummary(&active[i], nowMs)
 				labels.prepareSummary(&out[i])
 			}
-			s.writeReportJSON(w, r, map[string]any{"items": out, "total": len(out)})
+			s.writeReportJSON(w, r, requestList[history.RequestSummary]{Items: out, Total: len(out)})
 			return
 		}
 		for i := range active {
 			s.applyLiveProgress(&active[i], nowMs)
 			labels.prepareDetail(&active[i])
 		}
-		s.writeReportJSON(w, r, map[string]any{"items": active, "total": len(active)})
+		s.writeReportJSON(w, r, requestList[history.Record]{Items: active, Total: len(active)})
 	case path == "/stats":
 		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
@@ -492,7 +496,8 @@ func (s *Server) handleSnapshotInventory(w http.ResponseWriter, r *http.Request)
 // Consume this private page after the read transaction closes. Encode one
 // record at a time to avoid a page-sized JSON buffer during a slow download.
 // Match writeReportJSON's envelope, escaping and field order.
-func writeCapturedPage(w http.ResponseWriter, items []history.Record, page, pageSize, total int) {
+func writeCapturedPage(w http.ResponseWriter, result requestList[history.Record]) {
+	items := result.Items
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	var buf bytes.Buffer
@@ -517,7 +522,7 @@ func writeCapturedPage(w http.ResponseWriter, items []history.Record, page, page
 			flush()
 		}
 	}
-	fmt.Fprintf(&buf, `],"page":%d,"page_size":%d,"total":%d}`+"\n", page, pageSize, total)
+	fmt.Fprintf(&buf, `],"page":%d,"page_size":%d,"total":%d}`+"\n", result.Page, result.PageSize, result.Total)
 	flush()
 }
 

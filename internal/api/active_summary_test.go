@@ -39,6 +39,23 @@ func TestActiveRowsUseFinishedOrderOnTies(t *testing.T) {
 	}
 }
 
+func TestRequestListEmptyEnvelopes(t *testing.T) {
+	s, _ := newTestServer(t, "dashboard")
+	defer s.StartShutdown()
+	h := s.Handler()
+	for _, query := range []string{"summary=true", "summary=false"} {
+		for path, want := range map[string]string{
+			"/api/requests/active?":             `{"items":[],"total":0}`,
+			"/api/requests?page=3&page_size=7&": `{"items":[],"page":3,"page_size":7,"total":0}`,
+		} {
+			w := historyV2Request(h, path+query, "dashboard")
+			if w.Code != http.StatusOK || w.Body.String() != want+"\n" {
+				t.Fatalf("%s%s: %d %s", path, query, w.Code, w.Body)
+			}
+		}
+	}
+}
+
 // Compare the public summary response to the projection of the full live row.
 // Fix elapsed time so the two independent reads must agree exactly.
 func TestActiveSummaryMatchesLiveDetail(t *testing.T) {
@@ -89,8 +106,23 @@ func TestActiveSummaryMatchesLiveDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(read("?summary=true")); got != string(want)+"\n" {
+	got := read("?summary=true")
+	if string(got) != string(want)+"\n" {
 		t.Fatalf("active summary: %s want %s", got, want)
+	}
+	// In descending order: live zero, live unknown, no tracker.
+	var rows struct{ Items []history.RequestSummary }
+	if err := json.Unmarshal(got, &rows); err != nil || len(rows.Items) != 3 {
+		t.Fatalf("active counters: %v, %s", err, got)
+	}
+	for i, want := range []struct {
+		attempts int
+		tokens   any
+	}{{2, float64(0)}, {0, nil}, {1, float64(17)}} {
+		row := rows.Items[i]
+		if row.AttemptCount != want.attempts || row.TotalTokens != want.tokens {
+			t.Errorf("%s: attempts=%d, tokens=%v", row.RequestID, row.AttemptCount, row.TotalTokens)
+		}
 	}
 }
 

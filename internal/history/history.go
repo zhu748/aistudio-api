@@ -123,18 +123,24 @@ func summaryText(value string) *string {
 }
 
 func (r Record) Summary() RequestSummary {
+	total, _ := requestctx.UsageTotal(r.Usage)
+	return r.SummaryWithUsage(len(r.Attempts), total)
+}
+
+// SummaryWithUsage uses the live counters as-is, including zero attempts
+// or a yet unknown token count, instead of reading stale record counters.
+func (r *Record) SummaryWithUsage(attempts int, total any) RequestSummary {
 	elapsed := r.ElapsedMs
 	if r.Result == "running" && elapsed != nil && *elapsed == 0 {
 		elapsed = nil
 	}
-	total, _ := requestctx.UsageTotal(r.Usage)
 	return RequestSummary{
 		RequestID: r.RequestID, StartedAt: r.StartedAt, Model: r.Model,
 		RequestedModel: summaryText(r.RequestedModel), Protocol: summaryText(r.Protocol),
 		AccountID: r.AccountID, AccountName: summaryText(r.AccountName), KeyID: r.KeyID,
 		Result: r.Result, DeliveryState: summaryText(r.DeliveryState), Stage: summaryText(r.Stage),
 		StatusCode: r.StatusCode, IsStream: r.IsStream, ElapsedMs: elapsed,
-		FirstByteMs: r.FirstByteMs, AttemptCount: len(r.Attempts), TotalTokens: total,
+		FirstByteMs: r.FirstByteMs, AttemptCount: attempts, TotalTokens: total,
 	}
 }
 
