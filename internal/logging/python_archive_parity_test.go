@@ -31,9 +31,9 @@ func TestUpgradeReadsPythonAndGoArchivesInTimestampOrder(t *testing.T) {
 		first  string
 		second string
 	}{{"asc", 1, "runtime.jsonl.1:0", "logs.jsonl:0"}, {"asc", 2, "runtime.jsonl:0", "runtime.jsonl.1:1"}, {"desc", 1, "logs.jsonl:1", "runtime.jsonl.1:1"}, {"desc", 2, "runtime.jsonl:0", "logs.jsonl:0"}} {
-		rows, total, _, err := QueryArchiveContext(t.Context(), "INFO", "", tc.order, "model", "", "", "", tc.page, 2)
-		if err != nil || total != 5 || len(rows) != 2 || rows[0].Message != tc.first || rows[1].Message != tc.second {
-			t.Fatalf("%s page %d = %+v, total %d: %v", tc.order, tc.page, rows, total, err)
+		result, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", tc.order, "model", "", "", "", tc.page, 2, false)
+		if err != nil || result.Total != 5 || len(result.Entries) != 2 || result.Entries[0].Message != tc.first || result.Entries[1].Message != tc.second {
+			t.Fatalf("%s page %d = %+v, total %d: %v", tc.order, tc.page, result.Entries, result.Total, err)
 		}
 	}
 }

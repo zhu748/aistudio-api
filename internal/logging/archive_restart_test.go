@@ -45,13 +45,13 @@ func TestLogArchiveRestartSeparatesUnterminatedTail(t *testing.T) {
 			}
 			std.appendArchive(Entry{Level: "INFO", Message: "next", TSMs: 1})
 
-			rows, total, _, err := QueryArchiveContext(t.Context(), "INFO", "", "asc", "", "", "", "", 1, 10)
-			got := make([]string, 0, len(rows))
-			for _, row := range rows {
+			result, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "asc", "", "", "", "", 1, 10, false)
+			got := make([]string, 0, len(result.Entries))
+			for _, row := range result.Entries {
 				got = append(got, row.Message)
 			}
-			if err != nil || total != len(tc.want) || !slices.Equal(got, tc.want) {
-				t.Fatalf("archive after first append: rows=%q total=%d err=%v; want %q", got, total, err, tc.want)
+			if err != nil || result.Total != len(tc.want) || !slices.Equal(got, tc.want) {
+				t.Fatalf("archive after first append: rows=%q total=%d err=%v; want %q", got, result.Total, err, tc.want)
 			}
 		})
 	}

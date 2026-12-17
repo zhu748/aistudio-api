@@ -47,7 +47,7 @@ func TestArchivePositionsFollowOnlyTheOpenWriter(t *testing.T) {
 	for range 7 {
 		std.appendArchive(e)
 	}
-	plain, err := QueryArchivePage(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 100)
+	plain, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 100, false)
 	if err != nil || plain.Positions != nil {
 		t.Fatal("default read produced marks", err)
 	}

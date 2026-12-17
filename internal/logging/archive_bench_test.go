@@ -33,9 +33,9 @@ func benchmarkArchiveDescending(b *testing.B, page int) {
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
 	for b.Loop() {
-		rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", "", "desc", "", "", "", "", page, 100)
-		if err != nil || len(rows) != 100 || total != count {
-			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
+		result, err := QueryArchivePageWithPositions(b.Context(), "INFO", "", "desc", "", "", "", "", page, 100, false)
+		if err != nil || len(result.Entries) != 100 || result.Total != count {
+			b.Fatalf("archive returned %d rows out of %d: %v", len(result.Entries), result.Total, err)
 		}
 	}
 }
@@ -70,11 +70,11 @@ func BenchmarkArchiveFirstPageWithAppends(b *testing.B) {
 	b.Cleanup(StopArchive)
 	query := func() ([]Entry, int) {
 		b.Helper()
-		rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", "", "desc", "model", "", "", "", 1, 100)
-		if err != nil || len(rows) != 100 {
-			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
+		result, err := QueryArchivePageWithPositions(b.Context(), "INFO", "", "desc", "model", "", "", "", 1, 100, false)
+		if err != nil || len(result.Entries) != 100 {
+			b.Fatalf("archive returned %d rows out of %d: %v", len(result.Entries), result.Total, err)
 		}
-		return rows, total
+		return result.Entries, result.Total
 	}
 	query() // warm the same page which each append invalidates
 	b.ReportAllocs()
@@ -111,9 +111,9 @@ func BenchmarkArchiveRequestLookup(b *testing.B) {
 	for b.Loop() {
 		// Opening a different request each time exercises a cold filter.
 		id := fmt.Sprintf("req_%024x", i%requests)
-		rows, total, _, err := QueryArchiveContext(b.Context(), "DEBUG", "", "asc", "model", id, "", "", 1, 100)
-		if err != nil || len(rows) != 6 || total != 6 || rows[0].RequestID != id {
-			b.Fatalf("archive returned %d rows out of %d: %v", len(rows), total, err)
+		result, err := QueryArchivePageWithPositions(b.Context(), "DEBUG", "", "asc", "model", id, "", "", 1, 100, false)
+		if err != nil || len(result.Entries) != 6 || result.Total != 6 || result.Entries[0].RequestID != id {
+			b.Fatalf("archive returned %d rows out of %d: %v", len(result.Entries), result.Total, err)
 		}
 		i++
 	}
@@ -150,9 +150,9 @@ func BenchmarkArchiveTextSearch(b *testing.B) {
 			b.SetBytes(int64(data.Len()))
 			b.ReportAllocs()
 			for b.Loop() {
-				rows, total, _, err := QueryArchiveContext(b.Context(), "INFO", tc.search, "desc", "model", "", "", "", 6, 100)
-				if err != nil || total != tc.total || len(rows) != min(100, max(0, total-500)) {
-					b.Fatalf("search %q: got %d rows out of %d: %v", tc.search, len(rows), total, err)
+				result, err := QueryArchivePageWithPositions(b.Context(), "INFO", tc.search, "desc", "model", "", "", "", 6, 100, false)
+				if err != nil || result.Total != tc.total || len(result.Entries) != min(100, max(0, result.Total-500)) {
+					b.Fatalf("search %q: got %d rows out of %d: %v", tc.search, len(result.Entries), result.Total, err)
 				}
 			}
 		})

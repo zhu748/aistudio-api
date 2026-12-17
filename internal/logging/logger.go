@@ -223,11 +223,6 @@ func emit(e Entry, message string, args ...any) {
 	}
 }
 
-// Critical logs at CRITICAL level.
-func Critical(name, format string, args ...any) {
-	Log("CRITICAL", name, format, args...)
-}
-
 func (l *Logger) writeFileLog(e Entry) {
 	l.fileMu.Lock()
 	defer l.fileMu.Unlock()
@@ -469,19 +464,6 @@ func StopArchive() {
 	}
 }
 
-// QueryArchive reads the persistent rotating JSONL log archive (or falls back
-// to the in-memory ring when archiving is not enabled) with filtering & paging.
-func QueryArchive(level, search, order, category, requestID, model, accountID string, page, pageSize int) ([]Entry, int, int) {
-	entries, total, capacity, _ := QueryArchiveContext(context.Background(), level, search, order, category, requestID, model, accountID, page, pageSize)
-	return entries, total, capacity
-}
-
-// QueryArchiveContext stops waiting or scanning when the caller disconnects.
-func QueryArchiveContext(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) ([]Entry, int, int, error) {
-	result, err := QueryArchivePage(ctx, level, search, order, category, requestID, model, accountID, page, pageSize)
-	return result.Entries, result.Total, result.Capacity, err
-}
-
 // ArchivePage identifies the store used for this page, including empty results.
 // Dropped counts failed writes for that archive session, before any filters.
 // Partial means a file was unavailable when pinning this particular snapshot.
@@ -494,13 +476,9 @@ type ArchivePage struct {
 	Positions       []string
 }
 
-// QueryArchivePage reports the source and read/write status of the returned snapshot.
-func QueryArchivePage(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int) (ArchivePage, error) {
-	return QueryArchivePageWithPositions(ctx, level, search, order, category, requestID, model, accountID, page, pageSize, false)
-}
-
-// QueryArchivePageWithPositions optionally identifies rows on a shallow page
-// of the open writer. Positions are opaque hints, never query parameters.
+// QueryArchivePageWithPositions reads a filtered page from the rotating JSONL
+// archive, or from the live ring when archiving is disabled. Optional positions
+// on shallow pages of the open writer are opaque hints, never query parameters.
 func QueryArchivePageWithPositions(ctx context.Context, level, search, order, category, requestID, model, accountID string, page, pageSize int, withPositions bool) (ArchivePage, error) {
 	select {
 	case archiveScans <- struct{}{}:

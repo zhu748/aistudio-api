@@ -32,14 +32,14 @@ func TestLogArchiveDescendingQueryAcrossBlocks(t *testing.T) {
 			StopArchive()
 			t.Fatal(err)
 		}
-		rows, total, _, err := QueryArchiveContext(t.Context(), "ALL", "", "desc", "", "", "", "", 1, 3)
+		result, err := QueryArchivePageWithPositions(t.Context(), "ALL", "", "desc", "", "", "", "", 1, 3, false)
 		StopArchive()
 		var messages []string
-		for _, row := range rows {
+		for _, row := range result.Entries {
 			messages = append(messages, row.Message)
 		}
-		if err != nil || total != 3 || !slices.Equal(messages, []string{"new", long, "old"}) {
-			t.Fatalf("archive query with %d padding bytes read %d of %d rows: %v", len(pad), len(messages), total, err)
+		if err != nil || result.Total != 3 || !slices.Equal(messages, []string{"new", long, "old"}) {
+			t.Fatalf("archive query with %d padding bytes read %d of %d rows: %v", len(pad), len(messages), result.Total, err)
 		}
 	}
 }
@@ -54,9 +54,9 @@ func TestLogArchiveScanClearsOmittedFields(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(input), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rows, total, _, err := QueryArchiveContext(t.Context(), "ERROR", "", "desc", "", "fixture", "", "", 1, 10)
-	if err != nil || total != 1 || len(rows) != 1 || rows[0].Message != "first" {
-		t.Fatalf("archive filter returned %+v, total=%d, err=%v", rows, total, err)
+	result, err := QueryArchivePageWithPositions(t.Context(), "ERROR", "", "desc", "", "fixture", "", "", 1, 10, false)
+	if err != nil || result.Total != 1 || len(result.Entries) != 1 || result.Entries[0].Message != "first" {
+		t.Fatalf("archive filter returned %+v, total=%d, err=%v", result.Entries, result.Total, err)
 	}
 }
 
@@ -112,23 +112,23 @@ func TestLogArchivePersistRotateAndQuery(t *testing.T) {
 		t.Fatalf("post-clear delta: rows=%+v cursor=%+v", delta, current)
 	}
 
-	// QueryArchive must still return all 3 archived entries across active + rotated files in desc order.
-	entries, total, _ := QueryArchive("INFO", "archive entry", "desc", "", "", "", "", 1, 10)
-	if total != 3 || len(entries) != 3 {
-		t.Fatalf("expected 3 archived entries after ring clear, got total=%d len=%d", total, len(entries))
+	// Clearing the ring must not hide archived rows across a rotation.
+	all, err := QueryArchivePageWithPositions(t.Context(), "INFO", "archive entry", "desc", "", "", "", "", 1, 10, false)
+	if err != nil || all.Source != "archive" || all.Total != 3 || len(all.Entries) != 3 {
+		t.Fatalf("archive after clear: %+v err=%v", all, err)
 	}
-	if entries[0].RequestID != "req_3" || entries[2].RequestID != "req_1" {
-		t.Fatalf("expected desc order [req_3 .. req_1], got %q .. %q", entries[0].RequestID, entries[2].RequestID)
+	if all.Entries[0].RequestID != "req_3" || all.Entries[2].RequestID != "req_1" {
+		t.Fatalf("expected desc order [req_3 .. req_1], got %+v", all.Entries)
 	}
-	page, paginatedTotal, _ := QueryArchive("INFO", "archive entry", "desc", "", "", "", "", 2, 1)
-	if paginatedTotal != total || len(page) != 1 || page[0].RequestID != "req_2" {
-		t.Fatalf("second archive page: %+v total=%d", page, paginatedTotal)
+	page, err := QueryArchivePageWithPositions(t.Context(), "INFO", "archive entry", "desc", "", "", "", "", 2, 1, false)
+	if err != nil || page.Total != all.Total || len(page.Entries) != 1 || page.Entries[0].RequestID != "req_2" {
+		t.Fatalf("second archive page: %+v err=%v", page, err)
 	}
 
 	// Filtering by level=ERROR and account_id=acc_a.
-	errEntries, errTotal, _ := QueryArchive("ERROR", "", "asc", "", "", "", "acc_a", 1, 10)
-	if errTotal != 1 || len(errEntries) != 1 || errEntries[0].RequestID != "req_3" {
-		t.Fatalf("filtered archive mismatch: total=%d entries=%+v", errTotal, errEntries)
+	filtered, err := QueryArchivePageWithPositions(t.Context(), "ERROR", "", "asc", "", "", "", "acc_a", 1, 10, false)
+	if err != nil || filtered.Total != 1 || len(filtered.Entries) != 1 || filtered.Entries[0].RequestID != "req_3" {
+		t.Fatalf("filtered archive mismatch: %+v err=%v", filtered, err)
 	}
 }
 
@@ -206,7 +206,7 @@ func TestArchiveReadTracksOpenWriterAcrossRenames(t *testing.T) {
 	std.appendArchive(Entry{Message: "first"})
 	check := func(total int, partial bool) {
 		t.Helper()
-		page, err := QueryArchivePage(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10)
+		page, err := QueryArchivePageWithPositions(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10, false)
 		if err != nil || page.Total != total || len(page.Entries) != total || page.Partial != partial || page.Dropped != 0 {
 			t.Fatalf("want total=%d partial=%v; got %+v err=%v", total, partial, page, err)
 		}
@@ -229,5 +229,29 @@ func TestArchiveReadTracksOpenWriterAcrossRenames(t *testing.T) {
 	// Simulate seeing the writer in two slots during a rename.
 	if err := os.Link(active+".1", active+".2"); err == nil {
 		check(2, false)
+	}
+}
+
+func TestArchiveCriticalLevelAndCancellation(t *testing.T) {
+	fillAuditRing(t, 0)
+	if err := StartArchive(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer StopArchive()
+	for _, level := range []string{"critical", "ERROR", "FATAL"} {
+		Log(level, "fixture", "level %s", level)
+	}
+	read := func(ctx context.Context) (ArchivePage, error) {
+		return QueryArchivePageWithPositions(ctx, "FATAL", "", "asc", "", "", "", "", 1, 2, false)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := read(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled archive query: %v", err)
+	}
+	page, err := read(t.Context())
+	if err != nil || page.Total != 2 || len(page.Entries) != 2 || page.Entries[0].Level != "CRITICAL" ||
+		page.Entries[1].Level != "CRITICAL" || page.Entries[1].Message != "level FATAL" {
+		t.Fatalf("critical rows: %+v err=%v", page, err)
 	}
 }

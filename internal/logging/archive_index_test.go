@@ -28,9 +28,9 @@ func TestArchiveIndexTracksAppendRotationAndFilters(t *testing.T) {
 	}
 	check := func(order, search string, page, total int, want string) {
 		t.Helper()
-		rows, n, _, err := QueryArchiveContext(t.Context(), "INFO", search, order, "", "", "", "", page, 1)
-		if err != nil || n != total || len(rows) != 1 || rows[0].Message != want {
-			t.Fatalf("rows=%v total=%d err=%v want=%s", rows, n, err, want)
+		result, err := QueryArchivePageWithPositions(t.Context(), "INFO", search, order, "", "", "", "", page, 1, false)
+		if err != nil || result.Total != total || len(result.Entries) != 1 || result.Entries[0].Message != want {
+			t.Fatalf("rows=%v total=%d err=%v want=%s", result.Entries, result.Total, err, want)
 		}
 	}
 	appendEntry("first")
@@ -57,9 +57,9 @@ func TestArchiveTinyFirstReadCoversFullIndexDepth(t *testing.T) {
 		std.appendArchive(Entry{Level: "INFO", TSMs: int64(i), Message: "中Key Ⱥ Σς"})
 	}
 	for _, page := range []int{1, 500, 501, 2} {
-		rows, total, _, err := QueryArchiveContext(t.Context(), "INFO", "中key ⱥ σς", "desc", "", "", "", "", page, 1)
-		if err != nil || total != 501 || len(rows) != 1 || rows[0].TSMs != int64(501-page) {
-			t.Fatalf("page %d: rows=%v total=%d err=%v", page, rows, total, err)
+		result, err := QueryArchivePageWithPositions(t.Context(), "INFO", "中key ⱥ σς", "desc", "", "", "", "", page, 1, false)
+		if err != nil || result.Total != 501 || len(result.Entries) != 1 || result.Entries[0].TSMs != int64(501-page) {
+			t.Fatalf("page %d: rows=%v total=%d err=%v", page, result.Entries, result.Total, err)
 		}
 	}
 }
@@ -81,13 +81,13 @@ func TestArchivePageAfterNonAppendGrowth(t *testing.T) {
 	}
 	check := func(search string, want ...string) {
 		t.Helper()
-		rows, total, _, err := QueryArchiveContext(t.Context(), "INFO", search, "desc", "", "", "", "", 1, 10)
+		result, err := QueryArchivePageWithPositions(t.Context(), "INFO", search, "desc", "", "", "", "", 1, 10, false)
 		var got []string
-		for _, row := range rows {
+		for _, row := range result.Entries {
 			got = append(got, row.Message)
 		}
-		if err != nil || total != len(want) || !slices.Equal(got, want) {
-			t.Fatalf("search %q: rows=%q total=%d err=%v want=%q", search, got, total, err, want)
+		if err != nil || result.Total != len(want) || !slices.Equal(got, want) {
+			t.Fatalf("search %q: rows=%q total=%d err=%v want=%q", search, got, result.Total, err, want)
 		}
 	}
 	const old = "{\"level\":\"INFO\",\"message\":\"old\"}\n"
@@ -136,7 +136,7 @@ func TestArchiveAppendAndRotationWithConcurrentReaders(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 24 {
-				page, err := QueryArchivePage(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 3)
+				page, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 3, false)
 				items, total := page.Entries, page.Total
 				if page.Source != "archive" || page.Dropped < int64(total-1) || page.Dropped > int64(total) {
 					t.Errorf("archive snapshot source=%q dropped=%d total=%d err=%v", page.Source, page.Dropped, total, err)
@@ -156,9 +156,9 @@ func TestArchiveAppendAndRotationWithConcurrentReaders(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	items, total, _, err := QueryArchiveContext(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 1)
-	if err != nil || total != rows || len(items) != 1 || items[0].TSMs != rows {
-		t.Fatalf("final snapshot: items=%v total=%d err=%v", items, total, err)
+	result, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "desc", "", "", "", "", 1, 1, false)
+	if err != nil || result.Total != rows || len(result.Entries) != 1 || result.Entries[0].TSMs != rows {
+		t.Fatalf("final snapshot: items=%v total=%d err=%v", result.Entries, result.Total, err)
 	}
 }
 
@@ -189,13 +189,13 @@ func TestArchiveExactFiltersPreserveJSONSemantics(t *testing.T) {
 		{"req_1", "one", "other", nil},
 		{"req_\ufffd", "", "", []string{"repaired"}},
 	} {
-		rows, total, _, err := QueryArchiveContext(t.Context(), "ALL", "", "asc", "", tc.id, tc.model, tc.account, 1, 100)
+		result, err := QueryArchivePageWithPositions(t.Context(), "ALL", "", "asc", "", tc.id, tc.model, tc.account, 1, 100, false)
 		var got []string
-		for _, row := range rows {
+		for _, row := range result.Entries {
 			got = append(got, row.Message)
 		}
-		if err != nil || total != len(tc.want) || !slices.Equal(got, tc.want) {
-			t.Errorf("filter %+v: got %q total=%d err=%v", tc, got, total, err)
+		if err != nil || result.Total != len(tc.want) || !slices.Equal(got, tc.want) {
+			t.Errorf("filter %+v: got %q total=%d err=%v", tc, got, result.Total, err)
 		}
 	}
 }
@@ -227,13 +227,13 @@ func TestArchiveSearchPreservesDecodedFields(t *testing.T) {
 		{" TIMEOUT ", []int64{1, 2}}, {"message", nil}, {"中Key ⱥ σς", []int64{5}},
 		{"istanbul", []int64{7}}, {"invalid�", []int64{8}},
 	} {
-		rows, total, _, err := QueryArchiveContext(t.Context(), "ALL", tc.search, "asc", "", "", "", "", 1, 10)
+		result, err := QueryArchivePageWithPositions(t.Context(), "ALL", tc.search, "asc", "", "", "", "", 1, 10, false)
 		var got []int64
-		for _, row := range rows {
+		for _, row := range result.Entries {
 			got = append(got, row.TSMs)
 		}
-		if err != nil || total != len(tc.want) || !slices.Equal(got, tc.want) {
-			t.Errorf("search %q: got %v total=%d err=%v want=%v", tc.search, got, total, err, tc.want)
+		if err != nil || result.Total != len(tc.want) || !slices.Equal(got, tc.want) {
+			t.Errorf("search %q: got %v total=%d err=%v want=%v", tc.search, got, result.Total, err, tc.want)
 		}
 	}
 }

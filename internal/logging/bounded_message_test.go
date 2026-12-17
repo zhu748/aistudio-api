@@ -15,7 +15,11 @@ func TestMemoryAndArchiveUseDifferentBoundedMessageWindows(t *testing.T) {
 	msg := strings.Repeat("测", 9000) + "END-STORAGE-MARKER"
 	WithContext("INFO", "requests", "req_longmessage", "", "", "%s", msg)
 	live, _, _ := Query("INFO", 1, "", "desc", "model", "req_longmessage", "", "")
-	archive, _, _ := QueryArchive("INFO", "", "desc", "model", "req_longmessage", "", "", 1, 1)
+	page, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "desc", "model", "req_longmessage", "", "", 1, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := page.Entries
 	if len(live) != 1 || len(archive) != 1 || !strings.HasPrefix(live[0].Message, strings.Repeat("测", 2048)) || utf8.RuneCountInString(live[0].Message) > 2120 || utf8.RuneCountInString(archive[0].Message) != 8192 {
 		t.Fatal("diagnostics not clipped by Unicode character separately for ring and archive")
 	}

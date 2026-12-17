@@ -68,7 +68,7 @@ func TestArchiveShortWrites(t *testing.T) {
 	limited(0) // Still no space for a separator.
 	limited(1) // Only the separator fits; do not repeat it.
 	limited(40)
-	page, err := QueryArchivePage(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10)
+	page, err := QueryArchivePageWithPositions(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10, false)
 	if err != nil || page.Total != 1 || page.Dropped != 5 {
 		t.Fatalf("before recovery: %+v err=%v", page, err)
 	}
@@ -81,7 +81,7 @@ func TestArchiveShortWrites(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != want || std.archiveSize != int64(len(want)) {
 		t.Errorf("archive=%q size=%d err=%v; want %q", got, std.archiveSize, err, want)
 	}
-	page, err = QueryArchivePage(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10)
+	page, err = QueryArchivePageWithPositions(t.Context(), "ALL", "", "asc", "", "", "", "", 1, 10, false)
 	if err != nil || page.Total != 4 || len(page.Entries) != 4 || page.Dropped != 6 ||
 		page.Entries[1].Message != next.Message || page.Entries[2].Message != entry.Message || page.Entries[3].Message != next.Message {
 		t.Fatalf("after recovery: %+v err=%v", page, err)
