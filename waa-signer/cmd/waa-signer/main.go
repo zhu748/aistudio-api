@@ -435,6 +435,9 @@ type MintResponse struct {
 	Proof     string            `json:"proof,omitempty"`
 	Digest    string            `json:"digest,omitempty"`
 	PoolState string            `json:"poolState,omitempty"`
+	AcquireMs int64             `json:"acquireMs,omitempty"`
+	MintMs    int64             `json:"mintMs,omitempty"`
+	Recreated bool              `json:"recreated,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
 	Error     string            `json:"error,omitempty"`
 }
@@ -461,7 +464,7 @@ func parseAuthUser(val any) int {
 
 func normalizeTierHeader(tier string) string {
 	switch strings.ToUpper(strings.TrimSpace(tier)) {
-	case "TIER1", "PRO":
+	case "TIER1", "PRO", "PRO_TRIAL", "PRO-TRIAL", "PROTRIAL", "TRIAL_PRO", "TRIAL-PRO", "TRIALPRO":
 		return "TIER1"
 	case "TIER2", "ULTRA", "ULTRA_20X":
 		return "TIER2"
@@ -670,7 +673,7 @@ func main() {
 		defaultTZ = "America/Los_Angeles"
 	}
 	maxWorkers := envInt("WAA_MAX_WORKERS", 32)
-	idleTTLMinutes := envInt("WAA_IDLE_TTL_MINUTES", 30)
+	idleTTLMinutes := envInt("WAA_IDLE_TTL_MINUTES", 180)
 
 	listenAddr := flag.String("listen", defaultListen, "HTTP listen address")
 	proxyURL := flag.String("proxy", discoverProxy(), "Upstream HTTP/HTTPS/SOCKS5 proxy URL")
@@ -745,38 +748,49 @@ func main() {
 		}
 
 		authUser := parseAuthUser(req.AuthUser)
-		bindingPrompt, pagePrompt := extractPromptsFromWire(req.WireContents, req.Prompt)
-		if req.PagePrompt != "" {
-			pagePrompt = req.PagePrompt
-		}
-
 		digest := strings.TrimSpace(req.Digest)
-		if digest == "" {
-			sum := sha256.Sum256([]byte(bindingPrompt))
-			digest = hex.EncodeToString(sum[:])
+		pagePrompt := req.PagePrompt
+		if digest == "" || pagePrompt == "" {
+			bindingPrompt, extractedPage := extractPromptsFromWire(req.WireContents, req.Prompt)
+			if pagePrompt == "" {
+				pagePrompt = extractedPage
+			}
+			if digest == "" {
+				sum := sha256.Sum256([]byte(bindingPrompt))
+				digest = hex.EncodeToString(sum[:])
+			}
 		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 		defer cancel()
 
+		acquireStart := time.Now()
 		worker, poolState, err := pool.AcquireWorker(ctx, req.Cookies, authUser, req.Model, req.Proxy, false)
+		acquireMs := time.Since(acquireStart).Milliseconds()
 		if err != nil {
-			slog.Warn("获取 WAA Worker 失败", "auth_user", authUser, "error", err)
+			slog.Warn("获取 WAA Worker 失败", "auth_user", authUser, "acquire_ms", acquireMs, "error", err)
 			writeJSON(w, http.StatusBadGateway, MintResponse{OK: false, Error: err.Error()})
 			return
 		}
 
-		t0 := time.Now()
+		recreated := false
+		mintStart := time.Now()
 		proof, protoHeaders, err := worker.ProofByDigest(ctx, digest, pagePrompt)
+		mintMs := time.Since(mintStart).Milliseconds()
 		if err != nil && ctx.Err() == nil && poolState == "hot" {
 			slog.Warn("热 Worker 签名失败，正在重建 Worker 重试", "auth_user", authUser, "error", err)
+			recreated = true
+			recreateStart := time.Now()
 			worker, poolState, err = pool.AcquireWorker(ctx, req.Cookies, authUser, req.Model, req.Proxy, true)
+			acquireMs += time.Since(recreateStart).Milliseconds()
 			if err == nil {
+				mintStart = time.Now()
 				proof, protoHeaders, err = worker.ProofByDigest(ctx, digest, pagePrompt)
+				mintMs = time.Since(mintStart).Milliseconds()
 			}
 		}
 		if err != nil {
-			slog.Warn("生成 WAA Proof 失败", "auth_user", authUser, "error", err)
+			slog.Warn("生成 WAA Proof 失败", "auth_user", authUser, "pool_state", poolState, "acquire_ms", acquireMs, "mint_ms", mintMs, "recreated", recreated, "error", err)
 			writeJSON(w, http.StatusBadGateway, MintResponse{OK: false, Error: err.Error()})
 			return
 		}
@@ -786,10 +800,13 @@ func main() {
 			"生成 WAA Proof 成功",
 			"auth_user", authUser,
 			"pool_state", poolState,
+			"recreated", recreated,
+			"acquire_ms", acquireMs,
+			"mint_ms", mintMs,
 			"digest", digest[:min(8, len(digest))],
 			"page_prompt_len", len(pagePrompt),
 			"proof_len", len(proof),
-			"elapsed_ms", time.Since(t0).Milliseconds(),
+			"elapsed_ms", mintMs,
 		)
 
 		writeJSON(w, http.StatusOK, MintResponse{
@@ -797,6 +814,9 @@ func main() {
 			Proof:     proof,
 			Digest:    digest,
 			PoolState: poolState,
+			AcquireMs: acquireMs,
+			MintMs:    mintMs,
+			Recreated: recreated,
 			Headers:   headers,
 		})
 	})))

@@ -175,10 +175,7 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 	} else {
 		sess = c.Session.Context()
 	}
-	wireContents := make([]any, 0, len(reqCopy.Contents))
-	for _, content := range reqCopy.Contents {
-		wireContents = append(wireContents, content.ToWire())
-	}
+	prompt := pagePrompt(reqCopy.Contents)
 	_, digest := waa.ComputeContentDigest(reqCopy.Contents)
 	proxy, err := c.Session.ResolveProxyFor(sess)
 	if err != nil {
@@ -191,7 +188,7 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 		return nil, domain.TransportErrorf("WAA signer is not configured")
 	}
 	requestctx.RecordEvent(ctx, "signing", "正在生成请求签名")
-	mint, err := c.Signer.MintProof(ctx, sess.Cookies, sess.AuthUser, sess.Tier, reqCopy.Model, digest, wireContents, proxy)
+	mint, err := c.Signer.MintProofWithPrompt(ctx, sess.Cookies, sess.AuthUser, sess.Tier, reqCopy.Model, digest, prompt, nil, proxy)
 	if err != nil {
 		if errors.Is(err, waa.ErrEmptyCookies) {
 			return nil, domain.SessionExpiredf("%s", err.Error())
@@ -201,7 +198,15 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 		}
 		return nil, domain.TransportErrorf("%s", err.Error())
 	}
-	requestctx.RecordEvent(ctx, "signed", "请求签名完成")
+	signedMsg := "请求签名完成"
+	if mint.PoolState != "" {
+		suffix := ""
+		if mint.Recreated {
+			suffix = " · 重建"
+		}
+		signedMsg = fmt.Sprintf("请求签名完成 · %s%s (acquire=%dms, mint=%dms)", mint.PoolState, suffix, mint.AcquireMs, mint.MintMs)
+	}
+	requestctx.RecordEvent(ctx, "signed", signedMsg)
 	proof := mint.Proof
 	reqCopy.Snapshot = &proof
 	headers := map[string]string{}
@@ -233,7 +238,7 @@ func (c *Client) Prepare(ctx context.Context, req *wire.Request, opts *Generatio
 		Cookies: sess.Cookies, AuthUser: sess.AuthUser, AuthFile: sess.AuthFile,
 		Tier: sess.Tier, Proxy: proxy,
 		ModelTurn: modelTurn, trace: opts.Trace, requestID: opts.RequestID, attempt: opts.Attempt,
-		pagePrompt: pagePrompt(reqCopy.Contents), model: reqCopy.Model,
+		pagePrompt: prompt, model: reqCopy.Model,
 	}, nil
 }
 

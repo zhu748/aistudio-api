@@ -69,6 +69,8 @@ type goWAARuntime struct {
 	interpreter     string
 	closed          bool
 	refreshTimer    *time.Timer
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
 }
 
 // pageRPC 是官网页面自身发出的 MakerSuite 请求方法与正文
@@ -85,7 +87,6 @@ var pageStartupRPCs = []pageRPC{
 	{"GenerateAccessToken", `["users/me"]`},
 	{"ListIncidentsHistory", "[]"},
 	{"ListPromos", "[]"},
-	{"GenerateAccessToken", `["users/me"]`},
 }
 
 // pageFollowupRPCs 是官网页面在启动请求完成后接着发出的请求
@@ -182,6 +183,13 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 		}
 	}
 	runtime.cacheDirectory = filepath.Join(filepath.Dir(filepath.Dir(options.StorageStatePath)), ".waa-interpreters")
+	runtime.bgCtx, runtime.bgCancel = context.WithCancel(context.Background())
+	ready := false
+	defer func() {
+		if !ready && runtime.bgCancel != nil {
+			runtime.bgCancel()
+		}
+	}()
 	reportGoStartup(options, camoufoxnative.StartupLoadingAIStudio)
 	apiKey, err := runtime.loadPage(ctx)
 	if err != nil {
@@ -201,14 +209,14 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 		extension, err := runtime.loggingContextHeader(ctx, apiKey, visitID)
 		loggingDone <- loggingContext{extension, err}
 	}()
-	pageDone := make(chan struct{})
+	// 模拟页面自身启动请求全部丢弃响应，仅异步发送，不阻塞冷启动首签。
 	go func() {
-		runtime.sendPageRPCs(ctx, apiKey, visitID, pageStartupRPCs)
-		close(pageDone)
+		bgCtx, cancel := context.WithTimeout(runtime.bgCtx, 30*time.Second)
+		defer cancel()
+		runtime.sendPageRPCs(bgCtx, apiKey, visitID, pageStartupRPCs)
 	}()
 	challenge, err := runtime.createChallenge(ctx, nil)
 	logging := <-loggingDone
-	<-pageDone
 	if err != nil {
 		return nil, err
 	}
@@ -226,13 +234,12 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 		runtime.headers.Set("x-goog-ext-519733851-bin", extension)
 	}
 	reportGoStartup(options, camoufoxnative.StartupBootstrappingWAA)
-	followupDone := make(chan struct{})
 	go func() {
-		runtime.sendPageRPCs(ctx, apiKey, visitID, pageFollowupRPCs)
-		close(followupDone)
+		bgCtx, cancel := context.WithTimeout(runtime.bgCtx, 30*time.Second)
+		defer cancel()
+		runtime.sendPageRPCs(bgCtx, apiKey, visitID, pageFollowupRPCs)
 	}()
-	vm, err := runtime.startVM(ctx, challenge)
-	<-followupDone
+	vm, interpHash, interp, err := runtime.buildVM(ctx, challenge, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -244,26 +251,75 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 		vm.Close()
 		return nil, err
 	}
+	runtime.interpreterHash, runtime.interpreter = interpHash, interp
 	runtime.vm = vm
 	runtime.scheduleRefresh()
+	ready = true
 	return runtime, nil
 }
 
-// scheduleRefresh 在 VM 生命周期到期时按官网流程后台重建 VM
+// scheduleRefresh 在 VM 生命周期到期时按官网流程后台重建 VM（慢网络与 VM 初始化在 vmMu 锁外执行）
 func (runtime *goWAARuntime) scheduleRefresh() {
 	runtime.vmExpires = time.Now().Add(waaLifetime)
 	if runtime.refreshTimer != nil {
 		runtime.refreshTimer.Stop()
 	}
 	runtime.refreshTimer = time.AfterFunc(waaLifetime, func() {
-		runtime.vmMu.Lock()
-		defer runtime.vmMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if _, err := runtime.currentVM(ctx, true); err != nil {
+		if err := runtime.refreshVMAsync(ctx); err != nil {
 			slog.Warn("WAA SpiderMonkey VM 刷新失败", "error", err)
 		}
 	})
+}
+
+func (runtime *goWAARuntime) refreshVMAsync(ctx context.Context) error {
+	runtime.vmMu.Lock()
+	if runtime.closed {
+		runtime.vmMu.Unlock()
+		return nil
+	}
+	prevVM := runtime.vm
+	prevHash := runtime.interpreterHash
+	prevInterp := runtime.interpreter
+	var refresh []string
+	if prevVM != nil {
+		previous, err := prevVM.RefreshSnapshot(ctx)
+		if err != nil {
+			previous = "E:UCE"
+		}
+		refresh = []string{prevHash, previous}
+	}
+	runtime.vmMu.Unlock()
+
+	challenge, err := runtime.createChallenge(ctx, refresh)
+	if err != nil {
+		return err
+	}
+	newVM, newHash, newInterp, err := runtime.buildVM(ctx, challenge, prevHash, prevInterp)
+	if err != nil {
+		return err
+	}
+	if err := newVM.Settle(ctx); err != nil {
+		newVM.Close()
+		return err
+	}
+
+	runtime.vmMu.Lock()
+	if runtime.closed || runtime.vm != prevVM {
+		runtime.vmMu.Unlock()
+		newVM.Close()
+		return nil
+	}
+	runtime.interpreterHash, runtime.interpreter = newHash, newInterp
+	runtime.vm = newVM
+	runtime.scheduleRefresh()
+	runtime.vmMu.Unlock()
+
+	if prevVM != nil {
+		prevVM.Close()
+	}
+	return nil
 }
 
 func reportGoStartup(options camoufoxnative.Options, stage camoufoxnative.StartupStage) {
@@ -621,15 +677,15 @@ func (runtime *goWAARuntime) createChallenge(ctx context.Context, refresh []stri
 }
 
 // loadInterpreter 按 challenge 指定的 hash 读取缓存或下载解释器并校验摘要
-func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.Challenge) (string, error) {
+func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.Challenge, cachedHash, cachedInterp string) (string, error) {
 	if challenge.InterpreterJavaScript != "" {
 		if hash := waa.InterpreterHash([]byte(challenge.InterpreterJavaScript)); hash != challenge.InterpreterHash {
 			return "", fmt.Errorf("WAA 解释器摘要不一致 expected=%s actual=%s", challenge.InterpreterHash, hash)
 		}
 		return challenge.InterpreterJavaScript, nil
 	}
-	if runtime.interpreterHash == challenge.InterpreterHash && runtime.interpreter != "" {
-		return runtime.interpreter, nil
+	if cachedHash == challenge.InterpreterHash && cachedInterp != "" {
+		return cachedInterp, nil
 	}
 	path := filepath.Join(runtime.cacheDirectory, challenge.InterpreterHash+".js")
 	if cached, err := os.ReadFile(path); err == nil && waa.InterpreterHash(cached) == challenge.InterpreterHash {
@@ -662,19 +718,18 @@ func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.
 	return string(data), nil
 }
 
-// startVM 加载 challenge 指定的解释器并初始化新 VM
-func (runtime *goWAARuntime) startVM(ctx context.Context, challenge waa.Challenge) (*waa.Runtime, error) {
-	interpreter, err := runtime.loadInterpreter(ctx, challenge)
+// buildVM 加载 challenge 指定的解释器并初始化新 VM（不修改 runtime 字段，可安全在锁外调用）
+func (runtime *goWAARuntime) buildVM(ctx context.Context, challenge waa.Challenge, cachedHash, cachedInterp string) (*waa.Runtime, string, string, error) {
+	interpreter, err := runtime.loadInterpreter(ctx, challenge, cachedHash, cachedInterp)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	if _, seen := waaInterpreterHashes.LoadOrStore(challenge.InterpreterHash, true); !seen {
 		slog.Info("WAA 解释器版本", "hash", challenge.InterpreterHash, "url", challenge.InterpreterURL)
 	}
-	if runtime.interpreterHash != "" && runtime.interpreterHash != challenge.InterpreterHash {
-		slog.Warn("WAA 解释器版本变化", "previous", runtime.interpreterHash, "current", challenge.InterpreterHash)
+	if cachedHash != "" && cachedHash != challenge.InterpreterHash {
+		slog.Warn("WAA 解释器版本变化", "previous", cachedHash, "current", challenge.InterpreterHash)
 	}
-	runtime.interpreterHash, runtime.interpreter = challenge.InterpreterHash, interpreter
 	cookie, _ := documentCookie(runtime.cookies())
 	profile := runtime.profile
 	location, err := time.LoadLocation(profile.TimeZone)
@@ -682,7 +737,11 @@ func (runtime *goWAARuntime) startVM(ctx context.Context, challenge waa.Challeng
 		location = time.Local
 	}
 	profile.Document = map[string]any{"cookie": cookie, "lastModified": runtime.pageLoaded.In(location).Format("01/02/2006 15:04:05")}
-	return waa.NewRuntime(ctx, waa.Options{Challenge: challenge, Interpreter: interpreter, Profile: profile, LoadImage: runtime.loadImage})
+	vm, err := waa.NewRuntime(ctx, waa.Options{Challenge: challenge, Interpreter: interpreter, Profile: profile, LoadImage: runtime.loadImage})
+	if err != nil {
+		return nil, "", "", err
+	}
+	return vm, challenge.InterpreterHash, interpreter, nil
 }
 
 // documentCookie 返回页面脚本可见的非 HttpOnly Cookie 串
@@ -737,7 +796,7 @@ func (runtime *goWAARuntime) currentVM(ctx context.Context, force bool) (*waa.Ru
 	if err != nil {
 		return nil, err
 	}
-	vm, err := runtime.startVM(ctx, challenge)
+	vm, newHash, newInterp, err := runtime.buildVM(ctx, challenge, runtime.interpreterHash, runtime.interpreter)
 	if err != nil {
 		return nil, err
 	}
@@ -748,6 +807,7 @@ func (runtime *goWAARuntime) currentVM(ctx context.Context, force bool) (*waa.Ru
 	if runtime.vm != nil {
 		runtime.vm.Close()
 	}
+	runtime.interpreterHash, runtime.interpreter = newHash, newInterp
 	runtime.vm = vm
 	runtime.scheduleRefresh()
 	return vm, nil
@@ -824,6 +884,9 @@ func (runtime *goWAARuntime) Close() error {
 	runtime.vmMu.Lock()
 	defer runtime.vmMu.Unlock()
 	runtime.closed = true
+	if runtime.bgCancel != nil {
+		runtime.bgCancel()
+	}
 	if runtime.refreshTimer != nil {
 		runtime.refreshTimer.Stop()
 	}

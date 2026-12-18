@@ -172,12 +172,22 @@ func hostOf(raw string) string {
 
 // MintResult is a minted proof plus the headers to apply upstream.
 type MintResult struct {
-	Proof   string
-	Headers map[string]string
+	Proof     string
+	Headers   map[string]string
+	PoolState string
+	AcquireMs int64
+	MintMs    int64
+	Recreated bool
 }
 
 // MintProof requests a new proof token.
 func (s *Signer) MintProof(ctx context.Context, cookies map[string]string, authUser, tier, model, digest string, wireContents []any, proxy string) (*MintResult, error) {
+	return s.MintProofWithPrompt(ctx, cookies, authUser, tier, model, digest, "", wireContents, proxy)
+}
+
+// MintProofWithPrompt requests a new proof token. When digest is already computed,
+// sending prompt avoids marshaling and parsing full wireContents over HTTP.
+func (s *Signer) MintProofWithPrompt(ctx context.Context, cookies map[string]string, authUser, tier, model, digest, pagePrompt string, wireContents []any, proxy string) (*MintResult, error) {
 	if s == nil {
 		return nil, fmt.Errorf("waa signer is nil")
 	}
@@ -187,8 +197,8 @@ func (s *Signer) MintProof(ctx context.Context, cookies map[string]string, authU
 		return nil, ErrEmptyCookies
 	}
 	g1Tier := "TIER0"
-	switch strings.ToLower(tier) {
-	case "pro":
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "pro", "pro_trial", "pro-trial", "protrial", "trial_pro", "trial-pro", "trialpro":
 		g1Tier = "TIER1"
 	case "ultra", "ultra_20x":
 		g1Tier = "TIER2"
@@ -211,7 +221,10 @@ func (s *Signer) MintProof(ctx context.Context, cookies map[string]string, authU
 	if digest != "" {
 		payload["digest"] = digest
 	}
-	if wireContents != nil {
+	if pagePrompt != "" {
+		payload["pagePrompt"] = pagePrompt
+	}
+	if digest == "" && wireContents != nil {
 		payload["wireContents"] = wireContents
 	}
 	if proxy != "" {
@@ -221,7 +234,7 @@ func (s *Signer) MintProof(ctx context.Context, cookies map[string]string, authU
 	}
 	key := s.cacheKey(digest, authUser, tier, model, cookieHeader, proxy)
 	if proof, headers, ok := s.cacheGet(key); ok {
-		return &MintResult{Proof: proof, Headers: headers}, nil
+		return &MintResult{Proof: proof, Headers: headers, PoolState: "cache"}, nil
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -280,10 +293,14 @@ func (s *Signer) mintOnce(ctx context.Context, body []byte) (*MintResult, error)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	var out struct {
-		OK      bool              `json:"ok"`
-		Proof   string            `json:"proof"`
-		Error   string            `json:"error"`
-		Headers map[string]string `json:"headers"`
+		OK        bool              `json:"ok"`
+		Proof     string            `json:"proof"`
+		Error     string            `json:"error"`
+		PoolState string            `json:"poolState"`
+		AcquireMs int64             `json:"acquireMs"`
+		MintMs    int64             `json:"mintMs"`
+		Recreated bool              `json:"recreated"`
+		Headers   map[string]string `json:"headers"`
 	}
 	parsed := json.Unmarshal(data, &out) == nil
 	if resp.StatusCode >= 400 {
@@ -304,7 +321,14 @@ func (s *Signer) mintOnce(ctx context.Context, body []byte) (*MintResult, error)
 	if !out.OK || out.Proof == "" {
 		return nil, fmt.Errorf("Proof minting failed: %s", out.Error)
 	}
-	return &MintResult{Proof: out.Proof, Headers: out.Headers}, nil
+	return &MintResult{
+		Proof:     out.Proof,
+		Headers:   out.Headers,
+		PoolState: out.PoolState,
+		AcquireMs: out.AcquireMs,
+		MintMs:    out.MintMs,
+		Recreated: out.Recreated,
+	}, nil
 }
 
 func (s *Signer) cacheKey(digest, authUser, tier, model, cookieHeader, proxy string) string {
