@@ -8,6 +8,18 @@ api_keys: []
 anti_truncation:
   enabled: false
   tool_name: router_emit
+  # 预设正文工具名（留空注入上方 tool_name；填写后复用预设已声明的工具，
+  # 如单字段 game_content / submit_story_output 或多字段 soliumbra_reply）
+  preset_tool_name: ""
+  # 小猫之神 2.1.5+ 兼容模式（存在 soliumbra_reply 时按预设顺序与字段别名还原，
+  # 无工具声明的纯文本请求自动回退到内置传输工具）
+  meow_compat: false
+  # 自定义标签截停（仅在抗截断生效时按精确无属性 <tag>...</tag> 最外层配对数裁剪）
+  tag_stop:
+    enabled: false
+    tag: tucao
+    count: 2
+    exempt_tag: ""
   model_variants:
     enabled: false
     models: []

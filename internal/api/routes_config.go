@@ -494,6 +494,9 @@ func (s *Server) buildAntiTruncationPayload(snapshot config.Snapshot) map[string
 	return map[string]any{
 		"enabled":          atCfg.Enabled,
 		"tool_name":        atCfg.ToolName,
+		"preset_tool_name": atCfg.PresetToolName,
+		"meow_compat":      atCfg.MeowCompat,
+		"tag_stop":         atCfg.TagStop,
 		"variants":         map[string]any{"enabled": atCfg.Variants, "models": variantModels},
 		"available_models": available,
 		"yaml_revision":    snapshot.Revision,
@@ -509,8 +512,16 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled         *bool    `json:"enabled"`
-		ToolName        *string  `json:"tool_name"`
+		Enabled        *bool   `json:"enabled"`
+		ToolName       *string `json:"tool_name"`
+		PresetToolName *string `json:"preset_tool_name"`
+		MeowCompat     *bool   `json:"meow_compat"`
+		TagStop        *struct {
+			Enabled   *bool   `json:"enabled"`
+			Tag       *string `json:"tag"`
+			Count     *int    `json:"count"`
+			ExemptTag *string `json:"exempt_tag"`
+		} `json:"tag_stop"`
 		VariantsEnabled *bool    `json:"variants_enabled"`
 		Models          []string `json:"models"`
 		BaseRevision    *string  `json:"base_revision"`
@@ -519,6 +530,13 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
+	if body.PresetToolName != nil {
+		if err := application.ValidateTransportToolName(strings.TrimSpace(*body.PresetToolName)); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	var validationErr error
 	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
 		at, _ := doc["anti_truncation"].(map[string]any)
 		if at == nil {
@@ -529,6 +547,37 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.ToolName != nil && strings.TrimSpace(*body.ToolName) != "" {
 			at["tool_name"] = strings.TrimSpace(*body.ToolName)
+		}
+		if body.PresetToolName != nil {
+			at["preset_tool_name"] = strings.TrimSpace(*body.PresetToolName)
+		}
+		if body.MeowCompat != nil {
+			at["meow_compat"] = *body.MeowCompat
+		}
+		if body.TagStop != nil {
+			currentTS := application.AntiTruncationSettingsFrom(config.Snapshot{Document: doc}).TagStop
+			if body.TagStop.Enabled != nil {
+				currentTS.Enabled = *body.TagStop.Enabled
+			}
+			if body.TagStop.Tag != nil {
+				currentTS.Tag = strings.TrimSpace(*body.TagStop.Tag)
+			}
+			if body.TagStop.Count != nil {
+				currentTS.Count = *body.TagStop.Count
+			}
+			if body.TagStop.ExemptTag != nil {
+				currentTS.ExemptTag = strings.TrimSpace(*body.TagStop.ExemptTag)
+			}
+			if err := application.ValidateTagStopRule(currentTS); err != nil {
+				validationErr = err
+				return err
+			}
+			at["tag_stop"] = map[string]any{
+				"enabled":    currentTS.Enabled,
+				"tag":        currentTS.Tag,
+				"count":      currentTS.Count,
+				"exempt_tag": currentTS.ExemptTag,
+			}
 		}
 		variants, _ := at["model_variants"].(map[string]any)
 		if variants == nil {
@@ -544,6 +593,10 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		doc["anti_truncation"] = at
 		return nil
 	})
+	if validationErr != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": validationErr.Error()})
+		return
+	}
 	if errors.Is(err, config.ErrConfigConflict) {
 		s.writeJSON(w, 409, map[string]any{"detail": "服务器传输配置已变化，未写入；请先读取最新值"})
 		return

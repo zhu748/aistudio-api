@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, ref } from 'vue'
 import { useSettingsCardReady } from '@/composables/settingsReturn.ts'
-import type { AntiTruncationConfig, AvailableModelItem } from '@/types/system.ts'
+import type { AntiTruncationConfig, AvailableModelItem, TagStopConfig } from '@/types/system.ts'
 import { transportPatch, type TransportForm } from './transportDraft.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
@@ -18,9 +18,17 @@ import {
 import { errorMessage } from '@/utils/errors.ts'
 
 const toast = useToastStore()
+const defaultTagStop = (): TagStopConfig => ({ enabled: false, tag: 'tucao', count: 2, exempt_tag: '' })
 
 const current = ref<TransportForm | null>(null)
-const draft = ref<TransportForm>({ enabled: false, variants_enabled: false, models: [] })
+const draft = ref<TransportForm>({
+  enabled: false,
+  variants_enabled: false,
+  models: [],
+  preset_tool_name: '',
+  meow_compat: false,
+  tag_stop: defaultTagStop(),
+})
 const revision = ref<string | null>(null)
 const busy = ref(false)
 const problem = ref('')
@@ -51,8 +59,17 @@ function isSelected(id: string): boolean {
   return draft.value.models.includes(id)
 }
 
-function setSwitch(key: 'enabled' | 'variants_enabled', value: boolean) {
+function setSwitch(key: 'enabled' | 'variants_enabled' | 'meow_compat', value: boolean) {
   if (active && editable.value) draft.value[key] = value
+}
+
+function setPresetToolName(value: string) {
+  if (active && editable.value) draft.value.preset_tool_name = value
+}
+
+function updateTagStop<K extends keyof TagStopConfig>(key: K, value: TagStopConfig[K]) {
+  if (!active || !editable.value) return
+  draft.value.tag_stop = { ...(draft.value.tag_stop ?? defaultTagStop()), [key]: value }
 }
 
 function toggleModel(id: string) {
@@ -60,6 +77,16 @@ function toggleModel(id: string) {
   draft.value.models = isSelected(id)
     ? draft.value.models.filter(m => m !== id)
     : [...draft.value.models, id]
+}
+
+function normalizeTagStop(raw?: TagStopConfig): TagStopConfig {
+  if (!raw || typeof raw !== 'object') return defaultTagStop()
+  return {
+    enabled: raw.enabled === true,
+    tag: typeof raw.tag === 'string' && raw.tag.trim() ? raw.tag.trim() : 'tucao',
+    count: typeof raw.count === 'number' && Number.isInteger(raw.count) && raw.count > 0 ? raw.count : 2,
+    exempt_tag: typeof raw.exempt_tag === 'string' ? raw.exempt_tag.trim() : '',
+  }
 }
 
 function accept(res: AntiTruncationConfig, keepDraft: boolean) {
@@ -70,9 +97,20 @@ function accept(res: AntiTruncationConfig, keepDraft: boolean) {
       typeof m?.id === 'string' && typeof m.displayName === 'string')) {
     throw new Error('未能安全读取传输配置或版本，请检查 config.yaml 原文后重试')
   }
-  const next = { enabled: res.enabled, variants_enabled: res.variants.enabled, models: res.variants.models }
+  const next: TransportForm = {
+    enabled: res.enabled,
+    variants_enabled: res.variants.enabled,
+    models: res.variants.models,
+    preset_tool_name: typeof res.preset_tool_name === 'string' ? res.preset_tool_name : '',
+    meow_compat: res.meow_compat === true,
+    tag_stop: normalizeTagStop(res.tag_stop),
+  }
   const edits = keepDraft && current.value ? transportPatch(current.value, draft.value, next) : {}
-  draft.value = { ...next, ...edits }
+  draft.value = {
+    ...next,
+    ...edits,
+    tag_stop: edits.tag_stop ? { ...edits.tag_stop } : { ...next.tag_stop! },
+  }
   current.value = next
   availableModels.value = res.available_models
   revision.value = res.yaml_revision
@@ -206,6 +244,90 @@ onMounted(() => { void loadConfig() })
           description="为下方勾选的模型暴露 -at-stream（流式）与 -at（非流式）两个变体"
           @update:model-value="setSwitch('variants_enabled', $event)"
         />
+      </div>
+    </div>
+
+    <!-- Preset Compatibility & Tag Stop -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="p-3.5 bg-slate-50/70 border border-slate-200/80 rounded-xl space-y-3">
+        <div class="space-y-1.5">
+          <label class="block text-xs font-semibold text-slate-700">
+            预设正文工具名（可选）
+          </label>
+          <input
+            :value="draft.preset_tool_name ?? ''"
+            :disabled="!editable"
+            type="text"
+            placeholder="留空使用内置 router_emit，如 game_content / soliumbra_reply"
+            class="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 transition-all"
+            @input="setPresetToolName(($event.target as HTMLInputElement).value)"
+          >
+          <p class="text-[11px] text-slate-400">
+            复用预设已声明的单必填字符串工具（支持任意字段名）或 <code class="font-mono">soliumbra_reply</code> 多栏工具
+          </p>
+        </div>
+        <ConfigSwitch
+          :disabled="!editable"
+          :model-value="draft.meow_compat ?? false"
+          label="小猫兼容模式（Meowssiah 2.1.5+）"
+          description="含 soliumbra_reply 时按预设顺序与字段别名还原；无工具请求自动回退内置传输工具"
+          @update:model-value="setSwitch('meow_compat', $event)"
+        />
+      </div>
+
+      <div class="p-3.5 bg-slate-50/70 border border-slate-200/80 rounded-xl space-y-3">
+        <ConfigSwitch
+          :disabled="!editable"
+          :model-value="draft.tag_stop?.enabled ?? false"
+          label="自定义标签截停"
+          description="按精确无属性 &lt;标签&gt;…&lt;/标签&gt; 最外层成对次数裁剪并立即停流，保留命中结束标签"
+          @update:model-value="updateTagStop('enabled', $event)"
+        />
+        <div
+          class="grid grid-cols-3 gap-2 transition-opacity"
+          :class="{ 'opacity-50 pointer-events-none': !editable || !(draft.tag_stop?.enabled) }"
+        >
+          <div class="space-y-1">
+            <label class="block text-[11px] font-medium text-slate-600">
+              截停标签
+            </label>
+            <input
+              :value="draft.tag_stop?.tag ?? 'tucao'"
+              :disabled="!editable || !(draft.tag_stop?.enabled)"
+              type="text"
+              placeholder="tucao"
+              class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              @input="updateTagStop('tag', ($event.target as HTMLInputElement).value)"
+            >
+          </div>
+          <div class="space-y-1">
+            <label class="block text-[11px] font-medium text-slate-600">
+              完整次数
+            </label>
+            <input
+              :value="draft.tag_stop?.count ?? 2"
+              :disabled="!editable || !(draft.tag_stop?.enabled)"
+              type="number"
+              min="1"
+              step="1"
+              class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              @input="updateTagStop('count', Math.max(1, Number.parseInt(($event.target as HTMLInputElement).value || '1', 10) || 1))"
+            >
+          </div>
+          <div class="space-y-1">
+            <label class="block text-[11px] font-medium text-slate-600">
+              豁免标签（可选）
+            </label>
+            <input
+              :value="draft.tag_stop?.exempt_tag ?? ''"
+              :disabled="!editable || !(draft.tag_stop?.enabled)"
+              type="text"
+              placeholder="planning~"
+              class="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              @input="updateTagStop('exempt_tag', ($event.target as HTMLInputElement).value)"
+            >
+          </div>
+        </div>
       </div>
     </div>
 

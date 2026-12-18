@@ -1092,6 +1092,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			finishReason := 0
 			finishSet := false
 			completed := false
+			stoppedByTag := false
 			non200Status := 0
 			var streamErr error
 			emitOutParts := func(outParts []OutPart) bool {
@@ -1149,6 +1150,19 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 						}
 						return
 					}
+					if atStream.StopMatched() {
+						cancelAttempt()
+						if !emitOutParts(outAsm.BlockTools()) {
+							recordAttempt(ctx, attemptStart, ctx.Err())
+							if hasVisibleOutput {
+								s.recordStatsAndRotator(servingID, model, attemptStart, true, lastUsage, "CANCELLED")
+							}
+							return
+						}
+						finishReason, finishSet = wire.FinishStop, true
+						completed = true
+						stoppedByTag = true
+					}
 				case "tool_interruption":
 					atStream.Interrupt()
 					if !emitOutParts(outAsm.BlockTools()) {
@@ -1166,7 +1180,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				case "done":
 					completed = true
 				}
-				if streamErr != nil {
+				if streamErr != nil || stoppedByTag {
 					break
 				}
 			}

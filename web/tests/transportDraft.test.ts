@@ -31,3 +31,18 @@ test('after reconciling, a second conflict will not resurrect server-owned chang
   const second = { ...first, enabled: true, models: ['juniper', 'lemon'] }
   expect(transportPatch(first, rebased, second)).toEqual({ models: ['lemon', 'lime'] })
 })
+
+test('preset_tool_name, meow_compat, and tag_stop patch cleanly without clobbering server edits', () => {
+  const base = { ...original, preset_tool_name: '', meow_compat: false, tag_stop: { enabled: false, tag: 'tucao', count: 2, exempt_tag: '' } }
+  const draft = { ...base, preset_tool_name: 'soliumbra_reply', meow_compat: true, tag_stop: { enabled: true, tag: 'End', count: 1, exempt_tag: 'planning~' } }
+  expect(transportPatch(base, draft)).toEqual({
+    preset_tool_name: 'soliumbra_reply',
+    meow_compat: true,
+    tag_stop: { enabled: true, tag: 'End', count: 1, exempt_tag: 'planning~' },
+  })
+  const latest = { ...base, meow_compat: true }
+  expect(transportPatch(base, draft, latest)).toEqual({
+    preset_tool_name: 'soliumbra_reply',
+    tag_stop: { enabled: true, tag: 'End', count: 1, exempt_tag: 'planning~' },
+  })
+})

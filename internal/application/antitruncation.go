@@ -39,18 +39,27 @@ const (
 
 // AntiTruncationConfig controls the anti-truncation transport.
 type AntiTruncationConfig struct {
-	Enabled  bool
-	ToolName string
-	Models   []string
-	Variants bool
+	Enabled        bool
+	ToolName       string
+	PresetToolName string
+	MeowCompat     bool
+	TagStop        TagStopConfig
+	Models         []string
+	Variants       bool
 }
 
 // AntiTruncationContext carries per-request transport state and audit info.
 type AntiTruncationContext struct {
-	ToolName  string
-	Active    bool
-	Skip      string
-	DeclNames map[string]bool
+	ToolName    string
+	TextField   string
+	ReusedTool  bool
+	Soliumbra   *SoliumbraSchema
+	MeowCompat  bool
+	MeowAliases map[string]string
+	TagStop     TagStopConfig
+	Active      bool
+	Skip        string
+	DeclNames   map[string]bool
 
 	// Runtime audit (logs only).
 	Restored      bool
@@ -58,6 +67,7 @@ type AntiTruncationContext struct {
 	PlainSeen     bool
 	StreamDone    bool
 	MultipleCalls bool
+	StopMarker    string
 }
 
 // AntiTruncationSettings loads config.yaml anti_truncation.
@@ -67,12 +77,31 @@ func AntiTruncationSettings() AntiTruncationConfig {
 
 // AntiTruncationSettingsFrom resolves the effective settings for one config revision.
 func AntiTruncationSettingsFrom(snapshot config.Snapshot) AntiTruncationConfig {
-	c := AntiTruncationConfig{ToolName: DefaultToolName}
+	c := AntiTruncationConfig{
+		ToolName: DefaultToolName,
+		TagStop:  DefaultTagStopConfig(),
+	}
 	m, ok := snapshot.Document["anti_truncation"].(map[string]any)
 	if ok {
 		c.Enabled, _ = m["enabled"].(bool)
 		if s, ok := m["tool_name"].(string); ok && s != "" {
 			c.ToolName = s
+		}
+		if s, ok := m["preset_tool_name"].(string); ok {
+			c.PresetToolName = strings.TrimSpace(s)
+		}
+		c.MeowCompat, _ = m["meow_compat"].(bool)
+		if ts, ok := m["tag_stop"].(map[string]any); ok {
+			c.TagStop.Enabled, _ = ts["enabled"].(bool)
+			if s, ok := ts["tag"].(string); ok && strings.TrimSpace(s) != "" {
+				c.TagStop.Tag = strings.TrimSpace(s)
+			}
+			if n, ok := asWireInt(ts["count"]); ok && n > 0 {
+				c.TagStop.Count = n
+			}
+			if s, ok := ts["exempt_tag"].(string); ok {
+				c.TagStop.ExemptTag = strings.TrimSpace(s)
+			}
 		}
 		if v, ok := m["model_variants"].(map[string]any); ok {
 			if enabled, has := v["enabled"].(bool); has {
@@ -241,10 +270,13 @@ func buildSyntheticDeclaration(toolName string) []any {
 	return []any{toolName, "Deliver the complete user-visible reply as text; end the call when the requested content is complete."}
 }
 
-func buildInstructionMessage(toolName string, callableTools bool) string {
+func buildInstructionMessage(toolName, textField string, callableTools bool) string {
+	if textField == "" {
+		textField = "content"
+	}
 	if callableTools {
 		return "Transport format for this reply: put all user-visible text, if any, in " +
-			"exactly one call of " + toolName + "; its content string holds the entire " +
+			"exactly one call of " + toolName + "; its " + textField + " string holds the entire " +
 			"user-visible answer, preserving all requested formatting, markup, language and " +
 			"sections. " + toolName + " only transports text and performs no external action. " +
 			"Call the other tools whenever the task needs them, with or without " + toolName +
@@ -255,7 +287,7 @@ func buildInstructionMessage(toolName string, callableTools bool) string {
 			"Preserve repetition explicitly requested by the task."
 	}
 	return "Transport format for this reply: call " + toolName + " exactly once. Put the " +
-		"entire user-visible answer in its content string, preserving all requested " +
+		"entire user-visible answer in its " + textField + " string, preserving all requested " +
 		"formatting, markup, language and sections. The function only transports text and " +
 		"performs no external action. Do not output any user-visible text outside of the " +
 		toolName + " call. This transport does not change the task. Do not add unsolicited " +
@@ -273,7 +305,12 @@ func PrepareAntiTruncation(gemini *GeminiRequest, req *wire.Request, override *b
 	if override != nil {
 		enabled = *override
 	}
-	ctx := &AntiTruncationContext{ToolName: settings.ToolName, DeclNames: map[string]bool{}}
+	ctx := &AntiTruncationContext{
+		ToolName:  settings.ToolName,
+		TextField: "content",
+		TagStop:   settings.TagStop,
+		DeclNames: map[string]bool{},
+	}
 	if !enabled {
 		ctx.Skip = "disabled"
 		if override != nil {
@@ -330,10 +367,6 @@ func PrepareAntiTruncation(gemini *GeminiRequest, req *wire.Request, override *b
 		ctx.Skip = "stop-sequences"
 		return ctx
 	}
-	if hasToolHistory(req.Contents) {
-		ctx.Skip = "tool-history"
-		return ctx
-	}
 	// Function declaration sets can coexist; builtin server tools cannot.
 	if len(req.Tools) > 0 {
 		for _, t := range req.Tools {
@@ -343,36 +376,111 @@ func PrepareAntiTruncation(gemini *GeminiRequest, req *wire.Request, override *b
 			}
 		}
 	}
-	// tool_config: NONE (3), forced ANY (2), VALIDATED (4), or explicit allowedFunctionNames bypass the transport.
-	if gemini != nil && gemini.ToolConfig != nil {
-		if fcc := pickMapX(gemini.ToolConfig, "functionCallingConfig", "function_calling_config"); fcc != nil {
-			mode := 1
-			if n, ok := asWireInt(fcc["mode"]); ok {
-				mode = n
-			} else if s := pickStringX(fcc, "mode"); s != "" {
-				if code, ok := modeCodes[strings.ToUpper(s)]; ok {
-					mode = code
-				}
-			}
-			if mode == 3 {
-				ctx.Skip = "tool-mode-none"
-				return ctx
-			}
-			if mode == 2 || mode == 4 {
-				ctx.Skip = "tool-choice"
-				return ctx
-			}
-			if allowed := pickListX(fcc, "allowedFunctionNames", "allowed_function_names"); len(allowed) > 0 {
-				ctx.Skip = "tool-choice"
-				return ctx
-			}
-		}
-	}
 
+	geminiDecls := collectGeminiFunctionDecls(gemini)
 	declaredNames := iterDeclaredFunctionNames(req.Tools)
 	for _, name := range declaredNames {
 		ctx.DeclNames[name] = true
 	}
+
+	targetTool := strings.TrimSpace(settings.PresetToolName)
+	meowCompat := settings.MeowCompat
+	if meowCompat {
+		if useBuiltinForMeow(gemini, geminiDecls) {
+			meowCompat = false
+			targetTool = ""
+		} else {
+			targetTool = SoliumbraToolName
+		}
+	}
+	if err := ValidateTransportToolName(targetTool); err != nil {
+		ctx.Skip = "invalid-preset-tool"
+		return ctx
+	}
+
+	mode, allowed := functionCallingPolicy(gemini)
+
+	if targetTool != "" {
+		// Reusing a preset-declared tool allows tool history and explicit
+		// toolConfig policies that still permit the target tool.
+		if mode == 3 {
+			ctx.Skip = "target-tool-choice"
+			return ctx
+		}
+		if len(allowed) > 0 && !containsString(allowed, targetTool) {
+			ctx.Skip = "target-tool-choice"
+			return ctx
+		}
+		solSchema := matchSoliumbraSchema(targetTool, geminiDecls, meowCompat)
+		if meowCompat && solSchema == nil {
+			ctx.Skip = "target-tool-schema"
+			return ctx
+		}
+		if solSchema != nil {
+			var aliases map[string]string
+			if meowCompat {
+				aliases = prepareMeowFields(req, geminiDecls, solSchema)
+			}
+			ctx.ToolName = targetTool
+			ctx.ReusedTool = true
+			ctx.Soliumbra = solSchema
+			ctx.MeowCompat = meowCompat
+			ctx.MeowAliases = aliases
+			ctx.Active = true
+			logging.Info("anti_truncation", "抗截断传输已启用(预设多栏工具): model=%s, tool=%s, meow=%v, aliased=%v", req.Model, targetTool, meowCompat, len(aliases) > 0)
+			return ctx
+		}
+		// Check declaration presence before schema validation.
+		found := false
+		for _, d := range geminiDecls {
+			if name, _ := d["name"].(string); name == targetTool {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ctx.Skip = "target-tool-missing"
+			return ctx
+		}
+		field, ok := matchSingleTextField(targetTool, geminiDecls)
+		if !ok {
+			ctx.Skip = "target-tool-schema"
+			return ctx
+		}
+		hasOtherCallable := false
+		for _, name := range declaredNames {
+			if name != targetTool && name != wire.WireFunctionName(targetTool) {
+				hasOtherCallable = true
+				break
+			}
+		}
+		instruction := buildInstructionMessage(targetTool, field, hasOtherCallable)
+		req.Contents = append(req.Contents, &wire.Content{
+			Role:  "user",
+			Parts: []*wire.Part{{Text: &instruction}},
+		})
+		ctx.ToolName = targetTool
+		ctx.TextField = field
+		ctx.ReusedTool = true
+		ctx.Active = true
+		logging.Info("anti_truncation", "抗截断传输已启用(复用预设单栏工具): model=%s, tool=%s, field=%s", req.Model, targetTool, field)
+		return ctx
+	}
+
+	if hasToolHistory(req.Contents) {
+		ctx.Skip = "tool-history"
+		return ctx
+	}
+	// tool_config: NONE (3), forced ANY (2), VALIDATED (4), or explicit allowedFunctionNames bypass the built-in transport.
+	if mode == 3 {
+		ctx.Skip = "tool-mode-none"
+		return ctx
+	}
+	if mode == 2 || mode == 4 || len(allowed) > 0 {
+		ctx.Skip = "tool-choice"
+		return ctx
+	}
+
 	toolName := strings.TrimSpace(settings.ToolName)
 	if toolName == "" {
 		toolName = DefaultToolName
@@ -410,13 +518,14 @@ func PrepareAntiTruncation(gemini *GeminiRequest, req *wire.Request, override *b
 		}
 	}
 
-	instruction := buildInstructionMessage(toolName, len(declaredNames) > 0)
+	instruction := buildInstructionMessage(toolName, "content", len(declaredNames) > 0)
 	req.Contents = append(req.Contents, &wire.Content{
 		Role:  "user",
 		Parts: []*wire.Part{{Text: &instruction}},
 	})
 
 	ctx.ToolName = toolName
+	ctx.TextField = "content"
 	ctx.Active = true
 	logging.Info("anti_truncation", "抗截断传输已启用: model=%s, tool=%s", req.Model, toolName)
 	return ctx
@@ -522,19 +631,27 @@ type decoderFrame struct {
 // ContentDecoder incrementally decodes the content field of a fragmenting
 // JSON object string.
 type ContentDecoder struct {
+	field         string
 	stack         []decoderFrame
 	complete      bool
 	invalid       bool
 	found         bool
 	closedContent bool
 	stringKind    string // "key","value","content"
-	keyPos        int    // matched bytes of contentKey, or -1 for a different key
+	keyPos        int    // matched bytes of targetKey, or -1 for a different key
 	escape        bool
 	inHex         bool
 	hex           string
 	literal       string // remaining ASCII suffix of true, false or null
 	number        []byte
 	high          rune
+}
+
+func (d *ContentDecoder) targetKey() string {
+	if d.field != "" {
+		return d.field
+	}
+	return contentKey
 }
 
 func (d *ContentDecoder) fail() { d.invalid = true }
@@ -549,7 +666,8 @@ func (d *ContentDecoder) valueDone() {
 
 func (d *ContentDecoder) emitChar(r rune, out *strings.Builder) {
 	if d.stringKind == "key" {
-		if d.keyPos >= 0 && d.keyPos < len(contentKey) && r == rune(contentKey[d.keyPos]) {
+		target := d.targetKey()
+		if d.keyPos >= 0 && d.keyPos < len(target) && r == rune(target[d.keyPos]) {
 			d.keyPos++
 		} else {
 			d.keyPos = -1
@@ -760,7 +878,7 @@ func (d *ContentDecoder) Feed(text string, stackLimit int) string {
 		} else {
 			// Only a root field can yield content. By the time a nested
 			// key overwrites keyPos, the outer value has already started.
-			content := len(d.stack) == 1 && d.keyPos == len(contentKey)
+			content := len(d.stack) == 1 && d.keyPos == len(d.targetKey())
 			d.startValue(r, content, stackLimit)
 		}
 	}
@@ -811,21 +929,58 @@ const (
 
 type presentationCallState struct {
 	callID           string
+	textField        string
 	fragments        []string
 	keptBytes        int
 	decoder          ContentDecoder
+	soliumbra        *SoliumbraDecoder
 	signatureEmitted bool
 	dictSeen         bool
 	overLimit        bool
 }
 
-func (s *presentationCallState) complete() bool {
-	return !s.overLimit && (s.dictSeen || s.decoder.Valid())
+func (s *presentationCallState) fieldName() string {
+	if s.textField != "" {
+		return s.textField
+	}
+	return contentKey
 }
 
-func (s *presentationCallState) decode(raw any, stackLimit int) (string, string) {
+func (s *presentationCallState) complete() bool {
+	if s.overLimit {
+		return false
+	}
+	if s.soliumbra != nil {
+		return s.soliumbra.reply.stop.Marker() != "" || s.soliumbra.Valid()
+	}
+	return s.dictSeen || s.decoder.Valid()
+}
+
+func (s *presentationCallState) decode(raw any, stackLimit int, allowEarlyStory bool) (string, string) {
+	if s.soliumbra != nil {
+		if m, ok := raw.(map[string]any); ok {
+			text, okDec := s.soliumbra.FeedMap(m)
+			s.dictSeen = okDec
+			if !okDec {
+				logging.Warning("anti_truncation", "抗截断多栏工具参数解析失败")
+				return "", ""
+			}
+			return text, ""
+		}
+		str, ok := raw.(string)
+		if !ok || str == "" || s.soliumbra.invalid {
+			return "", ""
+		}
+		text := s.soliumbra.Feed(str, allowEarlyStory)
+		if s.soliumbra.invalid {
+			logging.Warning("anti_truncation", "抗截断多栏工具流式参数 JSON 识别失败，跳过后续解码")
+			return "", ""
+		}
+		return text, ""
+	}
+	field := s.fieldName()
 	if m, ok := raw.(map[string]any); ok {
-		content, isStr := m["content"].(string)
+		content, isStr := m[field].(string)
 		s.dictSeen = isStr
 		if !isStr {
 			content = ""
@@ -837,6 +992,7 @@ func (s *presentationCallState) decode(raw any, stackLimit int) (string, string)
 	if !ok || str == "" || s.decoder.invalid {
 		return "", ""
 	}
+	s.decoder.field = field
 	delta := s.decoder.Feed(str, stackLimit)
 	if s.decoder.invalid {
 		s.decoder.stack = s.decoder.stack[:0]
@@ -864,6 +1020,12 @@ func contentDelta(state *presentationCallState, new string) (string, string) {
 type presentationTracker struct {
 	toolName             string
 	wireToolName         string
+	textField            string
+	soliumbraSchema      *SoliumbraSchema
+	meowCompat           bool
+	meowAliases          map[string]string
+	stop                 *TagStopper
+	longerToolName       bool
 	seen                 bool
 	legacyStreamFallback bool
 	states               []*presentationCallState
@@ -881,10 +1043,30 @@ func newPresentationTracker(toolName string, legacyStreamFallback bool) *present
 	return &presentationTracker{
 		toolName:             toolName,
 		wireToolName:         wire.WireFunctionName(toolName),
+		textField:            "content",
 		legacyStreamFallback: legacyStreamFallback,
 		byID:                 map[string]*presentationCallState{},
 		hasOwner:             map[string]bool{},
 	}
+}
+
+func newPresentationTrackerForContext(ctx *AntiTruncationContext, stop *TagStopper, legacyStreamFallback bool) *presentationTracker {
+	t := newPresentationTracker(ctx.ToolName, legacyStreamFallback)
+	if ctx.TextField != "" {
+		t.textField = ctx.TextField
+	}
+	t.soliumbraSchema = ctx.Soliumbra
+	t.meowCompat = ctx.MeowCompat
+	t.meowAliases = ctx.MeowAliases
+	t.stop = stop
+	for name := range ctx.DeclNames {
+		if name != t.toolName && name != t.wireToolName &&
+			(strings.HasPrefix(name, t.toolName) || strings.HasPrefix(name, t.wireToolName)) {
+			t.longerToolName = true
+			break
+		}
+	}
+	return t
 }
 
 func (t *presentationTracker) count() int { return len(t.states) }
@@ -896,6 +1078,9 @@ func (t *presentationTracker) interrupt() {
 
 func (t *presentationTracker) incomplete(plainWon bool) bool {
 	if !t.seen || plainWon {
+		return false
+	}
+	if t.stop.Marker() != "" {
 		return false
 	}
 	if t.limited || t.conflict {
@@ -963,6 +1148,11 @@ func unconfirmedDisplayName(call map[string]any, toolName string) bool {
 func (t *presentationTracker) owns(call map[string]any) bool {
 	name, _ := call["name"].(string)
 	if name == t.toolName || name == t.wireToolName {
+		// With "emit" and "emit_image" both declared, wait for arguments before
+		// confirming the shorter target name.
+		if t.longerToolName && presentationRaw(call) == nil {
+			return false
+		}
 		return true
 	}
 	ident := presentationID(call)
@@ -1014,7 +1204,10 @@ func (t *presentationTracker) feed(call map[string]any) (state *presentationCall
 			t.limited = true
 			return nil, "", true
 		}
-		state = &presentationCallState{callID: ident}
+		state = &presentationCallState{callID: ident, textField: t.textField}
+		if t.soliumbraSchema != nil {
+			state.soliumbra = newSoliumbraDecoder(t.soliumbraSchema, t.stop, t.meowAliases)
+		}
 		t.states = append(t.states, state)
 	}
 	if ident != "" {
@@ -1032,7 +1225,7 @@ func (t *presentationTracker) feed(call map[string]any) (state *presentationCall
 	}
 	text := raw
 	if m, ok := raw.(map[string]any); ok {
-		text = m["content"]
+		text = m[state.fieldName()]
 	}
 	if s, isStr := text.(string); isStr {
 		if len(s) > maxPresentationCallBytes {
@@ -1043,7 +1236,7 @@ func (t *presentationTracker) feed(call map[string]any) (state *presentationCall
 	}
 	before := len(state.decoder.stack)
 	stackLimit := maxPresentationParserFrames - t.parserFrames + before
-	delta, snapshot := state.decode(raw, stackLimit)
+	delta, snapshot := state.decode(raw, stackLimit, !t.meowCompat)
 	t.parserFrames += len(state.decoder.stack) - before
 	if delta != "" {
 		size := len(delta)
@@ -1106,6 +1299,54 @@ func hasResponsePartPayload(part domain.ResponsePart) bool {
 		part.ThoughtSignature != ""
 }
 
+func isCutShortFinish(reason int) bool {
+	return reason == 2 || reason == 3 || reason == 4 // MAX_TOKENS, SAFETY, RECITATION
+}
+
+func clipUnaryPlainText(candidate *domain.Candidate, stop *TagStopper, ctx *AntiTruncationContext) {
+	if stop == nil || candidate == nil {
+		return
+	}
+	var ordered []domain.ResponsePart
+	var sb strings.Builder
+	clippedAny := false
+	for _, part := range candidate.OrderedParts {
+		if stop.Marker() != "" {
+			if part.Thought {
+				ordered = append(ordered, part)
+			}
+			clippedAny = true
+			continue
+		}
+		if part.Text != "" && !part.Thought {
+			next := stop.Clip(part.Text, "plain")
+			if next != part.Text {
+				clippedAny = true
+			}
+			part.Text = next
+			if part.Text == "" && !hasResponsePartPayload(withoutPlainText(part)) {
+				continue
+			}
+			sb.WriteString(part.Text)
+		}
+		ordered = append(ordered, part)
+	}
+	if stop.Marker() != "" {
+		ctx.StopMarker = stop.Marker()
+		candidate.OrderedParts = ordered
+		candidate.Text = sb.String()
+		candidate.FunctionCalls = nil
+		candidate.FinishReason = wire.FinishStop
+		candidate.FinishReasonSet = true
+		candidate.FinishMessage = ""
+		return
+	}
+	if clippedAny {
+		candidate.OrderedParts = ordered
+		candidate.Text = sb.String()
+	}
+}
+
 // RestoreAntiTruncationOutput decodes completed presentation calls in their
 // original output positions (unary path).
 func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncationContext) {
@@ -1113,6 +1354,7 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 		return
 	}
 	candidate := &output.Candidates[0]
+	stop := NewTagStopper(ctx.TagStop)
 	wireToolName := wire.WireFunctionName(ctx.ToolName)
 	anyPresentation := false
 	for _, call := range candidate.FunctionCalls {
@@ -1132,11 +1374,22 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 		}
 	}
 	if !anyPresentation {
+		if ctx.Soliumbra != nil {
+			realCount := len(candidate.FunctionCalls)
+			cutShort := isCutShortFinish(candidate.FinishReason)
+			if !(ctx.MeowCompat && realCount > 0) && !cutShort && candidate.FinishReason == wire.FinishStop {
+				candidate.FinishReason = incompleteFinishWire
+				candidate.FinishReasonSet = true
+				candidate.FinishMessage = "MALFORMED_FUNCTION_CALL"
+			}
+			return
+		}
+		clipUnaryPlainText(candidate, stop, ctx)
 		return
 	}
 
 	original := candidate.OrderedParts
-	tracker := newPresentationTracker(ctx.ToolName, false)
+	tracker := newPresentationTrackerForContext(ctx, stop, false)
 	// Keep the original delta positions, buffering only deltas whose display
 	// argument object eventually completes.
 	type position struct {
@@ -1177,25 +1430,75 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 	if !tracker.seen {
 		return
 	}
+	cutShort := isCutShortFinish(candidate.FinishReason)
+	if ctx.Soliumbra != nil {
+		for _, st := range tracker.states {
+			if st.soliumbra == nil {
+				continue
+			}
+			tail, ok := st.soliumbra.Finish(cutShort)
+			if tail != "" {
+				// Attach any trailing ordered section at the last part position.
+				lastIdx := len(original) - 1
+				if prev, exists := positions[lastIdx]; exists && prev.state == st {
+					prev.delta += tail
+					positions[lastIdx] = prev
+				} else {
+					positions[lastIdx] = position{state: st, delta: tail}
+				}
+			}
+			if !ok && !cutShort && stop.Marker() == "" {
+				st.overLimit = true
+			}
+		}
+	}
+
 	ctx.MultipleCalls = tracker.count() > 1
 	if ctx.MultipleCalls {
 		logging.Warning("anti_truncation", "抗截断传输出现多次合成调用，已按顺序拼接: tool=%s, calls=%d", ctx.ToolName, tracker.count())
 	}
 	candidate.FunctionCalls = realCalls
 	restored := map[int]string{}
-	for index, pos := range positions {
-		if pos.state.complete() {
-			restored[index] = pos.delta
+	for index := 0; index < len(original); index++ {
+		pos, exists := positions[index]
+		if !exists {
+			continue
+		}
+		if !pos.state.complete() && !(ctx.Soliumbra != nil && cutShort) {
+			continue
+		}
+		delta := pos.delta
+		if stop != nil && ctx.Soliumbra == nil {
+			delta = stop.Clip(delta, "tool")
+		}
+		if delta != "" {
+			restored[index] = delta
+		}
+		if stop.Marker() != "" {
+			break
 		}
 	}
 	ctx.Restored = len(restored) > 0
-	plainWon := candidate.Text != "" && !ctx.Restored
-	if candidate.FinishReason == wire.FinishStop && tracker.incomplete(plainWon) {
-		candidate.FinishReason = incompleteFinishWire
-		candidate.FinishReasonSet = true
-		candidate.FinishMessage = "MALFORMED_FUNCTION_CALL"
+	if ctx.Soliumbra != nil && cutShort {
+		ctx.Restored = false
 	}
-	if ctx.Restored {
+	if stop.Marker() != "" {
+		ctx.StopMarker = stop.Marker()
+		candidate.FinishReason = wire.FinishStop
+		candidate.FinishReasonSet = true
+		candidate.FinishMessage = ""
+		if len(realCalls) == 0 {
+			candidate.FunctionCalls = nil
+		}
+	} else {
+		plainWon := candidate.Text != "" && !ctx.Restored && ctx.Soliumbra == nil
+		if candidate.FinishReason == wire.FinishStop && tracker.incomplete(plainWon) {
+			candidate.FinishReason = incompleteFinishWire
+			candidate.FinishReasonSet = true
+			candidate.FinishMessage = "MALFORMED_FUNCTION_CALL"
+		}
+	}
+	if ctx.Restored || (ctx.Soliumbra != nil && len(restored) > 0) {
 		// Concatenate completed deltas in original order.
 		var sb strings.Builder
 		for index := 0; index < len(original); index++ {
@@ -1212,8 +1515,11 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 			if delta, ok := restored[index]; ok {
 				ordered = append(ordered, domain.ResponsePart{Text: delta, TextPresent: true, WireChunk: part.WireChunk})
 			}
-			if ctx.Restored && part.TextPresent && !part.Thought {
+			if (ctx.Restored || ctx.Soliumbra != nil) && part.TextPresent && !part.Thought {
 				part = withoutPlainText(part)
+			}
+			if stop.Marker() != "" && part.FunctionCall != nil && ctx.ToolName != "" {
+				continue
 			}
 			if hasResponsePartPayload(part) {
 				ordered = append(ordered, part)
@@ -1221,7 +1527,7 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 		}
 		candidate.OrderedParts = ordered
 	}
-	logging.Info("anti_truncation", "抗截断非流式还原完成: restored=%v, real_calls=%d, text_len=%d", ctx.Restored, len(realCalls), len(candidate.Text))
+	logging.Info("anti_truncation", "抗截断非流式还原完成: restored=%v, real_calls=%d, text_len=%d, stop=%q", ctx.Restored, len(realCalls), len(candidate.Text), ctx.StopMarker)
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,6 +1539,7 @@ func RestoreAntiTruncationOutput(output *domain.ModelOutput, ctx *AntiTruncation
 type AntiTruncationStream struct {
 	ctx            *AntiTruncationContext
 	tracker        *presentationTracker
+	stop           *TagStopper
 	channel        string // "", "plain", "synthetic"
 	realSeen       bool
 	emittedAnyPart bool
@@ -1244,7 +1551,22 @@ type AntiTruncationStream struct {
 
 // NewAntiTruncationStream creates the streaming restorer.
 func NewAntiTruncationStream(ctx *AntiTruncationContext) *AntiTruncationStream {
-	return &AntiTruncationStream{ctx: ctx, tracker: newPresentationTracker(ctx.ToolName, true)}
+	stop := NewTagStopper(ctx.TagStop)
+	return &AntiTruncationStream{
+		ctx:     ctx,
+		stop:    stop,
+		tracker: newPresentationTrackerForContext(ctx, stop, true),
+	}
+}
+
+// StopMatched reports whether custom tag stopping has fired on this stream.
+func (s *AntiTruncationStream) StopMatched() bool {
+	return s != nil && s.stop.Marker() != ""
+}
+
+// StopMarker returns the closing tag that triggered stopping, if any.
+func (s *AntiTruncationStream) StopMarker() string {
+	return s.stop.Marker()
 }
 
 // OutPart is one outbound protocol part plus an optional deferred signature.
@@ -1262,8 +1584,14 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 		}
 		return out
 	}
+	if s.stop.Marker() != "" {
+		return nil
+	}
 	var out []OutPart
 	for _, part := range parts {
+		if s.stop.Marker() != "" {
+			break
+		}
 		if part.FunctionCall != nil {
 			state, delta, ok := s.tracker.feed(part.FunctionCall)
 			if ok {
@@ -1284,6 +1612,12 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 				if state != nil && part.ThoughtSignature != "" && !state.signatureEmitted && s.pendingSig == "" {
 					s.pendingSig = part.ThoughtSignature
 				}
+				if delta != "" && s.stop != nil && s.ctx.Soliumbra == nil {
+					delta = s.stop.Clip(delta, "tool")
+				}
+				if s.stop.Marker() != "" {
+					s.ctx.StopMarker = s.stop.Marker()
+				}
 				if delta != "" {
 					s.channel = "synthetic"
 					if s.pendingSig != "" && state != nil && !state.signatureEmitted {
@@ -1302,6 +1636,9 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 					}
 					s.emittedAnyPart = true
 					out = append(out, OutPart{Part: map[string]any{"text": delta}})
+				}
+				if s.stop.Marker() != "" {
+					break
 				}
 				continue
 			}
@@ -1349,12 +1686,18 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 			continue
 		}
 		if part.Text != "" && !part.Thought {
-			if s.channel == "synthetic" {
+			if s.ctx.Soliumbra != nil || s.channel == "synthetic" {
 				part = withoutPlainText(part)
 			} else {
 				s.channel = "plain"
 				s.ctx.PlainSeen = true
 				s.pendingSig = ""
+				if s.stop != nil {
+					part.Text = s.stop.Clip(part.Text, "plain")
+					if s.stop.Marker() != "" {
+						s.ctx.StopMarker = s.stop.Marker()
+					}
+				}
 			}
 		}
 		encoded := EncodeResponsePart(part)
@@ -1362,6 +1705,9 @@ func (s *AntiTruncationStream) FeedParts(parts []domain.ResponsePart) []OutPart 
 			s.emittedAnyPart = true
 		}
 		out = append(out, OutPart{Part: encoded, ThoughtSignature: part.ThoughtSignature})
+		if s.stop.Marker() != "" {
+			break
+		}
 	}
 	return out
 }
@@ -1372,8 +1718,16 @@ func (s *AntiTruncationStream) Interrupt() { s.tracker.interrupt() }
 // RewriteFinish rewrites an upstream terminal reason when local display
 // assembly cannot be certified. Returns the wire reason and its string form.
 func (s *AntiTruncationStream) RewriteFinish(reason int, set bool) (int, bool, string) {
+	if s.stop.Marker() != "" {
+		s.ctx.StopMarker = s.stop.Marker()
+		return wire.FinishStop, true, "STOP"
+	}
 	if s.ctx.Active && set {
-		plainWon := s.channel == "plain"
+		if s.ctx.Soliumbra != nil && reason == wire.FinishStop &&
+			!s.ctx.SyntheticSeen && !(s.ctx.MeowCompat && s.realSeen) {
+			return incompleteFinishWire, true, "MALFORMED_FUNCTION_CALL"
+		}
+		plainWon := s.channel == "plain" && s.ctx.Soliumbra == nil
 		if s.tracker.incomplete(plainWon) || (s.prefixLimited && s.channel != "synthetic") {
 			if reason == wire.FinishStop {
 				return incompleteFinishWire, true, "MALFORMED_FUNCTION_CALL"
@@ -1383,15 +1737,34 @@ func (s *AntiTruncationStream) RewriteFinish(reason int, set bool) (int, bool, s
 	return reason, set, domain.ToGeminiFinishReason(reason, set)
 }
 
-// Done finishes the stream, flushing held name fragments as real calls.
+// Done finishes the stream, flushing any buffered SoliUmbra sections and held name fragments.
 func (s *AntiTruncationStream) Done() []OutPart {
 	s.ctx.StreamDone = true
+	var out []OutPart
+	if s.ctx.Soliumbra != nil && s.stop.Marker() == "" {
+		for _, st := range s.tracker.states {
+			if st.soliumbra == nil {
+				continue
+			}
+			tail, ok := st.soliumbra.Finish(false)
+			if tail != "" {
+				s.channel = "synthetic"
+				s.emittedAnyPart = true
+				out = append(out, OutPart{Part: map[string]any{"text": tail}})
+			}
+			if !ok {
+				st.overLimit = true
+			}
+		}
+		if s.stop.Marker() != "" {
+			s.ctx.StopMarker = s.stop.Marker()
+		}
+	}
 	if s.channel == "synthetic" {
 		s.ctx.Restored = true
 	}
-	if len(s.held) > 0 && s.channel != "synthetic" {
+	if len(s.held) > 0 && s.channel != "synthetic" && s.stop.Marker() == "" {
 		logging.Warning("anti_truncation", "抗截断：流结束时仍有 %d 个未决名称分片，按真实调用透传", len(s.held))
-		var out []OutPart
 		for _, call := range s.held {
 			sig, _ := call["thought_signature"].(string)
 			cleanCall := map[string]any{}
@@ -1410,6 +1783,9 @@ func (s *AntiTruncationStream) Done() []OutPart {
 		s.heldBytes = 0
 		return out
 	}
+	if len(out) > 0 {
+		return out
+	}
 	if s.ctx.Active && !s.ctx.SyntheticSeen && !s.ctx.PlainSeen && !s.realSeen {
 		logging.Info("anti_truncation", "抗截断：模型未使用工具通道且无正文输出 (transport=%s)", s.ctx.Skip)
 	} else if s.ctx.Active && !s.ctx.SyntheticSeen {
@@ -1420,12 +1796,18 @@ func (s *AntiTruncationStream) Done() []OutPart {
 
 // AuditFields returns the runtime audit summary.
 func (c *AntiTruncationContext) AuditFields() map[string]any {
-	return map[string]any{
+	fields := map[string]any{
 		"transport":      c.Active,
 		"skip_reason":    c.Skip,
 		"restored":       c.Restored,
 		"synthetic_seen": c.SyntheticSeen,
 		"plain_seen":     c.PlainSeen,
 		"stream_done":    c.StreamDone,
+		"reused_tool":    c.ReusedTool,
+		"meow_compat":    c.MeowCompat,
 	}
+	if c.StopMarker != "" {
+		fields["stop_after"] = c.StopMarker
+	}
+	return fields
 }

@@ -8,6 +8,13 @@ network:
 anti_truncation:
   enabled: false
   tool_name: router_emit
+  preset_tool_name: ""
+  meow_compat: false
+  tag_stop:
+    enabled: false
+    tag: tucao
+    count: 2
+    exempt_tag: ""
   model_variants:
     enabled: true
     models:

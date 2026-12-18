@@ -114,10 +114,20 @@ export interface LogEntry {
   message: string
 }
 
+export interface TagStopConfig {
+  enabled: boolean
+  tag: string
+  count: number
+  exempt_tag: string
+}
+
 export interface AntiTruncationConfig {
   yaml_revision: string | null
   enabled: boolean
   tool_name: string
+  preset_tool_name?: string
+  meow_compat?: boolean
+  tag_stop?: TagStopConfig
   variants: {
     enabled: boolean
     models: string[]
@@ -129,6 +139,9 @@ export interface UpdateAntiTruncationConfigRequest {
   base_revision: string
   enabled?: boolean
   tool_name?: string
+  preset_tool_name?: string
+  meow_compat?: boolean
+  tag_stop?: Partial<TagStopConfig>
   variants_enabled?: boolean
   models?: string[]
 }
