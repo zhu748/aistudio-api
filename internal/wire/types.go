@@ -235,7 +235,9 @@ func wireInlineFilename(v any) *string {
 // ThinkingLevel enumerates wire thinking levels.
 type ThinkingLevel int
 
-// Thinking levels.
+// Thinking levels in GenerateContent wire space (see origin/python commits
+// 9a4eef9a, 5453c0b5, 4420744b): ListModels/display metadata reports Extra High
+// as 5, whereas GenerateContent wire expects 6 (5 returns HTTP 400).
 const (
 	ThinkingLow       ThinkingLevel = 1
 	ThinkingMedium    ThinkingLevel = 2

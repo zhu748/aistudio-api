@@ -120,12 +120,12 @@ Google AI Studio 在 Web 端（`alkalimakersuite-pa.clients6.google.com`）与�
 | **`13`** | `unknown_flag_13` | `int \| null` | 未知开关：**与模型相关**（2026-11 抓包 + ListModels 交叉验证，目录槽位 `[83]=1` 的模型恒携 `1`，知 3.8-flash / carbon / argon 等；3.5-flash-lite 等为 null） |
 | **`14`** | `response_modalities` / `image_output_mode` | `list[int] \| null` | 多态输出模态槽（**与 `image_output_mode` 同槽**）：生图 `[2]` (仅图片) 或 `[2, 1]` (图文混合)；TTS 语音合成恒 `[3]`；Veo 视频 `[4]` (纯视频) 或 `[4, 1]` (视频+文本)。同一请求只能有一种语义 |
 | **`15`** | `speech_config` | `list \| null` | TTS 语音配置：`[voice, languageCode, multiSpeaker]`，其中 `voice = [[voiceName]]`、`multiSpeaker = [null, [[speaker, [[voiceName]]], ...], mode]`（`mode`：`1`=VERBATIM, `2`=CONVERSATIONAL）。缺省音色为 `Zephyr` |
-| **`16`** | `thinking_config` | `list \| null` | 思考模式：`[mode, null, null, level]`（`1`=LOW, `2`=MEDIUM, `3`=HIGH, `4`=MINIMAL） |
+| **`16`** | `thinking_config` | `list \| null` | 思考模式：`[mode, null, null, level]`（`1`=LOW, `2`=MEDIUM, `3`=HIGH, `4`=MINIMAL, `5`=VERY_HIGH, `6`=EXTRA_HIGH） |
 | **`17`** | `media_resolution` | `int \| null` | 多模态输入分辨率：`1`=LOW, `2`=MEDIUM, `3`=HIGH |
 | **`18`** | `seed` | `int \| null` | 随机种子（Field 19） |
 | **`24`** | `video_config` | `list \| null` | Veo 视频生成参数：`[aspectRatio, duration, resolution]`，如 `["16:9", "8s", "1080p"]` |
 | **`26`** | `output_resolution` | `list[str] \| null` | 生图分辨率配置，如 `["1:1", "1K"]` |
-| **`45`** | `unknown_flag_45` | `int \| null` | 未知开关：**与模型家族相关**（2026-11-14 hybrid 多模型判别，目录槽位 `[85]` 非空的 gemini-4 三兄弟 hydrogen/carbon/argon 恒携 `1`；3.8-flash（新代但 `[85]=null`）与 3.5-flash-lite 不带 —— 与 `unknown_flag_13`（[83]）正交；同标记家族的浏览器默认 maxOutputTokens 恒 32768，即使 hydrogen 目录输出上限为 65536） |
+| **`45`** | `unknown_flag_45` | `int \| null` | **自动续写开关（`output_continuation`）**：2026-12 `_b` 源码核实对应能力槽位 `91`（`row[64]`）；目录槽位 `[85]` 实为自动续写总上限 `1048576`（并非布尔标记），当前 gemini-4 系（neon/hydrogen/carbon）与 `gemini-helium` 恒携 `1`。当 `GC[45]=1` 且目标 `maxOutputTokens > 32768` 时，浏览器仅在**第 0 轮**线速请求把 `GC[3]` 切成 `32768`，再凭 `continuationToken` 分片续写至目标值；UI 默认 `maxOutputTokens` 仍为 `65536`（`carbon` 为 `32768`）。（详见 `CAPTURE_ALIGNMENT_2026-12.md`） |
 
 ---
 
@@ -446,23 +446,23 @@ gemini-4-hydrogen 三类模型、多轮/工具/结构化输出场景全覆盖）
 `generation_config`（按模型家族两档）：
 
 ```
-非 gemini-4 系: [null,null,null, 65536, 1, 0.95, 64, ...null..., <13?>, null,null, [1,null,null,<level>]]
-gemini-4 系:    [null,null,null, 32768, 1, 0.95, 64, ...null..., 1,      null,null, [1,null,null,<level>],
-                 ...null..., 45:1]
+非续写模型:     [null,null,null, 65536, 1, 0.95, 64, ...null..., <13?>, null,null, [1,null,null,<level>]]
+自动续写首包:   [null,null,null, 32768, 1, 0.95, 64, ...null..., 1,      null,null, [1,null,null,<level>],
+                 ...null..., 45:1]   // 浏览器第 0 轮分片；UI 默认仍为 65536（carbon 为 32768）
 ```
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| `maxOutputTokens` | `65536` / **gemini-4 系 `32768`** | AI Studio UI 层硬编码默认；gemini-4 系（目录 `[85]` 非空）恒 32768 —— hydrogen 目录输出上限虽为 65536，真机请求实测仍 32768（2026-11-14 hybrid7/7b 判别） |
+| `maxOutputTokens` | **`65536`**（或目录上限如 `carbon` 的 `32768`） | AI Studio UI 默认值；含能力 `91`（`GC[45]=1`）且目标 `> 32768` 时，浏览器仅在**第 0 轮**线速请求切成 `32768`，再凭 `continuationToken`（candidate 字段 9 → request 字段 17）分片续写至目标值（上限 `row[85] = 1048576`） |
 | `temperature` / `topP` / `topK` | `1` / `0.95` / `64` | 与服务端默认一致，无行为变化 |
 | `thinking_config` | `[1, null, null, <level>]` | 档位取 **ListModels 元数据默认档**（目录槽位 `[71][5]`）：3.5-flash-lite 默认 `4`(MINIMAL)，3.8-flash / carbon / argon 默认 `2`(MEDIUM)，hydrogen 默认 `3`(HIGH) |
 | `unknown_flag_13` | 目录 `[83]=1` 时为 `1` | 模型相关：3.8-flash / carbon / argon / 新代图像与 TTS 模型恒为 `1`，3.5-flash-lite 等为 null |
-| `unknown_flag_45` | 目录 `[85]` 非空时为 `1` | 家族相关（2026-11-14 判别）：gemini-4 三兄弟恒 `1`；3.8-flash（新代但 `[85]=null`）不带 —— 与 flag_13 正交 |
+| `unknown_flag_45` | 目录 `[85]` 非空时为 `1` | **自动续写开关**（2026-12 `_b` 源码核实对应能力槽位 `91` `output_continuation`；`row[85]` 实为自动续写上限 `1048576`）：gemini-4 系与 `gemini-helium` 恒 `1`；3.8-flash（`[85]=null`）不带 —— 与 flag_13 正交 |
 
 - 项目落地：`model_defaults` 的 `gemini_models` 预设注入上述默认值，
-  `wire_codec.build_request` 在用户未显式指定时按 ListModels 元数据自适应
-  （默认思考档位 / flag13 与 flag45 自动推导 / maxOutputTokens 按家族与
-  输出上限钳制：gemini-4 系 32768，其余 65536 或输出上限）；
+  `wire.BuildRequest` 在用户未显式指定时按 ListModels 元数据自适应
+  （默认思考档位 / flag13 与 flag45 自动推导 / `BrowserDefaultMaxTokens` 按
+  `65536` 或目录 `outputTokenLimit` 钳制）；
 - 特殊输出模型（图像 / 视频 / 语音 / TTS / Live）通过 `aux_output_models`
   预设清除文本默认值（槽位 3/4/5/6/13/16），避免携带越界参数；
 - 用户显式传入的任何参数优先于浏览器形态默认值；

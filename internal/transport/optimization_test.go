@@ -13,6 +13,7 @@ func TestWave3TierHeaderOmittedForFreeAndH2PingTelemetry(t *testing.T) {
 	}
 	want := map[string]string{
 		"Plus":      "TIER0",
+		"Pro_Trial": "TIER1",
 		"Pro":       "TIER1",
 		"Ultra":     "TIER2",
 		"Ultra_20X": "TIER2",
@@ -22,6 +23,33 @@ func TestWave3TierHeaderOmittedForFreeAndH2PingTelemetry(t *testing.T) {
 		if hdrs["X-AIStudio-G1-Tier"] != exp || hdrs["X-Goog-AuthUser"] != "1" {
 			t.Fatalf("tier=%q headers = %#v, want %q", tier, hdrs, exp)
 		}
+	}
+	if got := NormalizeBenefitTier("trialpro"); got != "Pro_Trial" {
+		t.Fatalf("NormalizeBenefitTier(trialpro) = %q, want Pro_Trial", got)
+	}
+	details := ParseBenefitTierDetails(")]}'\n[1,null,1]")
+	if details.Tier != "Pro" || details.IsTrial || details.Flag1 != nil || details.Flag2 != float64(1) {
+		t.Fatalf("ParseBenefitTierDetails([1,null,1]) = %#v, want Tier=Pro IsTrial=false", details)
+	}
+	for _, body := range []string{")]}'\n[1,null,0]", "[1,null,false]"} {
+		trial := ParseBenefitTierDetails(body)
+		if trial.Tier != "Pro_Trial" || !trial.IsTrial {
+			t.Fatalf("ParseBenefitTierDetails(%q) = %#v, want Tier=Pro_Trial IsTrial=true", body, trial)
+		}
+		if got := ParseBenefitTierResponse(body); got != "Pro_Trial" {
+			t.Fatalf("ParseBenefitTierResponse(%q) = %q, want Pro_Trial", body, got)
+		}
+	}
+	if got := ParseBenefitTierResponse("[1]"); got != "Pro" {
+		t.Fatalf("ParseBenefitTierResponse([1]) = %q, want Pro", got)
+	}
+	ultraTrial := ParseBenefitTierDetails("[2,null,0]")
+	if ultraTrial.Tier != "Ultra" || !ultraTrial.IsTrial {
+		t.Fatalf("ParseBenefitTierDetails([2,null,0]) = %#v, want Tier=Ultra IsTrial=true", ultraTrial)
+	}
+	// Verify static ext-519733851 fallback matches 2026-12 field 14 = 1.
+	if got := DefaultHeaders("0", "Pro")["X-Goog-Ext-519733851-Bin"]; got != "CAASAUIwATgEQABQBFgDYgJVU3ABeAGQAQCYAQE=" {
+		t.Fatalf("US ext-519733851 = %q, want CAASAUIwATgEQABQBFgDYgJVU3ABeAGQAQCYAQE=", got)
 	}
 
 	beforeFails := h2PingFailures.Load()

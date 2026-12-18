@@ -55,6 +55,7 @@ rotator:
   tier_weights:
     Free: 0.0
     Plus: 0.5
+    Pro_Trial: 0.75
     Pro: 1.0
     Ultra: 2.0
     Ultra_20X: 3.0
@@ -187,6 +188,23 @@ tier_quotas:
         contains:
         - flash
       daily_limit: 300
+    pro_models:
+      match:
+        contains:
+        - pro
+      daily_limit: 30
+    tts_models:
+      match:
+        contains:
+        - tts
+      daily_limit: 30
+    default_limit: 50
+  Pro_Trial:
+    flash_models:
+      match:
+        contains:
+        - flash
+      daily_limit: 150
     pro_models:
       match:
         contains:

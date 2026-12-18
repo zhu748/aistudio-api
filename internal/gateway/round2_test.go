@@ -2,11 +2,13 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -215,5 +217,89 @@ func TestRPCLoginRedirectPreservesSessionExpiredClassification(t *testing.T) {
 	result = domain.AsError(classifyStatus(http.StatusTemporaryRedirect, "", headers))
 	if result.Kind != domain.KindTransport {
 		t.Fatalf("unexpected redirect classified as %v", result.Kind)
+	}
+}
+
+func TestDiscovery202612CatalogThinkingAndProTrialGating(t *testing.T) {
+	makeRow := func(id string, paid any, acc82, acc87, levels []any, defTL int, aliases []any, flag95 any) []any {
+		row := make([]any, 96)
+		row[0] = "models/" + id
+		row[7] = []any{"generateContent", "countTokens"}
+		if aliases != nil {
+			row[56] = aliases
+		}
+		row[64] = []any{1, 25, 52}
+		row[71] = []any{nil, nil, nil, 0, nil, defTL, levels}
+		row[77] = paid
+		row[82] = acc82
+		row[83] = 1
+		row[85] = 1048576
+		row[87] = acc87
+		row[95] = flag95
+		return row
+	}
+	raw, err := json.Marshal([]any{[]any{
+		makeRow("gemini-4-neon", 2, []any{1, 3}, []any{1, 3, 4}, []any{1, 2, 3, 5}, 3, []any{[]any{"models/gemini-4-argon", 1}}, 1),
+		makeRow("gemini-3.1-pro-preview", 2, []any{1, 3}, nil, []any{1, 2, 3}, 3, nil, nil),
+		makeRow("gemini-helium", nil, nil, nil, []any{4, 1, 2, 3, 5}, 3, []any{[]any{"models/featured-helium", 3}}, nil),
+		makeRow("gemini-4-carbon", 2, []any{1, 4}, []any{1, 4}, []any{1, 2, 3}, 2, nil, 1),
+		makeRow("gemini-3.1-flash-lite", nil, nil, []any{1, 3}, []any{4, 1, 2, 3}, 4, nil, nil),
+		makeRow("gemini-3.1-flash-lite-image", 1, nil, nil, []any{4, 3}, 4, nil, nil),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed := parseListModelResponse(raw)
+	d := NewDiscovery(nil)
+	d.mu.Lock()
+	d.models = parsed
+	d.reindexLocked()
+	d.mu.Unlock()
+
+	neon := d.GetCachedModelInfo("gemini-4-neon")
+	if neon == nil || !slices.Equal(intSliceAny(neon["thinkingLevels"]), []int{1, 2, 3, 6}) {
+		t.Fatalf("neon thinkingLevels = %#v, want [1 2 3 6] (display 5 -> wire 6)", neon["thinkingLevels"])
+	}
+	helium := d.GetCachedModelInfo("gemini-helium")
+	if helium == nil || !slices.Equal(intSliceAny(helium["thinkingLevels"]), []int{4, 1, 2, 3, 6}) {
+		t.Fatalf("helium thinkingLevels = %#v, want [4 1 2 3 6] (display 5 -> wire 6)", helium["thinkingLevels"])
+	}
+	// Idempotent and preserves Live [6,4,1,2,3].
+	liveCheck := []map[string]any{
+		{"id": "gemini-live-1", "thinkingLevels": []any{6, 4, 1, 2, 3}, "defaultThinkingLevel": 4},
+		{"id": "gemini-already-wire", "thinkingLevels": []any{1, 2, 3, 6}, "defaultThinkingLevel": 5},
+	}
+	translateDisplayThinkingLevelsToWire(liveCheck)
+	if !slices.Equal(intSliceAny(liveCheck[0]["thinkingLevels"]), []int{6, 4, 1, 2, 3}) {
+		t.Fatalf("live thinkingLevels altered: %#v", liveCheck[0]["thinkingLevels"])
+	}
+	if !slices.Equal(intSliceAny(liveCheck[1]["thinkingLevels"]), []int{1, 2, 3, 6}) || liveCheck[1]["defaultThinkingLevel"] != 6 {
+		t.Fatalf("already-wire/default translation mismatch: %#v", liveCheck[1])
+	}
+	if neon["restrictedPaidFlag"] != 1 || !slices.Equal(intSliceAny(neon["altAccessModes"]), []int{1, 3, 4}) {
+		t.Fatalf("neon metadata = %#v", neon)
+	}
+	if d.GetCachedModelInfo("gemini-4-argon")["id"] != "gemini-4-neon" {
+		t.Fatalf("expected gemini-4-argon alias to resolve to gemini-4-neon")
+	}
+	if d.IsPaidModel("gemini-3.1-flash-lite") {
+		t.Fatal("gemini-3.1-flash-lite (paid=nil, row[82]=nil, row[87]=[1,3]) must not be gated as paid")
+	}
+	imgLite := d.GetCachedModelInfo("gemini-3.1-flash-lite-image")
+	if imgLite["paidCode"] != 1 || imgLite["paid"] != false {
+		t.Fatalf("flash-lite-image paidCode/paid = %#v/%#v, want 1/false", imgLite["paidCode"], imgLite["paid"])
+	}
+
+	if d.IsModelAllowedForTier("gemini-4-neon", "Pro_Trial") || !d.IsModelAllowedForTier("gemini-4-neon", "Pro") {
+		t.Fatal("expected neon (row[95]=1) allowed for Pro and blocked for Pro_Trial")
+	}
+	if d.IsModelAllowedForTier("gemini-3.1-pro-preview", "Free") || !d.IsModelAllowedForTier("gemini-3.1-pro-preview", "Pro_Trial") || !d.IsModelAllowedForTier("gemini-3.1-pro-preview", "Pro") {
+		t.Fatal("expected gemini-3.1-pro-preview ([1,3], row[95]=nil) allowed for Pro_Trial and Pro, blocked for Free")
+	}
+	if d.IsModelAllowedForTier("gemini-4-carbon", "Pro") || !d.IsModelAllowedForTier("gemini-4-carbon", "Ultra") {
+		t.Fatal("expected carbon Ultra-only")
+	}
+	if !d.IsModelAllowedForTier("gemini-helium", "Free") || !d.IsModelAllowedForTier("gemini-helium", "Pro_Trial") {
+		t.Fatal("expected helium free for all tiers")
 	}
 }

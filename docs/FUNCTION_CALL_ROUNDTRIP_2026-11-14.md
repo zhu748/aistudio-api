@@ -94,17 +94,22 @@ thought_signature`、tool 消息、tools 声明）走项目完整转换管线
    属性时按键序推导（`chat_service._encode_schema_to_wire`）。
 2. **generationConfig 槽位 45**：多模型判别（hydrogen 携 1 /
    3.8-flash、3.5-flash-lite 不带）确认与 ListModels 目录槽位 [85]
-   非空（gemini-4 三兄弟的 1M 上下文标记）严格对应，与 flag_13
-   （[83]）正交。已按 flag_13 同构实现自动推导
-   （`model_unknown_flag_45`，仅元数据命中时注入）。
-3. **gemini-4 系浏览器默认 maxOutputTokens = 32768**：hydrogen 目录
-   输出上限虽为 65536，真机请求实测恒 32768（同 [85] 标记家族；
-   carbon/argon 输出上限亦为 32768）。`browser_default_max_tokens`
-   已按家族修正。
+   非空（~~gemini-4 三兄弟的 1M 上下文标记~~ → **2026-12 修正**：`row[85]`
+   实为自动续写输出上限 `1048576`，`GC[45]` 对应能力槽位 `91`
+   `output_continuation`）严格对应，与 flag_13（[83]）正交。项目仍按
+   flag_13 同构实现自动推导（`ModelUnknownFlag45`，仅元数据命中时注入）。
+3. **~~gemini-4 系浏览器默认 maxOutputTokens = 32768~~（2026-12 修正）**：
+   `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-helium` 的 AI Studio
+   UI 默认 `Output length` 实为 **`65536`**（仅 `gemini-4-carbon` 目录上限
+   为 `32768`）。真机抓包首包之所以恒为 `32768`，是因为 `247__b.js` 在
+   `GC[45]=1` 且目标值 `> 32768` 时会把**第 0 轮**线速请求切成 `32768`，
+   再凭 `continuationToken`（candidate 字段 9 → request 字段 17）分片
+   续写至目标值（最高 `1048576`）。`BrowserDefaultMaxTokens` 已恢复默认
+   `65536`（仅受目录 `outputTokenLimit` 钳制）。
 
-修复后三模型默认 generationConfig 与真机捕获**完全一致**：
+当时三模型第 0 轮抓包形态（供历史对照，含 `GC[45]=1` 分片首包）：
 
-| 模型 | 项目产出 = 浏览器捕获 |
+| 模型 | 项目产出 = 浏览器第 0 轮捕获 |
 | --- | --- |
 | gemini-4-hydrogen | `{3:32768, 4:1, 5:0.95, 6:64, 13:1, 16:[1,null,null,3], 45:1}` |
 | gemini-3.8-flash | `{3:65536, 4:1, 5:0.95, 6:64, 13:1, 16:[1,null,null,2]}` |
@@ -113,7 +118,7 @@ thought_signature`、tool 消息、tools 声明）走项目完整转换管线
 （思考档也随目录元数据吸附：hydrogen HIGH=3 / 3.8-flash MEDIUM=2 /
 3.5-lite MINIMAL=4，与捕获一致。）
 
-**实弹验证**：项目完整栈（含 slot45=1 + 32768 默认）对
+**实弹验证**：项目完整栈（含 slot45=1 + 32768 首包）对
 `models/gemini-4-hydrogen` GenerateContent 实发 **200**。
 
 ## 四、签名强制校验语义（本地兼容服务 e2e 判别，2026-11-14）

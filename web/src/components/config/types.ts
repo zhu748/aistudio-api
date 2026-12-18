@@ -5,8 +5,9 @@ export interface MatchRules {
 }
 
 export interface ThinkingConfig {
-  // 后端 ThinkingLevel 六档 IntEnum：LOW=1/MEDIUM=2/HIGH=3/MINIMAL=4/
-  // VERY_HIGH=5/EXTRA_HIGH=6（hybrid7 真机判别：目录最高档已上移至 6）
+  // 后端 ThinkingLevel 六档 IntEnum（GenerateContent wire 口径）：
+  // LOW=1/MEDIUM=2/HIGH=3/MINIMAL=4/VERY_HIGH=5/EXTRA_HIGH=6
+  // （ListModels 显示枚举把 Extra High 记作 5，目录入口归一化为 wire 6）。
   level?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'VERY_HIGH' | 'EXTRA_HIGH'
   mode?: number
 }

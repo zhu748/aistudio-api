@@ -270,3 +270,38 @@ func TestCatalogThinkingFallbacks(t *testing.T) {
 		t.Fatal("modified caller's level")
 	}
 }
+
+func TestGemini4AndHeliumMaxTokenClampAndThinkingLevels(t *testing.T) {
+	SetInfoProvider(stubProvider{
+		"gemini-helium":    {"outputTokenLimit": 65536, "unknownFlag45": 1, "thinkingLevels": []int{4, 1, 2, 3, 6}},
+		"gemini-4-carbon":  {"outputTokenLimit": 32768, "unknownFlag45": 1, "thinkingLevels": []int{1, 2, 3}},
+		"gemini-3.8-flash": {"outputTokenLimit": 65536, "thinkingLevels": []int{1, 2, 3}},
+		"gemini-short":     {"outputTokenLimit": 8192, "unknownFlag45": 1},
+	})
+	defer SetInfoProvider(nil)
+
+	if got := BrowserDefaultMaxTokens("gemini-helium"); got != 65536 {
+		t.Fatalf("gemini-helium default max tokens = %d, want 65536", got)
+	}
+	if got := BrowserDefaultMaxTokens("gemini-4-carbon"); got != 32768 {
+		t.Fatalf("gemini-4-carbon default max tokens = %d, want 32768", got)
+	}
+	if got := BrowserDefaultMaxTokens("gemini-3.8-flash"); got != 65536 {
+		t.Fatalf("gemini-3.8-flash default max tokens = %d, want 65536", got)
+	}
+	if got := BrowserDefaultMaxTokens("gemini-short"); got != 8192 {
+		t.Fatalf("gemini-short default max tokens = %d, want 8192", got)
+	}
+	if lv, ok := SnapThinkingLevelToSupported("gemini-helium", 6); !ok || lv != 6 {
+		t.Fatalf("gemini-helium level 6 = (%d, %v), want (6, true)", lv, ok)
+	}
+	if lv, ok := SnapThinkingLevelToSupported("gemini-helium", 5); !ok || lv != 6 {
+		t.Fatalf("gemini-helium level 5 snapped = (%d, %v), want (6, true)", lv, ok)
+	}
+	if got := coerceThinkingConfig(map[string]any{"level": "xhigh"}); !reflect.DeepEqual(got, []any{1, nil, nil, 6}) {
+		t.Fatalf("xhigh wire = %#v, want [1 nil nil 6]", got)
+	}
+	if got := coerceThinkingConfig(map[string]any{"level": "max"}); !reflect.DeepEqual(got, []any{1, nil, nil, 6}) {
+		t.Fatalf("max wire = %#v, want [1 nil nil 6]", got)
+	}
+}

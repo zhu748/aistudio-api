@@ -19,7 +19,12 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2
  },
  {
   "id": "deep-research-preview-04-2026",
@@ -41,7 +46,12 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2
  },
  {
   "id": "deep-research-max-preview-04-2026",
@@ -60,7 +70,12 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2
  },
  {
   "id": "gemini-4-argon",
@@ -88,7 +103,7 @@
  },
  {
   "id": "gemini-4-neon",
-  "displayName": "Gemini 4 Neon",
+  "displayName": "Gemini Neon",
   "description": "Gemini 4 Neon",
   "category": "flagship",
   "inputTokenLimit": 1048576,
@@ -109,11 +124,34 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "aliases": [
+   "gemini-2.5-pro",
+   "gemini-2.5-pro-preview-06-05",
+   "gemini-exp-1206",
+   "gemini-2.0-pro-exp-02-05",
+   "gemini-2.5-pro-exp-03-25",
+   "gemini-2.5-pro-preview-03-25",
+   "gemini-1.5-pro",
+   "gemini-2.5-pro-preview-05-06",
+   "gemini-4-argon"
+  ],
+  "paidCode": 2,
+  "altAccessModes": [
+   1,
+   3,
+   4
+  ],
+  "restrictedPaidFlag": 1
  },
  {
   "id": "gemini-4-carbon",
-  "displayName": "Gemini 4 Carbon",
+  "displayName": "Gemini Carbon",
   "description": "Gemini 4 Carbon",
   "category": "flagship",
   "inputTokenLimit": 1048576,
@@ -138,11 +176,17 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "paidCode": 2,
+  "altAccessModes": [
+   1,
+   4
+  ],
+  "restrictedPaidFlag": 1
  },
  {
   "id": "gemini-4-hydrogen",
-  "displayName": "Gemini 4 Hydrogen",
+  "displayName": "Gemini Hydrogen",
   "description": "Gemini 4 Hydrogen",
   "category": "flagship",
   "inputTokenLimit": 1048576,
@@ -156,13 +200,55 @@
    3,
    6
   ],
-  "aliases": [],
+  "aliases": [
+   "gemini-2.5-flash",
+   "gemini-2.5-flash-preview-05-20",
+   "gemini-2.5-flash-preview-04-17",
+   "gemini-2.0-flash",
+   "gemini-2.0-flash-001",
+   "gemini-2.0-flash-thinking-exp-1219",
+   "gemini-2.0-flash-thinking-exp-01-21",
+   "gemini-1.5-flash",
+   "gemini-1.5-flash-8b",
+   "learnlm-2.0-flash-experimental",
+   "learnlm-1.5-pro-experimental"
+  ],
   "paid": false,
   "supportedGenerationMethods": [
    "generateContent",
    "countTokens",
    "batchGenerateContent"
   ],
+  "is_image_model": false,
+  "is_video_model": false,
+  "is_audio_model": false
+ },
+ {
+  "id": "gemini-helium",
+  "displayName": "Gemini Helium",
+  "description": "Gemini Helium",
+  "category": "flagship",
+  "inputTokenLimit": 1048576,
+  "outputTokenLimit": 65536,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "defaultThinkingLevel": 3,
+  "thinkingLevels": [
+   4,
+   1,
+   2,
+   3,
+   6
+  ],
+  "aliases": [
+   "featured-helium"
+  ],
+  "paid": false,
+  "unknownFlag13": 1,
+  "unknownFlag45": 1,
   "is_image_model": false,
   "is_video_model": false,
   "is_audio_model": false
@@ -182,24 +268,21 @@
    3
   ],
   "aliases": [
-   "gemini-3.7-flash",
-   "gemini-2.5-flash",
-   "gemini-2.5-flash-preview-05-20",
-   "gemini-2.5-flash-preview-04-17",
-   "gemini-2.0-flash-thinking-exp-1219",
-   "gemini-2.0-flash-thinking-exp-01-21",
-   "gemini-1.5-flash",
-   "gemini-1.5-flash-8b",
-   "learnlm-2.0-flash-experimental",
-   "learnlm-1.5-pro-experimental"
+   "gemini-3.7-flash"
   ],
   "paid": false,
-  "accessModes": [
-   1
-  ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "altAccessModes": [
+   1
+  ]
  },
  {
   "id": "gemini-3.8-flash-tts",
@@ -213,7 +296,12 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.5-flash-lite",
@@ -230,7 +318,6 @@
    3
   ],
   "aliases": [
-   "thorin",
    "gemini-2.5-flash-lite",
    "gemini-2.5-flash-lite-preview-06-17",
    "gemini-2.0-flash-lite",
@@ -241,7 +328,14 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "unknownFlag13": 1
  },
  {
   "id": "gemini-3.1-pro-preview",
@@ -258,15 +352,7 @@
    3
   ],
   "aliases": [
-   "gemini-3-pro-preview",
-   "gemini-2.5-pro",
-   "gemini-2.5-pro-preview-06-05",
-   "gemini-exp-1206",
-   "gemini-2.0-pro-exp-02-05",
-   "gemini-2.5-pro-exp-03-25",
-   "gemini-2.5-pro-preview-03-25",
-   "gemini-1.5-pro",
-   "gemini-2.5-pro-preview-05-06"
+   "gemini-3-pro-preview"
   ],
   "paid": true,
   "accessModes": [
@@ -275,7 +361,14 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2
  },
  {
   "id": "gemini-3.6-flash",
@@ -302,7 +395,18 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2,
+  "altAccessModes": [
+   1,
+   3
+  ]
  },
  {
   "id": "gemini-3.1-flash-lite",
@@ -322,13 +426,20 @@
    "gemini-3.1-flash-lite-preview"
   ],
   "paid": false,
-  "accessModes": [
+  "is_image_model": false,
+  "is_video_model": false,
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "altAccessModes": [
    1,
    3
   ],
-  "is_image_model": false,
-  "is_video_model": false,
-  "is_audio_model": false
+  "unknownFlag13": 1
  },
  {
   "id": "gemini-3-flash-preview",
@@ -345,11 +456,6 @@
    2,
    3
   ],
-  "aliases": [
-   "gemini-3.5-flash",
-   "gemini-2.0-flash",
-   "gemini-2.0-flash-001"
-  ],
   "paid": true,
   "accessModes": [
    1,
@@ -357,7 +463,18 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2,
+  "altAccessModes": [
+   1,
+   3
+  ]
  },
  {
   "id": "gemini-nano-banana-2.1",
@@ -380,7 +497,14 @@
   ],
   "is_image_model": true,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2,
+  "restrictedPaidFlag": 1
  },
  {
   "id": "gemini-3.1-flash-lite-image",
@@ -404,7 +528,13 @@
   "paid": false,
   "is_image_model": true,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "paidCode": 1
  },
  {
   "id": "gemini-3.1-flash-image",
@@ -429,7 +559,13 @@
   ],
   "is_image_model": true,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2
  },
  {
   "id": "gemini-3-pro-image",
@@ -452,7 +588,14 @@
   ],
   "is_image_model": true,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2,
+  "restrictedPaidFlag": 1
  },
  {
   "id": "gemini-3.5-transcribe",
@@ -466,21 +609,28 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ]
  },
  {
   "id": "gemini-3.5-live-translate-preview",
   "displayName": "Gemini 3.5 Live Translate Preview",
   "description": "Gemini 3.5 Live Translate Preview",
   "category": "live",
-  "inputTokenLimit": 131072,
-  "outputTokenLimit": 65536,
+  "inputTokenLimit": 16384,
+  "outputTokenLimit": 32768,
   "defaultThinkingLevel": null,
   "thinkingLevels": [],
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "bidiGenerateContent"
+  ]
  },
  {
   "id": "gemini-2.5-flash-image",
@@ -503,7 +653,13 @@
   ],
   "is_image_model": true,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2
  },
  {
   "id": "gemini-pro-latest",
@@ -526,7 +682,14 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ],
+  "paidCode": 2
  },
  {
   "id": "gemini-flash-latest",
@@ -545,7 +708,13 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "gemini-flash-lite-latest",
@@ -564,7 +733,13 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "gemini-robotics-er-2-preview",
@@ -587,7 +762,13 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "createCachedContent",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.8-live",
@@ -604,7 +785,10 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "bidiGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.8-live-extended-thinking",
@@ -625,7 +809,10 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "bidiGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.1-flash-live-preview",
@@ -644,7 +831,10 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "bidiGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.5-transcribe-live",
@@ -658,7 +848,10 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "bidiGenerateContent"
+  ]
  },
  {
   "id": "gemini-robotics-er-2-streaming-preview",
@@ -677,7 +870,10 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "bidiGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.8-flash-lite-tts",
@@ -691,7 +887,12 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "gemini-3.1-flash-tts-preview",
@@ -705,7 +906,12 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "lyria-3.5",
@@ -723,7 +929,13 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2,
+  "restrictedPaidFlag": 1
  },
  {
   "id": "lyria-3-pro-preview",
@@ -741,7 +953,13 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2,
+  "restrictedPaidFlag": 1
  },
  {
   "id": "lyria-3-clip-preview",
@@ -759,7 +977,13 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2,
+  "restrictedPaidFlag": 1
  },
  {
   "id": "gemini-2.5-pro-preview-tts",
@@ -774,7 +998,12 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "countTokens",
+   "generateContent",
+   "batchGenerateContent"
+  ]
  },
  {
   "id": "gemini-2.5-flash-preview-tts",
@@ -789,7 +1018,11 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": true
+  "is_audio_model": true,
+  "supportedGenerationMethods": [
+   "countTokens",
+   "generateContent"
+  ]
  },
  {
   "id": "gemini-omni-1.2-flash",
@@ -802,7 +1035,13 @@
   "defaultThinkingLevel": null,
   "thinkingLevels": [],
   "aliases": [
-   "omni-featured"
+   "omni-featured",
+   "gemini-omni-1.1-flash",
+   "veo-3.1-generate-preview",
+   "veo-3.1-fast-generate-preview",
+   "veo-3.1-lite-generate-preview",
+   "veo-2.0-generate-001",
+   "gemini-omni-flash-preview"
   ],
   "paid": true,
   "accessModes": [
@@ -811,7 +1050,13 @@
   ],
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "paidCode": 2,
+  "restrictedPaidFlag": 1
  },
  {
   "id": "gemini-omni-1.1-flash",
@@ -857,7 +1102,11 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
-  "is_audio_model": false
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ]
  },
  {
   "id": "gemma-4-31b-it",
@@ -874,26 +1123,82 @@
   "paid": false,
   "is_image_model": false,
   "is_video_model": false,
+  "is_audio_model": false,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ]
+ },
+ {
+  "id": "gemini-nano-banana-3",
+  "displayName": "Nano Banana 3",
+  "description": "Gemini Nano Banana 3.",
+  "category": "image",
+  "inputTokenLimit": 131072,
+  "outputTokenLimit": 65536,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens",
+   "batchGenerateContent"
+  ],
+  "defaultThinkingLevel": 2,
+  "thinkingLevels": [
+   4,
+   2,
+   3
+  ],
+  "paidCode": 2,
+  "paid": true,
+  "accessModes": [
+   1,
+   3
+  ],
+  "unknownFlag13": 1,
+  "restrictedPaidFlag": 1,
+  "is_image_model": true,
+  "is_video_model": false,
   "is_audio_model": false
  },
  {
-  "id": "gemini-4-hydrogen",
-  "displayName": "Gemini 4 Hydrogen",
-  "description": "Gemini 4 Hydrogen flagship reasoning model"
+  "id": "gemini-transcribe-1",
+  "displayName": "Gemini Transcribe 1",
+  "description": "Gemini Transcribe 1",
+  "category": "flagship",
+  "inputTokenLimit": 1048576,
+  "outputTokenLimit": 262144,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "defaultThinkingLevel": null,
+  "thinkingLevels": [],
+  "paid": false,
+  "is_image_model": false,
+  "is_video_model": false,
+  "is_audio_model": false
  },
  {
-  "id": "gemini-4-argon",
-  "displayName": "Gemini 4 Argon",
-  "description": "Gemini 4 Argon flagship reasoning model"
- },
- {
-  "id": "gemini-4-neon",
-  "displayName": "Gemini 4 Neon",
-  "description": "Gemini 4 Neon flagship reasoning model"
- },
- {
-  "id": "gemini-4-carbon",
-  "displayName": "Gemini 4 Carbon",
-  "description": "Gemini 4 Carbon flagship reasoning model"
+  "id": "lyria-4",
+  "displayName": "Lyria 4",
+  "description": "Music Generation model",
+  "category": "audio",
+  "inputTokenLimit": 1048576,
+  "outputTokenLimit": 65536,
+  "supportedGenerationMethods": [
+   "generateContent",
+   "countTokens"
+  ],
+  "defaultThinkingLevel": null,
+  "thinkingLevels": [],
+  "paidCode": 2,
+  "paid": true,
+  "accessModes": [
+   1,
+   3
+  ],
+  "restrictedPaidFlag": 1,
+  "is_image_model": false,
+  "is_video_model": false,
+  "is_audio_model": true
  }
 ]

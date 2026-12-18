@@ -505,6 +505,7 @@ func TestWave3CCluster2ContinuationCodeTextOpenAIClaudeResponses(t *testing.T) {
 		want string
 	}{
 		{map[string]any{"reasoning_effort": "max"}, "xhigh"},
+		{map[string]any{"reasoning_effort": "xhigh"}, "xhigh"},
 		{map[string]any{"reasoning": map[string]any{"enabled": true}}, "medium"},
 		{map[string]any{"reasoning": map[string]any{"enabled": false}}, "none"},
 		{map[string]any{"thinking": map[string]any{"type": "custom", "budget_tokens": 2048}}, "low"},

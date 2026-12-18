@@ -742,7 +742,7 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		}
 		canonical, okTier := canonicalTier(body.Tier)
 		if !okTier {
-			s.writeJSON(w, 400, map[string]any{"detail": "无效的订阅等级，允许值: Free / Plus / Pro / Ultra / Ultra_20X"})
+			s.writeJSON(w, 400, map[string]any{"detail": "无效的订阅等级，允许值: Free / Plus / Pro_Trial / Pro / Ultra / Ultra_20X"})
 			return
 		}
 		meta, ok := s.editAccount(w, id, func(m *accounts.Meta) { m.Tier = canonical })
@@ -1049,6 +1049,8 @@ func canonicalTier(raw string) (string, bool) {
 		return "Free", true
 	case "plus":
 		return "Plus", true
+	case "pro_trial", "pro-trial", "protrial", "trial_pro", "trial-pro", "trialpro":
+		return "Pro_Trial", true
 	case "pro":
 		return "Pro", true
 	case "ultra":

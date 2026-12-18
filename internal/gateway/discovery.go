@@ -32,10 +32,10 @@ type Discovery struct {
 }
 
 var extraModels = []map[string]any{
-	{"id": "gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "description": "Gemini 4 Hydrogen flagship reasoning model"},
-	{"id": "gemini-4-argon", "displayName": "Gemini 4 Argon", "description": "Gemini 4 Argon flagship reasoning model"},
-	{"id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "description": "Gemini 4 Neon flagship reasoning model"},
-	{"id": "gemini-4-carbon", "displayName": "Gemini 4 Carbon", "description": "Gemini 4 Carbon flagship reasoning model"},
+	{"id": "gemini-helium", "displayName": "Gemini Helium", "description": "Gemini Helium flagship reasoning model"},
+	{"id": "gemini-4-hydrogen", "displayName": "Gemini Hydrogen", "description": "Gemini 4 Hydrogen flagship reasoning model"},
+	{"id": "gemini-4-neon", "displayName": "Gemini Neon", "description": "Gemini 4 Neon flagship reasoning model"},
+	{"id": "gemini-4-carbon", "displayName": "Gemini Carbon", "description": "Gemini 4 Carbon flagship reasoning model"},
 }
 
 // NewDiscovery creates a model discovery service.
@@ -64,28 +64,62 @@ func cloneModelMap(m map[string]any) map[string]any {
 	return cp
 }
 
+func translateDisplayThinkingLevelsToWire(models []map[string]any) {
+	// ListModels reports Extra High in display space as 5, while GenerateContent
+	// wire expects 6 (origin/python 5453c0b5 & 4420744b). Only translate 5->6
+	// when 6 is not already present so already-normalized snapshots and Live
+	// lists such as [6,4,1,2,3] remain unchanged.
+	for _, info := range models {
+		if rawLevels, ok := info["thinkingLevels"]; ok && rawLevels != nil {
+			levels := intSliceAny(rawLevels)
+			has5, has6 := containsInt(levels, 5), containsInt(levels, 6)
+			if has5 && !has6 {
+				out := make([]int, len(levels))
+				for i, n := range levels {
+					if n == 5 {
+						out[i] = 6
+					} else {
+						out[i] = n
+					}
+				}
+				info["thinkingLevels"] = anyInts(out)
+			}
+		}
+		if n, ok := asIntAny(info["defaultThinkingLevel"]); ok && n == 5 {
+			info["defaultThinkingLevel"] = 6
+		}
+	}
+}
+
 func mergeExtraModels(models []map[string]any) []map[string]any {
+	translateDisplayThinkingLevelsToWire(models)
 	staticByID := map[string]map[string]any{}
 	for _, sm := range modeldefs.StaticModels() {
-		if id := strings.ToLower(strings.TrimPrefix(stringValue(sm["id"]), "models/")); id != "" {
+		id := strings.ToLower(strings.TrimPrefix(stringValue(sm["id"]), "models/"))
+		if id != "" && staticByID[id] == nil {
 			staticByID[id] = sm
+		}
+	}
+	present := make(map[string]bool, len(models)*2)
+	for _, m := range models {
+		if id := strings.ToLower(strings.TrimPrefix(stringValue(m["id"]), "models/")); id != "" {
+			present[id] = true
+		}
+		for _, a := range stringSliceAny(m["aliases"]) {
+			if alias := strings.ToLower(strings.TrimPrefix(a, "models/")); alias != "" {
+				present[alias] = true
+			}
 		}
 	}
 	for _, extra := range extraModels {
 		extraID := strings.ToLower(strings.TrimPrefix(stringValue(extra["id"]), "models/"))
-		found := false
-		for _, m := range models {
-			if strings.EqualFold(strings.TrimPrefix(stringValue(m["id"]), "models/"), extraID) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !present[extraID] {
 			if rich, ok := staticByID[extraID]; ok {
 				models = append(models, cloneModelMap(rich))
 			} else {
 				models = append(models, cloneModelMap(extra))
 			}
+			present[extraID] = true
 		}
 	}
 	return models
@@ -435,9 +469,6 @@ func parseModelRow(row []any) map[string]any {
 	if thinkingRaw, ok := rowAt(row, 71).([]any); ok {
 		if len(thinkingRaw) > 5 {
 			if n, ok := asIntAny(thinkingRaw[5]); ok {
-				if n == 5 {
-					n = 6
-				}
 				info["defaultThinkingLevel"] = n
 			}
 		}
@@ -447,9 +478,6 @@ func parseModelRow(row []any) map[string]any {
 				seen := map[int]bool{}
 				for _, x := range levels {
 					if n, ok := asIntAny(x); ok {
-						if n == 5 {
-							n = 6
-						}
 						if !seen[n] {
 							seen[n] = true
 							ints = append(ints, n)
@@ -465,15 +493,20 @@ func parseModelRow(row []any) map[string]any {
 		if v, ok := rawPaid.(bool); ok {
 			paid = v
 		} else if n, ok := asIntAny(rawPaid); ok {
+			info["paidCode"] = n
 			paid = n == 2
 		}
 	}
 	info["paid"] = paid
+	// row[82] is the primary accessModes gate ([1,3]=Pro+, [1,4]=Ultra-only).
+	// row[87] can be populated on free models (e.g. gemini-3.1-flash-lite has
+	// paid=nil, row[82]=nil, row[87]=[1,3]), so keep it separate instead of
+	// falling back into accessModes and falsely blocking free accounts.
 	access := intListAt(row, 82)
-	if len(access) == 0 {
-		access = intListAt(row, 87)
-	}
 	info["accessModes"] = anyInts(access)
+	if altAccess := intListAt(row, 87); len(altAccess) > 0 {
+		info["altAccessModes"] = anyInts(altAccess)
+	}
 	if v, ok := numberAt(row, 83); ok {
 		if n, ok2 := asIntAny(v); ok2 {
 			info["unknownFlag13"] = n
@@ -481,6 +514,19 @@ func parseModelRow(row []any) map[string]any {
 	}
 	if rowAt(row, 85) != nil {
 		info["unknownFlag45"] = 1
+	}
+	if rawFlag95 := rowAt(row, 95); rawFlag95 != nil {
+		if b, ok := rawFlag95.(bool); ok {
+			if b {
+				info["restrictedPaidFlag"] = 1
+			}
+		} else if n, ok := asIntAny(rawFlag95); ok {
+			if n != 0 {
+				info["restrictedPaidFlag"] = n
+			}
+		} else {
+			info["restrictedPaidFlag"] = 1
+		}
 	}
 	info["is_image_model"] = containsInt(caps, 21) || strings.Contains(lower, "image") || strings.Contains(lower, "imagen")
 	info["is_video_model"] = containsInt(caps, 20) || strings.Contains(lower, "veo")
@@ -792,9 +838,23 @@ func matchRule(rule map[string]any, model string) bool {
 	return false
 }
 
+func modelBlocksTrial(info map[string]any) bool {
+	if info == nil {
+		return false
+	}
+	if b, ok := info["restrictedPaidFlag"].(bool); ok {
+		return b
+	}
+	if n, ok := asIntAny(info["restrictedPaidFlag"]); ok {
+		return n != 0
+	}
+	return false
+}
+
 // GetRequiredTiers returns the tiers allowed to use a model.
 func (d *Discovery) GetRequiredTiers(model string) []string {
 	info := d.GetCachedModelInfo(model)
+	blocksTrial := modelBlocksTrial(info)
 	if info != nil {
 		if access := intSliceAny(info["accessModes"]); len(access) > 0 {
 			has3, has4 := false, false
@@ -810,7 +870,10 @@ func (d *Discovery) GetRequiredTiers(model string) []string {
 				return []string{"Ultra", "Ultra_20X"}
 			}
 			if has3 {
-				return []string{"Pro", "Ultra", "Ultra_20X"}
+				if blocksTrial {
+					return []string{"Pro", "Ultra", "Ultra_20X"}
+				}
+				return []string{"Pro_Trial", "Pro", "Ultra", "Ultra_20X"}
 			}
 		} else if paid, ok := info["paid"].(bool); ok && !paid {
 			return nil
@@ -829,7 +892,10 @@ func (d *Discovery) GetRequiredTiers(model string) []string {
 		}
 	}
 	if d.IsPaidModel(model) {
-		return []string{"Pro", "Ultra", "Ultra_20X"}
+		if blocksTrial {
+			return []string{"Pro", "Ultra", "Ultra_20X"}
+		}
+		return []string{"Pro_Trial", "Pro", "Ultra", "Ultra_20X"}
 	}
 	return nil
 }

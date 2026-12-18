@@ -706,7 +706,15 @@ func ModelOutputTokenLimit(model string) (int, bool) {
 
 const browserDefaultMaxTokens = 65536
 
-// BrowserDefaultMaxTokens clamps the default output token budget.
+// BrowserDefaultMaxTokens clamps the default output token budget to the
+// browser UI default (65536) or the model's catalog outputTokenLimit when
+// smaller (e.g. 32768 for gemini-4-carbon).
+//
+// Note: AI Studio's _b module sends GC[3]=32768 on round 0 only as the first
+// chunk of multi-part auto-continuation when capability 91 (GC[45]=1) is set
+// and maxOutputTokens > 32768, then resumes with continuationToken (candidate
+// field 9 -> request field 17) up to the requested budget (row[85]=1048576 max).
+// The UI default itself remains 65536 for models with outputTokenLimit=65536.
 func BrowserDefaultMaxTokens(model string) int {
 	if limit, ok := ModelOutputTokenLimit(model); ok && limit > 0 && limit < browserDefaultMaxTokens {
 		return limit

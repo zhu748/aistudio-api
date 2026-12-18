@@ -148,7 +148,8 @@ func envOr(name, def string) string {
 
 var (
 	ext519733851Prefix, _ = hex.DecodeString("0800120142300138044000500458036202")
-	ext519733851Suffix, _ = hex.DecodeString("70007801900100980101")
+	// field 14 = 1 matches both protrial and paid-pro 2026-12 captures.
+	ext519733851Suffix, _ = hex.DecodeString("70017801900100980101")
 )
 
 func buildExt519733851Bin(region string) string {
@@ -202,7 +203,7 @@ func isASCIIAlpha(s string) bool {
 
 func tierHeaderValue(tier string) string {
 	switch strings.ToLower(strings.TrimSpace(tier)) {
-	case "pro":
+	case "pro", "pro_trial", "pro-trial", "protrial", "trial_pro", "trial-pro", "trialpro":
 		return "TIER1"
 	case "ultra", "ultra_20x":
 		return "TIER2"
@@ -219,6 +220,8 @@ func jsonUnmarshal(text string, v any) error { return json.Unmarshal([]byte(text
 // NormalizeBenefitTier normalizes a tier string.
 func NormalizeBenefitTier(tier string) string {
 	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "pro_trial", "pro-trial", "protrial", "trial_pro", "trial-pro", "trialpro":
+		return "Pro_Trial"
 	case "pro":
 		return "Pro"
 	case "ultra":
@@ -232,10 +235,33 @@ func NormalizeBenefitTier(tier string) string {
 	}
 }
 
-// ParseBenefitTierResponse parses the GetAiStudioBenefitTier response.
-// Returns "" when the payload is non-JSON (e.g. HTML login redirect) so callers
+// BenefitTierDetails captures the parsed GetAiStudioBenefitTier response fields.
+// Per AI Studio's _b module (_.OE): slot [0] is the tier enum (1=Pro, 2=Ultra,
+// 3=Plus), and slot [2] is the paid-subscription boolean (0/false = Trial,
+// 1/true or omitted = Paid).
+type BenefitTierDetails struct {
+	Tier    string
+	IsTrial bool
+	Flag1   any
+	Flag2   any
+	Raw     []any
+}
+
+func isJSONFalseOrZero(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return !x
+	case float64:
+		return x == 0
+	default:
+		return false
+	}
+}
+
+// ParseBenefitTierDetails parses the GetAiStudioBenefitTier response.
+// Tier is "" when the payload is non-JSON (e.g. HTML login redirect) so callers
 // do not silently downgrade paid accounts to Free.
-func ParseBenefitTierResponse(body string) string {
+func ParseBenefitTierDetails(body string) BenefitTierDetails {
 	text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), ")]}'"))
 	text = strings.TrimLeft(text, " \t\r\n")
 	if strings.HasPrefix(text, "[,") {
@@ -243,27 +269,48 @@ func ParseBenefitTierResponse(body string) string {
 	}
 	var root any
 	if err := jsonUnmarshal(text, &root); err != nil {
-		return ""
+		return BenefitTierDetails{}
 	}
 	list, ok := root.([]any)
 	if !ok {
-		return ""
+		return BenefitTierDetails{}
+	}
+	details := BenefitTierDetails{Tier: "Free", Raw: list}
+	if len(list) > 1 {
+		details.Flag1 = list[1]
+	}
+	if len(list) > 2 {
+		details.Flag2 = list[2]
+		if isJSONFalseOrZero(list[2]) {
+			details.IsTrial = true
+		}
 	}
 	if len(list) > 0 {
 		if n, ok := list[0].(float64); ok {
 			switch int(n) {
 			case 1:
-				return "Pro"
+				if details.IsTrial {
+					details.Tier = "Pro_Trial"
+				} else {
+					details.Tier = "Pro"
+				}
 			case 2:
-				return "Ultra"
+				details.Tier = "Ultra"
 			case 3:
-				return "Plus"
+				details.Tier = "Plus"
 			default:
-				return "Free"
+				details.Tier = "Free"
 			}
 		}
 	}
-	return "Free"
+	return details
+}
+
+// ParseBenefitTierResponse parses the GetAiStudioBenefitTier response.
+// Returns "" when the payload is non-JSON (e.g. HTML login redirect) so callers
+// do not silently downgrade paid accounts to Free.
+func ParseBenefitTierResponse(body string) string {
+	return ParseBenefitTierDetails(body).Tier
 }
 
 // VisitID returns a per-scope stable visit id.

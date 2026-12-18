@@ -207,7 +207,7 @@ async function handleDetectTier() {
               </svg>
             </button>
 
-            <!-- Benefit Tier Badge: Free / Plus / Pro / Ultra -->
+            <!-- Benefit Tier Badge: Free / Plus / Pro_Trial / Pro / Ultra -->
             <button
               type="button"
               class="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold shrink-0 transition-opacity hover:opacity-80 cursor-pointer border"
@@ -216,13 +216,15 @@ async function handleDetectTier() {
                   ? 'bg-sky-50 text-sky-700 border-sky-200'
                   : accountTier === 'Pro'
                     ? 'bg-amber-50 text-amber-700 border-amber-200'
-                    : accountTier === 'Plus'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-slate-100 text-slate-600 border-slate-200/80',
+                    : accountTier === 'Pro_Trial'
+                      ? 'bg-orange-50 text-orange-700 border-orange-200 border-dashed'
+                      : accountTier === 'Plus'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-slate-100 text-slate-600 border-slate-200/80',
                 { 'opacity-50 cursor-wait': detectingTier },
               ]"
               :disabled="detectingTier || !!accountsStore.batchAction"
-              title="点击重新探测此子账号的订阅等级 (Free / Plus / Pro / Ultra)"
+              title="点击重新探测此子账号的订阅等级 (Free / Plus / Pro_Trial / Pro / Ultra)"
               @click="handleDetectTier"
             >
               {{ detectingTier ? '探测中…' : accountTier }}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"aistudioapi/internal/logging"
 	"aistudioapi/internal/proxybridge"
 	"aistudioapi/internal/transport"
 )
@@ -188,8 +189,12 @@ func ProbeAccountTier(ctx context.Context, cookies map[string]string, authUser, 
 	if resp.StatusCode != 200 {
 		return "", &HTTPStatusError{Op: "tier probe failed", Status: resp.StatusCode}
 	}
-	if tier := transport.ParseBenefitTierResponse(string(body)); tier != "" {
-		return tier, nil
+	details := transport.ParseBenefitTierDetails(string(body))
+	if details.Tier != "" {
+		if details.Tier == "Ultra" && details.IsTrial {
+			logging.Debug("accounts", "GetAiStudioBenefitTier 检测到 Ultra 试用标记 (slot[2]=%v): raw=%v", details.Flag2, details.Raw)
+		}
+		return details.Tier, nil
 	}
 	return "Free", nil
 }

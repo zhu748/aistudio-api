@@ -29,11 +29,10 @@ export const THINKING_LEVEL_OPTIONS = [
   { value: 'LOW', label: '轻度思考 (LOW) — 兼顾速度与简单推理' },
   { value: 'MEDIUM', label: '中度思考 (MEDIUM) — 平衡模式' },
   { value: 'HIGH', label: '深度思考 (HIGH) — 复杂推理模型推荐' },
-  // 后端 ThinkingLevel 为六档 IntEnum（LOW=1…VERY_HIGH=5、EXTRA_HIGH=6），
-  // 面板原先只有四档：配置文件中的数字档位（如 level: 2）加载时无匹配项
-  // 显示为第一项（视觉谎报），且无法表达高档位/恢复默认。
+  // 后端 ThinkingLevel 为六档 IntEnum（GenerateContent wire 口径）：
+  // LOW=1…VERY_HIGH=5、EXTRA_HIGH=6（目录显示层 Extra High=5 会在入缓存时翻译为 wire 6）。
   { value: 'VERY_HIGH', label: '超深度思考 (VERY_HIGH) — 长链推理（后端档位 5）' },
-  { value: 'EXTRA_HIGH', label: '极致思考 (EXTRA_HIGH) — 最高档推理（后端档位 6，hydrogen 系 Extra High）' },
+  { value: 'EXTRA_HIGH', label: '极致思考 (EXTRA_HIGH) — 最高档推理（wire 档位 6，目录显示 5，neon/helium/hydrogen 系）' },
   { value: null, label: '遵循模型默认 (Null)' },
 ]
 
