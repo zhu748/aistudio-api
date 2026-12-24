@@ -17,17 +17,11 @@ import (
 	"aistudioapi/internal/upstreamdump"
 )
 
-const (
-	maxStoredPayload   = 256 << 10
-	maxLegacyDumpBytes = 1 << 20
-)
+const maxLegacyDumpBytes = 1 << 20
 
 // Capture only what can be structurally redacted. A raw prefix or a failed
 // JSON parse cannot safely redact credentials stored as nested JSON values.
 func safeHistoryBody(raw []byte) (body json.RawMessage, prefix string, truncated bool) {
-	if len(raw) > maxStoredPayload {
-		return nil, "", true
-	}
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || !utf8.Valid(raw) || (raw[0] != '{' && raw[0] != '[') {
 		return nil, "", false
@@ -35,9 +29,6 @@ func safeHistoryBody(raw []byte) (body json.RawMessage, prefix string, truncated
 	masked, ok := logging.MaskJSONBytes(raw)
 	if !ok {
 		return nil, "", false
-	}
-	if len(masked) > maxStoredPayload {
-		return nil, truncateUTF8(masked, maxStoredPayload), true
 	}
 	return json.RawMessage(masked), "", false
 }

@@ -292,8 +292,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			captureBytes += len(items[i].Payload) + len(items[i].ClientBody)
 		}
 		result := requestList[history.Record]{items, page, pageSize, total}
-		// Keep the ordinary path for pages with at most one capture's worth of data.
-		if len(items) > 1 && captureBytes > maxStoredPayload {
+		// Keep the ordinary path for pages with at most 256 KiB of captured data.
+		const streamCapturedPageBytes = 256 << 10
+		if len(items) > 1 && captureBytes > streamCapturedPageBytes {
 			s.writeDownload(w, r, func(out http.ResponseWriter) {
 				writeCapturedPage(out, result)
 			})
@@ -760,8 +761,10 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 			return
 		}
 		note := "此请求未采集客户端原始请求。可在「设置 → 日志与调试」中开启「保存客户端原始请求」以采集后续请求。"
-		if rec.ClientBodyBytes > 0 {
-			note = "此请求正文超过保留上限，或无法安全解析，未保存正文。"
+		if rec.ClientBodyTruncated {
+			note = "此请求正文超过当时保留上限，未保存正文。"
+		} else if rec.ClientBodyBytes > 0 {
+			note = "此请求正文无法安全解析为有效 UTF-8 JSON，未保存正文。"
 		}
 		response := map[string]any{"available": false, "note": note}
 		if preview {

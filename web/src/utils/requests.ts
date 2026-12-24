@@ -69,9 +69,9 @@ export const sigReasonLabels: Record<string, string> = {
   cold_conflict_withheld: '冷缓存同轮多版本冲突',
   cold_cohort_mismatch: '冷缓存调用批次校验未通过',
   legacy_seen_old: '旧版缓存观测保留',
-  explicit_sig_unobserved: '携带未观测到的外部显式签名',
+  explicit_sig_unobserved: '当前作用域未观测此轮，已原样透传显式签名',
   external_signature_migrated: '已迁移未观测的历史签名，保留原始载荷',
-  chain_broken: '前置轮次断链',
+  chain_broken: '前置轮次断链（已跳过后续缓存回放与写入）',
   tail_empty_unrepresentable: '纯文本空尾签名无法映射到当前兼容协议（已交温缓存托管）',
   text_part_unrepresentable: '正文文本载体无法在当前兼容协议携带签名',
   compound_part_unrepresentable: '复合 Part 签名禁止跨字段拆分挪用',
@@ -89,9 +89,32 @@ export const sigReasonLabels: Record<string, string> = {
   media_or_server_tool: '含媒体或服务端工具（按策略不入温缓存）',
   too_large: '单轮体积超限未缓存',
   tool_interrupted: '工具流异常中断未缓存',
-  scope_incompatible: '历史断链未缓存本轮',
+  scope_incompatible: '历史未续链，本轮未写入缓存',
   no_signable_content: '无思考/工具/签名内容',
   conflict_withheld: '同历史多次不同生成已扣留',
+}
+const sigDetailLabels: Record<string, string> = {
+  json_carrier_normalized: '按 JSON 可表示字段完成归属归一化',
+  forwarded_native: '已原样透传原生签名',
+  wire_metadata_mismatch: '底层线缆元数据不一致',
+  sig_not_in_saved: '回传签名未在缓存轮中出现',
+  carrier_mismatch: '签名挂载载体类型不一致',
+  ordinal_mismatch: '工具调用序号不一致',
+  offset_mismatch: '文本/思考偏移位置不一致',
+  tool_name_mismatch: '工具名不一致',
+  tool_args_mismatch: '工具参数不一致',
+  text_mismatch: '文本内容不一致',
+  count_mismatch: '回传签名数量多于缓存',
+  order_mismatch: '回传签名顺序不一致',
+  payload_mismatch: '载体载荷不一致',
+}
+export function sigReplayDetailLabel(detail?: string): string {
+  if (!detail) return ''
+  const open = detail.indexOf('(')
+  const code = open >= 0 ? detail.slice(0, open) : detail
+  const label = sigDetailLabels[code]
+  if (!label) return detail
+  return open >= 0 ? `${label} ${detail.slice(open)}` : label
 }
 export const sigKindLabels: Record<string, string> = {
   real: '携带签名',

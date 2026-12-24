@@ -99,3 +99,44 @@ func TestTraceTurnBoundariesAndRetry(t *testing.T) {
 		t.Fatalf("retry must retain only client input and advance attempt: %+v", got)
 	}
 }
+
+func TestTraceReplayRetentionAndCriticalTurns(t *testing.T) {
+	tr := NewTrace("gemini")
+	for i := 1; i <= 80; i++ {
+		tr.RecordReplayTurnWithDetail(i, "miss", "explicit_sig_unobserved", "forwarded_native", 1, 0, false)
+	}
+	replay := tr.ToDict()["replay"].(map[string]any)
+	items := replay["items"].([]ReplayItem)
+	if replay["total_turns"] != 80 || replay["truncated"] != false || len(items) != 80 {
+		t.Fatalf("expected all 80 replay turns retained without truncation: total=%v truncated=%v len=%d",
+			replay["total_turns"], replay["truncated"], len(items))
+	}
+	if items[65].TurnIndex != 66 || items[65].Detail != "forwarded_native" {
+		t.Fatalf("unexpected turn 66 replay item: %+v", items[65])
+	}
+
+	// Past maxReplayItems (256), conflict and skip_fill turns must still be preserved.
+	for i := 81; i <= 264; i++ {
+		tr.RecordReplayTurn(i, "miss", "chain_broken", 1, 0, false)
+	}
+	tr.RecordReplayTurnWithDetail(265, "conflict", "explicit_owner_mismatch", "tool_args_mismatch(idx=0)", 1, 0, false)
+	tr.RecordReplayTurn(266, "skip_fill", "explicit_sig_unobserved", 1, 1, false)
+	replay = tr.ToDict()["replay"].(map[string]any)
+	items = replay["items"].([]ReplayItem)
+	if replay["total_turns"] != 266 || replay["truncated"] != true {
+		t.Fatalf("expected truncation metadata after 266 turns: total=%v truncated=%v",
+			replay["total_turns"], replay["truncated"])
+	}
+	foundConflict, foundSkip := false, false
+	for _, item := range items {
+		if item.TurnIndex == 265 && item.Action == "conflict" && item.Detail == "tool_args_mismatch(idx=0)" {
+			foundConflict = true
+		}
+		if item.TurnIndex == 266 && item.Action == "skip_fill" {
+			foundSkip = true
+		}
+	}
+	if !foundConflict || !foundSkip {
+		t.Fatalf("critical turns lost past maxReplayItems: conflict=%t skip=%t len=%d", foundConflict, foundSkip, len(items))
+	}
+}

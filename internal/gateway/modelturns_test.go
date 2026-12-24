@@ -301,3 +301,120 @@ func BenchmarkModelTurnResultDigest(b *testing.B) {
 		}
 	}
 }
+
+func TestExplicitOwnersMatchFallbackAndDiagnostics(t *testing.T) {
+	sig := "c2lnbmF0dXJlLWZvci1leHBsaWNpdC1vd25lci1yZWdyZXNzaW9uLXRlc3Q="
+	otherSig := "b3RoZXItc2lnbmF0dXJlLXRoYXQtaXMtbm90LWluLXNhdmVkLXR1cm4="
+
+	// 1. Upstream functionCall with extra raw[3:] metadata echoed as standard Gemini JSON.
+	h := NewModelTurnHistory()
+	ask, follow := "run tool", "done"
+	user := &wire.Content{Role: "user", Parts: []*wire.Part{{Text: &ask}}}
+	_, _, ctx := h.Prepare("scope-extra", []*wire.Content{user}, nil, nil)
+	upstreamFC := []any{
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		[]any{"read", []any{[]any{"path", []any{nil, nil, "secret-path.txt"}}}, "call-1", "upstream-extra-meta"},
+		nil, nil, nil,
+		sig,
+	}
+	h.Store(ctx, [][]any{upstreamFC}, "v1_continuationtoken1234")
+	echoedModel := &wire.Content{Role: "model", Parts: []*wire.Part{{
+		FunctionCall:     []any{"read", map[string]any{"path": "secret-path.txt"}, "call-1"},
+		ThoughtSignature: sig,
+	}}}
+	tr := signatures.NewTrace("gemini")
+	restored, token, ctx2 := h.Prepare("scope-extra", []*wire.Content{
+		user, echoedModel, {Role: "user", Parts: []*wire.Part{{Text: &follow}}},
+	}, nil, tr)
+	if ctx2 == nil || token != "v1_continuationtoken1234" || len(restored[1].Parts) != 1 || restored[1].Parts[0].RawWire == nil {
+		t.Fatalf("expected warm hit despite raw[3:] metadata: ctx=%v token=%q", ctx2, token)
+	}
+	if len(tr.ReplayItems) != 1 || tr.ReplayItems[0].Action != "warm_hit" || tr.ReplayItems[0].Detail != "json_carrier_normalized" {
+		t.Fatalf("unexpected replay trace for normalized FC warm hit: %+v", tr.ReplayItems)
+	}
+
+	// 2. Upstream standalone empty text carrier vs client JSON omitting "text":"" and trailing whitespace.
+	h2 := NewModelTurnHistory()
+	_, _, ctx = h2.Prepare("scope-text", []*wire.Content{user}, nil, nil)
+	textWithNL := "hello world\n"
+	upstreamText := (&wire.Part{Text: &textWithNL, ThoughtSignature: sig}).ToWire()
+	h2.Store(ctx, [][]any{upstreamText}, "")
+	trimmedText := "hello world"
+	trText := signatures.NewTrace("gemini")
+	_, _, ctxText := h2.Prepare("scope-text", []*wire.Content{
+		user,
+		{Role: "model", Parts: []*wire.Part{{Text: &trimmedText, ThoughtSignature: sig}}},
+		{Role: "user", Parts: []*wire.Part{{Text: &follow}}},
+	}, nil, trText)
+	if ctxText == nil || len(trText.ReplayItems) != 1 || trText.ReplayItems[0].Action != "warm_hit" {
+		t.Fatalf("expected warm hit for trimmed text carrier: ctx=%v items=%+v", ctxText, trText.ReplayItems)
+	}
+
+	// 3. Upstream tail_empty with TextPresent=true vs echoed part with Text=nil.
+	empty := ""
+	savedTail := [][]any{(&wire.Part{Text: &empty, ThoughtSignature: sig}).ToWire()}
+	ok, normalized, detail := explicitOwnersMatch([]*wire.Part{{ThoughtSignature: sig}}, savedTail)
+	if !ok || !normalized || detail != "" {
+		t.Fatalf("expected absent-vs-empty tail match: ok=%t normalized=%t detail=%q", ok, normalized, detail)
+	}
+
+	// 4. Genuine mismatches MUST still be rejected with zero-secret diagnostic detail.
+	secretText := "top-secret-prompt-text"
+	secretArgs := map[string]any{"secret_key": "super-secret-value"}
+	savedMulti := [][]any{
+		(&wire.Part{FunctionCall: []any{"private_tool_alpha", secretArgs, "c1"}, ThoughtSignature: sig}).ToWire(),
+		(&wire.Part{FunctionCall: []any{"private_tool_beta", map[string]any{}, "c2"}}).ToWire(),
+	}
+	for _, tc := range []struct {
+		name       string
+		parts      []*wire.Part
+		wantPrefix string
+	}{
+		{"unknown sig", []*wire.Part{{FunctionCall: []any{"private_tool_alpha", secretArgs, "c1"}, ThoughtSignature: otherSig}}, "sig_not_in_saved("},
+		{"moved to text", []*wire.Part{{Text: &secretText, ThoughtSignature: sig}}, "carrier_mismatch("},
+		{"moved ordinal", []*wire.Part{
+			{FunctionCall: []any{"private_tool_alpha", secretArgs, "c1"}},
+			{FunctionCall: []any{"private_tool_beta", map[string]any{}, "c2"}, ThoughtSignature: sig},
+		}, "ordinal_mismatch("},
+		{"modified args", []*wire.Part{
+			{FunctionCall: []any{"private_tool_alpha", map[string]any{"secret_key": "tampered"}, "c1"}, ThoughtSignature: sig},
+		}, "tool_args_mismatch("},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, _, detail := explicitOwnersMatch(tc.parts, savedMulti)
+			if ok || !strings.HasPrefix(detail, tc.wantPrefix) {
+				t.Fatalf("got ok=%t detail=%q, want rejected prefix %q", ok, detail, tc.wantPrefix)
+			}
+			for _, forbidden := range []string{secretText, "super-secret-value", "tampered", sig, otherSig, "private_tool_alpha"} {
+				if strings.Contains(detail, forbidden) {
+					t.Fatalf("diagnostic detail leaked sensitive content %q: %q", forbidden, detail)
+				}
+			}
+		})
+	}
+
+	// 5. Real text modification stays rejected.
+	otherText := "goodbye world"
+	ok, _, detail = explicitOwnersMatch([]*wire.Part{{Text: &otherText, ThoughtSignature: sig}}, [][]any{upstreamText})
+	if ok || !strings.HasPrefix(detail, "text_mismatch(") || strings.Contains(detail, otherText) {
+		t.Fatalf("expected text_mismatch without leaked text, got ok=%t detail=%q", ok, detail)
+	}
+}
+
+func TestExplicitSigUnobservedLogsForwardedNative(t *testing.T) {
+	h := NewModelTurnHistory()
+	sig := "c2lnbmF0dXJlLXZhbHVlLWZyb20tbmF0aXZlLWdlbWluaS1jbGllbnQ="
+	ask, follow := "hi", "next"
+	tr := signatures.NewTrace("gemini")
+	restored, _, ctx := h.Prepare("unobserved-scope", []*wire.Content{
+		{Role: "user", Parts: []*wire.Part{{Text: &ask}}},
+		{Role: "model", Parts: []*wire.Part{{FunctionCall: []any{"read", map[string]any{}, "c1"}, ThoughtSignature: sig}}},
+		{Role: "user", Parts: []*wire.Part{{Text: &follow}}},
+	}, nil, tr)
+	if ctx == nil || restored[1].Parts[0].ThoughtSignature != sig {
+		t.Fatalf("expected native signature preserved: ctx=%v sig=%q", ctx, restored[1].Parts[0].ThoughtSignature)
+	}
+	if len(tr.ReplayItems) != 1 || tr.ReplayItems[0].Reason != "explicit_sig_unobserved" || tr.ReplayItems[0].Detail != "forwarded_native" {
+		t.Fatalf("unexpected replay item: %+v", tr.ReplayItems)
+	}
+}

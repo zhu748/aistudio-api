@@ -8,6 +8,7 @@ import {
   sigKindLabels,
   sigProtocolLabels,
   sigReasonLabels,
+  sigReplayDetailLabel,
   sigSourceLabels,
 } from '@/utils/requests.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
@@ -28,6 +29,17 @@ const bareLeadTurns = computed(() => {
   return t.upstream_out.fc_unsigned_lead_turns ?? 0
 })
 
+const nativePreserved = computed(() => {
+  const t = props.trace
+  if (!t) return false
+  return t.protocol === 'gemini'
+    && !props.rejected
+    && bareLeadTurns.value === 0
+    && (t.client_in.fc_unsigned_lead_turns ?? 0) === 0
+    && t.client_in.dropped === 0
+    && t.upstream_out.skip_sigs === 0
+})
+
 const hasRisk = computed(() => {
   const t = props.trace
   if (!t) return false
@@ -44,8 +56,19 @@ const hasFallback = computed(() => {
 })
 
 const bannerClass = computed(() => {
-  if (hasRisk.value) return 'bg-rose-50 border-rose-200 text-rose-900'
-  if (hasFallback.value) return 'bg-amber-50 border-amber-200 text-amber-900'
+  const t = props.trace
+  if (hasRisk.value) {
+    if (nativePreserved.value && t && t.replay.conflicts > 0) {
+      return 'bg-amber-50 border-amber-200 text-amber-900'
+    }
+    return 'bg-rose-50 border-rose-200 text-rose-900'
+  }
+  if (hasFallback.value) {
+    if (nativePreserved.value && unobserved.value && !migrated.value && t && t.replay.skip_fills === 0 && t.client_out.dropped === 0) {
+      return 'bg-sky-50 border-sky-200 text-sky-900'
+    }
+    return 'bg-amber-50 border-amber-200 text-amber-900'
+  }
   return 'bg-emerald-50 border-emerald-200 text-emerald-900'
 })
 
@@ -57,13 +80,21 @@ const bannerTitle = computed(() => {
     return `存在 ${bareLeadTurns.value} 轮首个函数调用未带签名直接发往上游（存在 400 风险）`
   }
   if (t.replay.conflicts > 0) {
+    if (nativePreserved.value) {
+      return `检测到 ${t.replay.conflicts} 轮与网关缓存归属不一致，已跳过缓存回放并原样透传客户端原生签名`
+    }
     return `检测到 ${t.replay.conflicts} 轮历史签名冲突或越权，已按安全策略扣留真签名`
   }
   if (t.client_in.dropped > 0) {
     return `客户端回传中有 ${t.client_in.dropped} 条非法或跨协议签名已过滤丢弃`
   }
   if (migrated.value) return '已按迁移模式发送历史，保留工具调用和结果'
-  if (unobserved.value) return '已原样转发未在当前作用域观测到的历史签名'
+  if (unobserved.value) {
+    if (nativePreserved.value) {
+      return '已原样透传客户端原生签名（部分轮次未在当前作用域缓存）'
+    }
+    return '已原样转发未在当前作用域观测到的历史签名'
+  }
   if (t.replay.skip_fills > 0) {
     return `已通过 SKIP_THOUGHT_SIGNATURE 兜底补填 ${t.replay.skip_fills} 个缺失签名的函数调用`
   }
@@ -72,6 +103,35 @@ const bannerTitle = computed(() => {
   }
   return '签名收发与回放未发现异常'
 })
+
+const bannerNote = computed(() => {
+  const t = props.trace
+  if (!t) return ''
+  if (nativePreserved.value && t.replay.conflicts > 0) {
+    return '上游已收到客户端回传的全部原生签名；仅扣留网关缓存回放、槽 11 续传令牌及本轮缓存写入。'
+  }
+  if (nativePreserved.value && unobserved.value && t.replay.skip_fills === 0) {
+    return '切号、重启或系统提示词变动会使旧轮次脱离当前缓存作用域；不影响客户端原生签名直接透传。'
+  }
+  return '仅记录 8 位短指纹、长度与载体类型，不保存提示词、工具参数或完整签名原文。'
+})
+
+const conflictReasons = new Set([
+  'thought_digest_mismatch',
+  'explicit_owner_mismatch',
+  'call_id_mismatch',
+  'warm_conflict_withheld',
+  'cold_conflict_withheld',
+  'cold_cohort_mismatch',
+  'rewritten_call_name',
+  'rewritten_call_arguments',
+])
+
+function missReasonClass(reason: string): string {
+  if (conflictReasons.has(reason)) return 'bg-rose-50 text-rose-700'
+  if (reason === 'explicit_sig_unobserved' || reason === 'scope_miss') return 'bg-sky-50 text-sky-700'
+  return 'bg-amber-50 text-amber-800'
+}
 
 const allFingerprints = computed(() => {
   const t = props.trace
@@ -190,7 +250,13 @@ function jumpToRequestLogs() {
             第 {{ trace.attempt }} 次尝试
           </span>
         </div>
-        <p class="text-xs opacity-80">
+        <p class="text-xs opacity-85">
+          {{ bannerNote }}
+        </p>
+        <p
+          v-if="bannerNote !== '仅记录 8 位短指纹、长度与载体类型，不保存提示词、工具参数或完整签名原文。'"
+          class="text-[11px] opacity-70"
+        >
           仅记录 8 位短指纹、长度与载体类型，不保存提示词、工具参数或完整签名原文。
         </p>
       </div>
@@ -332,7 +398,8 @@ function jumpToRequestLogs() {
             <span
               v-for="reason in trace.replay.miss_reasons"
               :key="reason"
-              class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px]"
+              class="px-1.5 py-0.5 rounded text-[10px]"
+              :class="missReasonClass(reason)"
               :title="reason"
             >{{ sigReasonLabels[reason] || reason }}</span>
           </div>
@@ -518,12 +585,24 @@ function jumpToRequestLogs() {
       v-if="trace.replay.items.length"
       class="space-y-2"
     >
-      <h3 class="text-xs font-semibold text-slate-600">
-        分轮历史恢复明细（{{ trace.replay.items.length }} 轮）
-      </h3>
-      <div class="overflow-x-auto rounded-xl border border-slate-200">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="text-xs font-semibold text-slate-600">
+          分轮历史恢复明细（{{
+            trace.replay.total_turns && trace.replay.total_turns > trace.replay.items.length
+              ? `显示 ${trace.replay.items.length} / ${trace.replay.total_turns} 轮`
+              : `${trace.replay.items.length} 轮`
+          }}）
+        </h3>
+        <span
+          v-if="trace.replay.truncated"
+          class="text-[11px] text-amber-700"
+        >
+          超出单次明细上限，已优先保留所有冲突与兜底补填轮次
+        </span>
+      </div>
+      <div class="overflow-auto max-h-96 rounded-xl border border-slate-200">
         <table class="w-full text-left text-xs">
-          <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+          <thead class="sticky top-0 z-10 bg-slate-50 text-slate-500 border-b border-slate-200">
             <tr>
               <th class="px-3 py-2 font-medium">
                 模型轮次
@@ -547,10 +626,10 @@ function jumpToRequestLogs() {
               v-for="(item, idx) in trace.replay.items"
               :key="idx"
             >
-              <td class="px-3 py-2 font-mono text-slate-700">
+              <td class="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
                 Turn #{{ item.turn_index }}
               </td>
-              <td class="px-3 py-2">
+              <td class="px-3 py-2 whitespace-nowrap">
                 <span
                   class="inline-flex items-center px-1.5 py-0.5 rounded border text-[11px] font-medium"
                   :class="actionBadgeClass(item.action)"
@@ -563,13 +642,21 @@ function jumpToRequestLogs() {
                 {{ item.restored_sigs }}
               </td>
               <td class="px-3 py-2 text-slate-600">
-                {{
-                  item.reason
-                    ? sigReasonLabels[item.reason] || item.reason
-                    : item.continuation_reused
-                      ? '精确匹配，历史轮含续传令牌'
-                      : '精确匹配'
-                }}
+                <div>
+                  {{
+                    item.reason
+                      ? sigReasonLabels[item.reason] || item.reason
+                      : item.continuation_reused
+                        ? '精确匹配，历史轮含续传令牌'
+                        : '精确匹配'
+                  }}
+                </div>
+                <div
+                  v-if="item.detail"
+                  class="text-[11px] font-mono text-slate-500 mt-0.5 break-words"
+                >
+                  {{ sigReplayDetailLabel(item.detail) }}
+                </div>
               </td>
             </tr>
           </tbody>

@@ -171,29 +171,79 @@ func TestPythonPortUnverifiedRequestBodyDoesNotEnterHistory(t *testing.T) {
 	s, _ := newTestServer(t, "admin-fixture")
 	s.Settings.DumpToFile = true
 	h := s.Handler()
-	for _, item := range []struct {
-		body      string
-		truncated bool
-	}{
-		{`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"},"padding":"` + strings.Repeat("界", 92<<10) + `"}`, true},
-		{`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"}`, false},
-		{`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"},"prompt":"` + string([]byte{0xff}) + `"}`, false},
+	for _, body := range []string{
+		`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"}`,
+		`{"model":"fixture","customCredential":{"value":"opaque-audit-secret"},"prompt":"` + string([]byte{0xff}) + `"}`,
 	} {
-		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(item.body))
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer sk-test-key")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		id := w.Header().Get("X-Request-ID")
 		rec, found := s.History.Get(id)
 		if w.Code != 400 || !found || strings.Contains(rec.ClientBody+string(rec.Payload), "opaque-audit-secret") ||
-			!utf8.ValidString(rec.ClientBody) || rec.ClientBodyBytes != len(item.body) || rec.ClientBodyTruncated != item.truncated {
+			!utf8.ValidString(rec.ClientBody) || rec.ClientBodyBytes != len(body) || rec.ClientBodyTruncated {
 			t.Fatalf("wrong storage capture from invalid request: status=%d found=%t storedPayload=%d storedBody=%d bytes=%d expectedBytes=%d truncated=%t",
-				w.Code, found, len(rec.Payload), len(rec.ClientBody), rec.ClientBodyBytes, len(item.body), rec.ClientBodyTruncated)
+				w.Code, found, len(rec.Payload), len(rec.ClientBody), rec.ClientBodyBytes, len(body), rec.ClientBodyTruncated)
 		}
 		w = historyV2Request(h, "/api/requests/"+id+"/payload", "admin-fixture")
 		if w.Code != 200 || strings.Contains(w.Body.String(), "opaque-audit-secret") || !strings.Contains(w.Body.String(), `"available":false`) {
 			t.Fatalf("unverified client capture available: %d %d bytes", w.Code, w.Body.Len())
 		}
+	}
+}
+
+func TestLargeValidClientCaptureIsStoredWithoutLimit(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	s.Settings.DumpToFile = true
+	h := s.Handler()
+	padding := strings.Repeat("界", 92<<10) // 276 KiB of UTF-8 alone (> former 256 KiB cap)
+	body := `{"model":"fixture","customCredential":{"value":"opaque-audit-secret"},"padding":"` + padding + `"}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer sk-test-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	id := w.Header().Get("X-Request-ID")
+	rec, found := s.History.Get(id)
+	if w.Code != 400 || !found || rec.ClientBodyTruncated || rec.ClientBodyBytes != len(body) ||
+		len(rec.Payload) <= 256<<10 || strings.Contains(string(rec.Payload), "opaque-audit-secret") ||
+		!strings.Contains(string(rec.Payload), `"customCredential":"***"`) {
+		t.Fatalf("large valid capture wrong: status=%d found=%t storedPayload=%d bytes=%d expectedBytes=%d truncated=%t",
+			w.Code, found, len(rec.Payload), rec.ClientBodyBytes, len(body), rec.ClientBodyTruncated)
+	}
+	var preview struct {
+		Available bool `json:"available"`
+		Payload   struct {
+			Client struct {
+				Body             string `json:"body"`
+				BodyBytes        int    `json:"body_bytes"`
+				Truncated        bool   `json:"truncated"`
+				PreviewTruncated bool   `json:"preview_truncated"`
+			} `json:"client_request"`
+		} `json:"payload"`
+	}
+	pw := historyV2Request(h, "/api/requests/"+id+"/payload?preview=1", "admin-fixture")
+	if err := json.Unmarshal(pw.Body.Bytes(), &preview); pw.Code != 200 || err != nil || !preview.Available ||
+		preview.Payload.Client.Truncated || !preview.Payload.Client.PreviewTruncated ||
+		len(preview.Payload.Client.Body) > 32<<10 || preview.Payload.Client.BodyBytes != len(body) {
+		t.Fatalf("large capture preview wrong: code=%d err=%v available=%t len=%d bytes=%d truncated=%t previewTruncated=%t",
+			pw.Code, err, preview.Available, len(preview.Payload.Client.Body), preview.Payload.Client.BodyBytes,
+			preview.Payload.Client.Truncated, preview.Payload.Client.PreviewTruncated)
+	}
+	var download struct {
+		Body             string `json:"body"`
+		BodyBytes        int    `json:"body_bytes"`
+		Complete         bool   `json:"complete"`
+		Truncated        bool   `json:"truncated"`
+		PreviewTruncated bool   `json:"preview_truncated"`
+	}
+	dw := historyV2Request(h, "/api/requests/"+id+"/payload?download=1", "admin-fixture")
+	if err := json.Unmarshal(dw.Body.Bytes(), &download); dw.Code != 200 || err != nil ||
+		!download.Complete || download.Truncated || download.PreviewTruncated ||
+		download.BodyBytes != len(body) || len(download.Body) <= 256<<10 ||
+		strings.Contains(download.Body, "opaque-audit-secret") || !strings.Contains(download.Body, padding) {
+		t.Fatalf("large capture download wrong: code=%d err=%v bodyLen=%d bytes=%d complete=%t truncated=%t previewTruncated=%t",
+			dw.Code, err, len(download.Body), download.BodyBytes, download.Complete, download.Truncated, download.PreviewTruncated)
 	}
 }
 

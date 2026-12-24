@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxTraceItems    = 32
-	maxFingerprints  = 16
+	maxTraceItems    = 64
+	maxReplayItems   = 256
+	maxFingerprints  = 32
 	maxReasons       = 16
 	unknownModelName = "未识别模型"
 )
@@ -120,6 +121,7 @@ type ReplayItem struct {
 	FcCount          int    `json:"fc_count"`
 	RestoredSigs     int    `json:"restored_sigs"`
 	Reason           string `json:"reason,omitempty"`
+	Detail           string `json:"detail,omitempty"`
 	ContinuationUsed bool   `json:"continuation_reused,omitempty"`
 }
 
@@ -158,6 +160,8 @@ type Trace struct {
 	ContinuationUsed bool
 	MissReasons      []string
 	ReplayItems      []ReplayItem
+	ReplayTotal      int
+	ReplayTruncated  bool
 
 	// Stage 3: upstream_out (per attempt)
 	UpstreamOutReal            int
@@ -214,6 +218,8 @@ func (t *Trace) ResetAttempt() {
 	t.ContinuationUsed = false
 	t.MissReasons = t.MissReasons[:0]
 	t.ReplayItems = t.ReplayItems[:0]
+	t.ReplayTotal = 0
+	t.ReplayTruncated = false
 	t.UpstreamOutReal, t.UpstreamOutSkip, t.UpstreamOutFCTotal = 0, 0, 0
 	t.UpstreamOutFCUnsigned, t.UpstreamOutTurnsUnsignedLd = 0, 0
 	t.UpstreamOutContinuation = false
@@ -465,8 +471,15 @@ func (t *Trace) RecordClientContents(contents []*wire.Content) {
 
 // RecordReplayTurn records one replay decision (stage 2).
 func (t *Trace) RecordReplayTurn(turnIndex int, action, reason string, fcCount, restoredSigs int, tokenReused bool) {
+	t.RecordReplayTurnWithDetail(turnIndex, action, reason, "", fcCount, restoredSigs, tokenReused)
+}
+
+// RecordReplayTurnWithDetail records one replay decision with an optional
+// privacy-safe diagnostic detail string.
+func (t *Trace) RecordReplayTurnWithDetail(turnIndex int, action, reason, detail string, fcCount, restoredSigs int, tokenReused bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.ReplayTotal++
 	switch action {
 	case "warm_hit":
 		t.WarmHits++
@@ -491,12 +504,15 @@ func (t *Trace) RecordReplayTurn(turnIndex int, action, reason string, fcCount, 
 		t.ContinuationUsed = true
 	}
 	t.MissReasons = addUnique(t.MissReasons, reason, maxReasons)
-	if len(t.ReplayItems) < maxTraceItems {
+	keepCritical := (action == "conflict" || action == "skip_fill") && len(t.ReplayItems) < maxReplayItems*2
+	if len(t.ReplayItems) < maxReplayItems || keepCritical {
 		item := ReplayItem{
 			TurnIndex: turnIndex, Action: action, FcCount: fcCount,
-			RestoredSigs: restoredSigs, Reason: reason, ContinuationUsed: tokenReused,
+			RestoredSigs: restoredSigs, Reason: reason, Detail: detail, ContinuationUsed: tokenReused,
 		}
 		t.ReplayItems = append(t.ReplayItems, item)
+	} else {
+		t.ReplayTruncated = true
 	}
 }
 
@@ -704,6 +720,7 @@ func (t *Trace) ToDict() map[string]any {
 			"misses": t.Misses, "conflicts": t.Conflicts,
 			"continuation_reused": t.ContinuationUsed,
 			"miss_reasons":        append([]string{}, t.MissReasons...), "items": outItems,
+			"total_turns": t.ReplayTotal, "truncated": t.ReplayTruncated,
 		},
 		"upstream_out": map[string]any{
 			"real_sigs": t.UpstreamOutReal, "skip_sigs": t.UpstreamOutSkip,
@@ -748,6 +765,7 @@ func (t *Trace) EmitOutboundLog() {
 	t.mu.Lock()
 	t.outboundLogged = true
 	hasWarn := t.UpstreamOutTurnsUnsignedLd > 0 || t.Conflicts > 0 || t.ClientDropped > 0
+	nativePreserved := t.Protocol == "gemini" && t.UpstreamOutTurnsUnsignedLd == 0 && t.ClientFCUnsignedLeadTurn == 0 && t.ClientDropped == 0 && t.UpstreamOutSkip == 0
 	status := "ok"
 	if hasWarn {
 		status = "warn"
@@ -775,6 +793,15 @@ func (t *Trace) EmitOutboundLog() {
 	}, " ")
 	if t.Conflicts > 0 {
 		replayPart += " 冲突=" + strconv.Itoa(t.Conflicts)
+		if nativePreserved {
+			replayPart += "（已保留客户端原生签名）"
+		}
+	}
+	var conflictDetails []string
+	for _, item := range t.ReplayItems {
+		if item.Action == "conflict" && item.Detail != "" {
+			conflictDetails = addUnique(conflictDetails, "T"+strconv.Itoa(item.TurnIndex)+":"+item.Detail, 8)
+		}
 	}
 	upstreamPart := strings.Join([]string{
 		"签名=", strconv.Itoa(t.UpstreamOutReal), "(fp:" + fpText + ")", " SKIP=", strconv.Itoa(t.UpstreamOutSkip),
@@ -802,6 +829,7 @@ func (t *Trace) EmitOutboundLog() {
 		"skip_fills":                t.SkipFills,
 		"conflicts":                 t.Conflicts,
 		"misses":                    t.Misses,
+		"miss_reasons":              append([]string(nil), t.MissReasons...),
 		"continuation_reused":       t.ContinuationUsed,
 		"continuation_sent":         t.UpstreamOutContinuation,
 		"upstream_real":             t.UpstreamOutReal,
@@ -809,6 +837,9 @@ func (t *Trace) EmitOutboundLog() {
 		"upstream_fc_unsigned":      t.UpstreamOutFCUnsigned,
 		"upstream_fc_unsigned_lead": t.UpstreamOutTurnsUnsignedLd,
 		"fingerprints":              append([]string(nil), t.UpstreamOutFps...),
+	}
+	if len(conflictDetails) > 0 {
+		sigMeta["conflict_details"] = conflictDetails
 	}
 	level := "INFO"
 	if hasWarn {

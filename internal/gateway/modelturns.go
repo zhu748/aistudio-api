@@ -497,19 +497,229 @@ func parseWires(wires [][]any) []wire.ParsedPart {
 	return parsed
 }
 
-func explicitOwnersMatch(parts []*wire.Part, saved [][]any) bool {
+func normalizeSignatureForOwner(sig string) string {
+	return strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(sig, "-", "+"), "_", "/"), "=")
+}
+
+func representableToolOwner(payload map[string]any) (name string, args any, value any) {
+	if payload == nil {
+		return "", nil, nil
+	}
+	name = str(payload["name"])
+	args = payload["args"]
+	if args == nil {
+		args = payload["arguments"]
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return name, args, []any{name, args}
+}
+
+type ownerDescriptor struct {
+	hash        string
+	sig         string
+	carrier     string
+	callOrdinal int
+	offset      int
+	hasOffset   bool
+	toolName    string
+	toolArgs    string
+	textHash    string
+}
+
+func ownerCarrierLabel(part wire.ParsedPart) string {
+	switch {
+	case part.FunctionCall != nil:
+		return "function_call"
+	case part.FunctionResponse != nil:
+		return "function_response"
+	case part.InlineData != nil:
+		return "inline_data"
+	case part.ExecutableCode != nil || part.CodeExecutionResult != nil:
+		return "code"
+	case part.Thought:
+		return "thought"
+	case strings.TrimSpace(part.Text) == "":
+		return "tail_empty"
+	default:
+		return "text"
+	}
+}
+
+// representableSignedOwners fingerprints only the fields representable in
+// standard Gemini JSON so unrepresentable upstream wire metadata (functionCall
+// raw[3:], opaque slots, absent-vs-empty text, or edge whitespace already
+// ignored by digestVisible) does not cause false explicit_owner_mismatch errors.
+func representableSignedOwners(wires [][]any, parts []wire.ParsedPart) []ownerDescriptor {
+	var owners []ownerDescriptor
+	textOffset, thoughtOffset, callOrdinal := 0, 0, 0
+	for i, part := range parts {
+		if part.ThoughtSignature != "" {
+			var offsetVal any
+			offset := 0
+			hasOffset := false
+			switch {
+			case part.FunctionCall != nil:
+				offsetVal = nil
+			case part.Thought:
+				offset, hasOffset = thoughtOffset, true
+				offsetVal = thoughtOffset
+			default:
+				offset, hasOffset = textOffset, true
+				offsetVal = textOffset
+			}
+			normalized := normalizeSignatureForOwner(part.ThoughtSignature)
+			trimmedText := strings.TrimSpace(part.Text)
+			var inline any
+			if part.InlineData != nil {
+				inline = inlineIdentity(wires[i], part.InlineData)
+			}
+			fcName, fcArgs, fcOwner := representableToolOwner(part.FunctionCall)
+			_, _, frOwner := representableToolOwner(part.FunctionResponse)
+			tuple := []any{
+				normalized, callOrdinal, offsetVal,
+				part.Thought, trimmedText, fcOwner, frOwner,
+				inline, part.ExecutableCode, part.CodeExecutionResult,
+			}
+			toolArgsHash := ""
+			if part.FunctionCall != nil {
+				toolArgsHash = signatures.Hash(fcArgs)
+			}
+			textHash := ""
+			if part.Thought || trimmedText != "" {
+				textHash = signatures.Hash(trimmedText)
+			}
+			owners = append(owners, ownerDescriptor{
+				hash:        signatures.Hash(tuple),
+				sig:         normalized,
+				carrier:     ownerCarrierLabel(part),
+				callOrdinal: callOrdinal,
+				offset:      offset,
+				hasOffset:   hasOffset,
+				toolName:    fcName,
+				toolArgs:    toolArgsHash,
+				textHash:    textHash,
+			})
+		}
+		if part.FunctionCall != nil {
+			callOrdinal++
+		}
+		if part.Thought {
+			thoughtOffset += utf8.RuneCountInString(part.Text)
+		} else {
+			textOffset += utf8.RuneCountInString(part.Text)
+		}
+	}
+	return owners
+}
+
+func ownerDescriptorsMatch(echoed, saved []ownerDescriptor) bool {
+	remaining := saved
+	for _, e := range echoed {
+		found := false
+		for i, candidate := range remaining {
+			if candidate.hash == e.hash {
+				remaining = remaining[i+1:]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func describeOwnerDiff(idx int, e, s ownerDescriptor) string {
+	idxText := strconv.Itoa(idx)
+	switch {
+	case e.carrier != s.carrier:
+		return "carrier_mismatch(idx=" + idxText + ",echo=" + e.carrier + ",saved=" + s.carrier + ")"
+	case e.callOrdinal != s.callOrdinal:
+		return "ordinal_mismatch(idx=" + idxText + ",echo=" + strconv.Itoa(e.callOrdinal) + ",saved=" + strconv.Itoa(s.callOrdinal) + ")"
+	case e.hasOffset && s.hasOffset && e.offset != s.offset:
+		return "offset_mismatch(idx=" + idxText + ",echo=" + strconv.Itoa(e.offset) + ",saved=" + strconv.Itoa(s.offset) + ")"
+	case e.carrier == "function_call" && e.toolName != s.toolName:
+		return "tool_name_mismatch(idx=" + idxText + ")"
+	case e.carrier == "function_call" && e.toolArgs != s.toolArgs:
+		return "tool_args_mismatch(idx=" + idxText + ")"
+	case (e.carrier == "text" || e.carrier == "thought") && e.textHash != s.textHash:
+		return "text_mismatch(idx=" + idxText + ",carrier=" + e.carrier + ")"
+	default:
+		return "payload_mismatch(idx=" + idxText + ",carrier=" + e.carrier + ")"
+	}
+}
+
+func diagnoseExplicitOwnerMismatch(echoed, saved []ownerDescriptor) string {
+	if len(echoed) > len(saved) {
+		return "count_mismatch(echo=" + strconv.Itoa(len(echoed)) + ",saved=" + strconv.Itoa(len(saved)) + ")"
+	}
+	pos := 0
+	for i, e := range echoed {
+		exactIdx := -1
+		sigIdx := -1
+		for j := pos; j < len(saved); j++ {
+			if saved[j].hash == e.hash {
+				exactIdx = j
+				break
+			}
+			if saved[j].sig == e.sig {
+				if sigIdx < 0 || (saved[sigIdx].carrier != e.carrier && saved[j].carrier == e.carrier) {
+					sigIdx = j
+				}
+			}
+		}
+		if exactIdx >= 0 {
+			pos = exactIdx + 1
+			continue
+		}
+		if sigIdx >= 0 {
+			return describeOwnerDiff(i, e, saved[sigIdx])
+		}
+		for j := 0; j < pos; j++ {
+			if saved[j].hash == e.hash || saved[j].sig == e.sig {
+				return "order_mismatch(idx=" + strconv.Itoa(i) + ",carrier=" + e.carrier + ")"
+			}
+		}
+		return "sig_not_in_saved(idx=" + strconv.Itoa(i) + ",carrier=" + e.carrier + ")"
+	}
+	return "payload_mismatch"
+}
+
+// explicitOwnersMatch checks echoed signatures against the cached upstream wire.
+// It returns matched, whether the JSON-representable fallback was used, and a
+// zero-secret diagnostic detail when mismatched.
+func explicitOwnersMatch(parts []*wire.Part, saved [][]any) (matched bool, normalized bool, detail string) {
 	anySigned := false
+	allJSONDecoded := true
 	for _, part := range parts {
 		if part.ThoughtSignature != "" {
 			anySigned = true
-			break
+		}
+		if part.RawWire != nil {
+			allJSONDecoded = false
 		}
 	}
 	if !anySigned {
-		return true
+		return true, false, ""
 	}
 	wires := partsToWires(parts)
-	return ownersMatch(signedOwners(wires, parseWires(wires)), signedOwners(saved, parseWires(saved)))
+	parsedEcho := parseWires(wires)
+	parsedSaved := parseWires(saved)
+	if ownersMatch(signedOwners(wires, parsedEcho), signedOwners(saved, parsedSaved)) {
+		return true, false, ""
+	}
+	echoDesc := representableSignedOwners(wires, parsedEcho)
+	savedDesc := representableSignedOwners(saved, parsedSaved)
+	if allJSONDecoded && ownerDescriptorsMatch(echoDesc, savedDesc) {
+		return true, true, ""
+	}
+	if !allJSONDecoded {
+		return false, false, "wire_metadata_mismatch"
+	}
+	return false, false, diagnoseExplicitOwnerMismatch(echoDesc, savedDesc)
 }
 
 func verifiedCohort(parts []*wire.Part, owners *resultOwners, proof *signatures.TurnSignatureProof) bool {
@@ -864,16 +1074,22 @@ func (h *ModelTurnHistory) Prepare(scope string, contents []*wire.Content, migra
 			}
 			echoedThought := strings.Join(thoughtTexts(parts, false), "")
 			mismatch := ""
+			mismatchDetail := ""
+			ownerNormalized := false
 			if echoedThought != "" && signatures.Hash(echoedThought) != thoughtDigest(parseWires(saved)) {
 				mismatch = "thought_digest_mismatch"
-			} else if !explicitOwnersMatch(parts, saved) {
+			} else if ok, normalized, detail := explicitOwnersMatch(parts, saved); !ok {
 				mismatch = "explicit_owner_mismatch"
-			} else if !echoedCallIDsMatch(parts, saved, owners) {
-				mismatch = "call_id_mismatch"
+				mismatchDetail = detail
+			} else {
+				ownerNormalized = normalized
+				if !echoedCallIDsMatch(parts, saved, owners) {
+					mismatch = "call_id_mismatch"
+				}
 			}
 			if mismatch != "" {
 				if trace != nil {
-					trace.RecordReplayTurn(modelTurnIndex, "conflict", mismatch, countCalls(parts), 0, false)
+					trace.RecordReplayTurnWithDetail(modelTurnIndex, "conflict", mismatch, mismatchDetail, countCalls(parts), 0, false)
 				}
 				restored = append(restored, contents[start:end]...)
 				compatible = false
@@ -943,7 +1159,11 @@ func (h *ModelTurnHistory) Prepare(scope string, contents []*wire.Content, migra
 						restoredSigs++
 					}
 				}
-				trace.RecordReplayTurn(modelTurnIndex, "warm_hit", "", countCalls(parts), restoredSigs, entry.token != "")
+				detail := ""
+				if ownerNormalized {
+					detail = "json_carrier_normalized"
+				}
+				trace.RecordReplayTurnWithDetail(modelTurnIndex, "warm_hit", "", detail, countCalls(parts), restoredSigs, entry.token != "")
 			}
 			start = end
 			continue
@@ -1097,11 +1317,13 @@ func (h *ModelTurnHistory) Prepare(scope string, contents []*wire.Content, migra
 				if trace != nil {
 					action := "miss"
 					restoredSigs := 0
+					detail := "forwarded_native"
 					if leadUnsigned {
 						action = "skip_fill"
 						restoredSigs = 1
+						detail = ""
 					}
-					trace.RecordReplayTurn(modelTurnIndex, action, "explicit_sig_unobserved", len(calls), restoredSigs, false)
+					trace.RecordReplayTurnWithDetail(modelTurnIndex, action, "explicit_sig_unobserved", detail, len(calls), restoredSigs, false)
 				}
 			} else if joinedThoughts != "" {
 				// Unobserved turn with unsigned echoed thoughts: backfill the

@@ -58,6 +58,7 @@ export interface ThoughtSignatureReplayItem {
   fc_count: number
   restored_sigs: number
   reason?: string
+  detail?: string
   continuation_reused?: boolean
 }
 
@@ -88,6 +89,8 @@ export interface ThoughtSignatureTrace {
     continuation_reused: boolean
     miss_reasons: string[]
     items: ThoughtSignatureReplayItem[]
+    total_turns?: number
+    truncated?: boolean
   }
   upstream_out: {
     real_sigs: number
