@@ -14,6 +14,9 @@ import type {
   ThinkingLevelsConfig,
   UpdateThinkingLevelsConfigRequest,
   KeepaliveConfig,
+  CookieKeepaliveConfig,
+  CookieKeepaliveSnapshot,
+  CookieKeepaliveBatchResult,
   ReconnectConfig,
   UpdateKeepaliveConfigRequest,
 } from '@/types'
@@ -110,6 +113,32 @@ export const systemApi = {
   updateKeepaliveConfig(req: UpdateKeepaliveConfigRequest): Promise<KeepaliveConfig> {
     return request<KeepaliveConfig>('/config/keepalive', {
       method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  getCookieKeepaliveConfig(signal?: AbortSignal): Promise<CookieKeepaliveConfig> {
+    return request<CookieKeepaliveConfig>('/config/cookie-keepalive', { signal })
+  },
+
+  updateCookieKeepaliveConfig(
+    req: Partial<Pick<CookieKeepaliveConfig, 'enabled' | 'interval_minutes' | 'allow_direct_rotate'>> & {
+      base_revision?: string
+    },
+  ): Promise<CookieKeepaliveConfig & { ok?: boolean }> {
+    return request('/config/cookie-keepalive', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  getCookieKeepaliveStatus(signal?: AbortSignal): Promise<CookieKeepaliveSnapshot> {
+    return request<CookieKeepaliveSnapshot>('/api/accounts/keepalive', { signal })
+  },
+
+  runCookieKeepalive(req: { account_id?: string; force?: boolean } = {}): Promise<CookieKeepaliveBatchResult> {
+    return request<CookieKeepaliveBatchResult>('/api/accounts/keepalive/run', {
+      method: 'POST',
       body: JSON.stringify(req),
     })
   },

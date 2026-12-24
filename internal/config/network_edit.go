@@ -117,8 +117,11 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 		syntax = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
 	}
 	unsupported := ErrNetworkEditUnsupported
-	if section == "logging" {
+	switch section {
+	case "logging":
 		unsupported = errors.New("日志配置引用了 YAML 锚点、合并键或非映射值，请在 YAML 编辑器中修改")
+	case "cookie_keepalive":
+		unsupported = fmt.Errorf("Cookie 保活配置引用了 YAML 锚点、合并键或非映射值，请在 YAML 编辑器中修改: %w", ErrNetworkEditUnsupported)
 	}
 	root := syntax.Content[0]
 	if root.Kind != yaml.MappingNode || root.Anchor != "" {

@@ -208,6 +208,21 @@ func run(portOverride int) error {
 		return err
 	}
 
+	cookieCommit := func(id string, before, updated map[string]string) ([]string, error) {
+		if session != nil {
+			return session.CommitCookieRotation(store, id, before, updated)
+		}
+		return store.CommitCookieRotation(id, before, updated)
+	}
+	keepaliveMgr := accounts.NewKeepaliveManager(
+		store,
+		cookieCommit,
+		session.GlobalProxy,
+		func(id string) { rot.ClearSessionExpired(id) },
+		rot.RecordSessionExpired,
+	)
+	server.Keepalive = keepaliveMgr
+
 	ka := newKeepaliveRunner(ctx)
 	defer ka.Stop()
 	ka.Reconfigure(settings.KeepaliveURL, settings.KeepaliveInterval, settings.KeepaliveAllowPrivate)
@@ -219,7 +234,7 @@ func run(portOverride int) error {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		accountMaintenanceLoop(ctx, store, rot, session)
+		keepaliveMgr.RunLoop(ctx)
 	}()
 	saveRuntimeState := func() {
 		if err := stats.Save(); err != nil {
@@ -473,63 +488,6 @@ func keepaliveLoop(ctx context.Context, rawURL string, interval time.Duration, a
 			return
 		case <-ticker.C:
 			ping()
-		}
-	}
-}
-
-func accountMaintenanceLoop(ctx context.Context, store *accounts.Store, rot *rotator.Rotator, session *gateway.Session) {
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for _, listed := range store.List() {
-				if ctx.Err() != nil {
-					return
-				}
-				meta, ok := store.Get(listed.ID)
-				if !ok || !meta.Enabled || meta.VerificationRequired {
-					continue
-				}
-				if meta.LastRotatedAt != nil && time.Since(time.Unix(int64(*meta.LastRotatedAt), 0)) < 420*time.Second {
-					continue
-				}
-				cookies, err := store.LoadCookies(meta.ID)
-				if err != nil {
-					continue
-				}
-				proxy := ""
-				if meta.ProxyURL != nil && strings.TrimSpace(*meta.ProxyURL) != "" {
-					proxy = strings.TrimSpace(*meta.ProxyURL)
-				} else if session != nil {
-					proxy = session.GlobalProxy()
-				}
-				rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				updated, err := accounts.RotateCookies(rctx, cookies, proxy)
-				cancel()
-				if err != nil {
-					var httpErr *accounts.HTTPStatusError
-					if errors.As(err, &httpErr) && (httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden) {
-						probeCtx, pcancel := context.WithTimeout(ctx, 10*time.Second)
-						alive, probeErr := accounts.ProbeSession(probeCtx, cookies, proxy)
-						pcancel()
-						if probeErr == nil {
-							rot.RecordSessionExpired(meta.ID, !alive)
-						}
-					}
-					continue
-				}
-				if session != nil {
-					_, err = session.CommitCookieRotation(store, meta.ID, cookies, updated)
-				} else {
-					_, err = store.CommitCookieRotation(meta.ID, cookies, updated)
-				}
-				if err != nil && !errors.Is(err, accounts.ErrCookiesChanged) && !errors.Is(err, accounts.ErrAccountNotFound) {
-					logging.Warning("accounts", "failed to save cookie rotation for %s: %v", meta.ID, err)
-				}
-			}
 		}
 	}
 }

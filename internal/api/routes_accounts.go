@@ -57,6 +57,52 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			accountView
 			ActiveRevision string `json:"active_revision"`
 		}{accountResponse(active, s.isAdminPasswordSession(r)), revision})
+	case path == "/keepalive":
+		if r.Method != http.MethodGet {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		if s.Keepalive == nil {
+			s.writeJSON(w, 200, accounts.KeepaliveSnapshot{
+				Errors:   []accounts.KeepaliveErrorEntry{},
+				Accounts: map[string]accounts.KeepaliveAccountState{},
+				Rows:     []accounts.KeepaliveRow{},
+				Config:   config.CookieKeepalive(),
+			})
+			return
+		}
+		s.writeJSON(w, 200, s.Keepalive.Snapshot())
+	case path == "/keepalive/run":
+		if r.Method != http.MethodPost {
+			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+			return
+		}
+		if s.Keepalive == nil {
+			s.writeJSON(w, 503, map[string]any{"detail": "Cookie 保活服务未启用"})
+			return
+		}
+		var body struct {
+			AccountID string   `json:"account_id"`
+			OnlyIDs   []string `json:"only_ids"`
+			Force     bool     `json:"force"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := decodeBody(r, &body); err != nil {
+				s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+				return
+			}
+		}
+		if id := strings.TrimSpace(body.AccountID); id != "" {
+			if !accounts.IsValidAccountID(id) {
+				s.writeJSON(w, 400, map[string]any{"detail": "invalid account_id"})
+				return
+			}
+			res := s.Keepalive.RefreshAccount(r.Context(), id, "manual", true)
+			s.writeJSON(w, 200, res)
+			return
+		}
+		res := s.Keepalive.RefreshAll(r.Context(), "manual", body.OnlyIDs, body.Force)
+		s.writeJSON(w, 200, res)
 	case path == "/groups/list":
 		if r.Method != http.MethodGet {
 			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
@@ -822,6 +868,26 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request, rest 
 		}
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))
 	case action == "rotate-cookies" && r.Method == http.MethodPost:
+		if s.Keepalive != nil {
+			res := s.Keepalive.RefreshAccount(r.Context(), id, "manual", true)
+			status := "ok"
+			if !res.OK {
+				status = res.Error
+				if status == "" {
+					status = res.Note
+				}
+			}
+			s.writeJSON(w, 200, map[string]any{
+				"ok":         res.OK,
+				"account_id": id,
+				"status":     status,
+				"updated":    res.Updated,
+				"changed":    res.Changed,
+				"note":       res.Note,
+				"error":      res.Error,
+			})
+			return
+		}
 		cookies, err := s.Store.LoadCookies(id)
 		if err != nil {
 			s.writeJSON(w, 404, map[string]any{"detail": "账号不存在"})

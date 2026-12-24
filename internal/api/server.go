@@ -52,6 +52,7 @@ type Server struct {
 	Stats             *application.Stats
 	History           *history.Store
 	Memory            *requestmemory.Budget
+	Keepalive         *accounts.KeepaliveManager
 	StaticDir         string
 	OnKeepaliveChange func(url string, interval int, allowPrivate bool)
 

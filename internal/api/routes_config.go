@@ -46,6 +46,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		s.handleThinkingLevels(w, r)
 	case path == "/config/keepalive":
 		s.handleKeepalive(w, r)
+	case path == "/config/cookie-keepalive":
+		s.handleCookieKeepalive(w, r)
 	case path == "/config/signer-health" && r.Method == http.MethodGet:
 		s.writeJSON(w, 200, waa.Default.StateSummary())
 	default:
@@ -1068,6 +1070,87 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, payload)
 }
 
+func cookieKeepaliveEnvOverrides() map[string]string {
+	overrides := map[string]string{}
+	for field, name := range map[string]string{
+		"enabled":             "AISTUDIO_COOKIE_KEEPALIVE_ENABLED",
+		"interval_minutes":    "AISTUDIO_COOKIE_KEEPALIVE_INTERVAL_MINUTES",
+		"allow_direct_rotate": "AISTUDIO_COOKIE_KEEPALIVE_ALLOW_DIRECT_ROTATE",
+	} {
+		if strings.TrimSpace(os.Getenv(name)) != "" {
+			overrides[field] = name
+		}
+	}
+	return overrides
+}
+
+func (s *Server) handleCookieKeepalive(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		var payload map[string]any
+		s.withLiveConfig(func() {
+			snap := config.Read()
+			cfg := snap.CookieKeepalive()
+			payload = s.protectRevision(r, map[string]any{
+				"enabled":             cfg.Enabled,
+				"interval_minutes":    cfg.IntervalMinutes,
+				"allow_direct_rotate": cfg.AllowDirectRotate,
+				"yaml_revision":       snap.Revision,
+				"env_overrides":       cookieKeepaliveEnvOverrides(),
+			}, "yaml_revision")
+		})
+		s.writeJSON(w, 200, payload)
+		return
+	}
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
+		return
+	}
+	var body struct {
+		Enabled           *bool   `json:"enabled"`
+		IntervalMinutes   *int    `json:"interval_minutes"`
+		AllowDirectRotate *bool   `json:"allow_direct_rotate"`
+		BaseRevision      *string `json:"base_revision"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	if body.IntervalMinutes != nil && (*body.IntervalMinutes < 1 || *body.IntervalMinutes > 1440) {
+		s.writeJSON(w, 400, map[string]any{"detail": "续期间隔必须在 1–1440 分钟之间"})
+		return
+	}
+	var (
+		cfg config.CookieKeepaliveSettings
+		rev string
+		err error
+	)
+	s.withLiveConfig(func() {
+		cfg, rev, err = config.UpdateCookieKeepalive(body.Enabled, body.IntervalMinutes, body.AllowDirectRotate, body.BaseRevision)
+	})
+	if errors.Is(err, config.ErrConfigConflict) {
+		s.writeJSON(w, 409, map[string]any{"detail": "Cookie 保活配置已变化，未写入；请先刷新最新配置"})
+		return
+	}
+	if errors.Is(err, config.ErrNetworkEditUnsupported) {
+		s.writeJSON(w, 409, map[string]any{"detail": logging.RedactText(err.Error())})
+		return
+	}
+	if err != nil {
+		s.writeJSON(w, 500, map[string]any{"detail": logging.RedactText(err.Error())})
+		return
+	}
+	if s.Keepalive != nil {
+		s.Keepalive.NotifyConfigChanged()
+	}
+	s.writeJSON(w, 200, s.protectRevision(r, map[string]any{
+		"ok":                  true,
+		"enabled":             cfg.Enabled,
+		"interval_minutes":    cfg.IntervalMinutes,
+		"allow_direct_rotate": cfg.AllowDirectRotate,
+		"yaml_revision":       rev,
+		"env_overrides":       cookieKeepaliveEnvOverrides(),
+	}, "yaml_revision"))
+}
+
 func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api-keys")
 	path = strings.TrimPrefix(path, "/")
@@ -1080,6 +1163,9 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			entry := map[string]any{
 				"id": hashKey(item.Key), "name": item.Name,
 				"created_at": item.CreatedAt, "source": "config", "masked": !isAdmin,
+			}
+			if item.CreatedByIP != "" {
+				entry["created_by_ip"] = item.CreatedByIP
 			}
 			if isAdmin {
 				entry["key"] = item.Key
@@ -1118,6 +1204,7 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			name = "API Key"
 		}
 		created := time.Now().UTC().Format("2006-01-02 15:04:05")
+		createdByIP := clientIP(r)
 		err := config.Update(func(doc map[string]any) error {
 			raw, _ := doc["api_keys"].([]any)
 			for _, item := range raw {
@@ -1126,7 +1213,11 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 					return errDuplicateKey
 				}
 			}
-			raw = append(raw, map[string]any{"name": name, "key": key, "created_at": created})
+			entry := map[string]any{"name": name, "key": key, "created_at": created}
+			if createdByIP != "" {
+				entry["created_by_ip"] = createdByIP
+			}
+			raw = append(raw, entry)
 			doc["api_keys"] = raw
 			return nil
 		})
@@ -1138,10 +1229,14 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败"})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{
+		resp := map[string]any{
 			"id": hashKey(key), "name": name, "key": key,
 			"created_at": created, "source": "config", "masked": false,
-		})
+		}
+		if createdByIP != "" {
+			resp["created_by_ip"] = createdByIP
+		}
+		s.writeJSON(w, 200, resp)
 	case path != "" && r.Method == http.MethodDelete:
 		selector := path
 		err := config.Update(func(doc map[string]any) error {
@@ -1186,7 +1281,7 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 		if name == "" {
 			name = "API Key"
 		}
-		var updatedKey, updatedCreated string
+		var updatedKey, updatedCreated, updatedCreatedByIP string
 		err := config.Update(func(doc map[string]any) error {
 			raw, _ := doc["api_keys"].([]any)
 			found := false
@@ -1197,11 +1292,22 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 				}
 				updatedKey = entry.Key
 				updatedCreated = entry.CreatedAt
+				updatedCreatedByIP = entry.CreatedByIP
 				found = true
 				if x, ok := item.(map[string]any); ok {
 					x["name"] = name
+					if entry.CreatedByIP != "" {
+						x["created_by_ip"] = entry.CreatedByIP
+					}
 				} else {
-					raw[i] = map[string]any{"name": name, "key": entry.Key}
+					next := map[string]any{"name": name, "key": entry.Key}
+					if entry.CreatedAt != "" {
+						next["created_at"] = entry.CreatedAt
+					}
+					if entry.CreatedByIP != "" {
+						next["created_by_ip"] = entry.CreatedByIP
+					}
+					raw[i] = next
 				}
 			}
 			if !found {
@@ -1223,10 +1329,14 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 		if isAdmin {
 			displayKey = updatedKey
 		}
-		s.writeJSON(w, 200, map[string]any{
+		resp := map[string]any{
 			"id": hashKey(updatedKey), "name": name, "key": displayKey,
 			"created_at": updatedCreated, "source": "config", "masked": !isAdmin,
-		})
+		}
+		if updatedCreatedByIP != "" {
+			resp["created_by_ip"] = updatedCreatedByIP
+		}
+		s.writeJSON(w, 200, resp)
 	default:
 		s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
 	}

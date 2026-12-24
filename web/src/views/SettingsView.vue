@@ -16,6 +16,7 @@ import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
 import LogConfigCard from '@/components/settings/LogConfigCard.vue'
 import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
 import KeepaliveCard from '@/components/settings/KeepaliveCard.vue'
+import CookieKeepaliveCard from '@/components/settings/CookieKeepaliveCard.vue'
 import OnlineUpdate from '@/components/settings/OnlineUpdate.vue'
 import ReconnectCard from '@/components/settings/ReconnectCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
@@ -289,6 +290,10 @@ watch([
             </template>
 
             <template v-else-if="tab.key === 'transport'">
+              <CookieKeepaliveCard
+                :visible="activeTab === 'transport'"
+                @saved="reconcile"
+              />
               <KeepaliveCard
                 :visible="activeTab === 'transport'"
                 :yaml-revision="config?.yaml_revision"

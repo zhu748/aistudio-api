@@ -40,6 +40,8 @@ export interface ApiKeyItem {
   name: string
   key: string
   created_at?: string | null
+  /** 创建该密钥时的客户端来源 IP（仅面板创建时记录）。 */
+  created_by_ip?: string | null
   /** config = 面板创建（可改可删）；env = 环境变量注入（只读）。 */
   source?: 'config' | 'env'
   /** true 表示 key 字段是脱敏串（未配置管理密码的回退会话）。 */

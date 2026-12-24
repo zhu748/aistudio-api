@@ -18,6 +18,7 @@ import (
 	"aistudioapi/internal/requestctx"
 	"aistudioapi/internal/rotator"
 	"aistudioapi/internal/signatures"
+	"aistudioapi/internal/transport"
 	"aistudioapi/internal/waa"
 	"aistudioapi/internal/wire"
 )
@@ -363,6 +364,10 @@ func (s *Service) TrySwitchAccount(model, failedID string, requiredTiers []strin
 }
 
 func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool) string {
+	return s.trySwitchAccountExcludedLocked(model, failedID, requiredTiers, sessionExpired, verification, nil)
+}
+
+func (s *Service) trySwitchAccountExcludedLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool, extraExcluded map[string]bool) string {
 	if s.Rotator == nil {
 		return ""
 	}
@@ -388,6 +393,11 @@ func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers [
 		s.Rotator.RecordSessionExpired(failedID, true)
 	}
 	excluded := map[string]bool{failedID: true}
+	for id, skip := range extraExcluded {
+		if skip {
+			excluded[id] = true
+		}
+	}
 	for {
 		next := s.Rotator.NextAvailable(model, s.Store.ActiveID(), requiredTiers, excluded)
 		if next == nil {
@@ -401,11 +411,22 @@ func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers [
 }
 
 func (s *Service) switchForRetry(next *retryAccount, model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
+	return s.switchForRetryExcluding(next, model, failedID, requiredTiers, sessionExpired, verification, nil)
+}
+
+func (s *Service) switchForRetryExcluding(next *retryAccount, model, failedID string, requiredTiers []string, sessionExpired, verification bool, extraExcluded map[string]bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id := s.trySwitchAccountLocked(model, failedID, requiredTiers, sessionExpired, verification)
+	id := s.trySwitchAccountExcludedLocked(model, failedID, requiredTiers, sessionExpired, verification, extraExcluded)
 	*next = retryAccount{id: id}
 	return id != ""
+}
+
+func (s *Service) commitRotatedCookies(accountID string, before, updated map[string]string) ([]string, error) {
+	if s.Client != nil && s.Client.Session != nil {
+		return s.Client.Session.CommitCookieRotation(s.Store, accountID, before, updated)
+	}
+	return s.Store.CommitCookieRotation(accountID, before, updated)
 }
 
 func (s *Service) rotateAccountCookies(ctx context.Context, accountID string) {
@@ -424,23 +445,41 @@ func (s *Service) rotateAccountCookies(ctx context.Context, accountID string) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	updated, err := accounts.RotateCookies(rctx, cookies, proxy)
-	if err != nil {
-		return
-	}
-	if s.Client != nil && s.Client.Session != nil {
-		session := s.Client.Session
-		var changed []string
-		changed, err = session.CommitCookieRotation(s.Store, accountID, cookies, updated)
-		if err == nil && len(changed) == 0 && s.Store.ActiveID() == accountID {
-			// The auth retry still needs a fresh proof when cookies did not change.
-			session.InvalidateProofCache()
+	runWarmup := false
+	if config.CookieKeepalive().AllowDirectRotate {
+		updated, rerr := accounts.RotateCookies(rctx, cookies, proxy)
+		switch {
+		case errors.Is(rerr, accounts.ErrMissingRotationSeed):
+			runWarmup = true
+		case rerr != nil:
+			return
+		default:
+			changed, cerr := s.commitRotatedCookies(accountID, cookies, updated)
+			if cerr == nil && len(changed) == 0 && s.Client != nil && s.Client.Session != nil && s.Store.ActiveID() == accountID {
+				// The auth retry still needs a fresh proof when cookies did not change.
+				s.Client.Session.InvalidateProofCache()
+			}
+			if cerr != nil && !errors.Is(cerr, accounts.ErrCookiesChanged) && !errors.Is(cerr, accounts.ErrAccountNotFound) {
+				logging.Warning("accounts", "failed to save cookie rotation for %s: %v", accountID, cerr)
+			}
+			return
 		}
 	} else {
-		_, err = s.Store.CommitCookieRotation(accountID, cookies, updated)
+		runWarmup = true
 	}
-	if err != nil && !errors.Is(err, accounts.ErrCookiesChanged) && !errors.Is(err, accounts.ErrAccountNotFound) {
-		logging.Warning("accounts", "failed to save cookie rotation for %s: %v", accountID, err)
+	if !runWarmup {
+		return
+	}
+	warm, werr := accounts.WarmupSession(rctx, cookies, proxy)
+	if werr != nil || len(warm.Updated) == 0 {
+		return
+	}
+	changed, cerr := s.commitRotatedCookies(accountID, cookies, warm.Updated)
+	if cerr == nil && len(changed) == 0 && s.Client != nil && s.Client.Session != nil && s.Store.ActiveID() == accountID {
+		s.Client.Session.InvalidateProofCache()
+	}
+	if cerr != nil && !errors.Is(cerr, accounts.ErrCookiesChanged) && !errors.Is(cerr, accounts.ErrAccountNotFound) {
+		logging.Warning("accounts", "failed to save warmup cookies for %s: %v", accountID, cerr)
 	}
 }
 
@@ -478,7 +517,10 @@ func (s *Service) recordTerminalError(servingID, model string, err error) {
 	if e.Kind == domain.KindUsageLimit {
 		return
 	}
-	if e.Kind == domain.KindVerificationRequired || (e.Kind == domain.KindAuth && domain.IsPermanentForbiddenMessage(e.Message)) {
+	if e.Kind == domain.KindVerificationRequired ||
+		e.Kind == domain.KindRegionRestricted ||
+		e.Kind == domain.KindAccountRestricted ||
+		(e.Kind == domain.KindAuth && domain.IsPermanentForbiddenMessage(e.Message)) {
 		if s.Stats != nil {
 			s.Stats.Record(model, "error", nil, "")
 		}
@@ -764,13 +806,25 @@ func appendDiagnostic(resp map[string]any, text string) map[string]any {
 }
 
 type generationRetries struct {
-	maxAttempts   int
-	transient     int
-	auth403       int
-	account       retryAccount
-	prepared      *gateway.Prepared
-	lastPrepared  *gateway.Prepared
-	auth401Probed map[string]bool
+	maxAttempts      int
+	transient        int
+	auth403          int
+	account          retryAccount
+	prepared         *gateway.Prepared
+	lastPrepared     *gateway.Prepared
+	auth401Probed    map[string]bool
+	excludedAccounts map[string]bool
+}
+
+func (r *generationRetries) excludeAccount(id string) map[string]bool {
+	if id == "" {
+		return r.excludedAccounts
+	}
+	if r.excludedAccounts == nil {
+		r.excludedAccounts = map[string]bool{}
+	}
+	r.excludedAccounts[id] = true
+	return r.excludedAccounts
 }
 
 func (r *generationRetries) takeAccount() retryAccount {
@@ -799,26 +853,59 @@ func (s *Service) tryRecoverExpiredSession(ctx context.Context, accountID string
 	if err != nil || len(before) == 0 {
 		return false
 	}
-	beforeTS := before["__Secure-1PSIDTS"]
 	proxy := ""
 	if meta.ProxyURL != nil && strings.TrimSpace(*meta.ProxyURL) != "" {
 		proxy = strings.TrimSpace(*meta.ProxyURL)
 	} else if s.Client != nil && s.Client.Session != nil {
 		proxy = s.Client.Session.GlobalProxy()
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	alive, err := accounts.ProbeSession(probeCtx, before, proxy)
-	if err != nil || !alive {
+	warm, err := accounts.WarmupSession(probeCtx, before, proxy)
+	if err != nil || !warm.Alive {
 		return false
 	}
-	s.rotateAccountCookies(ctx, accountID)
-	_, after, err := s.Store.LoadCredentials(accountID)
-	if err != nil {
-		return false
+	current := before
+	anyChanged := false
+	if len(warm.Updated) > 0 {
+		changed, cerr := s.commitRotatedCookies(accountID, current, warm.Updated)
+		if errors.Is(cerr, accounts.ErrCookiesChanged) {
+			return false
+		}
+		if cerr == nil && len(changed) > 0 {
+			anyChanged = true
+			if reloaded, lerr := s.Store.LoadCookies(accountID); lerr == nil && len(reloaded) > 0 {
+				current = reloaded
+			}
+		}
 	}
-	afterTS := after["__Secure-1PSIDTS"]
-	if afterTS != "" && afterTS != beforeTS {
+	if config.CookieKeepalive().AllowDirectRotate {
+		rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
+		updated, rerr := accounts.RotateCookies(rctx, current, proxy)
+		rcancel()
+		if rerr == nil {
+			changed, cerr := s.commitRotatedCookies(accountID, current, updated)
+			if cerr == nil && len(changed) > 0 {
+				anyChanged = true
+			} else if cerr == nil && s.Client != nil && s.Client.Session != nil && s.Store.ActiveID() == accountID {
+				s.Client.Session.InvalidateProofCache()
+			}
+		}
+	}
+	if !anyChanged {
+		if _, after, lerr := s.Store.LoadCredentials(accountID); lerr == nil {
+			for _, name := range transport.RotatingSessionCookieNames {
+				if after[name] != "" && after[name] != before[name] {
+					anyChanged = true
+					break
+				}
+			}
+		}
+	}
+	if anyChanged {
+		if s.Rotator != nil {
+			s.Rotator.ClearSessionExpired(accountID)
+		}
 		logging.Info("accounts", "账号 %s 触发 401 后完成 Cookie 轮换，原地重试", accountID)
 		return true
 	}
@@ -846,7 +933,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 				return true, nil
 			}
 		}
-		if !yielded && s.switchForRetry(&retries.account, model, servingID, required, true, false) {
+		if !yielded && s.switchForRetryExcluding(&retries.account, model, servingID, required, true, false, retries.excludeAccount(servingID)) {
 			return true, nil
 		}
 		if yielded && s.Rotator != nil && servingID != "" {
@@ -854,7 +941,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 		}
 		return false, e
 	case e.Kind == domain.KindVerificationRequired:
-		if !yielded && s.switchForRetry(&retries.account, model, servingID, required, false, true) {
+		if !yielded && s.switchForRetryExcluding(&retries.account, model, servingID, required, false, true, retries.excludeAccount(servingID)) {
 			return true, nil
 		}
 		if yielded && servingID != "" {
@@ -869,6 +956,20 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			}
 		}
 		return false, e
+	case e.Kind == domain.KindRegionRestricted:
+		logging.Warning("accounts", "账号 %s 触发地区限制（请检查代理出口节点）: %s", servingID, e.Message)
+		if !yielded && s.switchForRetryExcluding(&retries.account, model, servingID, required, false, false, retries.excludeAccount(servingID)) {
+			return true, nil
+		}
+		return false, e
+	case e.Kind == domain.KindAccountRestricted:
+		if s.Rotator != nil && servingID != "" {
+			s.Rotator.RecordAuthError(servingID, model)
+		}
+		if !yielded && s.switchForRetryExcluding(&retries.account, model, servingID, required, false, false, retries.excludeAccount(servingID)) {
+			return true, nil
+		}
+		return false, e
 	case e.Kind == domain.KindAuth:
 		if yielded {
 			waa.Default.RecordProofAccepted(servingID)
@@ -878,7 +979,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			if s.Rotator != nil && servingID != "" {
 				s.Rotator.RecordAuthError(servingID, model)
 			}
-			if s.switchForRetry(&retries.account, model, servingID, required, false, false) {
+			if s.switchForRetryExcluding(&retries.account, model, servingID, required, false, false, retries.excludeAccount(servingID)) {
 				return true, nil
 			}
 			return false, e
@@ -914,7 +1015,7 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 		}
 	case e.Kind == domain.KindUsageLimit:
 		if s.Rotator != nil && servingID != "" {
-			s.Rotator.RecordRateLimited(servingID, model)
+			s.Rotator.RecordRateLimitedWithInfo(servingID, model, e.QuotaInfo)
 			s.Rotator.RecordRateLimitedRequest(servingID, model)
 		}
 		if s.Stats != nil {
@@ -924,11 +1025,16 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			return true, nil
 		}
 		return false, e
+	case !yielded && domain.IsQuotaCounting503(e):
+		return false, e
 	case !yielded && e.Kind == domain.KindRequest && e.Status == 204:
 		return retries.retryTransient(ctx, e, servingID, 1, false)
 	case !yielded && domain.IsTransientRPCError(e):
 		return retries.retryTransient(ctx, e, servingID, 2, false)
 	case !yielded && domain.IsRetryableUpstreamError(e):
+		if s.Rotator != nil && servingID != "" {
+			s.Rotator.RecordNetworkFault(servingID, model)
+		}
 		return retries.retryTransient(ctx, e, servingID, 2, true)
 	}
 	return false, e
@@ -988,6 +1094,20 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 				continue
 			}
 			return nil, e
+		case e.Kind == domain.KindRegionRestricted:
+			logging.Warning("accounts", "CountTokens 账号 %s 触发地区限制（请检查代理出口节点）: %s", servingID, e.Message)
+			if s.switchForRetry(&next, model, servingID, required, false, false) {
+				continue
+			}
+			return nil, e
+		case e.Kind == domain.KindAccountRestricted:
+			if s.Rotator != nil && servingID != "" {
+				s.Rotator.RecordAuthError(servingID, model)
+			}
+			if s.switchForRetry(&next, model, servingID, required, false, false) {
+				continue
+			}
+			return nil, e
 		case e.Kind == domain.KindSessionExpired:
 			if s.switchForRetry(&next, model, servingID, required, true, false) {
 				continue
@@ -1000,7 +1120,7 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 			return nil, e
 		case e.Kind == domain.KindUsageLimit:
 			if s.Rotator != nil && servingID != "" {
-				s.Rotator.RecordRateLimited(servingID, model)
+				s.Rotator.RecordRateLimitedWithInfo(servingID, model, e.QuotaInfo)
 			}
 			// A count rate limit belongs to this request. Return it without
 			// selecting another account or exposing the upstream response body.

@@ -77,6 +77,7 @@ function validKeyRow(item: ApiKeyItem) {
   return typeof item?.key === 'string' && item.key.trim() !== '' && typeof item.name === 'string' &&
     (item.id === undefined || typeof item.id === 'string') &&
     (item.created_at == null || typeof item.created_at === 'string') &&
+    (item.created_by_ip == null || typeof item.created_by_ip === 'string') &&
     (item.source === undefined || item.source === 'config' || item.source === 'env') &&
     (item.masked === undefined || typeof item.masked === 'boolean')
 }
@@ -392,7 +393,14 @@ async function handleDeleteKey(item: ApiKeyItem) {
 
             <!-- Created At -->
             <td class="py-3 px-4 text-slate-400 font-mono tabular-nums">
-              {{ item.created_at || '配置文件载入' }}
+              <div>{{ item.created_at || '配置文件载入' }}</div>
+              <div
+                v-if="item.created_by_ip"
+                class="text-[10px] text-slate-400/80"
+                :title="`创建来源 IP：${item.created_by_ip}`"
+              >
+                IP: {{ item.created_by_ip }}
+              </div>
             </td>
 
             <!-- Actions -->

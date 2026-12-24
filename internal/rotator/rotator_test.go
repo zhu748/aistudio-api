@@ -128,7 +128,10 @@ func TestSuccessRespectsModelSpecificRateLimitTimes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := New(nil, "", false)
 		account := accounts.Meta{ID: "fixture", Enabled: true}
-		for range 3 {
+		for i := range 3 {
+			if i > 0 {
+				time.Sleep(61 * time.Second)
+			}
 			r.RecordRateLimited(account.ID, "older")
 		}
 		started := time.Now()

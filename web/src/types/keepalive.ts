@@ -22,3 +22,61 @@ export interface UpdateKeepaliveConfigRequest {
   interval: number
   allow_private: boolean
 }
+
+export interface CookieKeepaliveConfig {
+  enabled: boolean
+  interval_minutes: number
+  allow_direct_rotate: boolean
+  yaml_revision?: string
+  env_overrides?: Record<string, string>
+}
+
+export interface CookieKeepaliveError {
+  account_id: string
+  time: string
+  error: string
+}
+
+export interface CookieKeepaliveRow {
+  id: string
+  email?: string | null
+  auth_user: string
+  enabled: boolean
+  needs_verification: boolean
+  rotated_at?: number | null
+  age_minutes?: number | null
+  ok: boolean
+  skipped?: boolean
+  changed: boolean
+  status?: number
+  error?: string
+  note?: string
+  checked_at_text?: string
+  last_ok_text?: string
+  error_at_text?: string
+}
+
+export interface CookieKeepaliveSnapshot {
+  running: boolean
+  last_run?: number | null
+  last_run_text?: string
+  last_duration_ms?: number | null
+  ok: number
+  skipped: number
+  failed: number
+  changed: number
+  errors: CookieKeepaliveError[]
+  rows: CookieKeepaliveRow[]
+  config: CookieKeepaliveConfig
+}
+
+export interface CookieKeepaliveBatchResult {
+  ok: boolean
+  ok_count: number
+  skipped_count: number
+  failed_count: number
+  changed_count: number
+  summary?: string
+  error?: string
+}
+

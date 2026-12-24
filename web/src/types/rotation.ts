@@ -12,6 +12,8 @@ export interface ModelDailyDetail extends RotationOutcomeCounts {
   shared_cooldown_from?: string
   drip_mode: boolean
   is_available: boolean
+  limit_badge?: string
+  last_limit_reason?: string
 }
 
 export interface AccountRotationStats extends RotationOutcomeCounts {
@@ -30,6 +32,8 @@ export interface AccountRotationStats extends RotationOutcomeCounts {
   last_rate_limited?: string | null
   is_available?: boolean
   session_expired?: boolean
+  session_expired_until?: number
+  network_avoid_until?: number
   auth_errors?: number
   cooldown_remaining?: number
   // 整表替换，账号行只跟踪到字段级；不要在表内写入。

@@ -700,9 +700,10 @@ func writeYAMLLocked(path string, raw []byte) error {
 
 // APIKeyItem is a configured key entry.
 type APIKeyItem struct {
-	Key       string `json:"key"`
-	Name      string `json:"name"`
-	CreatedAt string `json:"created_at"`
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	CreatedAt   string `json:"created_at"`
+	CreatedByIP string `json:"created_by_ip,omitempty"`
 }
 
 func stringField(m map[string]any, key string) string {
@@ -743,6 +744,7 @@ func ParseAPIKeyItem(raw any) (APIKeyItem, bool) {
 			item.Name = name
 		}
 		item.CreatedAt = stringField(v, "created_at")
+		item.CreatedByIP = stringField(v, "created_by_ip")
 	}
 	return item, item.Key != ""
 }
@@ -759,6 +761,65 @@ func AllAPIKeys(s *Settings) map[string]struct{} {
 		}
 	}
 	return out
+}
+
+// CookieKeepaliveSettings controls automatic Google session cookie renewal.
+type CookieKeepaliveSettings struct {
+	Enabled           bool `json:"enabled"`
+	IntervalMinutes   int  `json:"interval_minutes"`
+	AllowDirectRotate bool `json:"allow_direct_rotate"`
+}
+
+// CookieKeepalive returns the effective cookie_keepalive configuration.
+func CookieKeepalive() CookieKeepaliveSettings {
+	return Read().CookieKeepalive()
+}
+
+// CookieKeepalive resolves cookie_keepalive settings from YAML and env overrides.
+func (s Snapshot) CookieKeepalive() CookieKeepaliveSettings {
+	def := CookieKeepaliveSettings{
+		Enabled:           true,
+		IntervalMinutes:   15,
+		AllowDirectRotate: true,
+	}
+	if m, ok := s.Document["cookie_keepalive"].(map[string]any); ok {
+		if v, ok := m["enabled"].(bool); ok {
+			def.Enabled = v
+		}
+		if n, ok := asIntOK(m["interval_minutes"]); ok {
+			def.IntervalMinutes = n
+		}
+		if v, ok := m["allow_direct_rotate"].(bool); ok {
+			def.AllowDirectRotate = v
+		}
+	}
+	def.Enabled = envBool(def.Enabled, "AISTUDIO_COOKIE_KEEPALIVE_ENABLED")
+	def.IntervalMinutes = clampInt(envInt(def.IntervalMinutes, "AISTUDIO_COOKIE_KEEPALIVE_INTERVAL_MINUTES"), 1, 1440)
+	def.AllowDirectRotate = envBool(def.AllowDirectRotate, "AISTUDIO_COOKIE_KEEPALIVE_ALLOW_DIRECT_ROTATE")
+	return def
+}
+
+// UpdateCookieKeepalive atomically updates the cookie_keepalive section while
+// preserving comments and unrelated YAML content.
+func UpdateCookieKeepalive(enabled *bool, intervalMinutes *int, allowDirectRotate *bool, baseRevision *string) (CookieKeepaliveSettings, string, error) {
+	if intervalMinutes != nil && (*intervalMinutes < 1 || *intervalMinutes > 1440) {
+		return CookieKeepaliveSettings{}, "", fmt.Errorf("续期间隔必须在 1–1440 分钟之间")
+	}
+	updates := map[string]any{}
+	if enabled != nil {
+		updates["enabled"] = *enabled
+	}
+	if intervalMinutes != nil {
+		updates["interval_minutes"] = *intervalMinutes
+	}
+	if allowDirectRotate != nil {
+		updates["allow_direct_rotate"] = *allowDirectRotate
+	}
+	saved, err := editSection("cookie_keepalive", baseRevision, updates, nil)
+	if err != nil {
+		return CookieKeepaliveSettings{}, "", err
+	}
+	return saved.CookieKeepalive(), saved.Revision, nil
 }
 
 // LoggingSettings reports the effective values and the debug override that produced them.

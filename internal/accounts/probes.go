@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,6 +200,77 @@ func ProbeAccountTier(ctx context.Context, cookies map[string]string, authUser, 
 	return "Free", nil
 }
 
+// ErrMissingRotationSeed reports that cookies lack any short-lived seed accepted by RotateCookies.
+var ErrMissingRotationSeed = errors.New("missing cookie rotation seed")
+
+// RotateCookiesURL and WarmupSessionURL are overridable in tests.
+var (
+	RotateCookiesURL = "https://accounts.google.com/RotateCookies"
+	WarmupSessionURL = "https://aistudio.google.com/"
+)
+
+// WarmupResult holds the HTTP outcome and any whitelisted rolling Set-Cookie
+// updates returned while visiting AI Studio.
+type WarmupResult struct {
+	Status  int
+	Alive   bool
+	Updated map[string]string
+}
+
+func hasRotationSeed(cookies map[string]string) bool {
+	for _, k := range []string{"LSID", "__Host-1PLSID", "__Host-3PLSID", "__Secure-1PSIDTS", "__Secure-3PSIDTS"} {
+		if strings.TrimSpace(cookies[k]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// WarmupSession visits AI Studio without following redirects to capture any
+// rolling Set-Cookie updates and verify whether the session is still signed in.
+func WarmupSession(ctx context.Context, cookies map[string]string, proxy string) (WarmupResult, error) {
+	if len(cookies) == 0 {
+		return WarmupResult{Alive: false}, nil
+	}
+	cookieHdr := transport.CookieHeader(transport.FilterMinimalCookies(cookies, false))
+	if cookieHdr == "" {
+		cookieHdr = cookieHeaderFromMap(cookies)
+	}
+	if cookieHdr == "" {
+		return WarmupResult{Alive: false}, nil
+	}
+	client, cleanup, err := probeClient(proxy, 15*time.Second, false)
+	if err != nil {
+		return WarmupResult{Alive: true}, err
+	}
+	defer cleanup()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, WarmupSessionURL, nil)
+	if err != nil {
+		return WarmupResult{Alive: true}, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Cookie", cookieHdr)
+	resp, err := client.Do(req)
+	if err != nil {
+		return WarmupResult{Alive: true}, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	alive := true
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.ToLower(resp.Header.Get("Location"))
+		if strings.Contains(loc, "/welcome") || strings.Contains(loc, "servicelogin") || strings.Contains(loc, "accounts.google.com") {
+			alive = false
+		}
+	}
+	updated := ExtractSetCookies(resp.Header)
+	if updated == nil {
+		updated = map[string]string{}
+	}
+	return WarmupResult{Status: resp.StatusCode, Alive: alive, Updated: updated}, nil
+}
+
 // ProbeSession checks whether the session is still signed in.
 func ProbeSession(ctx context.Context, cookies map[string]string, proxy string) (bool, error) {
 	client, cleanup, err := probeClient(proxy, 10*time.Second, false)
@@ -206,13 +278,17 @@ func ProbeSession(ctx context.Context, cookies map[string]string, proxy string) 
 		return false, err
 	}
 	defer cleanup()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://aistudio.google.com/", nil)
+	cookieHdr := transport.CookieHeader(transport.FilterMinimalCookies(cookies, false))
+	if cookieHdr == "" {
+		cookieHdr = cookieHeaderFromMap(cookies)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, WarmupSessionURL, nil)
 	if err != nil {
 		return false, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Cookie", cookieHeaderFromMap(cookies))
+	req.Header.Set("Cookie", cookieHdr)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, err
@@ -221,7 +297,7 @@ func ProbeSession(ctx context.Context, cookies map[string]string, proxy string) 
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		loc := strings.ToLower(resp.Header.Get("Location"))
-		if strings.Contains(loc, "welcome") || strings.Contains(loc, "servicelogin") || strings.Contains(loc, "accounts.google.com") {
+		if strings.Contains(loc, "/welcome") || strings.Contains(loc, "servicelogin") || strings.Contains(loc, "accounts.google.com") {
 			return false, nil
 		}
 		return true, nil
@@ -234,21 +310,31 @@ func ProbeSession(ctx context.Context, cookies map[string]string, proxy string) 
 
 // RotateCookies asks Google to rotate rolling session cookies.
 func RotateCookies(ctx context.Context, cookies map[string]string, proxy string) (map[string]string, error) {
+	if !hasRotationSeed(cookies) {
+		return nil, ErrMissingRotationSeed
+	}
+	cookieHdr := transport.CookieHeader(transport.FilterMinimalCookies(cookies, true))
+	if cookieHdr == "" {
+		cookieHdr = cookieHeaderFromMap(cookies)
+	}
+	if cookieHdr == "" {
+		return nil, ErrMissingRotationSeed
+	}
 	client, cleanup, err := probeClient(proxy, 15*time.Second, false)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 	body := `[null,"-1234567890",0]`
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://accounts.google.com/RotateCookies", strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, RotateCookiesURL, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json+protobuf")
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://accounts.google.com")
 	req.Header.Set("Referer", "https://accounts.google.com/RotateCookiesPage")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
-	req.Header.Set("Cookie", cookieHeaderFromMap(cookies))
+	req.Header.Set("Cookie", cookieHdr)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

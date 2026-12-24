@@ -14,43 +14,56 @@ import (
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/domain"
 	"aistudioapi/internal/logging"
 )
 
 // ModelDailyStats holds per-model per-day statistics.
 type ModelDailyStats struct {
-	Requests         int     `json:"requests"`
-	Success          int     `json:"success"`
-	RateLimited      int     `json:"rate_limited"`
-	RateLimitedTotal int     `json:"rate_limited_total"`
-	Errors           int     `json:"errors"`
-	PromptTokens     int     `json:"prompt_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
-	ReasoningTokens  int     `json:"reasoning_tokens"`
-	CachedTokens     int     `json:"cached_tokens"`
-	TotalTokens      int     `json:"total_tokens"`
-	LastUsed         *string `json:"last_used"`
-	CooldownUntil    float64 `json:"cooldown_until"`
-	DripMode         bool    `json:"drip_mode"`
+	Requests            int      `json:"requests"`
+	Success             int      `json:"success"`
+	RateLimited         int      `json:"rate_limited"`
+	RateLimitedTotal    int      `json:"rate_limited_total"`
+	Errors              int      `json:"errors"`
+	PromptTokens        int      `json:"prompt_tokens"`
+	CompletionTokens    int      `json:"completion_tokens"`
+	ReasoningTokens     int      `json:"reasoning_tokens"`
+	CachedTokens        int      `json:"cached_tokens"`
+	TotalTokens         int      `json:"total_tokens"`
+	LastUsed            *string  `json:"last_used"`
+	CooldownUntil       float64  `json:"cooldown_until"`
+	DripMode            bool     `json:"drip_mode"`
+	LastLimitMetric     string   `json:"last_limit_metric,omitempty"`
+	LastLimitValue      *int     `json:"last_limit_value,omitempty"`
+	LastLimitUnit       string   `json:"last_limit_unit,omitempty"`
+	LastLimitDimension  string   `json:"last_limit_dimension,omitempty"`
+	LastLimitReason     string   `json:"last_limit_reason,omitempty"`
+	LastLimitRetryAfter *float64 `json:"last_limit_retry_after,omitempty"`
+	LimitBadge          string   `json:"limit_badge,omitempty"`
 
 	lastRateLimitObserved time.Time
 }
 
 // Stats is the persisted per-account scheduling state.
 type Stats struct {
-	AccountID          string                      `json:"account_id"`
-	TotalRequests      int                         `json:"total_requests"`
-	TotalSuccess       int                         `json:"total_success"`
-	TotalRateLimited   int                         `json:"total_rate_limited"`
-	TotalErrors        int                         `json:"total_errors"`
-	AuthErrors         int                         `json:"auth_errors"`
-	LastUsed           *string                     `json:"last_used"`
-	LastRateLimited    *string                     `json:"last_rate_limited"`
-	LastAuthError      *string                     `json:"last_auth_error"`
-	SessionExpired     bool                        `json:"session_expired"`
-	LastSessionExpired *string                     `json:"last_session_expired"`
-	DailyDateLA        string                      `json:"daily_date_la"`
-	DailyModels        map[string]*ModelDailyStats `json:"daily_models"`
+	AccountID           string                      `json:"account_id"`
+	TotalRequests       int                         `json:"total_requests"`
+	TotalSuccess        int                         `json:"total_success"`
+	TotalRateLimited    int                         `json:"total_rate_limited"`
+	TotalErrors         int                         `json:"total_errors"`
+	AuthErrors          int                         `json:"auth_errors"`
+	LastUsed            *string                     `json:"last_used"`
+	LastRateLimited     *string                     `json:"last_rate_limited"`
+	LastAuthError       *string                     `json:"last_auth_error"`
+	SessionExpired      bool                        `json:"session_expired"`
+	LastSessionExpired  *string                     `json:"last_session_expired"`
+	SessionExpiredUntil float64                     `json:"session_expired_until,omitempty"`
+	SessionExpiredCount int                         `json:"session_expired_count,omitempty"`
+	NetworkFaults       int                         `json:"network_faults,omitempty"`
+	LastNetworkFault    *string                     `json:"last_network_fault,omitempty"`
+	NetworkAvoidUntil   float64                     `json:"network_avoid_until,omitempty"`
+	DailyDateLA         string                      `json:"daily_date_la"`
+	DailyModels         map[string]*ModelDailyStats `json:"daily_models"`
 
 	lastAuthErrorObserved time.Time
 }
@@ -306,6 +319,7 @@ func cloneStats(s *Stats) *Stats {
 	cp.LastRateLimited = cloneStringPtr(s.LastRateLimited)
 	cp.LastAuthError = cloneStringPtr(s.LastAuthError)
 	cp.LastSessionExpired = cloneStringPtr(s.LastSessionExpired)
+	cp.LastNetworkFault = cloneStringPtr(s.LastNetworkFault)
 	cp.DailyModels = make(map[string]*ModelDailyStats, len(s.DailyModels))
 	// The snapshot owns all daily counters for the same lifetime. Allocate
 	// them together while holding the scheduling lock.
@@ -317,6 +331,14 @@ func cloneStats(s *Stats) *Stats {
 		daily = append(daily, *dm)
 		row := &daily[len(daily)-1]
 		row.LastUsed = cloneStringPtr(dm.LastUsed)
+		if dm.LastLimitValue != nil {
+			v := *dm.LastLimitValue
+			row.LastLimitValue = &v
+		}
+		if dm.LastLimitRetryAfter != nil {
+			v := *dm.LastLimitRetryAfter
+			row.LastLimitRetryAfter = &v
+		}
 		cp.DailyModels[mk] = row
 	}
 	return &cp
@@ -409,10 +431,34 @@ func (r *Rotator) resetIfStaleDayLocked(s *Stats) {
 }
 
 func resetIfStaleDay(s *Stats, today string) {
-	if s.DailyDateLA != today {
-		s.DailyDateLA = today
-		s.DailyModels = map[string]*ModelDailyStats{}
+	if s.DailyDateLA == today {
+		return
 	}
+	now := float64(time.Now().Unix())
+	preserved := map[string]*ModelDailyStats{}
+	for k, d := range s.DailyModels {
+		if d != nil && d.LastLimitRetryAfter != nil && *d.LastLimitRetryAfter > 0 && d.CooldownUntil > now {
+			retry := *d.LastLimitRetryAfter
+			var valCopy *int
+			if d.LastLimitValue != nil {
+				v := *d.LastLimitValue
+				valCopy = &v
+			}
+			preserved[k] = &ModelDailyStats{
+				CooldownUntil:       d.CooldownUntil,
+				DripMode:            d.DripMode,
+				LastLimitMetric:     d.LastLimitMetric,
+				LastLimitValue:      valCopy,
+				LastLimitUnit:       d.LastLimitUnit,
+				LastLimitDimension:  d.LastLimitDimension,
+				LastLimitReason:     d.LastLimitReason,
+				LastLimitRetryAfter: &retry,
+				LimitBadge:          d.LimitBadge,
+			}
+		}
+	}
+	s.DailyDateLA = today
+	s.DailyModels = preserved
 }
 
 func (r *Rotator) daily(accountID, model string) *ModelDailyStats {
@@ -541,13 +587,32 @@ func quotaSiblings(fn func(string) []string, model string) []string {
 	return out
 }
 
+func (s *Stats) isSessionExpiredActive(now time.Time) bool {
+	if s == nil || !s.SessionExpired {
+		return false
+	}
+	cur := float64(now.Unix())
+	deadline := s.SessionExpiredUntil
+	if deadline <= 0 && s.LastSessionExpired != nil && *s.LastSessionExpired != "" {
+		if t, err := time.Parse("2006-01-02 15:04:05", *s.LastSessionExpired); err == nil {
+			// Legacy compatibility: treat persisted session_expired without deadline as 30m TTL.
+			deadline = float64(t.Add(30 * time.Minute).Unix())
+		}
+	}
+	if deadline > 0 && cur >= deadline {
+		return false
+	}
+	return true
+}
+
 func (r *Rotator) isAvailable(accountID, model string) bool {
 	s := r.ensure(accountID)
-	if s.SessionExpired {
+	nowTime := time.Now()
+	if s.isSessionExpiredActive(nowTime) {
 		return false
 	}
 	r.resetIfStaleDayLocked(s)
-	now := float64(time.Now().Unix())
+	now := float64(nowTime.Unix())
 	for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
 		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
 			return false
@@ -569,12 +634,12 @@ func (r *Rotator) IsAccountAvailable(accountID, model string) bool {
 	return r.isAvailable(accountID, model)
 }
 
-// IsSessionExpired reports the account-wide session state independently of cooldowns.
+// IsSessionExpired reports whether the account is currently within its session-expired isolation window.
 func (r *Rotator) IsSessionExpired(accountID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	state := r.stats[accountID]
-	return state != nil && state.SessionExpired
+	return state != nil && state.isSessionExpiredActive(time.Now())
 }
 
 // GetNextAccount selects the best account for a model.
@@ -592,6 +657,7 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 	all := r.store.List()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	nowTime := time.Now()
 	var eligible []accounts.Meta
 	for _, m := range all {
 		if excluded[m.ID] || !m.Enabled || m.VerificationRequired {
@@ -626,7 +692,7 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 		for i := range eligible {
 			m := eligible[i]
 			s := r.ensure(m.ID)
-			if s.SessionExpired {
+			if s.isSessionExpiredActive(nowTime) {
 				continue
 			}
 			if m.ID == failedID && len(eligible) > 1 {
@@ -646,7 +712,7 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 		var failedFallback *accounts.Meta
 		for i := range eligible {
 			m := eligible[i]
-			if !r.ensure(m.ID).SessionExpired {
+			if !r.ensure(m.ID).isSessionExpiredActive(nowTime) {
 				cp := m
 				if m.ID != failedID {
 					return &cp
@@ -698,10 +764,11 @@ func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
 	if !ok {
 		tierWeight = r.cfg.TierWeights["free"]
 	}
+	now := time.Now()
 	idleMinutes := 0.0
 	if s.LastUsed != nil {
 		if t, err := time.Parse("2006-01-02 15:04:05", *s.LastUsed); err == nil {
-			idleMinutes = time.Now().UTC().Sub(t).Minutes()
+			idleMinutes = now.UTC().Sub(t).Minutes()
 			if idleMinutes < 0 {
 				idleMinutes = 0
 			}
@@ -710,6 +777,9 @@ func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
 	score := exhaustion*1000 + tierWeight*150 + float64(d.Requests)*5 + float64(s.AuthErrors)*200 + float64(d.Errors)*20
 	if d.DripMode {
 		score += r.cfg.DripPenalty
+	}
+	if s.NetworkAvoidUntil > float64(now.Unix()) {
+		score += 350
 	}
 	score -= math.Min(100, idleMinutes*0.5)
 	if r.cfg.Strategy == "sticky" && m.ID == currentID && exhaustion < r.cfg.StickinessThreshold {
@@ -720,40 +790,165 @@ func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
 
 // RecordRateLimited records a 429 and applies a cooldown clamped to Pacific midnight.
 func (r *Rotator) RecordRateLimited(accountID, model string) {
+	r.RecordRateLimitedWithInfo(accountID, model, nil)
+}
+
+// RecordRateLimitedWithInfo records a 429 using structured quota details when
+// available, deduplicating concurrent 429s so cooldown escalation does not stack.
+func (r *Rotator) RecordRateLimitedWithInfo(accountID, model string, info *domain.QuotaErrorInfo) {
 	r.refreshConfig()
 	r.mu.Lock()
 	d := r.daily(accountID, model)
 	observed := time.Now()
+	nowUnix := float64(observed.Unix())
 	d.lastRateLimitObserved = observed
+	s := r.ensure(accountID)
+	nowText := observed.UTC().Format("2006-01-02 15:04:05")
+	s.LastRateLimited = &nowText
+
+	var explicitRetry *float64
+	if info != nil && info.RetryAfterSeconds != nil && *info.RetryAfterSeconds > 0 {
+		v := *info.RetryAfterSeconds
+		explicitRetry = &v
+	}
+	if info != nil {
+		if info.Metric != "" {
+			d.LastLimitMetric = info.Metric
+		}
+		if info.Limit != nil {
+			v := *info.Limit
+			d.LastLimitValue = &v
+		}
+		if info.Unit != "" {
+			d.LastLimitUnit = info.Unit
+		}
+		if info.Dimension != "" {
+			d.LastLimitDimension = info.Dimension
+		}
+		if info.Description != "" {
+			d.LastLimitReason = info.Description
+		} else if info.RawMessage != "" {
+			d.LastLimitReason = info.RawMessage
+		}
+		if explicitRetry != nil {
+			v := *explicitRetry
+			d.LastLimitRetryAfter = &v
+		}
+		d.LimitBadge = info.BadgeLabel()
+	}
+
+	// Concurrent 429 deduplication: while already cooling down, extend only if
+	// the upstream explicitly requested a longer RetryAfter (or daily reset).
+	if d.CooldownUntil > nowUnix {
+		if info != nil && info.IsDaily {
+			d.DripMode = true
+			until := nowUnix + float64(max(1, secondsUntilPacificMidnight(observed)))
+			if explicitRetry != nil && nowUnix+*explicitRetry > until {
+				until = nowUnix + *explicitRetry
+			}
+			if until > d.CooldownUntil {
+				d.CooldownUntil = until
+			}
+		} else if explicitRetry != nil {
+			until := nowUnix + math.Max(1, *explicitRetry)
+			if until > d.CooldownUntil {
+				d.CooldownUntil = until
+			}
+		}
+		r.stateGen++
+		r.mu.Unlock()
+		return
+	}
+
 	d.RateLimited++
 	d.RateLimitedTotal++
-	s := r.ensure(accountID)
 	s.TotalRateLimited++
-	now := observed.UTC().Format("2006-01-02 15:04:05")
-	s.LastRateLimited = &now
-	var duration int
-	if d.DripMode {
-		if d.RateLimited <= 4 {
-			duration = r.cfg.Cooldowns.RateLimitedDrip
-		} else {
-			duration = r.cfg.Cooldowns.RateLimitedDripExtended
+	maxCooldown := secondsUntilPacificMidnight(observed)
+
+	var effective float64
+	switch {
+	case explicitRetry != nil && (info.IsDaily || *explicitRetry > 120 || info.Unit == "day" || info.Unit == "zero"):
+		if info.IsDaily || *explicitRetry >= 300 {
+			d.DripMode = true
 		}
-	} else if d.RateLimited <= 2 {
-		duration = r.cfg.Cooldowns.RateLimitedShort
-	} else {
+		effective = math.Max(1, *explicitRetry)
+	case info != nil && info.IsDaily:
 		d.DripMode = true
-		duration = r.cfg.Cooldowns.RateLimitedDrip
-	}
-	effective := duration
-	if maxCooldown := secondsUntilPacificMidnight(observed); effective > maxCooldown {
-		effective = maxCooldown
+		effective = float64(max(1, maxCooldown))
+	case info != nil && info.Unit == "minute":
+		rawRetry := float64(r.cfg.Cooldowns.RateLimitedShort)
+		if explicitRetry != nil {
+			rawRetry = *explicitRetry + 0.5
+		}
+		effective = math.Min(math.Max(1, rawRetry), math.Min(120, float64(max(1, maxCooldown))))
+	case info != nil && info.Unit == "zero":
+		effective = math.Min(math.Max(60, float64(r.cfg.Cooldowns.RateLimitedDripExtended)), float64(max(1, maxCooldown)))
+	case info != nil && info.Unit == "unknown":
+		steps := []float64{60, 300, 900, 1800, 3600}
+		idx := d.RateLimited - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(steps) {
+			idx = len(steps) - 1
+		}
+		base := steps[idx]
+		if explicitRetry != nil && *explicitRetry+0.5 > base {
+			base = *explicitRetry + 0.5
+		}
+		if idx >= 2 {
+			d.DripMode = true
+		}
+		effective = math.Min(base, float64(max(1, maxCooldown)))
+	default:
+		var duration int
+		if d.DripMode {
+			if d.RateLimited <= 4 {
+				duration = r.cfg.Cooldowns.RateLimitedDrip
+			} else {
+				duration = r.cfg.Cooldowns.RateLimitedDripExtended
+			}
+		} else if d.RateLimited <= 2 {
+			duration = r.cfg.Cooldowns.RateLimitedShort
+		} else {
+			d.DripMode = true
+			duration = r.cfg.Cooldowns.RateLimitedDrip
+		}
+		if duration > maxCooldown {
+			duration = maxCooldown
+		}
+		effective = float64(max(1, duration))
 	}
 	if effective < 1 {
 		effective = 1
 	}
-	d.CooldownUntil = float64(observed.Add(time.Duration(effective) * time.Second).Unix())
+	if effective > 48*3600 {
+		effective = 48 * 3600
+	}
+	d.CooldownUntil = float64(observed.Add(time.Duration(math.Ceil(effective)) * time.Second).Unix())
 	r.stateGen++
 	r.mu.Unlock()
+}
+
+// RecordNetworkFault tracks transient upstream/transport faults for soft
+// scheduling avoidance without touching model quota counters or cooldowns.
+func (r *Rotator) RecordNetworkFault(accountID, model string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.ensure(accountID)
+	now := time.Now()
+	s.NetworkFaults++
+	nowText := now.UTC().Format("2006-01-02 15:04:05")
+	s.LastNetworkFault = &nowText
+	s.LastUsed = &nowText
+	if s.NetworkFaults >= 2 {
+		s.NetworkAvoidUntil = float64(now.Add(20 * time.Second).Unix())
+	}
+	if model != "" {
+		d := r.daily(accountID, model)
+		d.LastUsed = &nowText
+	}
+	r.stateGen++
 }
 
 // RecordAuthError increments the auth error penalty and failed attempt counters.
@@ -790,20 +985,61 @@ func (r *Rotator) RecordRateLimitedRequest(accountID, model string) {
 	r.stateGen++
 }
 
-// RecordSessionExpired marks an account session expired and flushes state.
+// RecordSessionExpired marks an account session expired with bounded exponential
+// backoff (30m -> 1h -> 2h -> 4h, capped at 6h) and deduplicates concurrent 401s.
 func (r *Rotator) RecordSessionExpired(accountID string, expired bool) {
 	r.mu.Lock()
 	s := r.ensure(accountID)
-	s.SessionExpired = expired
 	if expired {
-		now := nowTimestampUTC()
+		nowTime := time.Now()
+		now := nowTime.UTC().Format("2006-01-02 15:04:05")
+		if s.isSessionExpiredActive(nowTime) {
+			s.LastSessionExpired = &now
+			r.stateGen++
+			r.mu.Unlock()
+			return
+		}
+		s.SessionExpired = true
+		s.SessionExpiredCount++
+		shift := min(s.SessionExpiredCount-1, 4)
+		ttl := min(21600.0, 1800.0*float64(int(1)<<uint(shift)))
 		s.LastSessionExpired = &now
+		s.SessionExpiredUntil = float64(nowTime.Unix()) + ttl
 	} else {
+		s.SessionExpired = false
 		s.LastSessionExpired = nil
+		s.SessionExpiredUntil = 0
+		s.SessionExpiredCount = 0
 	}
 	r.stateGen++
 	r.mu.Unlock()
 	r.flushState()
+}
+
+// ClearSessionExpired clears only the login-expired and auth-error isolation
+// state while strictly preserving active 429 cooldowns and drip mode.
+func (r *Rotator) ClearSessionExpired(accountID string) bool {
+	r.mu.Lock()
+	s, ok := r.stats[accountID]
+	if !ok || s == nil {
+		r.mu.Unlock()
+		return false
+	}
+	changed := s.SessionExpired || s.LastSessionExpired != nil || s.SessionExpiredUntil > 0 || s.SessionExpiredCount > 0 || s.AuthErrors > 0 || s.LastAuthError != nil
+	if changed {
+		s.SessionExpired = false
+		s.LastSessionExpired = nil
+		s.SessionExpiredUntil = 0
+		s.SessionExpiredCount = 0
+		s.AuthErrors = 0
+		s.LastAuthError = nil
+		r.stateGen++
+	}
+	r.mu.Unlock()
+	if changed {
+		r.flushState()
+	}
+	return changed
 }
 
 // RecordOutcome records request counters, success cooldown clearing, and token
@@ -822,14 +1058,29 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 	if success {
 		d.Success++
 		s.TotalSuccess++
+		s.NetworkFaults = 0
+		s.NetworkAvoidUntil = 0
 		if !started.Before(d.lastRateLimitObserved) {
 			d.CooldownUntil = 0
+			d.LastLimitMetric = ""
+			d.LastLimitValue = nil
+			d.LastLimitUnit = ""
+			d.LastLimitDimension = ""
+			d.LastLimitReason = ""
+			d.LastLimitRetryAfter = nil
+			d.LimitBadge = ""
 			if !d.DripMode {
 				d.RateLimited = 0
 			}
 		}
 		if !started.Before(s.lastAuthErrorObserved) {
 			s.AuthErrors = 0
+		}
+		if s.SessionExpired {
+			s.SessionExpired = false
+			s.LastSessionExpired = nil
+			s.SessionExpiredUntil = 0
+			s.SessionExpiredCount = 0
 		}
 		if len(usage) > 0 {
 			prompt, _ := asInt(usage["prompt_tokens"])
@@ -869,8 +1120,18 @@ func (d *ModelDailyStats) addUsage(prompt, completion, reasoning, cached, total 
 	d.TotalTokens += total
 }
 
-// ClearCooldown resets cooldown, auth-error, and (when model == "") session-expired state.
+// ClearCooldown resets cooldown, auth-error, network-fault, and (when model == "") session-expired state.
 func (r *Rotator) ClearCooldown(accountID, model string) []string {
+	return r.clearCooldown(accountID, model, false)
+}
+
+// ClearCooldownPreserveDrip clears expired/session locks while strictly preserving
+// active 429 cooldown windows, rate-limit counts, and drip mode.
+func (r *Rotator) ClearCooldownPreserveDrip(accountID, model string) []string {
+	return r.clearCooldown(accountID, model, true)
+}
+
+func (r *Rotator) clearCooldown(accountID, model string, preserveDrip bool) []string {
 	r.mu.Lock()
 	family := map[string]bool{}
 	if model != "" {
@@ -878,6 +1139,7 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 			family[key] = true
 		}
 	}
+	now := float64(time.Now().Unix())
 	seen := map[string]bool{}
 	var touched []string
 	markTouched := func(id string) {
@@ -894,15 +1156,22 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 			continue
 		}
 		if model == "" {
-			if s.SessionExpired || s.LastSessionExpired != nil || s.AuthErrors > 0 || s.LastAuthError != nil {
+			if s.SessionExpired || s.LastSessionExpired != nil || s.SessionExpiredUntil > 0 || s.SessionExpiredCount > 0 || s.AuthErrors > 0 || s.LastAuthError != nil || s.NetworkAvoidUntil > 0 || (!preserveDrip && s.NetworkFaults > 0) {
 				s.SessionExpired = false
 				s.LastSessionExpired = nil
+				s.SessionExpiredUntil = 0
+				s.SessionExpiredCount = 0
 				s.AuthErrors = 0
 				s.LastAuthError = nil
+				s.NetworkAvoidUntil = 0
+				if !preserveDrip {
+					s.NetworkFaults = 0
+				}
 				markTouched(id)
 			}
-		} else if s.AuthErrors > 0 {
+		} else if s.AuthErrors > 0 || s.NetworkAvoidUntil > 0 {
 			s.AuthErrors = 0
+			s.NetworkAvoidUntil = 0
 			markTouched(id)
 		}
 		for key, d := range s.DailyModels {
@@ -912,9 +1181,23 @@ func (r *Rotator) ClearCooldown(accountID, model string) []string {
 			if model != "" && !family[key] {
 				continue
 			}
+			if preserveDrip {
+				if d.CooldownUntil > 0 && d.CooldownUntil <= now {
+					d.CooldownUntil = 0
+					markTouched(id)
+				}
+				continue
+			}
 			d.CooldownUntil = 0
 			d.RateLimited = 0
 			d.DripMode = false
+			d.LastLimitMetric = ""
+			d.LastLimitValue = nil
+			d.LastLimitUnit = ""
+			d.LastLimitDimension = ""
+			d.LastLimitReason = ""
+			d.LastLimitRetryAfter = nil
+			d.LimitBadge = ""
 			markTouched(id)
 		}
 	}
@@ -968,11 +1251,11 @@ func (r *Rotator) CleanupGhosts() (int, []string) {
 	return len(removed), removed
 }
 
-func accountAvailability(m accounts.HealthMeta, s *Stats, hasCooldown bool) (string, bool) {
+func accountAvailability(m accounts.HealthMeta, expired, hasCooldown bool) (string, bool) {
 	if !m.Enabled || m.VerificationRequired {
 		return "disabled", false
 	}
-	if s.SessionExpired {
+	if expired {
 		return "expired", false
 	}
 	if hasCooldown {
@@ -1019,10 +1302,11 @@ func (r *Rotator) HealthSummary(all []accounts.HealthMeta) map[string]AccountHea
 				break
 			}
 		}
-		availability, isAvail := accountAvailability(m, s, hasCooldown)
+		expired := s.isSessionExpiredActive(now)
+		availability, isAvail := accountAvailability(m, expired, hasCooldown)
 		out[m.ID] = AccountHealth{
 			ID: m.ID, Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
-			Availability: availability, IsAvailable: isAvail, SessionExpired: s.SessionExpired,
+			Availability: availability, IsAvailable: isAvail, SessionExpired: expired,
 		}
 	}
 	return out
@@ -1047,10 +1331,12 @@ type AccountStatus struct {
 	ModelRateLimited          map[string]int          `json:"model_rate_limited"`
 	ModelRequests             map[string]int          `json:"model_requests"`
 	Name                      string                  `json:"name"`
+	NetworkAvoidUntil         float64                 `json:"network_avoid_until,omitempty"`
 	Notes                     string                  `json:"notes"`
 	RateLimited               int                     `json:"rate_limited"`
 	Requests                  int                     `json:"requests"`
 	SessionExpired            bool                    `json:"session_expired"`
+	SessionExpiredUntil       float64                 `json:"session_expired_until,omitempty"`
 	Success                   int                     `json:"success"`
 	Tier                      string                  `json:"tier"`
 	TodayModels               map[string]*ModelReport `json:"today_models"`
@@ -1078,6 +1364,8 @@ type ModelReport struct {
 	DripMode         bool    `json:"drip_mode"`
 	Errors           int     `json:"errors"`
 	Available        bool    `json:"is_available"`
+	LastLimitReason  string  `json:"last_limit_reason,omitempty"`
+	LimitBadge       string  `json:"limit_badge,omitempty"`
 	PromptTokens     int     `json:"prompt_tokens"`
 	UsedPercent      float64 `json:"quota_used_percent"`
 	RateLimited      int     `json:"rate_limited"`
@@ -1198,7 +1486,8 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 		modelDripMode := map[string]bool{}
 		var todayRequests, todayTokens, todayReasoningTokens, todaySuccess, todayRateLimited int
 		maxCooldown := 0
-		accountReady := m.Enabled && !m.VerificationRequired && !s.SessionExpired
+		expired := s.isSessionExpiredActive(now)
+		accountReady := m.Enabled && !m.VerificationRequired && !expired
 		for key, d := range s.DailyModels {
 			if d == nil {
 				continue
@@ -1221,7 +1510,9 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 				Requests: d.Requests, Success: d.Success, RateLimited: rlCount, Errors: d.Errors,
 				PromptTokens: d.PromptTokens, CompletionTokens: d.CompletionTokens, ReasoningTokens: d.ReasoningTokens,
 				CachedTokens: d.CachedTokens, TotalTokens: d.TotalTokens, Quota: quota, UsedPercent: quotaPct,
-				Cooldown: rem, CooldownUntil: effectiveUntil, SharedFrom: source, DripMode: d.DripMode, Available: accountReady && rem == 0,
+				Cooldown: rem, CooldownUntil: effectiveUntil, SharedFrom: source, DripMode: d.DripMode,
+				LimitBadge: d.LimitBadge, LastLimitReason: d.LastLimitReason,
+				Available: accountReady && rem == 0,
 			})
 			today[key] = &rows[len(rows)-1]
 			modelRequests[key] = d.Requests
@@ -1237,7 +1528,14 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			todayTokens += d.TotalTokens
 			todayReasoningTokens += d.ReasoningTokens
 		}
-		availability, isAvail := accountAvailability(m.HealthMeta(), s, len(modelCooldowns) > 0)
+		availability, isAvail := accountAvailability(m.HealthMeta(), expired, len(modelCooldowns) > 0)
+		var expiredUntil, networkAvoidUntil float64
+		if expired && s.SessionExpiredUntil > report.nowUnix {
+			expiredUntil = s.SessionExpiredUntil
+		}
+		if s.NetworkAvoidUntil > report.nowUnix {
+			networkAvoidUntil = s.NetworkAvoidUntil
+		}
 		report.Accounts[m.ID] = AccountStatus{
 			Name: m.Name, Email: m.Email, AuthUser: m.AuthUser, Tier: m.Tier,
 			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
@@ -1248,7 +1546,8 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			TodayTotalReasoningTokens: todayReasoningTokens,
 			LastUsed:                  s.LastUsed, LastRateLimited: s.LastRateLimited,
 			IsAvailable: isAvail, Availability: availability,
-			SessionExpired: s.SessionExpired, AuthErrors: s.AuthErrors,
+			SessionExpired: expired, SessionExpiredUntil: expiredUntil,
+			NetworkAvoidUntil: networkAvoidUntil, AuthErrors: s.AuthErrors,
 			CooldownRemaining: maxCooldown, ModelCooldowns: modelCooldowns,
 			ModelRequests: modelRequests, ModelRateLimited: modelRateLimited,
 			ModelDripMode: modelDripMode, TodayModels: today,

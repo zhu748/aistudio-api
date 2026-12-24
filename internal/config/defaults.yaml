@@ -50,6 +50,14 @@ logging:
   # 成功快照保留数；0 = 关闭。失败快照按转储保留限制清理。
   upstream_snapshot_keep: 10
 
+# Google 账号 Cookie 自动保活与滚动续期配置
+cookie_keepalive:
+  enabled: true
+  # 自动续期间隔（分钟，范围 1–1440）
+  interval_minutes: 15
+  # 是否允许服务端直连 accounts.google.com/RotateCookies（无浏览器扩展的服务器部署建议开启；若与本机真实浏览器共用同一登录态可关闭，仅做页面预热探活）
+  allow_direct_rotate: true
+
 rotator:
   max_retries: 5
   strategy: sticky

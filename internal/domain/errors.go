@@ -17,6 +17,8 @@ const (
 	KindAuth
 	KindSessionExpired
 	KindVerificationRequired
+	KindRegionRestricted
+	KindAccountRestricted
 	KindUsageLimit
 	KindRequest
 	KindTransport
@@ -26,10 +28,11 @@ const (
 
 // Error is the canonical domain error.
 type Error struct {
-	Kind    Kind
-	Status  int
-	Message string
-	GRPC    int
+	Kind      Kind
+	Status    int
+	Message   string
+	GRPC      int
+	QuotaInfo *QuotaErrorInfo
 }
 
 func (e *Error) Error() string {
@@ -49,6 +52,14 @@ func SessionExpiredf(format string, args ...any) *Error {
 
 func VerificationRequiredf(format string, args ...any) *Error {
 	return &Error{Kind: KindVerificationRequired, Status: 403, Message: fmt.Sprintf(format, args...)}
+}
+
+func RegionRestrictedf(format string, args ...any) *Error {
+	return &Error{Kind: KindRegionRestricted, Status: 403, Message: fmt.Sprintf(format, args...)}
+}
+
+func AccountRestrictedf(format string, args ...any) *Error {
+	return &Error{Kind: KindAccountRestricted, Status: 403, Message: fmt.Sprintf(format, args...)}
 }
 
 func UsageLimitf(format string, args ...any) *Error {
@@ -297,6 +308,74 @@ func ClassifyStandaloneError(body string) *Error {
 	return nil
 }
 
+// IsCaptchaChallengeMessage detects reCAPTCHA / human-verification challenges.
+func IsCaptchaChallengeMessage(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "recaptcha") ||
+		strings.Contains(lower, "captcha") ||
+		strings.Contains(lower, "unusual traffic") ||
+		strings.Contains(lower, "/sorry/index") ||
+		strings.Contains(lower, "google.com/sorry") ||
+		strings.Contains(lower, "challenge_required") ||
+		strings.Contains(lower, "verify you are human") ||
+		strings.Contains(text, "验证您是真人") ||
+		strings.Contains(text, "验证您是人类") ||
+		strings.Contains(text, "扫描此二维码") ||
+		strings.Contains(text, "人机验证") ||
+		strings.Contains(text, "异常流量")
+}
+
+// IsRegionRestrictedMessage detects proxy-exit region blocks that are unrelated
+// to the account itself.
+func IsRegionRestrictedMessage(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "user location is not supported") ||
+		strings.Contains(lower, "available-regions") ||
+		strings.Contains(lower, "not available in your country") ||
+		strings.Contains(lower, "not available in your region") ||
+		strings.Contains(lower, "region is not supported") ||
+		strings.Contains(lower, "country/region") ||
+		strings.Contains(text, "不支持当前出口地区") ||
+		strings.Contains(text, "当前出口节点地区不受")
+}
+
+// IsAccountRestrictedMessage detects account-level AI Studio service restrictions.
+func IsAccountRestrictedMessage(text string) bool {
+	if text == "" || IsRegionRestrictedMessage(text) {
+		return false
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "servicerestricted") ||
+		strings.Contains(lower, "myaccount.google.com/restrictions") ||
+		strings.Contains(lower, "account is restricted") ||
+		strings.Contains(lower, "account has been suspended") ||
+		strings.Contains(lower, "account is suspended")
+}
+
+// IsQuotaCounting503Message detects high-demand 503 responses that consume quota
+// and should not be blindly retried.
+func IsQuotaCounting503Message(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "this model is currently experiencing high demand") ||
+		strings.Contains(lower, "spikes in demand are usually temporary") ||
+		strings.Contains(lower, "the model is overloaded")
+}
+
+// IsQuotaCounting503 reports whether err is a quota-counting high-demand 503 error.
+func IsQuotaCounting503(err error) bool {
+	e := AsError(err)
+	return e != nil && e.Kind == KindRequest && e.Status == 503 && IsQuotaCounting503Message(e.Message)
+}
+
 func classifyParsedError(status int, body, contentType string, grpc int, hasGRPC bool, msg string) *Error {
 	clean := msg
 	if clean == "" {
@@ -313,14 +392,22 @@ func classifyParsedError(status int, body, contentType string, grpc int, hasGRPC
 		return e
 	}
 	if (hasGRPC && (grpc == 8 || grpc == 429)) || status == 429 {
-		return withGRPC(UsageLimitf("配额耗尽: %s", clean))
+		e := withGRPC(UsageLimitf("配额耗尽: %s", clean))
+		e.QuotaInfo = ParseQuotaError(body, clean)
+		return e
 	}
 	if (hasGRPC && (grpc == 16 || grpc == 401)) || status == 401 {
 		return withGRPC(SessionExpiredf("认证失效 (HTTP 401): %s", clean))
 	}
 	if (hasGRPC && (grpc == 7 || grpc == 403)) || status == 403 {
-		if IsVerificationRequiredMessage(clean) {
+		if IsVerificationRequiredMessage(clean) || IsCaptchaChallengeMessage(clean) {
 			return withGRPC(VerificationRequiredf("账号待验证 (HTTP 403): %s", clean))
+		}
+		if IsRegionRestrictedMessage(clean) {
+			return withGRPC(RegionRestrictedf("出口地区不支持 (HTTP 403): %s", clean))
+		}
+		if IsAccountRestrictedMessage(clean) {
+			return withGRPC(AccountRestrictedf("账号服务受限 (HTTP 403): %s", clean))
 		}
 		return withGRPC(AuthErrorf("权限被拒绝 (HTTP 403): %s", clean))
 	}
@@ -334,6 +421,9 @@ func classifyParsedError(status int, body, contentType string, grpc int, hasGRPC
 		} else if grpc >= 400 && grpc <= 599 {
 			effective = grpc
 		}
+	}
+	if effective != 400 && IsCaptchaChallengeMessage(clean) {
+		return withGRPC(VerificationRequiredf("账号待验证 (HTTP %d): %s", effective, clean))
 	}
 	return withGRPC(RequestError(effective, clean))
 }
@@ -384,7 +474,7 @@ func IsRetryableUpstreamError(err error) bool {
 	if e == nil {
 		return false
 	}
-	if e.Kind == KindMemory || e.Kind == KindSize {
+	if e.Kind == KindMemory || e.Kind == KindSize || IsQuotaCounting503(e) {
 		return false
 	}
 	return IsTransportError(err) || (e.Kind == KindRequest && (e.Status == 502 || e.Status == 503 || e.Status == 504))
@@ -464,6 +554,10 @@ func ClassifyPayload(err error) (int, string, string) {
 	case KindSessionExpired:
 		return 401, "All accounts have expired sessions. Please import fresh cookies.", "UNAUTHENTICATED"
 	case KindVerificationRequired:
+		return 403, e.Message, "PERMISSION_DENIED"
+	case KindRegionRestricted:
+		return 403, e.Message, "PERMISSION_DENIED"
+	case KindAccountRestricted:
 		return 403, e.Message, "PERMISSION_DENIED"
 	case KindAuth:
 		return 403, e.Message, "PERMISSION_DENIED"
