@@ -148,6 +148,19 @@ export interface UpdateAntiTruncationConfigRequest {
   models?: string[]
 }
 
+export interface MeowWrapConfig {
+  yaml_revision: string | null
+  enabled: boolean
+  custom_persona: string
+  env_override?: string
+}
+
+export interface UpdateMeowWrapConfigRequest {
+  base_revision: string
+  enabled?: boolean
+  custom_persona?: string
+}
+
 /** 思考强度面板：设置值的来源（模型级显式 / 模型档案 / 模型默认）。 */
 export type ThinkingLevelSource = 'model' | 'profile' | 'default'
 

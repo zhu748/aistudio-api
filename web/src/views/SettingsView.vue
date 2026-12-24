@@ -20,6 +20,7 @@ import CookieKeepaliveCard from '@/components/settings/CookieKeepaliveCard.vue'
 import OnlineUpdate from '@/components/settings/OnlineUpdate.vue'
 import ReconnectCard from '@/components/settings/ReconnectCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
+import MeowWrapCard from '@/components/settings/MeowWrapCard.vue'
 import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import {
@@ -305,6 +306,7 @@ watch([
                 @saved="reconcile"
               />
               <AntiTruncationCard />
+              <MeowWrapCard />
             </template>
 
             <ThinkingLevelsCard

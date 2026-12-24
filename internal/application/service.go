@@ -634,7 +634,8 @@ func newGeneration(ctx context.Context, model string, req *GeminiRequest, antiOv
 		tracker.SetModel(strings.TrimPrefix(model, "models/"), requestedModel)
 	}
 	nameRestore := ExtractFunctionNameRestore(req.Tools)
-	wireReq, normTools, normToolConfig, err := BuildWireRequest(req)
+	wrappedReq, _ := ApplyMeowWrap(req, model)
+	wireReq, normTools, normToolConfig, err := BuildWireRequest(wrappedReq)
 	if err != nil {
 		return nil, err
 	}
@@ -644,16 +645,16 @@ func newGeneration(ctx context.Context, model string, req *GeminiRequest, antiOv
 		v := true
 		override = &v
 	}
-	atCtx := PrepareAntiTruncation(req, wireReq, override)
+	atCtx := PrepareAntiTruncation(wrappedReq, wireReq, override)
 	var migration *gateway.HistorySignatureMigration
-	if req.MigrateHistory {
+	if wrappedReq.MigrateHistory {
 		migration = gateway.NewHistorySignatureMigration()
 	}
 	trace := traceFromContext(ctx)
 	if trace != nil {
 		trace.RecordClientContents(wireReq.Contents)
 	}
-	return &generation{model: model, req: req, wireReq: wireReq, tools: normTools, toolConfig: normToolConfig,
+	return &generation{model: model, req: wrappedReq, wireReq: wireReq, tools: normTools, toolConfig: normToolConfig,
 		nameRestore: nameRestore, anti: atCtx, buffered: variant.Buffered && atCtx.Active, migration: migration, trace: trace}, nil
 }
 
@@ -1065,7 +1066,8 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 	if len(req.Contents) == 0 {
 		return nil, domain.RequestError(400, "contents is required")
 	}
-	contents, err := countContents(model, req)
+	wrappedReq, _ := ApplyMeowWrap(req, model)
+	contents, err := countContents(model, wrappedReq)
 	if err != nil {
 		return nil, err
 	}

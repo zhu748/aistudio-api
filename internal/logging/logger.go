@@ -133,7 +133,7 @@ func classifyCategory(name, requestID, model string, sigMeta map[string]any) str
 		return "model"
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "model", "requests", "gateway", "service", "thought_signature", "anti_truncation", "model-turns", "upstream-dump":
+	case "model", "requests", "gateway", "service", "thought_signature", "anti_truncation", "meow_wrap", "model-turns", "upstream-dump":
 		return "model"
 	default:
 		return "system"

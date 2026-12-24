@@ -42,6 +42,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		s.handleLoggingPut(w, r)
 	case path == "/config/anti-truncation":
 		s.handleAntiTruncation(w, r)
+	case path == "/config/meow-wrap":
+		s.handleMeowWrap(w, r)
 	case path == "/config/thinking-levels":
 		s.handleThinkingLevels(w, r)
 	case path == "/config/keepalive":
@@ -608,6 +610,66 @@ func (s *Server) handleAntiTruncation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := s.buildAntiTruncationPayload(saved)
+	resp["ok"] = true
+	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
+}
+
+func (s *Server) buildMeowWrapPayload(snapshot config.Snapshot) map[string]any {
+	cfg := application.MeowWrapSettingsFrom(snapshot)
+	return map[string]any{
+		"enabled":        cfg.Enabled,
+		"custom_persona": cfg.CustomPersona,
+		"env_override":   application.MeowWrapEnvOverride(),
+		"yaml_revision":  snapshot.Revision,
+	}
+}
+
+func (s *Server) handleMeowWrap(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.writeJSON(w, 200, s.protectRevision(r, s.buildMeowWrapPayload(config.Read()), "yaml_revision"))
+		return
+	}
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
+		return
+	}
+	var body struct {
+		Enabled       *bool   `json:"enabled"`
+		CustomPersona *string `json:"custom_persona"`
+		BaseRevision  *string `json:"base_revision"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	if body.CustomPersona != nil {
+		if err := application.ValidateMeowCustomPersona(*body.CustomPersona); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
+		mw, _ := doc["meow_wrap"].(map[string]any)
+		if mw == nil {
+			mw = map[string]any{}
+		}
+		if body.Enabled != nil {
+			mw["enabled"] = *body.Enabled
+		}
+		if body.CustomPersona != nil {
+			mw["custom_persona"] = strings.TrimSpace(*body.CustomPersona)
+		}
+		doc["meow_wrap"] = mw
+		return nil
+	})
+	if errors.Is(err, config.ErrConfigConflict) {
+		s.writeJSON(w, 409, map[string]any{"detail": "服务器小猫套壳配置已变化，未写入；请先读取最新值"})
+		return
+	}
+	if err != nil {
+		s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败"})
+		return
+	}
+	resp := s.buildMeowWrapPayload(saved)
 	resp["ok"] = true
 	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
 }

@@ -1,0 +1,178 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/config"
+	"aistudioapi/internal/transport"
+	"aistudioapi/internal/waa"
+	"aistudioapi/internal/wire"
+)
+
+func TestMeowWrapConfigAPI(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("meow_wrap:\n  enabled: false\n  custom_persona: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	t.Setenv("AISTUDIO_MEOW_WRAP", "")
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	srv := NewServer(&config.Settings{
+		DataDir:         dir,
+		AllowNoAuth:     true,
+		MaxRequestBytes: 1 << 20,
+	}, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := srv.Handler()
+
+	do := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/config/meow-wrap", bytes.NewBufferString(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	getRec := do(http.MethodGet, "")
+	if getRec.Code != 200 {
+		t.Fatalf("GET /config/meow-wrap = %d %s", getRec.Code, getRec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode GET: %v", err)
+	}
+	rev, _ := got["yaml_revision"].(string)
+	if got["enabled"] != false || got["custom_persona"] != "" || rev == "" {
+		t.Fatalf("unexpected GET payload: %#v", got)
+	}
+
+	// Reject wrong HTTP method.
+	if rec := do(http.MethodPost, "{}"); rec.Code != 405 {
+		t.Fatalf("POST /config/meow-wrap = %d, want 405", rec.Code)
+	}
+	// Reject invalid control character in custom_persona.
+	if rec := do(http.MethodPut, `{"custom_persona":"bad\u0007bell"}`); rec.Code != 400 {
+		t.Fatalf("invalid persona = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	// Reject oversize persona.
+	big := `{"custom_persona":"` + strings.Repeat("a", 65537) + `"}`
+	if rec := do(http.MethodPut, big); rec.Code != 400 {
+		t.Fatalf("oversize persona = %d, want 400", rec.Code)
+	}
+	// Reject stale revision.
+	if rec := do(http.MethodPut, `{"enabled":true,"base_revision":"stale"}`); rec.Code != 409 {
+		t.Fatalf("stale revision = %d, want 409", rec.Code)
+	}
+
+	// Save valid config with matching revision.
+	putRec := do(http.MethodPut, `{"enabled":true,"custom_persona":"  |小猫之神|自定义喵~  ","base_revision":"`+rev+`"}`)
+	if putRec.Code != 200 {
+		t.Fatalf("PUT valid = %d %s", putRec.Code, putRec.Body.String())
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(putRec.Body.Bytes(), &saved); err != nil {
+		t.Fatalf("decode PUT: %v", err)
+	}
+	if saved["ok"] != true || saved["enabled"] != true || saved["custom_persona"] != "|小猫之神|自定义喵~" {
+		t.Fatalf("unexpected PUT payload: %#v", saved)
+	}
+	if saved["yaml_revision"] == rev {
+		t.Fatal("expected yaml_revision to advance after save")
+	}
+}
+
+func TestMeowWrapOpenAIStreamingEndToEnd(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("meow_wrap:\n  enabled: true\n  custom_persona: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	t.Setenv("AISTUDIO_MEOW_WRAP", "")
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	if err := s.Store.Create(accounts.Meta{ID: "acct-meow", Enabled: true}, map[string]string{"SAPISID": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured []byte
+	msg := "你好呀"
+	candidate := make([]any, wire.CandFinishReason+1)
+	candidate[0] = (&wire.Content{Role: "model", Parts: []*wire.Part{{Text: &msg}}}).ToWire()
+	candidate[wire.CandFinishReason] = wire.FinishStop
+	row := make([]any, wire.ChunkCandidates+1)
+	row[wire.ChunkCandidates] = []any{candidate}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured = append([]byte(nil), body...)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]any{[]any{row}})
+	}))
+	defer upstream.Close()
+	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"proof":"fixture"}`))
+	}))
+	defer signer.Close()
+	s.Client.Signer = waa.NewSigner(signer.URL, "")
+	previous := transport.GenerateContentURL
+	transport.GenerateContentURL = upstream.URL
+	defer func() { transport.GenerateContentURL = previous }()
+
+	w := modelRequest(
+		s.Handler(),
+		"/v1/chat/completions",
+		strings.NewReader(`{"model":"gemini-3.8-flash","stream":true,"messages":[{"role":"system","content":"You are Sherlock Holmes."},{"role":"user","content":"Analyze the clue."}]}`),
+	)
+	if w.Code != 200 {
+		t.Fatalf("chat completions status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "你好呀") || !strings.Contains(w.Body.String(), "[DONE]") {
+		t.Fatalf("expected streamed text delta without tool wrapper, got %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "soliumbra_reply") || strings.Contains(w.Body.String(), "tool_calls") {
+		t.Fatalf("unexpected tool output in response: %s", w.Body.String())
+	}
+	if len(captured) == 0 {
+		t.Fatal("upstream did not receive request body")
+	}
+	var payload []any
+	if err := json.Unmarshal(captured, &payload); err != nil {
+		t.Fatalf("decode upstream wire payload: %v", err)
+	}
+	if len(payload) <= wire.IdxSystemInstruction {
+		t.Fatalf("unexpected wire payload length: %d", len(payload))
+	}
+	if len(payload) > wire.IdxTools && payload[wire.IdxTools] != nil {
+		t.Fatalf("expected zero tools in upstream payload, got %#v", payload[wire.IdxTools])
+	}
+	sysText := string(captured)
+	for _, want := range []string{
+		"SoliUmbra",
+		"SoliUmbra World Context Registry.",
+		"<preset_system_instructions>",
+		"You are Sherlock Holmes.",
+		"Analyze the clue.",
+		"口吻判定：",
+	} {
+		if !strings.Contains(sysText, want) {
+			t.Fatalf("upstream payload missing %q", want)
+		}
+	}
+	if strings.Contains(sysText, "soliumbra_reply") || strings.Contains(sysText, "game_content") {
+		t.Fatalf("upstream payload leaked tool-wrap identifiers: %s", sysText)
+	}
+}

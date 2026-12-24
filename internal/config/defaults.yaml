@@ -24,6 +24,15 @@ anti_truncation:
     enabled: false
     models: []
 
+# 小猫全局人设套壳（纯对话轮次，不注入或强制工具调用）
+# 开启后，对文本生成请求注入顶层 SoliUmbra 身份锁 systemInstruction、
+# 固定 1 轮普通对话序幕（user/model，可吃前缀缓存，无伪造工具调用/签名）、
+# <preset_system_instructions> 下位包裹与末尾口吻分流锚点（扮演其他角色时隐藏猫神身份与口癖）。
+# 不占用抗截断传输工具，原生流式正文逐字直出，亦可与抗截断传输独立叠加。
+meow_wrap:
+  enabled: false
+  custom_persona: ""
+
 # OpenAI / Claude 协议兼容层 (/v1/chat/completions 与 /v1/messages)
 # - default_model: 客户端请求 gpt-* / o1* / chatgpt-* / claude-* 等家族模型名时
 #   回退到的 Gemini 模型；直接填 Gemini 模型名（含抗截断变体）则原样透传。

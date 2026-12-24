@@ -11,6 +11,8 @@ import type {
   UpdateLoggingConfigResponse,
   AntiTruncationConfig,
   UpdateAntiTruncationConfigRequest,
+  MeowWrapConfig,
+  UpdateMeowWrapConfigRequest,
   ThinkingLevelsConfig,
   UpdateThinkingLevelsConfigRequest,
   KeepaliveConfig,
@@ -74,6 +76,17 @@ export const systemApi = {
 
   updateAntiTruncationConfig(req: UpdateAntiTruncationConfigRequest): Promise<AntiTruncationConfig & { ok: boolean }> {
     return request('/config/anti-truncation', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  getMeowWrapConfig(): Promise<MeowWrapConfig> {
+    return request<MeowWrapConfig>('/config/meow-wrap')
+  },
+
+  updateMeowWrapConfig(req: UpdateMeowWrapConfigRequest): Promise<MeowWrapConfig & { ok: boolean }> {
+    return request('/config/meow-wrap', {
       method: 'PUT',
       body: JSON.stringify(req),
     })
