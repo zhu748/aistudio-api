@@ -153,8 +153,8 @@ func TestMeowWrapOpenAIStreamingEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(captured, &payload); err != nil {
 		t.Fatalf("decode upstream wire payload: %v", err)
 	}
-	if len(payload) <= wire.IdxSystemInstruction {
-		t.Fatalf("unexpected wire payload length: %d", len(payload))
+	if len(payload) > wire.IdxSystemInstruction && payload[wire.IdxSystemInstruction] != nil {
+		t.Fatalf("expected no top-level systemInstruction in upstream payload, got %#v", payload[wire.IdxSystemInstruction])
 	}
 	if len(payload) > wire.IdxTools && payload[wire.IdxTools] != nil {
 		t.Fatalf("expected zero tools in upstream payload, got %#v", payload[wire.IdxTools])

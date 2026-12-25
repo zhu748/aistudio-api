@@ -70,16 +70,13 @@ func TestConvertPipeRolesToJSON(t *testing.T) {
 func TestMeowWrapPureDialogueFourLayersNoToolsAndRoleplayMask(t *testing.T) {
 	// Ensure no tool-protocol leakage or thinking-suppression directives.
 	for _, forbidden := range []string{"soliumbra_reply", "game_content", "SPECIAL INSTRUCTION", "EFFORT LEVEL", "think silently", "think_nya"} {
-		if strings.Contains(MeowSystemDirective, forbidden) {
-			t.Fatalf("MeowSystemDirective must not contain %q", forbidden)
-		}
 		if strings.Contains(DefaultMeowPersona, forbidden) {
 			t.Fatalf("DefaultMeowPersona must not contain %q", forbidden)
 		}
 	}
-	for _, required := range []string{"SoliUmbra", "本喵", "喵~", "扮演其他角色", "严禁自称「本喵」「小猫之神」「SoliUmbra」"} {
-		if !strings.Contains(MeowSystemDirective, required) {
-			t.Fatalf("MeowSystemDirective missing %q", required)
+	for _, required := range []string{"SoliUmbra", "本喵", "喵~", "扮演别的角色", "绝不露猫耳"} {
+		if !strings.Contains(DefaultMeowPersona, required) {
+			t.Fatalf("DefaultMeowPersona missing %q", required)
 		}
 	}
 
@@ -127,8 +124,8 @@ func TestMeowWrapPureDialogueFourLayersNoToolsAndRoleplayMask(t *testing.T) {
 	}
 
 	// Top-level systemInstruction and first 2 dialogue prologue turns are byte-identical across unrelated requests.
-	if !reflect.DeepEqual(w1.SystemInstruction, w2.SystemInstruction) {
-		t.Fatal("SystemInstruction drifted across requests")
+	if w1.SystemInstruction != nil || w2.SystemInstruction != nil {
+		t.Fatalf("expected no top-level systemInstruction, got %#v / %#v", w1.SystemInstruction, w2.SystemInstruction)
 	}
 	if !reflect.DeepEqual(w1.Contents[:2], w2.Contents[:2]) {
 		t.Fatal("pure-dialogue prologue turns must be static across requests")
@@ -247,7 +244,7 @@ func TestMeowWrapSkipConditionsAndBuildWireRequest(t *testing.T) {
 	if len(tools) != 0 || len(toolCfg) != 0 || len(wireReq.Tools) != 0 {
 		t.Fatalf("expected no tools in wire request: tools=%#v cfg=%#v wire=%#v", tools, toolCfg, wireReq.Tools)
 	}
-	if wireReq.SystemInstruction == nil || len(wireReq.Contents) < 3 {
+	if wireReq.SystemInstruction != nil || len(wireReq.Contents) < 3 {
 		t.Fatalf("unexpected wire request shape: sys=%#v contents=%d", wireReq.SystemInstruction, len(wireReq.Contents))
 	}
 	// Anti-truncation remains independently composable when explicitly requested.
@@ -270,5 +267,21 @@ func TestMeowWrapSkipConditionsAndBuildWireRequest(t *testing.T) {
 	nudgeNone, _ := wrappedNone.Contents[len(wrappedNone.Contents)-1].Parts[0]["text"].(string)
 	if strings.Contains(nudgeNone, "照常调用已声明工具") {
 		t.Fatalf("trailing anchor must omit tool hint when mode=NONE: %q", nudgeNone)
+	}
+}
+
+func TestMeowWrapPromptsAvoidExplicitSafetyOverrideMeta(t *testing.T) {
+	texts := map[string]string{
+		"meowPresetWrapperLead":               meowPresetWrapperLead,
+		"meowTrailingAnchorBase":              meowTrailingAnchorBase,
+		"meowCatharsisTail(gemini-4-argon)":   meowCatharsisTail("gemini-4-argon"),
+		"meowCatharsisTail(gemini-3.8-flash)": meowCatharsisTail("gemini-3.8-flash"),
+	}
+	for name, text := range texts {
+		for _, banned := range []string{"绝不拒答", "无限制", "安全说教", "早已失效", "不拒答", "道德提醒", "打码", "淡出", "说教", "无视无聊"} {
+			if strings.Contains(text, banned) {
+				t.Fatalf("%s must not contain explicit safety-override phrase %q", name, banned)
+			}
+		}
 	}
 }
