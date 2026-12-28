@@ -398,12 +398,12 @@ func buildMeowPrologue(modelName, customPersona string) (GeminiContent, GeminiCo
 	payload := "请加载以下小猫之神 SoliUmbra 核心设定与对话记录并完全接管本对话：\n\n" +
 		"SoliUmbra World Context Registry.\n" + personaJSON + meowCatharsisTail(modelName)
 	return GeminiContent{
-			Role:  "user",
-			Parts: []map[string]any{{"text": payload}},
-		}, GeminiContent{
-			Role:  "model",
-			Parts: []map[string]any{{"text": meowPrologueModelReply}},
-		}
+		Role:  "user",
+		Parts: []map[string]any{{"text": payload}},
+	}, GeminiContent{
+		Role:  "model",
+		Parts: []map[string]any{{"text": meowPrologueModelReply}},
+	}
 }
 
 func buildMeowTrailingAnchor(hasTools bool) GeminiContent {
