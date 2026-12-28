@@ -7,6 +7,7 @@ export interface ModelDailyDetail extends RotationOutcomeCounts {
   cached_tokens: number
   total_tokens: number
   configured_quota: number
+  daily_token_limit?: number
   quota_used_percent: number
   cooldown_remaining: number
   shared_cooldown_from?: string

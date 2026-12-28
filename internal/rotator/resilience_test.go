@@ -1,11 +1,13 @@
 package rotator
 
 import (
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"aistudioapi/internal/accounts"
+	"aistudioapi/internal/config"
 	"aistudioapi/internal/domain"
 )
 
@@ -261,6 +263,151 @@ func TestErrorCapTrialPenaltyAndModelUnsupported(t *testing.T) {
 		time.Sleep(2 * time.Minute)
 		if r.IsModelUnsupported("trial_acc", "gemini-4-neon") {
 			t.Fatal("expected unsupported_models entry to expire after TTL")
+		}
+	})
+}
+
+func TestHealthGatedStickyScheduling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, err := accounts.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []accounts.Meta{
+			{ID: "a", Name: "A", Tier: "Pro", Enabled: true},
+			{ID: "b", Name: "B", Tier: "Pro", Enabled: true},
+		} {
+			if err := store.Create(m, map[string]string{"SID": m.ID}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := New(store, "", false)
+		r.cfg.tierQuotas = map[string]any{
+			"Pro": map[string]any{"default_limit": 50},
+		}
+		r.SetPaidModelProvider(func(model string) bool { return model == "gemini-4-neon" })
+
+		// 1. Healthy active account stays sticky past 17/50 (34%), even with idle -100 alt.
+		r.daily("a", "gemini-4-neon").Requests = 25 // 50% exhaustion
+		old := time.Now().UTC().Add(-4 * time.Hour).Format("2006-01-02 15:04:05")
+		r.ensure("b").LastUsed = &old
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "a" {
+			t.Fatalf("expected healthy account a to stay sticky at 50%%, got %+v", next)
+		}
+
+		// 2. Reaching 80% rotates cleanly to healthy under-threshold alt b.
+		r.daily("a", "gemini-4-neon").Requests = 40 // 80%
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "b" {
+			t.Fatalf("expected rotation to b at 80%% threshold, got %+v", next)
+		}
+
+		// 3. When all healthy alternatives are >= 80%, active account keeps sticky (no ping-pong).
+		r.daily("a", "gemini-4-neon").Requests = 45
+		r.daily("b", "gemini-4-neon").Requests = 41
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "a" {
+			t.Fatalf("expected anti-ping-pong stickiness when all healthy alts >= 80%%, got %+v", next)
+		}
+
+		// Reset usage; verify faults immediately drop stickiness despite StickinessBonus=2000.
+		r.daily("a", "gemini-4-neon").Requests = 5
+		r.daily("b", "gemini-4-neon").Requests = 5
+		r.ensure("b").LastUsed = nil
+
+		// 4. DripMode yields immediately.
+		r.daily("a", "gemini-4-neon").DripMode = true
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "b" {
+			t.Fatalf("expected drip account a to yield despite bonus=2000, got %+v", next)
+		}
+		r.daily("a", "gemini-4-neon").DripMode = false
+
+		// 5. AuthErrors > 0 yields immediately.
+		r.ensure("a").AuthErrors = 1
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "b" {
+			t.Fatalf("expected auth-error account a to yield despite bonus=2000, got %+v", next)
+		}
+		r.ensure("a").AuthErrors = 0
+
+		// 6. Active NetworkAvoidUntil yields immediately.
+		r.ensure("a").NetworkAvoidUntil = float64(time.Now().Add(20 * time.Second).Unix())
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "b" {
+			t.Fatalf("expected network-avoided account a to yield despite bonus=2000, got %+v", next)
+		}
+		r.ensure("a").NetworkAvoidUntil = 0
+
+		// 7. Pro_Trial calling a paid model yields to formal paid Pro, but stays sticky on free model.
+		if err := store.Create(accounts.Meta{ID: "trial", Name: "T", Tier: "Pro_Trial", Enabled: true}, map[string]string{"SID": "t"}); err != nil {
+			t.Fatal(err)
+		}
+		if next := r.GetNextAccount("gemini-4-neon", "trial", "", nil, nil, false); next == nil || next.ID == "trial" {
+			t.Fatalf("expected Pro_Trial to yield on paid model when formal Pro exists, got %+v", next)
+		}
+		if next := r.GetNextAccount("gemini-3.8-flash", "trial", "", nil, nil, false); next == nil || next.ID != "trial" {
+			t.Fatalf("expected Pro_Trial to stay sticky on non-paid model, got %+v", next)
+		}
+	})
+}
+
+func TestPortedTierQuotasAndTokenExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv("AISTUDIO_CONFIG_FILE", filepath.Join("..", "..", "defaults", "config.yaml"))
+		config.Invalidate()
+		t.Cleanup(config.Invalidate)
+
+		// Verify ported defaults rules and longest-match priority.
+		cases := []struct {
+			tier, model string
+			wantReq     int
+			wantTok     int
+		}{
+			{"Free", "gemini-3.5-flash-lite", 100, 11000000},
+			{"Free", "gemini-2.5-flash-lite", 100, 5000000},
+			{"Free", "gemini-2.5-flash", 50, 5000000},
+			{"Free", "gemini-hydrogen-preview", 50, 10000000},
+			{"Plus", "gemini-2.5-flash", 100, 10000000},
+			{"Pro_Trial", "gemini-2.5-flash", 100, 10000000},
+			{"Pro", "gemini-4-argon", 50, 15000000},
+			{"Pro", "gemini-4-neon", 50, 15000000},
+			{"Pro", "gemini-nano-banana-3", 50, 0},
+			{"Pro", "gemini-3.1-flash-lite", 100, 11000000},
+			{"Pro", "gemini-3-flash", 100, 11000000},
+			{"Pro", "gemini-2.5-flash", 100, 25000000},
+			{"Pro", "gemini-3.1-pro-preview", 50, 13000000},
+			{"Pro", "lyria-2", 10, 0},
+			{"Ultra", "gemini-4-carbon", 150, 20000000},
+			{"Ultra_20X", "gemini-4-neon", 150, 20000000},
+			{"Ultra_20X", "veo-3", 50, 0},
+		}
+		for _, tc := range cases {
+			got := ResolveTierQuotaLimits(tc.tier, tc.model)
+			if got.DailyLimit != tc.wantReq || got.DailyTokenLimit != tc.wantTok {
+				t.Fatalf("ResolveTierQuotaLimits(%s, %s) = %+v, want {DailyLimit:%d DailyTokenLimit:%d}",
+					tc.tier, tc.model, got, tc.wantReq, tc.wantTok)
+			}
+		}
+
+		// Token exhaustion drives sticky rotation even when request count is far below 80%.
+		store, err := accounts.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []accounts.Meta{
+			{ID: "a", Name: "A", Tier: "Pro", Enabled: true},
+			{ID: "b", Name: "B", Tier: "Pro", Enabled: true},
+		} {
+			if err := store.Create(m, map[string]string{"SID": m.ID}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := New(store, "", false)
+		r.daily("a", "gemini-4-neon").Requests = 2
+		r.daily("a", "gemini-4-neon").TotalTokens = 13000000 // 13M / 15M = 86.7% >= 80%
+		if next := r.GetNextAccount("gemini-4-neon", "a", "", nil, nil, false); next == nil || next.ID != "b" {
+			t.Fatalf("expected token exhaustion (86.7%%) to rotate from a to b, got %+v", next)
+		}
+		report := r.ReportAccounts(nil)
+		row := report.Accounts["a"].TodayModels["gemini-4-neon"]
+		if row == nil || row.DailyTokenLimit != 15000000 || row.UsedPercent != 86.7 {
+			t.Fatalf("unexpected ModelReport for token exhaustion: %+v", row)
 		}
 	})
 }

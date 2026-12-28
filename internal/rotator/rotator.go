@@ -165,7 +165,7 @@ func (r *Rotator) refreshConfig() {
 
 func loadConfig(doc map[string]any) Config {
 	c := Config{
-		MaxRetries: 5, Strategy: "sticky", StickinessBonus: 400, StickinessThreshold: 0.8,
+		MaxRetries: 5, Strategy: "sticky", StickinessBonus: 2000, StickinessThreshold: 0.8,
 		DripPenalty: 500, TierWeights: map[string]float64{"free": 0, "plus": 0.5, "pro_trial": 0.75, "pro": 1, "ultra": 2, "ultra_20x": 3},
 	}
 	c.Cooldowns.RateLimitedShort = 60
@@ -505,62 +505,113 @@ func lookupMapCaseInsensitive(m map[string]any, key string) (any, bool) {
 	return nil, false
 }
 
-// ResolveTierQuota returns the daily quota for a tier/model.
+// TierQuotaLimits holds the daily request and optional daily token soft quotas.
+type TierQuotaLimits struct {
+	DailyLimit      int
+	DailyTokenLimit int
+}
+
+// ResolveTierQuota returns the daily request quota for a tier/model.
 func ResolveTierQuota(tier, model string) int {
+	return ResolveTierQuotaLimits(tier, model).DailyLimit
+}
+
+// ResolveTierQuotaLimits returns the daily request and optional token quotas for a tier/model.
+func ResolveTierQuotaLimits(tier, model string) TierQuotaLimits {
 	raw, _ := config.Get()["tier_quotas"].(map[string]any)
-	return resolveTierQuota(raw, tier, model)
+	return resolveTierQuotaLimits(raw, tier, model)
 }
 
 func resolveTierQuota(raw map[string]any, tier, model string) int {
+	return resolveTierQuotaLimits(raw, tier, model).DailyLimit
+}
+
+func resolveTierQuotaLimits(raw map[string]any, tier, model string) TierQuotaLimits {
 	if raw == nil {
-		return 20
+		return TierQuotaLimits{DailyLimit: 20}
 	}
 	normModel := normalizeModelKey(model)
 	if overrides, ok := raw["overrides"].(map[string]any); ok {
 		if mv, ok := lookupMapCaseInsensitive(overrides, normModel); ok {
 			if n, ok := asInt(mv); ok {
-				return n
+				return TierQuotaLimits{DailyLimit: n}
 			}
 			if m, ok := mv.(map[string]any); ok {
 				if v, ok := lookupMapCaseInsensitive(m, tier); ok {
 					if n, ok := asInt(v); ok {
-						return n
+						return TierQuotaLimits{DailyLimit: n}
+					}
+					if tm, ok := v.(map[string]any); ok {
+						out := TierQuotaLimits{DailyLimit: 20}
+						if n, ok := asInt(tm["daily_limit"]); ok {
+							out.DailyLimit = n
+						}
+						if tlim, ok := asInt(tm["daily_token_limit"]); ok && tlim > 0 {
+							out.DailyTokenLimit = tlim
+						}
+						return out
 					}
 				}
+				out := TierQuotaLimits{DailyLimit: 20}
+				hasOverride := false
 				if n, ok := asInt(m["default_limit"]); ok {
-					return n
+					out.DailyLimit = n
+					hasOverride = true
+				}
+				if n, ok := asInt(m["daily_limit"]); ok {
+					out.DailyLimit = n
+					hasOverride = true
+				}
+				if tlim, ok := asInt(m["default_token_limit"]); ok && tlim > 0 {
+					out.DailyTokenLimit = tlim
+					hasOverride = true
+				}
+				if tlim, ok := asInt(m["daily_token_limit"]); ok && tlim > 0 {
+					out.DailyTokenLimit = tlim
+					hasOverride = true
+				}
+				if hasOverride {
+					return out
 				}
 			}
 		}
 	}
 	tv, ok := lookupMapCaseInsensitive(raw, tier)
 	if !ok {
-		return 20
+		return TierQuotaLimits{DailyLimit: 20}
 	}
 	t, ok := tv.(map[string]any)
 	if !ok {
-		return 20
+		return TierQuotaLimits{DailyLimit: 20}
 	}
 	type candidateRule struct {
-		key      string
-		priority int
-		limit    int
+		key        string
+		priority   int
+		matchLen   int
+		limit      int
+		tokenLimit int
 	}
 	var matched []candidateRule
 	for key, val := range t {
-		if key == "default_limit" {
+		if key == "default_limit" || key == "default_token_limit" {
 			continue
 		}
 		rm, ok := val.(map[string]any)
 		if !ok {
 			continue
 		}
-		prio, ok := quotaRuleMatchPriority(key, rm["match"], normModel)
+		prio, matchLen, ok := quotaRuleMatchPriority(key, rm["match"], normModel)
 		if !ok {
 			continue
 		}
 		if n, ok := asInt(rm["daily_limit"]); ok {
-			matched = append(matched, candidateRule{key: key, priority: prio, limit: n})
+			tlim, _ := asInt(rm["daily_token_limit"])
+			if tlim < 0 {
+				tlim = 0
+			}
+			matched = append(matched, candidateRule{
+				key: key, priority: prio, matchLen: matchLen, limit: n, tokenLimit: tlim,
+			})
 		}
 	}
 	if len(matched) > 0 {
@@ -568,14 +619,38 @@ func resolveTierQuota(raw map[string]any, tier, model string) int {
 			if matched[i].priority != matched[j].priority {
 				return matched[i].priority < matched[j].priority
 			}
+			if matched[i].matchLen != matched[j].matchLen {
+				return matched[i].matchLen > matched[j].matchLen
+			}
 			return matched[i].key < matched[j].key
 		})
-		return matched[0].limit
+		return TierQuotaLimits{DailyLimit: matched[0].limit, DailyTokenLimit: matched[0].tokenLimit}
 	}
+	out := TierQuotaLimits{DailyLimit: 20}
 	if n, ok := asInt(t["default_limit"]); ok {
-		return n
+		out.DailyLimit = n
 	}
-	return 20
+	if tlim, ok := asInt(t["default_token_limit"]); ok && tlim > 0 {
+		out.DailyTokenLimit = tlim
+	}
+	return out
+}
+
+func quotaExhaustion(d *ModelDailyStats, limits TierQuotaLimits) float64 {
+	if d == nil {
+		return 0
+	}
+	reqLimit := limits.DailyLimit
+	if reqLimit <= 0 {
+		reqLimit = 1
+	}
+	rate := float64(d.Requests) / float64(reqLimit)
+	if limits.DailyTokenLimit > 0 {
+		if tokRate := float64(d.TotalTokens) / float64(limits.DailyTokenLimit); tokRate > rate {
+			rate = tokRate
+		}
+	}
+	return rate
 }
 
 func quotaSiblings(fn func(string) []string, model string) []string {
@@ -842,10 +917,33 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 		}
 		return &candidates[0]
 	}
+	nowUnix := float64(nowTime.Unix())
+	isPaid := r.isPaidModelFn != nil && r.isPaidModelFn(model)
+	hasUnderThresholdAlt := false
+	hasPaidNonTrialAlt := false
+	for _, m := range candidates {
+		if m.ID == currentID {
+			continue
+		}
+		isTrial := strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial")
+		if isPaid && !isTrial {
+			hasPaidNonTrialAlt = true
+		}
+		if isPaid && isTrial {
+			continue
+		}
+		altD := r.daily(m.ID, model)
+		altS := r.ensure(m.ID)
+		altQ := resolveTierQuotaLimits(r.cfg.tierQuotas, m.Tier, model)
+		altExhaustion := quotaExhaustion(altD, altQ)
+		if altExhaustion < r.cfg.StickinessThreshold && !altD.DripMode && altS.AuthErrors == 0 && altS.NetworkAvoidUntil <= nowUnix {
+			hasUnderThresholdAlt = true
+		}
+	}
 	best := candidates[0]
-	bestScore := r.score(best, model, currentID)
+	bestScore := r.scoreWithContext(best, model, currentID, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime)
 	for _, m := range candidates[1:] {
-		if s := r.score(m, model, currentID); s < bestScore {
+		if s := r.scoreWithContext(m, model, currentID, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime); s < bestScore {
 			best, bestScore = m, s
 		}
 	}
@@ -862,18 +960,18 @@ func containsFold(list []string, v string) bool {
 }
 
 func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
+	return r.scoreWithContext(m, model, currentID, true, true, time.Now())
+}
+
+func (r *Rotator) scoreWithContext(m accounts.Meta, model, currentID string, hasUnderThresholdAlt, hasPaidNonTrialAlt bool, now time.Time) float64 {
 	s := r.ensure(m.ID)
 	d := r.daily(m.ID, model)
-	quota := resolveTierQuota(r.cfg.tierQuotas, m.Tier, model)
-	if quota <= 0 {
-		quota = 1
-	}
-	exhaustion := float64(d.Requests) / float64(quota)
+	limits := resolveTierQuotaLimits(r.cfg.tierQuotas, m.Tier, model)
+	exhaustion := quotaExhaustion(d, limits)
 	tierWeight, ok := r.cfg.TierWeights[strings.ToLower(strings.TrimSpace(m.Tier))]
 	if !ok {
 		tierWeight = r.cfg.TierWeights["free"]
 	}
-	now := time.Now()
 	idleMinutes := 0.0
 	if s.LastUsed != nil {
 		if t, err := time.Parse("2006-01-02 15:04:05", *s.LastUsed); err == nil {
@@ -885,17 +983,21 @@ func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
 	}
 	dailyErrorPenalty := math.Min(200, float64(d.Errors)*20)
 	score := exhaustion*1000 + tierWeight*150 + float64(d.Requests)*5 + float64(s.AuthErrors)*200 + dailyErrorPenalty
-	if strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial") && r.isPaidModelFn != nil && r.isPaidModelFn(model) {
+	isTrialOnPaid := strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial") && r.isPaidModelFn != nil && r.isPaidModelFn(model)
+	if isTrialOnPaid {
 		score += 600
 	}
 	if d.DripMode {
 		score += r.cfg.DripPenalty
 	}
-	if s.NetworkAvoidUntil > float64(now.Unix()) {
+	networkAvoided := s.NetworkAvoidUntil > float64(now.Unix())
+	if networkAvoided {
 		score += 350
 	}
 	score -= math.Min(100, idleMinutes*0.5)
-	if r.cfg.Strategy == "sticky" && m.ID == currentID && exhaustion < r.cfg.StickinessThreshold {
+	healthyForSticky := !d.DripMode && s.AuthErrors == 0 && !networkAvoided && !(isTrialOnPaid && hasPaidNonTrialAlt)
+	if r.cfg.Strategy == "sticky" && m.ID == currentID && healthyForSticky &&
+		(exhaustion < r.cfg.StickinessThreshold || !hasUnderThresholdAlt) {
 		score -= r.cfg.StickinessBonus
 	}
 	return score
@@ -1493,6 +1595,7 @@ type ModelReport struct {
 	Quota            int     `json:"configured_quota"`
 	Cooldown         int     `json:"cooldown_remaining"`
 	CooldownUntil    float64 `json:"cooldown_until"`
+	DailyTokenLimit  int     `json:"daily_token_limit,omitempty"`
 	DripMode         bool    `json:"drip_mode"`
 	Errors           int     `json:"errors"`
 	Available        bool    `json:"is_available"`
@@ -1512,31 +1615,36 @@ type ModelReport struct {
 // tier/model pair across the scheduling report and its dashboard projections.
 // It belongs to the caller of ReportAccounts and is not shared across requests.
 type AccountReport struct {
-	Accounts map[string]AccountStatus
-	Strategy string
-	rules    map[string]any
-	quotas   map[[2]string]int
-	nowUnix  float64
-	lookup   func(string) []string
-	groups   map[string][]string
-	snapshot map[string]*Stats
+	Accounts    map[string]AccountStatus
+	Strategy    string
+	rules       map[string]any
+	quotaLimits map[[2]string]TierQuotaLimits
+	nowUnix     float64
+	lookup      func(string) []string
+	groups      map[string][]string
+	snapshot    map[string]*Stats
 }
 
-// Quota returns the displayed limit from this report's config revision.
+// Quota returns the displayed request limit from this report's config revision.
 func (p *AccountReport) Quota(tier, model string) int {
+	return p.QuotaLimits(tier, model).DailyLimit
+}
+
+// QuotaLimits returns the displayed request and token limits from this report's config revision.
+func (p *AccountReport) QuotaLimits(tier, model string) TierQuotaLimits {
 	if p.rules == nil {
-		return resolveTierQuota(nil, tier, model)
+		return resolveTierQuotaLimits(nil, tier, model)
 	}
 	key := [2]string{tier, model}
-	quota, ok := p.quotas[key]
+	limits, ok := p.quotaLimits[key]
 	if !ok {
-		quota = resolveTierQuota(p.rules, tier, model)
-		if p.quotas == nil {
-			p.quotas = make(map[[2]string]int)
+		limits = resolveTierQuotaLimits(p.rules, tier, model)
+		if p.quotaLimits == nil {
+			p.quotaLimits = make(map[[2]string]TierQuotaLimits)
 		}
-		p.quotas[key] = quota
+		p.quotaLimits[key] = limits
 	}
-	return quota
+	return limits
 }
 
 func (p *AccountReport) cooldown(s *Stats, model string, until float64) (int, float64, string) {
@@ -1565,7 +1673,8 @@ func (p *AccountReport) DailyUsage(m *accounts.Meta, model string) ModelReport {
 	if row := status.TodayModels[model]; row != nil {
 		return *row
 	}
-	idle := ModelReport{Quota: p.Quota(m.Tier, model)}
+	limits := p.QuotaLimits(m.Tier, model)
+	idle := ModelReport{Quota: limits.DailyLimit, DailyTokenLimit: limits.DailyTokenLimit}
 	if status.CooldownRemaining > 0 {
 		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[m.ID], model, 0)
 	}
@@ -1624,10 +1733,11 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			if d == nil {
 				continue
 			}
-			quota := report.Quota(m.Tier, key)
+			limits := report.QuotaLimits(m.Tier, key)
+			quota := limits.DailyLimit
 			quotaPct := 0.0
-			if quota > 0 {
-				quotaPct = math.Round((float64(d.Requests)/float64(quota)*100)*10) / 10
+			if quota > 0 || limits.DailyTokenLimit > 0 {
+				quotaPct = math.Round((quotaExhaustion(d, limits)*100)*10) / 10
 			}
 			rem, effectiveUntil, source := report.cooldown(s, key, d.CooldownUntil)
 			if rem > 0 {
@@ -1641,7 +1751,7 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			rows = append(rows, ModelReport{
 				Requests: d.Requests, Success: d.Success, RateLimited: rlCount, Errors: d.Errors,
 				PromptTokens: d.PromptTokens, CompletionTokens: d.CompletionTokens, ReasoningTokens: d.ReasoningTokens,
-				CachedTokens: d.CachedTokens, TotalTokens: d.TotalTokens, Quota: quota, UsedPercent: quotaPct,
+				CachedTokens: d.CachedTokens, TotalTokens: d.TotalTokens, Quota: quota, DailyTokenLimit: limits.DailyTokenLimit, UsedPercent: quotaPct,
 				Cooldown: rem, CooldownUntil: effectiveUntil, SharedFrom: source, DripMode: d.DripMode,
 				LimitBadge: d.LimitBadge, LastLimitReason: d.LastLimitReason,
 				Available: accountReady && rem == 0,
@@ -1717,7 +1827,7 @@ func stringSliceQuota(v any) []string {
 
 func isSpecializedRuleKey(ruleKey string) bool {
 	k := strings.ToLower(ruleKey)
-	for _, token := range []string{"tts", "image", "imagen", "video", "veo", "music", "lyria", "argon", "audio"} {
+	for _, token := range []string{"tts", "image", "imagen", "nano-banana", "video", "veo", "music", "lyria", "argon", "neon", "carbon", "hydrogen", "helium", "audio"} {
 		if strings.Contains(k, token) {
 			return true
 		}
@@ -1725,50 +1835,58 @@ func isSpecializedRuleKey(ruleKey string) bool {
 	return false
 }
 
-func quotaRuleMatchPriority(ruleKey string, match any, normModel string) (int, bool) {
+func quotaRuleMatchPriority(ruleKey string, match any, normModel string) (int, int, bool) {
 	switch mm := match.(type) {
 	case string:
 		pattern := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(mm)), "models/")
 		if pattern == "" {
-			return 0, false
+			return 0, 0, false
 		}
 		if !strings.ContainsAny(pattern, "*?[") {
 			if normModel == pattern {
-				return 0, true
+				return 0, len(pattern), true
 			}
-			return 0, false
+			return 0, 0, false
 		}
 		if ok, err := path.Match(pattern, normModel); err == nil && ok {
-			return 2, true
+			return 2, len(pattern), true
 		}
-		return 0, false
+		return 0, 0, false
 	case map[string]any:
 		for _, s := range stringSliceQuota(mm["exact"]) {
 			pat := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "models/")
 			if pat != "" && normModel == pat {
-				return 0, true
+				return 0, len(pat), true
 			}
 		}
+		bestLen := 0
 		for _, s := range stringSliceQuota(mm["prefixes"]) {
 			pat := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "models/")
-			if pat != "" && strings.HasPrefix(normModel, pat) {
-				if isSpecializedRuleKey(ruleKey) {
-					return 1, true
-				}
-				return 2, true
+			if pat != "" && strings.HasPrefix(normModel, pat) && len(pat) > bestLen {
+				bestLen = len(pat)
 			}
 		}
+		if bestLen > 0 {
+			if isSpecializedRuleKey(ruleKey) {
+				return 1, bestLen, true
+			}
+			return 2, bestLen, true
+		}
+		bestLen = 0
 		for _, s := range stringSliceQuota(mm["contains"]) {
 			pat := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "models/")
-			if pat != "" && strings.Contains(normModel, pat) {
-				if isSpecializedRuleKey(ruleKey) {
-					return 1, true
-				}
-				return 3, true
+			if pat != "" && strings.Contains(normModel, pat) && len(pat) > bestLen {
+				bestLen = len(pat)
 			}
 		}
-		return 0, false
+		if bestLen > 0 {
+			if isSpecializedRuleKey(ruleKey) {
+				return 1, bestLen, true
+			}
+			return 3, bestLen, true
+		}
+		return 0, 0, false
 	default:
-		return 0, false
+		return 0, 0, false
 	}
 }

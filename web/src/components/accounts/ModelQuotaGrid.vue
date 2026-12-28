@@ -17,6 +17,12 @@ const emit = defineEmits<{
 
 const accounts = useAccountsStore()
 
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}K`
+  return String(n)
+}
+
 // This grid is only shown on /accounts. Its links always point to
 // /requests, with no params, active state or hash. Keep a real href for
 // each model, but share the router's click handling across the grid.
@@ -143,6 +149,14 @@ const modelRows = computed(() => {
                   width: `${Math.min(100, Math.round(detail.quota_used_percent))}%`,
                 }"
               />
+            </div>
+            <div
+              v-if="detail.daily_token_limit"
+              class="flex justify-between text-slate-400"
+            >
+              <span>Token <strong class="text-slate-600">{{ formatTokens(detail.total_tokens) }}</strong> / 参考
+                {{ formatTokens(detail.daily_token_limit) }}</span>
+              <span>{{ Math.round((detail.total_tokens / detail.daily_token_limit) * 100) }}%</span>
             </div>
           </div>
           <div

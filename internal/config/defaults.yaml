@@ -81,7 +81,7 @@ cookie_keepalive:
 rotator:
   max_retries: 5
   strategy: sticky
-  stickiness_bonus: 400.0
+  stickiness_bonus: 2000.0
   stickiness_threshold: 0.8
   drip_penalty: 500.0
   tier_weights:
@@ -101,8 +101,8 @@ paid_model_rules:
     contains: ["veo", "ultra", "antigravity", "carbon"]
     required_tiers: ["Ultra", "Ultra_20X"]
   pro_required:
-    # 2026-11-12 目录实测：omni/deep-research/lyria 同为付费门控模型
-    contains: ["argon", "neon", "image", "imagen", "omni", "deep-research", "lyria"]
+    # 2026-11-12 目录实测：omni/deep-research/lyria 同为付费门控模型；对齐补丁补充 nano-banana
+    contains: ["argon", "neon", "image", "imagen", "nano-banana", "omni", "deep-research", "lyria"]
     required_tiers: ["Pro", "Ultra", "Ultra_20X"]
 
 model_defaults:
@@ -113,6 +113,7 @@ model_defaults:
         contains:
           - image
           - imagen
+          - nano-banana
       is_image_model: true
       disable_safety_settings: true
     - name: video_models
@@ -179,10 +180,30 @@ model_defaults:
 
 tier_quotas:
   Free:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 50
+      daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 50
+    flash_lite_35_models:
+      match:
+        contains: ["gemini-3.5-flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 11000000
+    flash_lite_models:
+      match:
+        contains: ["flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 5000000
     flash_models:
       match:
         contains: ["flash"]
-      daily_limit: 100
+      daily_limit: 50
+      daily_token_limit: 5000000
     pro_models:
       match:
         contains: ["pro"]
@@ -193,10 +214,30 @@ tier_quotas:
       daily_limit: 10
     default_limit: 20
   Plus:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 50
+      daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 50
+    flash_lite_35_models:
+      match:
+        contains: ["gemini-3.5-flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 11000000
+    flash_lite_models:
+      match:
+        contains: ["flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 5000000
     flash_models:
       match:
         contains: ["flash"]
-      daily_limit: 300
+      daily_limit: 100
+      daily_token_limit: 10000000
     pro_models:
       match:
         contains: ["pro"]
@@ -207,10 +248,30 @@ tier_quotas:
       daily_limit: 30
     default_limit: 50
   Pro_Trial:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 50
+      daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 50
+    flash_lite_35_models:
+      match:
+        contains: ["gemini-3.5-flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 11000000
+    flash_lite_models:
+      match:
+        contains: ["flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 5000000
     flash_models:
       match:
         contains: ["flash"]
-      daily_limit: 150
+      daily_limit: 100
+      daily_token_limit: 10000000
     pro_models:
       match:
         contains: ["pro"]
@@ -221,22 +282,44 @@ tier_quotas:
       daily_limit: 30
     default_limit: 50
   Pro:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 100
+      daily_token_limit: 25000000
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 100
     argon_models:
       match:
-        contains: ["argon", "neon", "carbon"]
+        contains: ["argon"]
       daily_limit: 50
+      daily_token_limit: 15000000
+    neon_models:
+      match:
+        contains: ["neon"]
+      daily_limit: 50
+      daily_token_limit: 15000000
+    image_models:
+      match:
+        contains: ["image", "imagen", "nano-banana"]
+      daily_limit: 50
+    flash_30_31_models:
+      match:
+        contains: ["gemini-3-flash", "gemini-3.1-flash-lite"]
+      daily_limit: 100
+      daily_token_limit: 11000000
     flash_models:
       match:
         contains: ["flash"]
-      daily_limit: 150
+      daily_limit: 100
+      daily_token_limit: 25000000
     pro_models:
       match:
         contains: ["pro"]
       daily_limit: 50
-    image_models:
-      match:
-        contains: ["image", "imagen"]
-      daily_limit: 50
+      daily_token_limit: 13000000
     tts_models:
       match:
         contains: ["tts"]
@@ -247,65 +330,119 @@ tier_quotas:
       daily_limit: 10
     default_limit: 50
   Ultra:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 150
+      daily_token_limit: 35000000
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 150
     argon_models:
       match:
-        contains: ["argon", "neon", "carbon"]
-      daily_limit: 250
-    flash_models:
+        contains: ["argon"]
+      daily_limit: 150
+      daily_token_limit: 20000000
+    carbon_models:
       match:
-        contains: ["flash"]
-      daily_limit: 1500
-    pro_models:
+        contains: ["carbon"]
+      daily_limit: 150
+      daily_token_limit: 20000000
+    neon_models:
       match:
-        contains: ["pro"]
-      daily_limit: 250
+        contains: ["neon"]
+      daily_limit: 150
+      daily_token_limit: 20000000
     image_models:
       match:
-        contains: ["image", "imagen"]
-      daily_limit: 250
+        contains: ["image", "imagen", "nano-banana"]
+      daily_limit: 150
     video_models:
       match:
         contains: ["veo"]
       daily_limit: 50
+    flash_30_31_models:
+      match:
+        contains: ["gemini-3-flash", "gemini-3.1-flash-lite"]
+      daily_limit: 150
+      daily_token_limit: 15000000
+    flash_models:
+      match:
+        contains: ["flash"]
+      daily_limit: 150
+      daily_token_limit: 30000000
+    pro_models:
+      match:
+        contains: ["pro"]
+      daily_limit: 100
+      daily_token_limit: 16000000
     tts_models:
       match:
         contains: ["tts"]
-      daily_limit: 250
+      daily_limit: 150
     music_models:
       match:
         contains: ["lyria"]
       daily_limit: 50
-    default_limit: 250
+    default_limit: 150
   Ultra_20X:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 150
+      daily_token_limit: 35000000
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 150
     argon_models:
       match:
-        contains: ["argon", "neon", "carbon"]
-      daily_limit: 1000
-    flash_models:
+        contains: ["argon"]
+      daily_limit: 150
+      daily_token_limit: 20000000
+    carbon_models:
       match:
-        contains: ["flash"]
-      daily_limit: 5000
-    pro_models:
+        contains: ["carbon"]
+      daily_limit: 150
+      daily_token_limit: 20000000
+    neon_models:
       match:
-        contains: ["pro"]
-      daily_limit: 1000
+        contains: ["neon"]
+      daily_limit: 150
+      daily_token_limit: 20000000
     image_models:
       match:
-        contains: ["image", "imagen"]
-      daily_limit: 1000
+        contains: ["image", "imagen", "nano-banana"]
+      daily_limit: 150
     video_models:
       match:
         contains: ["veo"]
-      daily_limit: 200
+      daily_limit: 50
+    flash_30_31_models:
+      match:
+        contains: ["gemini-3-flash", "gemini-3.1-flash-lite"]
+      daily_limit: 150
+      daily_token_limit: 15000000
+    flash_models:
+      match:
+        contains: ["flash"]
+      daily_limit: 150
+      daily_token_limit: 30000000
+    pro_models:
+      match:
+        contains: ["pro"]
+      daily_limit: 100
+      daily_token_limit: 16000000
     tts_models:
       match:
         contains: ["tts"]
-      daily_limit: 1000
+      daily_limit: 150
     music_models:
       match:
         contains: ["lyria"]
-      daily_limit: 200
-    default_limit: 1000
+      daily_limit: 50
+    default_limit: 150
   overrides: {}
 
 account_presets:
