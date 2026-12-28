@@ -161,6 +161,38 @@ export interface UpdateMeowWrapConfigRequest {
   custom_persona?: string
 }
 
+export interface CacheReplayStats {
+  stream_active: number
+  stream_ready: number
+  complete_active: number
+  complete_ready: number
+}
+
+export interface EnhancementsConfig {
+  yaml_revision: string | null
+  hide_native_thinking: {
+    enabled: boolean
+  }
+  cache_replay: {
+    enabled: boolean
+    ttl_seconds: number
+    max_entries: number
+    stats?: CacheReplayStats
+  }
+}
+
+export interface UpdateEnhancementsConfigRequest {
+  base_revision: string
+  hide_native_thinking?: {
+    enabled?: boolean
+  }
+  cache_replay?: {
+    enabled?: boolean
+    ttl_seconds?: number
+    max_entries?: number
+  }
+}
+
 /** 思考强度面板：设置值的来源（模型级显式 / 模型档案 / 模型默认）。 */
 export type ThinkingLevelSource = 'model' | 'profile' | 'default'
 

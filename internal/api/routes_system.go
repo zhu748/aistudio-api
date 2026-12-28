@@ -228,6 +228,20 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 		}
 		touched := s.Rotator.ClearCooldown(body.AccountID, body.Model)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "cleared": touched, "accounts": s.Rotator.AllStats()})
+	case "clear-unsupported":
+		if !s.requireJSONMethod(w, r, http.MethodPost) {
+			return
+		}
+		var body struct {
+			AccountID string `json:"account_id"`
+			Model     string `json:"model"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+			return
+		}
+		cleared := s.Rotator.ClearModelUnsupported(body.AccountID, body.Model)
+		s.writeJSON(w, 200, map[string]any{"ok": true, "cleared": cleared, "accounts": s.Rotator.AllStats()})
 	case "cleanup-ghosts":
 		if !s.requireJSONMethod(w, r, http.MethodPost) {
 			return

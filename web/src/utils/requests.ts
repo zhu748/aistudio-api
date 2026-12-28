@@ -136,6 +136,14 @@ export const stageLabels: Record<string, string> = {
   streaming: '流式输出',
   response: '发送响应',
   finished: '调用结束',
+  cache_replay_hit: '缓存回放命中',
+}
+export function cacheHitRate(cached?: unknown, prompt?: unknown): string {
+  if (typeof cached !== 'number' || typeof prompt !== 'number' || !Number.isFinite(cached) || !Number.isFinite(prompt) || cached <= 0 || prompt <= 0) {
+    return ''
+  }
+  const pct = Math.min(100, (cached / prompt) * 100)
+  return `(${pct.toFixed(1)}%)`
 }
 export function duration(value?: number | null) {
   return value == null ? '—' : value < 1000 ? `${Math.round(value)}ms` : `${(value / 1000).toFixed(2)}s`

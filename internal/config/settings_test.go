@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -237,4 +238,31 @@ func TestPreparedYAMLWritesOnlyValidatedTextAgainstCurrentFile(t *testing.T) {
 	if err != nil || revision != yamlRevision([]byte(raw)) || RawYAML() != raw {
 		t.Fatalf("saved text or receipt mismatch: %v", err)
 	}
+}
+
+func TestWriteYAMLFileBindMountFallback(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EBUSY, syscall.EXDEV, syscall.EPERM, syscall.EACCES} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			path := withTempConfig(t, "setting: old\n")
+			const next = "setting: fallback-ok\n"
+			if err := writeYAMLFile(path, []byte(next), func(string, string) error { return errno }); err != nil {
+				t.Fatalf("writeYAMLFile fallback failed for %v: %v", errno, err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != next {
+				t.Fatalf("content = %q, err = %v; want %q", got, err, next)
+			}
+		})
+	}
+	t.Run("enospc-fails", func(t *testing.T) {
+		path := withTempConfig(t, "setting: keep\n")
+		err := writeYAMLFile(path, []byte("setting: broken\n"), func(string, string) error { return syscall.ENOSPC })
+		if !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("err = %v, want ENOSPC", err)
+		}
+		got, rerr := os.ReadFile(path)
+		if rerr != nil || string(got) != "setting: keep\n" {
+			t.Fatalf("existing file altered: %q, err=%v", got, rerr)
+		}
+	})
 }

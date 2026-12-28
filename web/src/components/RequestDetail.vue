@@ -19,6 +19,7 @@ import {
   requestResultLabel,
   protocolLabels,
   stageLabels,
+  cacheHitRate,
   downloadJson,
 } from '@/utils/requests.ts'
 import { errorMessage } from '@/utils/errors.ts'
@@ -283,6 +284,13 @@ const usage = computed(() => {
     总计: raw.total_tokens,
   }
 })
+const cachedHitRateLabel = computed(() => {
+  const raw = record.value?.usage || {}
+  return cacheHitRate(raw.cached_tokens, raw.prompt_tokens)
+})
+const cacheReplayHit = computed(() => {
+  return !!record.value?.events?.some(event => event.stage === 'cache_replay_hit')
+})
 function value(number: unknown) {
   return typeof number === 'number' ? number.toLocaleString() : '—'
 }
@@ -321,6 +329,10 @@ function value(number: unknown) {
         v-if="record.result === 'running'"
         class="ml-2"
       >{{ stageLabels[record.stage || ''] || record.stage }}</span></span>
+      <span
+        v-if="record && cacheReplayHit"
+        class="status-pill bg-emerald-50 text-emerald-700 border border-emerald-200/80"
+      >缓存回放命中</span>
       <div class="flex flex-wrap gap-2">
         <template v-if="record">
           <Button
@@ -545,7 +557,10 @@ function value(number: unknown) {
               {{ label }} Token
             </p>
             <p class="font-semibold tabular-nums mt-1 text-sm">
-              {{ value(amount) }}
+              {{ value(amount) }}<span
+                v-if="label === '缓存' && cachedHitRateLabel"
+                class="ml-1 text-xs font-normal text-sky-700"
+              >{{ cachedHitRateLabel }}</span>
             </p>
           </div>
         </div>

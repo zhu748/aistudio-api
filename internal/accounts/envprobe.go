@@ -35,6 +35,8 @@ func probeHeaders(cookies map[string]string, authUser string) map[string]string 
 	return headers
 }
 
+var probeEmailsFn = probeAccountEmailsMap
+
 // probeAccountEmailsMap resolves emails for the reachable account indexes.
 func probeAccountEmailsMap(ctx context.Context, cookies map[string]string, authUser, proxy string) map[string]string {
 	out := map[string]string{}
@@ -62,7 +64,6 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 	}
 	defer cleanup()
 	var valid []SubAccount
-	var pendingForbidden []SubAccount
 	emails := map[string]string{}
 	var emailsMu sync.Mutex
 	consecutiveForbidden := 0
@@ -80,21 +81,16 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 			break
 		}
 		switch status {
-		case http.StatusOK, http.StatusBadRequest, http.StatusForbidden:
-			if status == http.StatusForbidden {
-				consecutiveForbidden++
-				if consecutiveForbidden >= 3 {
-					logging.Warning("env_injector", "子账号探活连续 %d 次 HTTP 403（无成功响应），判定为 IP/配额级封锁，停止探测", consecutiveForbidden)
-					// Discard unconfirmed 403 entries when the breaker trips.
-					return valid
-				}
-			} else {
-				consecutiveForbidden = 0
-				if len(pendingForbidden) > 0 {
-					valid = append(valid, pendingForbidden...)
-					pendingForbidden = nil
-				}
+		case http.StatusForbidden:
+			consecutiveForbidden++
+			if consecutiveForbidden >= 3 {
+				logging.Warning("env_injector", "子账号探活连续 %d 次 HTTP 403（无成功响应），判定为 IP/配额级封锁，停止探测", consecutiveForbidden)
+				return valid
 			}
+			logging.Warning("env_injector", "子账号探活 u/%s 返回 HTTP 403，跳过该槽位不计入有效账号", uIndex)
+			continue
+		case http.StatusOK, http.StatusBadRequest:
+			consecutiveForbidden = 0
 			tier := "Free"
 			if t, ok := probeBenefitTier(ctx, client, headers); ok {
 				tier = t
@@ -103,7 +99,7 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 			email := emails[uIndex]
 			emailsMu.Unlock()
 			if email == "" {
-				for k, v := range probeAccountEmailsMap(ctx, cookies, uIndex, proxy) {
+				for k, v := range probeEmailsFn(ctx, cookies, uIndex, proxy) {
 					emailsMu.Lock()
 					emails[k] = v
 					emailsMu.Unlock()
@@ -112,16 +108,11 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 					}
 				}
 			}
-			entry := SubAccount{
+			valid = append(valid, SubAccount{
 				AuthUser: uIndex, StatusCode: status,
 				Name:  "Google Account (u/" + uIndex + ")",
 				Email: email, Tier: tier,
-			}
-			if status == http.StatusForbidden {
-				pendingForbidden = append(pendingForbidden, entry)
-			} else {
-				valid = append(valid, entry)
-			}
+			})
 		default:
 			// 401 and anything else: this index is not signed in; stop.
 			return valid

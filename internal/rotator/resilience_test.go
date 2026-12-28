@@ -206,3 +206,61 @@ func TestRecordNetworkFaultSoftAvoidanceAndClearOnSuccess(t *testing.T) {
 		}
 	})
 }
+
+func TestErrorCapTrialPenaltyAndModelUnsupported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(nil, "", false)
+		r.SetPaidModelProvider(func(model string) bool { return model == "gemini-4-neon" })
+
+		// Daily error penalty caps at 200.
+		d := r.daily("err_acc", "gemini-3.8-flash")
+		d.Errors = 50
+		score50 := r.score(accounts.Meta{ID: "err_acc", Tier: "Free"}, "gemini-3.8-flash", "")
+		d.Errors = 10
+		score10 := r.score(accounts.Meta{ID: "err_acc", Tier: "Free"}, "gemini-3.8-flash", "")
+		if score50 != score10 {
+			t.Fatalf("daily error penalty not capped at 200: errors=50 -> %v, errors=10 -> %v", score50, score10)
+		}
+
+		// Pro_Trial receives +600 soft penalty on paid model vs normal Pro.
+		trial := accounts.Meta{ID: "trial_acc", Tier: "Pro_Trial", Enabled: true}
+		paid := accounts.Meta{ID: "paid_acc", Tier: "Pro", Enabled: true}
+		trialScore := r.score(trial, "gemini-4-neon", "")
+		paidScore := r.score(paid, "gemini-4-neon", "")
+		if trialScore <= paidScore+500 {
+			t.Fatalf("expected Pro_Trial deprioritized on paid model: trial=%v paid=%v", trialScore, paidScore)
+		}
+		// On free model, no +600 trial penalty.
+		trialFree := r.score(trial, "gemini-3.8-flash", "")
+		paidFree := r.score(paid, "gemini-3.8-flash", "")
+		if trialFree >= paidFree {
+			t.Fatalf("unexpected trial penalty on free model: trial=%v paid=%v", trialFree, paidFree)
+		}
+
+		// Per-account per-model isolation blocks only that model.
+		r.RecordModelUnsupported("trial_acc", "gemini-4-neon", "limit=0", 2*time.Hour)
+		if !r.IsModelUnsupported("trial_acc", "gemini-4-neon") {
+			t.Fatal("expected trial_acc/gemini-4-neon marked unsupported")
+		}
+		if r.isAvailable("trial_acc", "gemini-4-neon") {
+			t.Fatal("isolated (account, model) must be unavailable")
+		}
+		if !r.isAvailable("trial_acc", "gemini-3.8-flash") {
+			t.Fatal("other models on same account must remain available")
+		}
+		// PreserveDrip keeps unsupported_models; explicit ClearCooldown removes it.
+		r.ClearCooldownPreserveDrip("trial_acc", "")
+		if !r.IsModelUnsupported("trial_acc", "gemini-4-neon") {
+			t.Fatal("ClearCooldownPreserveDrip must preserve unsupported_models")
+		}
+		if !r.ClearModelUnsupported("trial_acc", "gemini-4-neon") || r.IsModelUnsupported("trial_acc", "gemini-4-neon") {
+			t.Fatal("ClearModelUnsupported failed to clear entry")
+		}
+		// Auto-expiry after TTL.
+		r.RecordModelUnsupported("trial_acc", "gemini-4-neon", "temp", time.Minute)
+		time.Sleep(2 * time.Minute)
+		if r.IsModelUnsupported("trial_acc", "gemini-4-neon") {
+			t.Fatal("expected unsupported_models entry to expire after TTL")
+		}
+	})
+}

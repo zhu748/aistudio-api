@@ -51,3 +51,23 @@ func TestManagerFailClosedOnInvalidProxy(t *testing.T) {
 		t.Fatalf("expected error on invalid proxy URL")
 	}
 }
+
+func TestH2PingIntervalDefaultsAndEnv(t *testing.T) {
+	t.Setenv("AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS", "")
+	t.Setenv("AISTUDIO_H2_PING_INTERVAL", "")
+	if got := H2PingIntervalSeconds(); got != 50 {
+		t.Fatalf("default H2PingIntervalSeconds() = %v, want 50", got)
+	}
+	t.Setenv("AISTUDIO_H2_PING_INTERVAL", "45")
+	if got := H2PingIntervalSeconds(); got != 45 {
+		t.Fatalf("fallback env H2PingIntervalSeconds() = %v, want 45", got)
+	}
+	t.Setenv("AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS", "30")
+	if got := H2PingIntervalSeconds(); got != 30 {
+		t.Fatalf("primary env H2PingIntervalSeconds() = %v, want 30", got)
+	}
+	t.Setenv("AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS", "1")
+	if got := H2PingIntervalSeconds(); got != 50 {
+		t.Fatalf("out-of-range env H2PingIntervalSeconds() = %v, want default 50", got)
+	}
+}

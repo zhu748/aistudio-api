@@ -338,6 +338,7 @@ func (s *Server) handleGenerateContent(w http.ResponseWriter, r *http.Request, m
 	}
 	activateResume(r.Context())
 	anti := parseAntiTruncationHeader(r)
+	r = s.maybeAttachCacheReplay(r, "gemini", modelPath, stream, req.Raw, anti, nil)
 	if stream {
 		s.serveModelStream(w, r, req, anti, req.Model, false)
 		return
@@ -705,6 +706,21 @@ func (s *Server) serveUnary(
 	run func(ctx context.Context) (map[string]any, error),
 	formatOK func(resp map[string]any) any,
 ) {
+	if s.cacheReplay != nil {
+		if spec, ok := getCacheReplaySpec(r.Context()); ok {
+			s.serveUnaryWithCacheReplay(w, r, spec, run, formatOK)
+			return
+		}
+	}
+	s.serveUnaryRaw(w, r, run, formatOK)
+}
+
+func (s *Server) serveUnaryRaw(
+	w http.ResponseWriter,
+	r *http.Request,
+	run func(ctx context.Context) (map[string]any, error),
+	formatOK func(resp map[string]any) any,
+) {
 	sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
 	respond := func(result map[string]any, err error, committed bool) {
 		out := &unaryJSONWriter{stream: sw, status: http.StatusOK, committed: committed}
@@ -886,6 +902,16 @@ func hasFinishReason(frame map[string]any) bool {
 }
 
 func (s *Server) serveModelStream(w http.ResponseWriter, r *http.Request, req *application.GeminiRequest, anti *bool, model string, includeUsage bool) {
+	if s.cacheReplay != nil {
+		if spec, ok := getCacheReplaySpec(r.Context()); ok {
+			s.serveModelStreamWithCacheReplay(w, r, spec, req, anti, model, includeUsage)
+			return
+		}
+	}
+	s.serveModelStreamRaw(w, r, req, anti, model, includeUsage)
+}
+
+func (s *Server) serveModelStreamRaw(w http.ResponseWriter, r *http.Request, req *application.GeminiRequest, anti *bool, model string, includeUsage bool) {
 	producer, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	protocol := protocolFromPath(r.URL.Path)

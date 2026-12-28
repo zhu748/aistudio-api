@@ -143,15 +143,30 @@ func TestAuthSessionRateLimitAndCompatErrorFormat(t *testing.T) {
 		t.Fatalf("GET /auth/session = %d, want 405", rec.Code)
 	}
 
-	// 10 wrong attempts -> 11th must be 429 even if attacker spoofs X-Forwarded-For.
+	// Repeating the same stale password must stay 401 without triggering lockout.
+	for i := 0; i < 12; i++ {
+		rec = httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"same-stale-wrong"}`))
+		req.RemoteAddr = "203.0.113.4:5555"
+		h.ServeHTTP(rec, req)
+		if rec.Code != 401 {
+			t.Fatalf("stale identical attempt %d: got %d, want 401", i, rec.Code)
+		}
+	}
+
+	// 10 distinct wrong attempts -> 10th locks out with 429 and 11th must stay 429 even if attacker spoofs X-Forwarded-For.
 	for i := 0; i < 10; i++ {
 		rec = httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"wrong"}`))
+		req := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"wrong-`+string(rune('0'+i))+`"}`))
 		req.RemoteAddr = "203.0.113.5:5555"
 		req.Header.Set("X-Forwarded-For", "198.51.100."+string(rune('1'+i)))
 		h.ServeHTTP(rec, req)
-		if rec.Code != 401 {
-			t.Fatalf("attempt %d: got %d, want 401", i, rec.Code)
+		want := 401
+		if i == 9 {
+			want = 429
+		}
+		if rec.Code != want {
+			t.Fatalf("distinct attempt %d: got %d, want %d", i, rec.Code, want)
 		}
 	}
 	rec = httptest.NewRecorder()
@@ -159,8 +174,8 @@ func TestAuthSessionRateLimitAndCompatErrorFormat(t *testing.T) {
 	req.RemoteAddr = "203.0.113.5:5555"
 	req.Header.Set("X-Forwarded-For", "198.51.100.99")
 	h.ServeHTTP(rec, req)
-	if rec.Code != 429 {
-		t.Fatalf("expected 429 after 10 failures (XFF ignored), got %d", rec.Code)
+	if rec.Code != 429 || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After after 10 distinct failures (XFF ignored), got %d retry-after=%q", rec.Code, rec.Header().Get("Retry-After"))
 	}
 
 	// /v1/messages unauthenticated returns Anthropic error format.

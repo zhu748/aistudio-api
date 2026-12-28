@@ -176,6 +176,7 @@ func run(portOverride int) error {
 	rot := rotator.New(store, settings.RotatorStateFile, settings.PersistRotator)
 	discovery := gateway.NewDiscovery(client)
 	rot.SetQuotaSiblingsProvider(discovery.QuotaFamilySiblings)
+	rot.SetPaidModelProvider(discovery.IsPaidModel)
 	modeldefs.SetInfoProvider(discovery)
 	service := application.NewService(store, rot, client, discovery, settings)
 	stats := application.NewStats(settings.StatsFile, settings.PersistStats, settings.Timezone)

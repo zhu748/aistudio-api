@@ -216,7 +216,7 @@ func (s *Service) switchToAccountLocked(next accounts.Meta) bool {
 		return false
 	}
 	if s.Discovery != nil {
-		s.Discovery.InvalidateCache()
+		s.Discovery.InvalidateCacheIfDegraded()
 	}
 	return true
 }
@@ -669,6 +669,8 @@ func (s *Service) prepareAttempt(ctx context.Context, g *generation, retries *ge
 		}
 	}
 	g.previousID = servingID
+	retries.gen = g
+	retries.servingTier = serving.Tier
 
 	s.recordAccountMeta(ctx, serving, sess, model)
 	scope := ""
@@ -692,12 +694,45 @@ func (s *Service) prepareAttempt(ctx context.Context, g *generation, retries *ge
 	return prep, attemptStart, err
 }
 
+func (s *Service) applyPassiveThinkingFallback(g *generation) {
+	if s == nil || s.Discovery == nil || g == nil || g.wireReq == nil || g.wireReq.GenerationConfig == nil {
+		return
+	}
+	gc := g.wireReq.GenerationConfig
+	tc := asList(gc.Get(wire.GCThinkingConfig))
+	lvl, ok := asInt(wire.GetAt(tc, wire.ThinkingLevelSlot))
+	if !ok || lvl <= 0 {
+		return
+	}
+	rejected := s.Discovery.RejectedThinkingLevels(g.model)
+	if !rejected[lvl] {
+		return
+	}
+	updatedTC := append([]any(nil), tc...)
+	if fb, hasFB := s.Discovery.SuggestFallbackThinkingLevel(g.model, lvl); hasFB {
+		wire.SetAt(&updatedTC, wire.ThinkingLevelSlot, fb)
+		gc.Set(wire.GCThinkingConfig, wire.TrimTrailingNil(updatedTC))
+		logging.Info("gateway", "模型 %s 命中被动拒绝缓存，思考档位 %d 自动调整为 %d", g.model, lvl, fb)
+	} else {
+		wire.SetAt(&updatedTC, wire.ThinkingLevelSlot, nil)
+		updatedTC = wire.TrimTrailingNil(updatedTC)
+		if len(updatedTC) == 0 {
+			gc.Set(wire.GCThinkingConfig, nil)
+		} else {
+			gc.Set(wire.GCThinkingConfig, updatedTC)
+		}
+		gc.Values = wire.TrimTrailingNil(gc.Values)
+		logging.Info("gateway", "模型 %s 命中被动拒绝缓存，移除显式思考档位 %d", g.model, lvl)
+	}
+}
+
 // GenerateContent performs a unary generation with retries and failover.
 func (s *Service) GenerateContent(ctx context.Context, model string, req *GeminiRequest, antiOverride *bool) (map[string]any, error) {
 	g, err := newGeneration(ctx, model, req, antiOverride)
 	if err != nil {
 		return nil, err
 	}
+	s.applyPassiveThinkingFallback(g)
 	return s.generateBuffered(ctx, g, false)
 }
 
@@ -810,6 +845,10 @@ type generationRetries struct {
 	maxAttempts      int
 	transient        int
 	auth403          int
+	trial403         map[string]int
+	thinkingAdjusted bool
+	servingTier      string
+	gen              *generation
 	account          retryAccount
 	prepared         *gateway.Prepared
 	lastPrepared     *gateway.Prepared
@@ -971,6 +1010,15 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 			return true, nil
 		}
 		return false, e
+	case e.Kind == domain.KindModelUnavailable:
+		if s.Rotator != nil && servingID != "" {
+			s.Rotator.RecordModelUnsupported(servingID, model, e.Message, 24*time.Hour)
+		}
+		logging.Warning("accounts", "账号 %s 在模型 %s 上无使用权限，已单模型隔离 24h: %s", servingID, model, e.Message)
+		if !yielded && s.switchForRetryExcluding(&retries.account, model, servingID, required, false, false, retries.excludeAccount(servingID)) {
+			return true, nil
+		}
+		return false, e
 	case e.Kind == domain.KindAuth:
 		if yielded {
 			waa.Default.RecordProofAccepted(servingID)
@@ -984,6 +1032,22 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 				return true, nil
 			}
 			return false, e
+		}
+		if servingID != "" && strings.EqualFold(strings.TrimSpace(retries.servingTier), "Pro_Trial") && s.Discovery != nil && s.Discovery.IsPaidModel(model) {
+			if retries.trial403 == nil {
+				retries.trial403 = map[string]int{}
+			}
+			retries.trial403[servingID]++
+			if retries.trial403[servingID] >= 2 {
+				if s.Rotator != nil {
+					s.Rotator.RecordModelUnsupported(servingID, model, "试用/免费 Pro 账号在付费模型连续触发 403 权限拒绝", 24*time.Hour)
+				}
+				logging.Warning("accounts", "试用 Pro 账号 %s 在付费模型 %s 连续 2 次触发 403，已单模型隔离 24h", servingID, model)
+				if s.switchForRetryExcluding(&retries.account, model, servingID, required, false, false, retries.excludeAccount(servingID)) {
+					return true, nil
+				}
+				return false, e
+			}
 		}
 		retries.auth403++
 		count := retries.auth403
@@ -1018,11 +1082,43 @@ func (s *Service) handleAttemptError(ctx context.Context, err error, model, serv
 		if s.Rotator != nil && servingID != "" {
 			s.Rotator.RecordRateLimitedWithInfo(servingID, model, e.QuotaInfo)
 			s.Rotator.RecordRateLimitedRequest(servingID, model)
+			if domain.IsZeroQuotaLimitError(e) {
+				s.Rotator.RecordModelUnsupported(servingID, model, "上游返回该账号在此模型上的配额上限为 0 (limit=0)", 24*time.Hour)
+				logging.Warning("accounts", "账号 %s 在模型 %s 上配额上限为 0 (limit=0)，已单模型隔离 24h", servingID, model)
+			}
 		}
 		if s.Stats != nil {
 			s.Stats.Record(model, "rate_limited", nil, "")
 		}
 		if !yielded && s.switchForRetry(&retries.account, model, servingID, required, false, false) {
+			return true, nil
+		}
+		return false, e
+	case !yielded && e.Kind == domain.KindRequest && e.Status == 400 && !retries.thinkingAdjusted && domain.IsThinkingLevelRejectedError(e) && s.Discovery != nil && retries.gen != nil && retries.gen.wireReq != nil && retries.gen.wireReq.GenerationConfig != nil:
+		gc := retries.gen.wireReq.GenerationConfig
+		tc := asList(gc.Get(wire.GCThinkingConfig))
+		lvl, ok := asInt(wire.GetAt(tc, wire.ThinkingLevelSlot))
+		if ok && lvl > 0 {
+			s.Discovery.RecordRejectedThinkingLevel(model, lvl)
+			retries.thinkingAdjusted = true
+			if fb, hasFB := s.Discovery.SuggestFallbackThinkingLevel(model, lvl); hasFB {
+				updatedTC := append([]any(nil), tc...)
+				wire.SetAt(&updatedTC, wire.ThinkingLevelSlot, fb)
+				gc.Set(wire.GCThinkingConfig, wire.TrimTrailingNil(updatedTC))
+				logging.Warning("gateway", "模型 %s 上游 400 拒绝思考档位 %d，已被动记录 6h 并降级至 %d 重试", model, lvl, fb)
+			} else {
+				updatedTC := append([]any(nil), tc...)
+				wire.SetAt(&updatedTC, wire.ThinkingLevelSlot, nil)
+				updatedTC = wire.TrimTrailingNil(updatedTC)
+				if len(updatedTC) == 0 {
+					gc.Set(wire.GCThinkingConfig, nil)
+				} else {
+					gc.Set(wire.GCThinkingConfig, updatedTC)
+				}
+				gc.Values = wire.TrimTrailingNil(gc.Values)
+				logging.Warning("gateway", "模型 %s 上游 400 拒绝思考档位 %d，已被动记录 6h 并移除显式档位重试", model, lvl)
+			}
+			retries.account = retryAccount{id: servingID}
 			return true, nil
 		}
 		return false, e

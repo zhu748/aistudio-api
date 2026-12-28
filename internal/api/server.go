@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -80,6 +81,7 @@ type Server struct {
 	readingLegacyCapture atomic.Bool
 	exporting            atomic.Bool
 	resumes              *resumeRegistry
+	cacheReplay          *cacheReplayRegistry
 	shutdownOnce         sync.Once
 	probeMu              sync.Mutex
 	lifetime             context.Context
@@ -106,6 +108,7 @@ func NewServer(settings *config.Settings, store *accounts.Store, rot *rotator.Ro
 		startedAt:      time.Now(),
 		sessionPath:    filepath.Join(settings.DataDir, "web_sessions.json"),
 		resumes:        newResumeRegistry(),
+		cacheReplay:    newCacheReplayRegistry(),
 		signerID:       config.ActiveWAAServer().ID,
 	}
 	s.lifetime, s.stopLifetime = context.WithCancel(context.Background())
@@ -133,6 +136,9 @@ func (s *Server) StartShutdown() {
 		s.stopLifetime()
 		s.probeMu.Unlock()
 		s.resumes.close()
+		if s.cacheReplay != nil {
+			s.cacheReplay.close()
+		}
 		if s.Client != nil {
 			s.Client.Close()
 		}
@@ -232,6 +238,38 @@ func isImportPath(path string) bool {
 		return true
 	}
 	return false
+}
+
+// checkAdminCSRF rejects cross-origin browser mutations on management routes
+// while permitting non-browser CLI/API clients that omit Origin and Sec-Fetch-Site.
+func checkAdminCSRF(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return true
+	}
+	if r.URL.Path == "/health" || r.URL.Path == "/healthz" {
+		return true
+	}
+	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	raw := strings.TrimSpace(origins[0])
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Host == "" || raw != u.Scheme+"://"+u.Host {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func truncateUTF8(b []byte, limit int) string {
@@ -344,6 +382,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			r.Body = body
 		}
 		w = recorder
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "same-origin")
 		// Even this early rejection needs the HTTP/1 unread-body drain limit.
 		if inProbation {
 			w.Header().Set("Retry-After", "1")
@@ -360,6 +401,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+		} else if !checkAdminCSRF(r) {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{"message": "拒绝跨站管理请求（CSRF Origin/Sec-Fetch-Site 校验未通过）"})
+			return
 		}
 
 		isModel := isModelCall(r)
@@ -829,7 +873,7 @@ func (s *Server) corsHeaders(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Access-Control-Allow-Credentials", "true")
-	w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID")
+	w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, X-Cache-Replay")
 	if r.URL.Path == "/v1/request-resume" {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, DELETE, OPTIONS")
 	} else {

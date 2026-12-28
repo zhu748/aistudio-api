@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, shallowRef, computed, reactive, toRaw, type Ref } from 'vue'
 import { accountsApi, editRevision, validProfileRevision, type ActiveAccount, type EditField, type EditResult, type CookieGroupPreview, type ToggleTarget } from '@/api/accounts.ts'
+import { systemApi } from '@/api/system.ts'
 import { useSystemStore } from './system.ts'
 import type {
   Account,
@@ -790,6 +791,14 @@ export const useAccountsStore = defineStore('accounts', () => {
     })
   }
 
+  async function clearModelUnsupported(accountId: string, model: string) {
+    return withAction(() => systemApi.clearUnsupported({ account_id: accountId, model }), {
+      success: () => `已解除模型隔离: ${model}`,
+      failure: '解除模型隔离失败',
+      refresh: refreshPoolAndGroups,
+    })
+  }
+
   return {
     accounts,
     listReady,
@@ -825,6 +834,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     importBundle,
     detectAccountEmail,
     detectAccountTier,
+    clearModelUnsupported,
     presets,
     presetState,
     groups,

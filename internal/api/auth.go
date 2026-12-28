@@ -3,9 +3,12 @@ package api
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,13 +90,19 @@ func (s *Server) authenticateAPIRequest(w http.ResponseWriter, r *http.Request) 
 		return hashKey(token), true
 	}
 	if s.Settings.WebPassword != "" {
-		if !s.beginAuthAttempt(r) {
-			s.writeModelError(w, r, 429, "Too many failed authentication attempts, please retry later", "RESOURCE_EXHAUSTED")
+		if wait := s.checkAuthLockout(r); wait > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(wait))
+			s.writeModelError(w, r, 429, fmt.Sprintf("Too many failed authentication attempts, please retry in %d seconds", wait), "RESOURCE_EXHAUSTED")
 			return "", false
 		}
 		if constantEqual(token, s.Settings.WebPassword) {
 			s.clearAuthFailures(r)
 			return "admin", true
+		}
+		if wait := s.recordAuthFailure(r, token); wait > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(wait))
+			s.writeModelError(w, r, 429, fmt.Sprintf("Too many failed authentication attempts, please retry in %d seconds", wait), "RESOURCE_EXHAUSTED")
+			return "", false
 		}
 	}
 	s.writeModelError(w, r, 401, "Invalid API key provided", "UNAUTHENTICATED")
@@ -163,8 +172,8 @@ func (s *Server) requireWebAuth(next http.HandlerFunc) http.HandlerFunc {
 			s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
 			return
 		}
-		if !s.beginAuthAttempt(r) {
-			s.writeJSON(w, 429, map[string]any{"message": "管理端鉴权失败次数过多，请 1 分钟后重试"})
+		if wait := s.checkAuthLockout(r); wait > 0 {
+			s.writeAuthLockedJSON(w, wait)
 			return
 		}
 		if s.Settings.WebPassword != "" {
@@ -180,6 +189,10 @@ func (s *Server) requireWebAuth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			next(w, r)
+			return
+		}
+		if wait := s.recordAuthFailure(r, token); wait > 0 {
+			s.writeAuthLockedJSON(w, wait)
 			return
 		}
 		s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
@@ -234,12 +247,140 @@ func clientIP(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
-const authFailureThreshold = 10
-const maxAuthClients = 4096
+const (
+	authFailureThreshold = 10
+	authFailureWindow    = 10 * time.Minute
+	maxAuthClients       = 4096
+)
+
+var authLockoutDurations = [...]time.Duration{
+	60 * time.Second,
+	120 * time.Second,
+	300 * time.Second,
+	900 * time.Second,
+}
 
 type authFailureHistory struct {
-	client string
-	hits   []time.Time
+	client    string
+	hits      []time.Time
+	distinct  map[[sha256.Size]byte]time.Time
+	lockUntil time.Time
+	lockLevel int
+	lastSeen  time.Time
+}
+
+func remainingLockoutSeconds(d time.Duration) int {
+	sec := int(math.Ceil(d.Seconds()))
+	if sec < 1 {
+		return 1
+	}
+	return sec
+}
+
+func (s *Server) pruneAuthFailuresLocked(now time.Time) {
+	cutoff := now.Add(-authFailureWindow)
+	for oldest := s.authOrder.Front(); oldest != nil; oldest = s.authOrder.Front() {
+		w := oldest.Value.(*authFailureHistory)
+		if now.Before(w.lockUntil) {
+			break
+		}
+		last := w.lastSeen
+		if last.IsZero() && len(w.hits) > 0 {
+			last = w.hits[len(w.hits)-1]
+		}
+		if last.After(cutoff) {
+			break
+		}
+		s.authOrder.Remove(oldest)
+		delete(s.authFailures, w.client)
+	}
+}
+
+func (s *Server) getOrCreateAuthHistoryLocked(ip string, now time.Time) *authFailureHistory {
+	elem := s.authFailures[ip]
+	if elem == nil {
+		h := &authFailureHistory{
+			client:   ip,
+			hits:     make([]time.Time, 0, authFailureThreshold+1),
+			lastSeen: now,
+		}
+		elem = s.authOrder.PushBack(h)
+		s.authFailures[ip] = elem
+	} else {
+		s.authOrder.MoveToBack(elem)
+	}
+	if len(s.authFailures) > maxAuthClients {
+		oldest := s.authOrder.Front()
+		if oldest != nil {
+			delete(s.authFailures, oldest.Value.(*authFailureHistory).client)
+			s.authOrder.Remove(oldest)
+		}
+	}
+	return elem.Value.(*authFailureHistory)
+}
+
+func (s *Server) checkAuthLockout(r *http.Request) int {
+	ip := clientIP(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.pruneAuthFailuresLocked(now)
+	elem := s.authFailures[ip]
+	if elem == nil {
+		return 0
+	}
+	h := elem.Value.(*authFailureHistory)
+	if now.Before(h.lockUntil) {
+		return remainingLockoutSeconds(h.lockUntil.Sub(now))
+	}
+	return 0
+}
+
+// recordAuthFailure hashes non-empty wrong candidates so repeating one stale
+// credential from an open tab or client never triggers a lockout; only 10
+// distinct wrong credentials within 10 minutes trigger progressive lockouts.
+func (s *Server) recordAuthFailure(r *http.Request, candidate string) int {
+	if strings.TrimSpace(candidate) == "" {
+		return 0
+	}
+	ip := clientIP(r)
+	digest := sha256.Sum256([]byte(candidate))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.pruneAuthFailuresLocked(now)
+	h := s.getOrCreateAuthHistoryLocked(ip, now)
+	if now.Before(h.lockUntil) {
+		return remainingLockoutSeconds(h.lockUntil.Sub(now))
+	}
+	cutoff := now.Add(-authFailureWindow)
+	if h.distinct == nil {
+		h.distinct = make(map[[sha256.Size]byte]time.Time, authFailureThreshold)
+	}
+	for k, ts := range h.distinct {
+		if !ts.After(cutoff) {
+			delete(h.distinct, k)
+		}
+	}
+	h.distinct[digest] = now
+	h.lastSeen = now
+	if len(h.distinct) >= authFailureThreshold {
+		lvl := min(h.lockLevel, len(authLockoutDurations)-1)
+		dur := authLockoutDurations[lvl]
+		h.lockUntil = now.Add(dur)
+		h.lockLevel++
+		clear(h.distinct)
+		return remainingLockoutSeconds(dur)
+	}
+	return 0
+}
+
+func (s *Server) writeAuthLockedJSON(w http.ResponseWriter, waitSec int) {
+	w.Header().Set("Retry-After", strconv.Itoa(waitSec))
+	s.writeJSON(w, 429, map[string]any{
+		"message":             fmt.Sprintf("管理端鉴权失败次数过多，请 %d 秒后重试", waitSec),
+		"retry_after_seconds": waitSec,
+	})
 }
 
 // beginAuthAttempt counts an attempt before checking the candidate so
@@ -251,22 +392,8 @@ func (s *Server) beginAuthAttempt(r *http.Request) bool {
 	defer s.mu.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-time.Minute)
-	for oldest := s.authOrder.Front(); oldest != nil; oldest = s.authOrder.Front() {
-		window := oldest.Value.(*authFailureHistory)
-		if window.hits[len(window.hits)-1].After(cutoff) {
-			break
-		}
-		s.authOrder.Remove(oldest)
-		delete(s.authFailures, window.client)
-	}
-	elem := s.authFailures[ip]
-	if elem == nil {
-		elem = s.authOrder.PushBack(&authFailureHistory{client: ip, hits: make([]time.Time, 0, authFailureThreshold+1)})
-		s.authFailures[ip] = elem
-	} else {
-		s.authOrder.MoveToBack(elem)
-	}
-	h := elem.Value.(*authFailureHistory)
+	s.pruneAuthFailuresLocked(now)
+	h := s.getOrCreateAuthHistoryLocked(ip, now)
 	expired := 0
 	for expired < len(h.hits) && !h.hits[expired].After(cutoff) {
 		expired++
@@ -278,11 +405,7 @@ func (s *Server) beginAuthAttempt(r *http.Request) bool {
 		h.hits = h.hits[:copy(h.hits, h.hits[expired:])]
 	}
 	h.hits = append(h.hits, now)
-	if len(s.authFailures) > maxAuthClients {
-		oldest := s.authOrder.Front()
-		delete(s.authFailures, oldest.Value.(*authFailureHistory).client)
-		s.authOrder.Remove(oldest)
-	}
+	h.lastSeen = now
 	return len(h.hits) <= authFailureThreshold
 }
 
@@ -387,16 +510,21 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 503, map[string]any{"message": "Authentication is not configured", "type": "service_unavailable"})
 		return
 	}
-	if s.extractToken(r, false) == "" {
+	token := s.extractToken(r, false)
+	if token == "" {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
 		return
 	}
-	if !s.beginAuthAttempt(r) {
-		s.writeJSON(w, 429, map[string]any{"message": "管理端鉴权失败次数过多，请 1 分钟后重试"})
+	if wait := s.checkAuthLockout(r); wait > 0 {
+		s.writeAuthLockedJSON(w, wait)
 		return
 	}
 	if !s.isManagementSession(r) {
+		if wait := s.recordAuthFailure(r, token); wait > 0 {
+			s.writeAuthLockedJSON(w, wait)
+			return
+		}
 		s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
 		return
 	}
@@ -421,8 +549,8 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 405, map[string]any{"message": "method not allowed"})
 		return
 	}
-	if !s.beginAuthAttempt(r) {
-		s.writeJSON(w, 429, map[string]any{"message": "管理端鉴权失败次数过多，请 1 分钟后重试"})
+	if wait := s.checkAuthLockout(r); wait > 0 {
+		s.writeAuthLockedJSON(w, wait)
 		return
 	}
 	var body struct {
@@ -433,9 +561,17 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.Password = strings.TrimSpace(body.Password)
+	if body.Password == "" {
+		s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
+		return
+	}
 	webPassword := strings.TrimSpace(s.Settings.WebPassword)
 	if webPassword != "" {
 		if !constantEqual(body.Password, webPassword) {
+			if wait := s.recordAuthFailure(r, body.Password); wait > 0 {
+				s.writeAuthLockedJSON(w, wait)
+				return
+			}
 			s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})
 			return
 		}
@@ -447,6 +583,10 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	if validAPIKey(body.Password, s.configuredKeys(config.Read())) {
 		s.clearAuthFailures(r)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "token": body.Password, "expires_at": nil, "mode": "api_key"})
+		return
+	}
+	if wait := s.recordAuthFailure(r, body.Password); wait > 0 {
+		s.writeAuthLockedJSON(w, wait)
 		return
 	}
 	s.writeJSON(w, 401, map[string]any{"message": "管理控制台鉴权失败，请输入正确的管理密码"})

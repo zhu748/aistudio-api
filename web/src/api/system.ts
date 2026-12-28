@@ -13,6 +13,8 @@ import type {
   UpdateAntiTruncationConfigRequest,
   MeowWrapConfig,
   UpdateMeowWrapConfigRequest,
+  EnhancementsConfig,
+  UpdateEnhancementsConfigRequest,
   ThinkingLevelsConfig,
   UpdateThinkingLevelsConfigRequest,
   KeepaliveConfig,
@@ -35,6 +37,12 @@ export const systemApi = {
 
   clearCooldown(req: ClearCooldownRequest = {}): Promise<{ ok: boolean; accounts: Record<string, unknown> }> {
     return request('/rotation/clear-cooldown', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  clearUnsupported(req: ClearCooldownRequest): Promise<{ ok: boolean; cleared: boolean; accounts: Record<string, unknown> }> {
+    return request('/rotation/clear-unsupported', {
       method: 'POST',
       body: JSON.stringify(req),
     })
@@ -87,6 +95,17 @@ export const systemApi = {
 
   updateMeowWrapConfig(req: UpdateMeowWrapConfigRequest): Promise<MeowWrapConfig & { ok: boolean }> {
     return request('/config/meow-wrap', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  getEnhancementsConfig(): Promise<EnhancementsConfig> {
+    return request<EnhancementsConfig>('/config/enhancements')
+  },
+
+  updateEnhancementsConfig(req: UpdateEnhancementsConfigRequest): Promise<EnhancementsConfig & { ok: boolean }> {
+    return request('/config/enhancements', {
       method: 'PUT',
       body: JSON.stringify(req),
     })

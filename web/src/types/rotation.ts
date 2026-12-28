@@ -42,6 +42,7 @@ export interface AccountRotationStats extends RotationOutcomeCounts {
   model_requests?: Readonly<Record<string, number>>
   model_rate_limited?: Readonly<Record<string, number>>
   model_drip_mode?: Readonly<Record<string, boolean>>
+  unsupported_models?: Readonly<Record<string, { until: number; reason?: string; recorded_at?: string }>>
 }
 
 export interface UpstreamKeepaliveStatus {

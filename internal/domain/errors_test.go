@@ -77,3 +77,47 @@ func TestErrorEnvelopeCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestModelUnavailableZeroQuotaAndThinkingRejected(t *testing.T) {
+	// 403 model entitlement rejection -> KindModelUnavailable (not generic KindAuth)
+	e := ClassifyError(403, `{"error":{"code":7,"message":"This model is not available on your current plan. Upgrade to Google AI Pro."}}`, "application/json")
+	if e.Kind != KindModelUnavailable || e.Status != 403 {
+		t.Fatalf("expected KindModelUnavailable, got %+v", e)
+	}
+	if code, _, st := ClassifyPayload(e); code != 403 || st != "PERMISSION_DENIED" {
+		t.Fatalf("ClassifyPayload = (%d, %s), want (403, PERMISSION_DENIED)", code, st)
+	}
+	// Region/verification/ambiguous-404/generic WAA 403 must not become KindModelUnavailable.
+	if e2 := ClassifyError(403, `Permission denied`, "text/plain"); e2.Kind != KindAuth {
+		t.Fatalf("generic 403 = %+v, want KindAuth", e2)
+	}
+	if e3 := ClassifyError(403, `This service is not available in your region`, "text/plain"); e3.Kind != KindRegionRestricted {
+		t.Fatalf("region 403 = %+v, want KindRegionRestricted", e3)
+	}
+	if e4 := ClassifyError(404, `Ambiguous request for service GenerateContent`, "text/plain"); e4.Kind == KindModelUnavailable {
+		t.Fatalf("ambiguous 404 misclassified: %+v", e4)
+	}
+
+	// 429 limit=0 detection (regex + structured QuotaInfo).
+	zero := 0
+	if !IsZeroQuotaLimitError(&Error{Kind: KindUsageLimit, Status: 429, QuotaInfo: &QuotaErrorInfo{Limit: &zero}}) {
+		t.Fatal("expected structured limit=0 detected")
+	}
+	if !IsZeroQuotaLimitError(&Error{Kind: KindUsageLimit, Status: 429, QuotaInfo: &QuotaErrorInfo{Unit: "zero"}}) {
+		t.Fatal("expected unit=zero detected")
+	}
+	if !IsZeroQuotaLimitError(UsageLimitf("Quota exceeded: free_tier_requests limit: 0")) {
+		t.Fatal("expected regex limit: 0 detected")
+	}
+	if IsZeroQuotaLimitError(UsageLimitf("Quota exceeded: limit: 0.5")) {
+		t.Fatal("limit: 0.5 must not match limit=0")
+	}
+
+	// HTTP 400 thinking level rejection detection.
+	if !IsThinkingLevelRejectedError(RequestError(400, "Invalid value at 'generation_config.thinking_config.thinking_level': unsupported enum")) {
+		t.Fatal("expected thinking level 400 rejection detected")
+	}
+	if IsThinkingLevelRejectedError(RequestError(400, "Invalid argument: temperature must be >= 0")) {
+		t.Fatal("unrelated 400 must not match thinking rejection")
+	}
+}

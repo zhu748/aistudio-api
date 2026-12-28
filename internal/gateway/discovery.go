@@ -15,20 +15,27 @@ import (
 
 // Discovery caches the upstream ListModels catalog.
 type Discovery struct {
-	mu            sync.RWMutex
-	client        *Client
-	models        []map[string]any
-	byID          map[string]map[string]any
-	byAlias       map[string]map[string]any
-	quotaFamilies map[string]string
-	quotaMembers  map[string][]string
-	fetchedAt     time.Time
-	ttl           time.Duration
-	generation    int
-	stop          context.CancelFunc
-	stopped       chan struct{}
-	refreshing    chan struct{}
-	lastError     error
+	mu                  sync.RWMutex
+	client              *Client
+	models              []map[string]any
+	byID                map[string]map[string]any
+	byAlias             map[string]map[string]any
+	quotaFamilies       map[string]string
+	quotaMembers        map[string][]string
+	fetchedAt           time.Time
+	lastRefreshAttempt  time.Time
+	ttl                 time.Duration
+	minRefreshInterval  time.Duration
+	isFallback          bool
+	lastFetchFailed     bool
+	allowShrink         bool
+	generation          int
+	stop                context.CancelFunc
+	stopped             chan struct{}
+	refreshing          chan struct{}
+	lastError           error
+	rejectedThinking    map[string]map[int]time.Time
+	rejectedThinkingTTL time.Duration
 }
 
 var extraModels = []map[string]any{
@@ -41,13 +48,16 @@ var extraModels = []map[string]any{
 // NewDiscovery creates a model discovery service.
 func NewDiscovery(client *Client) *Discovery {
 	d := &Discovery{
-		client:        client,
-		ttl:           600 * time.Second,
-		byID:          map[string]map[string]any{},
-		byAlias:       map[string]map[string]any{},
-		quotaFamilies: map[string]string{},
-		quotaMembers:  map[string][]string{},
-		refreshing:    make(chan struct{}, 1),
+		client:              client,
+		ttl:                 600 * time.Second,
+		minRefreshInterval:  60 * time.Second,
+		byID:                map[string]map[string]any{},
+		byAlias:             map[string]map[string]any{},
+		quotaFamilies:       map[string]string{},
+		quotaMembers:        map[string][]string{},
+		refreshing:          make(chan struct{}, 1),
+		rejectedThinking:    map[string]map[int]time.Time{},
+		rejectedThinkingTTL: 6 * time.Hour,
 	}
 	d.loadStatic()
 	return d
@@ -133,6 +143,7 @@ func (d *Discovery) loadStatic() {
 		models = append(models, cloneModelMap(m))
 	}
 	d.models = mergeExtraModels(models)
+	d.isFallback = true
 	d.reindexLocked()
 }
 
@@ -221,12 +232,68 @@ func (d *Discovery) StopBackgroundRefresh() {
 	}
 }
 
-// InvalidateCache forces the next read to refetch.
+// InvalidateCache forces the next read to refetch and replace the catalog cleanly.
 func (d *Discovery) InvalidateCache() {
 	d.mu.Lock()
 	d.fetchedAt = time.Time{}
+	d.allowShrink = true
 	d.generation++
 	d.mu.Unlock()
+}
+
+// InvalidateCacheIfDegraded invalidates the cache only when the current catalog
+// is still static fallback, empty, or the last refresh failed, avoiding repeated
+// upstream ListModels calls on routine account rotation.
+func (d *Discovery) InvalidateCacheIfDegraded() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.isFallback && !d.lastFetchFailed && len(d.models) > 0 {
+		return false
+	}
+	if d.minRefreshInterval > 0 && !d.lastRefreshAttempt.IsZero() && time.Since(d.lastRefreshAttempt) < d.minRefreshInterval {
+		return false
+	}
+	d.fetchedAt = time.Time{}
+	d.generation++
+	return true
+}
+
+func isPaidCatalogEntry(info map[string]any) bool {
+	if paid, ok := info["paid"].(bool); ok && paid {
+		return true
+	}
+	for _, n := range intSliceAny(info["accessModes"]) {
+		if n == 3 || n == 4 {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeMissingPaidModels(prev, next []map[string]any) []map[string]any {
+	present := make(map[string]bool, len(next)*2)
+	for _, m := range next {
+		if id := strings.ToLower(strings.TrimPrefix(stringValue(m["id"]), "models/")); id != "" {
+			present[id] = true
+		}
+		for _, a := range stringSliceAny(m["aliases"]) {
+			if alias := strings.ToLower(strings.TrimPrefix(a, "models/")); alias != "" {
+				present[alias] = true
+			}
+		}
+	}
+	for _, old := range prev {
+		if !isPaidCatalogEntry(old) {
+			continue
+		}
+		id := strings.ToLower(strings.TrimPrefix(stringValue(old["id"]), "models/"))
+		if id == "" || present[id] {
+			continue
+		}
+		next = append(next, cloneModelMap(old))
+		present[id] = true
+	}
+	return next
 }
 
 // Refresh fetches the catalog if stale.
@@ -241,15 +308,20 @@ func (d *Discovery) Refresh(ctx context.Context) {
 		return
 	}
 	d.mu.RLock()
-	fresh := time.Since(d.fetchedAt) < d.ttl
+	fresh := !d.fetchedAt.IsZero() && time.Since(d.fetchedAt) < d.ttl
+	throttled := !d.allowShrink && d.minRefreshInterval > 0 && !d.lastRefreshAttempt.IsZero() && time.Since(d.lastRefreshAttempt) < d.minRefreshInterval
 	generation := d.generation
+	allowShrink := d.allowShrink
 	d.mu.RUnlock()
-	if fresh {
+	if fresh || throttled {
 		return
 	}
 	if d.client == nil {
 		return
 	}
+	d.mu.Lock()
+	d.lastRefreshAttempt = time.Now()
+	d.mu.Unlock()
 	body, err := d.client.ListModels(ctx)
 	var models []map[string]any
 	if err == nil {
@@ -271,12 +343,176 @@ func (d *Discovery) Refresh(ctx context.Context) {
 		d.quotaMembers = quotaMembers
 	}
 	if len(models) == 0 {
+		d.lastFetchFailed = true
 		d.fetchedAt = time.Now().Add(-d.ttl + time.Minute)
 		return
 	}
+	if !allowShrink && !d.isFallback && len(d.models) > 0 {
+		models = mergeMissingPaidModels(d.models, models)
+	}
 	d.models = models
+	d.isFallback = false
+	d.lastFetchFailed = false
+	d.allowShrink = false
 	d.fetchedAt = time.Now()
 	d.reindexLocked()
+}
+
+// RecordRejectedThinkingLevel passively records a thinking level rejected with
+// HTTP 400 by upstream for the given model (6h TTL, zero extra upstream probes).
+func (d *Discovery) RecordRejectedThinkingLevel(model string, level int) {
+	if d == nil || level <= 0 {
+		return
+	}
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	if clean == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rejectedThinking == nil {
+		d.rejectedThinking = map[string]map[int]time.Time{}
+	}
+	bucket := d.rejectedThinking[clean]
+	if bucket == nil {
+		bucket = map[int]time.Time{}
+		d.rejectedThinking[clean] = bucket
+	}
+	bucket[level] = time.Now()
+}
+
+// RejectedThinkingLevels returns active (non-expired) passively rejected thinking levels for model.
+func (d *Discovery) RejectedThinkingLevels(model string) map[int]bool {
+	if d == nil {
+		return nil
+	}
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	if clean == "" {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	bucket := d.rejectedThinking[clean]
+	if len(bucket) == 0 {
+		return nil
+	}
+	ttl := d.rejectedThinkingTTL
+	if ttl <= 0 {
+		ttl = 6 * time.Hour
+	}
+	now := time.Now()
+	var out map[int]bool
+	for lvl, ts := range bucket {
+		if now.Sub(ts) > ttl {
+			delete(bucket, lvl)
+			continue
+		}
+		if out == nil {
+			out = map[int]bool{}
+		}
+		out[lvl] = true
+	}
+	if len(bucket) == 0 {
+		delete(d.rejectedThinking, clean)
+	}
+	return out
+}
+
+// ClearRejectedThinkingLevels clears passively rejected thinking levels for one model or all models.
+func (d *Discovery) ClearRejectedThinkingLevels(model string) {
+	if d == nil {
+		return
+	}
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if clean == "" {
+		d.rejectedThinking = map[string]map[int]time.Time{}
+		return
+	}
+	delete(d.rejectedThinking, clean)
+}
+
+// FilterThinkingLevels removes passively rejected levels (and Live's leading 6="off")
+// from a model's declared wire thinking levels list.
+func (d *Discovery) FilterThinkingLevels(model string, levels []int) []int {
+	if len(levels) == 0 {
+		return levels
+	}
+	liveLeadingOff := false
+	idx6, idx3 := -1, -1
+	for i, n := range levels {
+		if n == 6 && idx6 < 0 {
+			idx6 = i
+		}
+		if n == 3 && idx3 < 0 {
+			idx3 = i
+		}
+	}
+	if idx6 == 0 && idx3 > 0 {
+		liveLeadingOff = true
+	}
+	rejected := d.RejectedThinkingLevels(model)
+	out := make([]int, 0, len(levels))
+	for i, n := range levels {
+		if liveLeadingOff && i == 0 && n == 6 {
+			continue
+		}
+		if rejected[n] {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+var thinkingOrderRank = map[int]int{4: 0, 1: 1, 2: 2, 3: 3, 5: 4, 6: 5}
+
+// SuggestFallbackThinkingLevel chooses the closest non-rejected supported level
+// for a model after upstream rejected a thinking level with HTTP 400.
+func (d *Discovery) SuggestFallbackThinkingLevel(model string, rejected int) (int, bool) {
+	if d == nil {
+		return 0, false
+	}
+	info := d.GetCachedModelInfo(model)
+	var raw []int
+	if info != nil {
+		raw = intSliceAny(info["thinkingLevels"])
+	}
+	candidates := d.FilterThinkingLevels(model, raw)
+	filtered := make([]int, 0, len(candidates))
+	for _, n := range candidates {
+		if n != rejected && n > 0 {
+			filtered = append(filtered, n)
+		}
+	}
+	if len(filtered) == 0 {
+		return 0, false
+	}
+	targetRank, hasTarget := thinkingOrderRank[rejected]
+	if !hasTarget {
+		return filtered[len(filtered)-1], true
+	}
+	best := filtered[0]
+	bestDist := 999
+	bestRank := -1
+	for _, n := range filtered {
+		rank, ok := thinkingOrderRank[n]
+		if !ok {
+			continue
+		}
+		dist := rank - targetRank
+		if dist < 0 {
+			dist = -dist
+		}
+		// Tie-break toward lower level to avoid accidentally escalating latency/cost.
+		if dist < bestDist || (dist == bestDist && rank < bestRank) {
+			best = n
+			bestDist = dist
+			bestRank = rank
+		}
+	}
+	return best, true
 }
 
 // QuotaFamilySiblings returns normalized model IDs sharing an upstream quota bucket with modelID.

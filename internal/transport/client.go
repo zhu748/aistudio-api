@@ -60,18 +60,22 @@ func NewManager() *Manager {
 }
 
 // H2PingIntervalSeconds is the HTTP/2 keepalive PING read-idle interval
-// (AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS, clamped to 5..600, default
-// 25s). Long silent upstream reads (long thinking / tool calls) then send
-// end-to-end PING frames that punch through proxies and NATs so middleboxes
-// do not cut the stream.
+// (AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS or fallback
+// AISTUDIO_H2_PING_INTERVAL, clamped to 5..600, default 50s). Keeping the
+// default at 50s stays below typical 60s-120s proxy/NAT idle timeouts while
+// emitting only ~11 pings over 10 minutes instead of ~23 at 25s, avoiding
+// Google GFE ENHANCE_YOUR_CALM / too_many_pings disconnects on long thinking.
 func H2PingIntervalSeconds() float64 {
 	raw := strings.TrimSpace(os.Getenv("AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("AISTUDIO_H2_PING_INTERVAL"))
+	}
 	if raw != "" {
 		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 5 && v <= 600 {
 			return v
 		}
 	}
-	return 25
+	return 50
 }
 
 func (m *Manager) touchClientLocked(key string) {

@@ -44,6 +44,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		s.handleAntiTruncation(w, r)
 	case path == "/config/meow-wrap":
 		s.handleMeowWrap(w, r)
+	case path == "/config/enhancements":
+		s.handleEnhancements(w, r)
 	case path == "/config/thinking-levels":
 		s.handleThinkingLevels(w, r)
 	case path == "/config/keepalive":
@@ -674,6 +676,108 @@ func (s *Server) handleMeowWrap(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
 }
 
+func (s *Server) buildEnhancementsPayload(snapshot config.Snapshot) map[string]any {
+	cr := config.CacheReplayConfigFrom(snapshot)
+	stats := map[string]int{
+		"stream_active":   0,
+		"stream_ready":    0,
+		"complete_active": 0,
+		"complete_ready":  0,
+	}
+	if s.cacheReplay != nil {
+		stats = s.cacheReplay.stats()
+	}
+	return map[string]any{
+		"hide_native_thinking": map[string]any{
+			"enabled": config.HideNativeThinkingFrom(snapshot),
+		},
+		"cache_replay": map[string]any{
+			"enabled":     cr.Enabled,
+			"ttl_seconds": cr.TTLSeconds,
+			"max_entries": cr.MaxEntries,
+			"stats":       stats,
+		},
+		"yaml_revision": snapshot.Revision,
+	}
+}
+
+func (s *Server) handleEnhancements(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.writeJSON(w, 200, s.protectRevision(r, s.buildEnhancementsPayload(config.Read()), "yaml_revision"))
+		return
+	}
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
+		return
+	}
+	var body struct {
+		HideNativeThinking *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"hide_native_thinking"`
+		CacheReplay *struct {
+			Enabled    *bool `json:"enabled"`
+			TTLSeconds *int  `json:"ttl_seconds"`
+			MaxEntries *int  `json:"max_entries"`
+		} `json:"cache_replay"`
+		BaseRevision *string `json:"base_revision"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	if body.CacheReplay != nil {
+		if err := config.ValidateCacheReplayInput(body.CacheReplay.TTLSeconds, body.CacheReplay.MaxEntries); err != nil {
+			s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
+		enh, _ := doc["enhancements"].(map[string]any)
+		if enh == nil {
+			enh = map[string]any{}
+		}
+		if body.HideNativeThinking != nil && body.HideNativeThinking.Enabled != nil {
+			hnt, _ := enh["hide_native_thinking"].(map[string]any)
+			if hnt == nil {
+				hnt = map[string]any{}
+			}
+			hnt["enabled"] = *body.HideNativeThinking.Enabled
+			enh["hide_native_thinking"] = hnt
+		}
+		if body.CacheReplay != nil {
+			cr, _ := enh["cache_replay"].(map[string]any)
+			if cr == nil {
+				cr = map[string]any{}
+			}
+			if body.CacheReplay.Enabled != nil {
+				cr["enabled"] = *body.CacheReplay.Enabled
+			}
+			if body.CacheReplay.TTLSeconds != nil {
+				cr["ttl_seconds"] = *body.CacheReplay.TTLSeconds
+			}
+			if body.CacheReplay.MaxEntries != nil {
+				cr["max_entries"] = *body.CacheReplay.MaxEntries
+			}
+			enh["cache_replay"] = cr
+		}
+		doc["enhancements"] = enh
+		return nil
+	})
+	if errors.Is(err, config.ErrConfigConflict) {
+		s.writeJSON(w, 409, map[string]any{"detail": "服务器增强配置已变化，未写入；请先读取最新值"})
+		return
+	}
+	if err != nil {
+		s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败"})
+		return
+	}
+	if body.CacheReplay != nil && body.CacheReplay.Enabled != nil && !*body.CacheReplay.Enabled && s.cacheReplay != nil {
+		s.cacheReplay.clearCompleted()
+	}
+	resp := s.buildEnhancementsPayload(saved)
+	resp["ok"] = true
+	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
+}
+
 func thinkingLevelName(v any) string {
 	switch x := v.(type) {
 	case int:
@@ -809,6 +913,9 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 		effLevel := extractThinkingConfigLevel(modeldefs.EffectiveGenerationConfigOverrides(resolved)["thinking_config"])
 		_, effLocked := modeldefs.LockedGenerationConfigOverrides(resolved)["thinking_config"]
 		levels, _ := extractThinkingIntLevels(m["thinkingLevels"])
+		if s.Discovery != nil && len(levels) > 0 {
+			levels = s.Discovery.FilterThinkingLevels(normID, levels)
+		}
 		row := thinkingLevelRow{
 			ID: id, DefaultLevel: m["defaultThinkingLevel"],
 			SupportedLevels: levels,
@@ -923,6 +1030,9 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 			// Lock-only edits and resets need no catalog before the write.
 			if supportedByModel == nil && s.Discovery != nil {
 				supportedByModel = supportedThinkingLevels(s.Discovery.Models())
+				for mk, lvls := range supportedByModel {
+					supportedByModel[mk] = s.Discovery.FilterThinkingLevels(mk, lvls)
+				}
 			}
 			if levels, known := supportedByModel[key]; known {
 				if _, ok := slices.BinarySearch(levels, int(v.level)); !ok {

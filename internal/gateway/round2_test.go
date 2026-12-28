@@ -303,3 +303,63 @@ func TestDiscovery202612CatalogThinkingAndProTrialGating(t *testing.T) {
 		t.Fatal("expected helium free for all tiers")
 	}
 }
+
+func TestDiscoveryRejectedThinkingAndDegradedInvalidation(t *testing.T) {
+	d := NewDiscovery(nil)
+	// Initially static fallback: degraded invalidation allowed once no recent attempt.
+	if !d.InvalidateCacheIfDegraded() {
+		t.Fatal("expected fallback catalog to allow degraded invalidation")
+	}
+	// Mark catalog healthy from upstream.
+	d.mu.Lock()
+	d.models = []map[string]any{
+		{"id": "gemini-4-neon", "paid": true, "accessModes": []any{1, 3}, "thinkingLevels": []any{1, 2, 3, 6}},
+		{"id": "gemini-3.8-flash", "paid": false, "thinkingLevels": []any{1, 2, 3}},
+	}
+	d.isFallback = false
+	d.lastFetchFailed = false
+	d.fetchedAt = time.Now()
+	d.reindexLocked()
+	d.mu.Unlock()
+	if d.InvalidateCacheIfDegraded() {
+		t.Fatal("healthy catalog must not be invalidated on routine account switch")
+	}
+
+	// Merge preserves missing paid model during non-forced partial refresh.
+	merged := mergeMissingPaidModels(d.models, []map[string]any{
+		{"id": "gemini-3.8-flash", "paid": false, "thinkingLevels": []any{1, 2, 3}},
+	})
+	foundPaid := false
+	for _, m := range merged {
+		if m["id"] == "gemini-4-neon" {
+			foundPaid = true
+		}
+	}
+	if !foundPaid {
+		t.Fatalf("mergeMissingPaidModels dropped paid model: %#v", merged)
+	}
+
+	// Passive rejected thinking level cache (6h TTL) + closest fallback tie-break.
+	d.RecordRejectedThinkingLevel("models/gemini-4-neon", 6)
+	if !d.RejectedThinkingLevels("gemini-4-neon")[6] {
+		t.Fatal("expected wire level 6 recorded as rejected")
+	}
+	filtered := d.FilterThinkingLevels("gemini-4-neon", []int{1, 2, 3, 6})
+	if !slices.Equal(filtered, []int{1, 2, 3}) {
+		t.Fatalf("filtered levels = %v, want [1 2 3]", filtered)
+	}
+	if fb, ok := d.SuggestFallbackThinkingLevel("gemini-4-neon", 6); !ok || fb != 3 {
+		t.Fatalf("fallback for 6 = (%d, %v), want (3, true)", fb, ok)
+	}
+	// Live leading 6 ("off") is filtered out when exposing selectable levels.
+	if live := d.FilterThinkingLevels("gemini-live-1", []int{6, 4, 1, 2, 3}); !slices.Equal(live, []int{4, 1, 2, 3}) {
+		t.Fatalf("live filtered levels = %v, want [4 1 2 3]", live)
+	}
+	// Expired entries are evicted automatically.
+	d.mu.Lock()
+	d.rejectedThinking["gemini-4-neon"][6] = time.Now().Add(-7 * time.Hour)
+	d.mu.Unlock()
+	if len(d.RejectedThinkingLevels("gemini-4-neon")) != 0 {
+		t.Fatal("expected expired rejected thinking level to be pruned")
+	}
+}

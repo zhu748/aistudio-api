@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -19,6 +20,7 @@ const (
 	KindVerificationRequired
 	KindRegionRestricted
 	KindAccountRestricted
+	KindModelUnavailable
 	KindUsageLimit
 	KindRequest
 	KindTransport
@@ -60,6 +62,13 @@ func RegionRestrictedf(format string, args ...any) *Error {
 
 func AccountRestrictedf(format string, args ...any) *Error {
 	return &Error{Kind: KindAccountRestricted, Status: 403, Message: fmt.Sprintf(format, args...)}
+}
+
+func ModelUnavailablef(status int, format string, args ...any) *Error {
+	if status == 0 {
+		status = 403
+	}
+	return &Error{Kind: KindModelUnavailable, Status: status, Message: fmt.Sprintf(format, args...)}
 }
 
 func UsageLimitf(format string, args ...any) *Error {
@@ -409,6 +418,9 @@ func classifyParsedError(status int, body, contentType string, grpc int, hasGRPC
 		if IsAccountRestrictedMessage(clean) {
 			return withGRPC(AccountRestrictedf("账号服务受限 (HTTP 403): %s", clean))
 		}
+		if IsModelUnavailableMessage(clean) || IsModelUnavailableMessage(body) {
+			return withGRPC(ModelUnavailablef(403, "当前账号无权使用该模型 (HTTP 403): %s", clean))
+		}
 		return withGRPC(AuthErrorf("权限被拒绝 (HTTP 403): %s", clean))
 	}
 	if IsHTMLPayload(body, contentType) {
@@ -425,7 +437,100 @@ func classifyParsedError(status int, body, contentType string, grpc int, hasGRPC
 	if effective != 400 && IsCaptchaChallengeMessage(clean) {
 		return withGRPC(VerificationRequiredf("账号待验证 (HTTP %d): %s", effective, clean))
 	}
+	if effective != 400 && (IsModelUnavailableMessage(clean) || IsModelUnavailableMessage(body)) {
+		return withGRPC(ModelUnavailablef(effective, "当前账号无权使用该模型 (HTTP %d): %s", effective, clean))
+	}
 	return withGRPC(RequestError(effective, clean))
+}
+
+var zeroQuotaLimitRE = regexp.MustCompile(`(?i)\b(?:quota\s+limit\s+(?:is|=)|limit\s*(?:of|:|is|=)|free_tier_requests[^\n.]{0,40}limit\s*:)\s*0([^\d.]|\.[^0-9]|$)`)
+
+// IsModelUnavailableMessage detects entitlement/permission rejections for a specific model
+// on the current account (never matching region blocks, verification, or generic WAA 403s).
+func IsModelUnavailableMessage(text string) bool {
+	if text == "" || IsRegionRestrictedMessage(text) || IsVerificationRequiredMessage(text) || IsAccountRestrictedMessage(text) {
+		return false
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "ambiguous request for service") {
+		return false
+	}
+	hints := []string{
+		"not available for your",
+		"not available on your",
+		"unavailable for your",
+		"does not have access to this model",
+		"do not have access to this model",
+		"no access to this model",
+		"no access to model",
+		"model is not available for",
+		"model is not supported for your",
+		"model is not enabled for your",
+		"not eligible for this model",
+		"not entitled to access",
+		"not entitled to use",
+		"requires a paid",
+		"requires google ai pro",
+		"requires google ai ultra",
+		"requires a google ai",
+		"requires subscription",
+		"paid subscription required",
+		"paid plan required",
+		"upgrade to google ai",
+		"upgrade your plan",
+		"restricted to paid",
+		"not available for trial",
+		"trial accounts cannot",
+		"access to this model is restricted",
+	}
+	for _, h := range hints {
+		if strings.Contains(lower, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsZeroQuotaLimitError reports whether a 429 error explicitly indicates limit=0 for this model.
+func IsZeroQuotaLimitError(err error) bool {
+	e := AsError(err)
+	if e == nil || e.Kind != KindUsageLimit {
+		return false
+	}
+	if e.QuotaInfo != nil {
+		if e.QuotaInfo.Unit == "zero" {
+			return true
+		}
+		if e.QuotaInfo.Limit != nil && *e.QuotaInfo.Limit == 0 {
+			return true
+		}
+		if zeroQuotaLimitRE.MatchString(e.QuotaInfo.RawMessage) {
+			return true
+		}
+	}
+	return zeroQuotaLimitRE.MatchString(e.Message)
+}
+
+// IsThinkingLevelRejectedError reports whether an HTTP 400 error indicates the requested
+// thinking level is unsupported or invalid for the target model.
+func IsThinkingLevelRejectedError(err error) bool {
+	e := AsError(err)
+	if e == nil || e.Kind != KindRequest || e.Status != 400 {
+		return false
+	}
+	lower := strings.ToLower(e.Message)
+	if !strings.Contains(lower, "thinking") {
+		return false
+	}
+	if !strings.Contains(lower, "level") && !strings.Contains(lower, "thinkingconfig") && !strings.Contains(lower, "thinking_config") && !strings.Contains(lower, "minimal") && !strings.Contains(lower, "xhigh") && !strings.Contains(lower, "extra_high") {
+		return false
+	}
+	return strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "unknown") ||
+		strings.Contains(lower, "not allowed") ||
+		strings.Contains(lower, "enum")
 }
 
 // IsTransientRPCError detects the ambiguous 404 routing error.
@@ -559,6 +664,12 @@ func ClassifyPayload(err error) (int, string, string) {
 		return 403, e.Message, "PERMISSION_DENIED"
 	case KindAccountRestricted:
 		return 403, e.Message, "PERMISSION_DENIED"
+	case KindModelUnavailable:
+		status := e.Status
+		if status == 0 {
+			status = 403
+		}
+		return status, e.Message, "PERMISSION_DENIED"
 	case KindAuth:
 		return 403, e.Message, "PERMISSION_DENIED"
 	case KindUsageLimit:

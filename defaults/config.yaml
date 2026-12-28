@@ -33,6 +33,17 @@ meow_wrap:
   enabled: false
   custom_persona: ""
 
+# 输出增强与断连缓存回放策略
+enhancements:
+  # 隐藏原生思维链（仅将 gc[16][0] 的 mode=1 关为 0，完整保留思考档位/预算，不影响深度思考智力）
+  hide_native_thinking:
+    enabled: false
+  # 透明断连缓存回放（按请求内容指纹后台续收并一次性回放，适配未改造客户端）
+  cache_replay:
+    enabled: false
+    ttl_seconds: 600
+    max_entries: 20
+
 # OpenAI / Claude 协议兼容层 (/v1/chat/completions 与 /v1/messages)
 # - default_model: 客户端请求 gpt-* / o1* / chatgpt-* / claude-* 等家族模型名时
 #   回退到的 Gemini 模型；直接填 Gemini 模型名（含抗截断变体）则原样透传。

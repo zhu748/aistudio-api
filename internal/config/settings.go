@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -663,7 +664,14 @@ func WriteYAML(text string) error {
 	return err
 }
 
-func writeYAMLLocked(path string, raw []byte) error {
+func isInPlaceFallbackRenameErr(err error) bool {
+	return errors.Is(err, syscall.EBUSY) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
+}
+
+func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath string) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -690,12 +698,37 @@ func writeYAMLLocked(path string, raw []byte) error {
 		os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameFn(tmpName, path); err != nil {
 		os.Remove(tmpName)
-		return err
+		if !isInPlaceFallbackRenameErr(err) {
+			return err
+		}
+		info, statErr := os.Lstat(path)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return err
+		}
+		f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			return err
+		}
+		if _, werr := f.Write(raw); werr != nil {
+			f.Close()
+			return werr
+		}
+		if serr := f.Sync(); serr != nil {
+			f.Close()
+			return serr
+		}
+		if cerr := f.Close(); cerr != nil {
+			return cerr
+		}
 	}
 	Invalidate()
 	return nil
+}
+
+func writeYAMLLocked(path string, raw []byte) error {
+	return writeYAMLFile(path, raw, os.Rename)
 }
 
 // APIKeyItem is a configured key entry.

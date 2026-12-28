@@ -107,7 +107,12 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	anti := parseAntiTruncationHeader(r)
 	singleToolCall := raw["parallel_tool_calls"] == false
-	if streamRequested(raw) {
+	stream := streamRequested(raw)
+	r = s.maybeAttachCacheReplay(r, "openai", model, stream, raw, anti, map[string]any{
+		"include_usage":    includeUsage,
+		"single_tool_call": singleToolCall,
+	})
+	if stream {
 		if singleToolCall {
 			r = r.WithContext(application.WithSingleChatToolCall(r.Context()))
 		}
@@ -157,7 +162,9 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	activateResume(r.Context())
 	r = r.WithContext(application.WithClaudeToolChoice(r.Context(), raw))
 	anti := parseAntiTruncationHeader(r)
-	if streamRequested(raw) {
+	stream := streamRequested(raw)
+	r = s.maybeAttachCacheReplay(r, "claude", model, stream, raw, anti, nil)
+	if stream {
 		s.serveModelStream(w, r, req, anti, model, false)
 		return
 	}
@@ -188,7 +195,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	activateResume(r.Context())
 	r = r.WithContext(application.WithResponsesOptions(r.Context(), application.BuildResponsesOptions(raw, req)))
 	anti := parseAntiTruncationHeader(r)
-	if streamRequested(raw) {
+	stream := streamRequested(raw)
+	r = s.maybeAttachCacheReplay(r, "responses", model, stream, raw, anti, nil)
+	if stream {
 		s.serveModelStream(w, r, req, anti, model, false)
 		return
 	}

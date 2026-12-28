@@ -544,7 +544,7 @@ func (s *Server) writeAccountActivation(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if s.Rotator != nil {
-		s.Rotator.ClearCooldown(id, "")
+		s.Rotator.ClearCooldownPreserveDrip(id, "")
 	}
 	if check == nil {
 		s.writeJSON(w, 200, accountResponse(meta, s.isAdminPasswordSession(r)))

@@ -44,26 +44,34 @@ type ModelDailyStats struct {
 	lastRateLimitObserved time.Time
 }
 
+// UnsupportedModelEntry records a temporary per-account per-model isolation window.
+type UnsupportedModelEntry struct {
+	Until      float64 `json:"until"`
+	Reason     string  `json:"reason,omitempty"`
+	RecordedAt string  `json:"recorded_at,omitempty"`
+}
+
 // Stats is the persisted per-account scheduling state.
 type Stats struct {
-	AccountID           string                      `json:"account_id"`
-	TotalRequests       int                         `json:"total_requests"`
-	TotalSuccess        int                         `json:"total_success"`
-	TotalRateLimited    int                         `json:"total_rate_limited"`
-	TotalErrors         int                         `json:"total_errors"`
-	AuthErrors          int                         `json:"auth_errors"`
-	LastUsed            *string                     `json:"last_used"`
-	LastRateLimited     *string                     `json:"last_rate_limited"`
-	LastAuthError       *string                     `json:"last_auth_error"`
-	SessionExpired      bool                        `json:"session_expired"`
-	LastSessionExpired  *string                     `json:"last_session_expired"`
-	SessionExpiredUntil float64                     `json:"session_expired_until,omitempty"`
-	SessionExpiredCount int                         `json:"session_expired_count,omitempty"`
-	NetworkFaults       int                         `json:"network_faults,omitempty"`
-	LastNetworkFault    *string                     `json:"last_network_fault,omitempty"`
-	NetworkAvoidUntil   float64                     `json:"network_avoid_until,omitempty"`
-	DailyDateLA         string                      `json:"daily_date_la"`
-	DailyModels         map[string]*ModelDailyStats `json:"daily_models"`
+	AccountID           string                           `json:"account_id"`
+	TotalRequests       int                              `json:"total_requests"`
+	TotalSuccess        int                              `json:"total_success"`
+	TotalRateLimited    int                              `json:"total_rate_limited"`
+	TotalErrors         int                              `json:"total_errors"`
+	AuthErrors          int                              `json:"auth_errors"`
+	LastUsed            *string                          `json:"last_used"`
+	LastRateLimited     *string                          `json:"last_rate_limited"`
+	LastAuthError       *string                          `json:"last_auth_error"`
+	SessionExpired      bool                             `json:"session_expired"`
+	LastSessionExpired  *string                          `json:"last_session_expired"`
+	SessionExpiredUntil float64                          `json:"session_expired_until,omitempty"`
+	SessionExpiredCount int                              `json:"session_expired_count,omitempty"`
+	NetworkFaults       int                              `json:"network_faults,omitempty"`
+	LastNetworkFault    *string                          `json:"last_network_fault,omitempty"`
+	NetworkAvoidUntil   float64                          `json:"network_avoid_until,omitempty"`
+	UnsupportedModels   map[string]UnsupportedModelEntry `json:"unsupported_models,omitempty"`
+	DailyDateLA         string                           `json:"daily_date_la"`
+	DailyModels         map[string]*ModelDailyStats      `json:"daily_models"`
 
 	lastAuthErrorObserved time.Time
 }
@@ -98,6 +106,7 @@ type Rotator struct {
 	stateGen        uint64
 	savedGen        uint64
 	quotaSiblingsFn func(string) []string
+	isPaidModelFn   func(string) bool
 }
 
 // SetQuotaSiblingsProvider registers a lookup returning model IDs sharing an upstream quota bucket.
@@ -105,6 +114,14 @@ type Rotator struct {
 func (r *Rotator) SetQuotaSiblingsProvider(fn func(string) []string) {
 	r.mu.Lock()
 	r.quotaSiblingsFn = fn
+	r.mu.Unlock()
+}
+
+// SetPaidModelProvider registers a lookup indicating whether a model requires a paid tier
+// so Pro_Trial accounts can be softly deprioritized behind paid Pro/Ultra accounts.
+func (r *Rotator) SetPaidModelProvider(fn func(string) bool) {
+	r.mu.Lock()
+	r.isPaidModelFn = fn
 	r.mu.Unlock()
 }
 
@@ -149,7 +166,7 @@ func (r *Rotator) refreshConfig() {
 func loadConfig(doc map[string]any) Config {
 	c := Config{
 		MaxRetries: 5, Strategy: "sticky", StickinessBonus: 400, StickinessThreshold: 0.8,
-		DripPenalty: 500, TierWeights: map[string]float64{"free": 0, "plus": 0.5, "pro": 1, "ultra": 2, "ultra_20x": 3},
+		DripPenalty: 500, TierWeights: map[string]float64{"free": 0, "plus": 0.5, "pro_trial": 0.75, "pro": 1, "ultra": 2, "ultra_20x": 3},
 	}
 	c.Cooldowns.RateLimitedShort = 60
 	c.Cooldowns.RateLimitedDrip = 300
@@ -605,6 +622,95 @@ func (s *Stats) isSessionExpiredActive(now time.Time) bool {
 	return true
 }
 
+func (s *Stats) isModelUnsupportedLocked(model string, now float64) bool {
+	if s == nil || model == "" || len(s.UnsupportedModels) == 0 {
+		return false
+	}
+	key := normalizeModelKey(model)
+	entry, ok := s.UnsupportedModels[key]
+	if !ok {
+		return false
+	}
+	if entry.Until > 0 && now >= entry.Until {
+		delete(s.UnsupportedModels, key)
+		return false
+	}
+	return true
+}
+
+// RecordModelUnsupported temporarily isolates a single (accountID, model) pair
+// without penalizing or blocking other models on the same account.
+func (r *Rotator) RecordModelUnsupported(accountID, model, reason string, ttl time.Duration) {
+	if accountID == "" || model == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	key := normalizeModelKey(model)
+	now := time.Now()
+	r.mu.Lock()
+	s := r.ensure(accountID)
+	if s.UnsupportedModels == nil {
+		s.UnsupportedModels = map[string]UnsupportedModelEntry{}
+	}
+	s.UnsupportedModels[key] = UnsupportedModelEntry{
+		Until:      float64(now.Add(ttl).Unix()),
+		Reason:     strings.TrimSpace(reason),
+		RecordedAt: now.UTC().Format("2006-01-02 15:04:05"),
+	}
+	r.stateGen++
+	r.mu.Unlock()
+	r.flushState()
+}
+
+// IsModelUnsupported reports whether (accountID, model) is currently isolated.
+func (r *Rotator) IsModelUnsupported(accountID, model string) bool {
+	if accountID == "" || model == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.stats[accountID]
+	return s.isModelUnsupportedLocked(model, float64(time.Now().Unix()))
+}
+
+// ClearModelUnsupported clears active isolation entries for one model or all models on an account.
+func (r *Rotator) ClearModelUnsupported(accountID, model string) bool {
+	r.mu.Lock()
+	key := ""
+	if model != "" {
+		key = normalizeModelKey(model)
+	}
+	changed := false
+	for id, s := range r.stats {
+		if s == nil || len(s.UnsupportedModels) == 0 {
+			continue
+		}
+		if accountID != "" && id != accountID {
+			continue
+		}
+		if key == "" {
+			s.UnsupportedModels = nil
+			changed = true
+		} else if _, ok := s.UnsupportedModels[key]; ok {
+			delete(s.UnsupportedModels, key)
+			if len(s.UnsupportedModels) == 0 {
+				s.UnsupportedModels = nil
+			}
+			changed = true
+		}
+	}
+	if changed {
+		r.stateGen++
+	}
+	r.mu.Unlock()
+	if changed {
+		r.flushState()
+	}
+	return changed
+}
+
 func (r *Rotator) isAvailable(accountID, model string) bool {
 	s := r.ensure(accountID)
 	nowTime := time.Now()
@@ -613,6 +719,9 @@ func (r *Rotator) isAvailable(accountID, model string) bool {
 	}
 	r.resetIfStaleDayLocked(s)
 	now := float64(nowTime.Unix())
+	if s.isModelUnsupportedLocked(model, now) {
+		return false
+	}
 	for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
 		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
 			return false
@@ -774,7 +883,11 @@ func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
 			}
 		}
 	}
-	score := exhaustion*1000 + tierWeight*150 + float64(d.Requests)*5 + float64(s.AuthErrors)*200 + float64(d.Errors)*20
+	dailyErrorPenalty := math.Min(200, float64(d.Errors)*20)
+	score := exhaustion*1000 + tierWeight*150 + float64(d.Requests)*5 + float64(s.AuthErrors)*200 + dailyErrorPenalty
+	if strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial") && r.isPaidModelFn != nil && r.isPaidModelFn(model) {
+		score += 600
+	}
 	if d.DripMode {
 		score += r.cfg.DripPenalty
 	}
@@ -1166,13 +1279,31 @@ func (r *Rotator) clearCooldown(accountID, model string, preserveDrip bool) []st
 				s.NetworkAvoidUntil = 0
 				if !preserveDrip {
 					s.NetworkFaults = 0
+					if len(s.UnsupportedModels) > 0 {
+						s.UnsupportedModels = nil
+					}
 				}
 				markTouched(id)
+			} else if !preserveDrip && len(s.UnsupportedModels) > 0 {
+				s.UnsupportedModels = nil
+				markTouched(id)
 			}
-		} else if s.AuthErrors > 0 || s.NetworkAvoidUntil > 0 {
-			s.AuthErrors = 0
-			s.NetworkAvoidUntil = 0
-			markTouched(id)
+		} else {
+			if s.AuthErrors > 0 || s.NetworkAvoidUntil > 0 {
+				s.AuthErrors = 0
+				s.NetworkAvoidUntil = 0
+				markTouched(id)
+			}
+			if !preserveDrip && len(s.UnsupportedModels) > 0 {
+				norm := normalizeModelKey(model)
+				if _, ok := s.UnsupportedModels[norm]; ok {
+					delete(s.UnsupportedModels, norm)
+					if len(s.UnsupportedModels) == 0 {
+						s.UnsupportedModels = nil
+					}
+					markTouched(id)
+				}
+			}
 		}
 		for key, d := range s.DailyModels {
 			if d == nil {
@@ -1315,37 +1446,38 @@ func (r *Rotator) HealthSummary(all []accounts.HealthMeta) map[string]AccountHea
 // AccountStatus is the full account row shared by /rotation and /stats.
 // Keep fields in sorted JSON key order, including nulls and empty maps.
 type AccountStatus struct {
-	AuthErrors                int                     `json:"auth_errors"`
-	AuthUser                  string                  `json:"auth_user"`
-	Availability              string                  `json:"availability"`
-	CooldownRemaining         int                     `json:"cooldown_remaining"`
-	Email                     *string                 `json:"email"`
-	Enabled                   bool                    `json:"enabled"`
-	Errors                    int                     `json:"errors"`
-	Group                     string                  `json:"group"`
-	IsAvailable               bool                    `json:"is_available"`
-	LastRateLimited           *string                 `json:"last_rate_limited"`
-	LastUsed                  *string                 `json:"last_used"`
-	ModelCooldowns            map[string]int          `json:"model_cooldowns"`
-	ModelDripMode             map[string]bool         `json:"model_drip_mode"`
-	ModelRateLimited          map[string]int          `json:"model_rate_limited"`
-	ModelRequests             map[string]int          `json:"model_requests"`
-	Name                      string                  `json:"name"`
-	NetworkAvoidUntil         float64                 `json:"network_avoid_until,omitempty"`
-	Notes                     string                  `json:"notes"`
-	RateLimited               int                     `json:"rate_limited"`
-	Requests                  int                     `json:"requests"`
-	SessionExpired            bool                    `json:"session_expired"`
-	SessionExpiredUntil       float64                 `json:"session_expired_until,omitempty"`
-	Success                   int                     `json:"success"`
-	Tier                      string                  `json:"tier"`
-	TodayModels               map[string]*ModelReport `json:"today_models"`
-	TodayTotalRateLimited     int                     `json:"today_total_rate_limited"`
-	TodayTotalReasoningTokens int                     `json:"today_total_reasoning_tokens"`
-	TodayTotalRequests        int                     `json:"today_total_requests"`
-	TodayTotalSuccess         int                     `json:"today_total_success"`
-	TodayTotalTokens          int                     `json:"today_total_tokens"`
-	VerificationRequired      bool                    `json:"verification_required"`
+	AuthErrors                int                              `json:"auth_errors"`
+	AuthUser                  string                           `json:"auth_user"`
+	Availability              string                           `json:"availability"`
+	CooldownRemaining         int                              `json:"cooldown_remaining"`
+	Email                     *string                          `json:"email"`
+	Enabled                   bool                             `json:"enabled"`
+	Errors                    int                              `json:"errors"`
+	Group                     string                           `json:"group"`
+	IsAvailable               bool                             `json:"is_available"`
+	LastRateLimited           *string                          `json:"last_rate_limited"`
+	LastUsed                  *string                          `json:"last_used"`
+	ModelCooldowns            map[string]int                   `json:"model_cooldowns"`
+	ModelDripMode             map[string]bool                  `json:"model_drip_mode"`
+	ModelRateLimited          map[string]int                   `json:"model_rate_limited"`
+	ModelRequests             map[string]int                   `json:"model_requests"`
+	Name                      string                           `json:"name"`
+	NetworkAvoidUntil         float64                          `json:"network_avoid_until,omitempty"`
+	Notes                     string                           `json:"notes"`
+	RateLimited               int                              `json:"rate_limited"`
+	Requests                  int                              `json:"requests"`
+	SessionExpired            bool                             `json:"session_expired"`
+	SessionExpiredUntil       float64                          `json:"session_expired_until,omitempty"`
+	Success                   int                              `json:"success"`
+	Tier                      string                           `json:"tier"`
+	TodayModels               map[string]*ModelReport          `json:"today_models"`
+	TodayTotalRateLimited     int                              `json:"today_total_rate_limited"`
+	TodayTotalReasoningTokens int                              `json:"today_total_reasoning_tokens"`
+	TodayTotalRequests        int                              `json:"today_total_requests"`
+	TodayTotalSuccess         int                              `json:"today_total_success"`
+	TodayTotalTokens          int                              `json:"today_total_tokens"`
+	UnsupportedModels         map[string]UnsupportedModelEntry `json:"unsupported_models,omitempty"`
+	VerificationRequired      bool                             `json:"verification_required"`
 }
 
 // AllStats returns the full scheduling report.
@@ -1536,6 +1668,16 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 		if s.NetworkAvoidUntil > report.nowUnix {
 			networkAvoidUntil = s.NetworkAvoidUntil
 		}
+		var unsupported map[string]UnsupportedModelEntry
+		for mk, entry := range s.UnsupportedModels {
+			if entry.Until > 0 && report.nowUnix >= entry.Until {
+				continue
+			}
+			if unsupported == nil {
+				unsupported = map[string]UnsupportedModelEntry{}
+			}
+			unsupported[mk] = entry
+		}
 		report.Accounts[m.ID] = AccountStatus{
 			Name: m.Name, Email: m.Email, AuthUser: m.AuthUser, Tier: m.Tier,
 			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
@@ -1551,6 +1693,7 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			CooldownRemaining: maxCooldown, ModelCooldowns: modelCooldowns,
 			ModelRequests: modelRequests, ModelRateLimited: modelRateLimited,
 			ModelDripMode: modelDripMode, TodayModels: today,
+			UnsupportedModels: unsupported,
 		}
 	}
 	return report

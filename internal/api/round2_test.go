@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -165,21 +166,115 @@ func TestAuthVerifyHardeningAndRateLimit(t *testing.T) {
 		t.Fatalf("expected 401 when passing password in ?key= query param, got %d", recQ.Code)
 	}
 
-	// Repeated failures from same IP must eventually trigger 429 rate-limit.
-	got429 := false
+	// Repeating the exact same stale password must NOT lock out the client.
 	for i := 0; i < 15; i++ {
 		r := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
 		r.RemoteAddr = "198.51.100.8:22222"
-		r.Header.Set("Authorization", "Bearer wrong")
+		r.Header.Set("Authorization", "Bearer stale-same")
+		w := httptest.NewRecorder()
+		h2.ServeHTTP(w, r)
+		if w.Code != 401 {
+			t.Fatalf("repeated identical wrong token at attempt %d got %d, want 401", i+1, w.Code)
+		}
+	}
+
+	// 10 distinct wrong passwords from same IP must trigger 429 with Retry-After.
+	got429 := false
+	for i := 0; i < 15; i++ {
+		r := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
+		r.RemoteAddr = "198.51.100.9:22222"
+		r.Header.Set("Authorization", fmt.Sprintf("Bearer wrong-%d", i))
 		w := httptest.NewRecorder()
 		h2.ServeHTTP(w, r)
 		if w.Code == 429 {
+			if w.Header().Get("Retry-After") == "" {
+				t.Fatalf("expected Retry-After header on 429 lockout")
+			}
 			got429 = true
 			break
 		}
 	}
 	if !got429 {
-		t.Fatalf("expected /auth/verify to rate-limit repeated failed attempts with 429")
+		t.Fatalf("expected /auth/verify to rate-limit 10 distinct wrong passwords with 429")
+	}
+}
+
+func TestAdminCSRFAndSecurityHeaders(t *testing.T) {
+	srv, _ := newTestServer(t, "secret99")
+	h := srv.Handler()
+
+	// Cross-origin Origin on state-changing admin route -> 403.
+	cross := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"secret99"}`))
+	cross.Host = "127.0.0.1:8080"
+	cross.Header.Set("Origin", "https://evil.example")
+	recCross := httptest.NewRecorder()
+	h.ServeHTTP(recCross, cross)
+	if recCross.Code != 403 {
+		t.Fatalf("cross-origin admin POST got %d, want 403", recCross.Code)
+	}
+	if recCross.Header().Get("X-Content-Type-Options") != "nosniff" || recCross.Header().Get("X-Frame-Options") != "DENY" || recCross.Header().Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("missing security headers: %v", recCross.Header())
+	}
+
+	// Cross-site Sec-Fetch-Site -> 403.
+	sfs := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"secret99"}`))
+	sfs.Host = "127.0.0.1:8080"
+	sfs.Header.Set("Sec-Fetch-Site", "cross-site")
+	recSFS := httptest.NewRecorder()
+	h.ServeHTTP(recSFS, sfs)
+	if recSFS.Code != 403 {
+		t.Fatalf("cross-site Sec-Fetch-Site POST got %d, want 403", recSFS.Code)
+	}
+
+	// Same-origin HTTP LAN access -> allowed.
+	same := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"secret99"}`))
+	same.Host = "192.168.1.20:8080"
+	same.Header.Set("Origin", "http://192.168.1.20:8080")
+	same.Header.Set("Sec-Fetch-Site", "same-origin")
+	recSame := httptest.NewRecorder()
+	h.ServeHTTP(recSame, same)
+	if recSame.Code != 200 {
+		t.Fatalf("same-origin LAN admin POST got %d: %s", recSame.Code, recSame.Body.String())
+	}
+
+	// Non-browser CLI call without Origin/Sec-Fetch-Site -> allowed.
+	cli := httptest.NewRequest(http.MethodPost, "/auth/session", strings.NewReader(`{"password":"secret99"}`))
+	cli.Host = "127.0.0.1:8080"
+	recCLI := httptest.NewRecorder()
+	h.ServeHTTP(recCLI, cli)
+	if recCLI.Code != 200 {
+		t.Fatalf("CLI admin POST got %d: %s", recCLI.Code, recCLI.Body.String())
+	}
+}
+
+func TestActivateAccountPreservesCooldownAndUnsupported(t *testing.T) {
+	srv, _ := newTestServer(t, "secret99")
+	if err := srv.Store.Create(accounts.Meta{ID: "acct_a", Name: "A", Enabled: true, Tier: "Pro"}, map[string]string{"SID": "s1", "SAPISID": "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store.Create(accounts.Meta{ID: "acct_b", Name: "B", Enabled: true, Tier: "Pro"}, map[string]string{"SID": "s2", "SAPISID": "p2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store.SetActive("acct_b"); err != nil {
+		t.Fatal(err)
+	}
+	srv.Rotator.RecordRateLimited("acct_a", "gemini-4-neon")
+	srv.Rotator.RecordModelUnsupported("acct_a", "gemini-4-carbon", "forbidden", 24*time.Hour)
+	srv.Rotator.RecordSessionExpired("acct_a", true)
+
+	rec := httptest.NewRecorder()
+	srv.writeAccountActivation(rec, httptest.NewRequest(http.MethodPost, "/accounts/acct_a/activate", nil), "acct_a", nil)
+	if rec.Code != 200 {
+		t.Fatalf("activate status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if srv.Rotator.IsSessionExpired("acct_a") {
+		t.Fatal("activating account should clear session_expired")
+	}
+	if srv.Rotator.IsAccountAvailable("acct_a", "gemini-4-neon") {
+		t.Fatal("activating account must preserve active 429 cooldown")
+	}
+	if !srv.Rotator.IsModelUnsupported("acct_a", "gemini-4-carbon") {
+		t.Fatal("activating account must preserve unsupported_models entry")
 	}
 }
 

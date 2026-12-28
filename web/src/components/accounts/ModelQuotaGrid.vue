@@ -4,6 +4,7 @@ import { stringifyQuery, useLink, useRouter, type RouteLocationRaw } from 'vue-r
 import { useAccountsStore } from '@/stores/accounts.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { formatAccountTime } from '@/utils/format.ts'
+import { cacheHitRate } from '@/utils/requests.ts'
 import { Flame, RotateCcw, Brain, Database } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -183,7 +184,7 @@ const modelRows = computed(() => {
             title="命中缓存 Token"
           >
             <Database class="w-2.5 h-2.5" />
-            <span>{{ detail.cached_tokens.toLocaleString() }}</span>
+            <span>{{ detail.cached_tokens.toLocaleString() }}<template v-if="cacheHitRate(detail.cached_tokens, detail.prompt_tokens)"> {{ cacheHitRate(detail.cached_tokens, detail.prompt_tokens) }}</template></span>
           </span>
         </div>
       </div>

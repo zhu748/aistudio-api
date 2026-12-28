@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"aistudioapi/internal/config"
 	"aistudioapi/internal/modeldefs"
 )
 
@@ -276,7 +277,11 @@ func Encode(req *Request) string {
 	body[IdxContents] = contents
 	body[IdxSafetySettings] = req.SafetySettings
 	if req.GenerationConfig != nil {
-		body[IdxGenerationConfig] = req.GenerationConfig.Values
+		gcVals := req.GenerationConfig.Values
+		if config.HideNativeThinking() {
+			gcVals = applyHideNativeThinking(gcVals)
+		}
+		body[IdxGenerationConfig] = gcVals
 	} else {
 		body[IdxGenerationConfig] = nil
 	}
@@ -326,6 +331,38 @@ func Encode(req *Request) string {
 		}
 	}
 	return CompactJSON(body)
+}
+
+// applyHideNativeThinking clears gc[16][0] (mode=1 / includeThoughts) without
+// mutating caller slices. When level/budget slots are present they are kept so
+// internal reasoning strength is unchanged; otherwise gc[16] is cleared.
+func applyHideNativeThinking(gcVals []any) []any {
+	if len(gcVals) <= GCThinkingConfig {
+		return gcVals
+	}
+	tc, ok := gcVals[GCThinkingConfig].([]any)
+	if !ok || len(tc) == 0 {
+		return gcVals
+	}
+	if mode, ok := asInt(tc[ThinkingModeSlot]); !ok || mode != 1 {
+		return gcVals
+	}
+	updatedGC := slices.Clone(gcVals)
+	hasOther := false
+	for _, v := range tc[1:] {
+		if v != nil {
+			hasOther = true
+			break
+		}
+	}
+	if hasOther {
+		updatedTC := slices.Clone(tc)
+		updatedTC[ThinkingModeSlot] = 0
+		updatedGC[GCThinkingConfig] = updatedTC
+		return updatedGC
+	}
+	updatedGC[GCThinkingConfig] = nil
+	return TrimTrailingNil(updatedGC)
 }
 
 func timezoneName() string {

@@ -6,6 +6,7 @@ import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import { dashboardTimeFormat, formatCount, formatMsAsSeconds, formatPercent } from '@/components/dashboard/metricFormat.ts'
+import { cacheHitRate } from '@/utils/requests.ts'
 import AccountHealth from '@/components/dashboard/AccountHealth.vue'
 import StatsTables from '@/components/dashboard/StatsTables.vue'
 import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
@@ -215,7 +216,7 @@ watch(
         </p>
         <p class="flex gap-3 tabular-nums">
           <span>思考 Token {{ formatCount(stats.totals.reasoning_tokens) }}</span>
-          <span>缓存 Token {{ formatCount(stats.totals.cached_tokens) }}</span>
+          <span>缓存 Token {{ formatCount(stats.totals.cached_tokens) }}<template v-if="cacheHitRate(stats.totals.cached_tokens, stats.totals.prompt_tokens)"> {{ cacheHitRate(stats.totals.cached_tokens, stats.totals.prompt_tokens) }}</template></span>
         </p>
         <Button
           v-if="stats.totals.rate_limited > 0"

@@ -105,6 +105,22 @@ async function handleDetectTier() {
     detectingTier.value = false
   }
 }
+
+const clearingUnsupported = ref<string | null>(null)
+const unsupportedModels = computed(() => {
+  const raw = props.account.unsupported_models
+  if (!raw) return []
+  return Object.entries(raw).map(([model, info]) => ({ model, reason: info?.reason || '该账号暂不支持此模型' }))
+})
+
+async function handleClearUnsupported(model: string) {
+  clearingUnsupported.value = model
+  try {
+    await accountsStore.clearModelUnsupported(props.account.id, model)
+  } finally {
+    clearingUnsupported.value = null
+  }
+}
 </script>
 
 <template>
@@ -256,6 +272,19 @@ async function handleDetectTier() {
               <Globe class="w-2.5 h-2.5 text-sky-500" />
               <span>{{ proxyShort }}</span>
             </span>
+
+            <!-- Per-Model Unsupported Isolation Badges -->
+            <button
+              v-for="item in unsupportedModels"
+              :key="item.model"
+              type="button"
+              :disabled="clearingUnsupported === item.model || !!accountsStore.batchAction"
+              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium text-rose-700 bg-rose-50 border border-rose-200/80 hover:bg-rose-100 cursor-pointer shrink-0 disabled:opacity-50"
+              :title="`${item.reason} · 点击解除该模型隔离`"
+              @click="handleClearUnsupported(item.model)"
+            >
+              <span>不支持: {{ item.model }} ×</span>
+            </button>
           </div>
 
           <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-slate-600">

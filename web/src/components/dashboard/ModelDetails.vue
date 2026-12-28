@@ -3,6 +3,7 @@ import { ArrowUpRight } from 'lucide-vue-next'
 import type { ModelStatItem } from '@/types/stats.ts'
 import ModelAccounts from './ModelAccounts.vue'
 import { formatCount, formatMsAsSeconds } from './metricFormat.ts'
+import { cacheHitRate } from '@/utils/requests.ts'
 import type { ModelLinks, useModelLinks } from './useModelLinks.ts'
 
 defineProps<{
@@ -26,7 +27,7 @@ defineProps<{
         <span>输入 {{ formatCount(details.prompt_tokens) }}</span>
         <span>输出 {{ formatCount(details.completion_tokens) }}</span>
         <span>思考 {{ formatCount(details.reasoning_tokens) }}</span>
-        <span>缓存 {{ formatCount(details.cached_tokens) }}</span>
+        <span>缓存 {{ formatCount(details.cached_tokens) }}<template v-if="cacheHitRate(details.cached_tokens, details.prompt_tokens)"> {{ cacheHitRate(details.cached_tokens, details.prompt_tokens) }}</template></span>
         <span>总耗时 P50 {{ formatMsAsSeconds(details.latency_p50_ms) }}</span>
         <span>首包 P95 {{ formatMsAsSeconds(details.first_byte_p95_ms) }}</span>
         <a
