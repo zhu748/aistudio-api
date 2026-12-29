@@ -281,7 +281,7 @@ bun scripts/verify_static_assets.mjs static static
 
 ## 延伸文档
 
-- [代码审查与修复报告](docs/CODE_REVIEW_2026-11.md)（后续审查统一追加到此文件）
+- [代码审查总结](docs/CODE_REVIEW_2026-11.md)（旧版与 Go 版第 1–338 轮，含实测结果和逐轮原文链接）
 - [系统架构说明](docs/ARCHITECTURE.md)
 - [Wire 协议规格](docs/WIRE_SPECIFICATION.md)
 - [WAA 证明签名架构](docs/WAA_VM_ARCHITECTURE.md)
