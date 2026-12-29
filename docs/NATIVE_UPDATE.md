@@ -57,6 +57,6 @@ export AISTUDIO_NATIVE_HTTPS_PROXY=http://127.0.0.1:3128
 
 ## 维护者：构建与来源证明
 
-[原生工作流](../.github/workflows/native.yml) 仅在官方仓库 main 推送上运行。只读任务从干净检出构建带 `aistudio_native` 标签、内嵌控制台的 linux/amd64 与 linux/arm64 网关。独立发布任务不运行上传程序，通过 [actions/attest](https://github.com/actions/attest) 和 GitHub OIDC 自动为程序和清单生成同一份 SLSA 来源证明，打包为公开 GHCR 的独立原生标签，不改 Docker 镜像别名。发布需要 GitHub 授予工作流 `id-token:write`、`attestations:write`、`packages:write`；不需要个人写令牌。中间构建附件仅保留一天，不作更新来源。过期或部分重跑导致缺少本次尝试的文件时，需重跑整套原生工作流。
+[原生工作流](../.github/workflows/native-gateway.yml) 仅在官方仓库 main 推送上运行。只读任务从干净检出构建带 `aistudio_native` 标签、内嵌控制台的 linux/amd64 与 linux/arm64 网关。独立发布任务不运行上传程序，通过 [actions/attest](https://github.com/actions/attest) 和 GitHub OIDC 自动为程序和清单生成同一份 SLSA 来源证明，打包为公开 GHCR 的独立原生标签，不改 Docker 镜像别名。发布需要 GitHub 授予工作流 `id-token:write`、`attestations:write`、`packages:write`；不需要个人写令牌。中间构建附件仅保留一天，不作更新来源。过期或部分重跑导致缺少本次尝试的文件时，需重跑整套原生工作流。
 
 启动器通过 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify) 离线核对仓库与所有者 ID、GitHub 托管环境、工作流身份、push 事件、main、完整 SHA、运行 ID、尝试序号以及两份文件的摘要。只有兼容现有数据与回退的构建才能使用清单 `data_schema:1`。没有本项目匹配的证明或公开文件时不会降级为只校验哈希。

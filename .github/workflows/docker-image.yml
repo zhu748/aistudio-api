@@ -20,7 +20,7 @@ jobs:
   quality:
     name: Release Quality
     if: github.event_name != 'pull_request' && !github.event.deleted
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/quality-ci.yml
     permissions:
       contents: read
       pull-requests: read

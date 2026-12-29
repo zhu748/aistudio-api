@@ -183,14 +183,14 @@ func (m *updateManager) verifiedRun(ctx context.Context, c *updateCheck) (int64,
 			Status, Conclusion, Path, Event string
 		} `json:"workflow_runs"`
 	}
-	if _, reason := m.github(ctx, "/actions/workflows/docker.yml/runs?branch=main&event=push&per_page=1&head_sha="+head, &result, nil); reason != "" {
+	if _, reason := m.github(ctx, "/actions/workflows/docker-image.yml/runs?branch=main&event=push&per_page=1&head_sha="+head, &result, nil); reason != "" {
 		return 0, reason
 	}
 	if len(result.Runs) != 1 {
 		return 0, noVerifiedRun
 	}
 	run := result.Runs[0]
-	const workflow = ".github/workflows/docker.yml"
+	const workflow = ".github/workflows/docker-image.yml"
 	if run.ID <= 0 || run.Attempt < 1 || (run.Path != workflow && run.Path != workflow+"@main" && run.Path != workflow+"@refs/heads/main") ||
 		run.SHA != head || run.Branch != "main" || run.Event != "push" || run.Repository.Name != upstreamRepo || run.HeadRepo.Name != upstreamRepo ||
 		run.Status != "completed" || run.Conclusion != "success" {

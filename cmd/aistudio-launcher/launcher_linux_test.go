@@ -78,7 +78,7 @@ func (f fixtureRelease) RoundTrip(req *http.Request) (*http.Response, error) {
 		switch strings.TrimPrefix(req.URL.Path, "/repos/"+nativeupdate.Repo) {
 		case "/branches/main":
 			value = map[string]any{"name": "main", "commit": map[string]string{"sha": f.Commit}}
-		case "/actions/workflows/native.yml/runs":
+		case "/actions/workflows/native-gateway.yml/runs":
 			if req.URL.Query().Get("head_sha") != f.Commit {
 				return nil, fmt.Errorf("wrong commit")
 			}

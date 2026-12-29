@@ -178,17 +178,17 @@ func (f *mockUpdate) RoundTrip(r *http.Request) (*http.Response, error) {
 		if f.fault == "diverged" {
 			body = strings.ReplaceAll(body, "ahead", "diverged")
 		}
-	case strings.HasSuffix(u.Path, "/actions/workflows/native.yml/runs"):
+	case strings.HasSuffix(u.Path, "/actions/workflows/native-gateway.yml/runs"):
 		if u.Query().Get("head_sha") != updateNew || u.Query().Get("event") != "push" || u.Query().Get("branch") != "main" {
 			f.t.Fatal("native branch binding")
 		}
 		repo := `{"full_name":"zhu748/aistudio-api","id":1486114678,"owner":{"id":212748551}}`
-		body = `{"workflow_runs":[{"id":81,"run_number":2,"run_attempt":1,"head_branch":"main","head_sha":"` + updateNew + `","event":"push","status":"completed","conclusion":"success","path":".github/workflows/native.yml","repository":` + repo + `,"head_repository":` + repo + `}]}`
+		body = `{"workflow_runs":[{"id":81,"run_number":2,"run_attempt":1,"head_branch":"main","head_sha":"` + updateNew + `","event":"push","status":"completed","conclusion":"success","path":".github/workflows/native-gateway.yml","repository":` + repo + `,"head_repository":` + repo + `}]}`
 		switch f.fault {
 		case "working":
 			body = strings.ReplaceAll(body, "completed", "in_progress")
 		case "bad-workflow":
-			body = strings.ReplaceAll(body, "native.yml", "other.yml")
+			body = strings.ReplaceAll(body, "native-gateway.yml", "other.yml")
 		case "fork":
 			body = strings.ReplaceAll(body, "1486114678", "123")
 		case "wrong-head":
@@ -207,16 +207,16 @@ func (f *mockUpdate) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		b, _ := json.Marshal(map[string]any{"jobs": jobs})
 		body = string(b)
-	case strings.HasSuffix(u.Path, "/actions/workflows/docker.yml/runs"):
+	case strings.HasSuffix(u.Path, "/actions/workflows/docker-image.yml/runs"):
 		if u.Query().Get("head_sha") != updateNew || u.Query().Get("branch") != "main" || u.Query().Get("event") != "push" {
 			f.t.Error("not bound to target")
 		}
-		body = `{"workflow_runs":[{"id":42,"run_attempt":2,"path":".github/workflows/docker.yml","head_branch":"main","head_sha":"` + updateNew + `","event":"push","status":"completed","conclusion":"success","repository":{"full_name":"zhu748/aistudio-api"},"head_repository":{"full_name":"zhu748/aistudio-api"}}]}`
+		body = `{"workflow_runs":[{"id":42,"run_attempt":2,"path":".github/workflows/docker-image.yml","head_branch":"main","head_sha":"` + updateNew + `","event":"push","status":"completed","conclusion":"success","repository":{"full_name":"zhu748/aistudio-api"},"head_repository":{"full_name":"zhu748/aistudio-api"}}]}`
 		if f.fault == "fork" {
 			body = strings.ReplaceAll(body, upstreamRepo, "other/fork")
 		}
 		if f.fault == "wrong-path" {
-			body = strings.ReplaceAll(body, "docker.yml", "another.yml")
+			body = strings.ReplaceAll(body, "docker-image.yml", "another.yml")
 		}
 	case strings.HasSuffix(u.Path, "/actions/runs/42/attempts/2/jobs"):
 		var jobs []map[string]any

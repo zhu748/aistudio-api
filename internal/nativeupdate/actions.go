@@ -5,7 +5,7 @@ import (
 	"regexp"
 )
 
-const Workflow = ".github/workflows/native.yml"
+const Workflow = ".github/workflows/native-gateway.yml"
 const RepoID int64 = 1486114678
 const OwnerID int64 = 212748551
 const Waiting = "main 已有新提交，等待对应的 Linux 构建与验证成功。"
@@ -48,7 +48,7 @@ func Current(head string, get func(string, any) string) (Build, string) {
 			Status, Conclusion, Path, Event string
 		} `json:"workflow_runs"`
 	}
-	if reason := get("/actions/workflows/native.yml/runs?branch=main&event=push&per_page=1&head_sha="+head, &result); reason != "" {
+	if reason := get("/actions/workflows/native-gateway.yml/runs?branch=main&event=push&per_page=1&head_sha="+head, &result); reason != "" {
 		return Build{}, reason
 	}
 	if len(result.Runs) != 1 {
