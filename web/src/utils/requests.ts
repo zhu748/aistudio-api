@@ -136,6 +136,7 @@ export const stageLabels: Record<string, string> = {
   streaming: '流式输出',
   response: '发送响应',
   finished: '调用结束',
+  account_switch: '切换账号',
   cache_replay_hit: '缓存回放命中',
 }
 export function cacheHitRate(cached?: unknown, prompt?: unknown): string {

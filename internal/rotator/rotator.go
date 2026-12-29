@@ -3,6 +3,7 @@ package rotator
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path"
@@ -18,28 +19,33 @@ import (
 	"aistudioapi/internal/logging"
 )
 
+// DripExitSuccesses is the number of consecutive clean successes (started after
+// the last observed 429) required before automatically exiting DripMode.
+const DripExitSuccesses = 3
+
 // ModelDailyStats holds per-model per-day statistics.
 type ModelDailyStats struct {
-	Requests            int      `json:"requests"`
-	Success             int      `json:"success"`
-	RateLimited         int      `json:"rate_limited"`
-	RateLimitedTotal    int      `json:"rate_limited_total"`
-	Errors              int      `json:"errors"`
-	PromptTokens        int      `json:"prompt_tokens"`
-	CompletionTokens    int      `json:"completion_tokens"`
-	ReasoningTokens     int      `json:"reasoning_tokens"`
-	CachedTokens        int      `json:"cached_tokens"`
-	TotalTokens         int      `json:"total_tokens"`
-	LastUsed            *string  `json:"last_used"`
-	CooldownUntil       float64  `json:"cooldown_until"`
-	DripMode            bool     `json:"drip_mode"`
-	LastLimitMetric     string   `json:"last_limit_metric,omitempty"`
-	LastLimitValue      *int     `json:"last_limit_value,omitempty"`
-	LastLimitUnit       string   `json:"last_limit_unit,omitempty"`
-	LastLimitDimension  string   `json:"last_limit_dimension,omitempty"`
-	LastLimitReason     string   `json:"last_limit_reason,omitempty"`
-	LastLimitRetryAfter *float64 `json:"last_limit_retry_after,omitempty"`
-	LimitBadge          string   `json:"limit_badge,omitempty"`
+	Requests                int      `json:"requests"`
+	Success                 int      `json:"success"`
+	RateLimited             int      `json:"rate_limited"`
+	RateLimitedTotal        int      `json:"rate_limited_total"`
+	Errors                  int      `json:"errors"`
+	PromptTokens            int      `json:"prompt_tokens"`
+	CompletionTokens        int      `json:"completion_tokens"`
+	ReasoningTokens         int      `json:"reasoning_tokens"`
+	CachedTokens            int      `json:"cached_tokens"`
+	TotalTokens             int      `json:"total_tokens"`
+	LastUsed                *string  `json:"last_used"`
+	CooldownUntil           float64  `json:"cooldown_until"`
+	DripMode                bool     `json:"drip_mode"`
+	ConsecutiveCleanSuccess int      `json:"consecutive_clean_success,omitempty"`
+	LastLimitMetric         string   `json:"last_limit_metric,omitempty"`
+	LastLimitValue          *int     `json:"last_limit_value,omitempty"`
+	LastLimitUnit           string   `json:"last_limit_unit,omitempty"`
+	LastLimitDimension      string   `json:"last_limit_dimension,omitempty"`
+	LastLimitReason         string   `json:"last_limit_reason,omitempty"`
+	LastLimitRetryAfter     *float64 `json:"last_limit_retry_after,omitempty"`
+	LimitBadge              string   `json:"limit_badge,omitempty"`
 
 	lastRateLimitObserved time.Time
 }
@@ -429,6 +435,23 @@ func secondsUntilPacificMidnight(now time.Time) int {
 		return 1
 	}
 	return secs
+}
+
+// NextResetTime returns the upcoming midnight in America/Los_Angeles.
+func NextResetTime(now time.Time) time.Time {
+	loc := pacificLocation()
+	local := now.In(loc)
+	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
+}
+
+// NextResetISO returns the upcoming Pacific midnight timestamp formatted as RFC3339.
+func NextResetISO(now time.Time) string {
+	return NextResetTime(now).Format(time.RFC3339)
+}
+
+// SecondsUntilReset returns seconds until the upcoming Pacific midnight reset.
+func SecondsUntilReset(now time.Time) int {
+	return secondsUntilPacificMidnight(now)
 }
 
 func nowTimestampUTC() string {
@@ -826,22 +849,99 @@ func (r *Rotator) IsSessionExpired(accountID string) bool {
 	return state != nil && state.isSessionExpiredActive(time.Now())
 }
 
+// SelectionDecision explains why the scheduler kept or switched accounts.
+type SelectionDecision struct {
+	SwitchReason   string  `json:"switch_reason"`
+	ReasonDetail   string  `json:"reason_detail,omitempty"`
+	PrevID         string  `json:"prev_id,omitempty"`
+	NextID         string  `json:"next_id,omitempty"`
+	PrevScore      float64 `json:"prev_score,omitempty"`
+	NextScore      float64 `json:"next_score,omitempty"`
+	PrevExhaustion float64 `json:"prev_exhaustion,omitempty"`
+	PrevRequests   int     `json:"prev_requests,omitempty"`
+	PrevQuota      int     `json:"prev_quota,omitempty"`
+	PrevTokens     int     `json:"prev_tokens,omitempty"`
+	PrevTokenLimit int     `json:"prev_token_limit,omitempty"`
+	StickyBonus    float64 `json:"sticky_bonus,omitempty"`
+}
+
 // GetNextAccount selects the best account for a model.
 func (r *Rotator) GetNextAccount(model, currentID, failedID string, requiredTiers []string, activeGroups []string, sessionExpired bool) *accounts.Meta {
-	return r.getNextAccount(model, currentID, failedID, requiredTiers, activeGroups, sessionExpired, nil)
+	next, _ := r.getNextAccount(model, currentID, failedID, requiredTiers, activeGroups, sessionExpired, nil)
+	return next
 }
 
 // NextAvailable excludes failed credential loads for the duration of one selection.
 func (r *Rotator) NextAvailable(model, currentID string, requiredTiers []string, excluded map[string]bool) *accounts.Meta {
+	next, _ := r.getNextAccount(model, currentID, "", requiredTiers, nil, true, excluded)
+	return next
+}
+
+// NextAvailableWithReason selects the best available account and returns the decision reason.
+func (r *Rotator) NextAvailableWithReason(model, currentID string, requiredTiers []string, excluded map[string]bool) (*accounts.Meta, SelectionDecision) {
 	return r.getNextAccount(model, currentID, "", requiredTiers, nil, true, excluded)
 }
 
-func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTiers, activeGroups []string, skipFallback bool, excluded map[string]bool) *accounts.Meta {
+func (r *Rotator) unavailableReasonLocked(all []accounts.Meta, model, currentID, failedID string, requiredTiers, activeGroups []string, excluded map[string]bool, nowTime time.Time) string {
+	var cur *accounts.Meta
+	for i := range all {
+		if all[i].ID == currentID {
+			cur = &all[i]
+			break
+		}
+	}
+	if cur == nil {
+		return "账号不在池中"
+	}
+	if excluded[cur.ID] {
+		return "已被本次尝试排除"
+	}
+	if cur.ID == failedID && failedID != "" {
+		return "刚发生失败"
+	}
+	if !cur.Enabled {
+		return "已停用"
+	}
+	if cur.VerificationRequired {
+		return "待验证"
+	}
+	if len(activeGroups) > 0 && !containsFold(activeGroups, cur.Group) {
+		return "分组不匹配"
+	}
+	if len(requiredTiers) > 0 && !containsFold(requiredTiers, cur.Tier) {
+		return fmt.Sprintf("订阅等级 %s 不满足要求", cur.Tier)
+	}
+	s := r.ensure(cur.ID)
+	if s.isSessionExpiredActive(nowTime) {
+		return "登录态已失效"
+	}
+	r.resetIfStaleDayLocked(s)
+	now := float64(nowTime.Unix())
+	if s.isModelUnsupportedLocked(model, now) {
+		return "当前模型隔离中"
+	}
+	for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
+		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
+			rem := max(1, int(math.Ceil(d.CooldownUntil-now)))
+			if key != normalizeModelKey(model) {
+				return fmt.Sprintf("共享模型 %s 冷却中(%ds)", key, rem)
+			}
+			return fmt.Sprintf("429 冷却中(%ds)", rem)
+		}
+	}
+	return "暂不可用"
+}
+
+func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTiers, activeGroups []string, skipFallback bool, excluded map[string]bool) (*accounts.Meta, SelectionDecision) {
 	r.refreshConfig()
 	all := r.store.List()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	nowTime := time.Now()
+	decision := SelectionDecision{
+		PrevID:      currentID,
+		StickyBonus: r.cfg.StickinessBonus,
+	}
 	var eligible []accounts.Meta
 	for _, m := range all {
 		if excluded[m.ID] || !m.Enabled || m.VerificationRequired {
@@ -867,7 +967,9 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 	}
 	if len(candidates) == 0 {
 		if skipFallback {
-			return nil
+			decision.SwitchReason = "no_candidate"
+			decision.ReasonDetail = "无可用候选账号"
+			return nil, decision
 		}
 		// Fallback among non-expired eligible accounts (e.g. all cooling down),
 		// preferring non-failed accounts whose cooldown ends soonest and never violating tier/group/session rules.
@@ -890,7 +992,10 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 			}
 		}
 		if best != nil {
-			return best
+			decision.NextID = best.ID
+			decision.SwitchReason = "cooldown_fallback"
+			decision.ReasonDetail = "全部候选均在冷却，选取最快恢复账号"
+			return best, decision
 		}
 		// Final single-account fallback: prefer non-failed if available, otherwise non-expired failed account.
 		var failedFallback *accounts.Meta
@@ -899,30 +1004,57 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 			if !r.ensure(m.ID).isSessionExpiredActive(nowTime) {
 				cp := m
 				if m.ID != failedID {
-					return &cp
+					decision.NextID = cp.ID
+					decision.SwitchReason = "cooldown_fallback"
+					decision.ReasonDetail = "无健康候选，兜底选用未过期账号"
+					return &cp, decision
 				}
 				if failedFallback == nil {
 					failedFallback = &cp
 				}
 			}
 		}
-		return failedFallback
+		if failedFallback != nil {
+			decision.NextID = failedFallback.ID
+			decision.SwitchReason = "cooldown_fallback"
+			decision.ReasonDetail = "仅剩当前未过期账号兜底"
+		} else {
+			decision.SwitchReason = "no_candidate"
+			decision.ReasonDetail = "无可用候选账号"
+		}
+		return failedFallback, decision
 	}
 	if r.cfg.Strategy == "round_robin" {
 		// Store.List is sorted by ID, including when the current account was excluded.
+		chosen := candidates[0]
 		for i := range candidates {
 			if candidates[i].ID > currentID {
-				return &candidates[i]
+				chosen = candidates[i]
+				break
 			}
 		}
-		return &candidates[0]
+		decision.NextID = chosen.ID
+		if currentID == "" {
+			decision.SwitchReason = "first_select"
+			decision.ReasonDetail = "轮询策略首次选号"
+		} else if chosen.ID == currentID {
+			decision.SwitchReason = "sticky_kept"
+			decision.ReasonDetail = "轮询策略仅当前账号可用"
+		} else {
+			decision.SwitchReason = "round_robin"
+			decision.ReasonDetail = "策略设为 round_robin 轮询切号"
+		}
+		return &chosen, decision
 	}
 	nowUnix := float64(nowTime.Unix())
 	isPaid := r.isPaidModelFn != nil && r.isPaidModelFn(model)
 	hasUnderThresholdAlt := false
 	hasPaidNonTrialAlt := false
-	for _, m := range candidates {
+	var currentMeta *accounts.Meta
+	for i := range candidates {
+		m := candidates[i]
 		if m.ID == currentID {
+			currentMeta = &candidates[i]
 			continue
 		}
 		isTrial := strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial")
@@ -947,7 +1079,62 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 			best, bestScore = m, s
 		}
 	}
-	return &best
+	decision.NextID = best.ID
+	decision.NextScore = math.Round(bestScore*10) / 10
+	if currentMeta != nil {
+		curD := r.daily(currentMeta.ID, model)
+		curS := r.ensure(currentMeta.ID)
+		curQ := resolveTierQuotaLimits(r.cfg.tierQuotas, currentMeta.Tier, model)
+		curExhaustion := quotaExhaustion(curD, curQ)
+		curScore := r.scoreWithContext(*currentMeta, model, currentID, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime)
+		decision.PrevScore = math.Round(curScore*10) / 10
+		decision.PrevExhaustion = math.Round(curExhaustion*1000) / 1000
+		decision.PrevRequests = curD.Requests
+		decision.PrevQuota = curQ.DailyLimit
+		decision.PrevTokens = curD.TotalTokens
+		decision.PrevTokenLimit = curQ.DailyTokenLimit
+		if best.ID == currentID {
+			decision.SwitchReason = "sticky_kept"
+			decision.ReasonDetail = fmt.Sprintf("保持粘性(req %d/%d, score %.1f)", curD.Requests, curQ.DailyLimit, decision.PrevScore)
+		} else {
+			curTrialOnPaid := strings.EqualFold(strings.TrimSpace(currentMeta.Tier), "Pro_Trial") && isPaid
+			curNetworkAvoided := curS.NetworkAvoidUntil > nowUnix
+			switch {
+			case curD.DripMode:
+				decision.SwitchReason = "drip_mode"
+				decision.ReasonDetail = fmt.Sprintf("当前账号处于滴流模式(需连续 %d 次干净成功退出, 当前 %d/%d)", DripExitSuccesses, curD.ConsecutiveCleanSuccess, DripExitSuccesses)
+			case curS.AuthErrors > 0:
+				decision.SwitchReason = "auth_error"
+				decision.ReasonDetail = fmt.Sprintf("当前账号存在 %d 次认证报错，暂失粘性", curS.AuthErrors)
+			case curNetworkAvoided:
+				decision.SwitchReason = "network_avoid"
+				decision.ReasonDetail = fmt.Sprintf("当前账号处于网络规避期(%ds)", max(1, int(math.Ceil(curS.NetworkAvoidUntil-nowUnix))))
+			case curTrialOnPaid && hasPaidNonTrialAlt:
+				decision.SwitchReason = "trial_paid_model"
+				decision.ReasonDetail = "付费模型优先切至正式 Pro/Ultra 账号（Pro_Trial 降权）"
+			case curExhaustion >= r.cfg.StickinessThreshold && hasUnderThresholdAlt:
+				decision.SwitchReason = "exhausted_threshold"
+				if curQ.DailyTokenLimit > 0 && float64(curD.TotalTokens)/float64(curQ.DailyTokenLimit) >= curExhaustion {
+					decision.ReasonDetail = fmt.Sprintf("Token 用量达阈值 %.0f%%（%d/%d，阈值 %.0f%%）", curExhaustion*100, curD.TotalTokens, curQ.DailyTokenLimit, r.cfg.StickinessThreshold*100)
+				} else {
+					decision.ReasonDetail = fmt.Sprintf("请求配额达阈值 %.0f%%（req %d/%d，阈值 %.0f%%）", curExhaustion*100, curD.Requests, curQ.DailyLimit, r.cfg.StickinessThreshold*100)
+				}
+			case r.cfg.Strategy == "sticky":
+				decision.SwitchReason = "score_beat_sticky"
+				decision.ReasonDetail = fmt.Sprintf("候选分 %.1f 低于当前 %.1f（stickiness_bonus=%.0f）", decision.NextScore, decision.PrevScore, r.cfg.StickinessBonus)
+			default:
+				decision.SwitchReason = "strategy_score"
+				decision.ReasonDetail = fmt.Sprintf("策略 %s 选择更低分账号(%.1f < %.1f)", r.cfg.Strategy, decision.NextScore, decision.PrevScore)
+			}
+		}
+	} else if currentID == "" {
+		decision.SwitchReason = "first_select"
+		decision.ReasonDetail = "首次选取最优账号"
+	} else {
+		decision.SwitchReason = "current_unavailable"
+		decision.ReasonDetail = r.unavailableReasonLocked(all, model, currentID, failedID, requiredTiers, activeGroups, excluded, nowTime)
+	}
+	return &best, decision
 }
 
 func containsFold(list []string, v string) bool {
@@ -1017,6 +1204,7 @@ func (r *Rotator) RecordRateLimitedWithInfo(accountID, model string, info *domai
 	observed := time.Now()
 	nowUnix := float64(observed.Unix())
 	d.lastRateLimitObserved = observed
+	d.ConsecutiveCleanSuccess = 0
 	s := r.ensure(accountID)
 	nowText := observed.UTC().Format("2006-01-02 15:04:05")
 	s.LastRateLimited = &nowText
@@ -1286,6 +1474,14 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 			d.LimitBadge = ""
 			if !d.DripMode {
 				d.RateLimited = 0
+				d.ConsecutiveCleanSuccess = 0
+			} else {
+				d.ConsecutiveCleanSuccess++
+				if d.ConsecutiveCleanSuccess >= DripExitSuccesses {
+					d.DripMode = false
+					d.RateLimited = 0
+					d.ConsecutiveCleanSuccess = 0
+				}
 			}
 		}
 		if !started.Before(s.lastAuthErrorObserved) {
@@ -1312,6 +1508,7 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 		}
 	} else {
 		d.Errors++
+		d.ConsecutiveCleanSuccess = 0
 		s.TotalErrors++
 	}
 	s.TotalRequests++
@@ -1424,6 +1621,7 @@ func (r *Rotator) clearCooldown(accountID, model string, preserveDrip bool) []st
 			d.CooldownUntil = 0
 			d.RateLimited = 0
 			d.DripMode = false
+			d.ConsecutiveCleanSuccess = 0
 			d.LastLimitMetric = ""
 			d.LastLimitValue = nil
 			d.LastLimitUnit = ""

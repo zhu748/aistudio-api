@@ -18,6 +18,7 @@ import (
 	"aistudioapi/internal/gateway"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/modeldefs"
+	"aistudioapi/internal/rotator"
 	"aistudioapi/internal/upstreamdump"
 	"aistudioapi/internal/waa"
 	"aistudioapi/internal/wire"
@@ -46,6 +47,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		s.handleMeowWrap(w, r)
 	case path == "/config/enhancements":
 		s.handleEnhancements(w, r)
+	case path == "/config/rotator":
+		s.handleRotatorConfig(w, r)
+	case path == "/config/rotator/sync-defaults":
+		s.handleRotatorSyncDefaults(w, r)
 	case path == "/config/thinking-levels":
 		s.handleThinkingLevels(w, r)
 	case path == "/config/keepalive":
@@ -90,6 +95,7 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		"dump_to_file":           loggingSettings.DumpToFile,
 		"dump_dir":               loggingSettings.DumpDir,
 		"upstream_snapshot_keep": loggingSettings.UpstreamSnapshotKeep,
+		"rotator_drift_count":    len(config.DetectRotatorDrift(snapshot.Document)),
 	})
 }
 
@@ -774,6 +780,123 @@ func (s *Server) handleEnhancements(w http.ResponseWriter, r *http.Request) {
 		s.cacheReplay.clearCompleted()
 	}
 	resp := s.buildEnhancementsPayload(saved)
+	resp["ok"] = true
+	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
+}
+
+func (s *Server) buildRotatorConfigPayload(snapshot config.Snapshot) map[string]any {
+	defRot, defTQ, _ := config.DefaultRotatorAndQuotas()
+	drift := config.DetectRotatorDrift(snapshot.Document)
+	if drift == nil {
+		drift = []config.RotatorDriftItem{}
+	}
+	now := time.Now()
+	return map[string]any{
+		"yaml_revision": snapshot.Revision,
+		"rotator":       config.EffectiveRotatorMap(snapshot.Document),
+		"tier_quotas":   config.EffectiveTierQuotasMap(snapshot.Document),
+		"defaults": map[string]any{
+			"rotator":     defRot,
+			"tier_quotas": defTQ,
+		},
+		"drift": drift,
+		"reset_info": map[string]any{
+			"timezone":            "America/Los_Angeles",
+			"next_reset_at":       rotator.NextResetISO(now),
+			"seconds_until_reset": rotator.SecondsUntilReset(now),
+		},
+	}
+}
+
+func (s *Server) handleRotatorConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.writeJSON(w, 200, s.protectRevision(r, s.buildRotatorConfigPayload(config.Read()), "yaml_revision"))
+		return
+	}
+	if !s.requireJSONMethod(w, r, http.MethodPut) {
+		return
+	}
+	var body struct {
+		BaseRevision *string        `json:"base_revision"`
+		Rotator      map[string]any `json:"rotator"`
+		TierQuotas   map[string]any `json:"tier_quotas"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	if body.Rotator == nil && body.TierQuotas == nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "至少需要提供 rotator 或 tier_quotas"})
+		return
+	}
+	if err := config.ValidateRotatorAndQuotas(body.Rotator, body.TierQuotas); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": err.Error()})
+		return
+	}
+	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
+		if body.Rotator != nil {
+			doc["rotator"] = config.NormalizeWholeNumbers(body.Rotator)
+		}
+		if body.TierQuotas != nil {
+			doc["tier_quotas"] = config.NormalizeWholeNumbers(body.TierQuotas)
+		}
+		return nil
+	})
+	if errors.Is(err, config.ErrConfigConflict) {
+		s.writeJSON(w, 409, map[string]any{"detail": "服务器配置已变化，未写入；请先重新读取最新值"})
+		return
+	}
+	if err != nil {
+		s.writeJSON(w, 500, map[string]any{"detail": "写入配置文件失败"})
+		return
+	}
+	resp := s.buildRotatorConfigPayload(saved)
+	resp["ok"] = true
+	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
+}
+
+func (s *Server) handleRotatorSyncDefaults(w http.ResponseWriter, r *http.Request) {
+	if !s.requireJSONMethod(w, r, http.MethodPost) {
+		return
+	}
+	var body struct {
+		BaseRevision      *string `json:"base_revision"`
+		SyncRotator       *bool   `json:"sync_rotator"`
+		SyncQuotas        *bool   `json:"sync_quotas"`
+		PreserveOverrides *bool   `json:"preserve_overrides"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
+		return
+	}
+	syncRot := true
+	if body.SyncRotator != nil {
+		syncRot = *body.SyncRotator
+	}
+	syncQuotas := true
+	if body.SyncQuotas != nil {
+		syncQuotas = *body.SyncQuotas
+	}
+	preserveOverrides := true
+	if body.PreserveOverrides != nil {
+		preserveOverrides = *body.PreserveOverrides
+	}
+	if !syncRot && !syncQuotas {
+		s.writeJSON(w, 400, map[string]any{"detail": "至少选择同步调度策略或参考配额表之一"})
+		return
+	}
+	saved, err := config.Edit(body.BaseRevision, func(doc map[string]any) error {
+		return config.SyncRotatorDefaults(doc, syncRot, syncQuotas, preserveOverrides)
+	})
+	if errors.Is(err, config.ErrConfigConflict) {
+		s.writeJSON(w, 409, map[string]any{"detail": "服务器配置已变化，未同步；请先重新读取最新值"})
+		return
+	}
+	if err != nil {
+		s.writeJSON(w, 500, map[string]any{"detail": "同步默认配置失败"})
+		return
+	}
+	resp := s.buildRotatorConfigPayload(saved)
 	resp["ok"] = true
 	s.writeJSON(w, 200, s.protectRevision(r, resp, "yaml_revision"))
 }

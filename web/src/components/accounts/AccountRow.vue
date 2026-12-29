@@ -121,6 +121,18 @@ async function handleClearUnsupported(model: string) {
     clearingUnsupported.value = null
   }
 }
+
+const dripModelNames = computed(() => {
+  const raw = props.account.model_drip_mode
+  if (!raw) return []
+  return Object.entries(raw).filter(([, active]) => !!active).map(([model]) => model.replace(/^models\//, ''))
+})
+
+const networkAvoidSeconds = computed(() => {
+  const until = props.account.network_avoid_until
+  if (typeof until !== 'number' || !Number.isFinite(until)) return 0
+  return Math.max(0, Math.ceil(until - Date.now() / 1000))
+})
 </script>
 
 <template>
@@ -285,6 +297,30 @@ async function handleClearUnsupported(model: string) {
             >
               <span>不支持: {{ item.model }} ×</span>
             </button>
+
+            <span
+              v-if="dripModelNames.length > 0"
+              class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-sky-700 bg-sky-50 border border-sky-200/80 shrink-0"
+              :title="`滴流模式模型: ${dripModelNames.join(', ')}（暂失粘性，连续 3 次干净成功后自动退出）`"
+            >
+              <span>滴流中{{ dripModelNames.length > 1 ? ` ${dripModelNames.length}` : '' }}</span>
+            </span>
+
+            <span
+              v-if="networkAvoidSeconds > 0"
+              class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-amber-800 bg-amber-50 border border-amber-200/80 shrink-0"
+              :title="`因近期网络异常暂避粘性选择，剩余约 ${networkAvoidSeconds}s`"
+            >
+              <span>网络规避 {{ networkAvoidSeconds }}s</span>
+            </span>
+
+            <span
+              v-if="(account.auth_errors || 0) > 0"
+              class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-rose-700 bg-rose-50 border border-rose-200/80 shrink-0"
+              title="存在认证报错，粘性调度会暂让给健康账号"
+            >
+              <span>认证报错 {{ account.auth_errors }}</span>
+            </span>
           </div>
 
           <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-slate-600">

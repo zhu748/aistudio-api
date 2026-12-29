@@ -23,6 +23,9 @@ import type {
   CookieKeepaliveBatchResult,
   ReconnectConfig,
   UpdateKeepaliveConfigRequest,
+  RotatorConfigResponse,
+  UpdateRotatorConfigRequest,
+  SyncRotatorDefaultsRequest,
 } from '@/types'
 
 
@@ -107,6 +110,24 @@ export const systemApi = {
   updateEnhancementsConfig(req: UpdateEnhancementsConfigRequest): Promise<EnhancementsConfig & { ok: boolean }> {
     return request('/config/enhancements', {
       method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  getRotatorConfig(signal?: AbortSignal): Promise<RotatorConfigResponse> {
+    return request<RotatorConfigResponse>('/config/rotator', { signal })
+  },
+
+  updateRotatorConfig(req: UpdateRotatorConfigRequest): Promise<RotatorConfigResponse & { ok: boolean }> {
+    return request('/config/rotator', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  syncRotatorDefaults(req: SyncRotatorDefaultsRequest): Promise<RotatorConfigResponse & { ok: boolean }> {
+    return request('/config/rotator/sync-defaults', {
+      method: 'POST',
       body: JSON.stringify(req),
     })
   },

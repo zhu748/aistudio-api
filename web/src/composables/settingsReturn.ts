@@ -3,7 +3,7 @@ import { useRoute } from 'vue-router'
 import { restoreScroll, type Ready, type ScrollTarget } from './scrollReturn.ts'
 import { createHistoryReturns, historyEntry, type HistoryEntry } from './historyEntry.ts'
 
-export type SettingsTab = 'general' | 'transport' | 'thinking' | 'apikeys' | 'models' | 'updates'
+export type SettingsTab = 'general' | 'transport' | 'thinking' | 'rotator' | 'apikeys' | 'models' | 'updates'
 
 type Position = { tab: SettingsTab; top: number; left: number }
 

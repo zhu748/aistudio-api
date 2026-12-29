@@ -22,6 +22,7 @@ import ReconnectCard from '@/components/settings/ReconnectCard.vue'
 import AntiTruncationCard from '@/components/settings/AntiTruncationCard.vue'
 import MeowWrapCard from '@/components/settings/MeowWrapCard.vue'
 import EnhancementsCard from '@/components/settings/EnhancementsCard.vue'
+import RotationQuotaCard from '@/components/settings/RotationQuotaCard.vue'
 import ThinkingLevelsCard from '@/components/settings/ThinkingLevelsCard.vue'
 import { refreshSuperseded, usePageRefresh } from '@/composables/usePageRefresh.ts'
 import {
@@ -32,6 +33,7 @@ import {
   BrainCircuit,
   CloudDownload,
   Waypoints,
+  Gauge,
   ChevronRight,
 } from 'lucide-vue-next'
 import { errorMessage } from '@/utils/errors.ts'
@@ -53,6 +55,7 @@ const tabs: { key: SettingsTab; label: string; desc: string; icon: typeof Activi
   { key: 'general', label: '日志与调试', desc: '日志级别与报文转储', icon: Activity },
   { key: 'transport', label: '传输与保活', desc: '断线续接与传输策略', icon: Waypoints },
   { key: 'thinking', label: '思考强度', desc: '模型思考档位与锁定', icon: BrainCircuit },
+  { key: 'rotator', label: '调度与配额', desc: '粘性策略与参考配额表', icon: Gauge },
   { key: 'apikeys', label: '客户端密钥', desc: '入站 API 访问控制', icon: Key },
   { key: 'updates', label: '版本与更新', desc: '本机构建与部署状态', icon: CloudDownload },
   { key: 'models', label: '模型与协议规则', desc: '协议映射与 YAML', icon: SlidersHorizontal },
@@ -133,7 +136,8 @@ function validRuntimeConfig(cfg: SystemConfig) {
       .every(flag => flag === undefined || typeof flag === 'boolean') &&
     (cfg.log_level === undefined || (typeof cfg.log_level === 'string' && cfg.log_level.trim() !== '')) &&
     (cfg.dump_dir === undefined || typeof cfg.dump_dir === 'string') &&
-    (keep === undefined || (Number.isInteger(keep) && keep >= 0 && keep <= 1000))
+    (keep === undefined || (Number.isInteger(keep) && keep >= 0 && keep <= 1000)) &&
+    (cfg.rotator_drift_count === undefined || (Number.isInteger(cfg.rotator_drift_count) && cfg.rotator_drift_count >= 0))
 }
 
 async function readConfig(signal: AbortSignal, editorOnly = false) {
@@ -242,7 +246,16 @@ watch([
               aria-hidden="true"
             />
             <span class="min-w-0">
-              <span class="block text-xs font-semibold leading-tight">{{ tab.label }}</span>
+              <span class="flex items-center gap-1.5 text-xs font-semibold leading-tight">
+                <span>{{ tab.label }}</span>
+                <span
+                  v-if="tab.key === 'rotator' && (config?.rotator_drift_count || 0) > 0"
+                  class="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-amber-800"
+                  :title="`检测到 ${config?.rotator_drift_count} 处与推荐默认配置的差异`"
+                >
+                  {{ config?.rotator_drift_count }}
+                </span>
+              </span>
               <span class="settings-tab-description">{{ tab.desc }}</span>
             </span>
             <ChevronRight
@@ -314,6 +327,12 @@ watch([
             <ThinkingLevelsCard
               v-else-if="tab.key === 'thinking'"
               :visible="activeTab === 'thinking'"
+              :yaml-writes="yamlWrites.revision"
+              @saved="reconcile"
+            />
+            <RotationQuotaCard
+              v-else-if="tab.key === 'rotator'"
+              :visible="activeTab === 'rotator'"
               :yaml-writes="yamlWrites.revision"
               @saved="reconcile"
             />

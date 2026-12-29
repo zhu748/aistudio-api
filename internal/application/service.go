@@ -224,6 +224,10 @@ func (s *Service) switchToAccountLocked(next accounts.Meta) bool {
 // selectAccount tries each eligible account at most once, including when
 // the highest ranked candidate cannot be activated.
 func (s *Service) selectAccount(model string, required []string, excluded map[string]bool) (accounts.Meta, error) {
+	return s.selectAccountCtx(context.Background(), model, required, excluded)
+}
+
+func (s *Service) selectAccountCtx(ctx context.Context, model string, required []string, excluded map[string]bool) (accounts.Meta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	active, ok := s.Store.Active()
@@ -243,11 +247,21 @@ func (s *Service) selectAccount(model string, required []string, excluded map[st
 		return active, nil
 	}
 	for {
-		next := s.Rotator.NextAvailable(model, active.ID, required, excluded)
+		next, decision := s.Rotator.NextAvailableWithReason(model, active.ID, required, excluded)
 		if next == nil {
 			break
 		}
-		if next.ID == active.ID || s.switchToAccountLocked(*next) {
+		if next.ID == active.ID {
+			return *next, nil
+		}
+		if s.switchToAccountLocked(*next) {
+			if decision.SwitchReason != "first_select" && active.ID != "" {
+				msg := fmt.Sprintf("切号 %s -> %s（%s）", active.ID, next.ID, decision.ReasonDetail)
+				logging.Info("rotation", "model=%s %s -> %s reason=%s detail=%s", model, active.ID, next.ID, decision.SwitchReason, decision.ReasonDetail)
+				if ctx != nil {
+					requestctx.RecordEvent(ctx, "account_switch", msg)
+				}
+			}
 			return *next, nil
 		}
 		excluded[next.ID] = true
@@ -296,6 +310,10 @@ func (s *Service) preferredRetryAccount(model string, retry retryAccount, requir
 }
 
 func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
+	return s.captureAccountCtx(context.Background(), model, retry)
+}
+
+func (s *Service) captureAccountCtx(ctx context.Context, model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
 	required := s.requiredTiers(model)
 	excluded := map[string]bool{}
 	var lastErr error
@@ -304,7 +322,7 @@ func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Met
 		retry = retryAccount{}
 		var err error
 		if !preferred {
-			active, err = s.selectAccount(model, required, excluded)
+			active, err = s.selectAccountCtx(ctx, model, required, excluded)
 		}
 		if err != nil {
 			if lastErr != nil {
@@ -399,11 +417,13 @@ func (s *Service) trySwitchAccountExcludedLocked(model, failedID string, require
 		}
 	}
 	for {
-		next := s.Rotator.NextAvailable(model, s.Store.ActiveID(), requiredTiers, excluded)
+		prevID := s.Store.ActiveID()
+		next, decision := s.Rotator.NextAvailableWithReason(model, prevID, requiredTiers, excluded)
 		if next == nil {
 			return ""
 		}
 		if s.switchToAccountLocked(*next) {
+			logging.Info("rotation", "retry switch model=%s failed=%s %s -> %s reason=%s detail=%s", model, failedID, prevID, next.ID, decision.SwitchReason, decision.ReasonDetail)
 			return next.ID
 		}
 		excluded[next.ID] = true
@@ -748,7 +768,7 @@ func (s *Service) generateBuffered(ctx context.Context, g *generation, stream bo
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		serving, sess, err := s.captureAccount(model, retries.takeAccount())
+		serving, sess, err := s.captureAccountCtx(ctx, model, retries.takeAccount())
 		if err != nil {
 			return nil, err
 		}
@@ -1175,7 +1195,7 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 		if ctx.Err() != nil {
 			return nil, domain.AsError(ctx.Err())
 		}
-		serving, sess, err := s.captureAccount(model, next)
+		serving, sess, err := s.captureAccountCtx(ctx, model, next)
 		if err != nil {
 			return nil, err
 		}
@@ -1267,7 +1287,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			if ctx.Err() != nil {
 				return
 			}
-			serving, sess, err := s.captureAccount(model, retries.takeAccount())
+			serving, sess, err := s.captureAccountCtx(ctx, model, retries.takeAccount())
 			if err != nil {
 				sendFrame(ctx, out, StreamFailureFrame(err))
 				return

@@ -23,6 +23,7 @@ export interface SystemConfig extends ConfigYamlSource, Partial<LoggingConfig> {
   proxy_configured: boolean
   auth_enabled: boolean
   web_password_set?: boolean
+  rotator_drift_count?: number
 }
 export interface UpdateLoggingConfigRequest extends Partial<LoggingWriteFields> {
   level?: string
@@ -231,3 +232,84 @@ export interface UpdateThinkingLevelsConfigRequest {
     locked?: boolean
   }[]
 }
+
+export interface RotatorDriftItem {
+  path: string
+  kind: 'missing' | 'outdated' | 'diff'
+  current?: unknown
+  recommended?: unknown
+  message: string
+}
+
+export interface QuotaResetInfo {
+  timezone: string
+  next_reset_at: string
+  seconds_until_reset: number
+}
+
+export interface RotatorSettings {
+  max_retries: number
+  strategy: 'sticky' | 'round_robin' | 'least_used' | string
+  stickiness_bonus: number
+  stickiness_threshold: number
+  drip_penalty: number
+  tier_weights: Record<string, number>
+  cooldowns: {
+    rate_limited_short: number
+    rate_limited_drip: number
+    rate_limited_drip_extended: number
+    [key: string]: number
+  }
+}
+
+export interface TierQuotaMatch {
+  exact?: string[]
+  prefixes?: string[]
+  contains?: string[]
+}
+
+export interface TierQuotaRule {
+  match: string | TierQuotaMatch
+  daily_limit: number
+  daily_token_limit?: number
+}
+
+export interface TierQuotaTierConfig {
+  default_limit?: number
+  default_token_limit?: number
+  [ruleKey: string]: TierQuotaRule | number | undefined
+}
+
+export type TierQuotaOverrideValue =
+  | number
+  | Record<string, number | { daily_limit?: number; daily_token_limit?: number }>
+
+export type TierQuotaConfig = Record<string, TierQuotaTierConfig | Record<string, TierQuotaOverrideValue>> & {
+  overrides?: Record<string, TierQuotaOverrideValue>
+}
+
+export interface RotatorConfigResponse {
+  yaml_revision: string | null
+  rotator: RotatorSettings
+  tier_quotas: TierQuotaConfig
+  defaults: {
+    rotator: RotatorSettings
+    tier_quotas: TierQuotaConfig
+  }
+  drift: RotatorDriftItem[]
+  reset_info: QuotaResetInfo
+}
+
+export interface UpdateRotatorConfigRequest {
+  base_revision: string
+  rotator?: RotatorSettings
+  tier_quotas?: TierQuotaConfig
+}
+
+export interface SyncRotatorDefaultsRequest {
+  base_revision: string
+  sync_rotator?: boolean
+  sync_quotas?: boolean
+  preserve_overrides?: boolean
+}
+
