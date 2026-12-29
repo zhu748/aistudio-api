@@ -149,6 +149,8 @@ func (r *Record) SummaryWithUsage(attempts int, total any) RequestSummary {
 const (
 	historyOpenConns = 4
 	metricsWorkers   = 2
+	historyBatchSize = 200
+	cleanupInterval  = time.Hour
 )
 
 const requestsSchema = `CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, started_at REAL NOT NULL,
@@ -162,6 +164,9 @@ type Store struct {
 	// hold it while performing SQLite I/O or waiting to become a writer.
 	writeOnce sync.Once
 	writeGate chan struct{}
+	closeOnce sync.Once
+	closeCh   chan struct{}
+	cleanupWG sync.WaitGroup
 
 	mu      sync.RWMutex
 	db      *sql.DB
@@ -206,9 +211,11 @@ func sqliteDSN(path string) string {
 		slash = "/" + slash
 	}
 	u := &url.URL{
-		Scheme:   "file",
-		Path:     slash,
-		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(ON)",
+		Scheme: "file",
+		Path:   slash,
+		// Disable secure_delete so clearing large captured payloads doesn't zero-fill
+		// gigabytes of overflow pages on disk (which can hang pure-Go SQLite deletes).
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(OFF)",
 	}
 	return u.String()
 }
@@ -217,6 +224,7 @@ func sqliteDSN(path string) string {
 func New(path string, enabled bool, days, maxRows int) *Store {
 	s := &Store{
 		active: map[string]Record{}, maxRows: maxRows, days: days,
+		closeCh:        make(chan struct{}),
 		metricsPending: make(map[metricsCacheKey]*metricsFlight),
 		metricsCache:   map[metricsCacheKey]metricsCacheEntry{},
 	}
@@ -255,7 +263,28 @@ func New(path string, enabled bool, days, maxRows int) *Store {
 	if err := s.cleanupLocked(); err != nil {
 		logging.Warning("history", "启动时清理请求历史失败: %v", err)
 	}
+	s.cleanupWG.Add(1)
+	go s.runPeriodicCleanup()
 	return s
+}
+
+func (s *Store) runPeriodicCleanup() {
+	defer s.cleanupWG.Done()
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case <-ticker.C:
+			s.lockWrite()
+			err := s.cleanupLocked()
+			s.unlockWrite()
+			if err != nil {
+				logging.Warning("history", "定时清理请求历史失败: %v", err)
+			}
+		}
+	}
 }
 
 func prepareHistoryFile(path string) error {
@@ -293,6 +322,10 @@ func (s *Store) unlockWrite() { <-s.writeGate }
 
 // Close releases the database handles.
 func (s *Store) Close() {
+	if s.closeCh != nil {
+		s.closeOnce.Do(func() { close(s.closeCh) })
+		s.cleanupWG.Wait()
+	}
 	s.lockWrite()
 	defer s.unlockWrite()
 
@@ -452,25 +485,46 @@ func (s *Store) cleanupLocked() error {
 	if s.db == nil {
 		return nil
 	}
+	removed := int64(0)
 	now := time.Now()
-	if now.Sub(s.lastCleanup) <= 60*time.Second {
-		return nil
+	if now.Sub(s.lastCleanup) > 60*time.Second {
+		s.lastCleanup = now
+		cutoff := float64(now.Unix()) - float64(s.days)*86400
+		for {
+			res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+				SELECT request_id FROM finished_requests WHERE started_at < ? ORDER BY started_at, request_id LIMIT ?
+			)`, cutoff, historyBatchSize)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			removed += n
+			if n < historyBatchSize {
+				break
+			}
+		}
 	}
-	s.lastCleanup = now
-	cutoff := float64(now.Unix()) - float64(s.days)*86400
-	if _, err := s.db.Exec("DELETE FROM requests WHERE result != 'running' AND started_at < ?", cutoff); err != nil {
-		return err
+	if s.maxRows > 0 {
+		// Count the finished projection and delete only excess oldest rows in batches.
+		for {
+			res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+				SELECT request_id FROM finished_requests ORDER BY started_at, request_id
+				LIMIT (SELECT min(?, max(0, count(*) - ?)) FROM finished_requests)
+			)`, historyBatchSize, s.maxRows)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			removed += n
+			if n < historyBatchSize {
+				break
+			}
+		}
 	}
-	if s.maxRows <= 0 {
-		return nil
+	if removed > 0 {
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
 	}
-	// Count the finished projection and visit only the entries to evict.
-	// Skipping the entire retained window costs more when few rows overflow.
-	_, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
-		SELECT request_id FROM finished_requests ORDER BY started_at, request_id
-		LIMIT (SELECT max(0, count(*) - ?) FROM finished_requests)
-	)`, s.maxRows)
-	return err
+	return nil
 }
 
 // Begin records a running request.
@@ -1124,15 +1178,50 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 	if s.db == nil {
 		return 0, nil
 	}
-	result, err := s.db.ExecContext(ctx, "DELETE FROM requests WHERE result != 'running'")
-	if err != nil {
-		return 0, err
+	removed := int64(0)
+	defer func() {
+		if removed > 0 {
+			s.mu.Lock()
+			s.resetMetricsLocked()
+			s.mu.Unlock()
+			_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+		}
+	}()
+	// Delete in small batches via the covering finished_requests index so clearing
+	// thousands of large payloads stays responsive and honors ctx cancellation.
+	for {
+		if err := ctx.Err(); err != nil {
+			return int(removed), err
+		}
+		res, err := s.db.ExecContext(ctx, `DELETE FROM requests WHERE request_id IN (
+			SELECT request_id FROM finished_requests LIMIT ?
+		)`, historyBatchSize)
+		if err != nil {
+			return int(removed), err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return int(removed), err
+		}
+		removed += n
+		if n < historyBatchSize {
+			break
+		}
 	}
-	s.mu.Lock()
-	s.resetMetricsLocked()
-	s.mu.Unlock()
-	count, err := result.RowsAffected()
-	return int(count), err
+	// Safety sweep for any legacy non-running row absent from finished_requests.
+	if err := ctx.Err(); err != nil {
+		return int(removed), err
+	}
+	res, err := s.db.ExecContext(ctx, "DELETE FROM requests WHERE result != 'running'")
+	if err != nil {
+		return int(removed), err
+	}
+	extra, err := res.RowsAffected()
+	if err != nil {
+		return int(removed), err
+	}
+	removed += extra
+	return int(removed), nil
 }
 
 // Both Go and Python use indexed BINARY TEXT columns: nonempty values

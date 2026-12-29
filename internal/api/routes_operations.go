@@ -235,7 +235,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		"ready": ready, "available_accounts": available, "signer_ok": signerOK,
 		"enabled_accounts": enabled, "credential_errors": credentialErrors,
 		"signer_starting": starting, "history_enabled": s.Settings.RequestHistory,
-		"history_days": s.Settings.HistoryDays, "max_concurrent_requests": s.Settings.MaxConcurrentRequests,
+		"history_days": s.Settings.HistoryDays, "history_max_rows": s.Settings.HistoryMaxRows, "max_concurrent_requests": s.Settings.MaxConcurrentRequests,
 		"inflight_memory_bytes": s.Settings.InflightMemoryBytes, "request_timeout": s.Settings.RequestTimeout,
 	})
 }
@@ -367,6 +367,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		options["key_names"] = keyNames
+		if s.Settings != nil && s.Settings.HistoryMaxRows > 0 {
+			options["history_max_rows"] = s.Settings.HistoryMaxRows
+		}
 		s.writeReportJSON(w, r, options)
 	case path == "/export":
 		s.handleHistoryExport(w, r)

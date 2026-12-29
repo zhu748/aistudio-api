@@ -301,6 +301,7 @@ export const operationsApi = {
       key_names: Record<string, string>
       accounts: { id: string; name: string }[]
       history_days: number
+      history_max_rows?: number
       enabled: boolean
     }>('/api/requests/options', { signal })
   },
@@ -382,7 +383,7 @@ export const operationsApi = {
     }
   },
   clearRequests() {
-    return request<{ removed: number }>('/api/requests', { method: 'DELETE' })
+    return request<{ removed: number }>('/api/requests', { method: 'DELETE', timeoutMs: 90_000 })
   },
   logs(params: URLSearchParams, signal?: AbortSignal) {
     const query = new URLSearchParams(params)

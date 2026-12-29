@@ -703,6 +703,7 @@ function validChoices<T>(items: T[], value: (item: T) => string | undefined) {
 
 function validOptions(data: RequestOptions) {
   if (typeof data.enabled !== 'boolean' || !Number.isSafeInteger(data.history_days) || data.history_days < 1
+    || (data.history_max_rows !== undefined && (!Number.isSafeInteger(data.history_max_rows) || data.history_max_rows < 1))
     || !validChoices(data.models, id => id) || !validChoices(data.keys, id => id)
     || !validChoices(data.accounts, item => optionalText(item?.name) ? item?.id : undefined)) return false
   const names = data.key_names
@@ -783,7 +784,7 @@ usePageRefresh(refresh)
           </h2>
           <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
             {{ options?.enabled && !optionsFailed ? '每次调用一条最终记录' : '请求历史' }}<span v-if="options && !optionsFailed">
-              · 保留 {{ options.history_days }} 天</span><span v-if="updatedAt">
+              · 保留 {{ options.history_days }} 天<template v-if="options.history_max_rows"> · 最多 {{ options.history_max_rows }} 条</template></span><span v-if="updatedAt">
               · {{ previousResult ? '上次读取' : '本次读取' }} {{ updatedAt }}</span>
           </p>
         </div>
@@ -874,7 +875,9 @@ usePageRefresh(refresh)
       class="bg-amber-50 text-amber-800 rounded-lg p-3 text-sm"
     >
       筛选选项加载失败。<template v-if="options">
-        上次成功读取：采集{{ options.enabled ? '开启' : '关闭' }}，保留 {{ options.history_days }} 天。筛选建议可能已过期。
+        上次成功读取：采集{{ options.enabled ? '开启' : '关闭' }}，保留 {{ options.history_days }} 天<template v-if="options.history_max_rows">
+          ，最多 {{ options.history_max_rows }} 条
+        </template>。筛选建议可能已过期。
       </template><template v-else>
         暂无法确认采集状态和保留天数。
       </template>可继续输入 ID 查询。

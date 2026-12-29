@@ -151,3 +151,15 @@ func TestValidateRotatorAndQuotasAndNormalizeNumbers(t *testing.T) {
 		t.Fatalf("expected float64(0.75), got %T %#v", norm["weight"], norm["weight"])
 	}
 }
+
+func TestDefaultHistoryRetentionLimits(t *testing.T) {
+	t.Setenv("AISTUDIO_HISTORY_DAYS", "")
+	t.Setenv("AISTUDIO_HISTORY_MAX_ROWS", "")
+	s := Load()
+	if s.HistoryDays != 3 {
+		t.Fatalf("default HistoryDays = %d, want 3", s.HistoryDays)
+	}
+	if s.HistoryMaxRows != 100 {
+		t.Fatalf("default HistoryMaxRows = %d, want 100", s.HistoryMaxRows)
+	}
+}

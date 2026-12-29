@@ -200,7 +200,7 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
 | `AISTUDIO_MAX_REQUEST_BYTES` | `33554432`（32 MiB） | 单次模型请求体大小上限 |
 | `AISTUDIO_INFLIGHT_MEMORY_MB` / `AISTUDIO_MEMORY_BUDGET_MB` | 自动（cgroup） | 在途请求内存预算与容器缓存分档预算 |
 | `AISTUDIO_UPSTREAM_H2_PING_INTERVAL_SECONDS` | `25`（`5..600`） | 上游 HTTP/2 PING 保活间隔（秒） |
-| `AISTUDIO_REQUEST_HISTORY` / `AISTUDIO_HISTORY_DAYS` | `1` / `14` | 是否开启 SQLite 请求历史及保留天数 |
+| `AISTUDIO_REQUEST_HISTORY` / `AISTUDIO_HISTORY_DAYS` / `AISTUDIO_HISTORY_MAX_ROWS` | `1` / `3` / `100` | 是否开启 SQLite 请求历史、保留天数（自动定期清理）及最大保留条数 |
 | `AISTUDIO_UPSTREAM_SNAPSHOT_KEEP` | `10` | 上游成功交换快照保留条数（`0` 关闭成功采集） |
 | `AISTUDIO_KEEPALIVE_URL` | 空 | 可选出站保活 URL（如自唤醒 `/healthz`） |
 | `AISTUDIO_CORS_ALLOWED_ORIGINS` | 空 | 浏览器跨域访问 `/v1/*` 的 Origin 白名单（逗号分隔） |
