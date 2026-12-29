@@ -101,3 +101,54 @@ func TestBatchedClearAndRetentionTrimKeepRunningRows(t *testing.T) {
 		t.Fatalf("running row lost during clear: %+v ok=%v", rec, ok)
 	}
 }
+
+func TestNewDefersCleanupAndDrainTrimsInBatches(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "requests.sqlite3")
+	seed := New(dbPath, true, 14, 100000)
+	now := float64(time.Now().Unix())
+	seed.Begin(Record{RequestID: "running-keep", StartedAt: now - 5*86400, Result: "running"})
+	tx, err := seed.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare("INSERT INTO requests VALUES (?, ?, 'gemini-helium', 'acc1', 'k1', 'success', 200, ?)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1050 {
+		ts := now - float64(1050-i)
+		if i < 50 {
+			ts = now - 4*86400 - float64(50-i)
+		}
+		rec := Record{RequestID: fmt.Sprintf("legacy-%04d", i), StartedAt: ts, Model: "gemini-helium", AccountID: "acc1", KeyID: "k1", Result: "success", StatusCode: 200}
+		if _, err := stmt.Exec(rec.RequestID, ts, rec.payload()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	seed.Close()
+
+	// Reopening with NewDeferred and tighter defaults (3 days / 100 rows) must NOT block startup deleting legacy rows.
+	s := NewDeferred(dbPath, true, 3, 100)
+	t.Cleanup(s.Close)
+	_, before, err := s.QuerySummaryPage(t.Context(), 1, 50, QueryFilters{})
+	if err != nil || before != 1051 {
+		// RecoverInterrupted marks running-keep as interrupted on reopen.
+		t.Fatalf("expected NewDeferred() to defer cleanup (1051 finished rows), got total=%d err=%v", before, err)
+	}
+
+	s.drainCleanup()
+	_, after, err := s.QuerySummaryPage(t.Context(), 1, 50, QueryFilters{})
+	if err != nil || after != 100 {
+		t.Fatalf("expected 100 finished rows after drainCleanup, got total=%d err=%v", after, err)
+	}
+	if _, ok := s.Get("legacy-0000"); ok {
+		t.Fatal("oldest expired row survived drainCleanup")
+	}
+	if _, ok := s.Get("legacy-1049"); !ok {
+		t.Fatal("newest row missing after drainCleanup")
+	}
+}

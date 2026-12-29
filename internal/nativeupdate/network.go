@@ -30,13 +30,15 @@ const (
 	HTTP         Problem = "更新服务器拒绝请求或资源不可用。"
 	Metadata     Problem = "更新元数据格式或内容无效。"
 	Verification Problem = "原生版本、构建来源、平台或文件摘要核验失败。"
+	AlreadyTried Problem = "该构建号已尝试过或低于历史最高构建号，请等待新的构建。"
+	UpdateBusy   Problem = "存在未完成或待清理的更新记录，请先核实启动器状态或重启。"
 	Storage      Problem = "原生更新文件读写失败，请检查磁盘空间和目录权限。"
 )
 
 // LauncherReason also accepts older launchers: never echo arbitrary text.
 func LauncherReason(detail string) string {
 	switch Problem(detail) {
-	case BadProxy, ProxyDenied, DNS, TLS, Network, RateLimit, HTTP, Metadata, Verification, Storage:
+	case BadProxy, ProxyDenied, DNS, TLS, Network, RateLimit, HTTP, Metadata, Verification, AlreadyTried, UpdateBusy, Storage:
 		return detail
 	}
 	return "无法核实原生更新，请检查启动器版本、下载连接和构建来源。"

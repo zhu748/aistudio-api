@@ -104,9 +104,16 @@ type artifact struct {
 // GHCR is a transport, never the trust root. Resolve the native tag only
 // during check; a confirmation and every blob request use immutable digests.
 func (l *launcher) candidate(ctx context.Context, q nativeupdate.Request) (artifact, error) {
-	if (q.Action != "check" && q.Action != "prepare") || serial(q.Tag) <= l.state.High || l.state.Cleanup != nil || l.state.Candidate != nil || q.RunID <= 0 || q.Attempt <= 0 ||
+	tagSerial := serial(q.Tag)
+	if (q.Action != "check" && q.Action != "prepare") || tagSerial == 0 || q.RunID <= 0 || q.Attempt <= 0 ||
 		!nativeupdate.FullSHA.MatchString(q.Commit) || q.Commit == l.current.Commit {
 		return artifact{}, errRelease
+	}
+	if l.state.Cleanup != nil || l.state.Candidate != nil {
+		return artifact{}, nativeupdate.UpdateBusy
+	}
+	if tagSerial <= l.state.High {
+		return artifact{}, nativeupdate.AlreadyTried
 	}
 	ref := fmt.Sprintf("native-%s-%d-%d-%s", q.Commit, q.RunID, q.Attempt, runtime.GOARCH)
 	if q.Action == "prepare" {

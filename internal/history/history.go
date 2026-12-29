@@ -147,10 +147,12 @@ func (r *Record) SummaryWithUsage(attempts int, total any) RequestSummary {
 // Reserve half the pool for history writes and short reads when different
 // dashboard filters miss the cache at the same time.
 const (
-	historyOpenConns = 4
-	metricsWorkers   = 2
-	historyBatchSize = 200
-	cleanupInterval  = time.Hour
+	historyOpenConns    = 4
+	metricsWorkers      = 2
+	historyBatchSize    = 200
+	cleanupInterval     = time.Hour
+	initialCleanupDelay = 20 * time.Second
+	cleanupBatchPause   = 50 * time.Millisecond
 )
 
 const requestsSchema = `CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, started_at REAL NOT NULL,
@@ -166,6 +168,7 @@ type Store struct {
 	writeGate chan struct{}
 	closeOnce sync.Once
 	closeCh   chan struct{}
+	cleanupCh chan struct{}
 	cleanupWG sync.WaitGroup
 
 	mu      sync.RWMutex
@@ -220,11 +223,23 @@ func sqliteDSN(path string) string {
 	return u.String()
 }
 
-// New opens (or creates) the history database.
+// New opens (or creates) the history database and applies retention synchronously.
 func New(path string, enabled bool, days, maxRows int) *Store {
+	return openStore(path, enabled, days, maxRows, false)
+}
+
+// NewDeferred opens (or creates) the history database without running retention
+// cleanup synchronously on startup so large legacy databases cannot block
+// health checks or native launcher probation windows.
+func NewDeferred(path string, enabled bool, days, maxRows int) *Store {
+	return openStore(path, enabled, days, maxRows, true)
+}
+
+func openStore(path string, enabled bool, days, maxRows int, deferCleanup bool) *Store {
 	s := &Store{
 		active: map[string]Record{}, maxRows: maxRows, days: days,
 		closeCh:        make(chan struct{}),
+		cleanupCh:      make(chan struct{}, 1),
 		metricsPending: make(map[metricsCacheKey]*metricsFlight),
 		metricsCache:   map[metricsCacheKey]metricsCacheEntry{},
 	}
@@ -260,16 +275,39 @@ func New(path string, enabled bool, days, maxRows int) *Store {
 	if err := s.RecoverInterrupted(); err != nil {
 		logging.Warning("history", "恢复上次未完成的请求记录失败: %v", err)
 	}
-	if err := s.cleanupLocked(); err != nil {
+	var initialDelay time.Duration
+	if deferCleanup {
+		initialDelay = initialCleanupDelay
+	} else if err := s.cleanupLocked(); err != nil {
 		logging.Warning("history", "启动时清理请求历史失败: %v", err)
 	}
 	s.cleanupWG.Add(1)
-	go s.runPeriodicCleanup()
+	go s.runPeriodicCleanup(initialDelay)
 	return s
 }
 
-func (s *Store) runPeriodicCleanup() {
+func (s *Store) scheduleCleanup() {
+	if s.cleanupCh == nil {
+		return
+	}
+	select {
+	case s.cleanupCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) runPeriodicCleanup(initialDelay time.Duration) {
 	defer s.cleanupWG.Done()
+	if initialDelay > 0 {
+		initial := time.NewTimer(initialDelay)
+		defer initial.Stop()
+		select {
+		case <-s.closeCh:
+			return
+		case <-initial.C:
+		}
+		s.drainCleanup()
+	}
 	ticker := time.NewTicker(cleanupInterval)
 	defer ticker.Stop()
 	for {
@@ -277,12 +315,9 @@ func (s *Store) runPeriodicCleanup() {
 		case <-s.closeCh:
 			return
 		case <-ticker.C:
-			s.lockWrite()
-			err := s.cleanupLocked()
-			s.unlockWrite()
-			if err != nil {
-				logging.Warning("history", "定时清理请求历史失败: %v", err)
-			}
+			s.drainCleanup()
+		case <-s.cleanupCh:
+			s.drainCleanup()
 		}
 	}
 }
@@ -481,6 +516,35 @@ func (s *Store) insert(r *Record) error {
 	return err
 }
 
+func (s *Store) deleteExpiredBatchLocked(cutoff float64) (int64, error) {
+	if s.db == nil {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+		SELECT request_id FROM finished_requests WHERE started_at < ? ORDER BY started_at, request_id LIMIT ?
+	)`, cutoff, historyBatchSize)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) deleteExcessBatchLocked() (int64, error) {
+	if s.db == nil || s.maxRows <= 0 {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+		SELECT request_id FROM finished_requests ORDER BY started_at, request_id
+		LIMIT (SELECT min(?, max(0, count(*) - ?)) FROM finished_requests)
+	)`, historyBatchSize, s.maxRows)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (s *Store) cleanupLocked() error {
 	if s.db == nil {
 		return nil
@@ -491,13 +555,10 @@ func (s *Store) cleanupLocked() error {
 		s.lastCleanup = now
 		cutoff := float64(now.Unix()) - float64(s.days)*86400
 		for {
-			res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
-				SELECT request_id FROM finished_requests WHERE started_at < ? ORDER BY started_at, request_id LIMIT ?
-			)`, cutoff, historyBatchSize)
+			n, err := s.deleteExpiredBatchLocked(cutoff)
 			if err != nil {
 				return err
 			}
-			n, _ := res.RowsAffected()
 			removed += n
 			if n < historyBatchSize {
 				break
@@ -507,14 +568,10 @@ func (s *Store) cleanupLocked() error {
 	if s.maxRows > 0 {
 		// Count the finished projection and delete only excess oldest rows in batches.
 		for {
-			res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
-				SELECT request_id FROM finished_requests ORDER BY started_at, request_id
-				LIMIT (SELECT min(?, max(0, count(*) - ?)) FROM finished_requests)
-			)`, historyBatchSize, s.maxRows)
+			n, err := s.deleteExcessBatchLocked()
 			if err != nil {
 				return err
 			}
-			n, _ := res.RowsAffected()
 			removed += n
 			if n < historyBatchSize {
 				break
@@ -525,6 +582,87 @@ func (s *Store) cleanupLocked() error {
 		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
 	}
 	return nil
+}
+
+func (s *Store) pauseCleanupBatch() bool {
+	if s.closeCh == nil {
+		return true
+	}
+	timer := time.NewTimer(cleanupBatchPause)
+	defer timer.Stop()
+	select {
+	case <-s.closeCh:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// drainCleanup trims expired and excess finished rows one batch at a time,
+// releasing writeGate between batches so live requests and Close stay responsive.
+func (s *Store) drainCleanup() {
+	removed := int64(0)
+	now := time.Now()
+	runExpired := false
+	cutoff := float64(now.Unix()) - float64(s.days)*86400
+
+	s.lockWrite()
+	if s.db != nil && now.Sub(s.lastCleanup) > 60*time.Second {
+		s.lastCleanup = now
+		runExpired = true
+	}
+	s.unlockWrite()
+
+	if runExpired {
+		for {
+			s.lockWrite()
+			n, err := s.deleteExpiredBatchLocked(cutoff)
+			s.unlockWrite()
+			if err != nil {
+				logging.Warning("history", "定时清理过期请求历史失败: %v", err)
+				return
+			}
+			removed += n
+			if n < historyBatchSize {
+				break
+			}
+			if !s.pauseCleanupBatch() {
+				return
+			}
+		}
+	}
+	if s.maxRows > 0 {
+		for {
+			s.lockWrite()
+			n, err := s.deleteExcessBatchLocked()
+			s.unlockWrite()
+			if err != nil {
+				logging.Warning("history", "定时清理超量请求历史失败: %v", err)
+				return
+			}
+			removed += n
+			if n < historyBatchSize {
+				break
+			}
+			if !s.pauseCleanupBatch() {
+				return
+			}
+		}
+	}
+	if removed > 0 {
+		if s.closeCh != nil {
+			select {
+			case <-s.closeCh:
+				return
+			default:
+			}
+		}
+		s.lockWrite()
+		if s.db != nil {
+			_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+		}
+		s.unlockWrite()
+	}
 }
 
 // Begin records a running request.
@@ -546,7 +684,6 @@ func (s *Store) Finish(r Record) {
 	s.lockWrite()
 	defer s.unlockWrite()
 	insertErr := s.insert(&r)
-	cleanupErr := s.cleanupLocked()
 	s.mu.Lock()
 	delete(s.active, r.RequestID)
 	if s.enabled {
@@ -556,9 +693,7 @@ func (s *Store) Finish(r Record) {
 	if insertErr != nil {
 		logging.Warning("history", "保存已完成的请求历史失败: %v", insertErr)
 	}
-	if cleanupErr != nil {
-		logging.Warning("history", "清理请求历史失败: %v", cleanupErr)
-	}
+	s.scheduleCleanup()
 }
 
 // SyncResumeReceipt records downstream status and delivery without re-inserting

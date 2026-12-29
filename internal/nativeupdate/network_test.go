@@ -76,4 +76,9 @@ func TestSafeUpdateError(t *testing.T) {
 			t.Fatal("wrong or unsafe connection diagnosis")
 		}
 	}
+	for _, p := range []Problem{AlreadyTried, UpdateBusy} {
+		if got := LauncherReason(p.Error()); got != p.Error() {
+			t.Fatalf("LauncherReason(%q) = %q", p, got)
+		}
+	}
 }

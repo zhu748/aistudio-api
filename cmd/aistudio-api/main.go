@@ -132,7 +132,7 @@ func run(portOverride int) error {
 	client := gateway.NewClient(session, manager, signer, settings)
 	defer client.Close()
 
-	hist := history.New(filepath.Join(settings.DataDir, "requests.sqlite3"), settings.RequestHistory, settings.HistoryDays, settings.HistoryMaxRows)
+	hist := history.NewDeferred(filepath.Join(settings.DataDir, "requests.sqlite3"), settings.RequestHistory, settings.HistoryDays, settings.HistoryMaxRows)
 	defer hist.Close()
 
 	accountsDir := settings.AccountsDir
