@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef } from 'vue'
+import { computed, inject, ref, shallowRef } from 'vue'
+import { accountResetCountdown } from './quotaReset.ts'
 import { stringifyQuery, useLink, useRouter, type RouteLocationRaw } from 'vue-router'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { systemApi } from '@/api/system.ts'
@@ -22,39 +23,13 @@ const viewMode = ref<'used' | 'all'>('used')
 const rulesLoading = ref(false)
 const rulesError = ref('')
 const tierQuotas = ref<TierQuotaConfig | null>(null)
-const resetHint = ref('')
+const resetCountdown = inject(accountResetCountdown, null)
 
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}K`
   return String(n)
 }
-
-function formatResetFromSeconds(secs: number): string {
-  const s = Math.max(0, Math.round(secs))
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  return `约 ${h}h${m}m 后重置`
-}
-
-const fallbackResetHint = computed(() => {
-  if (resetHint.value) return resetHint.value
-  try {
-    const now = new Date()
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Los_Angeles',
-      hour12: false,
-      hour: '2-digit',
-      minute: '2-digit',
-    }).formatToParts(now)
-    const hh = Number(parts.find(p => p.type === 'hour')?.value ?? '0') % 24
-    const mm = Number(parts.find(p => p.type === 'minute')?.value ?? '0')
-    const remMins = Math.max(1, (24 * 60) - (hh * 60 + mm))
-    return `约 ${Math.floor(remMins / 60)}h${remMins % 60}m 后重置 (PT 午夜)`
-  } catch {
-    return 'PT 午夜重置'
-  }
-})
 
 function describeRuleMatch(match: string | TierQuotaMatch | undefined): string {
   if (!match) return '—'
@@ -72,9 +47,9 @@ const configuredRules = computed(() => {
   const tier = props.account.tier || 'Free'
   const matchedKey = Object.keys(raw).find(k => k.toLowerCase() === tier.toLowerCase())
   const tCfg = matchedKey ? raw[matchedKey] as TierQuotaTierConfig : undefined
-  if (!tCfg || typeof tCfg !== 'object') return []
+  const config = tCfg && typeof tCfg === 'object' ? tCfg : {}
   const rows: { key: string; matchLabel: string; dailyLimit: number; dailyTokenLimit: number }[] = []
-  for (const [k, v] of Object.entries(tCfg)) {
+  for (const [k, v] of Object.entries(config)) {
     if (k === 'default_limit' || k === 'default_token_limit' || !v || typeof v !== 'object') continue
     const rule = v as TierQuotaRule
     rows.push({
@@ -84,14 +59,12 @@ const configuredRules = computed(() => {
       dailyTokenLimit: Number(rule.daily_token_limit || 0),
     })
   }
-  if (typeof tCfg.default_limit === 'number' && tCfg.default_limit > 0) {
-    rows.push({
-      key: 'default_limit（兜底）',
-      matchLabel: '未命中上述规则的模型',
-      dailyLimit: tCfg.default_limit,
-      dailyTokenLimit: Number(tCfg.default_token_limit || 0),
-    })
-  }
+  rows.push({
+    key: 'default_limit（兜底）',
+    matchLabel: '未命中上述规则的模型',
+    dailyLimit: config.default_limit ?? 20,
+    dailyTokenLimit: config.default_token_limit ?? 0,
+  })
   return rows
 })
 
@@ -102,12 +75,8 @@ async function switchToAllRules() {
   rulesError.value = ''
   try {
     const res = await systemApi.getRotatorConfig()
-    tierQuotas.value = res.tier_quotas && Object.keys(res.tier_quotas).length
-      ? res.tier_quotas
-      : (res.defaults?.tier_quotas ?? null)
-    if (res.reset_info?.seconds_until_reset) {
-      resetHint.value = `${formatResetFromSeconds(res.reset_info.seconds_until_reset)} (PT 午夜)`
-    }
+    // No persisted table means the scheduler uses its fallback limit of 20.
+    tierQuotas.value = res.tier_quotas ?? {}
   } catch {
     rulesError.value = '加载参考配额规则失败，请前往「系统设置 → 调度与配额」查看'
   } finally {
@@ -177,7 +146,7 @@ const modelRows = computed(() => {
       <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] font-normal text-slate-600 tabular-nums">
         <span class="inline-flex items-center gap-1 text-slate-500">
           <Clock class="w-3 h-3" />
-          <span>{{ fallbackResetHint }}</span>
+          <span>美西午夜重置<template v-if="resetCountdown && resetCountdown !== '—'"> · 约 {{ resetCountdown }} 后</template></span>
         </span>
         <span>最近活跃: {{ formatAccountTime(account.last_used) }}</span>
       </div>
@@ -254,6 +223,11 @@ const modelRows = computed(() => {
                   class="text-xs"
                   :class="account.verification_required ? 'text-orange-700 font-medium' : 'text-slate-500'"
                 >{{ account.verification_required ? '待验证' : account.enabled === false ? '已停用' : '凭据失效' }}</span>
+                <span
+                  v-else-if="account.unsupported_models?.[modelKey]"
+                  class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700"
+                  :title="account.unsupported_models[modelKey].reason"
+                >模型隔离中</span>
                 <button
                   v-else-if="account.model_cooldowns && account.model_cooldowns[modelKey]"
                   type="button"

@@ -4,6 +4,7 @@ package rotator
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -79,7 +80,10 @@ type Stats struct {
 	DailyDateLA         string                           `json:"daily_date_la"`
 	DailyModels         map[string]*ModelDailyStats      `json:"daily_models"`
 
-	lastAuthErrorObserved time.Time
+	// In-flight successes may only clear failures observed before their start.
+	lastAuthErrorObserved      time.Time
+	lastSessionExpiredObserved time.Time
+	lastNetworkFaultObserved   time.Time
 }
 
 // Config is the rotator configuration.
@@ -185,8 +189,8 @@ func loadConfig(doc map[string]any) Config {
 	if n, ok := asInt(raw["max_retries"]); ok {
 		c.MaxRetries = clamp(n, 1, 20)
 	}
-	if s, ok := raw["strategy"].(string); ok && s != "" {
-		c.Strategy = s
+	if s, ok := raw["strategy"].(string); ok {
+		c.Strategy = strategyName(s)
 	}
 	if n, ok := asFloat(raw["stickiness_bonus"]); ok {
 		c.StickinessBonus = n
@@ -277,7 +281,8 @@ func (r *Rotator) Strategy() string {
 }
 
 func strategyName(strategy string) string {
-	if strings.TrimSpace(strategy) == "" {
+	strategy = strings.TrimSpace(strategy)
+	if strategy == "" {
 		return "sticky"
 	}
 	return strategy
@@ -338,6 +343,8 @@ func (r *Rotator) snapshotLocked() map[string]*Stats {
 
 func cloneStats(s *Stats) *Stats {
 	cp := *s
+	// Both persistence and report generation iterate this map after unlocking.
+	cp.UnsupportedModels = maps.Clone(s.UnsupportedModels)
 	cp.LastUsed = cloneStringPtr(s.LastUsed)
 	cp.LastRateLimited = cloneStringPtr(s.LastRateLimited)
 	cp.LastAuthError = cloneStringPtr(s.LastAuthError)
@@ -427,14 +434,7 @@ func pacificDateKey(t time.Time) string {
 }
 
 func secondsUntilPacificMidnight(now time.Time) int {
-	loc := pacificLocation()
-	local := now.In(loc)
-	next := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
-	secs := int(next.Sub(local).Seconds()) + 1
-	if secs < 1 {
-		return 1
-	}
-	return secs
+	return max(1, int(math.Ceil(NextResetTime(now).Sub(now).Seconds())))
 }
 
 // NextResetTime returns the upcoming midnight in America/Los_Angeles.
@@ -485,15 +485,16 @@ func resetIfStaleDay(s *Stats, today string) {
 				valCopy = &v
 			}
 			preserved[k] = &ModelDailyStats{
-				CooldownUntil:       d.CooldownUntil,
-				DripMode:            d.DripMode,
-				LastLimitMetric:     d.LastLimitMetric,
-				LastLimitValue:      valCopy,
-				LastLimitUnit:       d.LastLimitUnit,
-				LastLimitDimension:  d.LastLimitDimension,
-				LastLimitReason:     d.LastLimitReason,
-				LastLimitRetryAfter: &retry,
-				LimitBadge:          d.LimitBadge,
+				lastRateLimitObserved: d.lastRateLimitObserved,
+				CooldownUntil:         d.CooldownUntil,
+				DripMode:              d.DripMode,
+				LastLimitMetric:       d.LastLimitMetric,
+				LastLimitValue:        valCopy,
+				LastLimitUnit:         d.LastLimitUnit,
+				LastLimitDimension:    d.LastLimitDimension,
+				LastLimitReason:       d.LastLimitReason,
+				LastLimitRetryAfter:   &retry,
+				LimitBadge:            d.LimitBadge,
 			}
 		}
 	}
@@ -554,7 +555,8 @@ func resolveTierQuotaLimits(raw map[string]any, tier, model string) TierQuotaLim
 		return TierQuotaLimits{DailyLimit: 20}
 	}
 	normModel := normalizeModelKey(model)
-	if overrides, ok := raw["overrides"].(map[string]any); ok {
+	overrideRules, _ := lookupMapCaseInsensitive(raw, "overrides")
+	if overrides, ok := overrideRules.(map[string]any); ok {
 		if mv, ok := lookupMapCaseInsensitive(overrides, normModel); ok {
 			if n, ok := asInt(mv); ok {
 				return TierQuotaLimits{DailyLimit: n}
@@ -614,7 +616,8 @@ func resolveTierQuotaLimits(raw map[string]any, tier, model string) TierQuotaLim
 		limit      int
 		tokenLimit int
 	}
-	var matched []candidateRule
+	var best candidateRule
+	found := false
 	for key, val := range t {
 		if key == "default_limit" || key == "default_token_limit" {
 			continue
@@ -632,22 +635,16 @@ func resolveTierQuotaLimits(raw map[string]any, tier, model string) TierQuotaLim
 			if tlim < 0 {
 				tlim = 0
 			}
-			matched = append(matched, candidateRule{
-				key: key, priority: prio, matchLen: matchLen, limit: n, tokenLimit: tlim,
-			})
+			// Prefer the highest priority, then the longest match, then lexical key.
+			if !found || prio < best.priority || prio == best.priority &&
+				(matchLen > best.matchLen || matchLen == best.matchLen && key < best.key) {
+				best = candidateRule{key, prio, matchLen, n, tlim}
+				found = true
+			}
 		}
 	}
-	if len(matched) > 0 {
-		sort.Slice(matched, func(i, j int) bool {
-			if matched[i].priority != matched[j].priority {
-				return matched[i].priority < matched[j].priority
-			}
-			if matched[i].matchLen != matched[j].matchLen {
-				return matched[i].matchLen > matched[j].matchLen
-			}
-			return matched[i].key < matched[j].key
-		})
-		return TierQuotaLimits{DailyLimit: matched[0].limit, DailyTokenLimit: matched[0].tokenLimit}
+	if found {
+		return TierQuotaLimits{DailyLimit: best.limit, DailyTokenLimit: best.tokenLimit}
 	}
 	out := TierQuotaLimits{DailyLimit: 20}
 	if n, ok := asInt(t["default_limit"]); ok {
@@ -809,23 +806,28 @@ func (r *Rotator) ClearModelUnsupported(accountID, model string) bool {
 	return changed
 }
 
-func (r *Rotator) isAvailable(accountID, model string) bool {
-	s := r.ensure(accountID)
-	nowTime := time.Now()
-	if s.isSessionExpiredActive(nowTime) {
-		return false
-	}
-	r.resetIfStaleDayLocked(s)
-	now := float64(nowTime.Unix())
-	if s.isModelUnsupportedLocked(model, now) {
-		return false
-	}
-	for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
-		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
-			return false
+// A family becomes usable when the last shared cooldown expires.
+func (s *Stats) familyCooldown(group []string) (until float64, source string) {
+	for _, key := range group {
+		if d := s.DailyModels[key]; d != nil && d.CooldownUntil > until {
+			until, source = d.CooldownUntil, key
 		}
 	}
-	return true
+	return until, source
+}
+
+func (r *Rotator) isAvailable(accountID, model string) bool {
+	r.mu.Lock()
+	lookup := r.quotaSiblingsFn
+	r.mu.Unlock()
+	group := quotaSiblings(lookup, model)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.ensure(accountID)
+	now := time.Now()
+	resetIfStaleDay(s, pacificDateKey(now))
+	until, _ := s.familyCooldown(group)
+	return !s.isSessionExpiredActive(now) && !s.isModelUnsupportedLocked(model, float64(now.Unix())) && until <= float64(now.Unix())
 }
 
 // IsAccountAvailable reports whether an account is enabled, not requiring
@@ -836,8 +838,6 @@ func (r *Rotator) IsAccountAvailable(accountID, model string) bool {
 			return false
 		}
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	return r.isAvailable(accountID, model)
 }
 
@@ -882,7 +882,7 @@ func (r *Rotator) NextAvailableWithReason(model, currentID string, requiredTiers
 	return r.getNextAccount(model, currentID, "", requiredTiers, nil, true, excluded)
 }
 
-func (r *Rotator) unavailableReasonLocked(all []accounts.Meta, model, currentID, failedID string, requiredTiers, activeGroups []string, excluded map[string]bool, nowTime time.Time) string {
+func (r *Rotator) unavailableReasonLocked(all []accounts.Meta, model, currentID, failedID string, requiredTiers, activeGroups, group []string, excluded map[string]bool, nowTime time.Time) string {
 	var cur *accounts.Meta
 	for i := range all {
 		if all[i].ID == currentID {
@@ -915,19 +915,17 @@ func (r *Rotator) unavailableReasonLocked(all []accounts.Meta, model, currentID,
 	if s.isSessionExpiredActive(nowTime) {
 		return "登录态已失效"
 	}
-	r.resetIfStaleDayLocked(s)
+	resetIfStaleDay(s, pacificDateKey(nowTime))
 	now := float64(nowTime.Unix())
 	if s.isModelUnsupportedLocked(model, now) {
 		return "当前模型隔离中"
 	}
-	for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
-		if d, ok := s.DailyModels[key]; ok && d != nil && d.CooldownUntil > now {
-			rem := max(1, int(math.Ceil(d.CooldownUntil-now)))
-			if key != normalizeModelKey(model) {
-				return fmt.Sprintf("共享模型 %s 冷却中(%ds)", key, rem)
-			}
-			return fmt.Sprintf("429 冷却中(%ds)", rem)
+	if until, key := s.familyCooldown(group); until > now {
+		rem := max(1, int(math.Ceil(until-now)))
+		if key != group[0] {
+			return fmt.Sprintf("共享模型 %s 冷却中(%ds)", key, rem)
 		}
+		return fmt.Sprintf("429 冷却中(%ds)", rem)
 	}
 	return "暂不可用"
 }
@@ -935,15 +933,27 @@ func (r *Rotator) unavailableReasonLocked(all []accounts.Meta, model, currentID,
 func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTiers, activeGroups []string, skipFallback bool, excluded map[string]bool) (*accounts.Meta, SelectionDecision) {
 	r.refreshConfig()
 	all := r.store.List()
+	// Lookups may read the catalog or configuration. Resolve each once
+	// without holding the scheduling lock across external callbacks.
+	r.mu.Lock()
+	lookup, paid := r.quotaSiblingsFn, r.isPaidModelFn
+	r.mu.Unlock()
+	group := quotaSiblings(lookup, model)
+	isPaid := paid != nil && paid(model)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	nowTime := time.Now()
+	nowUnix := float64(nowTime.Unix())
+	today := pacificDateKey(nowTime)
 	decision := SelectionDecision{
 		PrevID:      currentID,
 		StickyBonus: r.cfg.StickinessBonus,
 	}
-	var eligible []accounts.Meta
-	for _, m := range all {
+	candidates := make([]*accounts.Meta, 0, len(all))
+	var fallback, failed *accounts.Meta
+	var bestCooldown float64
+	for i := range all {
+		m := &all[i]
 		if excluded[m.ID] || !m.Enabled || m.VerificationRequired {
 			continue
 		}
@@ -953,76 +963,39 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 		if len(requiredTiers) > 0 && !containsFold(requiredTiers, m.Tier) {
 			continue
 		}
-		eligible = append(eligible, m)
-	}
-	var candidates []accounts.Meta
-	for _, m := range eligible {
-		if m.ID == failedID && len(eligible) > 1 {
+		s := r.ensure(m.ID)
+		if s.isSessionExpiredActive(nowTime) || s.isModelUnsupportedLocked(model, nowUnix) {
 			continue
 		}
-		if !r.isAvailable(m.ID, model) {
+		resetIfStaleDay(s, today)
+		if m.ID == failedID {
+			failed = m
 			continue
 		}
-		candidates = append(candidates, m)
+		until, _ := s.familyCooldown(group)
+		if until <= nowUnix {
+			candidates = append(candidates, m)
+		} else if !skipFallback && (fallback == nil || until < bestCooldown) {
+			fallback, bestCooldown = m, until
+		}
 	}
 	if len(candidates) == 0 {
-		if skipFallback {
-			decision.SwitchReason = "no_candidate"
-			decision.ReasonDetail = "无可用候选账号"
-			return nil, decision
-		}
-		// Fallback among non-expired eligible accounts (e.g. all cooling down),
-		// preferring non-failed accounts whose cooldown ends soonest and never violating tier/group/session rules.
-		var best *accounts.Meta
-		bestCooldown := math.MaxFloat64
-		for i := range eligible {
-			m := eligible[i]
-			s := r.ensure(m.ID)
-			if s.isSessionExpiredActive(nowTime) {
-				continue
+		// Only GetNextAccount permits a cooling account. Model isolation
+		// and expired sessions remain ineligible even in that mode.
+		if !skipFallback {
+			if fallback == nil {
+				fallback = failed
 			}
-			if m.ID == failedID && len(eligible) > 1 {
-				continue
-			}
-			d := r.daily(m.ID, model)
-			if best == nil || d.CooldownUntil < bestCooldown {
-				cp := m
-				best = &cp
-				bestCooldown = d.CooldownUntil
+			if fallback != nil {
+				decision.NextID = fallback.ID
+				decision.SwitchReason = "cooldown_fallback"
+				decision.ReasonDetail = "无健康候选，兜底选用未过期账号"
+				return fallback, decision
 			}
 		}
-		if best != nil {
-			decision.NextID = best.ID
-			decision.SwitchReason = "cooldown_fallback"
-			decision.ReasonDetail = "全部候选均在冷却，选取最快恢复账号"
-			return best, decision
-		}
-		// Final single-account fallback: prefer non-failed if available, otherwise non-expired failed account.
-		var failedFallback *accounts.Meta
-		for i := range eligible {
-			m := eligible[i]
-			if !r.ensure(m.ID).isSessionExpiredActive(nowTime) {
-				cp := m
-				if m.ID != failedID {
-					decision.NextID = cp.ID
-					decision.SwitchReason = "cooldown_fallback"
-					decision.ReasonDetail = "无健康候选，兜底选用未过期账号"
-					return &cp, decision
-				}
-				if failedFallback == nil {
-					failedFallback = &cp
-				}
-			}
-		}
-		if failedFallback != nil {
-			decision.NextID = failedFallback.ID
-			decision.SwitchReason = "cooldown_fallback"
-			decision.ReasonDetail = "仅剩当前未过期账号兜底"
-		} else {
-			decision.SwitchReason = "no_candidate"
-			decision.ReasonDetail = "无可用候选账号"
-		}
-		return failedFallback, decision
+		decision.SwitchReason = "no_candidate"
+		decision.ReasonDetail = "无可用候选账号"
+		return nil, decision
 	}
 	if r.cfg.Strategy == "round_robin" {
 		// Store.List is sorted by ID, including when the current account was excluded.
@@ -1044,49 +1017,60 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 			decision.SwitchReason = "round_robin"
 			decision.ReasonDetail = "策略设为 round_robin 轮询切号"
 		}
-		return &chosen, decision
+		return chosen, decision
 	}
-	nowUnix := float64(nowTime.Unix())
-	isPaid := r.isPaidModelFn != nil && r.isPaidModelFn(model)
+	// Scoring must not create a "used today" row on every account.
+	limitsByTier := make(map[string]TierQuotaLimits)
+	limitsFor := func(tier string) TierQuotaLimits {
+		if limits, ok := limitsByTier[tier]; ok {
+			return limits
+		}
+		limits := resolveTierQuotaLimits(r.cfg.tierQuotas, tier, model)
+		limitsByTier[tier] = limits
+		return limits
+	}
 	hasUnderThresholdAlt := false
 	hasPaidNonTrialAlt := false
 	var currentMeta *accounts.Meta
-	for i := range candidates {
-		m := candidates[i]
+	for _, m := range candidates {
 		if m.ID == currentID {
-			currentMeta = &candidates[i]
+			currentMeta = m
 			continue
 		}
-		isTrial := strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial")
-		if isPaid && !isTrial {
+		if isPaid {
+			if strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial") {
+				continue
+			}
 			hasPaidNonTrialAlt = true
 		}
-		if isPaid && isTrial {
+		if hasUnderThresholdAlt {
 			continue
 		}
-		altD := r.daily(m.ID, model)
-		altS := r.ensure(m.ID)
-		altQ := resolveTierQuotaLimits(r.cfg.tierQuotas, m.Tier, model)
-		altExhaustion := quotaExhaustion(altD, altQ)
-		if altExhaustion < r.cfg.StickinessThreshold && !altD.DripMode && altS.AuthErrors == 0 && altS.NetworkAvoidUntil <= nowUnix {
+		altS := r.stats[m.ID]
+		altD := altS.usageForScore(group[0])
+		if !altD.DripMode && altS.AuthErrors == 0 && altS.NetworkAvoidUntil <= nowUnix &&
+			quotaExhaustion(altD, limitsFor(m.Tier)) < r.cfg.StickinessThreshold {
 			hasUnderThresholdAlt = true
 		}
 	}
-	best := candidates[0]
-	bestScore := r.scoreWithContext(best, model, currentID, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime)
-	for _, m := range candidates[1:] {
-		if s := r.scoreWithContext(m, model, currentID, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime); s < bestScore {
-			best, bestScore = m, s
+	var best *accounts.Meta
+	var bestScore, curScore float64
+	for _, m := range candidates {
+		score := r.scoreWithContext(*m, group[0], currentID, limitsFor(m.Tier), isPaid, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime)
+		if m == currentMeta {
+			curScore = score
+		}
+		if best == nil || score < bestScore {
+			best, bestScore = m, score
 		}
 	}
 	decision.NextID = best.ID
 	decision.NextScore = math.Round(bestScore*10) / 10
 	if currentMeta != nil {
-		curD := r.daily(currentMeta.ID, model)
-		curS := r.ensure(currentMeta.ID)
-		curQ := resolveTierQuotaLimits(r.cfg.tierQuotas, currentMeta.Tier, model)
+		curS := r.stats[currentMeta.ID]
+		curD := curS.usageForScore(group[0])
+		curQ := limitsFor(currentMeta.Tier)
 		curExhaustion := quotaExhaustion(curD, curQ)
-		curScore := r.scoreWithContext(*currentMeta, model, currentID, hasUnderThresholdAlt, hasPaidNonTrialAlt, nowTime)
 		decision.PrevScore = math.Round(curScore*10) / 10
 		decision.PrevExhaustion = math.Round(curExhaustion*1000) / 1000
 		decision.PrevRequests = curD.Requests
@@ -1132,9 +1116,9 @@ func (r *Rotator) getNextAccount(model, currentID, failedID string, requiredTier
 		decision.ReasonDetail = "首次选取最优账号"
 	} else {
 		decision.SwitchReason = "current_unavailable"
-		decision.ReasonDetail = r.unavailableReasonLocked(all, model, currentID, failedID, requiredTiers, activeGroups, excluded, nowTime)
+		decision.ReasonDetail = r.unavailableReasonLocked(all, model, currentID, failedID, requiredTiers, activeGroups, group, excluded, nowTime)
 	}
-	return &best, decision
+	return best, decision
 }
 
 func containsFold(list []string, v string) bool {
@@ -1146,14 +1130,23 @@ func containsFold(list []string, v string) bool {
 	return false
 }
 
-func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
-	return r.scoreWithContext(m, model, currentID, true, true, time.Now())
+func (s *Stats) usageForScore(key string) *ModelDailyStats {
+	if d := s.DailyModels[key]; d != nil {
+		return d
+	}
+	return &ModelDailyStats{}
 }
 
-func (r *Rotator) scoreWithContext(m accounts.Meta, model, currentID string, hasUnderThresholdAlt, hasPaidNonTrialAlt bool, now time.Time) float64 {
-	s := r.ensure(m.ID)
-	d := r.daily(m.ID, model)
+func (r *Rotator) score(m accounts.Meta, model, currentID string) float64 {
+	r.resetIfStaleDayLocked(r.ensure(m.ID))
 	limits := resolveTierQuotaLimits(r.cfg.tierQuotas, m.Tier, model)
+	paid := r.isPaidModelFn != nil && r.isPaidModelFn(model)
+	return r.scoreWithContext(m, normalizeModelKey(model), currentID, limits, paid, true, true, time.Now())
+}
+
+func (r *Rotator) scoreWithContext(m accounts.Meta, modelKey, currentID string, limits TierQuotaLimits, isPaid, hasUnderThresholdAlt, hasPaidNonTrialAlt bool, now time.Time) float64 {
+	s := r.stats[m.ID]
+	d := s.usageForScore(modelKey)
 	exhaustion := quotaExhaustion(d, limits)
 	tierWeight, ok := r.cfg.TierWeights[strings.ToLower(strings.TrimSpace(m.Tier))]
 	if !ok {
@@ -1170,7 +1163,7 @@ func (r *Rotator) scoreWithContext(m accounts.Meta, model, currentID string, has
 	}
 	dailyErrorPenalty := math.Min(200, float64(d.Errors)*20)
 	score := exhaustion*1000 + tierWeight*150 + float64(d.Requests)*5 + float64(s.AuthErrors)*200 + dailyErrorPenalty
-	isTrialOnPaid := strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial") && r.isPaidModelFn != nil && r.isPaidModelFn(model)
+	isTrialOnPaid := isPaid && strings.EqualFold(strings.TrimSpace(m.Tier), "Pro_Trial")
 	if isTrialOnPaid {
 		score += 600
 	}
@@ -1340,6 +1333,7 @@ func (r *Rotator) RecordNetworkFault(accountID, model string) {
 	defer r.mu.Unlock()
 	s := r.ensure(accountID)
 	now := time.Now()
+	s.lastNetworkFaultObserved = now
 	s.NetworkFaults++
 	nowText := now.UTC().Format("2006-01-02 15:04:05")
 	s.LastNetworkFault = &nowText
@@ -1395,6 +1389,7 @@ func (r *Rotator) RecordSessionExpired(accountID string, expired bool) {
 	s := r.ensure(accountID)
 	if expired {
 		nowTime := time.Now()
+		s.lastSessionExpiredObserved = nowTime
 		now := nowTime.UTC().Format("2006-01-02 15:04:05")
 		if s.isSessionExpiredActive(nowTime) {
 			s.LastSessionExpired = &now
@@ -1461,8 +1456,10 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 	if success {
 		d.Success++
 		s.TotalSuccess++
-		s.NetworkFaults = 0
-		s.NetworkAvoidUntil = 0
+		if !started.Before(s.lastNetworkFaultObserved) {
+			s.NetworkFaults = 0
+			s.NetworkAvoidUntil = 0
+		}
 		if !started.Before(d.lastRateLimitObserved) {
 			d.CooldownUntil = 0
 			d.LastLimitMetric = ""
@@ -1487,7 +1484,7 @@ func (r *Rotator) RecordAttemptOutcome(accountID, model string, started time.Tim
 		if !started.Before(s.lastAuthErrorObserved) {
 			s.AuthErrors = 0
 		}
-		if s.SessionExpired {
+		if s.SessionExpired && !started.Before(s.lastSessionExpiredObserved) {
 			s.SessionExpired = false
 			s.LastSessionExpired = nil
 			s.SessionExpiredUntil = 0
@@ -1544,13 +1541,16 @@ func (r *Rotator) ClearCooldownPreserveDrip(accountID, model string) []string {
 }
 
 func (r *Rotator) clearCooldown(accountID, model string, preserveDrip bool) []string {
-	r.mu.Lock()
 	family := map[string]bool{}
 	if model != "" {
-		for _, key := range quotaSiblings(r.quotaSiblingsFn, model) {
+		r.mu.Lock()
+		lookup := r.quotaSiblingsFn
+		r.mu.Unlock()
+		for _, key := range quotaSiblings(lookup, model) {
 			family[key] = true
 		}
 	}
+	r.mu.Lock()
 	now := float64(time.Now().Unix())
 	seen := map[string]bool{}
 	var touched []string
@@ -1845,20 +1845,15 @@ func (p *AccountReport) QuotaLimits(tier, model string) TierQuotaLimits {
 	return limits
 }
 
-func (p *AccountReport) cooldown(s *Stats, model string, until float64) (int, float64, string) {
+func (p *AccountReport) cooldown(s *Stats, model string) (int, float64, string) {
 	group, ok := p.groups[model]
 	if !ok {
 		group = quotaSiblings(p.lookup, model)
 		p.groups[model] = group
 	}
-	source := ""
-	for _, sib := range group {
-		if other := s.DailyModels[sib]; other != nil && other.CooldownUntil > until {
-			until, source = other.CooldownUntil, sib
-		}
-	}
+	until, source := s.familyCooldown(group)
 	rem := max(0, int(math.Ceil(until-p.nowUnix)))
-	if rem == 0 {
+	if rem == 0 || source == group[0] {
 		source = ""
 	}
 	return rem, until, source
@@ -1867,6 +1862,7 @@ func (p *AccountReport) cooldown(s *Stats, model string, until float64) (int, fl
 // DailyUsage includes the shared cooldown even when only a sibling model was
 // used today. Never invent requests or add idle models to today_models.
 func (p *AccountReport) DailyUsage(m *accounts.Meta, model string) ModelReport {
+	model = normalizeModelKey(model)
 	status := p.Accounts[m.ID]
 	if row := status.TodayModels[model]; row != nil {
 		return *row
@@ -1874,9 +1870,10 @@ func (p *AccountReport) DailyUsage(m *accounts.Meta, model string) ModelReport {
 	limits := p.QuotaLimits(m.Tier, model)
 	idle := ModelReport{Quota: limits.DailyLimit, DailyTokenLimit: limits.DailyTokenLimit}
 	if status.CooldownRemaining > 0 {
-		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[m.ID], model, 0)
+		idle.Cooldown, idle.CooldownUntil, idle.SharedFrom = p.cooldown(p.snapshot[m.ID], model)
 	}
-	idle.Available = m.Enabled && !m.VerificationRequired && !status.SessionExpired && idle.Cooldown == 0
+	_, unsupported := status.UnsupportedModels[model]
+	idle.Available = m.Enabled && !m.VerificationRequired && !status.SessionExpired && idle.Cooldown == 0 && !unsupported
 	return idle
 }
 
@@ -1927,6 +1924,11 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 		maxCooldown := 0
 		expired := s.isSessionExpiredActive(now)
 		accountReady := m.Enabled && !m.VerificationRequired && !expired
+		// This map belongs to the snapshot. Filter it once for both existing
+		// daily rows and idle models queried later through DailyUsage.
+		maps.DeleteFunc(s.UnsupportedModels, func(_ string, entry UnsupportedModelEntry) bool {
+			return entry.Until > 0 && report.nowUnix >= entry.Until
+		})
 		for key, d := range s.DailyModels {
 			if d == nil {
 				continue
@@ -1937,7 +1939,7 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			if quota > 0 || limits.DailyTokenLimit > 0 {
 				quotaPct = math.Round((quotaExhaustion(d, limits)*100)*10) / 10
 			}
-			rem, effectiveUntil, source := report.cooldown(s, key, d.CooldownUntil)
+			rem, effectiveUntil, source := report.cooldown(s, key)
 			if rem > 0 {
 				modelCooldowns[key] = rem
 				maxCooldown = max(maxCooldown, rem)
@@ -1946,13 +1948,14 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			if rlCount == 0 && d.RateLimited > 0 {
 				rlCount = d.RateLimited
 			}
+			_, unsupported := s.UnsupportedModels[key]
 			rows = append(rows, ModelReport{
 				Requests: d.Requests, Success: d.Success, RateLimited: rlCount, Errors: d.Errors,
 				PromptTokens: d.PromptTokens, CompletionTokens: d.CompletionTokens, ReasoningTokens: d.ReasoningTokens,
 				CachedTokens: d.CachedTokens, TotalTokens: d.TotalTokens, Quota: quota, DailyTokenLimit: limits.DailyTokenLimit, UsedPercent: quotaPct,
 				Cooldown: rem, CooldownUntil: effectiveUntil, SharedFrom: source, DripMode: d.DripMode,
 				LimitBadge: d.LimitBadge, LastLimitReason: d.LastLimitReason,
-				Available: accountReady && rem == 0,
+				Available: accountReady && rem == 0 && !unsupported,
 			})
 			today[key] = &rows[len(rows)-1]
 			modelRequests[key] = d.Requests
@@ -1976,16 +1979,6 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 		if s.NetworkAvoidUntil > report.nowUnix {
 			networkAvoidUntil = s.NetworkAvoidUntil
 		}
-		var unsupported map[string]UnsupportedModelEntry
-		for mk, entry := range s.UnsupportedModels {
-			if entry.Until > 0 && report.nowUnix >= entry.Until {
-				continue
-			}
-			if unsupported == nil {
-				unsupported = map[string]UnsupportedModelEntry{}
-			}
-			unsupported[mk] = entry
-		}
 		report.Accounts[m.ID] = AccountStatus{
 			Name: m.Name, Email: m.Email, AuthUser: m.AuthUser, Tier: m.Tier,
 			Enabled: m.Enabled, VerificationRequired: m.VerificationRequired,
@@ -2001,7 +1994,7 @@ func (r *Rotator) ReportAccounts(all []accounts.Meta) *AccountReport {
 			CooldownRemaining: maxCooldown, ModelCooldowns: modelCooldowns,
 			ModelRequests: modelRequests, ModelRateLimited: modelRateLimited,
 			ModelDripMode: modelDripMode, TodayModels: today,
-			UnsupportedModels: unsupported,
+			UnsupportedModels: s.UnsupportedModels,
 		}
 	}
 	return report

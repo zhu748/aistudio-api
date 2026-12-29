@@ -179,6 +179,17 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
 - `account_presets` 中的系统预设需要稳定且唯一的字符串 `id`。启动时会跳过缺失或非字符串的 ID 并记录警告，不再为同一模板反复生成新预设。已有预设不会被自动删除；面板新建的自定义预设仍可自动生成 ID。
 - `model_defaults.models` 中若多个键指向同一个规范化模型名，控制台和运行时会从有效配置映射中优先选择规范名（如 `gemini-4-argon`），否则按原始键的字典序选择第一项。建议只保留一种拼写。
 
+### 通过管理接口修改调度与配额
+
+使用管理端鉴权请求 `GET /config/rotator`，读取当前配置和 `yaml_revision`。写入时使用 `Content-Type: application/json`。
+
+- `PUT /config/rotator` 按整节替换提交的 `rotator` 或 `tier_quotas`。只改调度时可省略整个配额表。建议同时提交 `base_revision`，值取自刚读取的 `yaml_revision`。
+- 重试次数、限流冷却秒数和配额上限请使用 JSON 整数，带引号的数字或非整数会被拒绝。模型覆盖表 `tier_quotas.overrides` 中的模型名去掉首尾空格并忽略大小写后必须唯一。
+- `POST /config/rotator/sync-defaults` 会用内置默认值覆盖所选配置，**必须提交 `base_revision`**。省略 `sync_rotator`、`sync_quotas` 和 `preserve_overrides` 时三者均为 `true`，即同时同步调度和参考配额，并保留自定义模型覆盖。只同步调度时可发送 `{"base_revision":"<替换为 yaml_revision>","sync_quotas":false}`。
+- 同步时缺少版本会返回 HTTP 400。写入的版本与服务器当前版本不一致时返回 HTTP 409，请重新读取并核对差异后再提交。
+
+### 环境变量
+
 常用环境变量速查：
 
 | 变量 | 默认值 | 说明 |

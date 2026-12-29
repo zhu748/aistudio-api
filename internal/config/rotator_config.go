@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // RotatorDriftItem describes one missing or outdated scheduling/quota setting
@@ -17,9 +18,18 @@ type RotatorDriftItem struct {
 	Message     string `json:"message"`
 }
 
-// DefaultDocument parses and returns a fresh copy of the embedded defaults.yaml document.
-func DefaultDocument() (map[string]any, error) {
+// Internal readers share an immutable parse of the embedded template.
+var defaultDocument = sync.OnceValues(func() (map[string]any, error) {
 	return ParseYAML(defaultYAML)
+})
+
+// DefaultDocument returns a fresh copy for callers that edit the defaults.
+func DefaultDocument() (map[string]any, error) {
+	doc, err := defaultDocument()
+	if err != nil {
+		return nil, err
+	}
+	return deepCloneMap(doc), nil
 }
 
 func deepCloneValue(v any) any {
@@ -128,7 +138,7 @@ func appendUniqueStringFold(v any, target string) []any {
 
 // EffectiveRotatorMap returns a deep-cloned rotator config merged over defaults.
 func EffectiveRotatorMap(doc map[string]any) map[string]any {
-	defaults, err := DefaultDocument()
+	defaults, err := defaultDocument()
 	var base map[string]any
 	if err == nil {
 		if rawDef, ok := defaults["rotator"].(map[string]any); ok {
@@ -165,6 +175,9 @@ func EffectiveRotatorMap(doc map[string]any) map[string]any {
 		if v, exists := raw[k]; exists && v != nil {
 			base[k] = v
 		}
+	}
+	if strategy, ok := base["strategy"].(string); ok {
+		base["strategy"] = strings.TrimSpace(strategy)
 	}
 	if m, ok := raw["tier_weights"].(map[string]any); ok {
 		tw, _ := base["tier_weights"].(map[string]any)
@@ -203,7 +216,7 @@ func EffectiveTierQuotasMap(doc map[string]any) map[string]any {
 
 // DefaultRotatorAndQuotas returns deep-cloned default rotator and tier_quotas maps.
 func DefaultRotatorAndQuotas() (map[string]any, map[string]any, error) {
-	def, err := DefaultDocument()
+	def, err := defaultDocument()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,7 +229,7 @@ func DefaultRotatorAndQuotas() (map[string]any, map[string]any, error) {
 // returns missing or outdated rotator / tier_quotas / paid rule items without
 // flagging intentional custom numeric quota tuning.
 func DetectRotatorDrift(doc map[string]any) []RotatorDriftItem {
-	defaults, err := DefaultDocument()
+	defaults, err := defaultDocument()
 	if err != nil {
 		return nil
 	}
@@ -399,6 +412,22 @@ func DetectRotatorDrift(doc map[string]any) []RotatorDriftItem {
 	return drift
 }
 
+// The settings endpoint decodes numbers as float64. A fractional number
+// must not pass validation by truncation, nor a string that the scheduler ignores.
+func quotaInteger(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), int64(int(n)) == n
+	case float64:
+		if n >= math.MinInt && n < -float64(math.MinInt) && n == math.Trunc(n) {
+			return int(n), true
+		}
+	}
+	return 0, false
+}
+
 // ValidateRotatorAndQuotas validates editable rotator and tier_quotas maps.
 func ValidateRotatorAndQuotas(rotatorMap, quotasMap map[string]any) error {
 	if rotatorMap != nil {
@@ -414,7 +443,7 @@ func ValidateRotatorAndQuotas(rotatorMap, quotasMap map[string]any) error {
 			}
 		}
 		if rawRetries, ok := rotatorMap["max_retries"]; ok && rawRetries != nil {
-			n, ok := asIntOK(rawRetries)
+			n, ok := quotaInteger(rawRetries)
 			if !ok || n < 1 || n > 20 {
 				return fmt.Errorf("rotator.max_retries 必须是 1–20 的整数")
 			}
@@ -456,7 +485,7 @@ func ValidateRotatorAndQuotas(rotatorMap, quotasMap map[string]any) error {
 			}
 			for _, k := range []string{"rate_limited_short", "rate_limited_drip", "rate_limited_drip_extended"} {
 				if v, exists := cm[k]; exists && v != nil {
-					n, ok := asIntOK(v)
+					n, ok := quotaInteger(v)
 					if !ok || n < 1 || n > 86400 {
 						return fmt.Errorf("rotator.cooldowns.%s 必须是 1–86400 秒的整数", k)
 					}
@@ -478,13 +507,13 @@ func ValidateRotatorAndQuotas(rotatorMap, quotasMap map[string]any) error {
 				continue
 			}
 			if v, exists := tm["default_limit"]; exists && v != nil {
-				n, ok := asIntOK(v)
+				n, ok := quotaInteger(v)
 				if !ok || n < 1 || n > 1_000_000 {
 					return fmt.Errorf("tier_quotas.%s.default_limit 必须是 1–1000000 的整数", tier)
 				}
 			}
 			if v, exists := tm["default_token_limit"]; exists && v != nil {
-				n, ok := asIntOK(v)
+				n, ok := quotaInteger(v)
 				if !ok || n < 0 {
 					return fmt.Errorf("tier_quotas.%s.default_token_limit 必须是非负整数", tier)
 				}
@@ -503,12 +532,12 @@ func ValidateRotatorAndQuotas(rotatorMap, quotasMap map[string]any) error {
 				if err := validateQuotaMatch(fmt.Sprintf("tier_quotas.%s.%s.match", tier, rk), rm["match"]); err != nil {
 					return err
 				}
-				dl, ok := asIntOK(rm["daily_limit"])
+				dl, ok := quotaInteger(rm["daily_limit"])
 				if !ok || dl < 1 || dl > 1_000_000 {
 					return fmt.Errorf("tier_quotas.%s.%s.daily_limit 必须是 1–1000000 的整数", tier, rk)
 				}
 				if v, exists := rm["daily_token_limit"]; exists && v != nil {
-					tl, ok := asIntOK(v)
+					tl, ok := quotaInteger(v)
 					if !ok || tl < 0 {
 						return fmt.Errorf("tier_quotas.%s.%s.daily_token_limit 必须是非负整数", tier, rk)
 					}
@@ -533,7 +562,10 @@ func validateQuotaMatch(path string, match any) error {
 				list, ok := raw.([]any)
 				if !ok {
 					if sList, ok2 := raw.([]string); ok2 {
-						if len(sList) > 0 {
+						for _, item := range sList {
+							if strings.TrimSpace(item) == "" {
+								return fmt.Errorf("%s.%s 只能包含非空字符串", path, k)
+							}
 							hasAny = true
 						}
 						continue
@@ -559,11 +591,17 @@ func validateQuotaMatch(path string, match any) error {
 }
 
 func validateQuotaOverrides(overrides map[string]any) error {
+	seen := make(map[string]bool, len(overrides))
 	for model, rv := range overrides {
-		if strings.TrimSpace(model) == "" {
+		key := strings.ToLower(strings.TrimSpace(model))
+		if key == "" {
 			return fmt.Errorf("tier_quotas.overrides 模型名不能为空")
 		}
-		if n, ok := asIntOK(rv); ok {
+		if seen[key] {
+			return fmt.Errorf("tier_quotas.overrides 模型名 %q 重复，请合并后保存", model)
+		}
+		seen[key] = true
+		if n, ok := quotaInteger(rv); ok {
 			if n < 1 || n > 1_000_000 {
 				return fmt.Errorf("tier_quotas.overrides.%s 必须是 1–1000000 的整数", model)
 			}
@@ -574,7 +612,7 @@ func validateQuotaOverrides(overrides map[string]any) error {
 			return fmt.Errorf("tier_quotas.overrides.%s 必须是正整数或档位映射对象", model)
 		}
 		for k, v := range om {
-			if n, ok := asIntOK(v); ok {
+			if n, ok := quotaInteger(v); ok {
 				if strings.Contains(strings.ToLower(k), "token") {
 					if n < 0 {
 						return fmt.Errorf("tier_quotas.overrides.%s.%s 必须是非负整数", model, k)
@@ -589,13 +627,13 @@ func validateQuotaOverrides(overrides map[string]any) error {
 				return fmt.Errorf("tier_quotas.overrides.%s.%s 格式非法", model, k)
 			}
 			if dl, exists := tm["daily_limit"]; exists && dl != nil {
-				n, ok := asIntOK(dl)
+				n, ok := quotaInteger(dl)
 				if !ok || n < 1 || n > 1_000_000 {
 					return fmt.Errorf("tier_quotas.overrides.%s.%s.daily_limit 必须是 1–1000000 的整数", model, k)
 				}
 			}
 			if tl, exists := tm["daily_token_limit"]; exists && tl != nil {
-				n, ok := asIntOK(tl)
+				n, ok := quotaInteger(tl)
 				if !ok || n < 0 {
 					return fmt.Errorf("tier_quotas.overrides.%s.%s.daily_token_limit 必须是非负整数", model, k)
 				}
@@ -619,7 +657,8 @@ func SyncRotatorDefaults(doc map[string]any, syncRotator, syncQuotas, preserveOv
 		var savedOverrides map[string]any
 		if preserveOverrides {
 			if curTQ, ok := doc["tier_quotas"].(map[string]any); ok {
-				if ov, ok := curTQ["overrides"].(map[string]any); ok && len(ov) > 0 {
+				_, rawOverrides, _ := lookupCaseInsensitive(curTQ, "overrides")
+				if ov, ok := rawOverrides.(map[string]any); ok && len(ov) > 0 {
 					savedOverrides = deepCloneMap(ov)
 				}
 			}
@@ -663,7 +702,7 @@ func SyncRotatorDefaults(doc map[string]any, syncRotator, syncQuotas, preserveOv
 func NormalizeWholeNumbers(v any) any {
 	switch x := v.(type) {
 	case float64:
-		if !math.IsNaN(x) && !math.IsInf(x, 0) && x == math.Trunc(x) && x >= math.MinInt64 && x <= math.MaxInt64 {
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && x == math.Trunc(x) && x >= math.MinInt64 && x < -float64(math.MinInt64) {
 			return int64(x)
 		}
 		return x

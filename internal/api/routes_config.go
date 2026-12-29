@@ -869,6 +869,12 @@ func (s *Server) handleRotatorSyncDefaults(w http.ResponseWriter, r *http.Reques
 		s.writeJSON(w, 400, map[string]any{"detail": "invalid request body"})
 		return
 	}
+	// Both sections default to true. An empty or null body must never
+	// replace a user's scheduling policy with the bundled defaults.
+	if body.BaseRevision == nil || len(*body.BaseRevision) != 64 {
+		s.writeJSON(w, 400, map[string]any{"detail": "同步默认值前请先读取调度配置并提交 base_revision"})
+		return
+	}
 	syncRot := true
 	if body.SyncRotator != nil {
 		syncRot = *body.SyncRotator

@@ -517,32 +517,46 @@ func (s *Store) insert(r *Record) error {
 }
 
 func (s *Store) deleteExpiredBatchLocked(cutoff float64) (int64, error) {
-	if s.db == nil {
-		return 0, nil
-	}
-	res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+	return s.deleteRetentionBatchLocked(`DELETE FROM requests WHERE request_id IN (
 		SELECT request_id FROM finished_requests WHERE started_at < ? ORDER BY started_at, request_id LIMIT ?
 	)`, cutoff, historyBatchSize)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
 }
 
 func (s *Store) deleteExcessBatchLocked() (int64, error) {
 	if s.db == nil || s.maxRows <= 0 {
 		return 0, nil
 	}
-	res, err := s.db.Exec(`DELETE FROM requests WHERE request_id IN (
+	// For small limits, find the last retained key in the ordering index.
+	// Avoid recounting a large legacy database after every 200 deletions.
+	if s.maxRows <= historyBatchSize {
+		return s.deleteRetentionBatchLocked(`DELETE FROM requests WHERE request_id IN (
+			SELECT request_id FROM finished_requests WHERE (started_at, request_id) < (
+				SELECT started_at, request_id FROM finished_requests
+				ORDER BY started_at DESC, request_id DESC LIMIT 1 OFFSET ?
+			) ORDER BY started_at, request_id LIMIT ?
+		)`, s.maxRows-1, historyBatchSize)
+	}
+	return s.deleteRetentionBatchLocked(`DELETE FROM requests WHERE request_id IN (
 		SELECT request_id FROM finished_requests ORDER BY started_at, request_id
 		LIMIT (SELECT min(?, max(0, count(*) - ?)) FROM finished_requests)
 	)`, historyBatchSize, s.maxRows)
+}
+
+func (s *Store) deleteRetentionBatchLocked(query string, args ...any) (int64, error) {
+	if s.db == nil {
+		return 0, nil
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	n, err := res.RowsAffected()
+	// A dashboard scan can start between Finish and background retention,
+	// or between two batches. Invalidate each committed change immediately.
+	if n > 0 || err != nil {
+		s.invalidateMetrics()
+	}
+	return n, err
 }
 
 func (s *Store) cleanupLocked() error {
@@ -649,7 +663,8 @@ func (s *Store) drainCleanup() {
 			}
 		}
 	}
-	if removed > 0 {
+	// Leave small routine trims to SQLite's automatic WAL checkpoint.
+	if removed >= historyBatchSize {
 		if s.closeCh != nil {
 			select {
 			case <-s.closeCh:

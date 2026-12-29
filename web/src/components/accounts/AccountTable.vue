@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, toRef, watch, nextTick } from 'vue'
+import { ref, shallowRef, computed, toRef, watch, nextTick, provide } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePolling } from '@/composables/usePolling.ts'
 import { useReadOwner } from '@/composables/useReadOwner.ts'
@@ -23,7 +23,7 @@ import { recentLimit, useRequestHistorySnapshot, type RequestHistoryRow } from '
 import { onVisitChange } from '@/composables/historyEntry.ts'
 import { useDirectoryFilters } from './directoryFilters.ts'
 import { useCookieGroups } from './useCookieGroups.ts'
-import { quotaResetCountdown } from './quotaReset.ts'
+import { accountClock, accountResetCountdown, quotaResetCountdown } from './quotaReset.ts'
 import { useAccountBatch } from './useAccountBatch.ts'
 import { useCookieGroupDelete } from './useCookieGroupDelete.ts'
 import CookieGroupBlock from './CookieGroupBlock.vue'
@@ -54,9 +54,10 @@ const { confirm } = useConfirm('visit')
 const route = useRoute()
 const router = useRouter()
 const clock = ref(Date.now())
+provide(accountClock, clock)
 usePolling(() => {
   clock.value = Date.now()
-}, 30000)
+}, 1000)
 
 // Search & status filter
 const { searchKeyword, statusFilter } = useDirectoryFilters()
@@ -318,6 +319,7 @@ function toggleAllModels() {
 }
 
 const resetCountdown = computed(() => quotaResetCountdown(clock.value))
+provide(accountResetCountdown, resetCountdown)
 
 const cleaningGhosts = ref(false)
 

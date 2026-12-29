@@ -1234,9 +1234,14 @@ func (s *Server) serveResume(w http.ResponseWriter, r *http.Request, run *resume
 		}
 		run.mu.Lock()
 		if run.broken || run.retired {
+			retired := run.retired
 			run.mu.Unlock()
 			if !committed {
 				s.writeResumeError(w, 410, "replay_unavailable")
+			} else if !retired {
+				// A keepalive committed the status. As for SSE, signal lost
+				// replay data instead of completing a whitespace-only response.
+				panic(http.ErrAbortHandler)
 			}
 			return
 		}

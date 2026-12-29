@@ -9,9 +9,14 @@ import type {
   TierQuotaConfig,
   TierQuotaMatch,
   TierQuotaOverrideValue,
+  UpdateRotatorConfigRequest,
   TierQuotaRule,
   TierQuotaTierConfig,
 } from '@/types/system.ts'
+import { usePolling } from '@/composables/usePolling.ts'
+import { nextPacificMidnight } from '@/components/accounts/quotaReset.ts'
+import { ApiError } from '@/api/client.ts'
+import { useConfirm } from '@/composables/useConfirm.ts'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
@@ -35,20 +40,24 @@ const props = defineProps<{
 
 const emit = defineEmits<{ saved: [] }>()
 const toast = useToastStore()
+const { confirm } = useConfirm('visit')
 
 const TIERS = ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X'] as const
-const WEIGHT_TIERS = ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X'] as const
 const STRATEGIES: { value: string; label: string; desc: string }[] = [
   { value: 'sticky', label: '粘性 (sticky)', desc: '尽量固定单一健康账号直至达到阈值或限流' },
   { value: 'least_used', label: '均衡 (least_used)', desc: '优先选择当日消耗最低的健康账号' },
   { value: 'round_robin', label: '轮询 (round_robin)', desc: '每次调用按账号顺序轮换' },
 ]
 
+const matchKeys = ['exact', 'prefixes', 'contains'] as const
+type MatchMode = keyof TierQuotaMatch | 'glob' | 'combined'
+
 interface EditableRule {
   id: number
   key: string
-  matchMode: 'contains' | 'prefixes' | 'exact' | 'glob'
-  matchText: string
+  matchMode: MatchMode
+  fields: Record<Exclude<MatchMode, 'combined'>, string>
+  original?: TierQuotaRule
   dailyLimit: number
   dailyTokenLimit: number | ''
 }
@@ -74,7 +83,6 @@ const revision = ref<string | null>(null)
 const loaded = ref(false)
 const drift = ref<RotatorDriftItem[]>([])
 const resetInfo = ref<QuotaResetInfo | null>(null)
-const defaultRotator = ref<RotatorSettings | null>(null)
 const defaultQuotas = ref<TierQuotaConfig | null>(null)
 
 const syncRotator = ref(true)
@@ -86,8 +94,10 @@ const rotatorDraft = ref<RotatorSettings>(makeDefaultRotator())
 const thresholdPercent = ref(80)
 const tiersDraft = ref<Record<string, EditableTier>>({})
 const overridesDraft = ref<EditableOverride[]>([])
-const extraQuotaKeys = ref<Record<string, unknown>>({})
-const baselineSnapshot = ref('')
+const originalQuotas = ref<TierQuotaConfig>({})
+const baselineTiers = ref<Record<string, string>>({})
+const baselineOverrides = ref('')
+const baselineRotator = ref('')
 
 let active = true
 useSettingsCardReady(() => loaded.value ? true : problem.value ? false : undefined)
@@ -127,29 +137,23 @@ function parseTierObject(rawTier: TierQuotaTierConfig | undefined): EditableTier
     if (rk === 'default_limit' || rk === 'default_token_limit') continue
     if (!val || typeof val !== 'object') continue
     const rule = val as TierQuotaRule
-    let matchMode: EditableRule['matchMode'] = 'contains'
-    let matchText = ''
-    if (typeof rule.match === 'string') {
+    const match = rule.match
+    const fields = { exact: '', prefixes: '', contains: '', glob: '' }
+    let matchMode: MatchMode = 'contains'
+    if (typeof match === 'string') {
       matchMode = 'glob'
-      matchText = rule.match
-    } else if (rule.match && typeof rule.match === 'object') {
-      const m = rule.match as TierQuotaMatch
-      if (Array.isArray(m.exact) && m.exact.length > 0) {
-        matchMode = 'exact'
-        matchText = m.exact.join(', ')
-      } else if (Array.isArray(m.prefixes) && m.prefixes.length > 0) {
-        matchMode = 'prefixes'
-        matchText = m.prefixes.join(', ')
-      } else if (Array.isArray(m.contains) && m.contains.length > 0) {
-        matchMode = 'contains'
-        matchText = m.contains.join(', ')
-      }
+      fields.glob = match
+    } else if (match && typeof match === 'object') {
+      const modes = matchKeys.filter(k => Array.isArray(match[k]) && match[k].length > 0)
+      for (const k of modes) fields[k] = match[k]?.join(', ') ?? ''
+      matchMode = modes.length > 1 ? 'combined' : modes[0] ?? 'contains'
     }
     out.rules.push({
       id: nextLocalId++,
       key: rk,
       matchMode,
-      matchText,
+      fields,
+      original: rule,
       dailyLimit: typeof rule.daily_limit === 'number' && rule.daily_limit > 0 ? rule.daily_limit : 20,
       dailyTokenLimit: typeof rule.daily_token_limit === 'number' && rule.daily_token_limit > 0 ? rule.daily_token_limit : '',
     })
@@ -158,84 +162,73 @@ function parseTierObject(rawTier: TierQuotaTierConfig | undefined): EditableTier
 }
 
 function serializeRotator(): RotatorSettings {
-  const weights: Record<string, number> = {}
-  for (const tier of WEIGHT_TIERS) {
-    const val = Number(rotatorDraft.value.tier_weights[tier] ?? 0)
-    weights[tier] = Number.isFinite(val) ? val : 0
-  }
-  for (const [k, v] of Object.entries(rotatorDraft.value.tier_weights)) {
-    if (!(k in weights)) {
-      const num = Number(v)
-      if (Number.isFinite(num)) weights[k] = num
-    }
-  }
+  const r = rotatorDraft.value
   return {
-    max_retries: Math.round(Number(rotatorDraft.value.max_retries)),
-    strategy: rotatorDraft.value.strategy || 'sticky',
-    stickiness_bonus: Number(rotatorDraft.value.stickiness_bonus),
-    stickiness_threshold: Math.round(Number(thresholdPercent.value) * 100) / 10000,
-    drip_penalty: Number(rotatorDraft.value.drip_penalty),
-    tier_weights: weights,
-    cooldowns: {
-      ...rotatorDraft.value.cooldowns,
-      rate_limited_short: Math.round(Number(rotatorDraft.value.cooldowns.rate_limited_short)),
-      rate_limited_drip: Math.round(Number(rotatorDraft.value.cooldowns.rate_limited_drip)),
-      rate_limited_drip_extended: Math.round(Number(rotatorDraft.value.cooldowns.rate_limited_drip_extended)),
-    },
+    ...r,
+    stickiness_threshold: thresholdPercent.value === r.stickiness_threshold * 100
+      ? r.stickiness_threshold : thresholdPercent.value / 100,
   }
 }
+
+function visibleFields(mode: MatchMode): readonly Exclude<MatchMode, 'combined'>[] {
+  return mode === 'combined' ? matchKeys : [mode]
+}
+
+function matchFor(rule: EditableRule): TierQuotaRule['match'] {
+  if (rule.matchMode === 'glob') return rule.fields.glob.trim()
+  const match: TierQuotaMatch = {}
+  const original = rule.original?.match
+  for (const key of matchKeys) {
+    if (rule.matchMode !== 'combined' && rule.matchMode !== key) continue
+    const text = rule.fields[key]
+    const before = typeof original === 'object' && original?.[key]
+    // A comma may be part of an existing literal. Split only edited lists.
+    const values = Array.isArray(before) && text === before.join(', ')
+      ? before : text.split(/[,，\n]/).map(s => s.trim()).filter(Boolean)
+    if (values.length) match[key] = values
+  }
+  return match
+}
+
+function tierChanged(tier: string) {
+  return JSON.stringify(tiersDraft.value[tier]) !== baselineTiers.value[tier]
+}
+
+const overridesChanged = computed(() => JSON.stringify(overridesDraft.value) !== baselineOverrides.value)
+const quotaChanged = computed(() => overridesChanged.value || TIERS.some(tierChanged))
+const rotatorChanged = computed(() => JSON.stringify([rotatorDraft.value, thresholdPercent.value]) !== baselineRotator.value)
 
 function serializeQuotas(): TierQuotaConfig {
-  const out: Record<string, unknown> = { ...extraQuotaKeys.value }
-  for (const tier of Object.keys(tiersDraft.value)) {
-    const tDraft = tiersDraft.value[tier]
-    if (!tDraft) continue
-    const tierObj: Record<string, unknown> = {
-      default_limit: Math.round(Number(tDraft.defaultLimit)),
-    }
-    if (tDraft.defaultTokenLimit !== '' && Number(tDraft.defaultTokenLimit) > 0) {
-      tierObj.default_token_limit = Math.round(Number(tDraft.defaultTokenLimit))
-    }
-    for (const rule of tDraft.rules) {
-      const rKey = rule.key.trim()
-      if (!rKey) continue
-      const tokens = rule.matchText.split(/[,，\n]/).map(s => s.trim()).filter(Boolean)
-      const matchObj = rule.matchMode === 'glob'
-        ? rule.matchText.trim()
-        : { [rule.matchMode]: tokens }
-      const rEntry: Record<string, unknown> = {
-        match: matchObj,
-        daily_limit: Math.round(Number(rule.dailyLimit)),
+  const out: Record<string, unknown> = { ...originalQuotas.value }
+  for (const tier of TIERS) {
+    if (!tierChanged(tier)) continue
+    const draft = tiersDraft.value[tier]
+    const tierObj: Record<string, unknown> = Object.create(null)
+    tierObj.default_limit = draft.defaultLimit
+    if (draft.defaultTokenLimit !== '') tierObj.default_token_limit = draft.defaultTokenLimit
+    for (const rule of draft.rules) {
+      const entry: TierQuotaRule = {
+        ...rule.original,
+        match: matchFor(rule),
+        daily_limit: rule.dailyLimit,
       }
-      if (rule.dailyTokenLimit !== '' && Number(rule.dailyTokenLimit) > 0) {
-        rEntry.daily_token_limit = Math.round(Number(rule.dailyTokenLimit))
-      }
-      tierObj[rKey] = rEntry
+      if (rule.dailyTokenLimit !== '') entry.daily_token_limit = rule.dailyTokenLimit
+      else delete entry.daily_token_limit
+      tierObj[rule.key.trim()] = entry
     }
-    out[tier] = tierObj
+    const key = Object.keys(out).find(k => k.toLowerCase() === tier.toLowerCase()) ?? tier
+    out[key] = tierObj
   }
-  const overrides: Record<string, TierQuotaOverrideValue> = {}
-  for (const ov of overridesDraft.value) {
-    const model = ov.model.trim()
-    if (!model) continue
-    if (ov.isComplex) {
-      overrides[model] = JSON.parse(ov.rawJson) as TierQuotaOverrideValue
-    } else {
-      overrides[model] = Math.round(Number(ov.scalarLimit))
+  if (overridesChanged.value) {
+    const overrides: Record<string, TierQuotaOverrideValue> = Object.create(null)
+    for (const ov of overridesDraft.value) {
+      overrides[ov.model.trim()] = ov.isComplex ? JSON.parse(ov.rawJson) : ov.scalarLimit
     }
-  }
-  if (Object.keys(overrides).length > 0) {
-    out.overrides = overrides
+    const key = Object.keys(out).find(k => k.toLowerCase() === 'overrides') ?? 'overrides'
+    if (Object.keys(overrides).length) out[key] = overrides
+    else delete out[key]
   }
   return out as TierQuotaConfig
-}
-
-function safeSnapshot(): string {
-  try {
-    return JSON.stringify({ rotator: serializeRotator(), tier_quotas: serializeQuotas() })
-  } catch {
-    return ''
-  }
 }
 
 function accept(res: RotatorConfigResponse) {
@@ -245,14 +238,13 @@ function accept(res: RotatorConfigResponse) {
   revision.value = res.yaml_revision
   drift.value = Array.isArray(res.drift) ? res.drift : []
   resetInfo.value = res.reset_info ?? null
-  defaultRotator.value = res.defaults?.rotator ?? null
   defaultQuotas.value = res.defaults?.tier_quotas ?? null
 
   const r = res.rotator || makeDefaultRotator()
   const weights: Record<string, number> = { ...makeDefaultRotator().tier_weights }
   if (r.tier_weights && typeof r.tier_weights === 'object') {
     for (const [k, v] of Object.entries(r.tier_weights)) {
-      const canonical = WEIGHT_TIERS.find(t => t.toLowerCase() === k.toLowerCase()) || k
+      const canonical = TIERS.find(t => t.toLowerCase() === k.toLowerCase()) || k
       weights[canonical] = Number(v)
     }
   }
@@ -268,13 +260,11 @@ function accept(res: RotatorConfigResponse) {
       ...(r.cooldowns || {}),
     },
   }
-  thresholdPercent.value = Math.round(Number(r.stickiness_threshold ?? 0.8) * 1000) / 10
+  thresholdPercent.value = rotatorDraft.value.stickiness_threshold * 100
 
   const nextTiers: Record<string, EditableTier> = {}
-  const nextExtras: Record<string, unknown> = {}
   const nextOverrides: EditableOverride[] = []
   const rawTQ = res.tier_quotas && typeof res.tier_quotas === 'object' ? res.tier_quotas : {}
-  const knownTierSet = new Set<string>(TIERS)
   for (const t of TIERS) {
     const matchedKey = Object.keys(rawTQ).find(k => k.toLowerCase() === t.toLowerCase())
     nextTiers[t] = parseTierObject(matchedKey ? rawTQ[matchedKey] as TierQuotaTierConfig : undefined)
@@ -290,31 +280,36 @@ function accept(res: RotatorConfigResponse) {
           }
         }
       }
-      continue
     }
-    const isKnown = knownTierSet.has(k) || TIERS.some(t => t.toLowerCase() === k.toLowerCase())
-    if (!isKnown) nextExtras[k] = v
   }
   tiersDraft.value = nextTiers
-  extraQuotaKeys.value = nextExtras
+  originalQuotas.value = rawTQ
   overridesDraft.value = nextOverrides
-  baselineSnapshot.value = safeSnapshot()
+  baselineTiers.value = Object.fromEntries(TIERS.map(t => [t, JSON.stringify(nextTiers[t])]))
+  baselineOverrides.value = JSON.stringify(nextOverrides)
+  baselineRotator.value = JSON.stringify([rotatorDraft.value, thresholdPercent.value])
   loaded.value = true
   problem.value = ''
 }
 
 const currentTierDraft = computed(() => tiersDraft.value[activeTier.value])
 const editable = computed(() => !!revision.value && !busy.value)
-const dirty = computed(() => loaded.value && safeSnapshot() !== baselineSnapshot.value)
+const dirty = computed(() => loaded.value && (rotatorChanged.value || quotaChanged.value))
 const canSave = computed(() => editable.value && dirty.value)
 
+const clock = ref(Date.now())
+usePolling(() => { clock.value = Date.now() }, 30_000)
 const resetDisplay = computed(() => {
   const info = resetInfo.value
   if (!info?.next_reset_at) return ''
   try {
-    const dt = new Date(info.next_reset_at)
+    const now = clock.value
+    const fromServer = Date.parse(info.next_reset_at)
+    const midnight = fromServer > now ? fromServer : nextPacificMidnight(now)
+    if (!Number.isFinite(midnight)) return '—'
+    const dt = new Date(midnight)
     const localText = dt.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
-    const secs = Math.max(0, Math.round(info.seconds_until_reset || 0))
+    const secs = Math.floor((midnight - now) / 1000)
     const hrs = Math.floor(secs / 3600)
     const mins = Math.floor((secs % 3600) / 60)
     return `${localText}（约 ${hrs} 小时 ${mins} 分钟后）`
@@ -324,6 +319,8 @@ const resetDisplay = computed(() => {
 })
 
 async function loadConfig() {
+  if (!active || busy.value) return
+  if (dirty.value && !await confirm({ title: '重新读取配置', message: '重新读取会丢弃当前未保存的调度与配额修改。', confirmText: '丢弃并读取' })) return
   if (!active || busy.value) return
   busy.value = true
   try {
@@ -346,7 +343,7 @@ function addRule() {
     id: nextLocalId++,
     key: `custom_rule_${t.rules.length + 1}`,
     matchMode: 'contains',
-    matchText: '',
+    fields: { exact: '', prefixes: '', contains: '', glob: '' },
     dailyLimit: 50,
     dailyTokenLimit: '',
   })
@@ -382,97 +379,83 @@ function removeOverride(id: number) {
   overridesDraft.value = overridesDraft.value.filter(o => o.id !== id)
 }
 
-function validateBeforeSave(): { rotator: RotatorSettings; tier_quotas: TierQuotaConfig } | null {
-  const rotator = serializeRotator()
-  if (!Number.isInteger(rotator.max_retries) || rotator.max_retries < 1 || rotator.max_retries > 20) {
-    toast.error('最大重试次数必须是 1–20 的整数')
-    return null
+function validateRotator(): string {
+  const r = rotatorDraft.value
+  if (!Number.isInteger(r.max_retries) || r.max_retries < 1 || r.max_retries > 20)
+    return '最大重试次数必须是 1–20 的整数'
+  if (!Number.isFinite(r.stickiness_bonus) || r.stickiness_bonus < 0 || r.stickiness_bonus > 1_000_000)
+    return '粘性加分必须在 0–1000000 之间'
+  if (!Number.isFinite(thresholdPercent.value) || thresholdPercent.value < 0 || thresholdPercent.value > 100)
+    return '切号阈值必须在 0%–100% 之间'
+  if (!Number.isFinite(r.drip_penalty) || r.drip_penalty < 0 || r.drip_penalty > 1_000_000)
+    return '滴流惩罚分必须在 0–1000000 之间'
+  for (const [k, v] of Object.entries(r.cooldowns)) {
+    if (!Number.isInteger(v) || v < 1 || v > 86400) return `冷却时长 ${k} 必须是 1–86400 秒的整数`
   }
-  if (!Number.isFinite(rotator.stickiness_bonus) || rotator.stickiness_bonus < 0) {
-    toast.error('粘性加分必须为非负数值')
-    return null
+  for (const [k, v] of Object.entries(r.tier_weights)) {
+    if (!Number.isFinite(v) || v < -100 || v > 100) return `${k} 权重必须在 -100–100 之间`
   }
-  if (!Number.isFinite(rotator.stickiness_threshold) || rotator.stickiness_threshold < 0 || rotator.stickiness_threshold > 1) {
-    toast.error('切号阈值必须在 0%–100% 之间')
-    return null
-  }
-  if (!Number.isFinite(rotator.drip_penalty) || rotator.drip_penalty < 0) {
-    toast.error('滴流惩罚分必须为非负数值')
-    return null
-  }
-  for (const [k, v] of Object.entries(rotator.cooldowns)) {
-    if (!Number.isInteger(v) || v < 1 || v > 86400) {
-      toast.error(`冷却时长 ${k} 必须是 1–86400 秒的整数`)
-      return null
+  return ''
+}
+
+function validLimit(n: number) {
+  return Number.isInteger(n) && n >= 1 && n <= 1_000_000
+}
+
+function validTokenLimit(n: number | '') {
+  return n === '' || (Number.isSafeInteger(n) && n >= 0)
+}
+
+function validateQuotas(): string {
+  for (const tier of TIERS) {
+    if (!tierChanged(tier)) continue
+    const draft = tiersDraft.value[tier]
+    if (!validLimit(draft.defaultLimit)) return `${tier} 兜底请求上限必须是 1–1000000 的整数`
+    if (!validTokenLimit(draft.defaultTokenLimit)) return `${tier} 兜底 Token 上限必须为非负整数`
+    const seenKeys = new Set(['default_limit', 'default_token_limit'])
+    for (const rule of draft.rules) {
+      const key = rule.key.trim()
+      if (!key) return `${tier} 档位存在空规则名`
+      if (seenKeys.has(key)) return `${tier} 规则名「${key}」重复或已被保留`
+      seenKeys.add(key)
+      const match = matchFor(rule)
+      if (!match || !Object.keys(match).length) return `${tier} 规则「${key}」至少需要一个匹配关键字`
+      if (!validLimit(rule.dailyLimit)) return `${tier} 规则「${key}」每日请求上限必须是 1–1000000 的整数`
+      if (!validTokenLimit(rule.dailyTokenLimit)) return `${tier} 规则「${key}」每日 Token 上限必须为非负整数`
     }
   }
-  for (const tier of Object.keys(tiersDraft.value)) {
-    const tDraft = tiersDraft.value[tier]
-    if (!tDraft) continue
-    if (!Number.isInteger(Math.round(Number(tDraft.defaultLimit))) || Number(tDraft.defaultLimit) < 1) {
-      toast.error(`${tier} 档位 default_limit 必须是正整数`)
-      return null
-    }
-    const seenKeys = new Set<string>()
-    for (const rule of tDraft.rules) {
-      const rKey = rule.key.trim()
-      if (!rKey) {
-        toast.error(`${tier} 档位存在空规则名`)
-        return null
-      }
-      if (seenKeys.has(rKey)) {
-        toast.error(`${tier} 档位存在重复规则名：${rKey}`)
-        return null
-      }
-      seenKeys.add(rKey)
-      const tokens = rule.matchMode === 'glob'
-        ? [rule.matchText.trim()].filter(Boolean)
-        : rule.matchText.split(/[,，\n]/).map(s => s.trim()).filter(Boolean)
-      if (tokens.length === 0) {
-        toast.error(`${tier} 规则「${rKey}」至少需要一个匹配关键字`)
-        return null
-      }
-      if (!Number.isFinite(Number(rule.dailyLimit)) || Number(rule.dailyLimit) < 1) {
-        toast.error(`${tier} 规则「${rKey}」每日请求上限必须为正整数`)
-        return null
-      }
-      if (rule.dailyTokenLimit !== '' && (!Number.isFinite(Number(rule.dailyTokenLimit)) || Number(rule.dailyTokenLimit) < 0)) {
-        toast.error(`${tier} 规则「${rKey}」每日 Token 上限必须为非负整数`)
-        return null
-      }
-    }
-  }
+  const models = new Set<string>()
   for (const ov of overridesDraft.value) {
-    if (!ov.model.trim()) {
-      toast.error('模型覆盖列表中存在空模型名')
-      return null
-    }
+    const model = ov.model.trim().toLowerCase()
+    if (!model) return '模型覆盖列表中存在空模型名'
+    if (models.has(model)) return `模型覆盖「${ov.model}」重复，请合并后保存`
+    models.add(model)
     if (ov.isComplex) {
       try {
         JSON.parse(ov.rawJson)
       } catch {
-        toast.error(`模型覆盖「${ov.model}」的 JSON 格式无效`)
-        return null
+        return `模型覆盖「${ov.model}」的 JSON 格式无效`
       }
-    } else if (!Number.isFinite(Number(ov.scalarLimit)) || Number(ov.scalarLimit) < 1) {
-      toast.error(`模型覆盖「${ov.model}」的每日上限必须为正整数`)
-      return null
+    } else if (!validLimit(ov.scalarLimit)) {
+      return `模型覆盖「${ov.model}」的每日上限必须是 1–1000000 的整数`
     }
   }
-  return { rotator, tier_quotas: serializeQuotas() }
+  return ''
 }
 
 async function handleSave() {
   if (!active || !canSave.value || !revision.value) return
-  const payload = validateBeforeSave()
-  if (!payload) return
+  const error = (rotatorChanged.value && validateRotator()) || (quotaChanged.value && validateQuotas())
+  if (error) {
+    toast.error(error)
+    return
+  }
+  const payload: UpdateRotatorConfigRequest = { base_revision: revision.value }
+  if (rotatorChanged.value) payload.rotator = serializeRotator()
+  if (quotaChanged.value) payload.tier_quotas = serializeQuotas()
   busy.value = true
   try {
-    const res = await systemApi.updateRotatorConfig({
-      base_revision: revision.value,
-      rotator: payload.rotator,
-      tier_quotas: payload.tier_quotas,
-    })
+    const res = await systemApi.updateRotatorConfig(payload)
     if (active) {
       accept(res)
       emit('saved')
@@ -480,6 +463,10 @@ async function handleSave() {
     }
   } catch (err) {
     if (active) {
+      if (err instanceof ApiError && err.status === 400) {
+        toast.error(err.detail)
+        return
+      }
       revision.value = null
       problem.value = errorMessage(err, '未能确认保存结果，请重新读取最新配置')
     }
@@ -490,6 +477,8 @@ async function handleSave() {
 
 async function handleSyncDefaults() {
   if (!active || !revision.value || busy.value) return
+  if (dirty.value && !await confirm({ title: '同步推荐默认值', message: '同步后会重新载入配置，当前所有未保存的修改都会丢失。', confirmText: '丢弃并同步' })) return
+  if (!active || busy.value || !revision.value) return
   if (!syncRotator.value && !syncQuotas.value) {
     toast.error('请至少勾选一项要同步的配置')
     return
@@ -754,7 +743,7 @@ onMounted(() => { void loadConfig() })
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
             <label
-              v-for="tier in WEIGHT_TIERS"
+              v-for="tier in TIERS"
               :key="tier"
               class="block text-[11px] text-slate-600 space-y-1"
             >
@@ -935,16 +924,30 @@ onMounted(() => { void loadConfig() })
                     <option value="glob">
                       glob
                     </option>
+                    <option value="combined">
+                      组合匹配
+                    </option>
                   </select>
                 </td>
                 <td class="px-2.5 py-2">
-                  <input
-                    v-model="rule.matchText"
-                    type="text"
-                    :disabled="!editable"
-                    placeholder="如 helium 或 gemini-3-flash, gemini-3.1-flash-lite"
-                    class="w-full min-w-44 rounded border border-slate-200 px-2 py-1 font-mono text-[11px]"
+                  <label
+                    v-for="field in visibleFields(rule.matchMode)"
+                    :key="field"
+                    class="flex items-center gap-1 py-0.5"
                   >
+                    <span
+                      v-if="rule.matchMode === 'combined'"
+                      class="w-14 shrink-0 text-slate-500"
+                    >{{ field }}</span>
+                    <input
+                      v-model="rule.fields[field]"
+                      type="text"
+                      :aria-label="rule.key + ' ' + field"
+                      :disabled="!editable"
+                      :placeholder="field === 'glob' ? '如 gemini-*-flash' : '多个关键字用逗号分隔'"
+                      class="w-full min-w-44 rounded border border-slate-200 px-2 py-1 font-mono text-[11px]"
+                    >
+                  </label>
                 </td>
                 <td class="px-2.5 py-2">
                   <input

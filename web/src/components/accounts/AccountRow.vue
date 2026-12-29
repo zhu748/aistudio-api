@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, inject, watch } from 'vue'
+import { accountClock } from './quotaReset.ts'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import AccountActivateButton from './AccountActivateButton.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
@@ -128,10 +129,11 @@ const dripModelNames = computed(() => {
   return Object.entries(raw).filter(([, active]) => !!active).map(([model]) => model.replace(/^models\//, ''))
 })
 
+const clock = inject(accountClock, null)
 const networkAvoidSeconds = computed(() => {
   const until = props.account.network_avoid_until
   if (typeof until !== 'number' || !Number.isFinite(until)) return 0
-  return Math.max(0, Math.ceil(until - Date.now() / 1000))
+  return Math.max(0, Math.ceil(until - (clock?.value ?? Date.now()) / 1000))
 })
 </script>
 
