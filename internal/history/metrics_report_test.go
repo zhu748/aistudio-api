@@ -4,15 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 )
 
 func TestMetricsEpochAndUnnamedGroups(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 1000)
 	s.Finish(Record{RequestID: "unnamed", Result: "error"})
 	m, err := s.scanMetrics(t.Context(), 0, 0, "", "")
 	if err != nil {
@@ -49,11 +47,7 @@ func TestMetricsEpochAndUnnamedGroups(t *testing.T) {
 func BenchmarkDashboardEncode(b *testing.B) {
 	for _, n := range []int{12, 2048} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 7, n)
-			b.Cleanup(s.Close)
-			if s.db == nil {
-				b.Fatal("history unavailable")
-			}
+			s := newTestHistory(b, 7, n)
 			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1<?)
 				INSERT INTO finished_requests SELECT i,i,'m'||(i%16),'a'||(i/16),'k'||(i%128),'success',200,
 				json_object('elapsed_ms',i,'first_byte_ms',i/2.0,'finish_reason','stop') FROM ids`, n)
@@ -77,8 +71,7 @@ func BenchmarkDashboardEncode(b *testing.B) {
 }
 
 func TestMetricsAccountPairOutcomes(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	for i, r := range []struct{ model, account, result string }{
 		{"x", "a", "success"}, {"x", "b", "Success"}, {"models/x", "a", "rate_limited"},
@@ -105,8 +98,7 @@ func TestMetricsAccountPairOutcomes(t *testing.T) {
 }
 
 func TestMetricsBucketSpan(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 14, 1000)
 	const day = 86400
 	s.Finish(Record{RequestID: "one", Result: "success", StartedAt: 1})
 	m, err := s.scanMetrics(t.Context(), -1, 4999*day, "", "")

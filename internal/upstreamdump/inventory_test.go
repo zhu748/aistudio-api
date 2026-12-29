@@ -13,10 +13,7 @@ import (
 )
 
 func TestSnapshotRetentionAndInventory(t *testing.T) {
-	dir := t.TempDir()
-	oldDir := Dir()
-	SetDir(dir)
-	t.Cleanup(func() { SetDir(oldDir) })
+	dir := useSnapshotDir(t)
 	now := time.Now()
 	for _, tc := range []struct {
 		name string
@@ -74,10 +71,7 @@ func TestSnapshotRetentionAndInventory(t *testing.T) {
 }
 
 func TestSnapshotInventoryConcurrentChanges(t *testing.T) {
-	dir := t.TempDir()
-	oldDir := Dir()
-	SetDir(dir)
-	t.Cleanup(func() { SetDir(oldDir) })
+	useSnapshotDir(t)
 	var wg sync.WaitGroup
 	for worker := range 4 {
 		wg.Go(func() {
@@ -115,25 +109,26 @@ func TestSnapshotInventoryConcurrentChanges(t *testing.T) {
 }
 
 func TestSnapshotInventoryBatchBoundaries(t *testing.T) {
-	oldDir := Dir()
-	t.Cleanup(func() { SetDir(oldDir) })
+	dir := useSnapshotDir(t)
 	SetDir("")
 	if got, err := Stats(context.Background()); got != (Inventory{}) || err != nil {
 		t.Fatalf("unconfigured snapshot directory: %v, %v", got, err)
 	}
-	dir := t.TempDir()
 	SetDir(dir)
+	for _, name := range []string{"other.json", "bad.name.upstream.json", ".upstream-pending.tmp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("ignored"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "nested.upstream.ok.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	created := 0
 	for _, n := range []int{0, 127, 128, 129, 2011} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
-			for _, name := range []string{"other.json", "bad.name.upstream.json", ".upstream-pending.tmp"} {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte("ignored"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.MkdirAll(filepath.Join(dir, "nested.upstream.ok.json"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			for i := range n {
+			// Cases are increasing; add only the new entries. A filtered
+			// subtest still starts at zero and creates its own fixture.
+			for i := created; i < n; i++ {
 				suffix := errorSuffix
 				if i%2 == 0 {
 					suffix = successSuffix
@@ -142,6 +137,7 @@ func TestSnapshotInventoryBatchBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			created = n
 			want := Inventory{Success: (n + 1) / 2, Errors: n / 2, Bytes: int64(n) * 2}
 			if got, err := Stats(context.Background()); err != nil || got != want {
 				t.Fatalf("stats: %v, %v; want %v", got, err, want)

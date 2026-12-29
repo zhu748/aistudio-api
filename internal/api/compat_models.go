@@ -77,27 +77,27 @@ func includesClaudeCatalog(stages []string) (includes, valid bool) {
 func (s *Server) handleClaudeModels(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(q["limit"]) > 1 || len(q["before_id"]) > 1 || len(q["after_id"]) > 1 {
-		s.writeCompatError(w, r, http.StatusBadRequest, "Invalid pagination query", "")
+		s.writeCompatError(w, r, http.StatusBadRequest, "Invalid pagination query")
 		return
 	}
 	limit := 20
 	if q.Has("limit") {
 		n, err := strconv.ParseUint(q.Get("limit"), 10, 16)
 		if err != nil || n < 1 || n > 1000 {
-			s.writeCompatError(w, r, http.StatusBadRequest, "limit must be an integer between 1 and 1000", "")
+			s.writeCompatError(w, r, http.StatusBadRequest, "limit must be an integer between 1 and 1000")
 			return
 		}
 		limit = int(n)
 	}
 	before, after := q.Has("before_id"), q.Has("after_id")
 	if before && after {
-		s.writeCompatError(w, r, http.StatusBadRequest, "before_id and after_id cannot be combined", "")
+		s.writeCompatError(w, r, http.StatusBadRequest, "before_id and after_id cannot be combined")
 		return
 	}
 
 	includeCatalog, valid := includesClaudeCatalog(q["lifecycle[]"])
 	if !valid {
-		s.writeCompatError(w, r, http.StatusBadRequest, "lifecycle[] must contain at most 3 values from active, deprecated, and retired", "")
+		s.writeCompatError(w, r, http.StatusBadRequest, "lifecycle[] must contain at most 3 values from active, deprecated, and retired")
 		return
 	}
 	var catalog []map[string]any
@@ -125,7 +125,7 @@ func (s *Server) handleClaudeModels(w http.ResponseWriter, r *http.Request) {
 		cursor := cmp.Or(q.Get("before_id"), q.Get("after_id"))
 		pos, ok := byID[cursor]
 		if !ok {
-			s.writeCompatError(w, r, http.StatusBadRequest, "Unknown pagination cursor", "")
+			s.writeCompatError(w, r, http.StatusBadRequest, "Unknown pagination cursor")
 			return
 		}
 		if before {

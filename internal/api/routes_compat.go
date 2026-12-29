@@ -36,7 +36,7 @@ func (s *Server) handleCompat(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/v1/models/"):
 		s.handleCompatModel(w, r)
 	default:
-		s.writeCompatError(w, r, 404, "Not found", "not_found_error")
+		s.writeCompatError(w, r, 404, "Not found")
 	}
 }
 
@@ -57,23 +57,23 @@ func compatTruthy(v any) bool {
 // different validation and must not activate a resumable generation.
 func (s *Server) readCompatGeneration(w http.ResponseWriter, r *http.Request, shape application.GenerationShape) (map[string]any, bool) {
 	if r.Method != http.MethodPost {
-		s.writeCompatError(w, r, 405, "Method not allowed", "")
+		s.writeCompatError(w, r, 405, "Method not allowed")
 		return nil, false
 	}
 	body, err := readBody(r)
 	if err != nil {
 		rejectResume(r.Context())
 		if errors.Is(err, ErrBodyTooLarge) {
-			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
+			s.writeCompatError(w, r, 413, "Request body exceeds configured limit")
 			return nil, false
 		}
-		s.writeCompatError(w, r, 400, "Unable to read request body", "invalid_request_error")
+		s.writeCompatError(w, r, 400, "Unable to read request body")
 		return nil, false
 	}
 	raw, err := application.ParseRawMap(body)
 	if err != nil {
 		rejectResume(r.Context())
-		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
+		s.writeCompatError(w, r, 400, err.Error())
 		return nil, false
 	}
 	if body, ok := r.Context().Value(requestBodyKey{}).(requestBody); ok && body.onCompatParsed != nil {
@@ -81,7 +81,7 @@ func (s *Server) readCompatGeneration(w http.ResponseWriter, r *http.Request, sh
 	}
 	if err := application.NormalizeGenerationShape(raw, shape); err != nil {
 		rejectResume(r.Context())
-		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
+		s.writeCompatError(w, r, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
 	requestctx.RecordRequestedParameters(r.Context(), raw)
@@ -97,7 +97,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rejectResume(r.Context())
 		status, message, _ := domain.ClassifyPayload(err)
-		s.writeCompatError(w, r, status, message, "")
+		s.writeCompatError(w, r, status, message)
 		return
 	}
 	activateResume(r.Context())
@@ -156,7 +156,7 @@ func (s *Server) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rejectResume(r.Context())
 		status, message, _ := domain.ClassifyPayload(err)
-		s.writeCompatError(w, r, status, message, "")
+		s.writeCompatError(w, r, status, message)
 		return
 	}
 	activateResume(r.Context())
@@ -189,7 +189,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rejectResume(r.Context())
 		status, message, _ := domain.ClassifyPayload(err)
-		s.writeCompatError(w, r, status, message, "")
+		s.writeCompatError(w, r, status, message)
 		return
 	}
 	activateResume(r.Context())
@@ -388,25 +388,25 @@ func estimateClaudeRequest(raw map[string]any, messages []any) int {
 
 func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		s.writeCompatError(w, r, 405, "Method not allowed", "")
+		s.writeCompatError(w, r, 405, "Method not allowed")
 		return
 	}
 	body, err := readBody(r)
 	if err != nil {
 		if errors.Is(err, ErrBodyTooLarge) {
-			s.writeCompatError(w, r, 413, "Request body exceeds configured limit", "invalid_request_error")
+			s.writeCompatError(w, r, 413, "Request body exceeds configured limit")
 			return
 		}
-		s.writeCompatError(w, r, 400, "Unable to read request body", "invalid_request_error")
+		s.writeCompatError(w, r, 400, "Unable to read request body")
 		return
 	}
 	raw, err := application.ParseRawMap(body)
 	if err != nil {
-		s.writeCompatError(w, r, 400, err.Error(), "invalid_request_error")
+		s.writeCompatError(w, r, 400, err.Error())
 		return
 	}
 	if err := application.NormalizeClaudeCountShape(raw); err != nil {
-		s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "invalid_request_error")
+		s.writeCompatError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	msgs, _ := raw["messages"].([]any)
@@ -415,7 +415,7 @@ func (s *Server) handleClaudeCountTokens(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		s.writeCompatError(w, r, 405, "Method not allowed", "")
+		s.writeCompatError(w, r, 405, "Method not allowed")
 		return
 	}
 	if isClaudeRequest(r) {
@@ -432,13 +432,13 @@ func (s *Server) handleCompatModels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCompatModel(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		s.writeCompatError(w, r, 405, "Method not allowed", "")
+		s.writeCompatError(w, r, 405, "Method not allowed")
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 	model, ok := s.getModelWithVariants(id)
 	if !ok {
-		s.writeCompatError(w, r, 404, "model not found", "not_found_error")
+		s.writeCompatError(w, r, 404, "model not found")
 		return
 	}
 	if clean := compatModelID(model); clean != "" {

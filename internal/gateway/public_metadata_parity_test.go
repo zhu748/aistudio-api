@@ -50,3 +50,20 @@ func TestCatalogProjectionDefaultsAndOwnership(t *testing.T) {
 		t.Fatalf("cached methods = %#v", methods)
 	}
 }
+
+func TestRawCatalogSnapshotsOwnMetadata(t *testing.T) {
+	d := &Discovery{models: []map[string]any{{
+		"id": "fixture", "aliases": []string{"fixture-alias"},
+		"metadata": map[string]any{"levels": []any{1, 2}},
+	}}}
+	d.reindexLocked()
+	d.Models()[0]["aliases"].([]string)[0] = "changed"
+	d.GetCachedModelInfo("fixture-alias")["metadata"].(map[string]any)["levels"].([]any)[0] = 99
+	fresh := d.GetCachedModelInfo("fixture")
+	if got := fresh["aliases"].([]string)[0]; got != "fixture-alias" {
+		t.Errorf("catalog alias changed through Models(): %s", got)
+	}
+	if got := fresh["metadata"].(map[string]any)["levels"].([]any)[0]; got != 1 {
+		t.Errorf("nested metadata changed through GetCachedModelInfo(): %v", got)
+	}
+}

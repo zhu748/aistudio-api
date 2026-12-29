@@ -1,16 +1,12 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { expect, test } from 'bun:test'
 import { createPinia } from 'pinia'
-import { createRenderer, ref } from 'vue'
+import { ref } from 'vue'
 import { ApiError } from '../src/api/client.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { useKeepaliveSettings } from '../src/components/settings/useKeepaliveSettings.ts'
 import type { KeepaliveConfig, UpdateKeepaliveConfigRequest } from '../src/types/keepalive.ts'
 
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 const initial: KeepaliveConfig = { url: '', interval: 60, allow_private: false, running: false, yaml_revision: 'a'.repeat(64) }
 const later = { ...initial, interval: 90, allow_private: true, yaml_revision: 'b'.repeat(64) }
 const policyOnly = { ...later, interval: initial.interval }

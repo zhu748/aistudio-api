@@ -42,10 +42,20 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 			app, _ := newTestServer(t, "history-fixture")
 			defer app.StartShutdown()
 			app.Settings.StreamSendTimeout = .25
+			releaseWait := time.Second
+			// Check reuse only after the deadline on the previous successful
+			// export would have expired, even on a race-instrumented build.
+			reuseWait := 350 * time.Millisecond
 			switch tc.mode {
 			case "request_timeout":
-				app.Settings.RequestTimeout = .35
+				// The request timer includes serializing the multi-megabyte
+				// snapshot before the first response byte. Allow that work
+				// under -race while still requiring the request deadline,
+				// rather than the 10-second write timeout, to free the gate.
+				app.Settings.RequestTimeout = 2
 				app.Settings.StreamSendTimeout = 10
+				releaseWait = 3 * time.Second
+				reuseWait = 2100 * time.Millisecond
 			case "shutdown":
 				app.Settings.StreamSendTimeout = 10
 			}
@@ -148,7 +158,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 			select {
 			case <-firstDone:
 				t.Logf("stalled export released after %s", time.Since(start))
-			case <-time.After(time.Second):
+			case <-time.After(releaseWait):
 				t.Fatal("stalled export still held the gate")
 			}
 			if _, err := os.Stat(files[0]); !os.IsNotExist(err) {
@@ -164,11 +174,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 				t.Fatalf("export after stalled request: %d", status)
 			}
 			// The successful export clears its write deadline before reuse.
-			wait := .35
-			if tc.mode == "request_timeout" {
-				wait = .45
-			}
-			time.Sleep(time.Duration(wait * float64(time.Second)))
+			time.Sleep(reuseWait)
 			reused := false
 			if status := get("/health", &httptrace.ClientTrace{GotConn: func(got httptrace.GotConnInfo) {
 				reused = got.Reused

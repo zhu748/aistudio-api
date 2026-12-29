@@ -1,7 +1,8 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia, disposePinia } from 'pinia'
-import { createRenderer, defineComponent, h, nextTick, proxyRefs, reactive, watch } from 'vue'
+import { defineComponent, h, nextTick, proxyRefs, reactive, watch } from 'vue'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { accountsApi } from '../src/api/accounts.ts'
@@ -43,11 +44,6 @@ function mount(n = 4, router = directoryRouter()) {
   let ui!: ReturnType<typeof Table.setup>
   let firstCollapsed: string[] | undefined
   const pinia = createPinia()
-  const renderer = createRenderer<object, object>({
-    createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-    insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {},
-    parentNode: () => null, nextSibling: () => null,
-  })
   const app = renderer.createApp(defineComponent({ setup() {
     ui = proxyRefs(Table.setup(props, { expose() {}, emit() {} }))
     return () => {

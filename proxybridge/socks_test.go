@@ -69,9 +69,9 @@ func TestRefuseOverloadedDropsInvalidGreeting(t *testing.T) {
 }
 
 func TestDiagnosticTruncatesAndIsBounded(t *testing.T) {
-	diagnostics.Store(0)
-	// ENG-P3-3：每类计数也需复位，否则与其他测试交叉时首个用例就耗尽单类配额。
+	// Reset both counters under the same lock.
 	diagMu.Lock()
+	diagnostics = 0
 	diagByCode = make(map[string]int)
 	diagMu.Unlock()
 	r, w, err := os.Pipe()
@@ -96,8 +96,18 @@ func TestDiagnosticTruncatesAndIsBounded(t *testing.T) {
 			diagnostic("target_dial_failed_" + strconv.Itoa(i))
 		}
 	}
+	// Once the global budget is exhausted, new error keys cannot accumulate.
+	for i := range 300 {
+		diagnostic("after_limit_" + strconv.Itoa(i))
+	}
+	diagMu.Lock()
+	if len(diagByCode) > diagGlobalLimit || diagnostics != diagGlobalLimit {
+		t.Error("diagnostic bookkeeping grew beyond the output budget")
+	}
+	diagMu.Unlock()
 	w.Close()
 	os.Stderr = saved
+	defer r.Close()
 	out, err := io.ReadAll(r)
 	if err != nil {
 		t.Fatalf("read stderr: %v", err)

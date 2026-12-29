@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -22,9 +23,13 @@ var (
 	cookieHeadRe  = regexp.MustCompile(`(?i)((?:Set-)?Cookie:\s*)[^\r\n]+`)
 	// turn/turns/sstp bridge URIs (RFC 7065 no-slash form included) carry
 	// user:pass@host userinfo too; mask alongside http/socks5.
-	bareUserinfoRe = regexp.MustCompile(`([\w.%+-]+):([^\s/@"'<>]+)@([\w.-]+(?::\d{1,5})?)`)
-	namedSecretRe  = regexp.MustCompile(`(?i)((?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|SAPISIDHASH|SAPISID|__Secure-[13]P(?:A?P?I?SID(?:TS|CC)?)|__Host-[13]PLSID|__Host-GAPS|__Secure-STRP|__Secure-OSID|OSID|LSID|HSID|SSID|APISID|SIDCC|NID|\bSID\b)\s*[=:]\s*)[^\s;,"'<>]+`)
-	jsonSecretRe   = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|secret|api[_-]?key|x-api-key|x-goog-api-key|x-aistudio-run-key|access[_-]?token|refresh[_-]?token|session[_-]?token|sapisidhash|sapisid|__Secure-[13]P(?:A?P?I?SID(?:TS|CC)?)|__Host-[13]PLSID|__Host-GAPS|__Secure-STRP|__Secure-OSID|osid|lsid|hsid|ssid|apisid|sidcc|nid|sid)"\s*:\s*)"(?:\\.|[^"\\])*(?:"|(?:\\)?$)`)
+	bareUserinfoRe = regexp.MustCompile(`([\w.%+-]+):([^\s/@"'<>]+)@((?:[\w.-]+|\[[\w.%:-]+\])(?::\d{1,5})?)`)
+	// NormalizeProxyURL also accepts host:port:user:pass without a URI
+	// scheme. Require host-shaped tokens to avoid matching clock times.
+	colonProxyRe      = regexp.MustCompile(`(^|[\s"'(<=>])([A-Za-z0-9._-]*[A-Za-z.][A-Za-z0-9._-]*:\d{1,5}):[^\s:"'<>]*:[^\s:"'<>]*`)
+	colonProxyValueRe = regexp.MustCompile(`^([A-Za-z0-9._-]*[A-Za-z.][A-Za-z0-9._-]*:\d{1,5}):[^:]*:[^:]*$`)
+	namedSecretRe     = regexp.MustCompile(`(?i)((?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|SAPISIDHASH|SAPISID|__Secure-[13]P(?:A?P?I?SID(?:TS|CC)?)|__Host-[13]PLSID|__Host-GAPS|__Secure-STRP|__Secure-OSID|OSID|LSID|HSID|SSID|APISID|SIDCC|NID|\bSID\b)\s*[=:]\s*)[^\s;,"'<>]+`)
+	jsonSecretRe      = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|secret|api[_-]?key|x-api-key|x-goog-api-key|x-aistudio-run-key|access[_-]?token|refresh[_-]?token|session[_-]?token|sapisidhash|sapisid|__Secure-[13]P(?:A?P?I?SID(?:TS|CC)?)|__Host-[13]PLSID|__Host-GAPS|__Secure-STRP|__Secure-OSID|osid|lsid|hsid|ssid|apisid|sidcc|nid|sid)"\s*:\s*)"(?:\\.|[^"\\])*(?:"|(?:\\)?$)`)
 )
 
 // TextPrefix bounds retained diagnostic text by Unicode code points. A short
@@ -61,6 +66,12 @@ func redactText(text string, owned bool) string {
 	}
 	// Only skip a pattern when a required literal is absent. Keep the
 	// original ordering, checking the text produced by each prior step.
+	if strings.Count(text, ":") == 3 && hasProxyPortSeparator(text) {
+		// A structured setting may contain whitespace in its credentials.
+		if match := colonProxyValueRe.FindStringSubmatch(strings.TrimSpace(text)); match != nil {
+			return match[1] + ":***:***"
+		}
+	}
 	if strings.Contains(text, "@") {
 		replace(urlUserinfoRe, "${1}://***@")
 	}
@@ -73,23 +84,24 @@ func redactText(text string, owned bool) string {
 	if strings.ContainsAny(text, "?&") && strings.Contains(text, "=") {
 		replace(querySecretRe, "${1}***")
 	}
-	// These header names end in "n:" and "e:" respectively. The letters
-	// n, e and the initial b of Bearer have only ASCII case variants.
-	if strings.Contains(text, "n:") || strings.Contains(text, "N:") {
+	// The same key-ending prefilter applies to both header expressions.
+	if hasCredentialSuffix(text, ":", "on") {
 		replace(authHeaderRe, "${1}***")
 	}
 	if (strings.Contains(text, "b") || strings.Contains(text, "B")) &&
 		strings.ContainsAny(text, " \t\n\f\r") {
 		replace(bearerRe, "${1}***")
 	}
-	if strings.Contains(text, "e:") || strings.Contains(text, "E:") {
+	if hasCredentialSuffix(text, ":", "ie") {
 		replace(cookieHeadRe, "${1}***")
 	}
 	if strings.Contains(text, "@") {
 		text = redactBareUserinfo(text)
 	}
-	// A final separator alone cannot introduce a value.
-	if i := strings.IndexAny(text, ":="); i >= 0 && i+1 < len(text) {
+	if strings.Count(text, ":") >= 3 && hasProxyPortSeparator(text) {
+		replace(colonProxyRe, "${1}${2}:***:***")
+	}
+	if hasCredentialSuffix(text, ":=", namedSecretSuffixes[:]...) {
 		replace(namedSecretRe, "${1}***")
 	}
 	if !owned {
@@ -97,6 +109,54 @@ func redactText(text string, owned bool) string {
 		return strings.Clone(text)
 	}
 	return text
+}
+
+// Every shorthand proxy contains :<1-5 ASCII digits>:, even inside prose.
+// Leave the regex to validate the remaining host and credential boundaries.
+func hasProxyPortSeparator(text string) bool {
+	for {
+		i := strings.IndexByte(text, ':')
+		if i < 0 {
+			return false
+		}
+		text = text[i+1:]
+		n := 0
+		for n < min(5, len(text)) && text[n] >= '0' && text[n] <= '9' {
+			n++
+		}
+		if n > 0 && n < len(text) && text[n] == ':' {
+			return true
+		}
+	}
+}
+
+// A named credential requires its key immediately before optional regex
+// whitespace and : or =. Filter by the possible final two letters rather
+// than running the large case-folded alternation on ordinary log fields.
+var namedSecretSuffixes = [...]string{"rd", "wd", "et", "ey", "en", "sh", "id", "ts", "cc", "ps", "rp"}
+
+func hasCredentialSuffix(text, separators string, suffixes ...string) bool {
+	for {
+		i := strings.IndexAny(text, separators)
+		if i < 0 || i+1 == len(text) {
+			return false
+		}
+		name := strings.TrimRight(text[:i], " \t\n\f\r")
+		text = text[i+1:]
+		if len(name) < 2 {
+			continue
+		}
+		// RE2's case-insensitivity uses Unicode simple folds. Decode
+		// the two suffix runes so long s (ſ) isn't missed.
+		_, lastSize := utf8.DecodeLastRuneInString(name)
+		_, beforeSize := utf8.DecodeLastRuneInString(name[:len(name)-lastSize])
+		end := name[len(name)-lastSize-beforeSize:]
+		for _, suffix := range suffixes {
+			if strings.EqualFold(end, suffix) {
+				return true
+			}
+		}
+	}
 }
 
 // redactBareUserinfo replaces "user:pass@" (no URL scheme prefix, e.g.

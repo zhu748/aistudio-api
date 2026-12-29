@@ -1,9 +1,11 @@
+import { preserveGlobals } from './browserGlobals.ts'
+import { createHeadlessRenderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { Node, renderer as controlRenderer } from './dashboardRenderer.ts'
 import { inTimeZone } from './inTimeZone.ts'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, reactive, watch } from 'vue'
+import { h, nextTick, reactive, watch } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { type LocationQuery, routeLocationKey, routerKey, stringifyQuery } from 'vue-router'
 import { createRequestReturn, requestReturnKey } from '../src/composables/requestReturn.ts'
@@ -35,10 +37,7 @@ plugin({ name: 'request-history-fixture', setup(build) {
 } })
 const { default: View } = await import('requests-fixture:View')
 const { default: Controls } = await import('requests-fixture:Controls')
-const renderer = createRenderer<object, object>({
-  createElement: () => ({ getElementsByTagName: () => [] }), createText: () => ({}), createComment: () => ({}), insert() {},
-  remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
-})
+const renderer = createHeadlessRenderer(() => ({ getElementsByTagName: () => [] }))
 let stop: (() => void) | undefined
 afterEach(() => { stop?.(); stop = undefined; mock.restore() })
 
@@ -1481,7 +1480,7 @@ test.each([true, false])('logout cancels an export and its late receipt cannot r
 // Model completed router transitions, including the destination already being
 // current when Vue unmounts the outgoing view. No browser state holds a draft.
 async function withReturn(check: (visit: ReturnType<typeof returnFixture>) => Promise<void>) {
-  const prior = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  const restoreGlobals = preserveGlobals('window', 'document')
   try {
     const visit = returnFixture()
     Object.defineProperty(globalThis, 'window', { configurable: true, value: visit.browser })
@@ -1489,10 +1488,7 @@ async function withReturn(check: (visit: ReturnType<typeof returnFixture>) => Pr
     await check(visit)
   } finally {
     stop?.(); stop = undefined
-    for (const [key, descriptor] of prior) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else Reflect.deleteProperty(globalThis, key)
-    }
+    restoreGlobals()
   }
 }
 

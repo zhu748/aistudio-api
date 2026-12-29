@@ -69,3 +69,46 @@ func TestPythonPortQuarantineSurvivesRestartAndMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistryRejectsConflictingAccountIdentities(t *testing.T) {
+	for _, raw := range []string{
+		`{"accounts":{"one":{"id":"two"},"two":{"id":"two"}}}`,
+		`{"accounts":{"one":{"id":"two"}}}`,
+		`{"accounts":{"bad/slot":{"id":"two"}}}`,
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "registry.json")
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewStore(dir); err == nil {
+			t.Fatalf("accepted ambiguous registry %s", raw)
+		}
+		if _, err := NewStore(dir); err == nil {
+			t.Fatal("ambiguous registry replaced by an empty store")
+		}
+		files, err := filepath.Glob(filepath.Join(dir, ".registry.corrupt.*.json"))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("quarantined registry missing: %v, %v", files, err)
+		}
+		if got, err := os.ReadFile(files[0]); err != nil || string(got) != raw {
+			t.Fatalf("registry was not preserved: %s, %v", got, err)
+		}
+	}
+}
+
+func TestReservedAccountStorePaths(t *testing.T) {
+	for _, id := range []string{"registry.json", "presets.json", "REGISTRY.JSON"} {
+		dir := t.TempDir()
+		s, err := NewStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if IsValidAccountID(id) || s.Create(Meta{ID: id}, nil) == nil {
+			t.Errorf("reserved store file accepted as an account directory: %q", id)
+		}
+		if _, err := NewStore(dir); err != nil {
+			t.Fatalf("reserved account corrupted store: %v", err)
+		}
+	}
+}

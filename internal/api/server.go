@@ -584,37 +584,33 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					snap := tracker.Snapshot()
 					now := float64(time.Now().UnixMilli()) / 1000.0
 					var storedRaw json.RawMessage
-					var clientBody string
 					var clientHeaders [][2]string
 					var clientHTTPVersion string
 					var clientBodyBytes int
-					var truncated bool
 					if captureClientPayload && len(payload) > 0 {
 						clientHeaders = captureClientHeaders(r)
 						clientHTTPVersion = r.Proto
 						clientBodyBytes = len(payload)
-						storedRaw, clientBody, truncated = safeHistoryBody(payload)
+						storedRaw = safeHistoryBody(payload)
 					}
 					rec := history.Record{
-						RequestID:           requestID,
-						StartedAt:           float64(start.UnixMilli()) / 1000.0,
-						FinishedAt:          &now,
-						Method:              r.Method,
-						Path:                r.URL.Path,
-						Model:               initialModel,
-						RequestedModel:      initialModel,
-						KeyID:               verifiedKeyID,
-						Protocol:            proto,
-						IsStream:            isStream,
-						Result:              result,
-						StatusCode:          statusCode,
-						ElapsedMs:           new(float64(time.Since(start).Microseconds()) / 1000),
-						Payload:             storedRaw,
-						ClientBody:          clientBody,
-						ClientHeaders:       clientHeaders,
-						ClientHTTPVersion:   clientHTTPVersion,
-						ClientBodyBytes:     clientBodyBytes,
-						ClientBodyTruncated: truncated,
+						RequestID:         requestID,
+						StartedAt:         float64(start.UnixMilli()) / 1000.0,
+						FinishedAt:        &now,
+						Method:            r.Method,
+						Path:              r.URL.Path,
+						Model:             initialModel,
+						RequestedModel:    initialModel,
+						KeyID:             verifiedKeyID,
+						Protocol:          proto,
+						IsStream:          isStream,
+						Result:            result,
+						StatusCode:        statusCode,
+						ElapsedMs:         new(float64(time.Since(start).Microseconds()) / 1000),
+						Payload:           storedRaw,
+						ClientHeaders:     clientHeaders,
+						ClientHTTPVersion: clientHTTPVersion,
+						ClientBodyBytes:   clientBodyBytes,
 					}
 					applyRequestProgress(&rec, snap)
 					rec.AccountName = s.requestAccountLabel(rec.AccountID, rec.AccountName)
@@ -1062,7 +1058,7 @@ func (s *Server) writeError(w http.ResponseWriter, status int, message, statusSt
 	s.writeJSON(w, status, application.GeminiErrorBody(status, message, statusStr))
 }
 
-func (s *Server) writeCompatError(w http.ResponseWriter, r *http.Request, status int, message, _ string) {
+func (s *Server) writeCompatError(w http.ResponseWriter, r *http.Request, status int, message string) {
 	s.writeJSON(w, status, modelErrorBody(r, status, message, ""))
 }
 

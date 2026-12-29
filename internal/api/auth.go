@@ -65,7 +65,7 @@ func (s *Server) authConfigured(keys [][sha256.Size]byte) bool {
 
 func (s *Server) writeModelError(w http.ResponseWriter, r *http.Request, status int, message, statusStr string) {
 	if strings.HasPrefix(r.URL.Path, "/v1/") {
-		s.writeCompatError(w, r, status, message, "")
+		s.writeCompatError(w, r, status, message)
 		return
 	}
 	s.writeError(w, status, message, statusStr)

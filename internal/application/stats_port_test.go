@@ -110,3 +110,26 @@ func TestStatsSaveRetriesFailedReplacement(t *testing.T) {
 		t.Fatalf("retry lost counters: %+v", got)
 	}
 }
+
+func TestStatsLoadRejectsCorruptionAfterModelCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.json")
+	st := NewStats(path, true, "UTC")
+	st.Record("previous", "success", nil, "")
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := range maxTrackedModels {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%q:{}", fmt.Sprint(i))
+	}
+	for _, suffix := range []string{"", `,"extra":`, `} false`} {
+		if err := os.WriteFile(path, []byte(b.String()+suffix), 0600); err != nil {
+			t.Fatal(err)
+		}
+		st.Load()
+		if got := st.Snapshot(); len(got) != 1 || got["previous"].Requests != 1 {
+			t.Fatalf("invalid suffix %q replaced the live counters with %d models", suffix, len(got))
+		}
+	}
+}

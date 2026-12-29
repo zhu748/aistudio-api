@@ -23,7 +23,7 @@
 
 ## 3. 代码质量规范
 
-- `gofmt` / `go vet` 必须零告警；提交前运行 `go test ./...`。
+- `gofmt` / `go vet` 必须零告警；提交前运行 `go test ./cmd/... ./internal/...`（避免扫描 `web/node_modules`）；完整竞态与独立模块检查运行 `make test`。
 - 与上游交换的 wire 结构一律走 `internal/wire`，禁止在业务层手写数组下标。
 - 并发共享状态必须显式持锁（`sync.Mutex`/`sync.RWMutex`），热路径避免锁内 I/O。
 

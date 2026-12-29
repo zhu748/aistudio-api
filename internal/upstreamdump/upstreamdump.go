@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -42,17 +41,27 @@ const (
 	maxAgeDays    = 7
 )
 
-var (
-	sensitiveHeaders = map[string]bool{
-		"authorization": true, "cookie": true, "x-goog-api-key": true,
-		"proxy-authorization": true, "set-cookie": true, "x-api-key": true,
-	}
-	validRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
-)
+var sensitiveHeaders = map[string]bool{
+	"authorization": true, "cookie": true, "x-goog-api-key": true,
+	"proxy-authorization": true, "set-cookie": true, "x-api-key": true,
+}
 
 // IsValidRequestID validates that requestID is a safe single path token without traversal.
-func IsValidRequestID(requestID string) bool {
-	return validRequestIDRe.MatchString(requestID)
+func IsValidRequestID(id string) bool {
+	if len(id) == 0 || len(id) > 128 || !asciiAlphanumeric(id[0]) {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		c := id[i]
+		if !asciiAlphanumeric(c) && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiAlphanumeric(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 }
 
 // Dir is the process-wide snapshot directory (empty disables persistence).
@@ -215,21 +224,13 @@ func sanitizeWireBody(body string, size int) any {
 
 // IsModelRPC reports whether the URL is the model generation RPC.
 func IsModelRPC(u string) bool {
-	path := strings.Split(u, "?")[0]
-	path = strings.TrimRight(path, "/")
-	if idx := strings.LastIndex(path, "/"); idx >= 0 {
-		path = path[idx+1:]
-	}
-	return path == modelRPCName
+	return rpcName(u) == modelRPCName
 }
 
 func rpcName(u string) string {
-	path := strings.Split(u, "?")[0]
+	path, _, _ := strings.Cut(u, "?")
 	path = strings.TrimRight(path, "/")
-	if idx := strings.LastIndex(path, "/"); idx >= 0 {
-		path = path[idx+1:]
-	}
-	return path
+	return path[strings.LastIndexByte(path, '/')+1:]
 }
 
 // ModelExchangeID derives the exchange id from the request context.
@@ -248,7 +249,7 @@ func ShouldSave(url string, status int, failed bool, keep int) bool {
 	return keep > 0
 }
 
-// Save persists one exchange and enforces retention across both result kinds.
+// Save persists one exchange and returns its path if retained (empty otherwise).
 func Save(ex Exchange, keep int) string {
 	if !ShouldSave(ex.URL, ex.Status, ex.Failed, keep) {
 		return ""
@@ -311,14 +312,14 @@ func Save(ex Exchange, keep int) string {
 	if err != nil || len(header) >= previewBytes || int64(len(header)+1) > totalLimit {
 		return ""
 	}
-	const bodyField = ",\n\"response_body_base64\":\""
+	const bodyField = ",\n" + responseBodyPrefix
 	if body != "" && int64(len(header)+len(bodyField)+base64.StdEncoding.EncodedLen(len(body))+3) > totalLimit {
 		body = ""
 		response["body_complete"] = false
 		delete(response, "body_encoding")
 		response["body_capture_reason"] = "storage_limit"
 		header, err = json.Marshal(snapshot)
-		if err != nil || int64(len(header)+1) > totalLimit {
+		if err != nil || len(header) >= previewBytes || int64(len(header)+1) > totalLimit {
 			return ""
 		}
 	}
@@ -375,6 +376,9 @@ func Save(ex Exchange, keep int) string {
 		return ""
 	}
 	pruneSnapshots(dir, keep, maxFiles, ageDays, totalLimit)
+	if _, err := os.Stat(target); err != nil {
+		return ""
+	}
 	return target
 }
 
@@ -400,8 +404,9 @@ func round1(v float64) any {
 }
 
 const (
-	successSuffix = ".upstream.ok.json"
-	errorSuffix   = ".upstream.json"
+	responseBodyPrefix = "\"response_body_base64\":\""
+	successSuffix      = ".upstream.ok.json"
+	errorSuffix        = ".upstream.json"
 )
 
 // snapshotEntries visits both kinds in one directory pass. Retention orders
@@ -427,7 +432,7 @@ func snapshotEntries(dir string, visit func(os.DirEntry, bool)) {
 }
 
 func snapshotKind(entry os.DirEntry) (success, valid bool) {
-	if entry.IsDir() {
+	if kind := entry.Type(); !kind.IsRegular() && kind&os.ModeSymlink == 0 {
 		return false, false
 	}
 	id, ok := strings.CutSuffix(entry.Name(), successSuffix)
@@ -438,11 +443,16 @@ func snapshotKind(entry os.DirEntry) (success, valid bool) {
 	return false, ok && IsValidRequestID(id)
 }
 
-// Stat historically followed symlinks for inventory metadata. Preserve that
-// behavior while reusing the directory entry's info for ordinary snapshots.
+// For symlink entries, resolve metadata within the same root as downloads.
+// Ordinary files can reuse the information from directory enumeration.
 func snapshotInfo(dir string, entry os.DirEntry) (os.FileInfo, error) {
 	if entry.Type()&os.ModeSymlink != 0 {
-		return os.Stat(filepath.Join(dir, entry.Name()))
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return root.Stat(entry.Name())
 	}
 	return entry.Info()
 }
@@ -484,7 +494,7 @@ func pruneSnapshots(dir string, keep, maxErrors, ageDays int, totalLimit int64) 
 	cutoff := time.Now().AddDate(0, 0, -ageDays)
 	snapshotEntries(dir, func(entry os.DirEntry, success bool) {
 		info, err := snapshotInfo(dir, entry)
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			return
 		}
 		if success {
@@ -567,6 +577,9 @@ func readInventory(ctx context.Context, dir string, readDir func(int) ([]os.DirE
 				}
 				return Inventory{}, err
 			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
 			if success {
 				inventory.Success++
 			} else {
@@ -635,16 +648,27 @@ func ReadPreview(requestID string) (map[string]any, bool) {
 		return nil, false
 	}
 	defer file.Close()
-	r := bufio.NewReader(io.LimitReader(file, previewBytes+1))
+	// A generated extended snapshot has a comma-terminated metadata line
+	// followed by the declared Base64 body field. Never mistake an arbitrary
+	// prefix of malformed JSON (or a legacy pretty-printed object) for it.
+	r := bufio.NewReader(io.LimitReader(file, int64(previewBytes+1+len(responseBodyPrefix))))
 	header, _ := r.ReadBytes('\n')
 	if len(header) > previewBytes {
 		return nil, false
 	}
 	header = bytes.TrimRight(header, "\r\n")
+	var snapshot map[string]any
 	if bytes.HasPrefix(header, []byte("{")) && bytes.HasSuffix(header, []byte(",")) {
-		header[len(header)-1] = '}'
+		if next, _ := r.Peek(len(responseBodyPrefix)); string(next) == responseBodyPrefix {
+			header[len(header)-1] = '}'
+			candidate := previewFields(header, "upstream")
+			if resp, _ := candidate["response"].(map[string]any); resp["body_encoding"] == "base64" {
+				snapshot = candidate
+			}
+		}
+	} else if _, err := r.Peek(1); err == io.EOF {
+		snapshot = previewFields(header, "upstream")
 	}
-	snapshot := previewFields(header, "upstream")
 	if snapshot == nil {
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return nil, false
@@ -688,7 +712,12 @@ func OpenFile(requestID string) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	for _, name := range []string{requestID + ".upstream.ok.json", requestID + ".upstream.json"} {
+	for _, name := range []string{requestID + successSuffix, requestID + errorSuffix} {
+		// Reject directories, named pipes and devices before opening them:
+		// opening a pipe for reading can block indefinitely before Stat.
+		if info, err := root.Stat(name); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
 		file, err := root.Open(name)
 		if err != nil {
 			continue

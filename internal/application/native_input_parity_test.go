@@ -151,6 +151,7 @@ func TestNativeHistoryRunsForGenerationAndCount(t *testing.T) {
 		"systemInstruction":{"parts":[{"text":"system"}]},
 		"contents":[
 			{"parts":[{"text":"one"}]},
+			{"role":"user","parts":[{"text":""}]},
 			{"role":"model","parts":[{"text":""}]},
 			{"role":"user","parts":[{"text":""},{"text":"two"}]},
 			{"parts":[{"text":"three"}]},

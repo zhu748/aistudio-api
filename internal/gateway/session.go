@@ -27,9 +27,6 @@ type SessionContext struct {
 	CreatedAt time.Time
 }
 
-// IsUsable reports whether the context can sign requests.
-func (c *SessionContext) IsUsable() bool { return c.AuthFile != "" || len(c.Cookies) > 0 }
-
 // Session holds the active auth context and its caches.
 type Session struct {
 	accountMu   sync.Mutex
@@ -98,16 +95,10 @@ func (s *Session) GlobalProxy() string {
 func (s *Session) Context() SessionContext {
 	s.mu.RLock()
 	c := s.ctx
+	c.Cookies = maps.Clone(c.Cookies)
 	s.mu.RUnlock()
 	if c.ProxyURL == "" {
 		c.ProxyURL = s.GlobalProxy()
-	}
-	if len(c.Cookies) > 0 {
-		copied := make(map[string]string, len(c.Cookies))
-		for k, v := range c.Cookies {
-			copied[k] = v
-		}
-		c.Cookies = copied
 	}
 	return c
 }
@@ -395,21 +386,6 @@ func (s *Session) AuthFilePath() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.ctx.AuthFile
-}
-
-// AuthUser returns the active auth user.
-func (s *Session) AuthUser() string {
-	c := s.Context()
-	if c.AuthUser == "" {
-		return "0"
-	}
-	return c.AuthUser
-}
-
-// Tier returns the active tier.
-func (s *Session) Tier() string {
-	c := s.Context()
-	return c.Tier
 }
 
 // Cookies returns the active cookies.

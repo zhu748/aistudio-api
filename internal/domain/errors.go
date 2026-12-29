@@ -233,13 +233,6 @@ func IsPermanentForbiddenMessage(text string) bool {
 		strings.Contains(lower, "terms of service")
 }
 
-// IsVerificationRequired reports whether err is a verification error.
-func IsVerificationRequired(err error) bool {
-	e := AsError(err)
-	return e != nil && (e.Kind == KindVerificationRequired ||
-		(e.Kind == KindAuth && IsVerificationRequiredMessage(e.Message)))
-}
-
 // ClassifyError classifies an upstream HTTP failure.
 func ClassifyError(status int, body, contentType string) *Error {
 	if IsLoginRedirectPayload(body) {

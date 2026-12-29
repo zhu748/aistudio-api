@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,10 +52,10 @@ func TestKeepaliveSSRFAndURLValidation(t *testing.T) {
 			t.Errorf("config.IsDisallowedKeepaliveHost(%q) = false, want true", h)
 		}
 	}
-	if config.IsDisallowedKeepaliveAddr(netip.MustParseAddr("8.8.8.8")) {
+	if config.IsDisallowedPublicAddr(netip.MustParseAddr("8.8.8.8")) {
 		t.Errorf("8.8.8.8 should be allowed")
 	}
-	if !config.IsDisallowedKeepaliveAddr(netip.MustParseAddr("198.18.0.1")) {
+	if !config.IsDisallowedPublicAddr(netip.MustParseAddr("198.18.0.1")) {
 		t.Errorf("benchmarking prefix 198.18.0.1 should be blocked")
 	}
 
@@ -132,28 +131,50 @@ func TestKeepaliveMetadataBlockedEvenWithAllowPrivateAndImmediatePing(t *testing
 	if config.IsDisallowedKeepaliveHostWithPolicy("127.0.0.1", true) {
 		t.Fatalf("expected loopback to be allowed when allowPrivate=true")
 	}
-	var hits atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer ts.Close()
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		hits     int
+	}{
+		{"immediate", time.Hour, 1},
+		{"body-read-and-reuse", time.Millisecond, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hit := make(chan string, tc.hits)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "fixture response")
+				select {
+				case hit <- r.RemoteAddr:
+				default:
+				}
+			}))
+			defer ts.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		keepaliveLoop(ctx, ts.URL, time.Hour, true)
-	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for hits.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	cancel()
-	<-done
-	if hits.Load() < 1 {
-		t.Fatalf("expected immediate first keepalive ping before ticker, got %d hits", hits.Load())
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				keepaliveLoop(ctx, ts.URL, tc.interval, true)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			var remote string
+			for range tc.hits {
+				select {
+				case addr := <-hit:
+					// HTTP/1 can reuse the connection only after the previous
+					// response body is consumed. Don't cancel at first receipt.
+					if remote != "" && addr != remote {
+						t.Fatalf("keepalive did not reuse its connection: %s vs %s", addr, remote)
+					}
+					remote = addr
+				case <-time.After(2 * time.Second):
+					t.Fatal("expected keepalive ping")
+				}
+			}
+		})
 	}
 }
 

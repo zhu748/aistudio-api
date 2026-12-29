@@ -1,4 +1,4 @@
-# Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Windows 环境一键初始化与依赖检查脚本 (PowerShell)
@@ -16,23 +16,7 @@ try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 
-# 适配 Windows PowerShell 5.1 默认老旧 TLS 协议，启用 TLS 1.2 与 TLS 1.3
-try {
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-    if ([System.Enum]::IsDefined([System.Net.SecurityProtocolType], "Tls13")) {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls13
-    }
-} catch {}
-
-$ScriptDir = ""
-if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-    $ScriptDir = $PSScriptRoot
-} else {
-    $ScriptDir = (Get-Location).Path
-}
-
-$ProjectRoot = [System.IO.Path]::GetFullPath("$ScriptDir\..")
-Set-Location $ProjectRoot
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
 
 function Write-Step([string]$msg) {
     Write-Host "[setup-env] $msg" -ForegroundColor Cyan
@@ -51,8 +35,8 @@ Write-Step "正在检查 Windows 开发环境..."
 # 1. 检查 Go 1.27+
 $goFound = $false
 if (Get-Command "go" -ErrorAction SilentlyContinue) {
-    $ver = (go version) 2>$null
-    if ($ver -match "go(\d+)\.(\d+)") {
+    $ver = (go version)
+    if ($LASTEXITCODE -eq 0 -and $ver -match "^go version go(\d+)\.(\d+)") {
         $major = [int]$Matches[1]
         $minor = [int]$Matches[2]
         if ($major -gt 1 -or ($major -eq 1 -and $minor -ge 27)) {
@@ -65,6 +49,7 @@ if (Get-Command "go" -ErrorAction SilentlyContinue) {
 }
 if (-not $goFound) {
     Write-Warn "未检测到 Go 1.27+。推荐执行: winget install GoLang.Go （或从 https://go.dev/dl/ 下载安装）。"
+    exit 1
 }
 
 # 2. 检查本地 WAA 签名服务产物

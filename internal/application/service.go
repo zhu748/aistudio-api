@@ -223,11 +223,7 @@ func (s *Service) switchToAccountLocked(next accounts.Meta) bool {
 
 // selectAccount tries each eligible account at most once, including when
 // the highest ranked candidate cannot be activated.
-func (s *Service) selectAccount(model string, required []string, excluded map[string]bool) (accounts.Meta, error) {
-	return s.selectAccountCtx(context.Background(), model, required, excluded)
-}
-
-func (s *Service) selectAccountCtx(ctx context.Context, model string, required []string, excluded map[string]bool) (accounts.Meta, error) {
+func (s *Service) selectAccount(ctx context.Context, model string, required []string, excluded map[string]bool) (accounts.Meta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	active, ok := s.Store.Active()
@@ -309,11 +305,7 @@ func (s *Service) preferredRetryAccount(model string, retry retryAccount, requir
 	return previous, true
 }
 
-func (s *Service) captureAccount(model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
-	return s.captureAccountCtx(context.Background(), model, retry)
-}
-
-func (s *Service) captureAccountCtx(ctx context.Context, model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
+func (s *Service) captureAccount(ctx context.Context, model string, retry retryAccount) (accounts.Meta, gateway.SessionContext, error) {
 	required := s.requiredTiers(model)
 	excluded := map[string]bool{}
 	var lastErr error
@@ -322,7 +314,7 @@ func (s *Service) captureAccountCtx(ctx context.Context, model string, retry ret
 		retry = retryAccount{}
 		var err error
 		if !preferred {
-			active, err = s.selectAccountCtx(ctx, model, required, excluded)
+			active, err = s.selectAccount(ctx, model, required, excluded)
 		}
 		if err != nil {
 			if lastErr != nil {
@@ -372,17 +364,6 @@ func tierAllowed(required []string, tier string) bool {
 		}
 	}
 	return false
-}
-
-// TrySwitchAccount moves the active account to the next candidate.
-func (s *Service) TrySwitchAccount(model, failedID string, requiredTiers []string, sessionExpired, verification bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.trySwitchAccountLocked(model, failedID, requiredTiers, sessionExpired, verification) != ""
-}
-
-func (s *Service) trySwitchAccountLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool) string {
-	return s.trySwitchAccountExcludedLocked(model, failedID, requiredTiers, sessionExpired, verification, nil)
 }
 
 func (s *Service) trySwitchAccountExcludedLocked(model, failedID string, requiredTiers []string, sessionExpired, verification bool, extraExcluded map[string]bool) string {
@@ -768,7 +749,7 @@ func (s *Service) generateBuffered(ctx context.Context, g *generation, stream bo
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		serving, sess, err := s.captureAccountCtx(ctx, model, retries.takeAccount())
+		serving, sess, err := s.captureAccount(ctx, model, retries.takeAccount())
 		if err != nil {
 			return nil, err
 		}
@@ -1195,7 +1176,7 @@ func (s *Service) CountTokens(ctx context.Context, model string, req *GeminiRequ
 		if ctx.Err() != nil {
 			return nil, domain.AsError(ctx.Err())
 		}
-		serving, sess, err := s.captureAccountCtx(ctx, model, next)
+		serving, sess, err := s.captureAccount(ctx, model, next)
 		if err != nil {
 			return nil, err
 		}
@@ -1287,7 +1268,7 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			if ctx.Err() != nil {
 				return
 			}
-			serving, sess, err := s.captureAccountCtx(ctx, model, retries.takeAccount())
+			serving, sess, err := s.captureAccount(ctx, model, retries.takeAccount())
 			if err != nil {
 				sendFrame(ctx, out, StreamFailureFrame(err))
 				return
@@ -1549,9 +1530,6 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 }
 
 func partHasContent(part map[string]any) bool {
-	if part == nil {
-		return false
-	}
 	for _, key := range []string{"text", "inlineData", "fileData", "videoMetadata", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"} {
 		if v, ok := part[key]; ok && v != nil {
 			if s, ok := v.(string); !ok || s != "" {

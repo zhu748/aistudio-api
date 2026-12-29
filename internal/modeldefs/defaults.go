@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -524,6 +523,37 @@ func coerceImageOutputMode(v any) []any {
 	return []any{2}
 }
 
+// The cached profile values are read-only. A resolved request owns its
+// mutable configuration arrays, including nested schema and speech config.
+func cloneDefaultValue(v any) any {
+	switch value := v.(type) {
+	case []any:
+		out := slices.Clone(value)
+		for i, item := range value {
+			out[i] = cloneDefaultValue(item)
+		}
+		return out
+	case map[string]any:
+		out := maps.Clone(value)
+		for k, item := range value {
+			out[k] = cloneDefaultValue(item)
+		}
+		return out
+	case [][]any:
+		return cloneRows(value)
+	default:
+		return v
+	}
+}
+
+func cloneRows(rows [][]any) [][]any {
+	out := slices.Clone(rows)
+	for i, row := range rows {
+		out[i] = slices.Clone(row)
+	}
+	return out
+}
+
 // ResolveDefaults resolves defaults for a model.
 func ResolveDefaults(model string) Defaults {
 	return ResolveDefaultsFrom(config.Read(), model)
@@ -547,39 +577,39 @@ func ResolveDefaultsFrom(snapshot config.Snapshot, model string) Defaults {
 		}
 	}
 	if result.IsImageModel {
-		allowed := map[string]bool{"google_search": true, "image_search": true, "google_search_and_image_search": true}
-		filtered := make([]string, 0, len(result.DefaultTools))
-		for _, t := range result.DefaultTools {
-			if allowed[t] {
-				filtered = append(filtered, t)
-			}
+		// The merged list belongs to this request; reuse its backing storage.
+		result.DefaultTools = slices.DeleteFunc(result.DefaultTools, func(tool string) bool {
+			return tool != "google_search" && tool != "image_search" && tool != "google_search_and_image_search"
+		})
+		if result.DefaultTools == nil {
+			result.DefaultTools = []string{}
 		}
-		result.DefaultTools = filtered
 	}
+	for key, value := range result.GenerationConfigDefaults {
+		result.GenerationConfigDefaults[key] = cloneDefaultValue(value)
+	}
+	result.SafetySettings = cloneRows(result.SafetySettings)
 	return result
 }
 
-// GenerationConfigIndexByAttr maps attribute names to wire slots.
-var GenerationConfigIndexByAttr = map[string]int{
-	"stop_sequences": 1, "max_tokens": 3, "temperature": 4, "top_p": 5, "top_k": 6,
-	"response_mime_type": 7, "response_schema": 8, "presence_penalty": 9,
-	"frequency_penalty": 10, "response_logprobs": 11, "logprobs": 12,
-	"unknown_flag_13": 13, "unknown_flag_45": 45, "image_output_mode": 14,
-	"response_modalities": 14, "thinking_config": 16, "media_resolution": 17,
-	"seed": 18, "speech_config": 15, "video_config": 24, "output_resolution": 26,
+// Attribute names indexed by wire slot. Slot 14 has two request aliases;
+// clearing or locking it must consider both.
+var generationAttrsBySlot = map[int][]string{
+	1: {"stop_sequences"}, 3: {"max_tokens"}, 4: {"temperature"}, 5: {"top_p"},
+	6: {"top_k"}, 7: {"response_mime_type"}, 8: {"response_schema"}, 9: {"presence_penalty"},
+	10: {"frequency_penalty"}, 11: {"response_logprobs"}, 12: {"logprobs"},
+	13: {"unknown_flag_13"}, 14: {"image_output_mode", "response_modalities"}, 15: {"speech_config"},
+	16: {"thinking_config"}, 17: {"media_resolution"}, 18: {"seed"}, 24: {"video_config"},
+	26: {"output_resolution"}, 45: {"unknown_flag_45"},
 }
 
 // EffectiveGenerationConfigOverrides applies clear semantics.
 func EffectiveGenerationConfigOverrides(d Defaults) map[string]any {
-	out := map[string]any{}
-	for k, v := range d.GenerationConfigDefaults {
-		out[k] = v
-	}
+	out := make(map[string]any, len(d.GenerationConfigDefaults)+min(len(d.ClearGenerationConfigIndexes), len(generationAttrsBySlot)+1))
+	maps.Copy(out, d.GenerationConfigDefaults)
 	for _, idx := range d.ClearGenerationConfigIndexes {
-		for attr, slot := range GenerationConfigIndexByAttr {
-			if slot == idx {
-				out[attr] = nil
-			}
+		for _, attr := range generationAttrsBySlot[idx] {
+			out[attr] = nil
 		}
 	}
 	return out
@@ -587,16 +617,14 @@ func EffectiveGenerationConfigOverrides(d Defaults) map[string]any {
 
 // LockedGenerationConfigOverrides returns values for locked slots.
 func LockedGenerationConfigOverrides(d Defaults) map[string]any {
-	out := map[string]any{}
+	out := make(map[string]any, min(len(d.LockGenerationConfigIndexes), len(d.GenerationConfigDefaults), len(generationAttrsBySlot)+1))
 	for _, idx := range d.LockGenerationConfigIndexes {
 		if slices.Contains(d.ClearGenerationConfigIndexes, idx) {
 			continue
 		}
-		for attr, slot := range GenerationConfigIndexByAttr {
-			if slot == idx {
-				if v, ok := d.GenerationConfigDefaults[attr]; ok {
-					out[attr] = v
-				}
+		for _, attr := range generationAttrsBySlot[idx] {
+			if v, ok := d.GenerationConfigDefaults[attr]; ok {
+				out[attr] = v
 			}
 		}
 	}
@@ -746,9 +774,4 @@ func ModelSupportsNativePrefill(model string) bool {
 // IsTTSModel reports whether the model identifier denotes a text-to-speech model.
 func IsTTSModel(model string) bool {
 	return strings.Contains(NormalizeModelName(model), "tts")
-}
-
-// EnsureStaticCatalogFile is a debug helper for operators.
-func EnsureStaticCatalogFile(path string) error {
-	return os.WriteFile(path, staticModelsJSON, 0o644)
 }

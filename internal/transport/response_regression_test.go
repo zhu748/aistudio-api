@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +37,9 @@ func TestUpstreamRPCDoesNotFollowRedirects(t *testing.T) {
 	defer stream.Body.Close()
 	if stream.StatusCode != http.StatusTemporaryRedirect || redirected.Load() != 0 {
 		t.Fatalf("redirect was followed: stream status=%d, destination requests=%d", stream.StatusCode, redirected.Load())
+	}
+	if !slices.Equal(buffered.SentHeaders, SnapshotHeaders(stream.Request.Header)) {
+		t.Fatal("buffered and streaming requests differ")
 	}
 }
 

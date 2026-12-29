@@ -24,7 +24,7 @@ func TestResponsesToolChoiceReceiptKeepsRequiredMode(t *testing.T) {
 		}
 		req, model, err := s.Service.ResponsesRequestFromObject(r.Context(), raw)
 		if err != nil {
-			s.writeCompatError(w, r, http.StatusBadRequest, err.Error(), "")
+			s.writeCompatError(w, r, http.StatusBadRequest, err.Error())
 			return
 		}
 		ctx := application.WithResponsesOptions(r.Context(), application.BuildResponsesOptions(raw, req))

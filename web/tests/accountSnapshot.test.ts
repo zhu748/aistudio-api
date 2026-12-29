@@ -1,7 +1,8 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, defineComponent, h, nextTick } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { ApiError, getToken, setToken } from '../src/api/client.ts'
@@ -40,11 +41,6 @@ function gate<T>() {
 }
 function setup(ready = true) {
   let d!: ReturnType<typeof View.setup>
-  const renderer = createRenderer<object, object>({
-    createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-    insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {},
-    parentNode: () => null, nextSibling: () => null,
-  })
   const app = renderer.createApp(defineComponent({ setup() {
     d = View.setup({}, { expose() {} })
     return () => h('i')

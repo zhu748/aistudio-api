@@ -37,8 +37,7 @@ func TestHistoryFilePermissions(t *testing.T) {
 }
 
 func TestDashboardMetricsConcurrentAccessNoMapRace(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 14, 1000)
 
 	now := float64(time.Now().Unix())
 	store.Finish(Record{
@@ -144,11 +143,7 @@ func TestRecoverInterruptedMarksAwaitingDelivery(t *testing.T) {
 }
 
 func TestDashboardMetricsCancellationWhileWaiting(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer store.Close()
-	if store.db == nil {
-		t.Fatal("missing database")
-	}
+	store := newTestHistory(t, 7, 1000)
 	// Hold the sole connection so a leader stays in flight until cancelled.
 	store.db.SetMaxOpenConns(1)
 	conn, err := store.db.Conn(t.Context())
@@ -190,8 +185,7 @@ func TestDashboardMetricsCancellationWhileWaiting(t *testing.T) {
 }
 
 func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 14, 1000)
 
 	now := float64(time.Now().Unix())
 	store.Finish(Record{RequestID: "r1", StartedAt: now, Result: "success"})
@@ -217,8 +211,7 @@ func TestDashboardDropsInvalidatedSnapshots(t *testing.T) {
 }
 
 func TestClosedHistoryNeverServesCachedMetrics(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 14, 1000)
-	t.Cleanup(store.Close)
+	store := newTestHistory(t, 14, 1000)
 
 	store.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()), Result: "success"})
 	metrics, err := store.DashboardMetricsContext(t.Context(), 0, 0, 24, "", "")

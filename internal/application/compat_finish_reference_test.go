@@ -54,7 +54,7 @@ func TestPythonCompatFinishMatrix(t *testing.T) {
 				claudeCalls = countCompatItems(pickList(claude, "content"), "tool_use")
 				resp = ResponsesResponseWithContext(t.Context(), frame, "fixture")
 			} else {
-				src := func() chan map[string]any { ch := make(chan map[string]any, 1); ch <- frame; close(ch); return ch }
+				src := func() <-chan map[string]any { return closedFrames(frame) }
 				for e := range OpenAIStreamWithContext(t.Context(), src(), "fixture", false) {
 					if e.Data["error"] != nil {
 						chatFinish = "error"

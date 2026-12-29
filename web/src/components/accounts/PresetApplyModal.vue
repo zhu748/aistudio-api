@@ -31,7 +31,7 @@ function failed(err: unknown, writing: boolean) {
     void store.fetchPresets('fresh')
   } else if (api?.status === 404 || api?.status === 405) {
     message = '当前服务不支持预设预览和核对，请升级服务后再应用。'
-  } else if (api && api.status >= 400 && api.status < 500 && api.detail) message = api.detail
+  } else if (api && api.status >= 400 && api.status < 500 && api.message) message = api.message
   if (owner.signal.aborted) {
     if (writing) toast.error(message)
     return

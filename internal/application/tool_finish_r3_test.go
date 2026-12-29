@@ -7,11 +7,6 @@ import "testing"
 func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 	part := func(text string) map[string]any { return map[string]any{"text": text} }
 	call := map[string]any{"functionCall": map[string]any{"name": "lookup", "id": "call_fixture"}}
-	frame := func(finish string, parts ...any) map[string]any {
-		return map[string]any{"candidates": []any{map[string]any{
-			"finishReason": finish, "content": map[string]any{"parts": parts},
-		}}}
-	}
 	for _, tc := range []struct {
 		name, finish, chat, claude string
 		parts                      []any
@@ -25,13 +20,13 @@ func TestConfirmedToolFinishBeforeOrAfterStopSequence(t *testing.T) {
 		{"empty", "", "length", "max_tokens", []any{part("visible <END> discarded")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := frame(tc.finish, tc.parts...)
+			v := compatFrame(tc.finish, tc.parts...)
 			newStream := func() <-chan map[string]any {
 				ch := make(chan map[string]any, len(tc.parts)+1)
 				for _, p := range tc.parts {
-					ch <- frame("", p)
+					ch <- compatFrame("", p)
 				}
-				ch <- frame(tc.finish)
+				ch <- compatFrame(tc.finish)
 				close(ch)
 				return ch
 			}

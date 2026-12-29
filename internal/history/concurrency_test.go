@@ -3,15 +3,13 @@ package history
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestActiveAndCancelledClearDuringBlockedFinish(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 7, 1000)
 	store.db.SetMaxOpenConns(1)
 	start := float64(time.Now().Unix())
 	record := Record{RequestID: "current", StartedAt: start, Result: "running"}
@@ -76,11 +74,7 @@ func TestActiveAndCancelledClearDuringBlockedFinish(t *testing.T) {
 }
 
 func BenchmarkActiveDuringHistoryWrites(b *testing.B) {
-	store := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 7, 1000)
-	b.Cleanup(store.Close)
-	if store.db == nil {
-		b.Fatal("missing database")
-	}
+	store := newTestHistory(b, 7, 1000)
 	start := float64(time.Now().Unix())
 	store.Begin(Record{RequestID: "active", StartedAt: start, Result: "running"})
 	record := Record{RequestID: "writer", StartedAt: start, Result: "success", ClientBody: strings.Repeat("x", 64<<10)}

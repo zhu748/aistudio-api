@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/logging"
@@ -443,86 +444,93 @@ func TestSSTPPortCollisionDoesNotStartVPNHandshake(t *testing.T) {
 	}
 }
 
-func TestRelayRecyclesSilentHalfClosedPeer(t *testing.T) {
-	// 2026-11 P2-7：一侧正常 EOF（半关闭返回 nil）后，静默目标的另一
-	// 方向必须被空闲看门狗回收——旧实现会无限阻塞，槽位被逐个耗尽。
-	// 缩窗参数按值注入：改写包级变量会与遗留看门狗 goroutine 的读构成
-	// 数据竞争（CI -race 实锤）。
-	idle := relayIdleTimeouts{check: 25 * time.Millisecond, halfClose: 150 * time.Millisecond}
-
+// These in-memory relay tests run under a virtual clock. Exercise the real
+// timeout configuration without wall-clock sleeps or scheduler assumptions.
+func relayFixture(t *testing.T, wrapRight func(net.Conn) net.Conn) (net.Conn, net.Conn, <-chan struct{}) {
+	t.Helper()
 	left, leftPeer := net.Pipe()
 	right, rightPeer := net.Pipe()
-	defer leftPeer.Close()
-	defer rightPeer.Close()
+	t.Cleanup(func() {
+		leftPeer.Close()
+		rightPeer.Close()
+		left.Close()
+		right.Close()
+	})
+	if wrapRight != nil {
+		right = wrapRight(right)
+	}
 	done := make(chan struct{})
 	go func() {
-		relayWithIdleTimeouts(left, right, idle)
+		relay(left, right)
 		close(done)
 	}()
-	// 上行方向正常 EOF；rightPeer 保持打开且静默 → 下行方向只能等看门狗。
-	leftPeer.Close()
+	synctest.Wait()
+	return leftPeer, rightPeer, done
+}
+
+func assertRelayClosed(t *testing.T, done <-chan struct{}, want bool) {
+	t.Helper()
+	synctest.Wait()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("silent half-closed peer was never recycled")
+		if !want {
+			t.Fatal("relay closed before its deadline")
+		}
+	default:
+		if want {
+			t.Fatal("relay retained both connections past its deadline")
+		}
 	}
+}
+
+func relayOneByte(t *testing.T, left, right net.Conn) {
+	t.Helper()
+	go func() { left.Write([]byte("x")) }()
+	buf := make([]byte, 1)
+	if _, err := io.ReadFull(right, buf); err != nil || buf[0] != 'x' {
+		t.Fatalf("relay byte = %q, %v", buf, err)
+	}
+}
+
+func TestRelayRecyclesSilentHalfClosedPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		closedWrite := make(chan struct{})
+		left, right, done := relayFixture(t, func(c net.Conn) net.Conn {
+			return halfCloseRecorder{c, closedWrite}
+		})
+		relayOneByte(t, left, right)
+		left.Close() // Upload EOF; the other write half remains usable.
+		synctest.Wait()
+		select {
+		case <-closedWrite:
+		default:
+			t.Fatal("relay did not half-close the destination")
+		}
+		time.Sleep(relayHalfCloseIdle - relayIdleCheck)
+		assertRelayClosed(t, done, false)
+		time.Sleep(3 * relayIdleCheck)
+		assertRelayClosed(t, done, true)
+	})
 }
 
 func TestRelayRecyclesNeverStartedConnection(t *testing.T) {
-	// 2026-11 P2-7：两侧都打开但从未搬运过任何字节的死连接也要回收。
-	idle := relayIdleTimeouts{check: 25 * time.Millisecond, firstByte: 150 * time.Millisecond}
-
-	left, leftPeer := net.Pipe()
-	right, rightPeer := net.Pipe()
-	defer leftPeer.Close()
-	defer rightPeer.Close()
-	done := make(chan struct{})
-	go func() {
-		relayWithIdleTimeouts(left, right, idle)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("never-started connection was never recycled")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		_, _, done := relayFixture(t, nil)
+		time.Sleep(relayFirstByteIdle - relayIdleCheck)
+		assertRelayClosed(t, done, false)
+		time.Sleep(relayIdleCheck)
+		assertRelayClosed(t, done, true)
+	})
 }
 
 func TestRelayKeepsActiveSlowConnectionOpen(t *testing.T) {
-	// 对照组：有过流量的连接即使长时间静默也不得被看门狗误杀——
-	// 非流式 4K 生图在响应就绪前可静默 10 分钟以上（合法场景）。
-	idle := relayIdleTimeouts{check: 25 * time.Millisecond, halfClose: 200 * time.Millisecond}
-
-	left, leftPeer := net.Pipe()
-	right, rightPeer := net.Pipe()
-	defer leftPeer.Close()
-	defer rightPeer.Close()
-	done := make(chan struct{})
-	go func() {
-		relayWithIdleTimeouts(left, right, idle)
-		close(done)
-	}()
-	// 先搬运一个字节（连接已「活跃」），随后两侧静默且不半关闭。
-	go func() {
-		leftPeer.Write([]byte("x"))
-	}()
-	buf := make([]byte, 1)
-	rightPeer.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := io.ReadFull(rightPeer, buf); err != nil {
-		t.Fatalf("byte was not relayed: %v", err)
-	}
-	rightPeer.SetReadDeadline(time.Time{})
-	select {
-	case <-done:
-		t.Fatal("active silent connection was recycled prematurely")
-	case <-time.After(600 * time.Millisecond):
-		// 看门狗窗口（200ms）已过多个周期仍未回收：符合预期。
-	}
-	leftPeer.Close()
-	rightPeer.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("relay did not finish after both peers closed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		left, right, done := relayFixture(t, nil)
+		relayOneByte(t, left, right)
+		time.Sleep(relayFirstByteIdle + relayHalfCloseIdle + relayIdleCheck)
+		assertRelayClosed(t, done, false)
+		left.Close()
+		right.Close()
+		assertRelayClosed(t, done, true)
+	})
 }

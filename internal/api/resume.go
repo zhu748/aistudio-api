@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -440,12 +441,7 @@ func (r *resumeRun) detach(reg *resumeRegistry, attachment *resumeAttachment) {
 	attachment.interruptWrite()
 }
 
-// create registers a live run; returns (nil, true) when an active run with the
-// same (owner, key) already exists, or (nil, false) when budgets are exhausted.
-func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, cancel context.CancelFunc, grace time.Duration, original *resumeAttachment) (*resumeRun, bool) {
-	return reg.createRun(owner, key, requestID, cancel, grace, original, true)
-}
-
+// createRun registers a live run; a nil result indicates conflict or exhaustion.
 func (reg *resumeRegistry) createRun(owner, key resumeIdentity, requestID string, cancel context.CancelFunc, grace time.Duration, original *resumeAttachment, activated bool) (*resumeRun, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
@@ -483,12 +479,7 @@ func (reg *resumeRegistry) createRun(owner, key resumeIdentity, requestID string
 	return run, false
 }
 
-// recordWrite feeds response bytes into the run's journal (SSE record split).
-// Lock ordering is always reg.mu -> r.mu.
-func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
-	return r.recordFrame(reg, data, unknownSSEFrame)
-}
-
+// recordFrame journals response bytes. Lock order is reg.mu -> run.mu.
 func (r *resumeRun) recordFrame(reg *resumeRegistry, data []byte, kind sseFrameKind) bool {
 	if len(data) == 0 {
 		return true
@@ -928,12 +919,6 @@ func (w *resumeWriter) invalidateJournal() {
 	w.reg.discardJournalLocked(w.run)
 }
 
-func (w *resumeWriter) deliveryState() string {
-	w.run.mu.Lock()
-	defer w.run.mu.Unlock()
-	return w.run.receiptLocked().state
-}
-
 func (s *Server) writeResumeError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, status, map[string]any{
@@ -944,9 +929,14 @@ func (s *Server) writeResumeError(w http.ResponseWriter, status int, code string
 // handleResume serves reattachment requests: GET (follow live), DELETE
 // (cancel), POST is handled by the generation routes through the run header.
 func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeResumeError(w, http.StatusBadRequest, "invalid_query")
+		return
+	}
 	key := r.Header.Get("x-aistudio-run-key")
 	if key == "" {
-		key = r.URL.Query().Get("run_key")
+		key = query.Get("run_key")
 	}
 	credential := s.extractToken(r, true)
 	if credential == "" || requestctx.KeyID(r.Context()) == "" {
@@ -983,7 +973,6 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	query := r.URL.Query()
 	after := 0
 	var replacement []string
 	if r.Method == http.MethodGet {

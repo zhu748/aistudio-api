@@ -29,6 +29,7 @@ func TestNormalizeProxyURLPreservesBridgeURIs(t *testing.T) {
 		"turns:relay.example.com:5349",
 		"sstp:vpn.example.com:443",
 		"socks5://127.0.0.1:1080",
+		"socks5h://user:pass@127.0.0.1:1080",
 	}
 	for _, tc := range cases {
 		if got := NormalizeProxyURL(tc); got != tc {

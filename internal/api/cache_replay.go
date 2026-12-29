@@ -28,20 +28,10 @@ const (
 )
 
 type cacheReplaySpec struct {
-	key      string
-	model    string
-	protocol string
-	stream   bool
+	key, model string
 }
 
 type cacheReplaySpecKey struct{}
-
-func withCacheReplaySpec(r *http.Request, spec cacheReplaySpec) *http.Request {
-	if spec.key == "" {
-		return r
-	}
-	return r.WithContext(context.WithValue(r.Context(), cacheReplaySpecKey{}, spec))
-}
 
 func getCacheReplaySpec(ctx context.Context) (cacheReplaySpec, bool) {
 	spec, ok := ctx.Value(cacheReplaySpecKey{}).(cacheReplaySpec)
@@ -109,41 +99,11 @@ func (s *Server) maybeAttachCacheReplay(r *http.Request, protocol, model string,
 	if key == "" {
 		return r
 	}
-	return withCacheReplaySpec(r, cacheReplaySpec{
-		key:      key,
-		model:    strings.TrimPrefix(strings.TrimSpace(model), "models/"),
-		protocol: protocol,
-		stream:   stream,
-	})
-}
-
-func parseSSEDataJSONObjects(chunk []byte) []map[string]any {
-	text := strings.TrimSpace(string(chunk))
-	if text == "" {
-		return nil
-	}
-	var out []map[string]any
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(payload), &obj) == nil && obj != nil {
-			out = append(out, obj)
-		}
-	}
-	return out
+	spec := cacheReplaySpec{key: key, model: strings.TrimPrefix(strings.TrimSpace(model), "models/")}
+	return r.WithContext(context.WithValue(r.Context(), cacheReplaySpecKey{}, spec))
 }
 
 func partHasMeaningfulContent(part map[string]any) bool {
-	if part == nil {
-		return false
-	}
 	if text, ok := part["text"].(string); ok && text != "" {
 		return true
 	}
@@ -155,71 +115,7 @@ func partHasMeaningfulContent(part map[string]any) bool {
 	return false
 }
 
-func chunkHasMeaningfulContent(chunk []byte) bool {
-	if bytes.Contains(chunk, []byte("event: response.output_text.delta")) ||
-		bytes.Contains(chunk, []byte("event: response.function_call_arguments.delta")) ||
-		bytes.Contains(chunk, []byte("event: content_block_delta")) {
-		return true
-	}
-	for _, obj := range parseSSEDataJSONObjects(chunk) {
-		if cands, ok := obj["candidates"].([]any); ok {
-			for _, raw := range cands {
-				cand, _ := raw.(map[string]any)
-				content, _ := cand["content"].(map[string]any)
-				parts, _ := content["parts"].([]any)
-				for _, p := range parts {
-					if pm, ok := p.(map[string]any); ok && partHasMeaningfulContent(pm) {
-						return true
-					}
-				}
-			}
-		}
-		if choices, ok := obj["choices"].([]any); ok {
-			for _, raw := range choices {
-				ch, _ := raw.(map[string]any)
-				delta, _ := ch["delta"].(map[string]any)
-				if delta == nil {
-					delta, _ = ch["message"].(map[string]any)
-				}
-				if delta != nil {
-					if s, ok := delta["content"].(string); ok && s != "" {
-						return true
-					}
-					if s, ok := delta["reasoning_content"].(string); ok && s != "" {
-						return true
-					}
-					if tcs, ok := delta["tool_calls"].([]any); ok && len(tcs) > 0 {
-						return true
-					}
-				}
-			}
-		}
-		if delta, ok := obj["delta"].(map[string]any); ok {
-			if s, ok := delta["text"].(string); ok && s != "" {
-				return true
-			}
-			if s, ok := delta["thinking"].(string); ok && s != "" {
-				return true
-			}
-			if s, ok := delta["partial_json"].(string); ok && s != "" {
-				return true
-			}
-		}
-		if s, ok := obj["delta"].(string); ok && s != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func responseHasMeaningfulContent(resp map[string]any) bool {
-	if resp == nil {
-		return false
-	}
-	cands, ok := resp["candidates"].([]any)
-	if !ok {
-		return len(resp) > 0
-	}
+func candidatePartsHaveContent(cands []any) bool {
 	for _, raw := range cands {
 		cand, _ := raw.(map[string]any)
 		content, _ := cand["content"].(map[string]any)
@@ -231,6 +127,54 @@ func responseHasMeaningfulContent(resp map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// The producer already has a structured event. Inspect its actual event
+// name and fields instead of scanning arbitrary user/model strings for an
+// apparent SSE marker or decoding the bytes a second time.
+func streamEventHasMeaningfulContent(event string, obj map[string]any) bool {
+	switch event {
+	case "response.output_text.delta", "response.function_call_arguments.delta", "content_block_delta":
+		return true
+	}
+	if cands, _ := obj["candidates"].([]any); candidatePartsHaveContent(cands) {
+		return true
+	}
+	if choices, ok := obj["choices"].([]any); ok {
+		for _, raw := range choices {
+			ch, _ := raw.(map[string]any)
+			delta, _ := ch["delta"].(map[string]any)
+			if delta == nil {
+				delta, _ = ch["message"].(map[string]any)
+			}
+			if s, ok := delta["content"].(string); ok && s != "" {
+				return true
+			}
+			if s, ok := delta["reasoning_content"].(string); ok && s != "" {
+				return true
+			}
+			if tcs, ok := delta["tool_calls"].([]any); ok && len(tcs) > 0 {
+				return true
+			}
+		}
+	}
+	if delta, ok := obj["delta"].(map[string]any); ok {
+		for _, key := range []string{"text", "thinking", "partial_json"} {
+			if s, ok := delta[key].(string); ok && s != "" {
+				return true
+			}
+		}
+	}
+	delta, _ := obj["delta"].(string)
+	return delta != ""
+}
+
+func responseHasMeaningfulContent(resp map[string]any) bool {
+	cands, ok := resp["candidates"].([]any)
+	if !ok {
+		return len(resp) > 0
+	}
+	return candidatePartsHaveContent(cands)
 }
 
 func estimateJSONBytes(v any) int {
@@ -246,12 +190,24 @@ type replayChunk struct {
 	terminal bool
 }
 
-type replayStreamEntry struct {
-	key         string
-	model       string
+// A nonzero completion timestamp is the single source of truth for both
+// finished state and the age of a replay entry. Access under the registry lock.
+type replayLifetime struct {
 	ttl         time.Duration
-	createdAt   time.Time
 	completedAt time.Time
+}
+
+func (e replayLifetime) done() bool { return !e.completedAt.IsZero() }
+
+func (e replayLifetime) completionTime() time.Time { return e.completedAt }
+
+func (e replayLifetime) expired(now time.Time) bool {
+	return e.done() && now.Sub(e.completedAt) > e.ttl
+}
+
+type replayStreamEntry struct {
+	key, model string
+	replayLifetime
 
 	cond         *sync.Cond
 	chunks       []replayChunk
@@ -261,7 +217,6 @@ type replayStreamEntry struct {
 	hasContent   bool
 	failed       bool
 	delivered    bool
-	done         bool
 	preErrCode   int
 	preErrMsg    string
 	preErrState  string
@@ -278,20 +233,8 @@ type replayStreamEntry struct {
 }
 
 func (e *replayStreamEntry) isExpiredLocked(now time.Time) bool {
-	if e.delivered || e.overflowed || e.failed {
-		return true
-	}
-	if !e.done {
-		return false
-	}
-	if !e.hasContent || len(e.chunks) == 0 {
-		return true
-	}
-	ts := e.completedAt
-	if ts.IsZero() {
-		ts = e.createdAt
-	}
-	return now.Sub(ts) > e.ttl
+	return e.delivered || e.overflowed || e.failed ||
+		e.done() && (!e.hasContent || len(e.chunks) == 0 || e.expired(now))
 }
 
 func (e *replayStreamEntry) trimOverflowLocked() {
@@ -324,13 +267,9 @@ func (e *replayStreamEntry) trimOverflowLocked() {
 }
 
 type replayCompleteEntry struct {
-	key         string
-	model       string
-	ttl         time.Duration
-	createdAt   time.Time
-	completedAt time.Time
+	key, model string
+	replayLifetime
 
-	done         bool
 	failed       bool
 	uncacheable  bool
 	delivered    bool
@@ -347,17 +286,7 @@ type replayCompleteEntry struct {
 }
 
 func (e *replayCompleteEntry) isExpiredLocked(now time.Time) bool {
-	if e.delivered || e.failed || e.uncacheable {
-		return true
-	}
-	if !e.done {
-		return false
-	}
-	ts := e.completedAt
-	if ts.IsZero() {
-		ts = e.createdAt
-	}
-	return now.Sub(ts) > e.ttl
+	return e.delivered || e.failed || e.uncacheable || e.expired(now)
 }
 
 type cacheReplayRegistry struct {
@@ -401,13 +330,13 @@ func (r *cacheReplayRegistry) clearCompleted() int {
 	defer r.mu.Unlock()
 	removed := 0
 	for k, e := range r.streams {
-		if e.done || e.delivered {
+		if e.done() || e.delivered {
 			delete(r.streams, k)
 			removed++
 		}
 	}
 	for k, e := range r.complete {
-		if e.done || e.delivered {
+		if e.done() || e.delivered {
 			delete(r.complete, k)
 			removed++
 		}
@@ -419,11 +348,11 @@ func (r *cacheReplayRegistry) stats() map[string]int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
-	r.pruneStreamsLocked(now, 0)
-	r.pruneCompleteLocked(now, 0)
+	pruneReplayEntries(r.streams, now, 0)
+	pruneReplayEntries(r.complete, now, 0)
 	streamActive, streamReady := 0, 0
 	for _, e := range r.streams {
-		if !e.done {
+		if !e.done() {
 			streamActive++
 		} else if !e.delivered && !e.failed && !e.overflowed && e.hasContent {
 			streamReady++
@@ -431,7 +360,7 @@ func (r *cacheReplayRegistry) stats() map[string]int {
 	}
 	completeActive, completeReady := 0, 0
 	for _, e := range r.complete {
-		if !e.done {
+		if !e.done() {
 			completeActive++
 		} else if !e.delivered && !e.failed && !e.uncacheable {
 			completeReady++
@@ -445,63 +374,36 @@ func (r *cacheReplayRegistry) stats() map[string]int {
 	}
 }
 
-func (r *cacheReplayRegistry) pruneStreamsLocked(now time.Time, maxEntries int) {
-	for k, e := range r.streams {
-		if e.isExpiredLocked(now) {
-			delete(r.streams, k)
-		}
-	}
-	if maxEntries <= 0 || len(r.streams) <= maxEntries {
-		return
-	}
-	type candidate struct {
-		key string
-		ts  time.Time
-	}
-	var done []candidate
-	for k, e := range r.streams {
-		if e.done {
-			ts := e.completedAt
-			if ts.IsZero() {
-				ts = e.createdAt
-			}
-			done = append(done, candidate{key: k, ts: ts})
-		}
-	}
-	sort.Slice(done, func(i, j int) bool { return done[i].ts.Before(done[j].ts) })
-	for len(r.streams) > maxEntries && len(done) > 0 {
-		delete(r.streams, done[0].key)
-		done = done[1:]
-	}
+type replayCacheRecord interface {
+	isExpiredLocked(time.Time) bool
+	completionTime() time.Time
 }
 
-func (r *cacheReplayRegistry) pruneCompleteLocked(now time.Time, maxEntries int) {
-	for k, e := range r.complete {
-		if e.isExpiredLocked(now) {
-			delete(r.complete, k)
+func pruneReplayEntries[E replayCacheRecord](entries map[string]E, now time.Time, maxEntries int) {
+	for key, entry := range entries {
+		if entry.isExpiredLocked(now) {
+			delete(entries, key)
 		}
 	}
-	if maxEntries <= 0 || len(r.complete) <= maxEntries {
+	if maxEntries <= 0 || len(entries) <= maxEntries {
 		return
 	}
 	type candidate struct {
 		key string
 		ts  time.Time
 	}
-	var done []candidate
-	for k, e := range r.complete {
-		if e.done {
-			ts := e.completedAt
-			if ts.IsZero() {
-				ts = e.createdAt
-			}
-			done = append(done, candidate{key: k, ts: ts})
+	var completed []candidate
+	for key, entry := range entries {
+		if ts := entry.completionTime(); !ts.IsZero() {
+			completed = append(completed, candidate{key, ts})
 		}
 	}
-	sort.Slice(done, func(i, j int) bool { return done[i].ts.Before(done[j].ts) })
-	for len(r.complete) > maxEntries && len(done) > 0 {
-		delete(r.complete, done[0].key)
-		done = done[1:]
+	sort.Slice(completed, func(i, j int) bool { return completed[i].ts.Before(completed[j].ts) })
+	for _, entry := range completed {
+		if len(entries) <= maxEntries {
+			break
+		}
+		delete(entries, entry.key)
 	}
 }
 
@@ -550,7 +452,7 @@ func (r *cacheReplayRegistry) acquireComplete(key, model string, cfg config.Cach
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
-	r.pruneCompleteLocked(now, cfg.MaxEntries)
+	pruneReplayEntries(r.complete, now, cfg.MaxEntries)
 	if existing, ok := r.complete[key]; ok && !existing.isExpiredLocked(now) {
 		existing.waiters++
 		return existing, true
@@ -559,16 +461,14 @@ func (r *cacheReplayRegistry) acquireComplete(key, model string, cfg config.Cach
 		return nil, false
 	}
 	entry := &replayCompleteEntry{
-		key:       key,
-		model:     model,
-		ttl:       time.Duration(cfg.TTLSeconds) * time.Second,
-		createdAt: now,
-		waiters:   1,
-		readyCh:   make(chan struct{}),
-		cancel:    cancel,
+		key: key, model: model,
+		replayLifetime: replayLifetime{ttl: time.Duration(cfg.TTLSeconds) * time.Second},
+		waiters:        1,
+		readyCh:        make(chan struct{}),
+		cancel:         cancel,
 	}
 	r.complete[key] = entry
-	r.pruneCompleteLocked(now, cfg.MaxEntries)
+	pruneReplayEntries(r.complete, now, cfg.MaxEntries)
 	return entry, false
 }
 
@@ -834,7 +734,6 @@ func (r *cacheReplayRegistry) finishComplete(entry *replayCompleteEntry, resp ma
 	entry.err = err
 	entry.usage = cloneReplayUsage(usage)
 	entry.finishReason = finishReason
-	entry.done = true
 	entry.completedAt = time.Now()
 	entry.cancel = nil
 	if err != nil {
@@ -866,7 +765,7 @@ func (r *cacheReplayRegistry) acquireStream(key, model string, cfg config.CacheR
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
-	r.pruneStreamsLocked(now, cfg.MaxEntries)
+	pruneReplayEntries(r.streams, now, cfg.MaxEntries)
 	if existing, ok := r.streams[key]; ok && !existing.isExpiredLocked(now) {
 		return existing, true
 	}
@@ -874,16 +773,14 @@ func (r *cacheReplayRegistry) acquireStream(key, model string, cfg config.CacheR
 		return nil, false
 	}
 	entry := &replayStreamEntry{
-		key:        key,
-		model:      model,
-		ttl:        time.Duration(cfg.TTLSeconds) * time.Second,
-		createdAt:  now,
-		subOffsets: map[int]int{},
-		cancel:     cancel,
+		key: key, model: model,
+		replayLifetime: replayLifetime{ttl: time.Duration(cfg.TTLSeconds) * time.Second},
+		subOffsets:     map[int]int{},
+		cancel:         cancel,
 	}
 	entry.cond = sync.NewCond(&r.mu)
 	r.streams[key] = entry
-	r.pruneStreamsLocked(now, cfg.MaxEntries)
+	pruneReplayEntries(r.streams, now, cfg.MaxEntries)
 	return entry, false
 }
 
@@ -895,7 +792,6 @@ func (r *cacheReplayRegistry) setStreamReady(entry *replayStreamEntry, preCode i
 		entry.preErrMsg = preMsg
 		entry.preErrState = preState
 		entry.failed = true
-		entry.done = true
 		entry.completedAt = time.Now()
 		if r.streams[entry.key] == entry {
 			delete(r.streams, entry.key)
@@ -905,9 +801,11 @@ func (r *cacheReplayRegistry) setStreamReady(entry *replayStreamEntry, preCode i
 	r.mu.Unlock()
 }
 
-// pushStreamChunk appends one encoded SSE frame and enforces the 16 MiB cap.
+// pushStreamChunk transfers ownership of one immutable encoded SSE frame.
+// Its event name and object are supplied by the encoding producer; no
+// references to mutable event data are retained in the cache.
 // Returns false when the entry overflowed and no subscribers remain.
-func (r *cacheReplayRegistry) pushStreamChunk(entry *replayStreamEntry, data []byte, terminal, isErr bool) bool {
+func (r *cacheReplayRegistry) pushStreamChunk(entry *replayStreamEntry, data []byte, event string, obj map[string]any, terminal, isErr bool) bool {
 	if len(data) == 0 {
 		return true
 	}
@@ -915,26 +813,22 @@ func (r *cacheReplayRegistry) pushStreamChunk(entry *replayStreamEntry, data []b
 	defer r.mu.Unlock()
 	if isErr {
 		entry.failed = true
-	}
-	if !isErr {
-		for _, obj := range parseSSEDataJSONObjects(data) {
-			u, fr := extractStreamUsageAndFinish(obj)
-			if len(u) > 0 {
-				entry.usage = mergeReplayUsage(entry.usage, u)
-			}
-			if fr != "" {
-				entry.finishReason = fr
-			}
+	} else {
+		u, fr := extractStreamUsageAndFinish(obj)
+		if len(u) > 0 {
+			entry.usage = mergeReplayUsage(entry.usage, u)
+		}
+		if fr != "" {
+			entry.finishReason = fr
+		}
+		if !entry.hasContent && streamEventHasMeaningfulContent(event, obj) {
+			entry.hasContent = true
 		}
 	}
-	if !entry.hasContent && !isErr && chunkHasMeaningfulContent(data) {
-		entry.hasContent = true
-	}
-	cloned := bytes.Clone(data)
 	if !entry.overflowed {
-		if entry.totalBytes+len(cloned) <= maxCacheReplayEntryBytes {
-			entry.chunks = append(entry.chunks, replayChunk{data: cloned, terminal: terminal})
-			entry.totalBytes += len(cloned)
+		if entry.totalBytes+len(data) <= maxCacheReplayEntryBytes {
+			entry.chunks = append(entry.chunks, replayChunk{data: data, terminal: terminal})
+			entry.totalBytes += len(data)
 			entry.cond.Broadcast()
 			return true
 		}
@@ -952,7 +846,7 @@ func (r *cacheReplayRegistry) pushStreamChunk(entry *replayStreamEntry, data []b
 		entry.cond.Broadcast()
 		return false
 	}
-	entry.chunks = append(entry.chunks, replayChunk{data: cloned, terminal: terminal})
+	entry.chunks = append(entry.chunks, replayChunk{data: data, terminal: terminal})
 	entry.trimOverflowLocked()
 	entry.cond.Broadcast()
 	return true
@@ -965,7 +859,6 @@ func (r *cacheReplayRegistry) finishStream(entry *replayStreamEntry, canceled bo
 		entry.failed = true
 	}
 	entry.ready = true
-	entry.done = true
 	entry.completedAt = time.Now()
 	entry.cancel = nil
 	shouldEvict := entry.failed || entry.overflowed || !entry.hasContent || len(entry.chunks) == 0 || entry.delivered || !keepConfig
@@ -980,6 +873,21 @@ func (r *cacheReplayRegistry) finishStream(entry *replayStreamEntry, canceled bo
 	if !shouldEvict && subs == 0 {
 		logging.Info("cache_replay", "后台续收流式完成并暂存等待回放: key=%s model=%s chunks=%d bytes=%d", entry.key[:min(10, len(entry.key))], entry.model, chunkCount, totalBytes)
 	}
+}
+
+func (r *cacheReplayRegistry) finishStreamProducer(entry *replayStreamEntry, ctx context.Context, cancel context.CancelFunc, canceled bool) {
+	r.captureStreamAttribution(entry, ctx)
+	if !canceled && ctx.Err() == nil {
+		if pt := requestctx.GetTracker(ctx); pt != nil {
+			snap := pt.Snapshot()
+			r.setStreamMetadata(entry, snap.Usage, snap.FinishReason)
+		}
+	}
+	// Capture the outcome before releasing the producer's own context;
+	// cleanup cancellation is not a failed generation.
+	canceled = canceled || ctx.Err() != nil
+	cancel()
+	r.finishStream(entry, canceled)
 }
 
 func (s *Server) serveUnaryWithCacheReplay(
@@ -1014,29 +922,6 @@ func (s *Server) serveUnaryWithCacheReplay(
 	defer s.cacheReplay.releaseCompleteWaiter(entry)
 
 	sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
-	respond := func(result map[string]any, err error, committed bool) {
-		out := &unaryJSONWriter{stream: sw, status: http.StatusOK, committed: committed}
-		failure := func(status int, message, statusStr string) any {
-			out.status = status
-			requestctx.GetTracker(r.Context()).SetFailure(status, message)
-			if committed && r.URL.Path == "/v1/responses" {
-				return application.ResponsesUnaryFailure(r.Context(), status, message)
-			}
-			return modelErrorBody(r, status, message, statusStr)
-		}
-		var body any
-		if err != nil {
-			body = failure(domain.ClassifyPayload(err))
-		} else {
-			body = formatOK(result)
-		}
-		enc := json.NewEncoder(out)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(body); err != nil && !sw.closed {
-			_ = enc.Encode(failure(http.StatusInternalServerError, "Unable to encode model response", "INTERNAL"))
-		}
-	}
-
 	committed := false
 	var ticker *time.Ticker
 	var tickCh <-chan time.Time
@@ -1066,7 +951,7 @@ func (s *Server) serveUnaryWithCacheReplay(
 			if hit {
 				applyReplayMetadata(r.Context(), spec.model, usage, finishReason, accountID, accountName, proxy)
 			}
-			respond(resp, err, committed)
+			sw.writeUnaryResult(r, resp, err, committed, formatOK)
 			if err == nil && r.Context().Err() == nil && !sw.closed {
 				s.cacheReplay.markCompleteDelivered(entry)
 			}
@@ -1144,7 +1029,7 @@ func (s *Server) serveStreamSubscriber(w http.ResponseWriter, r *http.Request, e
 	}
 
 	preWaitStart := time.Now()
-	for !entry.ready && !entry.done && ctx.Err() == nil {
+	for !entry.ready && !entry.done() && ctx.Err() == nil {
 		if !headersCommitted && time.Since(preWaitStart) >= interval {
 			reg.mu.Unlock()
 			commitHeaders(true)
@@ -1161,7 +1046,7 @@ func (s *Server) serveStreamSubscriber(w http.ResponseWriter, r *http.Request, e
 		return
 	}
 	if !entry.ready && headersCommitted {
-		for !entry.ready && !entry.done && ctx.Err() == nil {
+		for !entry.ready && !entry.done() && ctx.Err() == nil {
 			entry.cond.Wait()
 		}
 	}
@@ -1215,7 +1100,7 @@ func (s *Server) serveStreamSubscriber(w http.ResponseWriter, r *http.Request, e
 		}
 		if entry.overflowed {
 			entry.trimOverflowLocked()
-			if entry.subscribers == 0 && !entry.done && entry.cancel != nil {
+			if entry.subscribers == 0 && !entry.done() && entry.cancel != nil {
 				cancel := entry.cancel
 				entry.cancel = nil
 				reg.mu.Unlock()
@@ -1235,7 +1120,7 @@ func (s *Server) serveStreamSubscriber(w http.ResponseWriter, r *http.Request, e
 			idx = entry.baseIdx
 		}
 		entry.subOffsets[subID] = idx
-		for idx >= entry.baseIdx+len(entry.chunks) && !entry.done && ctx.Err() == nil {
+		for idx >= entry.baseIdx+len(entry.chunks) && !entry.done() && ctx.Err() == nil {
 			entry.cond.Wait()
 		}
 		if ctx.Err() != nil {
@@ -1286,13 +1171,6 @@ func (s *Server) serveStreamSubscriber(w http.ResponseWriter, r *http.Request, e
 }
 
 func formatSSEEventBytes(event string, data any) ([]byte, error) {
-	var payload bytes.Buffer
-	enc := json.NewEncoder(&payload)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(data); err != nil {
-		return nil, err
-	}
-	raw := bytes.TrimSuffix(payload.Bytes(), []byte("\n"))
 	var buf bytes.Buffer
 	if event != "" {
 		buf.WriteString("event: ")
@@ -1300,8 +1178,12 @@ func formatSSEEventBytes(event string, data any) ([]byte, error) {
 		buf.WriteByte('\n')
 	}
 	buf.WriteString("data: ")
-	buf.Write(raw)
-	buf.WriteString("\n\n")
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(data); err != nil {
+		return nil, err
+	}
+	buf.WriteByte('\n')
 	return buf.Bytes(), nil
 }
 
@@ -1338,15 +1220,7 @@ func (s *Server) serveModelStreamWithCacheReplay(
 	go func() {
 		canceled := false
 		defer func() {
-			s.cacheReplay.captureStreamAttribution(entry, prodCtx)
-			if !canceled && prodCtx.Err() == nil {
-				if pt := requestctx.GetTracker(prodCtx); pt != nil {
-					snap := pt.Snapshot()
-					s.cacheReplay.setStreamMetadata(entry, snap.Usage, snap.FinishReason)
-				}
-			}
-			prodCancel()
-			s.cacheReplay.finishStream(entry, canceled || prodCtx.Err() != nil)
+			s.cacheReplay.finishStreamProducer(entry, prodCtx, prodCancel, canceled)
 		}()
 		original, err := s.Service.StreamGenerateContent(prodCtx, req.Model, req, anti, protocol == "claude")
 		if err != nil {
@@ -1395,7 +1269,7 @@ func (s *Server) serveModelStreamWithCacheReplay(
 					canceled = true
 					return
 				}
-				if !s.cacheReplay.pushStreamChunk(entry, encoded, terminal, isErr) {
+				if !s.cacheReplay.pushStreamChunk(entry, encoded, "", frame, terminal, isErr) {
 					canceled = true
 					return
 				}
@@ -1415,7 +1289,7 @@ func (s *Server) serveModelStreamWithCacheReplay(
 		}
 		hadError := false
 		for event := range events {
-			var payload any = event.Data
+			payload := event.Data
 			_, _, _, isErr := extractFrameError(event.Data)
 			if protocol == "openai" && isErr {
 				code, message, statusStr, _ := extractFrameError(event.Data)
@@ -1435,13 +1309,13 @@ func (s *Server) serveModelStreamWithCacheReplay(
 				canceled = true
 				return
 			}
-			if !s.cacheReplay.pushStreamChunk(entry, encoded, terminal, isErr || event.Event == "error" || event.Event == "response.failed") {
+			if !s.cacheReplay.pushStreamChunk(entry, encoded, event.Event, payload, terminal, isErr || event.Event == "error" || event.Event == "response.failed") {
 				canceled = true
 				return
 			}
 		}
 		if protocol == "openai" && !hadError && prodCtx.Err() == nil {
-			s.cacheReplay.pushStreamChunk(entry, []byte("data: [DONE]\n\n"), true, false)
+			s.cacheReplay.pushStreamChunk(entry, []byte("data: [DONE]\n\n"), "", nil, true, false)
 		}
 	}()
 

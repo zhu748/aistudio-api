@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -22,6 +23,9 @@ func decodeObject(data []byte) (map[string]any, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("request body must be valid UTF-8")
 	}
+	if err := wire.ValidateJSONSurrogates(data, false); err != nil {
+		return nil, fmt.Errorf("request body contains an unpaired Unicode surrogate")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var out map[string]any
@@ -36,11 +40,8 @@ func decodeObject(data []byte) (map[string]any, error) {
 }
 
 func asMap(v any) map[string]any {
-	switch x := v.(type) {
-	case map[string]any:
-		return x
-	}
-	return nil
+	m, _ := v.(map[string]any)
+	return m
 }
 
 func asList(v any) []any {
@@ -92,24 +93,121 @@ func asFloat(v any) (float64, bool) {
 }
 
 func asInt(v any) (int, bool) {
+	n, status := coerceInt(v)
+	return n, status == integerExact
+}
+
+func coerceInt(v any) (int, integerStatus) {
 	switch x := v.(type) {
 	case int:
-		return x, true
+		return x, integerExact
 	case int64:
-		return int(x), true
+		if int64(int(x)) == x {
+			return int(x), integerExact
+		}
 	case float64:
-		if !math.IsNaN(x) && !math.IsInf(x, 0) && x == math.Trunc(x) {
-			return int(x), true
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, integerNonFinite
+		}
+		if x != math.Trunc(x) {
+			return 0, integerFractional
+		}
+		if x >= math.MinInt && x < -float64(math.MinInt) {
+			return int(x), integerExact
 		}
 	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			return int(i), true
+		return exactNumberInt(x.String())
+	default:
+		return 0, integerSyntax
+	}
+	return 0, integerRange
+}
+
+type integerStatus uint8
+
+const (
+	integerExact integerStatus = iota
+	integerSyntax
+	integerFractional
+	integerRange
+	integerNonFinite
+)
+
+// Numeric JSON literals can be integral even with a decimal point or an
+// exponent. Shift the decimal point without ever rounding via float64 or
+// allocating a big integer for a caller-controlled exponent.
+func exactNumberInt(raw string) (int, integerStatus) {
+	if !strings.ContainsAny(raw, ".eE") {
+		n, err := strconv.Atoi(raw)
+		if err == nil {
+			return n, integerExact
 		}
-		if f, err := x.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) {
-			return int(f), true
+		if err.(*strconv.NumError).Err == strconv.ErrRange {
+			return 0, integerRange
+		}
+		return 0, integerSyntax
+	}
+	var exponent int64
+	if e := strings.IndexAny(raw, "eE"); e >= 0 {
+		var err error
+		exponent, err = strconv.ParseInt(raw[e+1:], 10, 32)
+		// ParseInt saturates an out-of-range exponent. That is sufficient
+		// to classify a JSON body much smaller than 2^31 bytes.
+		if err != nil && err.(*strconv.NumError).Err != strconv.ErrRange {
+			return 0, integerSyntax
+		}
+		raw = raw[:e]
+	}
+	signless, negative := strings.CutPrefix(raw, "-")
+	whole, fraction, decimal := strings.Cut(signless, ".")
+	if whole == "" || (decimal && fraction == "") {
+		return 0, integerSyntax
+	}
+	end := int64(len(whole)) + exponent
+	limit := uint64(math.MaxInt)
+	if negative {
+		limit++
+	}
+	var pos int64
+	var n uint64
+	overflow := false
+	for _, digits := range [...]string{whole, fraction} {
+		for i := 0; i < len(digits); i++ {
+			b := digits[i]
+			if b < '0' || b > '9' {
+				return 0, integerSyntax
+			}
+			digit := uint64(b - '0')
+			if pos >= end {
+				if digit != 0 {
+					return 0, integerFractional
+				}
+			} else if n > (limit-digit)/10 {
+				overflow = true
+			} else if !overflow {
+				n = n*10 + digit
+			}
+			pos++
 		}
 	}
-	return 0, false
+	if overflow {
+		return 0, integerRange
+	}
+	if n == 0 {
+		return 0, integerExact
+	}
+	// At most the number of decimal digits in a machine integer are
+	// appended before the overflow check stops even very large exponents.
+	for ; pos < end; pos++ {
+		if n > limit/10 {
+			return 0, integerRange
+		}
+		n *= 10
+	}
+	if negative {
+		return int(-n), integerExact
+	}
+	return int(n), integerExact
 }
 
 func asBool(v any) bool {
@@ -301,14 +399,16 @@ func BuildWireRequest(req *GeminiRequest) (*wire.Request, []any, []any, error) {
 func normalizeTurns(model string, req *GeminiRequest) ([]*wire.Content, *wire.Content, error) {
 	turns := make([]*wire.Content, 0, len(req.Contents))
 	for _, c := range req.Contents {
-		turn := convertContent(c)
-		if isHollowContent(turn) {
+		role := c.Role
+		if role == "" {
+			role = "user"
+		}
+		if n := len(turns); n > 0 && turns[n-1].Role == role {
+			last := turns[n-1]
+			last.Parts = mergeTurnParts(last.Parts, c.Parts)
 			continue
 		}
-		if n := len(turns); n > 0 && turns[n-1].Role == turn.Role {
-			last := turns[n-1]
-			last.Parts = append(last.Parts, turn.Parts...)
-		} else {
+		if turn := convertContent(c); !isHollowContent(turn) {
 			turns = append(turns, turn)
 		}
 	}
@@ -317,6 +417,24 @@ func normalizeTurns(model string, req *GeminiRequest) ([]*wire.Content, *wire.Co
 		system = convertContent(*req.SystemInstruction)
 	}
 	return rewriteModelTailForContinuation(turns, system, !modeldefs.ModelSupportsNativePrefill(model), continuationPrompt)
+}
+
+// Merge into the request-owned previous turn without allocating a temporary
+// Content and parts slice. A wholly hollow turn is still omitted; a mixed
+// turn retains every part (including its empty/signature-bound boundaries).
+func mergeTurnParts(dst []*wire.Part, source []map[string]any) []*wire.Part {
+	merged := slices.Grow(dst, len(source))
+	meaningful := false
+	for _, raw := range source {
+		part := convertPart(raw)
+		merged = append(merged, part)
+		meaningful = meaningful || !isHollowPart(part)
+	}
+	if !meaningful {
+		clear(merged[len(dst):])
+		return dst
+	}
+	return merged
 }
 
 func convertContent(c GeminiContent) *wire.Content {
@@ -335,8 +453,13 @@ func convertContent(c GeminiContent) *wire.Content {
 
 func convertPart(part map[string]any) *wire.Part {
 	p := &wire.Part{}
-	if text, ok := pick(part, "text").(string); ok {
+	if text, ok := part["text"].(string); ok {
 		p.Text = &text
+		// Ordinary text-only turns have no media, calls or signature
+		// metadata to decode. Keep compound parts on the complete path.
+		if len(part) == 1 {
+			return p
+		}
 	}
 	if inline := pickMap(part, "inlineData", "inline_data"); inline != nil {
 		mime := pickString(inline, "mimeType", "mime_type")

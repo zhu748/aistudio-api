@@ -464,7 +464,7 @@ async function handleSave() {
   } catch (err) {
     if (active) {
       if (err instanceof ApiError && err.status === 400) {
-        toast.error(err.detail)
+        toast.error(err.message)
         return
       }
       revision.value = null

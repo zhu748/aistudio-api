@@ -1,12 +1,8 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { expect, test } from 'bun:test'
-import { createRenderer, ref } from 'vue'
+import { ref } from 'vue'
 import { refreshCurrentPage, refreshSuperseded, usePageRefresh, useRefreshFeedback } from '../src/composables/usePageRefresh.ts'
 
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 
 test('global feedback distinguishes abandoned work without changing boolean, void, or rejection semantics', async () => {
   let first: () => Promise<unknown> = async () => undefined

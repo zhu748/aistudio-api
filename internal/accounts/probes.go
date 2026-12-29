@@ -271,43 +271,6 @@ func WarmupSession(ctx context.Context, cookies map[string]string, proxy string)
 	return WarmupResult{Status: resp.StatusCode, Alive: alive, Updated: updated}, nil
 }
 
-// ProbeSession checks whether the session is still signed in.
-func ProbeSession(ctx context.Context, cookies map[string]string, proxy string) (bool, error) {
-	client, cleanup, err := probeClient(proxy, 10*time.Second, false)
-	if err != nil {
-		return false, err
-	}
-	defer cleanup()
-	cookieHdr := transport.CookieHeader(transport.FilterMinimalCookies(cookies, false))
-	if cookieHdr == "" {
-		cookieHdr = cookieHeaderFromMap(cookies)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, WarmupSessionURL, nil)
-	if err != nil {
-		return false, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Cookie", cookieHdr)
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		loc := strings.ToLower(resp.Header.Get("Location"))
-		if strings.Contains(loc, "/welcome") || strings.Contains(loc, "servicelogin") || strings.Contains(loc, "accounts.google.com") {
-			return false, nil
-		}
-		return true, nil
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return true, nil
-	}
-	return false, &HTTPStatusError{Op: "session probe failed", Status: resp.StatusCode}
-}
-
 // RotateCookies asks Google to rotate rolling session cookies.
 func RotateCookies(ctx context.Context, cookies map[string]string, proxy string) (map[string]string, error) {
 	if !hasRotationSeed(cookies) {

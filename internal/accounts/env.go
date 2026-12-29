@@ -282,12 +282,3 @@ func envAccountIDWithDigest(digest, authUser string) string {
 	}
 	return id
 }
-
-func envAccountID(cookies map[string]string, authUser string) string {
-	return envAccountIDWithDigest(envCookieDigest(cookies), authUser)
-}
-
-// NormalizeAccountID validates an account id.
-func NormalizeAccountID(id string) bool {
-	return IsValidAccountID(id)
-}

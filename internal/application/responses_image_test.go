@@ -18,11 +18,6 @@ func TestResponsesImageBoundaries(t *testing.T) {
 	text := func(s string) any { return map[string]any{"text": s} }
 	thought := map[string]any{"thought": true, "text": "summary"}
 	call := map[string]any{"functionCall": map[string]any{"name": "lookup"}}
-	frame := func(finish string, parts ...any) map[string]any {
-		return map[string]any{"candidates": []any{map[string]any{
-			"finishReason": finish, "content": map[string]any{"parts": parts},
-		}}}
-	}
 	for _, tc := range []struct {
 		name  string
 		parts []any
@@ -47,12 +42,12 @@ func TestResponsesImageBoundaries(t *testing.T) {
 					t.Errorf("got %s %q, want completed %q", resp["status"], messages, tc.want)
 				}
 			}
-			check(ResponsesResponseWithContext(t.Context(), frame("STOP", tc.parts...), "fixture"))
+			check(ResponsesResponseWithContext(t.Context(), compatFrame("STOP", tc.parts...), "fixture"))
 			frames := make(chan map[string]any, len(tc.parts)+1)
 			for _, p := range tc.parts {
-				frames <- frame("", p)
+				frames <- compatFrame("", p)
 			}
-			frames <- frame("STOP")
+			frames <- compatFrame("STOP")
 			close(frames)
 			var pending strings.Builder
 			var done []string
@@ -95,13 +90,11 @@ func TestResponsesImageDeltaBudget(t *testing.T) {
 			mem := requestmemory.NewRequest(budget)
 			tracker := requestctx.NewTracker(time.Now())
 			ctx := requestctx.WithTracker(mem.Context(t.Context()), tracker)
-			frames := make(chan map[string]any, 1)
-			frames <- map[string]any{"candidates": []any{map[string]any{
+			frames := closedFrames(map[string]any{"candidates": []any{map[string]any{
 				"finishReason": "STOP", "content": map[string]any{"parts": []any{
 					map[string]any{"text": caption}, map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": "QUJD"}},
 				}},
-			}}}
-			close(frames)
+			}}})
 			var got []string
 			var final map[string]any
 			for e := range ResponsesStreamWithContext(ctx, frames, "fixture") {

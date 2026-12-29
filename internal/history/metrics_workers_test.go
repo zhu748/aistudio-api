@@ -5,18 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
 
 func TestDashboardMetricsKeepsSQLiteCapacityForOtherOperations(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
-	if s.db == nil {
-		t.Fatal("missing database")
-	}
+	s := newTestHistory(t, 7, 1000)
 
 	// Hold the four connections to model a busy database without depending
 	// on machine speed or generating a large real request history.

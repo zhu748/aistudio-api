@@ -21,16 +21,16 @@ const maxLegacyDumpBytes = 1 << 20
 
 // Capture only what can be structurally redacted. A raw prefix or a failed
 // JSON parse cannot safely redact credentials stored as nested JSON values.
-func safeHistoryBody(raw []byte) (body json.RawMessage, prefix string, truncated bool) {
+func safeHistoryBody(raw []byte) json.RawMessage {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || !utf8.Valid(raw) || (raw[0] != '{' && raw[0] != '[') {
-		return nil, "", false
+		return nil
 	}
 	masked, ok := logging.MaskJSONBytes(raw)
 	if !ok {
-		return nil, "", false
+		return nil
 	}
-	return json.RawMessage(masked), "", false
+	return masked
 }
 
 func (s *Server) legacyCaptureDir() string {
@@ -93,15 +93,14 @@ func readLegacyCapture(dir string, rec history.Record) (history.Record, bool) {
 	if err := json.Unmarshal(raw, &dump); err != nil || dump.RequestID != rec.RequestID {
 		return rec, false
 	}
-	var prefix string
-	rec.Payload, prefix, rec.ClientBodyTruncated = safeHistoryBody(dump.Body)
-	if len(rec.Payload) == 0 && prefix == "" {
+	rec.Payload = safeHistoryBody(dump.Body)
+	if len(rec.Payload) == 0 {
 		return rec, false
 	}
-	rec.ClientBody = prefix
+	rec.ClientBody = ""
 	rec.ClientHeaders = nil
 	rec.ClientBodyBytes = len(dump.Body)
-	rec.ClientBodyTruncated = rec.ClientBodyTruncated || dump.Truncated
+	rec.ClientBodyTruncated = dump.Truncated
 	if dump.Client.Source == "client" {
 		switch dump.Client.HTTP {
 		case "HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/2.0", "HTTP/3", "HTTP/3.0", "1.0", "1.1", "2", "2.0", "3", "3.0":

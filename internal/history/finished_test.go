@@ -59,8 +59,7 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 }
 
 func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	record := Record{RequestID: "fixture", StartedAt: now, Result: "success", StatusCode: 200}
 	check := func(result string, want int) {
@@ -93,8 +92,7 @@ func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
 }
 
 func TestResumeReceiptPreservesFirstByteAndRespectsClear(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	r := Record{RequestID: "pending", StartedAt: float64(time.Now().Unix()), FirstByteMs: new(0.0),
 		Result: "awaiting_delivery", ProducerResult: "error", DeliveryState: "awaiting_delivery"}
 	s.Finish(r)
@@ -120,8 +118,7 @@ func TestResumeReceiptPreservesFirstByteAndRespectsClear(t *testing.T) {
 }
 
 func TestHistorySummariesExposeDeliveryState(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	rec := Record{RequestID: "req_delivery", StartedAt: now, Result: "success", StatusCode: 200}
 	check := func(want any) {

@@ -1,3 +1,4 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
@@ -61,10 +62,6 @@ test('log rows link only eligible requests, with a short live label but the full
   for (const row of noLinks) expect(row).not.toContain('<a ')
 })
 
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
-  remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
-})
 let stop: (() => void) | undefined
 const doc = Object.getOwnPropertyDescriptor(globalThis, 'document')
 const view = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -1024,7 +1021,7 @@ test('paused minimum level filters the retained snapshot and just-flushed rows w
   const logs = ['INFO', 'WARNING', 'ERROR', 'CRITICAL'].map((level, i) => ({ ts: 'fixed', level, ring_seq: i + 1, message: level }))
   old.frame('snapshot', { logs })
   ui.row(5, 'queued')
-  old.frame('log', { level: 'ERROR', ring_seq: 6, message: 'late error' })
+  old.frame('log', { ts: 'fixed', level: 'ERROR', ring_seq: 6, message: 'late error' })
   ui.d.live.value = false
   ui.d.level.value = 'ERROR'
   await nextTick()
@@ -1081,7 +1078,7 @@ test('legacy rows preserve level aliases and the INFO fallback when filtering lo
 test('the fast path rechecks the level of a new batch even after an all-critical snapshot', () => {
   const ui = liveRows(); ui.ready()
   ui.source().frame('snapshot', { logs: [{ ts: 'fixed', level: 'CRITICAL', message: 'first' }] })
-  ui.source().frame('log', { level: 'DEBUG', message: 'lower' })
+  ui.source().frame('log', { ts: 'fixed', level: 'DEBUG', message: 'lower' })
   ui.row(3, 'info'); ui.flush()
   expect(ui.shown()).toEqual(['first', 'lower', 'info'])
   const messages = () => ui.d.visibleLogs.value.map((row: { message: string }) => row.message)
@@ -1108,6 +1105,75 @@ test.each(['asc', 'desc'])('unchanged %s matches stay stable until eviction, eve
   expect(ui.d.visibleLogs.value).toHaveLength(0)
   ui.d.search.value = ''
   expect(ui.d.visibleLogs.value).toEqual([expect.objectContaining({ ring_seq: 1002 })])
+})
+
+test('a sparse live filter inspects only appended rows, handles evictions and catches up after skipped batches', () => {
+  const ui = liveRows()
+  ui.ready()
+  ui.d.level.value = 'ERROR'
+  let olderReads = 0, newReads = 0
+  const row = (id: number, isOld: boolean) => ({
+    ts: 'fixed', message: String(id), ring_seq: id,
+    get level() {
+      if (isOld) olderReads++
+      else newReads++
+      return id % 100 === 1 ? 'ERROR' : 'INFO'
+    },
+  })
+  ui.d.appendEntries(Array.from({ length: 1000 }, (_, i) => row(i + 1, true)))
+  const ids = () => ui.d.visibleLogs.value.map((entry: { ring_seq: number }) => entry.ring_seq)
+  expect(ids()).toEqual([901, 801, 701, 601, 501, 401, 301, 201, 101, 1])
+  olderReads = 0
+  ui.d.appendEntries([row(1001, false), row(1002, false)])
+  expect(ids()).toEqual([1001, 901, 801, 701, 601, 501, 401, 301, 201, 101])
+  expect(olderReads).toBe(0)
+  expect(newReads).toBe(2)
+  // Rendering can skip intermediate updates. A stale delta must not drop either batch.
+  ui.d.appendEntries(Array.from({ length: 100 }, (_, i) => row(1003 + i, false)))
+  ui.d.appendEntries(Array.from({ length: 100 }, (_, i) => row(1103 + i, false)))
+  expect(ids()).toEqual([1201, 1101, 1001, 901, 801, 701, 601, 501, 401, 301])
+  ui.d.order.value = 'asc'
+  expect(ids()).toEqual([301, 401, 501, 601, 701, 801, 901, 1001, 1101, 1201])
+  ui.d.level.value = 'DEBUG'
+  expect(ids()).toHaveLength(1000)
+})
+
+test('the all-match fast path drops newly nonmatching rows even when a batch replaces the entire ring', () => {
+  const ui = liveRows()
+  ui.ready()
+  ui.d.level.value = 'ERROR'
+  const row = (id: number, level = 'ERROR') => ({ ts: 'fixed', message: String(id), ring_seq: id, level })
+  ui.d.appendEntries(Array.from({ length: 1000 }, (_, i) => row(i + 1)))
+  const ids = () => ui.d.visibleLogs.value.map((entry: { ring_seq: number }) => entry.ring_seq)
+  expect(ids()).toHaveLength(1000)
+  ui.d.appendEntries([row(1001), row(1002, 'INFO')])
+  expect(ids()).toEqual([1001, ...Array.from({ length: 998 }, (_, i) => 1000 - i)])
+  // A dense partial result falls back; the all-match criterion can be
+  // reestablished after the last nonmatching row leaves the ring.
+  ui.d.appendEntries(Array.from({ length: 1000 }, (_, i) => row(i + 1003)))
+  expect(ids()).toHaveLength(1000)
+  ui.d.appendEntries(Array.from({ length: 1200 }, (_, i) => row(i + 2003, i % 2 ? 'INFO' : 'ERROR')))
+  expect(ids()).toEqual(Array.from({ length: 500 }, (_, i) => 3201 - 2 * i))
+})
+
+test('search by ordinary fields avoids serializing per-row metadata until a metadata match is needed', () => {
+  const ui = liveRows()
+  ui.ready()
+  ui.source().frame('snapshot', { logs: [{
+    ts: 'fixed', level: 'INFO', message: 'message', model: 'sample-model', sig_meta: { fingerprints: ['fp-value'] },
+  }] })
+  const meta = ui.d.entries.value[0].sig_meta
+  const stringify = spyOn(JSON, 'stringify')
+  const serialized = () => stringify.mock.calls.filter(([value]) => value === meta).length
+  ui.d.search.value = 'sample-model'
+  expect(ui.d.visibleLogs.value).toHaveLength(1)
+  expect(serialized()).toBe(0)
+  ui.d.search.value = 'fp-value'
+  expect(ui.d.visibleLogs.value).toHaveLength(1)
+  expect(serialized()).toBe(1)
+  ui.d.search.value = 'missing'
+  expect(ui.d.visibleLogs.value).toHaveLength(0)
+  expect(serialized()).toBe(1)
 })
 
 test('same-position reconnect stays stable but replacement rings and cursorless snapshots redraw', () => {
@@ -1273,6 +1339,24 @@ test('a broken snapshot fails refresh promptly without losing the retained rows 
   expect(ui.d.snapshotState.value).toBe('ready')
   expect(ui.d.logGap.value).toBeUndefined()
   expect(ui.shown()).toEqual([])
+})
+
+test('ignore malformed individual live log rows without losing valid rows from the same batch', () => {
+  const ui = liveRows()
+  ui.ready('A', 7)
+  ui.snapshot(7, ['old'])
+  const valid = linkedRow(8)
+  for (const bad of [null, { level: 1 }, { message: 5 }, { ts: null }, { name: {} },
+    { model: 7 }, { category: false }, { request_id: [] }, { ring_seq: 8.5 },
+    { sig_meta: { fingerprints: 'bad' } }]) {
+    ui.source().frame('log', bad === null ? bad : { ...valid, message: 'invalid', ...bad })
+  }
+  // Missing required fields and a non-object payload must never enter the render/search buffer.
+  ui.source().frame('log', {})
+  ui.source().frame('log', 42)
+  ui.row(9, 'valid')
+  ui.flush()
+  expect(ui.shown()).toEqual(['old', 'valid'])
 })
 
 test('check a snapshot as one result before reconciling positions or searching its fields', () => {
@@ -1637,6 +1721,34 @@ if (Bun.env.AISTUDIO_BENCH_LOGS) {
     expect(ui.d.visibleLogs.value).toHaveLength(1000)
     console.info('100 batches of 100 frames, process CPU ms:', samples.map(x => x.toFixed(1)).join(', '))
   })
+}
+
+// Measure only the view's actual batch append/filter operations, separately
+// from JSON parsing and EventSource scheduling in the existing benchmark.
+if (Bun.env.AISTUDIO_BENCH_LOGS) {
+  test.each(['match', 'row', ''])('live log selection benchmark (keyword %j)', needle => {
+    const ui = liveRows()
+    ui.d.search.value = needle
+    let cursor = 0
+    function batch(count: number) {
+      const rows = Array.from({ length: count }, () => {
+        const ring_seq = ++cursor
+        return { ts: 'fixed', level: 'INFO', name: 'logger', message: ring_seq % 100 === 0 ? 'match row' : 'ordinary row', ring_seq }
+      })
+      ui.d.appendEntries(rows)
+      return ui.d.visibleLogs.value.length
+    }
+    batch(1000)
+    for (let i = 0; i < 2000; i++) batch(10)
+    const samples = Array.from({ length: 3 }, () => {
+      const start = process.cpuUsage()
+      for (let i = 0; i < 5000; i++) batch(10)
+      const cpu = process.cpuUsage(start)
+      return (cpu.user + cpu.system) / 1000
+    })
+    expect(ui.d.visibleLogs.value).toHaveLength(needle === 'match' ? 10 : 1000)
+    console.info('5000 batches × 10 rows, process CPU ms:', samples.map(x => x.toFixed(1)).join(', '))
+  }, 60000)
 }
 
 test('replacing or leaving a protected stream aborts its unfinished ticket request', async () => {

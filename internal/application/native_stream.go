@@ -102,22 +102,16 @@ func NativeStreamFrames(ctx context.Context, frames <-chan map[string]any, sdkTe
 }
 
 func nativeFinishReason(frame map[string]any) string {
-	if candidates := pickList(frame, "candidates"); len(candidates) > 0 {
-		return pickString(asMap(candidates[0]), "finishReason")
-	}
-	return ""
+	return pickString(firstCompatCandidate(frame), "finishReason")
 }
 
 func nativeParts(frame map[string]any) []any {
-	if candidates := pickList(frame, "candidates"); len(candidates) > 0 {
-		return pickList(pickMap(asMap(candidates[0]), "content"), "parts")
-	}
-	return nil
+	return pickList(pickMap(firstCompatCandidate(frame), "content"), "parts")
 }
 
 func withNativeParts(frame map[string]any, parts []any) map[string]any {
 	copyFrame := maps.Clone(frame)
-	candidate := maps.Clone(asMap(pickList(frame, "candidates")[0]))
+	candidate := maps.Clone(firstCompatCandidate(frame))
 	content := maps.Clone(pickMap(candidate, "content"))
 	if content == nil {
 		content = map[string]any{"role": "model"}
@@ -130,7 +124,7 @@ func withNativeParts(frame map[string]any, parts []any) map[string]any {
 
 func nativeContentOnly(frame map[string]any, parts []any) map[string]any {
 	content := withNativeParts(frame, parts)
-	candidate := asMap(pickList(content, "candidates")[0])
+	candidate := firstCompatCandidate(content)
 	delete(candidate, "finishReason")
 	delete(candidate, "safetyRatings")
 	delete(content, "usageMetadata")

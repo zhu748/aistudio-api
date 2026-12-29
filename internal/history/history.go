@@ -161,8 +161,8 @@ const requestsSchema = `CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRI
 
 // Store is the SQLite-backed request history.
 type Store struct {
-	// writeGate serializes database mutations and Close. mu protects the
-	// published active requests, database pointer and metrics cache; never
+	// writeGate serializes database mutations, lastCleanup and Close.
+	// mu protects the published active requests, database pointer and metrics cache; never
 	// hold it while performing SQLite I/O or waiting to become a writer.
 	writeOnce sync.Once
 	writeGate chan struct{}
@@ -278,7 +278,7 @@ func openStore(path string, enabled bool, days, maxRows int, deferCleanup bool) 
 	var initialDelay time.Duration
 	if deferCleanup {
 		initialDelay = initialCleanupDelay
-	} else if err := s.cleanupLocked(); err != nil {
+	} else if err := s.cleanupNow(); err != nil {
 		logging.Warning("history", "启动时清理请求历史失败: %v", err)
 	}
 	s.cleanupWG.Add(1)
@@ -355,12 +355,16 @@ func (s *Store) lockWrite() { s.writers() <- struct{}{} }
 
 func (s *Store) unlockWrite() { <-s.writeGate }
 
-// Close releases the database handles.
-func (s *Store) Close() {
+func (s *Store) stopCleanup() {
 	if s.closeCh != nil {
 		s.closeOnce.Do(func() { close(s.closeCh) })
 		s.cleanupWG.Wait()
 	}
+}
+
+// Close releases the database handles.
+func (s *Store) Close() {
+	s.stopCleanup()
 	s.lockWrite()
 	defer s.unlockWrite()
 
@@ -429,39 +433,69 @@ func decodeDocument(payload []byte, dst any) bool {
 	return !bytes.Equal(bytes.TrimSpace(payload), []byte("null")) && json.Unmarshal(payload, dst) == nil
 }
 
-// Keep unknown legacy fields (including exact JSON numbers) when protecting
-// archived headers. Rows with no captured headers retain their original bytes.
+// Keep unknown legacy fields (including exact JSON numbers) while masking
+// known diagnostic fields. Preserve unchanged rows verbatim, including their
+// original byte count; re-encode when duplicate keys could conceal a secret.
 func (row *exportRow) protect(buf *bytes.Buffer) []byte {
 	raw := row.Bytes()
-	// The literal is only a hint to decode the full object directly.
-	// Always decode even if absent: old keys may be escaped or mixed case.
-	if !bytes.Contains(raw, []byte(`"client_headers":`)) {
-		var meta struct {
-			ClientHeaders json.RawMessage `json:"client_headers"`
-		}
-		if !decodeDocument(raw, &meta) {
-			return nil
-		}
-		if meta.ClientHeaders == nil {
-			return raw
-		}
-	}
-	fields := jsonfields.Parse(raw)
+	fields, duplicate := jsonfields.ParseWithDuplicates(raw)
 	if fields == nil {
 		return nil
 	}
-	found := false
+	changed, present, ok := protectTextFields(fields, "proxy", "signer", "error")
+	if !ok {
+		return nil
+	}
 	for key, value := range fields {
-		if strings.EqualFold(key, "client_headers") {
+		switch {
+		case strings.EqualFold(key, "client_headers"):
 			var headers [][2]string
 			if err := json.Unmarshal(value, &headers); err != nil {
 				return nil
 			}
-			fields[key], _ = json.Marshal(safeHeaders(headers))
-			found = true
+			present = true
+			// Already protected canonical headers need no rewrite. Comparing
+			// raw bytes also detects malformed tuples with ignored extra fields.
+			encoded, _ := json.Marshal(safeHeaders(headers))
+			if !bytes.Equal(encoded, value) {
+				fields[key] = encoded
+				changed = true
+			}
+		case strings.EqualFold(key, "attempts"), strings.EqualFold(key, "events"):
+			present = true
+			names := []string{"message"}
+			if strings.EqualFold(key, "attempts") {
+				names = []string{"proxy", "error"}
+			}
+			var rows []json.RawMessage
+			if err := json.Unmarshal(value, &rows); err != nil {
+				return nil
+			}
+			dirty := false
+			for i, entry := range rows {
+				if bytes.Equal(bytes.TrimSpace(entry), []byte("null")) {
+					continue
+				}
+				diagnostics, dup := jsonfields.ParseWithDuplicates(entry)
+				if diagnostics == nil {
+					return nil
+				}
+				modified, hasText, valid := protectTextFields(diagnostics, names...)
+				if !valid {
+					return nil
+				}
+				if modified || hasText && dup {
+					rows[i], _ = json.Marshal(diagnostics)
+					dirty = true
+				}
+			}
+			if dirty {
+				fields[key], _ = json.Marshal(rows)
+				changed = true
+			}
 		}
 	}
-	if !found {
+	if !changed && !(present && duplicate) {
 		return raw
 	}
 	buf.Reset()
@@ -471,10 +505,41 @@ func (row *exportRow) protect(buf *bytes.Buffer) []byte {
 	return buf.Bytes()[:buf.Len()-1]
 }
 
+func protectTextFields(fields map[string]json.RawMessage, names ...string) (changed, present, ok bool) {
+	for key, raw := range fields {
+		if !slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(name, key) }) {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return false, false, false
+		}
+		present = true
+		if masked := logging.RedactText(value); masked != value {
+			fields[key], _ = json.Marshal(masked)
+			changed = true
+		}
+	}
+	return changed, present, true
+}
+
 func (r *Record) prepareRecord() {
 	r.ClientHeaders = safeHeaders(r.ClientHeaders)
+	r.Proxy, r.Signer, r.Error = logging.RedactText(r.Proxy), logging.RedactText(r.Signer), logging.RedactText(r.Error)
 	if r.Attempts == nil {
 		r.Attempts = []Attempt{}
+	} else {
+		r.Attempts = slices.Clone(r.Attempts)
+		for i := range r.Attempts {
+			a := &r.Attempts[i]
+			a.Proxy, a.Error = logging.RedactText(a.Proxy), logging.RedactText(a.Error)
+		}
+	}
+	if len(r.Events) > 0 {
+		r.Events = slices.Clone(r.Events)
+		for i := range r.Events {
+			r.Events[i].Message = logging.RedactText(r.Events[i].Message)
+		}
 	}
 }
 
@@ -559,24 +624,27 @@ func (s *Store) deleteRetentionBatchLocked(query string, args ...any) (int64, er
 	return n, err
 }
 
-func (s *Store) cleanupLocked() error {
+// cleanupNow synchronously applies both age and row retention under the
+// writer gate. Startup requires this before exposing the store; callers do
+// not need to adjust lastCleanup or acquire the gate themselves.
+func (s *Store) cleanupNow() error {
+	s.lockWrite()
+	defer s.unlockWrite()
 	if s.db == nil {
 		return nil
 	}
 	removed := int64(0)
 	now := time.Now()
-	if now.Sub(s.lastCleanup) > 60*time.Second {
-		s.lastCleanup = now
-		cutoff := float64(now.Unix()) - float64(s.days)*86400
-		for {
-			n, err := s.deleteExpiredBatchLocked(cutoff)
-			if err != nil {
-				return err
-			}
-			removed += n
-			if n < historyBatchSize {
-				break
-			}
+	s.lastCleanup = now
+	cutoff := float64(now.Unix()) - float64(s.days)*86400
+	for {
+		n, err := s.deleteExpiredBatchLocked(cutoff)
+		if err != nil {
+			return err
+		}
+		removed += n
+		if n < historyBatchSize {
+			break
 		}
 	}
 	if s.maxRows > 0 {

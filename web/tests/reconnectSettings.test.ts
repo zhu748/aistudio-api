@@ -1,16 +1,12 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { expect, test } from 'bun:test'
 import { createPinia } from 'pinia'
-import { createRenderer, ref } from 'vue'
+import { ref } from 'vue'
 import { ApiError } from '../src/api/client.ts'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
 import { useReconnectSettings } from '../src/components/settings/useReconnectSettings.ts'
 import type { ReconnectConfig } from '../src/types/system.ts'
 
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 const receipt = (seconds: number, version: string, source: ReconnectConfig['source'] = 'yaml'): ReconnectConfig =>
   ({ disconnect_grace_seconds: seconds, base_revision: version.repeat(64), source })
 

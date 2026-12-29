@@ -9,8 +9,7 @@ import (
 )
 
 func TestPersistPayloadKeepsTextAndInvalidCaptureFallback(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := float64(time.Now().Unix())
 	want := "中文<&>\x00tail"
 	good, err := json.Marshal(map[string]string{"text": want})

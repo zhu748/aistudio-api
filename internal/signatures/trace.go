@@ -7,7 +7,8 @@ package signatures
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"reflect"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,11 +19,10 @@ import (
 )
 
 const (
-	maxTraceItems    = 64
-	maxReplayItems   = 256
-	maxFingerprints  = 32
-	maxReasons       = 16
-	unknownModelName = "未识别模型"
+	maxTraceItems   = 64
+	maxReplayItems  = 256
+	maxFingerprints = 32
+	maxReasons      = 16
 )
 
 // CanonicalSignatureText normalizes valid Base64 signatures so equivalent
@@ -63,10 +63,7 @@ func SignatureHead(signature string) string {
 		}
 		return ""
 	}
-	if len(signature) > 12 {
-		return signature[:12]
-	}
-	return signature
+	return strings.Clone(signature[:min(12, len(signature))])
 }
 
 // ClassifySignature sorts a candidate into missing / skip_sentinel / real /
@@ -85,15 +82,7 @@ func ClassifySignature(signature string) string {
 }
 
 func addUnique(target []string, value string, limit int) []string {
-	if value == "" || limit <= 0 {
-		return target
-	}
-	for _, existing := range target {
-		if existing == value {
-			return target
-		}
-	}
-	if len(target) >= limit {
+	if value == "" || len(target) >= limit || slices.Contains(target, value) {
 		return target
 	}
 	return append(target, value)
@@ -193,7 +182,7 @@ type Trace struct {
 
 	inboundLogged  bool
 	outboundLogged bool
-	inboundSources map[any]string
+	inboundSources map[*wire.Part]string
 }
 
 // NewTrace creates a trace bound to a protocol label.
@@ -204,7 +193,7 @@ func NewTrace(protocol string) *Trace {
 	return &Trace{
 		Protocol:            protocol,
 		UpstreamInByCarrier: map[string]int{},
-		inboundSources:      map[any]string{},
+		inboundSources:      map[*wire.Part]string{},
 	}
 }
 
@@ -216,28 +205,33 @@ func (t *Trace) ResetAttempt() {
 	t.Attempt++
 	t.WarmHits, t.ColdHits, t.SkipFills, t.Misses, t.Conflicts = 0, 0, 0, 0, 0
 	t.ContinuationUsed = false
-	t.MissReasons = t.MissReasons[:0]
-	t.ReplayItems = t.ReplayItems[:0]
+	t.MissReasons = resetSlice(t.MissReasons)
+	t.ReplayItems = resetSlice(t.ReplayItems)
 	t.ReplayTotal = 0
 	t.ReplayTruncated = false
 	t.UpstreamOutReal, t.UpstreamOutSkip, t.UpstreamOutFCTotal = 0, 0, 0
 	t.UpstreamOutFCUnsigned, t.UpstreamOutTurnsUnsignedLd = 0, 0
 	t.UpstreamOutContinuation = false
-	t.UpstreamOutFps = t.UpstreamOutFps[:0]
-	t.UpstreamOutItems = t.UpstreamOutItems[:0]
+	t.UpstreamOutFps = resetSlice(t.UpstreamOutFps)
+	t.UpstreamOutItems = resetSlice(t.UpstreamOutItems)
 	t.UpstreamInTotal = 0
 	t.UpstreamInByCarrier = map[string]int{}
 	t.CachedWarm, t.CachedCold = false, false
 	t.CacheStatus, t.CacheNote = "", ""
-	t.UpstreamInFps = t.UpstreamInFps[:0]
-	t.UpstreamInItems = t.UpstreamInItems[:0]
+	t.UpstreamInFps = resetSlice(t.UpstreamInFps)
+	t.UpstreamInItems = resetSlice(t.UpstreamInItems)
 	t.ClientOutTotal = 0
-	t.ClientOutCarriers = t.ClientOutCarriers[:0]
+	t.ClientOutCarriers = resetSlice(t.ClientOutCarriers)
 	t.ClientOutDropped = 0
-	t.ClientOutDropReasons = t.ClientOutDropReasons[:0]
-	t.ClientOutFps = t.ClientOutFps[:0]
-	t.ClientOutItems = t.ClientOutItems[:0]
+	t.ClientOutDropReasons = resetSlice(t.ClientOutDropReasons)
+	t.ClientOutFps = resetSlice(t.ClientOutFps)
+	t.ClientOutItems = resetSlice(t.ClientOutItems)
 	t.inboundLogged = false
+}
+
+func resetSlice[T any](items []T) []T {
+	clear(items)
+	return items[:0]
 }
 
 func (t *Trace) appendItem(items []TraceItem, item TraceItem) []TraceItem {
@@ -274,36 +268,28 @@ func (t *Trace) defaultInboundSourceLocked() string {
 }
 
 // TagInboundSource remembers the latest nonempty origin label for a specific inbound part.
-func (t *Trace) TagInboundSource(part any, source string) {
+func (t *Trace) TagInboundSource(part *wire.Part, source string) {
 	if part == nil || source == "" {
-		return
-	}
-	typ := reflect.TypeOf(part)
-	if typ == nil || !typ.Comparable() {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.inboundSources == nil {
-		t.inboundSources = map[any]string{}
+		t.inboundSources = map[*wire.Part]string{}
 	}
 	t.inboundSources[part] = source
 }
 
 // LookupInboundSource returns the tagged origin label for part, or the default protocol source.
-func (t *Trace) LookupInboundSource(part any) string {
+func (t *Trace) LookupInboundSource(part *wire.Part) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.lookupInboundSourceLocked(part)
 }
 
-func (t *Trace) lookupInboundSourceLocked(part any) string {
-	if part != nil && len(t.inboundSources) > 0 {
-		if typ := reflect.TypeOf(part); typ != nil && typ.Comparable() {
-			if source, ok := t.inboundSources[part]; ok && source != "" {
-				return source
-			}
-		}
+func (t *Trace) lookupInboundSourceLocked(part *wire.Part) string {
+	if source := t.inboundSources[part]; source != "" {
+		return source
 	}
 	return t.defaultInboundSourceLocked()
 }
@@ -312,9 +298,7 @@ func (t *Trace) lookupInboundSourceLocked(part any) string {
 func (t *Trace) ClearInboundSources() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.inboundSources != nil {
-		clear(t.inboundSources)
-	}
+	clear(t.inboundSources)
 }
 
 // RecordClientDrop records one dropped invalid or foreign inbound signature.
@@ -378,20 +362,8 @@ func (t *Trace) RecordClientContents(contents []*wire.Content) {
 				continue
 			}
 			source := t.lookupInboundSourceLocked(part)
-			carrier := "text"
-			if part.FunctionCall != nil {
-				carrier = "function_call"
-			} else if part.FunctionResponse != nil {
-				carrier = "function_response"
-			} else if part.InlineData != nil {
-				carrier = "inline_data"
-			} else if part.ExecutableCode != nil || part.CodeExecutionResult != nil {
-				carrier = "code"
-			} else if part.Thought {
-				carrier = "thought"
-			} else if partTextText(part) == "" {
-				carrier = "tail_empty"
-			}
+			carrier := partCarrier(part.FunctionCall != nil, part.FunctionResponse != nil, part.InlineData != nil,
+				part.ExecutableCode != nil || part.CodeExecutionResult != nil, part.Thought, partTextText(part))
 			callName, callID := "", ""
 			leadCall := false
 			if part.FunctionCall != nil {
@@ -399,12 +371,8 @@ func (t *Trace) RecordClientContents(contents []*wire.Content) {
 					leadCall = true
 					seenFCInTurn = true
 				}
-				if len(part.FunctionCall) > 0 {
-					callName = strValue(part.FunctionCall[0])
-				}
-				if len(part.FunctionCall) > 2 {
-					callID = strValue(part.FunctionCall[2])
-				}
+				callName = strValue(wire.GetAt(part.FunctionCall, 0))
+				callID = strValue(wire.GetAt(part.FunctionCall, 2))
 			}
 			sig := part.ThoughtSignature
 			kind := ClassifySignature(sig)
@@ -448,7 +416,7 @@ func (t *Trace) RecordClientContents(contents []*wire.Content) {
 			if kind == "real" || kind == "skip_sentinel" {
 				t.ClientSources = addUnique(t.ClientSources, source, maxReasons)
 			}
-			if carrier == "function_call" || kind != "missing" || (carrier == "thought" && t.ClientThoughtTotal <= 4) {
+			if len(t.ClientInItems) < maxTraceItems && (carrier == "function_call" || kind != "missing" || (carrier == "thought" && t.ClientThoughtTotal <= 4)) {
 				note := ""
 				if kind == "invalid" {
 					note = "invalid_base64"
@@ -458,7 +426,7 @@ func (t *Trace) RecordClientContents(contents []*wire.Content) {
 					v := leadCall
 					leadPtr = &v
 				}
-				t.ClientInItems = t.appendItem(t.ClientInItems, TraceItem{
+				t.ClientInItems = append(t.ClientInItems, TraceItem{
 					Carrier: carrier, Kind: kind, Len: len(sig),
 					Fp: SignatureFingerprint(sig), Head: SignatureHead(sig),
 					Source: source, CallID: callID, CallName: callName,
@@ -525,6 +493,9 @@ func (t *Trace) RecordUpstreamOut(contents []*wire.Content, continuationSent boo
 	inModelTurn := false
 	leadFCSeen := false
 	for _, content := range contents {
+		if content == nil {
+			continue
+		}
 		if content.Role != "model" {
 			inModelTurn = false
 			continue
@@ -535,6 +506,9 @@ func (t *Trace) RecordUpstreamOut(contents []*wire.Content, continuationSent boo
 			inModelTurn = true
 		}
 		for _, part := range content.Parts {
+			if part == nil {
+				continue
+			}
 			sig := part.ThoughtSignature
 			kind := ClassifySignature(sig)
 			hasFC := part.FunctionCall != nil
@@ -551,12 +525,8 @@ func (t *Trace) RecordUpstreamOut(contents []*wire.Content, continuationSent boo
 				part.ExecutableCode != nil || part.CodeExecutionResult != nil, part.Thought, partTextText(part))
 			callName, callID := "", ""
 			if hasFC {
-				if len(part.FunctionCall) > 0 {
-					callName = strValue(part.FunctionCall[0])
-				}
-				if len(part.FunctionCall) > 2 {
-					callID = strValue(part.FunctionCall[2])
-				}
+				callName = strValue(wire.GetAt(part.FunctionCall, 0))
+				callID = strValue(wire.GetAt(part.FunctionCall, 2))
 			}
 			if hasFC {
 				t.UpstreamOutFCTotal++
@@ -564,10 +534,11 @@ func (t *Trace) RecordUpstreamOut(contents []*wire.Content, continuationSent boo
 					t.UpstreamOutFCUnsigned++
 				}
 			}
+			fp := SignatureFingerprint(sig)
 			switch kind {
 			case "real":
 				t.UpstreamOutReal++
-				t.UpstreamOutFps = addUnique(t.UpstreamOutFps, SignatureFingerprint(sig), maxFingerprints)
+				t.UpstreamOutFps = addUnique(t.UpstreamOutFps, fp, maxFingerprints)
 			case "skip_sentinel":
 				t.UpstreamOutSkip++
 			}
@@ -580,7 +551,7 @@ func (t *Trace) RecordUpstreamOut(contents []*wire.Content, continuationSent boo
 				}
 				t.UpstreamOutItems = t.appendItem(t.UpstreamOutItems, TraceItem{
 					Carrier: carrier, Kind: kind, Len: len(sig),
-					Fp: SignatureFingerprint(sig), Head: SignatureHead(sig),
+					Fp: fp, Head: SignatureHead(sig),
 					Source: source, CallID: callID, CallName: callName,
 					TurnIndex: modelTurn, LeadCall: leadCall,
 				})
@@ -598,21 +569,27 @@ func (t *Trace) RecordUpstreamInParts(parts []domain.ResponsePart) {
 		if sig == "" {
 			continue
 		}
-		kind := ClassifySignature(sig)
 		carrier := partCarrier(part.FunctionCall != nil, part.FunctionResponse != nil,
 			part.InlineData != nil, part.ExecutableCode != nil || part.CodeExecutionResult != nil,
 			part.Thought, part.Text)
 		t.UpstreamInTotal++
 		t.UpstreamInByCarrier[carrier]++
+		keepItem := len(t.UpstreamInItems) < maxTraceItems
+		if !keepItem && len(t.UpstreamInFps) >= maxFingerprints {
+			continue
+		}
 		fp := SignatureFingerprint(sig)
 		t.UpstreamInFps = addUnique(t.UpstreamInFps, fp, maxFingerprints)
+		if !keepItem {
+			continue
+		}
 		callName, callID := "", ""
 		if part.FunctionCall != nil {
 			callName = strValue(part.FunctionCall["name"])
 			callID = strValue(part.FunctionCall["call_id"])
 		}
-		t.UpstreamInItems = t.appendItem(t.UpstreamInItems, TraceItem{
-			Carrier: carrier, Kind: kind, Len: len(sig),
+		t.UpstreamInItems = append(t.UpstreamInItems, TraceItem{
+			Carrier: carrier, Kind: ClassifySignature(sig), Len: len(sig),
 			Fp: fp, Head: SignatureHead(sig), Source: "upstream_wire",
 			CallID: callID, CallName: callName,
 		})
@@ -651,9 +628,16 @@ func (t *Trace) RecordClientOutSig(carrier, wireField, signature, callID, callNa
 	defer t.mu.Unlock()
 	t.ClientOutTotal++
 	t.ClientOutCarriers = addUnique(t.ClientOutCarriers, wireField, maxReasons)
+	keepItem := len(t.ClientOutItems) < maxTraceItems
+	if !keepItem && len(t.ClientOutFps) >= maxFingerprints {
+		return
+	}
 	fp := SignatureFingerprint(signature)
 	t.ClientOutFps = addUnique(t.ClientOutFps, fp, maxFingerprints)
-	t.ClientOutItems = t.appendItem(t.ClientOutItems, TraceItem{
+	if !keepItem {
+		return
+	}
+	t.ClientOutItems = append(t.ClientOutItems, TraceItem{
 		Carrier: carrier, Kind: ClassifySignature(signature), Len: len(signature),
 		Fp: fp, Head: SignatureHead(signature), Source: wireField,
 		CallID: callID, CallName: callName,
@@ -669,7 +653,10 @@ func (t *Trace) RecordClientOutDrop(carrier, signature, reason, callID, callName
 	defer t.mu.Unlock()
 	t.ClientOutDropped++
 	t.ClientOutDropReasons = addUnique(t.ClientOutDropReasons, reason, maxReasons)
-	t.ClientOutItems = t.appendItem(t.ClientOutItems, TraceItem{
+	if len(t.ClientOutItems) >= maxTraceItems {
+		return
+	}
+	t.ClientOutItems = append(t.ClientOutItems, TraceItem{
 		Carrier: carrier, Kind: ClassifySignature(signature), Len: len(signature),
 		Fp: SignatureFingerprint(signature), Head: SignatureHead(signature),
 		Source: "dropped", CallID: callID, CallName: callName, Note: reason,
@@ -685,24 +672,23 @@ func (t *Trace) HasData() bool {
 		t.ClientOrphanResults > 0 || t.ClientDropped > 0
 }
 
+// copyTraceItems detaches both the slice and any optional lead-call flags.
+func copyTraceItems(items []TraceItem) []TraceItem {
+	out := append([]TraceItem{}, items...)
+	for i := range out {
+		if lead := out[i].LeadCall; lead != nil {
+			out[i].LeadCall = new(*lead)
+		}
+	}
+	return out
+}
+
 // ToDict serializes into a redaction-safe map for history persistence.
 func (t *Trace) ToDict() map[string]any {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	inItems := make([]TraceItem, len(t.ClientInItems))
-	copy(inItems, t.ClientInItems)
-	outItems := make([]ReplayItem, len(t.ReplayItems))
-	copy(outItems, t.ReplayItems)
-	upOut := make([]TraceItem, len(t.UpstreamOutItems))
-	copy(upOut, t.UpstreamOutItems)
-	upIn := make([]TraceItem, len(t.UpstreamInItems))
-	copy(upIn, t.UpstreamInItems)
-	clientOut := make([]TraceItem, len(t.ClientOutItems))
-	copy(clientOut, t.ClientOutItems)
-	byCarrier := map[string]int{}
-	for k, v := range t.UpstreamInByCarrier {
-		byCarrier[k] = v
-	}
+	byCarrier := make(map[string]int, len(t.UpstreamInByCarrier))
+	maps.Copy(byCarrier, t.UpstreamInByCarrier)
 	return map[string]any{
 		"protocol": t.Protocol,
 		"attempt":  t.Attempt,
@@ -713,13 +699,13 @@ func (t *Trace) ToDict() map[string]any {
 			"thought_total": t.ClientThoughtTotal, "thought_signed": t.ClientThoughtSigned,
 			"tail_signed": t.ClientTailSigned, "other_signed": t.ClientOtherSigned,
 			"dropped": t.ClientDropped, "orphan_results": t.ClientOrphanResults,
-			"sources": append([]string{}, t.ClientSources...), "items": inItems,
+			"sources": append([]string{}, t.ClientSources...), "items": copyTraceItems(t.ClientInItems),
 		},
 		"replay": map[string]any{
 			"warm_hits": t.WarmHits, "cold_hits": t.ColdHits, "skip_fills": t.SkipFills,
 			"misses": t.Misses, "conflicts": t.Conflicts,
 			"continuation_reused": t.ContinuationUsed,
-			"miss_reasons":        append([]string{}, t.MissReasons...), "items": outItems,
+			"miss_reasons":        append([]string{}, t.MissReasons...), "items": append([]ReplayItem{}, t.ReplayItems...),
 			"total_turns": t.ReplayTotal, "truncated": t.ReplayTruncated,
 		},
 		"upstream_out": map[string]any{
@@ -727,18 +713,18 @@ func (t *Trace) ToDict() map[string]any {
 			"fc_total": t.UpstreamOutFCTotal, "fc_unsigned": t.UpstreamOutFCUnsigned,
 			"fc_unsigned_lead_turns": t.UpstreamOutTurnsUnsignedLd,
 			"continuation_sent":      t.UpstreamOutContinuation,
-			"fingerprints":           append([]string{}, t.UpstreamOutFps...), "items": upOut,
+			"fingerprints":           append([]string{}, t.UpstreamOutFps...), "items": copyTraceItems(t.UpstreamOutItems),
 		},
 		"upstream_in": map[string]any{
 			"total_sigs": t.UpstreamInTotal, "by_carrier": byCarrier,
 			"cached_warm": t.CachedWarm, "cached_cold": t.CachedCold,
 			"cache_status": t.CacheStatus, "cache_note": t.CacheNote,
-			"fingerprints": append([]string{}, t.UpstreamInFps...), "items": upIn,
+			"fingerprints": append([]string{}, t.UpstreamInFps...), "items": copyTraceItems(t.UpstreamInItems),
 		},
 		"client_out": map[string]any{
 			"total_sigs": t.ClientOutTotal, "carriers": append([]string{}, t.ClientOutCarriers...),
 			"dropped": t.ClientOutDropped, "drop_reasons": append([]string{}, t.ClientOutDropReasons...),
-			"fingerprints": append([]string{}, t.ClientOutFps...), "items": clientOut,
+			"fingerprints": append([]string{}, t.ClientOutFps...), "items": copyTraceItems(t.ClientOutItems),
 		},
 	}
 }
@@ -774,11 +760,7 @@ func (t *Trace) EmitOutboundLog() {
 	}
 	fpText := "无"
 	if len(t.UpstreamOutFps) > 0 {
-		limit := 6
-		if len(t.UpstreamOutFps) < limit {
-			limit = len(t.UpstreamOutFps)
-		}
-		fpText = strings.Join(t.UpstreamOutFps[:limit], ",")
+		fpText = strings.Join(t.UpstreamOutFps[:min(6, len(t.UpstreamOutFps))], ",")
 	}
 	clientPart := "首轮无历史"
 	if t.ClientModelTurns > 0 {
@@ -865,12 +847,11 @@ func (t *Trace) EmitInboundLog() {
 		status = "partial"
 	}
 	carrierSummary := "无"
-	byCarrier := map[string]int{}
-	if len(t.UpstreamInByCarrier) > 0 {
-		parts := make([]string, 0, len(t.UpstreamInByCarrier))
-		for k, v := range t.UpstreamInByCarrier {
-			byCarrier[k] = v
-			parts = append(parts, k+":"+strconv.Itoa(v))
+	byCarrier := maps.Clone(t.UpstreamInByCarrier)
+	if len(byCarrier) > 0 {
+		parts := make([]string, 0, len(byCarrier))
+		for _, k := range slices.Sorted(maps.Keys(byCarrier)) {
+			parts = append(parts, k+":"+strconv.Itoa(byCarrier[k]))
 		}
 		carrierSummary = strings.Join(parts, ", ")
 	}

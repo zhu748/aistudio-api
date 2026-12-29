@@ -95,8 +95,7 @@ func TestFinishedPageIndexMigration(t *testing.T) {
 }
 
 func TestMinElapsedRequiresNumericSamplesBeforePagination(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 1000)
 	now := time.Now().Unix()
 	// Exercise the real compact projection, not just the raw JSON. Several
 	// nonnumeric records sort ahead of genuine matches on the same page.
@@ -164,11 +163,7 @@ func TestMinElapsedRequiresNumericSamplesBeforePagination(t *testing.T) {
 
 func BenchmarkFilteredHistoryPages(b *testing.B) {
 	const n = 32768
-	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 14, n)
-	b.Cleanup(s.Close)
-	if s.db == nil {
-		b.Fatal("history unavailable")
-	}
+	s := newTestHistory(b, 14, n)
 	now := float64(time.Now().Unix())
 	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1 < ?)
 		INSERT INTO finished_requests SELECT i, ?-i/2, 'model', 'a' || (i%12), 'k' || (i%5),
@@ -214,7 +209,7 @@ func BenchmarkFilteredHistoryPages(b *testing.B) {
 // Make touching its summary observable, as well as touching the newest row,
 // which doesn't match any of these filters.
 func TestFilteredSummaryReadsOnlyNeededRows(t *testing.T) {
-	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+	for _, enc := range []string{"UTF-8", "UTF-16le"} {
 		t.Run(enc, func(t *testing.T) {
 			s := newEncodedStore(t, enc)
 			s.db.SetMaxOpenConns(1)
@@ -294,7 +289,7 @@ func TestSummaryPrefixFallsBackWithinFilters(t *testing.T) {
 // The count must inspect JSON, but the page needn't read the status of
 // the oldest match. Each of the newest six in range fails one predicate.
 func TestCompoundSummaryPrefix(t *testing.T) {
-	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+	for _, enc := range []string{"UTF-8", "UTF-16be"} {
 		t.Run(enc, func(t *testing.T) {
 			s := newEncodedStore(t, enc)
 			s.db.SetMaxOpenConns(1)
@@ -513,7 +508,7 @@ func TestSummaryWindowCountsKeysBeforeFiltering(t *testing.T) {
 // before skipping. Missing optional indexes may require a key sort, but
 // never reading the status of an off-page row to perform that sort.
 func TestDeepSummaryPage(t *testing.T) {
-	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+	for _, enc := range []string{"UTF-8", "UTF-16be"} {
 		t.Run(enc, func(t *testing.T) {
 			s := newEncodedStore(t, enc)
 			s.db.SetMaxOpenConns(1)
@@ -587,11 +582,7 @@ func TestSummaryCancelledDuringLastRow(t *testing.T) {
 
 func BenchmarkDeepSummaryPage(b *testing.B) {
 	const n = 8192
-	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 7, n)
-	b.Cleanup(s.Close)
-	if s.db == nil {
-		b.Fatal("history unavailable")
-	}
+	s := newTestHistory(b, 7, n)
 	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1 < ?)
 		INSERT INTO requests SELECT printf('req_%032x',(i*131)%?), 1000.25+i/4, 'm',
 			'a'||(i%2), 'k'||(i%4), 'success', 200, '{"protocol":"openai"}' FROM ids`, n, n)

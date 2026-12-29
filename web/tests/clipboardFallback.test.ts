@@ -1,25 +1,17 @@
+import { preserveGlobals } from './browserGlobals.ts'
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { createPinia } from 'pinia'
-import { createRenderer } from 'vue'
 import { useClipboard } from '../src/composables/useClipboard.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 
-const saved = ['document', 'navigator', 'HTMLElement'].map(key =>
-  [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+const restoreGlobals = preserveGlobals('document', 'navigator', 'HTMLElement')
 let cleanup: (() => void) | undefined
 afterEach(() => {
   cleanup?.()
   cleanup = undefined
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-    else Reflect.deleteProperty(globalThis, key)
-  }
+  restoreGlobals()
 })
 
 function mount(writeText?: (text: string) => Promise<void>) {

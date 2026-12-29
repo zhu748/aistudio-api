@@ -546,10 +546,6 @@ func ResolveTierQuotaLimits(tier, model string) TierQuotaLimits {
 	return resolveTierQuotaLimits(raw, tier, model)
 }
 
-func resolveTierQuota(raw map[string]any, tier, model string) int {
-	return resolveTierQuotaLimits(raw, tier, model).DailyLimit
-}
-
 func resolveTierQuotaLimits(raw map[string]any, tier, model string) TierQuotaLimits {
 	if raw == nil {
 		return TierQuotaLimits{DailyLimit: 20}

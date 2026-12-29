@@ -23,12 +23,12 @@ func TestClaudeStopMatchingRespectsContentBlockBoundaries(t *testing.T) {
 					"content": map[string]any{"parts": []any{part}},
 				}}}
 			}
-			frames := make(chan map[string]any, 4)
-			frames <- frame(map[string]any{"text": "before ST"})
-			frames <- frame(part)
-			frames <- frame(map[string]any{"text": "OP after"})
-			frames <- map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}}
-			close(frames)
+			frames := closedFrames(
+				frame(map[string]any{"text": "before ST"}),
+				frame(part),
+				frame(map[string]any{"text": "OP after"}),
+				map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}},
+			)
 			var kinds, texts []string
 			for event := range ClaudeStreamWithContext(t.Context(), frames, "fixture", "STOP") {
 				switch event.Event {
@@ -56,16 +56,11 @@ func TestClaudeStopMatchingRespectsContentBlockBoundaries(t *testing.T) {
 }
 
 func TestChatStopDoesNotPublishLaterParts(t *testing.T) {
-	makeFrame := func(finish string, parts ...any) map[string]any {
-		return map[string]any{"candidates": []any{map[string]any{
-			"finishReason": finish, "content": map[string]any{"parts": parts},
-		}}}
-	}
-	first := makeFrame("", map[string]any{"text": "public <EN"})
-	last := makeFrame("MAX_TOKENS", map[string]any{"text": "D>private"},
+	first := compatFrame("", map[string]any{"text": "public <EN"})
+	last := compatFrame("MAX_TOKENS", map[string]any{"text": "D>private"},
 		map[string]any{"text": "private thought", "thought": true},
 		map[string]any{"functionCall": map[string]any{"name": "unreachable"}})
-	unary := makeFrame("MAX_TOKENS", map[string]any{"text": "public <END>private"},
+	unary := compatFrame("MAX_TOKENS", map[string]any{"text": "public <END>private"},
 		map[string]any{"text": "private thought", "thought": true},
 		map[string]any{"functionCall": map[string]any{"name": "unreachable"}})
 	response := OpenAIResponseWithContext(t.Context(), unary, "fixture", "<END>")
@@ -73,10 +68,10 @@ func TestChatStopDoesNotPublishLaterParts(t *testing.T) {
 	if got := pickMap(choice, "message"); got["content"] != "public " || got["reasoning_content"] != nil || got["tool_calls"] != nil || choice["finish_reason"] != "length" {
 		t.Fatalf("unary response leaked stop suffix or changed upstream status: %#v", choice)
 	}
-	frames := make(chan map[string]any, 2)
-	frames <- first
-	frames <- last
-	close(frames)
+	frames := closedFrames(
+		first,
+		last,
+	)
 	var text, finish string
 	for event := range OpenAIStreamWithContext(t.Context(), frames, "fixture", false, "<END>") {
 		choice := asMap(pickList(event.Data, "choices")[0])
@@ -103,9 +98,7 @@ func TestChatStopPrefixIsFlushedBeforeATool(t *testing.T) {
 		}},
 		"finishReason": "STOP",
 	}}}
-	frames := make(chan map[string]any, 1)
-	frames <- frame
-	close(frames)
+	frames := closedFrames(frame)
 	var sequence []string
 	for event := range OpenAIStreamWithContext(t.Context(), frames, "fixture", false, "<END>") {
 		delta := pickMap(asMap(pickList(event.Data, "choices")[0]), "delta")
@@ -176,11 +169,6 @@ func TestCompatibilityAdaptersHandleHeldStopPrefixOnStreamFailure(t *testing.T) 
 }
 
 func TestCompatibilityToolCallsRequireConfirmedFinish(t *testing.T) {
-	frame := func(finish string, parts ...any) map[string]any {
-		return map[string]any{"candidates": []any{map[string]any{
-			"finishReason": finish, "content": map[string]any{"parts": parts},
-		}}}
-	}
 	tool := map[string]any{
 		"functionCall":     map[string]any{"name": "fixture_lookup", "id": "fixture-call"},
 		"thoughtSignature": "Zml4dHVyZS1zaWduYXR1cmU=",
@@ -199,7 +187,7 @@ func TestCompatibilityToolCallsRequireConfirmedFinish(t *testing.T) {
 					t.Fatalf("%s output with finish %s: %s", protocol, finish, body)
 				}
 			}
-			unary := frame(finish, tool, text)
+			unary := compatFrame(finish, tool, text)
 			check("chat unary", OpenAIResponseWithContext(t.Context(), unary, "fixture"))
 			check("Claude unary", ClaudeResponseWithContext(t.Context(), unary, "fixture"))
 			check("Responses unary", ResponsesResponseWithContext(t.Context(), unary, "fixture"))
@@ -216,11 +204,11 @@ func TestCompatibilityToolCallsRequireConfirmedFinish(t *testing.T) {
 			} {
 				trace := signatures.NewTrace(name)
 				ctx := requestctx.WithTrace(t.Context(), trace)
-				in := make(chan map[string]any, 3)
-				in <- frame("", tool)
-				in <- frame("", text)
-				in <- frame(finish)
-				close(in)
+				in := closedFrames(
+					compatFrame("", tool),
+					compatFrame("", text),
+					compatFrame(finish),
+				)
 				var events []map[string]any
 				for event := range adapter(ctx, in) {
 					events = append(events, event.Data)
@@ -299,11 +287,6 @@ func TestCompatAdaptersReturnWhenCanceledWhileWaitingForInput(t *testing.T) {
 }
 
 func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
-	frame := func(finish string, parts ...any) map[string]any {
-		return map[string]any{"candidates": []any{map[string]any{
-			"finishReason": finish, "content": map[string]any{"parts": parts},
-		}}}
-	}
 	text := func(text string) map[string]any { return map[string]any{"text": text} }
 	call := map[string]any{"functionCall": map[string]any{"name": "lookup"}}
 	const visible = "Visible. "
@@ -327,7 +310,7 @@ func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
 			// separates text only when it carries a signature.
 			tracker := requestctx.NewTracker(time.Now())
 			ctx := requestctx.WithTracker(t.Context(), tracker)
-			result := frame("STOP", parts...)
+			result := compatFrame("STOP", parts...)
 			err := ValidateSingleChatToolCall(ctx, result, stops)
 			response := OpenAIResponseWithContext(t.Context(), result, "fixture", stops...)
 			message := pickMap(asMap(pickList(response, "choices")[0]), "message")
@@ -343,9 +326,9 @@ func TestChatSingleToolCallStopPreviewKeepsThoughtBoundaries(t *testing.T) {
 			// visible text. It must not reject calls hidden behind a stop.
 			frames := make(chan map[string]any, len(parts)+1)
 			for _, p := range parts {
-				frames <- frame("", p)
+				frames <- compatFrame("", p)
 			}
-			frames <- frame("STOP")
+			frames <- compatFrame("STOP")
 			close(frames)
 			tracker = requestctx.NewTracker(time.Now())
 			ctx = WithSingleChatToolCall(requestctx.WithTracker(t.Context(), tracker))

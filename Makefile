@@ -1,5 +1,6 @@
 GO ?= go
 BIN_DIR := bin
+GO_PACKAGES := ./cmd/... ./internal/...
 
 .PHONY: all build test vet fmt signer bridge clean
 
@@ -10,16 +11,17 @@ build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" -o $(BIN_DIR)/aistudio-api ./cmd/aistudio-api
 
 test:
-	$(GO) test -race ./...
+	$(GO) test -race $(GO_PACKAGES)
 	cd proxybridge && $(GO) test -race -mod=readonly -skip '^TestSSTPInteroperability$$' ./...
+	cd waa-signer && $(GO) test -race -mod=readonly ./internal/atomicwrite
 	cd waa-signer/cmd/waa-signer && $(GO) test -race -mod=readonly listen.go listen_test.go
 
 vet:
-	$(GO) vet ./...
+	$(GO) vet $(GO_PACKAGES)
 	cd proxybridge && $(GO) vet ./...
 
 fmt:
-	gofmt -w cmd internal proxybridge waa-signer
+	gofmt -w *.go cmd internal proxybridge waa-signer
 
 signer:
 	mkdir -p $(BIN_DIR)

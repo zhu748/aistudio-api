@@ -11,13 +11,11 @@ export function loginDestination(router: Router, raw: unknown): string {
 
 export function installSessionGuard(router: Router) {
   let navigation = 0
+  router.afterEach((to, _, failure) => {
+    if (!failure && to.meta.title) document.title = `${to.meta.title} - AI Studio Gateway`
+  })
   router.beforeEach(async (to) => {
     const owner = ++navigation
-    // 设置文档标题
-    if (to.meta.title && typeof to.meta.title === 'string') {
-      document.title = `${to.meta.title} - AI Studio Gateway`
-    }
-
     const authStore = useAuthStore()
     const isPublic = to.meta.public === true
 

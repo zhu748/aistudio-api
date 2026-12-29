@@ -1,7 +1,9 @@
+import { preserveGlobals } from './browserGlobals.ts'
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, defineComponent, h, isReactive, nextTick, reactive } from 'vue'
+import { defineComponent, h, isReactive, nextTick, reactive } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { refreshCurrentPage, refreshSuperseded } from '../src/composables/usePageRefresh.ts'
@@ -42,11 +44,6 @@ const { default: Dashboard } = await import('account-refresh:views/DashboardView
 const { default: Accounts } = await import('account-refresh:views/AccountsView')
 const { default: Table } = await import('account-refresh:components/accounts/AccountTable')
 const { default: Row } = await import('account-refresh:components/accounts/AccountRow')
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 const account = (id: string) => ({ id, name: id, email: null, created_at: '', auth_user: '0', enabled: true })
 const rotation = { enabled: true, mode: '', accounts: {} }
 
@@ -1008,7 +1005,7 @@ async function withDirectoryVisits(check: (ui: {
 }) => Promise<void>) {
   const layout = { pinia: createPinia(), filters: createDirectoryFilters() }
   const store = useAccountsStore(layout.pinia)
-  const original = ['window', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  const restoreGlobals = preserveGlobals('window', 'document')
   const doc = Object.assign(new EventTarget(), { hidden: false })
   const delays: number[] = []
   const window = {
@@ -1039,10 +1036,7 @@ async function withDirectoryVisits(check: (ui: {
     await check({ store, revisit, visible })
   } finally {
     close?.()
-    for (const [key, descriptor] of original) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else Reflect.deleteProperty(globalThis, key)
-    }
+    restoreGlobals()
   }
 }
 

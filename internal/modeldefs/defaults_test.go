@@ -305,3 +305,67 @@ func TestGemini4AndHeliumMaxTokenClampAndThinkingLevels(t *testing.T) {
 		t.Fatalf("max wire = %#v, want [1 nil nil 6]", got)
 	}
 }
+
+func TestResolvedNestedDefaultsOwnTheirValues(t *testing.T) {
+	doc, err := config.ParseYAML([]byte(`model_defaults:
+  profiles:
+    - match: {prefixes: [isolated-]}
+      generation_config_defaults:
+        stop_sequences: [end]
+        speech_config: [[[voice]]]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := config.Snapshot{Document: doc, Revision: "nested-isolation"}
+	first := ResolveDefaultsFrom(snapshot, "isolated-a")
+	first.GenerationConfigDefaults["stop_sequences"].([]any)[0] = "edited"
+	first.GenerationConfigDefaults["speech_config"].([]any)[0].([]any)[0].([]any)[0] = "changed"
+	second := ResolveDefaultsFrom(snapshot, "isolated-b")
+	if got := second.GenerationConfigDefaults["stop_sequences"].([]any)[0]; got != "end" {
+		t.Errorf("mutating result changed the next request's stop sequence: %v", got)
+	}
+	if got := second.GenerationConfigDefaults["speech_config"].([]any)[0].([]any)[0].([]any)[0]; got != "voice" {
+		t.Errorf("mutating result changed the next request's voice: %v", got)
+	}
+}
+
+func BenchmarkGenerationOverrideProjection(b *testing.B) {
+	d := Defaults{
+		GenerationConfigDefaults: map[string]any{
+			"max_tokens": 4096, "temperature": .4, "top_p": .95, "thinking_config": []any{1, nil, nil, 3},
+			"response_modalities": []any{1, 2}, "speech_config": []any{[]any{"fixture"}}, "seed": 17,
+		},
+		ClearGenerationConfigIndexes: []int{8, 11, 12, 14, 45},
+		LockGenerationConfigIndexes:  []int{3, 4, 5, 14, 15, 16, 18},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		a := EffectiveGenerationConfigOverrides(d)
+		l := LockedGenerationConfigOverrides(d)
+		if len(a) != 12 || len(l) != 6 {
+			b.Fatalf("unexpected results: effective=%v locked=%v", a, l)
+		}
+	}
+}
+
+func TestGenerationOverrideProjectionPreservesAliasesAndClearPriority(t *testing.T) {
+	d := Defaults{
+		GenerationConfigDefaults:     map[string]any{"max_tokens": 12, "image_output_mode": []any{2}, "response_modalities": []any{1, 2}},
+		ClearGenerationConfigIndexes: []int{3, 999},
+		LockGenerationConfigIndexes:  []int{3, 14, 26, 999},
+	}
+	want := map[string]any{"max_tokens": nil, "image_output_mode": []any{2}, "response_modalities": []any{1, 2}}
+	if got := EffectiveGenerationConfigOverrides(d); !reflect.DeepEqual(got, want) {
+		t.Fatalf("clear precedence: got %v, want %v", got, want)
+	}
+	delete(want, "max_tokens")
+	if got := LockedGenerationConfigOverrides(d); !reflect.DeepEqual(got, want) {
+		t.Fatalf("locked aliases: got %v, want %v", got, want)
+	}
+	d.ClearGenerationConfigIndexes = []int{14}
+	want = map[string]any{"max_tokens": 12, "image_output_mode": nil, "response_modalities": nil}
+	if got := EffectiveGenerationConfigOverrides(d); !reflect.DeepEqual(got, want) {
+		t.Fatalf("clear both slot-14 aliases: got %v, want %v", got, want)
+	}
+}

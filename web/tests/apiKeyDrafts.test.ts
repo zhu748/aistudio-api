@@ -1,7 +1,8 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia, disposePinia } from 'pinia'
-import { createRenderer, h, nextTick, reactive, ref } from 'vue'
+import { h, nextTick, reactive, ref } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { setToken } from '../src/api/client.ts'
 import { systemApi } from '../src/api/system.ts'
@@ -25,11 +26,6 @@ const { default: Card } = await import('key-draft-card:card')
 const a: ApiKeyItem = { id: 'one', name: 'A', key: 'fake-a' }
 const b: ApiKeyItem = { id: 'two', name: 'B', key: 'fake-b' }
 const ack = { ...a, name: 'saved' }
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 
 let cleanup: () => void
 afterEach(() => {

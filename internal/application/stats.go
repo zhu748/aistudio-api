@@ -69,14 +69,19 @@ func (s *Stats) Load() {
 		return
 	}
 	sanitized := make(map[string]*ModelStatsItem)
-	for d.More() && len(sanitized) < maxTrackedModels {
+	for d.More() {
 		token, err := d.Token()
 		key, ok := token.(string)
 		if err != nil || !ok {
 			return
 		}
 		var row *ModelStatsItem
-		if err := d.Decode(&row); err != nil {
+		var dest any = &row
+		if len(sanitized) == maxTrackedModels {
+			// Consume and check the rest of the document without retaining more models.
+			dest = &struct{}{}
+		}
+		if err := d.Decode(dest); err != nil {
 			// A type mismatch consumes the row. Syntax and read errors invalidate the snapshot.
 			if _, ok := err.(*json.UnmarshalTypeError); ok {
 				continue
@@ -91,13 +96,11 @@ func (s *Stats) Load() {
 		}
 		sanitized[key] = row
 	}
-	if len(sanitized) < maxTrackedModels {
-		if end, err := d.Token(); err != nil || end != json.Delim('}') {
-			return
-		}
-		if _, err := d.Token(); err != io.EOF {
-			return
-		}
+	if end, err := d.Token(); err != nil || end != json.Delim('}') {
+		return
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return
 	}
 	s.mu.Lock()
 	s.models = sanitized

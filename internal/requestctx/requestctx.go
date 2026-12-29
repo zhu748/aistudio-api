@@ -183,17 +183,17 @@ func recordEvent(ctx context.Context, stage, message string, seal bool) {
 		t.attempts[len(t.attempts)-1].ElapsedMs = float64(time.Since(t.upstreamStart).Microseconds()) / 1000
 		t.upstreamStart = time.Time{}
 	}
-	event := t.appendEvent(stage, logging.RedactText(message))
+	event := t.appendEvent(stage, logging.RedactText(message), t.accountID)
 	model := t.model
 	t.mu.Unlock()
 	logEvent(ctx, model, event)
 }
 
-func (t *Tracker) appendEvent(stage, message string) Event {
+func (t *Tracker) appendEvent(stage, message, accountID string) Event {
 	t.stage = stage
 	event := Event{
 		Stage: stage, Message: logging.TextPrefix(message, 500),
-		ElapsedMs: float64(time.Since(t.startedAt).Microseconds()) / 1000, AccountID: t.accountID,
+		ElapsedMs: float64(time.Since(t.startedAt).Microseconds()) / 1000, AccountID: accountID,
 	}
 	if len(t.events) < 100 {
 		t.events = append(t.events, event)
@@ -224,13 +224,13 @@ func RecordOutput(ctx context.Context, thinking, answering bool) {
 		if thinking && t.firstThoughtMs == nil {
 			ms := float64(time.Since(t.startedAt).Microseconds()) / 1000
 			t.firstThoughtMs = &ms
-			events[n] = t.appendEvent("thinking", "首次收到思考输出")
+			events[n] = t.appendEvent("thinking", "首次收到思考输出", t.accountID)
 			n++
 		}
 		if answering && t.firstContentMs == nil {
 			ms := float64(time.Since(t.startedAt).Microseconds()) / 1000
 			t.firstContentMs = &ms
-			events[n] = t.appendEvent("answering", "首次收到回复内容")
+			events[n] = t.appendEvent("answering", "首次收到回复内容", t.accountID)
 			n++
 		}
 	}
@@ -245,7 +245,7 @@ func (t *Tracker) SetUsage(usage map[string]any) {
 	if t == nil || len(usage) == 0 {
 		return
 	}
-	copied := maps.Clone(usage)
+	copied := cloneDiagnosticMap(usage)
 	t.mu.Lock()
 	t.usage = copied
 	t.mu.Unlock()
@@ -306,7 +306,7 @@ func BeginUpstream(ctx context.Context) {
 	}
 	t.upstreamStart = time.Now()
 	t.attempts = append(t.attempts, AttemptInfo{AccountID: t.accountID, Proxy: t.proxy})
-	event := t.appendEvent("upstream", "向上游发送请求")
+	event := t.appendEvent("upstream", "向上游发送请求", t.accountID)
 	model := t.model
 	t.mu.Unlock()
 	logEvent(ctx, model, event)
@@ -341,7 +341,8 @@ func EndAttempt(ctx context.Context, elapsed time.Duration, errorCode int, messa
 		t.attempts = append(t.attempts, a)
 	} else {
 		i := len(t.attempts) - 1
-		a.StatusCode = t.attempts[i].StatusCode
+		started := t.attempts[i]
+		a.AccountID, a.Proxy, a.StatusCode = started.AccountID, started.Proxy, started.StatusCode
 		t.attempts[i] = a
 		t.upstreamStart = time.Time{}
 	}
@@ -354,7 +355,7 @@ func EndAttempt(ctx context.Context, elapsed time.Duration, errorCode int, messa
 		stage = "attempt_error"
 		text += fmt.Sprintf(" · %d %s", errorCode, message)
 	}
-	event := t.appendEvent(stage, text)
+	event := t.appendEvent(stage, text, a.AccountID)
 	model := t.model
 	t.mu.Unlock()
 	logEvent(ctx, model, event)
@@ -445,13 +446,40 @@ func (t *Tracker) Snapshot() TrackerSnapshot {
 		Proxy:               t.proxy,
 		Signer:              t.signer,
 		Outcome:             t.outcome,
-		Usage:               maps.Clone(t.usage),
+		Usage:               cloneDiagnosticMap(t.usage),
 		FirstThoughtMs:      copyTiming(t.firstThoughtMs),
 		FirstContentMs:      copyTiming(t.firstContentMs),
 		Attempts:            attempts,
 		Events:              slices.Clone(t.events),
-		RequestParameters:   maps.Clone(t.requestParameters),
-		EffectiveParameters: maps.Clone(t.effectiveParameters),
+		RequestParameters:   cloneDiagnosticMap(t.requestParameters),
+		EffectiveParameters: cloneDiagnosticMap(t.effectiveParameters),
+	}
+}
+
+// Clone JSON-shaped diagnostics so no snapshot can mutate the tracker's
+// published data. Scalar values (including json.Number) need no copy.
+func cloneDiagnosticMap(values map[string]any) map[string]any {
+	result := maps.Clone(values)
+	for key, value := range result {
+		result[key] = cloneDiagnosticValue(value)
+	}
+	return result
+}
+
+func cloneDiagnosticValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneDiagnosticMap(v)
+	case []any:
+		result := slices.Clone(v)
+		for i, item := range result {
+			result[i] = cloneDiagnosticValue(item)
+		}
+		return result
+	case []string:
+		return slices.Clone(v)
+	default:
+		return v
 	}
 }
 

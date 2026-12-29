@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Exercise the setup entrypoint without installing packages or using the network.
+set -euo pipefail
+setup=$(cd "$(dirname "$0")" && pwd)/setup-env.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export PATH="$tmp:$PATH" PREFIX=''
+cat > "$tmp/go" <<'SH'
+#!/bin/sh
+printf '%s\n' "$VERSION"
+exit "$RETURN"
+SH
+chmod +x "$tmp/go"
+for spec in 'go version go1.27.4 linux/amd64|0|0' 'go version go1.26.9 linux/amd64|0|1' 'Go: Unknown option: version|1|1' 'unrelated command|0|1'; do
+  IFS='|' read -r VERSION RETURN expected <<<"$spec"
+  export VERSION RETURN
+  result=0
+  bash "$setup" >"$tmp/output" 2>&1 || result=$?
+  if [[ $result != "$expected" ]]; then cat "$tmp/output"; exit 1; fi
+  if [[ $result != 0 ]] && grep -q '环境就绪' "$tmp/output"; then exit 1; fi
+done

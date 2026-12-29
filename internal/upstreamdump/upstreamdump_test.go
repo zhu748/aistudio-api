@@ -5,12 +5,23 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
 
+// Tests own the global directory only for their lifetime.
+func useSnapshotDir(t testing.TB) string {
+	t.Helper()
+	oldDir := Dir()
+	dir := t.TempDir()
+	SetDir(dir)
+	t.Cleanup(func() { SetDir(oldDir) })
+	return dir
+}
+
 func TestUpstreamDumpRejectsTraversalAndFormatsPreview(t *testing.T) {
-	SetDir(t.TempDir())
+	useSnapshotDir(t)
 	if IsValidRequestID("../escape") || IsValidRequestID("req_a/b") || IsValidRequestID("") {
 		t.Fatalf("traversal request IDs must be rejected")
 	}
@@ -47,8 +58,27 @@ func TestUpstreamDumpRejectsTraversalAndFormatsPreview(t *testing.T) {
 	}
 }
 
+func TestRequestIDValidationKeepsASCIIPathGrammar(t *testing.T) {
+	grammar := regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	check := func(id string) {
+		t.Helper()
+		if want := grammar.MatchString(id); IsValidRequestID(id) != want {
+			t.Fatalf("request ID %q: want valid=%v", id, want)
+		}
+	}
+	for i := range 256 {
+		c := string([]byte{byte(i)})
+		check(c + "a")
+		check("a" + c)
+	}
+	for n := range 130 {
+		check(strings.Repeat("a", n))
+	}
+	check("req-Alpha_9")
+}
+
 func TestPreviewPreservesWireNumbers(t *testing.T) {
-	SetDir(t.TempDir())
+	useSnapshotDir(t)
 	const wire = `[{"ids":[9007199254740993,-9007199254740995,"9007199254740993"],"n":1.2300e-2}]`
 	const id = "req_numbers"
 	path := Save(Exchange{RequestID: id, Status: 500, Body: wire, CapturedBody: []byte("sample")}, 0)
@@ -80,7 +110,7 @@ func TestPreviewPreservesWireNumbers(t *testing.T) {
 }
 
 func TestExtendedCaptureMasksCredentialsAndKeepsFailureWithHTTP200(t *testing.T) {
-	SetDir(t.TempDir())
+	useSnapshotDir(t)
 	_, _, _, oldTotal := currentLimits()
 	t.Cleanup(func() { Configure(0, 0, 0, int(oldTotal)) })
 	Configure(0, 0, 0, 4<<20)
@@ -125,7 +155,7 @@ func TestExtendedCaptureMasksCredentialsAndKeepsFailureWithHTTP200(t *testing.T)
 }
 
 func TestSnapshotClearFencesQueuedSuccessWrites(t *testing.T) {
-	SetDir(t.TempDir())
+	useSnapshotDir(t)
 	success := Exchange{RequestID: "req_queued", Status: 200, URL: "https://example.test/GenerateContent", Epoch: CaptureEpoch(true)}
 	failure := Exchange{RequestID: "req_failed", Status: 500, URL: success.URL, Epoch: CaptureEpoch(false)}
 	Clear("success")
@@ -134,5 +164,57 @@ func TestSnapshotClearFencesQueuedSuccessWrites(t *testing.T) {
 	}
 	if saved := Save(failure, 10); saved == "" {
 		t.Fatal("clearing success snapshots prevented a failure snapshot")
+	}
+}
+
+func TestPreviewRejectsGarbageAfterMetadata(t *testing.T) {
+	useSnapshotDir(t)
+	id := "req_invalid"
+	path := Save(Exchange{RequestID: id, Status: 500, Body: "[]"}, 0)
+	if path == "" {
+		t.Fatal("snapshot not saved")
+	}
+	for _, fixture := range []struct {
+		content string
+		want    bool
+	}{
+		{"{\"upstream\":{}}\n \n{}", false},
+		{"{\"upstream\":{},\nnot-json", false},
+		{"{\"upstream\":{},\n\"response_body_base64\":\"not-closed", false},
+		{"{\"upstream\":{}}\n \t", true},
+		{"{\"upstream\":{},\n\"legacy\":true}", true},
+	} {
+		if err := os.WriteFile(path, []byte(fixture.content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := ReadPreview(id); ok != fixture.want {
+			t.Fatalf("preview(%q) available = %v, want %v", fixture.content, ok, fixture.want)
+		}
+	}
+}
+
+func TestSaveReportsWhenRetentionEvictsCurrentSnapshot(t *testing.T) {
+	useSnapshotDir(t)
+	_, _, _, originalTotal := currentLimits()
+	t.Cleanup(func() { Configure(0, 0, 0, int(originalTotal)) })
+	Configure(0, 0, 0, 1<<20)
+	const rpc = "https://example.test/GenerateContent"
+	success := Exchange{RequestID: "req_kept", URL: rpc, Status: 200, ResponseSample: []byte(strings.Repeat("x", 1024))}
+	info, err := os.Stat(Save(success, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The failure fits the configured cap on its own, but the retained
+	// success gets first claim on the bytes and leaves only 64 bytes.
+	Configure(0, 0, 0, int(info.Size())+64)
+	failure := Exchange{RequestID: "req_evicted", URL: rpc, Status: 500}
+	if path := Save(failure, 1); path != "" {
+		t.Fatalf("Save reported an evicted archive: %q", path)
+	}
+	if file, err := OpenFile(failure.RequestID); !os.IsNotExist(err) {
+		if file != nil {
+			file.Close()
+		}
+		t.Fatalf("evicted failure remains: %v", err)
 	}
 }

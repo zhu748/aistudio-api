@@ -1,3 +1,4 @@
+import { preserveGlobals } from './browserGlobals.ts'
 import { expect, spyOn, test } from 'bun:test'
 import { createPinia, disposePinia } from 'pinia'
 import { h } from 'vue'
@@ -25,7 +26,7 @@ function sidebar(mobile = false, open = false, onNavigate?: (name: string) => vo
   const requests = { name: 'requests', path: '/requests', meta: { navigation: { group: 'observability', order: 0 } } }
   app.provide(routerKey, { getRoutes: () => onNavigate ? [requests] : [] } as never)
   app.component('RouterLink', { render: () => h('a') })
-  const saved = ['window', 'document'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
+  const restoreGlobals = preserveGlobals('window', 'document')
   const reads = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
   const page = Object.assign(new EventTarget(), { hidden: false })
   Object.defineProperty(globalThis, 'document', { configurable: true, value: page })
@@ -63,10 +64,7 @@ function sidebar(mobile = false, open = false, onNavigate?: (name: string) => vo
       unmount()
       disposePinia(pinia)
       reads.mockRestore()
-      for (const [key, old] of saved) {
-        if (old) Object.defineProperty(globalThis, key, old)
-        else Reflect.deleteProperty(globalThis, key)
-      }
+      restoreGlobals()
     },
   }
 }

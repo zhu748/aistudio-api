@@ -1,6 +1,8 @@
+import { preserveGlobals } from './browserGlobals.ts'
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { expect, test } from 'bun:test'
 import { plugin } from 'bun'
-import { createRenderer, nextTick, Teleport, type VNode } from 'vue'
+import { nextTick, Teleport, type VNode } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { CONFIG_SCHEMA, SCHEMA_FIELDS, searchFields } from '../src/components/config/schema.ts'
 
@@ -13,11 +15,7 @@ plugin({ name: 'field-help-fixture', setup(build) {
 const { default: Tip } = await import('../src/components/config/FieldHelpTip.vue')
 
 test('help tip ignores stationary cursor entries on dismissal and follows scroll only while open', async () => {
-  const renderer = createRenderer<object, object>({
-    createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
-    remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
-  })
-  const saved = ['document', 'window'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  const restoreGlobals = preserveGlobals('document', 'window')
   const events = new EventTarget()
   const listeners = new Set<EventListener>()
   const viewport = {
@@ -89,10 +87,7 @@ test('help tip ignores stationary cursor entries on dismissal and follows scroll
     expect(listeners.size).toBe(1)
   } finally {
     app.unmount()
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else Reflect.deleteProperty(globalThis, key)
-    }
+    restoreGlobals()
   }
   expect(listeners.size).toBe(0)
 })

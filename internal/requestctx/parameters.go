@@ -3,7 +3,6 @@ package requestctx
 import (
 	"context"
 	"encoding/json"
-	"maps"
 
 	"aistudioapi/internal/logging"
 )
@@ -103,7 +102,7 @@ func parameterScalar(value any) any {
 func SetEffectiveParameters(ctx context.Context, parameters map[string]any) {
 	if t := GetTracker(ctx); t != nil {
 		t.mu.Lock()
-		t.effectiveParameters = maps.Clone(parameters)
+		t.effectiveParameters = cloneDiagnosticMap(parameters)
 		t.mu.Unlock()
 	}
 }

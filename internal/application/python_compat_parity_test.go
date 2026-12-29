@@ -79,10 +79,10 @@ func TestPythonResponsesRoundTripThought(t *testing.T) {
 }
 
 func TestPythonClaudeStartUsage(t *testing.T) {
-	frames := make(chan map[string]any, 2)
-	frames <- map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "a"}}}}}, "usageMetadata": map[string]any{"promptTokenCount": 17, "cachedContentTokenCount": 5}}
-	frames <- map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}, "usageMetadata": map[string]any{"promptTokenCount": 23, "candidatesTokenCount": 2}}
-	close(frames)
+	frames := closedFrames(
+		map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "a"}}}}}, "usageMetadata": map[string]any{"promptTokenCount": 17, "cachedContentTokenCount": 5}},
+		map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}, "usageMetadata": map[string]any{"promptTokenCount": 23, "candidatesTokenCount": 2}},
+	)
 	var first, last map[string]any
 	for e := range ClaudeStreamWithContext(t.Context(), frames, "fixture") {
 		switch e.Event {
@@ -115,7 +115,7 @@ func TestPythonIncompleteTerminal(t *testing.T) {
 	for _, mk := range []func() map[string]any{func() map[string]any { return map[string]any{} }, func() map[string]any {
 		return map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "partial"}}}}}}
 	}} {
-		src := func() chan map[string]any { ch := make(chan map[string]any, 1); ch <- mk(); close(ch); return ch }
+		src := func() <-chan map[string]any { return closedFrames(mk()) }
 		rs := ""
 		for e := range ResponsesStreamWithContext(t.Context(), src(), "fixture") {
 			if strings.HasPrefix(e.Event, "response.") {
@@ -152,9 +152,7 @@ func TestPythonIncompleteTerminal(t *testing.T) {
 func TestPythonTerminalReasoningSummary(t *testing.T) {
 	sig := "Zml4dHVyZS1zaWduYXR1cmU="
 	frame := map[string]any{"candidates": []any{map[string]any{"finishReason": "MAX_TOKENS", "content": map[string]any{"parts": []any{map[string]any{"text": "before"}, map[string]any{"thought": true, "text": "", "thoughtSignature": sig}, map[string]any{"functionCall": map[string]any{"name": "never_execute"}}}}}}}
-	ch := make(chan map[string]any, 1)
-	ch <- frame
-	close(ch)
+	ch := closedFrames(frame)
 	var stream map[string]any
 	for e := range ResponsesStreamWithContext(t.Context(), ch, "fixture") {
 		if e.Event == "response.incomplete" {
@@ -210,9 +208,7 @@ func TestPythonClaudeBinaryOutputIsANotice(t *testing.T) {
 		if len(blocks) != 3 || !strings.Contains(pickString(asMap(blocks[1]), "text"), "native Gemini endpoint") {
 			t.Fatalf("expected separate text notice: %v", blocks)
 		}
-		c := make(chan map[string]any, 1)
-		c <- frame
-		close(c)
+		c := closedFrames(frame)
 		var texts []string
 		for e := range ClaudeStreamWithContext(t.Context(), c, "fixture") {
 			if e.Event == "content_block_delta" {

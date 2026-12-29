@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { systemApi } from '@/api/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { CookieKeepaliveConfig, CookieKeepaliveSnapshot } from '@/types/keepalive.ts'
@@ -30,7 +30,7 @@ const draftInterval = ref<string | number>('15')
 const draftAllowRotate = ref(true)
 
 let abortCtl: AbortController | null = null
-let pollTimer: number | null = null
+let active = false
 
 const envOverrides = computed(() => config.value?.env_overrides || {})
 const hasEnvOverride = computed(() => Object.keys(envOverrides.value).length > 0)
@@ -56,7 +56,8 @@ function applyConfig(cfg: CookieKeepaliveConfig) {
 }
 
 async function load(refreshConfig = true) {
-  if (abortCtl) abortCtl.abort()
+  if (!active) return
+  abortCtl?.abort()
   const ctl = new AbortController()
   abortCtl = ctl
   loading.value = true
@@ -64,12 +65,11 @@ async function load(refreshConfig = true) {
   try {
     const [status, cfg] = await Promise.all([
       systemApi.getCookieKeepaliveStatus(ctl.signal),
-      refreshConfig ? systemApi.getCookieKeepaliveConfig(ctl.signal) : Promise.resolve(config.value),
+      refreshConfig || !config.value ? systemApi.getCookieKeepaliveConfig(ctl.signal) : undefined,
     ])
     if (ctl.signal.aborted) return
     snapshot.value = status
     if (cfg) applyConfig(cfg)
-    else applyConfig(status.config)
   } catch (err) {
     if (ctl.signal.aborted) return
     error.value = err instanceof Error ? err.message : '无法读取 Cookie 保活状态'
@@ -121,42 +121,20 @@ async function runNow() {
   }
 }
 
-function stopPoll() {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
-
-function startPoll() {
-  stopPoll()
-  pollTimer = window.setInterval(() => {
-    if (props.visible && !document.hidden && !saving.value && !runningManual.value) {
-      void load(false)
-    }
+onMounted(() => watch(() => props.visible, (visible, _, onCleanup) => {
+  if (!visible) return
+  active = true
+  void load()
+  const timer = window.setInterval(() => {
+    if (!document.hidden && !loading.value && !saving.value && !runningManual.value) void load(false)
   }, 15000)
-}
-
-watch(() => props.visible, (visible) => {
-  if (visible) {
-    void load(true)
-    startPoll()
-  } else {
-    stopPoll()
-  }
-})
-
-onMounted(() => {
-  if (props.visible) {
-    void load(true)
-    startPoll()
-  }
-})
-
-onBeforeUnmount(() => {
-  stopPoll()
-  if (abortCtl) abortCtl.abort()
-})
+  onCleanup(() => {
+    active = false
+    window.clearInterval(timer)
+    abortCtl?.abort()
+    loading.value = false
+  })
+}, { immediate: true }))
 </script>
 
 <template>

@@ -2,15 +2,13 @@ package history
 
 import (
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 )
 
 func TestOptionsIncludesDistinctTailAndRunningRequests(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 7, 1000)
 	check := func(models, keys []string) {
 		t.Helper()
 		want := map[string]any{"models": models, "keys": keys, "accounts": []string{}, "enabled": true, "history_days": 7}
@@ -40,8 +38,7 @@ func TestOptionsIncludesDistinctTailAndRunningRequests(t *testing.T) {
 }
 
 func TestModelKeyOptionsUseOnePrefixAndSurfaceReadErrors(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	for i, model := range []string{"z", "models/z", "models/", "models/models/a", "models/a", "a"} {
 		s.Finish(Record{RequestID: fmt.Sprint(i), StartedAt: now, Model: model, KeyID: "models/a", Result: "success"})
@@ -51,6 +48,9 @@ func TestModelKeyOptionsUseOnePrefixAndSurfaceReadErrors(t *testing.T) {
 		!reflect.DeepEqual(got["keys"], []string{"models/a"}) {
 		t.Fatalf("model / key normalization: %v, %v", got, err)
 	}
+	// Inject a read failure without closing the pool under the background
+	// retention worker. Store.Close would instead detach the database.
+	s.stopCleanup()
 	if err := s.db.Close(); err != nil {
 		t.Fatal(err)
 	}

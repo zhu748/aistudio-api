@@ -90,9 +90,13 @@ func metricNumber(v any) (float64, bool) {
 	return 0, false
 }
 
-func number(v any) float64 {
+// SQLite INTEGER counters can exceed the last exactly representable float64.
+func metricCount(v any) int {
+	if n, ok := v.(int64); ok {
+		return int(n)
+	}
 	n, _ := metricNumber(v)
-	return n
+	return int(n)
 }
 
 // roundMetric rounds the underlying float to two decimal places, as Python
@@ -224,18 +228,16 @@ func (g *metricsGroup) export(scratch []float64) MetricRow {
 
 func (row metricsScan) sample() metricsSample {
 	finish, _ := row.finish.(string)
-	prompt := number(row.prompt)
-	completion := number(row.completion)
 	sample := metricsSample{
 		result: cmp.Or(row.result, "error"), finish: finish, startedAt: row.startedAt,
-		attempts: int(number(row.attempts)), prompt: int(prompt), completion: int(completion),
-		total: int(number(row.total)), reasoning: int(number(row.reasoning)), cached: int(number(row.cached)),
+		attempts: metricCount(row.attempts), prompt: metricCount(row.prompt), completion: metricCount(row.completion),
+		total: metricCount(row.total), reasoning: metricCount(row.reasoning), cached: metricCount(row.cached),
 	}
 	// Invalid legacy samples still count as requests, not zero-ms events.
 	sample.elapsed, sample.hasElapsed = metricNumber(row.elapsed)
 	sample.firstByte, sample.hasFirstByte = metricNumber(row.firstByte)
 	if sample.total == 0 {
-		sample.total = int(prompt + completion)
+		sample.total = sample.prompt + sample.completion
 	}
 	return sample
 }

@@ -177,9 +177,7 @@ func TestCompatProtocolsRound2Regressions(t *testing.T) {
 	if rr["usage"].(map[string]any)["output_tokens"] != 20 {
 		t.Fatalf("ResponsesResponseWithContext output_tokens = %v, want 20", rr["usage"])
 	}
-	frames := make(chan map[string]any, 1)
-	frames <- geminiWithImageAndUsage
-	close(frames)
+	frames := closedFrames(geminiWithImageAndUsage)
 	seenEvents := map[string]int{}
 	itemIDs := map[string]string{}
 	for ev := range ResponsesStreamWithContext(context.Background(), frames, "gpt-4o") {

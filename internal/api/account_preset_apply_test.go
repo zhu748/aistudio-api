@@ -264,10 +264,7 @@ func TestPresetApplyHTTPAuthAndDeploymentGuard(t *testing.T) {
 			checkSnapshotStatus(t, snapshotRequest(h, route.method, base+"p"+route.suffix, "sk-test-key", ""), status)
 		}
 	}
-	t.Setenv("RENDER", "true")
-	t.Setenv("AISTUDIO_UPDATE_STATELESS", "1")
-	srv.Settings.WebPassword = snapshotAdmin
-	srv.updateGuard.submitting = true
+	enableSnapshotUpdateGuard(t, srv)
 	p := readPresetPreview(t, snapshotRequest(h, http.MethodGet, presetApplyBase+"p/preview", snapshotAdmin, ""))
 	if p.Blocked || len(p.EnabledAccountIDs)+len(p.DisabledAccountIDs) != 0 {
 		t.Fatalf("empty pool clear preview malformed: %+v", p)

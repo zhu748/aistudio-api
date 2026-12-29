@@ -61,7 +61,7 @@ func TestFailoverSkipsUnreadableCandidate(t *testing.T) {
 	if err := os.Rename(store.AuthPath("b"), store.AuthPath("b")+".bak"); err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := service.captureAccount("m", retryAccount{})
+	got, _, err := service.captureAccount(t.Context(), "m", retryAccount{})
 	if err != nil || got.ID != "c" {
 		t.Errorf("c available=%t, selected=%q err=%v", rot.IsAccountAvailable("c", "m"), got.ID, err)
 	}
@@ -103,7 +103,7 @@ func TestRetryKeepsSelectedAccountAfterConcurrentSwitch(t *testing.T) {
 	if _, err := session.ActivateAccount(store, other); err != nil {
 		t.Fatal(err)
 	}
-	serving, sess, err := service.captureAccount("m", next)
+	serving, sess, err := service.captureAccount(t.Context(), "m", next)
 	if err != nil || serving.ID != selected || sess.Cookies["SID"] != selected {
 		t.Fatalf("selected %s got %s err=%v", selected, serving.ID, err)
 	}

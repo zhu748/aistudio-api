@@ -1,13 +1,9 @@
+import { preserveGlobals } from './browserGlobals.ts'
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { expect, spyOn, test } from 'bun:test'
-import { createRenderer } from 'vue'
 import { usePolling, type PollingOptions } from '../src/composables/usePolling.ts'
 
 // Exercise the real component lifecycle without a browser or wall-clock timers.
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 
 function mountPoll(fn: () => Promise<unknown>, options?: PollingOptions) {
   const app = renderer.createApp({
@@ -21,9 +17,7 @@ function mountPoll(fn: () => Promise<unknown>, options?: PollingOptions) {
 }
 
 function clock() {
-  const saved = ['window', 'document', 'clearTimeout'].map(
-    key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
-  )
+  const restoreGlobals = preserveGlobals('window', 'document', 'clearTimeout')
   const install = (key: string, value: unknown) => Object.defineProperty(globalThis, key, {
     configurable: true, writable: true, value,
   })
@@ -56,10 +50,7 @@ function clock() {
       fn()
     },
     restore() {
-      for (const [key, descriptor] of saved) {
-        if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-        else Reflect.deleteProperty(globalThis, key)
-      }
+      restoreGlobals()
     },
   }
 }

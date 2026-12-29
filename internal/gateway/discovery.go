@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,7 +34,6 @@ type Discovery struct {
 	stop                context.CancelFunc
 	stopped             chan struct{}
 	refreshing          chan struct{}
-	lastError           error
 	rejectedThinking    map[string]map[int]time.Time
 	rejectedThinkingTTL time.Duration
 }
@@ -63,15 +63,35 @@ func NewDiscovery(client *Client) *Discovery {
 	return d
 }
 
-func cloneModelMap(m map[string]any) map[string]any {
+func cloneJSONMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
 	cp := make(map[string]any, len(m))
 	for k, v := range m {
-		cp[k] = v
+		cp[k] = cloneJSONValue(v)
 	}
 	return cp
+}
+
+// Deep-copy JSON metadata (including typed slices from the catalog).
+func cloneJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneJSONMap(x)
+	case []any:
+		out := slices.Clone(x)
+		for i, item := range x {
+			out[i] = cloneJSONValue(item)
+		}
+		return out
+	case []string:
+		return slices.Clone(x)
+	case []int:
+		return slices.Clone(x)
+	default:
+		return v
+	}
 }
 
 func translateDisplayThinkingLevelsToWire(models []map[string]any) {
@@ -82,7 +102,7 @@ func translateDisplayThinkingLevelsToWire(models []map[string]any) {
 	for _, info := range models {
 		if rawLevels, ok := info["thinkingLevels"]; ok && rawLevels != nil {
 			levels := intSliceAny(rawLevels)
-			has5, has6 := containsInt(levels, 5), containsInt(levels, 6)
+			has5, has6 := slices.Contains(levels, 5), slices.Contains(levels, 6)
 			if has5 && !has6 {
 				out := make([]int, len(levels))
 				for i, n := range levels {
@@ -105,14 +125,14 @@ func mergeExtraModels(models []map[string]any) []map[string]any {
 	translateDisplayThinkingLevelsToWire(models)
 	staticByID := map[string]map[string]any{}
 	for _, sm := range modeldefs.StaticModels() {
-		id := strings.ToLower(strings.TrimPrefix(stringValue(sm["id"]), "models/"))
+		id := modeldefs.NormalizeModelName(str(sm["id"]))
 		if id != "" && staticByID[id] == nil {
 			staticByID[id] = sm
 		}
 	}
 	present := make(map[string]bool, len(models)*2)
 	for _, m := range models {
-		if id := strings.ToLower(strings.TrimPrefix(stringValue(m["id"]), "models/")); id != "" {
+		if id := modeldefs.NormalizeModelName(str(m["id"])); id != "" {
 			present[id] = true
 		}
 		for _, a := range stringSliceAny(m["aliases"]) {
@@ -122,12 +142,12 @@ func mergeExtraModels(models []map[string]any) []map[string]any {
 		}
 	}
 	for _, extra := range extraModels {
-		extraID := strings.ToLower(strings.TrimPrefix(stringValue(extra["id"]), "models/"))
+		extraID := modeldefs.NormalizeModelName(str(extra["id"]))
 		if !present[extraID] {
 			if rich, ok := staticByID[extraID]; ok {
-				models = append(models, cloneModelMap(rich))
+				models = append(models, cloneJSONMap(rich))
 			} else {
-				models = append(models, cloneModelMap(extra))
+				models = append(models, cloneJSONMap(extra))
 			}
 			present[extraID] = true
 		}
@@ -140,7 +160,7 @@ func (d *Discovery) loadStatic() {
 	defer d.mu.Unlock()
 	var models []map[string]any
 	for _, m := range modeldefs.StaticModels() {
-		models = append(models, cloneModelMap(m))
+		models = append(models, cloneJSONMap(m))
 	}
 	d.models = mergeExtraModels(models)
 	d.isFallback = true
@@ -273,7 +293,7 @@ func isPaidCatalogEntry(info map[string]any) bool {
 func mergeMissingPaidModels(prev, next []map[string]any) []map[string]any {
 	present := make(map[string]bool, len(next)*2)
 	for _, m := range next {
-		if id := strings.ToLower(strings.TrimPrefix(stringValue(m["id"]), "models/")); id != "" {
+		if id := modeldefs.NormalizeModelName(str(m["id"])); id != "" {
 			present[id] = true
 		}
 		for _, a := range stringSliceAny(m["aliases"]) {
@@ -286,11 +306,11 @@ func mergeMissingPaidModels(prev, next []map[string]any) []map[string]any {
 		if !isPaidCatalogEntry(old) {
 			continue
 		}
-		id := strings.ToLower(strings.TrimPrefix(stringValue(old["id"]), "models/"))
+		id := modeldefs.NormalizeModelName(str(old["id"]))
 		if id == "" || present[id] {
 			continue
 		}
-		next = append(next, cloneModelMap(old))
+		next = append(next, cloneJSONMap(old))
 		present[id] = true
 	}
 	return next
@@ -337,7 +357,6 @@ func (d *Discovery) Refresh(ctx context.Context) {
 	if generation != d.generation || ctx.Err() != nil {
 		return
 	}
-	d.lastError = err
 	if len(quotaFamilies) > 0 {
 		d.quotaFamilies = quotaFamilies
 		d.quotaMembers = quotaMembers
@@ -418,44 +437,17 @@ func (d *Discovery) RejectedThinkingLevels(model string) map[int]bool {
 	return out
 }
 
-// ClearRejectedThinkingLevels clears passively rejected thinking levels for one model or all models.
-func (d *Discovery) ClearRejectedThinkingLevels(model string) {
-	if d == nil {
-		return
-	}
-	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if clean == "" {
-		d.rejectedThinking = map[string]map[int]time.Time{}
-		return
-	}
-	delete(d.rejectedThinking, clean)
-}
-
 // FilterThinkingLevels removes passively rejected levels (and Live's leading 6="off")
 // from a model's declared wire thinking levels list.
 func (d *Discovery) FilterThinkingLevels(model string, levels []int) []int {
 	if len(levels) == 0 {
 		return levels
 	}
-	liveLeadingOff := false
-	idx6, idx3 := -1, -1
-	for i, n := range levels {
-		if n == 6 && idx6 < 0 {
-			idx6 = i
-		}
-		if n == 3 && idx3 < 0 {
-			idx3 = i
-		}
-	}
-	if idx6 == 0 && idx3 > 0 {
-		liveLeadingOff = true
-	}
+	liveLeadingOff := levels[0] == 6 && slices.Contains(levels[1:], 3)
 	rejected := d.RejectedThinkingLevels(model)
 	out := make([]int, 0, len(levels))
 	for i, n := range levels {
-		if liveLeadingOff && i == 0 && n == 6 {
+		if liveLeadingOff && i == 0 {
 			continue
 		}
 		if rejected[n] {
@@ -534,15 +526,21 @@ func (d *Discovery) QuotaFamilySiblings(modelID string) []string {
 	return append([]string(nil), members...)
 }
 
-func parseQuotaModelsResponse(body []byte) (map[string]string, map[string][]string) {
+// decodeCatalogRows handles the common list-response envelope.
+func decodeCatalogRows(body []byte) []any {
 	text := strings.TrimSpace(string(body))
 	text = strings.TrimPrefix(text, ")]}'")
 	text = strings.TrimLeft(text, " \t\r\n")
 	var root []any
 	if err := transport.DecodeJSON([]byte(text), &root); err != nil || len(root) == 0 {
-		return nil, nil
+		return nil
 	}
-	families, _ := root[0].([]any)
+	rows, _ := root[0].([]any)
+	return rows
+}
+
+func parseQuotaModelsResponse(body []byte) (map[string]string, map[string][]string) {
+	families := decodeCatalogRows(body)
 	if len(families) == 0 {
 		return nil, nil
 	}
@@ -593,21 +591,10 @@ func parseQuotaModelsResponse(body []byte) (map[string]string, map[string][]stri
 }
 
 func parseListModelResponse(body []byte) []map[string]any {
-	text := strings.TrimSpace(string(body))
-	text = strings.TrimPrefix(text, ")]}'")
-	text = strings.TrimLeft(text, " \t\r\n")
-	var root []any
-	if err := transport.DecodeJSON([]byte(text), &root); err != nil {
-		return nil
-	}
 	var out []map[string]any
-	if len(root) == 0 {
-		return nil
-	}
-	items, _ := root[0].([]any)
-	for _, item := range items {
+	for _, item := range decodeCatalogRows(body) {
 		row, ok := item.([]any)
-		if !ok || len(row) == 0 {
+		if !ok {
 			continue
 		}
 		info := parseModelRow(row)
@@ -620,23 +607,6 @@ func parseListModelResponse(body []byte) []map[string]any {
 		return nil
 	}
 	return mergeExtraModels(out)
-}
-
-func stringValue(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case json.Number:
-		return x.String()
-	case float64:
-		return strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(jsonNumber(x)), "0"), ".")
-	}
-	return ""
-}
-
-func jsonNumber(f float64) string {
-	b, _ := json.Marshal(f)
-	return string(b)
 }
 
 func parseModelRow(row []any) map[string]any {
@@ -764,29 +734,25 @@ func parseModelRow(row []any) map[string]any {
 			info["restrictedPaidFlag"] = 1
 		}
 	}
-	info["is_image_model"] = containsInt(caps, 21) || strings.Contains(lower, "image") || strings.Contains(lower, "imagen")
-	info["is_video_model"] = containsInt(caps, 20) || strings.Contains(lower, "veo")
-	info["is_audio_model"] = containsInt(caps, 37) || containsInt(caps, 53) || strings.Contains(lower, "lyria") || strings.Contains(lower, "tts")
-	info["category"] = modelCategory(id, caps)
-	return info
-}
-
-func modelCategory(id string, caps []int) string {
-	lower := strings.ToLower(id)
+	image := slices.Contains(caps, 21) || strings.Contains(lower, "image") || strings.Contains(lower, "imagen")
+	video := slices.Contains(caps, 20) || strings.Contains(lower, "veo")
+	audio := slices.Contains(caps, 37) || slices.Contains(caps, 53) || strings.Contains(lower, "lyria") || strings.Contains(lower, "tts")
+	info["is_image_model"], info["is_video_model"], info["is_audio_model"] = image, video, audio
 	switch {
-	case containsInt(caps, 21) || strings.Contains(lower, "image") || strings.Contains(lower, "imagen"):
-		return "image"
-	case containsInt(caps, 20) || strings.Contains(lower, "veo"):
-		return "video"
-	case containsInt(caps, 37) || containsInt(caps, 53) || strings.Contains(lower, "lyria") || strings.Contains(lower, "tts"):
-		return "audio"
+	case image:
+		info["category"] = "image"
+	case video:
+		info["category"] = "video"
+	case audio:
+		info["category"] = "audio"
 	case strings.Contains(lower, "lite") || strings.Contains(lower, "8b") || strings.Contains(lower, "flash"):
-		return "flash"
+		info["category"] = "flash"
 	case strings.Contains(lower, "gemma"):
-		return "gemma"
+		info["category"] = "gemma"
 	default:
-		return "flagship"
+		info["category"] = "flagship"
 	}
+	return info
 }
 
 var capabilityNamesMap = map[int]string{
@@ -806,15 +772,6 @@ func capabilityNames(codes []int) []string {
 		}
 	}
 	return out
-}
-
-func containsInt(list []int, v int) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
 
 func anyInts(list []int) []any {
@@ -899,7 +856,7 @@ func (d *Discovery) Models() []map[string]any {
 	defer d.mu.RUnlock()
 	out := make([]map[string]any, 0, len(d.models))
 	for _, m := range d.models {
-		out = append(out, cloneModelMap(m))
+		out = append(out, cloneJSONMap(m))
 	}
 	return out
 }
@@ -909,7 +866,7 @@ func (d *Discovery) GetCachedModelInfo(model string) map[string]any {
 	name := modeldefs.NormalizeModelName(model)
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return cloneModelMap(d.cachedModelLocked(name))
+	return cloneJSONMap(d.cachedModelLocked(name))
 }
 
 // The caller must copy or project the row before releasing the read lock.
@@ -946,7 +903,7 @@ func iterPaidModelRules(raw any) []map[string]any {
 		appendMapRule := func(key string, m map[string]any) {
 			if len(stringSliceAny(m["required_tiers"])) == 0 {
 				if def := defaultTiersForKey(key); len(def) > 0 {
-					cp := cloneModelMap(m)
+					cp := cloneJSONMap(m)
 					cp["required_tiers"] = def
 					out = append(out, cp)
 					return
@@ -1006,7 +963,7 @@ func (d *Discovery) IsPaidModel(model string) bool {
 				return true
 			}
 		}
-		if containsInt(intSliceAny(info["capabilityCodes"]), 20) {
+		if slices.Contains(intSliceAny(info["capabilityCodes"]), 20) {
 			return true
 		}
 		for _, c := range stringSliceAny(info["capabilities"]) {

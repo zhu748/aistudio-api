@@ -106,7 +106,7 @@ func TestCacheReplayUnaryDisconnectAndOneShotAndDedup(t *testing.T) {
 		}, nil
 	}
 	format := func(resp map[string]any) any { return resp }
-	spec := cacheReplaySpec{key: "unary-key-123456", model: "gemini-3.8-flash", protocol: "gemini", stream: false}
+	spec := cacheReplaySpec{key: "unary-key-123456", model: "gemini-3.8-flash"}
 
 	// 1. First client disconnects before upstream completes.
 	tr1 := requestctx.NewTracker(time.Now())
@@ -172,7 +172,7 @@ func TestCacheReplayUnaryDisconnectAndOneShotAndDedup(t *testing.T) {
 	}
 
 	// 4. Concurrent duplicate requests fire only 1 upstream call.
-	specDedup := cacheReplaySpec{key: "dedup-key-123456", model: "gemini-3.8-flash", protocol: "gemini", stream: false}
+	specDedup := cacheReplaySpec{key: "dedup-key-123456", model: "gemini-3.8-flash"}
 	var dedupCalls atomic.Int32
 	dedupGate := make(chan struct{})
 	dedupRun := func(ctx context.Context) (map[string]any, error) {
@@ -237,7 +237,7 @@ func TestCacheReplayStreamBufferOverflowAndOneShot(t *testing.T) {
 		t.Fatal("expected initial miss")
 	}
 	reg.setStreamReady(entry, 0, "", "")
-	chunk, err := formatSSEEventBytes("", map[string]any{
+	payload := map[string]any{
 		"candidates": []any{map[string]any{
 			"content":      map[string]any{"parts": []any{map[string]any{"text": "hi <tag>"}}},
 			"finishReason": "STOP",
@@ -249,14 +249,15 @@ func TestCacheReplayStreamBufferOverflowAndOneShot(t *testing.T) {
 			"cachedContentTokenCount": 150,
 			"totalTokenCount":         240,
 		},
-	})
+	}
+	chunk, err := formatSSEEventBytes("", payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(chunk, []byte("hi <tag>")) {
 		t.Fatalf("formatSSEEventBytes HTML-escaped output: %s", chunk)
 	}
-	if !reg.pushStreamChunk(entry, chunk, true, false) {
+	if !reg.pushStreamChunk(entry, chunk, "", payload, true, false) {
 		t.Fatal("expected pushStreamChunk success")
 	}
 	prodTr := requestctx.NewTracker(time.Now())
@@ -323,7 +324,7 @@ func TestCacheReplayStreamBufferOverflowAndOneShot(t *testing.T) {
 	// Overflow evicts entry immediately when no subscribers remain.
 	over, _ := reg.acquireStream("stream-over", "m", config.CacheReplayConfig(), nil)
 	big := bytes.Repeat([]byte("a"), maxCacheReplayEntryBytes+1)
-	if reg.pushStreamChunk(over, big, false, false) {
+	if reg.pushStreamChunk(over, big, "", nil, false, false) {
 		t.Fatal("expected overflow push with zero subscribers to return false")
 	}
 	if reg.stats()["stream_active"] != 0 && reg.stats()["stream_ready"] != 0 {
@@ -388,5 +389,102 @@ func TestEnhancementsEndpointValidationAndConflict(t *testing.T) {
 	srv.handleEnhancements(staleRec, httptest.NewRequest(http.MethodPut, "/config/enhancements", strings.NewReader(`{"hide_native_thinking":{"enabled":false},"base_revision":"`+rev+`"}`)))
 	if staleRec.Code != 409 {
 		t.Fatalf("stale PUT status = %d, want 409", staleRec.Code)
+	}
+}
+
+func TestDetachedStreamProducerCompletionRemainsReplayable(t *testing.T) {
+	enableCacheReplayConfig(t, "enhancements:\n  cache_replay:\n    enabled: true\n    ttl_seconds: 60\n    max_entries: 10\n")
+	for _, tc := range []struct {
+		name     string
+		canceled bool
+		want     int
+	}{{"completed", false, 1}, {"interrupted", true, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newCacheReplayRegistry()
+			defer reg.close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entry, _ := reg.acquireStream("detached", "fixture", config.CacheReplayConfig(), cancel)
+			reg.setStreamReady(entry, 0, "", "")
+			payload := map[string]any{"candidates": []any{map[string]any{
+				"content":      map[string]any{"parts": []any{map[string]any{"text": "hello"}}},
+				"finishReason": "STOP",
+			}}}
+			frame, err := formatSSEEventBytes("", payload)
+			if err != nil || !reg.pushStreamChunk(entry, frame, "", payload, true, false) {
+				t.Fatal("fixture stream did not produce its terminal result")
+			}
+			if tc.canceled {
+				cancel()
+			}
+			reg.finishStreamProducer(entry, ctx, cancel, false)
+			if ctx.Err() == nil || reg.stats()["stream_ready"] != tc.want {
+				t.Fatalf("completion should release context and preserve only completed results: ctx=%v stats=%v", ctx.Err(), reg.stats())
+			}
+		})
+	}
+}
+
+func TestReplayPruningPreservesActiveAndNewestCompletedEntries(t *testing.T) {
+	reg := newCacheReplayRegistry()
+	now := time.Unix(1000, 0)
+	for key, completed := range map[string]time.Time{
+		"active": {}, "newest": now.Add(-time.Second),
+		"older": now.Add(-5 * time.Second), "expired": now.Add(-time.Minute),
+	} {
+		lifetime := replayLifetime{completedAt: completed, ttl: 10 * time.Second}
+		reg.streams[key] = &replayStreamEntry{replayLifetime: lifetime, hasContent: true, chunks: []replayChunk{{data: []byte("x")}}}
+		reg.complete[key] = &replayCompleteEntry{replayLifetime: lifetime}
+	}
+	pruneReplayEntries(reg.streams, now, 2)
+	pruneReplayEntries(reg.complete, now, 2)
+	if len(reg.streams) != 2 || reg.streams["active"] == nil || reg.streams["newest"] == nil ||
+		len(reg.complete) != 2 || reg.complete["active"] == nil || reg.complete["newest"] == nil {
+		t.Fatalf("expected only active and newest completed: streams=%v complete=%v", reg.streams, reg.complete)
+	}
+}
+
+func TestReplayMetadataDoesNotLookLikeContentEvent(t *testing.T) {
+	reg := newCacheReplayRegistry()
+	entry, _ := reg.acquireStream("fixture", "fixture", config.CacheReplaySettings{}, nil)
+	payload := map[string]any{
+		"type": "response.created", "response": map[string]any{
+			"metadata": map[string]any{"note": "event: response.output_text.delta"},
+		},
+	}
+	frame, err := formatSSEEventBytes("response.created", payload)
+	if err != nil || !reg.pushStreamChunk(entry, frame, "response.created", payload, false, false) {
+		t.Fatalf("recording metadata event failed: %v", err)
+	}
+	if entry.hasContent {
+		t.Fatal("ordinary metadata text was mistaken for an actual content event")
+	}
+}
+
+func TestEncodedReplayEventsKeepProtocolContentAndOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		event   string
+		payload map[string]any
+		content bool
+	}{
+		{"", map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "hello <&>"}}}}}}, true},
+		{"", map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"role": "assistant", "content": ""}}}}, false},
+		{"", map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"id": "fixture"}}}}}}, true},
+		{"message_delta", map[string]any{"usage": map[string]any{"output_tokens": 5}}, false},
+		{"content_block_delta", map[string]any{"delta": map[string]any{"thinking": "example"}}, true},
+		{"response.output_text.delta", map[string]any{"delta": "hello <&>"}, true},
+		{"response.reasoning_summary_text.delta", map[string]any{"delta": "analysis"}, true},
+		{"response.created", map[string]any{"response": map[string]any{"metadata": map[string]any{"label": "event: content_block_delta"}}}, false},
+	} {
+		reg := newCacheReplayRegistry()
+		entry, _ := reg.acquireStream("fixture", "fixture", config.CacheReplaySettings{}, nil)
+		data, err := formatSSEEventBytes(tc.event, tc.payload)
+		if err != nil || !reg.pushStreamChunk(entry, data, tc.event, tc.payload, false, false) {
+			t.Fatalf("record %s: %v", tc.event, err)
+		}
+		if len(entry.chunks) != 1 || entry.hasContent != tc.content ||
+			&entry.chunks[0].data[0] != &data[0] || !bytes.HasSuffix(data, []byte("\n\n")) || bytes.Contains(data, []byte(`\u003c`)) {
+			t.Fatalf("wrong protocol event %s: %q, content=%t", tc.event, data, entry.hasContent)
+		}
 	}
 }

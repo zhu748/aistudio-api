@@ -357,13 +357,8 @@ func HasBufferedOutput(resp map[string]any) bool {
 		cm := asMap(c)
 		content := pickMap(cm, "content")
 		for _, p := range pickList(content, "parts") {
-			pm := asMap(p)
-			for _, key := range []string{"text", "inlineData", "fileData", "videoMetadata", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"} {
-				if v, ok := pm[key]; ok && v != nil {
-					if s, ok := v.(string); !ok || s != "" {
-						return true
-					}
-				}
+			if partHasContent(asMap(p)) {
+				return true
 			}
 		}
 	}

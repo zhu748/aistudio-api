@@ -589,7 +589,7 @@ export const useAccountsStore = defineStore('accounts', () => {
       } catch (err) {
         if (err instanceof ApiError && err.code === 'preset_not_found') failure = '方案已不存在。'
         else if (checkedUnsupported(err)) failure = presetUpgrade
-        else if (err instanceof ApiError && err.status >= 400 && err.status < 500) failure = err.detail || '删除方案失败，请重新核对。'
+        else if (err instanceof ApiError && err.status >= 400 && err.status < 500) failure = err.message || '删除方案失败，请重新核对。'
         else failure = '未能确认方案删除结果，请核对最新列表。'
       }
       if (session !== getTokenGeneration()) return false

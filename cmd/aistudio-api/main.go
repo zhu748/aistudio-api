@@ -210,10 +210,7 @@ func run(portOverride int) error {
 	}
 
 	cookieCommit := func(id string, before, updated map[string]string) ([]string, error) {
-		if session != nil {
-			return session.CommitCookieRotation(store, id, before, updated)
-		}
-		return store.CommitCookieRotation(id, before, updated)
+		return session.CommitCookieRotation(store, id, before, updated)
 	}
 	keepaliveMgr := accounts.NewKeepaliveManager(
 		store,

@@ -253,3 +253,19 @@ func TestClaudeModelLifecycle(t *testing.T) {
 		t.Fatalf("list/retrieve mismatch: list %#v, retrieve HTTP %d %#v", model, resp.StatusCode, lookup)
 	}
 }
+
+func TestGeminiCatalogRejectsMalformedCursorInsteadOfServingFirstPage(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	for path, want := range map[string]int{
+		"/v1beta/models?pageSize=1&pageToken=%zz": http.StatusBadRequest,
+		"/v1beta/modelsgemini-4-argon":            http.StatusNotFound,
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("x-goog-api-key", "sk-test-key")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Errorf("%s: status %d, want %d", path, rec.Code, want)
+		}
+	}
+}

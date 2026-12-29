@@ -266,3 +266,105 @@ func TestWriteYAMLFileBindMountFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestKeepaliveURLWithAtSignOutsideAuthority(t *testing.T) {
+	for _, raw := range []string{"https://example.com?to=a@b", "https://example.com#@target"} {
+		if _, ok := ValidateKeepaliveURL(raw, false); !ok {
+			t.Errorf("rejected URL without userinfo: %q", raw)
+		}
+	}
+	for _, raw := range []string{"https://@example.com?to=a@b", "https://user@example.com/?ok=yes"} {
+		if _, ok := ValidateKeepaliveURL(raw, false); ok {
+			t.Errorf("accepted URL with userinfo: %q", raw)
+		}
+	}
+}
+
+func TestFractionalYAMLIntervalsAndRetentionUseIntegerDefaults(t *testing.T) {
+	withTempConfig(t, `
+network:
+  keepalive_interval: 7.9
+  disconnect_grace_seconds: 3.9
+cookie_keepalive:
+  interval_minutes: 1.9
+logging:
+  upstream_snapshot_keep: 0.9
+enhancements:
+  cache_replay:
+    ttl_seconds: 35.9
+    max_entries: 3.9
+`)
+	for _, key := range []string{"AISTUDIO_KEEPALIVE_INTERVAL", "AISTUDIO_DISCONNECT_GRACE_SECONDS", "AISTUDIO_COOKIE_KEEPALIVE_INTERVAL_MINUTES", "AISTUDIO_UPSTREAM_SNAPSHOT_KEEP"} {
+		t.Setenv(key, "")
+	}
+	snap := Read()
+	network := snap.Document["network"].(map[string]any)
+	if got := KeepaliveFromYAML(network).Interval; got != 60 {
+		t.Errorf("fractional keepalive interval truncated to %d; want default 60", got)
+	}
+	if got, source := DisconnectGrace(network); got != 0 || source != "invalid" {
+		t.Errorf("invalid reconnect window: %d, %s", got, source)
+	}
+	if got := snap.CookieKeepalive().IntervalMinutes; got != 15 {
+		t.Errorf("fractional cookie keepalive interval truncated to %d; want default 15", got)
+	}
+	if got := snap.Logging().UpstreamSnapshotKeep; got != 10 {
+		t.Errorf("fractional snapshot retention truncated to %d; want default 10", got)
+	}
+	if got := CacheReplayConfigFrom(snap); got != DefaultCacheReplaySettings() {
+		t.Errorf("fractional replay settings: %+v", got)
+	}
+}
+
+func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
+	const old, next = "setting: old\n", "setting: new-value\n"
+	path := withTempConfig(t, old)
+	if Read().Document["setting"] != "old" {
+		t.Fatal("initial configuration not loaded")
+	}
+	stop := make(chan struct{})
+	broken := make(chan Snapshot, 1)
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				snap := Read()
+				if snap.Raw != old && snap.Raw != next {
+					select {
+					case broken <- snap:
+					default:
+					}
+					return
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stop)
+		readers.Wait()
+		select {
+		case invalid := <-broken:
+			t.Errorf("runtime published a partially written generation: %q", invalid.Raw)
+		default:
+		}
+	}()
+	for i := range 128 {
+		raw := old
+		if i%2 == 0 {
+			raw = next
+		}
+		if err := writeYAMLFile(path, []byte(raw), func(string, string) error { return syscall.EBUSY }); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case invalid := <-broken:
+			t.Fatalf("runtime published a partially written generation: %q", invalid.Raw)
+		default:
+		}
+	}
+}

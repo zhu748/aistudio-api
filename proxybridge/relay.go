@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// relay 空闲回收窗口（2026-11 P2-7，测试可缩短）：
+// relay 空闲回收窗口：
 //
 // 双向拷贝此前只在第一个方向「带错误」返回时才关闭两侧连接。半关闭语义下
 // （对端正常 EOF、CloseWrite 成功、返回 nil），另一方向的 io.Copy 在静默
@@ -18,7 +18,7 @@ import (
 // 后无响应」。每个挂死连接占住 1 个 goroutine、上游数据连接、控制连接以及
 // 匿名路径的持续续期任务，128 个槽位被逐个耗尽后新连接全部进入拒绝路径，
 // 进程无法自愈，表现为难以定位的「代理越来越慢直到不可用」。
-var (
+const (
 	// 半关闭后剩余方向的无流量回收窗口。
 	relayHalfCloseIdle = 5 * time.Minute
 	// 从未搬运过任何字节的连接回收窗口：真实客户端在 SOCKS 应答后立即
@@ -27,22 +27,6 @@ var (
 	// 看门狗轮询间隔。
 	relayIdleCheck = 15 * time.Second
 )
-
-// relayIdleTimeouts 把看门狗的三个时间参数按值传递（2026-11 修复）：
-// 旧测试直接改写上面的包级变量来缩窗，而上一测试遗留的看门狗
-// goroutine 仍在读同一变量，`go test -race` 实锤数据竞争。
-// 参数只在本结构体里流转，测试注入缩窗值，包级变量回归纯只读。
-type relayIdleTimeouts struct {
-	check     time.Duration
-	firstByte time.Duration
-	halfClose time.Duration
-}
-
-var defaultRelayIdleTimeouts = relayIdleTimeouts{
-	check:     relayIdleCheck,
-	firstByte: relayFirstByteIdle,
-	halfClose: relayHalfCloseIdle,
-}
 
 // countingConn 统计经手字节数：任一方向有真实流量即视为活跃。
 type countingConn struct {
@@ -86,17 +70,16 @@ func (c countingConn) CloseWrite() error {
 	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return closer.CloseWrite()
 	}
-	c.Conn.Close()
-	return nil
+	return c.Conn.Close()
 }
 
 // relayIdleWatchdog 只回收「确认静默」的连接：从未有过流量
-// （idle.firstByte），或半关闭后长时间无新字节（idle.halfClose）。
+// （relayFirstByteIdle），或半关闭后长时间无新字节（relayHalfCloseIdle）。
 // 两侧都打开且有过流量的静默是合法场景——非流式 4K 生图在响应就绪前
 // 可静默 10 分钟以上——不做中途闲置回收，避免误杀慢生成。
 func relayIdleWatchdog(a, b net.Conn, activity *atomic.Int64, halfClosed *atomic.Bool,
-	started time.Time, finished <-chan struct{}, idle relayIdleTimeouts) {
-	ticker := time.NewTicker(idle.check)
+	started time.Time, finished <-chan struct{}) {
+	ticker := time.NewTicker(relayIdleCheck)
 	defer ticker.Stop()
 	lastCount := activity.Load()
 	// 半关闭静默窗口的起点：首次观察到 halfClosed 的那轮 tick。
@@ -113,7 +96,7 @@ func relayIdleWatchdog(a, b net.Conn, activity *atomic.Int64, halfClosed *atomic
 				halfClosedSince = time.Time{}
 				continue
 			}
-			if cur == 0 && now.Sub(started) >= idle.firstByte {
+			if cur == 0 && now.Sub(started) >= relayFirstByteIdle {
 				a.Close()
 				b.Close()
 				return
@@ -123,7 +106,7 @@ func relayIdleWatchdog(a, b net.Conn, activity *atomic.Int64, halfClosed *atomic
 					halfClosedSince = now
 					continue
 				}
-				if now.Sub(halfClosedSince) >= idle.halfClose {
+				if now.Sub(halfClosedSince) >= relayHalfCloseIdle {
 					a.Close()
 					b.Close()
 					return
@@ -134,23 +117,15 @@ func relayIdleWatchdog(a, b net.Conn, activity *atomic.Int64, halfClosed *atomic
 }
 
 func relay(a, b net.Conn) {
-	relayWithIdleTimeouts(a, b, defaultRelayIdleTimeouts)
-}
-
-func relayWithIdleTimeouts(a, b net.Conn, idle relayIdleTimeouts) {
 	var activity atomic.Int64
 	var halfClosed atomic.Bool
 	ca := countingConn{Conn: a, counter: &activity}
 	cb := countingConn{Conn: b, counter: &activity}
 	done := make(chan error, 2)
-	copyTo := func(dst, src net.Conn) {
+	copyTo := func(dst, src countingConn) {
 		_, err := io.Copy(dst, src)
-		if closer, ok := dst.(interface{ CloseWrite() error }); ok {
-			if closeErr := closer.CloseWrite(); err == nil {
-				err = closeErr
-			}
-		} else {
-			dst.Close()
+		if err == nil {
+			err = dst.CloseWrite()
 		}
 		done <- err
 	}
@@ -161,7 +136,7 @@ func relayWithIdleTimeouts(a, b net.Conn, idle relayIdleTimeouts) {
 	// 看门狗必须在首次 done 之前启动：两侧都打开但从未有流量的死连接
 	// 正是 done 永远不来的场景——旧实现先等 first 再启动看门狗，恰好
 	// 回收不了它存在的唯一理由（never-started 死连接）。
-	go relayIdleWatchdog(a, b, &activity, &halfClosed, time.Now(), finished, idle)
+	go relayIdleWatchdog(a, b, &activity, &halfClosed, time.Now(), finished)
 	first := <-done
 	if first == nil {
 		halfClosed.Store(true)

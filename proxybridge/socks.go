@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -39,8 +40,6 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc) error
 	// other incoming connection) for the full 5-second refusal deadline.
 	// Beyond the pool, saturated connections are dropped without a reply.
 	refusals := make(chan struct{}, 64)
-	var refusers sync.WaitGroup
-	defer refusers.Wait()
 	// ENG-P2-2：瞬时 accept 错误有界退避重试（100ms × 10 次，成功即复位
 	// 计数）；仅持续性错误（listener 真正不可用）才终止进程。
 	transientAccepts := 0
@@ -62,35 +61,29 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc) error
 			return errors.New("accept_failed")
 		}
 		transientAccepts = 0
+		permit := slots
+		handle := func() { handleSOCKS(ctx, conn, dial) }
 		select {
 		case slots <- struct{}{}:
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				defer func() { <-slots }()
-				defer conn.Close()
-				stop := context.AfterFunc(ctx, func() { conn.Close() })
-				defer stop()
-				handleSOCKS(ctx, conn, dial)
-			}()
 		default:
-			// Overloaded: finish enough of the SOCKS exchange to
-			// reply with a real failure code instead of a bare
-			// reset, so the Python side can tell proxy saturation
-			// apart from a network error and fail over correctly.
+			permit = refusals
+			handle = func() { refuseOverloaded(conn) }
 			select {
 			case refusals <- struct{}{}:
-				refusers.Add(1)
-				go func() {
-					defer refusers.Done()
-					defer func() { <-refusals }()
-					defer conn.Close()
-					refuseOverloaded(conn)
-				}()
 			default:
 				conn.Close()
+				continue
 			}
 		}
+		// Refusals are workers too: they must observe cancellation and be
+		// joined only after active connections have been told to close.
+		workers.Go(func() {
+			defer func() { <-permit }()
+			defer conn.Close()
+			stop := context.AfterFunc(ctx, func() { conn.Close() })
+			defer stop()
+			handle()
+		})
 	}
 }
 
@@ -99,21 +92,23 @@ func socksReply(conn net.Conn, code byte) error {
 	return err
 }
 
-// readSOCKSGreeting consumes the SOCKS5 client greeting (version + method
-// list) and returns the offered methods. Shared by handleSOCKS and
-// refuseOverloaded so both parse the wire format identically (2026-11
-// review convergence: previously duplicated). The caller is responsible for
-// having set a deadline on conn.
-func readSOCKSGreeting(conn net.Conn) ([]byte, bool) {
-	header := make([]byte, 2)
-	if _, err := io.ReadFull(conn, header); err != nil || header[0] != 5 || header[1] == 0 {
-		return nil, false
+// negotiateNoAuth consumes a SOCKS5 greeting and answers its method request.
+// The caller sets the deadline before calling.
+func negotiateNoAuth(conn net.Conn) bool {
+	var header [2]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil || header[0] != 5 || header[1] == 0 {
+		return false
 	}
 	methods := make([]byte, int(header[1]))
 	if _, err := io.ReadFull(conn, methods); err != nil {
-		return nil, false
+		return false
 	}
-	return methods, true
+	if !slices.Contains(methods, 0) {
+		conn.Write([]byte{5, 255})
+		return false
+	}
+	_, err := conn.Write([]byte{5, 0})
+	return err == nil
 }
 
 // refuseOverloaded answers a CONNECT with "general SOCKS server failure"
@@ -121,19 +116,7 @@ func readSOCKSGreeting(conn net.Conn) ([]byte, bool) {
 // error just drops the connection.
 func refuseOverloaded(conn net.Conn) {
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	methods, ok := readSOCKSGreeting(conn)
-	if !ok {
-		return
-	}
-	found := false
-	for _, method := range methods {
-		found = found || method == 0
-	}
-	if !found {
-		conn.Write([]byte{5, 255})
-		return
-	}
-	if _, err := conn.Write([]byte{5, 0}); err != nil {
+	if !negotiateNoAuth(conn) {
 		return
 	}
 	request := make([]byte, 4)
@@ -146,19 +129,7 @@ func refuseOverloaded(conn net.Conn) {
 
 func handleSOCKS(ctx context.Context, conn net.Conn, dial dialFunc) {
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
-	methods, ok := readSOCKSGreeting(conn)
-	if !ok {
-		return
-	}
-	found := false
-	for _, method := range methods {
-		found = found || method == 0
-	}
-	if !found {
-		conn.Write([]byte{5, 255})
-		return
-	}
-	if _, err := conn.Write([]byte{5, 0}); err != nil {
+	if !negotiateNoAuth(conn) {
 		return
 	}
 	request := make([]byte, 4)

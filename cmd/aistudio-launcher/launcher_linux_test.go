@@ -49,23 +49,31 @@ func absent(t *testing.T, path string) {
 
 type fixtureRelease struct {
 	release
-	binary []byte
+	binary    []byte
+	ociDigest string
+	routes    map[string][]byte // immutable OCI fixture, shared by independent subtests
 }
 
-func (f fixtureRelease) index() []byte {
+func newFixtureRelease(r release, binary []byte) fixtureRelease {
+	routes := map[string][]byte{anonymous: []byte(`{"token":"public-read"}`)}
 	layers := []layer{}
 	for _, obj := range []struct {
 		name, media string
 		data        []byte
-	}{{asset, "application/octet-stream", f.binary}, {asset + ".json", "application/json", f.raw}, {asset + ".bundle.json", bundleMedia, f.sig}} {
-		layers = append(layers, layer{obj.media, "sha256:" + digest(obj.data), int64(len(obj.data)), map[string]string{"org.opencontainers.image.title": obj.name}})
+	}{{asset, "application/octet-stream", binary}, {asset + ".json", "application/json", r.raw}, {asset + ".bundle.json", bundleMedia, r.sig}} {
+		d := "sha256:" + digest(obj.data)
+		layers = append(layers, layer{obj.media, d, int64(len(obj.data)), map[string]string{"org.opencontainers.image.title": obj.name}})
+		routes[registry+"blobs/"+d] = obj.data
 	}
-	b, _ := json.Marshal(map[string]any{"schemaVersion": 2, "mediaType": manifestMedia, "artifactType": nativeMedia, "layers": layers})
-	return b
+	index, _ := json.Marshal(map[string]any{"schemaVersion": 2, "mediaType": manifestMedia, "artifactType": nativeMedia, "layers": layers})
+	ociDigest := digest(index)
+	routes[registry+"manifests/sha256:"+ociDigest] = index
+	routes[registry+fmt.Sprintf("manifests/native-%s-%d-%d-%s", r.Commit, r.RunID, r.Attempt, runtime.GOARCH)] = index
+	return fixtureRelease{r, binary, ociDigest, routes}
 }
 
 func (f fixtureRelease) prepare() nativeupdate.Request {
-	return nativeupdate.Request{Action: "prepare", Tag: f.Tag, Commit: f.Commit, RunID: f.RunID, Attempt: f.Attempt, Digest: digest(f.index())}
+	return nativeupdate.Request{Action: "prepare", Tag: f.Tag, Commit: f.Commit, RunID: f.RunID, Attempt: f.Attempt, Digest: f.ociDigest}
 }
 
 func (f fixtureRelease) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -97,14 +105,8 @@ func (f fixtureRelease) RoundTrip(req *http.Request) (*http.Response, error) {
 		data, _ := json.Marshal(value)
 		return &http.Response{StatusCode: 200, ContentLength: int64(len(data)), Body: io.NopCloser(bytes.NewReader(data)), Header: make(http.Header)}, nil
 	}
-	ref := fmt.Sprintf("native-%s-%d-%d-%s", f.Commit, f.RunID, f.Attempt, runtime.GOARCH)
-	index := f.index()
 	address := req.URL.String()
-	data, ok := map[string][]byte{
-		anonymous:                     []byte(`{"token":"public-read"}`),
-		registry + "manifests/" + ref: index, registry + "manifests/sha256:" + digest(index): index,
-		registry + "blobs/sha256:" + digest(f.binary): f.binary, registry + "blobs/sha256:" + digest(f.raw): f.raw, registry + "blobs/sha256:" + digest(f.sig): f.sig,
-	}[address]
+	data, ok := f.routes[address]
 	want := "Bearer public-read"
 	if address == anonymous {
 		want = ""
@@ -161,7 +163,7 @@ func testReleases(t *testing.T) (ed25519.PrivateKey, fixtureRelease, fixtureRele
 		m := manifest{serial(tag) + 100, 1, 2, 1, nativeupdate.Repo, tag, runtime.GOOS, runtime.GOARCH, sha, hex.EncodeToString(h[:]), int64(len(b))}
 		raw, err := json.Marshal(m)
 		must(t, err)
-		return fixtureRelease{release{m, raw, ed25519.Sign(priv, raw)}, b}
+		return newFixtureRelease(release{m, raw, ed25519.Sign(priv, raw)}, b)
 	}
 	return priv, build("build-1"), build("build-2")
 }
@@ -190,7 +192,34 @@ func installFixture(t *testing.T, priv ed25519.PrivateKey, old, next fixtureRele
 
 func TestSignedNativeLifecycle(t *testing.T) {
 	priv, old, next := testReleases(t)
+	t.Run("first-install-journal-failure-allows-retry", func(t *testing.T) {
+		t.Parallel()
+		l := &launcher{base: t.TempDir(), client: &http.Client{Transport: old}}
+		tempState := filepath.Join(l.base, ".state.tmp")
+		injectFailure := true
+		l.verifier = func(m manifest, raw, bundle []byte) error {
+			if !ed25519.Verify(priv.Public().(ed25519.PublicKey), raw, bundle) {
+				return errRelease
+			}
+			// The seed exists only during the final local verification.
+			if _, err := os.Stat(filepath.Join(l.base, "seed")); injectFailure && err == nil {
+				must(t, os.Mkdir(tempState, 0700))
+			}
+			return nil
+		}
+		trust := func(context.Context) ([]byte, error) { return []byte(`{"mediaType":"test-only"}`), nil }
+		if err := l.installCurrent(t.Context(), trust); err == nil {
+			t.Fatal("installed despite an unwritable journal")
+		}
+		absent(t, filepath.Join(l.base, old.Tag))
+		absent(t, filepath.Join(l.base, "state.json"))
+		absent(t, filepath.Join(l.base, rootName))
+		must(t, os.Remove(tempState))
+		injectFailure = false
+		must(t, l.installCurrent(t.Context(), trust))
+	})
 	t.Run("reject-wrong-signature-platform-version", func(t *testing.T) {
+		t.Parallel()
 		l := installFixture(t, priv, old, next)
 		if _, err := l.signed(next.raw, old.sig); err == nil {
 			t.Fatal("accepted wrong signature")
@@ -249,6 +278,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 		}
 	})
 	t.Run("old-key-installation-and-stale-reference", func(t *testing.T) {
+		t.Parallel()
 		l := installFixture(t, priv, old, next)
 		for _, change := range []func(*nativeupdate.Request){
 			func(q *nativeupdate.Request) { q.Digest = strings.Repeat("a", 64) },
@@ -272,6 +302,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 		}
 	})
 	t.Run("activation-journal-unwritable", func(t *testing.T) {
+		t.Parallel()
 		l := installFixture(t, priv, old, next)
 		conn, peer := net.Pipe()
 		defer peer.Close()
@@ -315,6 +346,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 		}
 	})
 	t.Run("lost-private-ack", func(t *testing.T) {
+		t.Parallel()
 		l := installFixture(t, priv, old, next)
 		// The old gateway times out while the launcher is saving its journal.
 		// A closed peer cannot accept the activation reply.
@@ -347,13 +379,17 @@ func TestSignedNativeLifecycle(t *testing.T) {
 	})
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("launch-failure=%t", fail), func(t *testing.T) {
+			// The parent schedules our two subtests before either starts the
+			// child. Reserve distinct ports until each fixture is ready.
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			must(t, err)
+			t.Cleanup(func() { _ = listener.Close() })
+			t.Parallel()
 			l := installFixture(t, priv, old, next)
 			lock, err := acquire(l.base)
 			must(t, err)
 			defer lock.Close()
 			l.lock = lock
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			must(t, err)
 			l.port = fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 			must(t, listener.Close())
 			runtimeDir := filepath.Join(l.base, "runtime")
@@ -366,7 +402,11 @@ func TestSignedNativeLifecycle(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- l.serve(ctx) }()
+			go func() {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				done <- l.serve(ctx)
+			}()
 			for {
 				select {
 				case err := <-done:
@@ -397,6 +437,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 	}
 	for _, phase := range []string{"prepared", "probation", "committed", "partial-cleanup", "cleanup-warning"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			l := installFixture(t, priv, old, next)
 			_, err := l.prepare(t.Context(), next.prepare())
 			must(t, err)

@@ -153,3 +153,50 @@ func TestMaskJSONNestedAndScalarValues(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactProxyCredentialForms(t *testing.T) {
+	for _, input := range []string{
+		"proxy.example.com:1080:fixture-user:fixture-password",
+		"proxy.example.com:1080:fixture-user:password with a fixture-password suffix",
+		"127.0.0.1:80:fixture-user:fixture-password",
+		"configured proxy localhost:8080:fixture-user:fixture-password",
+		"fixture-user:fixture-password@[::1]:8080",
+		"configured fixture-user:fixture-password@[2001:db8::1]:443",
+	} {
+		got := RedactText(input)
+		if strings.Contains(got, "fixture-user") || strings.Contains(got, "fixture-password") {
+			t.Errorf("proxy credentials survived: %q", got)
+		}
+	}
+}
+
+// The fast prefilters may admit extra candidates but must never hide a
+// credential the complete expression used to recognize.
+func TestRedactionPrefiltersAdmitAllCredentialForms(t *testing.T) {
+	names := []string{"password", "passwd", "secret", "api_key", "API-KEY", "access_token", "refresh-token", "sessiontoken",
+		"SAPISIDHASH", "SAPIſID", "__Secure-1PAPISID", "__Secure-3PSIDTſ", "__Secure-1PSIDCC", "__Host-3PLSID",
+		"__Host-GAPſ", "__Secure-STRP", "__Secure-OSID", "OSID", "LSID", "HSID", "SSID", "APISID", "SIDCC", "NID", "SID"}
+	for _, name := range names {
+		for _, sep := range []string{":", "=", " \t=", "\n:"} {
+			for _, candidate := range []string{strings.ToLower(name), strings.ToUpper(name), name} {
+				text := "ordinary field=x | " + candidate + sep + "fixture"
+				if !namedSecretRe.MatchString(text) || !hasCredentialSuffix(text, ":=", namedSecretSuffixes[:]...) || strings.Contains(RedactText(text), "fixture") {
+					t.Errorf("named credential not protected: %q", text)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct{ header, suffix string }{
+		{"Authorization", "on"}, {"PROXY-AUTHORIZATION", "on"}, {"CooKie", "ie"}, {"Set-Cookie", "ie"},
+	} {
+		text := tc.header + ": fixture"
+		if !hasCredentialSuffix(text, ":", tc.suffix) || strings.Contains(RedactText(text), "fixture") {
+			t.Errorf("header credential not protected: %q", text)
+		}
+	}
+	for _, text := range []string{"proxy:1:user:pass", "a.example:65535:user:pass", "before proxy:8080:u:p after", "host:80:user:password with spaces"} {
+		if !hasProxyPortSeparator(text) || !colonProxyRe.MatchString(text) {
+			t.Errorf("proxy prefilter rejected %q", text)
+		}
+	}
+}

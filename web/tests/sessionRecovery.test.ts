@@ -1,3 +1,4 @@
+import { preserveGlobals } from './browserGlobals.ts'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -8,7 +9,7 @@ import { useAuthStore } from '../src/stores/auth.ts'
 
 // Real store + request wrapper. Only fetch and browser storage are local fixtures.
 const key = 'asp_api_token'
-const saved = ['localStorage', 'sessionStorage', 'fetch', 'window'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
+const restoreGlobals = preserveGlobals('localStorage', 'sessionStorage', 'fetch', 'window', 'document')
 function install(k: string, value: unknown) {
   Object.defineProperty(globalThis, k, { configurable: true, writable: true, value })
 }
@@ -45,10 +46,7 @@ beforeEach(() => {
 afterEach(() => {
   setUnauthorizedHandler(null)
   const unused = steps.splice(0)
-  for (const [k, d] of saved) {
-    if (d) Object.defineProperty(globalThis, k, d)
-    else Reflect.deleteProperty(globalThis, k)
-  }
+  restoreGlobals()
   expect(unused).toEqual([])
   expect(mismatches.splice(0)).toEqual([])
 })
@@ -95,6 +93,18 @@ test('only an authoritative current verify 401 clears both stores, including leg
   expect([auth.state, auth.token, getToken(), localStorage.getItem(key), sessionStorage.getItem(key)]).toEqual(['required', '', '', null, null])
   next('/auth/check', enabled)
   expect(await check(auth)).toBe(false) // no further verify without a token
+})
+
+test('a stale tab clears its rejected token without removing a newer login persisted by another tab', async () => {
+  const auth = useAuthStore()
+  next('/auth/check', enabled)
+  const verify = hold('/auth/verify')
+  const checking = check(auth)
+  await verify.started
+  localStorage.setItem(key, 'other-tab-session')
+  verify.release(json(401))
+  expect(await checking).toBe(false)
+  expect([auth.token, getToken(), localStorage.getItem(key)]).toEqual(['', '', 'other-tab-session'])
 })
 
 test.each(['check', 'verify'])('logout invalidates pending shared %s and disallows stale success', async phase => {
@@ -260,6 +270,23 @@ test.each(['logout', 'new login'])('an old navigation cannot adopt the decision 
   await navigation
   expect(router.currentRoute.value.fullPath).toBe(login)
   expect(auth.state).toBe(action === 'logout' ? 'required' : 'verified')
+})
+
+test('a cancelled navigation preserves the title of the displayed page', async () => {
+  const component = { render() { return null } }
+  install('document', { title: 'initial' })
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/', name: 'dashboard', meta: { title: '控制面板' }, component },
+    { path: '/settings', name: 'settings', meta: { title: '系统配置' }, component },
+  ] })
+  useAuthStore().state = 'verified'
+  installSessionGuard(router)
+  await router.push('/')
+  expect(document.title).toBe('控制面板 - AI Studio Gateway')
+  router.beforeEach(to => to.name !== 'settings')
+  await router.push('/settings')
+  expect(router.currentRoute.value.name).toBe('dashboard')
+  expect(document.title).toBe('控制面板 - AI Studio Gateway')
 })
 
 test('login redirect uses the original in-app destination, not the login page itself', async () => {

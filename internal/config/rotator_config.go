@@ -338,8 +338,8 @@ func DetectRotatorDrift(doc map[string]any) []RotatorDriftItem {
 					missingRules = append(missingRules, rk)
 					continue
 				}
-				if defTok, ok := asIntOK(defRule["daily_token_limit"]); ok && defTok > 0 {
-					if curTok, hasTok := asIntOK(curRule["daily_token_limit"]); !hasTok || curTok <= 0 {
+				if defTok, ok := parseConfigInt(defRule["daily_token_limit"]); ok && defTok > 0 {
+					if curTok, hasTok := parseConfigInt(curRule["daily_token_limit"]); !hasTok || curTok <= 0 {
 						missingTokenRules = append(missingTokenRules, rk)
 					}
 				}

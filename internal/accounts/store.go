@@ -23,20 +23,11 @@ import (
 	"aistudioapi/internal/transport"
 )
 
-func cloneStringPtr(p *string) *string {
+func clonePtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}
-	v := *p
-	return &v
-}
-
-func cloneFloatPtr(p *float64) *float64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
+	return new(*p)
 }
 
 func cloneMeta(m *Meta) Meta {
@@ -44,12 +35,12 @@ func cloneMeta(m *Meta) Meta {
 		return Meta{}
 	}
 	cp := *m
-	cp.Email = cloneStringPtr(m.Email)
-	cp.LastUsed = cloneStringPtr(m.LastUsed)
-	cp.CookieID = cloneStringPtr(m.CookieID)
-	cp.TierCheckedAt = cloneFloatPtr(m.TierCheckedAt)
-	cp.LastRotatedAt = cloneFloatPtr(m.LastRotatedAt)
-	cp.ProxyURL = cloneStringPtr(m.ProxyURL)
+	cp.Email = clonePtr(m.Email)
+	cp.LastUsed = clonePtr(m.LastUsed)
+	cp.CookieID = clonePtr(m.CookieID)
+	cp.TierCheckedAt = clonePtr(m.TierCheckedAt)
+	cp.LastRotatedAt = clonePtr(m.LastRotatedAt)
+	cp.ProxyURL = clonePtr(m.ProxyURL)
 	return cp
 }
 
@@ -111,11 +102,7 @@ func (m Meta) EditInstance() string { return m.editInstance }
 
 // FieldEdits returns detached overrides only for previously edited rows.
 func (m Meta) FieldEdits() *FieldEdits {
-	if m.edits == nil {
-		return nil
-	}
-	fields := *m.edits
-	return &fields
+	return clonePtr(m.edits)
 }
 
 func (m Meta) EditRevision(field string) string {
@@ -235,10 +222,15 @@ var (
 
 // IsValidAccountID validates an account ID and blocks path traversal tokens.
 func IsValidAccountID(id string) bool {
-	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) {
+	if !idPattern.MatchString(id) || id == "." || strings.Contains(id, "..") {
 		return false
 	}
-	return idPattern.MatchString(id)
+	// The registry and presets names are also store files, not account directories.
+	switch strings.ToLower(strings.TrimRight(id, ".")) {
+	case "registry.json", "presets.json":
+		return false
+	}
+	return true
 }
 
 // NewStore opens (or initializes) the account directory.
@@ -364,7 +356,7 @@ func (s *Store) loadRegistry() error {
 		}
 		meta, err := metaFromMap(id, raw)
 		if err != nil {
-			continue
+			return s.quarantineError(path, "registry", err)
 		}
 		s.resetEditTarget(meta)
 		s.accounts[meta.ID] = meta
@@ -450,8 +442,10 @@ func (s *Store) quarantineError(path, kind string, cause error) error {
 
 func metaFromMap(id string, raw map[string]any) (*Meta, error) {
 	m := &Meta{ID: id, AuthUser: "0", Tier: "Free", Enabled: true, Group: "default"}
-	if v, ok := raw["id"].(string); ok && v != "" {
-		m.ID = v
+	// The registry key names the directory on disk. An embedded ID cannot
+	// redirect it to another account, even if both strings are valid IDs.
+	if v := raw["id"]; v != nil && v != "" && v != id {
+		return nil, errors.New("account registry contains conflicting identifiers")
 	}
 	m.Source, _ = raw["source"].(string)
 	m.Name, _ = raw["name"].(string)
@@ -784,16 +778,14 @@ func (s *Store) createLocked(meta Meta, cookies map[string]string) error {
 		_ = os.RemoveAll(filepath.Join(s.dir, meta.ID))
 		return err
 	}
-	prevOrder := append([]string(nil), s.order...)
 	s.accounts[meta.ID] = &meta
-	s.order = append(s.order, meta.ID)
-	sort.Strings(s.order)
 	if err := s.saveRegistryLocked(); err != nil {
 		delete(s.accounts, meta.ID)
-		s.order = prevOrder
 		_ = os.RemoveAll(filepath.Join(s.dir, meta.ID))
 		return err
 	}
+	i, _ := slices.BinarySearch(s.order, meta.ID)
+	s.order = slices.Insert(s.order, i, meta.ID)
 	return nil
 }
 
@@ -1163,7 +1155,7 @@ func (s *Store) CommitAccountProbe(before Meta, cookies map[string]string, email
 	if tier != "" {
 		next.Tier = tier
 		if checkedAt != nil {
-			next.TierCheckedAt = cloneFloatPtr(checkedAt)
+			next.TierCheckedAt = clonePtr(checkedAt)
 		}
 	}
 	if err := s.saveMetaLocked(next, current); err != nil {
@@ -1185,7 +1177,7 @@ func (s *Store) createProbedSubAccount(before Meta, cookies map[string]string, s
 		return err
 	}
 	sub.Group = current.Group
-	sub.ProxyURL = cloneStringPtr(current.ProxyURL)
+	sub.ProxyURL = clonePtr(current.ProxyURL)
 	return s.createLocked(sub, cookies)
 }
 
@@ -1367,7 +1359,7 @@ func (s *Store) updateAccountCookiesLocked(id string, newCookies map[string]stri
 		}
 		prior := s.accounts[target]
 		next := cloneMeta(prior)
-		next.LastRotatedAt = cloneFloatPtr(rotatedAt)
+		next.LastRotatedAt = clonePtr(rotatedAt)
 		if err := s.writeMeta(&next); err != nil {
 			return errors.Join(err, s.saveAuth(target, original))
 		}

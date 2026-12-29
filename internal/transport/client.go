@@ -133,7 +133,6 @@ func (m *Manager) clientFor(proxy string) (*http.Client, error) {
 		h2t.PingTimeout = 15 * time.Second
 		h2t.CountError = recordH2Error
 	}
-	var rt http.RoundTripper = base
 	if len(m.clients) >= maxPooledClients && len(m.clientOrder) > 0 {
 		evictIdx := 0
 		for i, k := range m.clientOrder {
@@ -144,15 +143,11 @@ func (m *Manager) clientFor(proxy string) (*http.Client, error) {
 		}
 		evictKey := m.clientOrder[evictIdx]
 		m.clientOrder = append(m.clientOrder[:evictIdx], m.clientOrder[evictIdx+1:]...)
-		if old, ok := m.clients[evictKey]; ok {
-			if closer, ok := old.Transport.(interface{ CloseIdleConnections() }); ok {
-				closer.CloseIdleConnections()
-			}
-			delete(m.clients, evictKey)
-		}
+		m.clients[evictKey].CloseIdleConnections()
+		delete(m.clients, evictKey)
 	}
 	client := &http.Client{
-		Transport: rt,
+		Transport: base,
 		// An upstream RPC is sent to its configured endpoint only.
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -160,20 +155,6 @@ func (m *Manager) clientFor(proxy string) (*http.Client, error) {
 	m.clientOrder = append(m.clientOrder, proxy)
 	return client, nil
 }
-
-// Client returns (or creates) a client for the proxy. For malformed proxies it
-// returns a client whose transport fails closed rather than leaking direct IP.
-func (m *Manager) Client(proxy string) *http.Client {
-	c, err := m.clientFor(proxy)
-	if err != nil {
-		return &http.Client{Transport: errRoundTripper{err: err}}
-	}
-	return c
-}
-
-type errRoundTripper struct{ err error }
-
-func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
 
 var (
 	h2PingFailures    atomic.Int64
@@ -226,9 +207,7 @@ func (m *Manager) CloseIdleConnections() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, c := range m.clients {
-		if closer, ok := c.Transport.(interface{ CloseIdleConnections() }); ok {
-			closer.CloseIdleConnections()
-		}
+		c.CloseIdleConnections()
 	}
 }
 
@@ -238,7 +217,6 @@ type Response struct {
 	Header       http.Header
 	Body         []byte
 	BodyComplete bool
-	Trailer      http.Header
 	SentHeaders  [][2]string
 	HTTPVersion  string
 }
@@ -265,17 +243,9 @@ func (m *Manager) Do(ctx context.Context, opts RequestOptions) (*Response, error
 		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
-	client, err := m.clientFor(opts.Proxy)
+	resp, req, err := m.send(ctx, opts)
 	if err != nil {
 		return nil, err
-	}
-	req, err := m.buildRequest(ctx, client, opts)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if opts.OnResponseStatus != nil {
@@ -307,19 +277,21 @@ func (m *Manager) Do(ctx context.Context, opts RequestOptions) (*Response, error
 	}
 	// An interrupted diagnostic body does not replace an already received HTTP status.
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body, BodyComplete: complete,
-		SentHeaders: sentHeaders(req), HTTPVersion: resp.Proto}, nil
+		SentHeaders: SnapshotHeaders(req.Header), HTTPVersion: resp.Proto}, nil
 }
 
-// sentHeaders snapshots the final wire headers in send order.
-func sentHeaders(req *http.Request) [][2]string {
-	out := make([][2]string, 0, len(req.Header))
-	keys := make([]string, 0, len(req.Header))
-	for k := range req.Header {
+// SnapshotHeaders copies header values in deterministic name order.
+func SnapshotHeaders(header http.Header) [][2]string {
+	keys := make([]string, 0, len(header))
+	values := 0
+	for k, entries := range header {
 		keys = append(keys, k)
+		values += len(entries)
 	}
+	out := make([][2]string, 0, values)
 	sort.Strings(keys)
 	for _, k := range keys {
-		for _, v := range req.Header[k] {
+		for _, v := range header[k] {
 			out = append(out, [2]string{k, v})
 		}
 	}
@@ -328,19 +300,26 @@ func sentHeaders(req *http.Request) [][2]string {
 
 // DoStream performs a streaming upstream request and returns the raw response.
 func (m *Manager) DoStream(ctx context.Context, opts RequestOptions) (*http.Response, error) {
+	resp, _, err := m.send(ctx, opts)
+	return resp, err
+}
+
+// send is shared by buffered and streaming calls. The caller owns the body
+// and the context lifetime. Keep the exact request for diagnostic snapshots.
+func (m *Manager) send(ctx context.Context, opts RequestOptions) (*http.Response, *http.Request, error) {
 	client, err := m.clientFor(opts.Proxy)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := m.buildRequest(ctx, client, opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
+		return nil, nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
-	return resp, nil
+	return resp, req, nil
 }
 
 func (m *Manager) buildRequest(ctx context.Context, client *http.Client, opts RequestOptions) (*http.Request, error) {
@@ -540,14 +519,15 @@ func (m *Manager) preflight(ctx context.Context, client *http.Client, targetURL,
 	return nil
 }
 
-// IsModelRPC reports whether the URL is a generation RPC.
-func IsModelRPC(u string) bool {
-	return strings.Contains(u, "GenerateContent") || strings.Contains(u, "StreamGenerateContent")
-}
-
-// DecodeJSON is a helper using json.Number preservation.
+// DecodeJSON reads one complete JSON document using json.Number preservation.
 func DecodeJSON(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if len(bytes.Trim(data[dec.InputOffset():], " \t\r\n")) != 0 {
+		return errors.New("unexpected data after JSON document")
+	}
+	return nil
 }

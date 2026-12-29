@@ -100,6 +100,9 @@ func TestResumeTakeoverFencesBothPreviousWriters(t *testing.T) {
 		{"after=1", 409},
 		{"after=99&replace=1", 400},
 		{"replace=0", 400},
+		{"after=%ZZ", 400},
+		{"replace=%ZZ", 400},
+		{"after=1;ignored=1", 400},
 	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, attach(tc.query))
@@ -703,4 +706,22 @@ func TestResumeUnaryRequiresFinalFlush(t *testing.T) {
 			}
 		})
 	}
+}
+
+// create registers a live run; returns (nil, true) when an active run with the
+// same (owner, key) already exists, or (nil, false) when budgets are exhausted.
+func (reg *resumeRegistry) create(owner, key resumeIdentity, requestID string, cancel context.CancelFunc, grace time.Duration, original *resumeAttachment) (*resumeRun, bool) {
+	return reg.createRun(owner, key, requestID, cancel, grace, original, true)
+}
+
+// recordWrite feeds response bytes into the run's journal (SSE record split).
+// Lock ordering is always reg.mu -> r.mu.
+func (r *resumeRun) recordWrite(reg *resumeRegistry, data []byte) bool {
+	return r.recordFrame(reg, data, unknownSSEFrame)
+}
+
+func (w *resumeWriter) deliveryState() string {
+	w.run.mu.Lock()
+	defer w.run.mu.Unlock()
+	return w.run.receiptLocked().state
 }

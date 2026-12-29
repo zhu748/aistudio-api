@@ -22,8 +22,6 @@ type StartupStage string
 
 const (
 	StartupPreparingBrowser StartupStage = "preparing_browser"
-	StartupLaunchingBrowser StartupStage = "launching_browser"
-	StartupConnectingBiDi   StartupStage = "connecting_bidi"
 	StartupLoadingAIStudio  StartupStage = "loading_ai_studio"
 	StartupLocatingWAA      StartupStage = "locating_waa"
 	StartupBootstrappingWAA StartupStage = "bootstrapping_waa"
@@ -37,28 +35,16 @@ type LiveView struct{}
 
 // Options 定义单个 AI Studio 账户的 WAA runtime
 type Options struct {
-	ExecutablePath   string
 	StorageStatePath string
 	Model            string
 	BootstrapPrompt  string
 	Locale           string
 	Timezone         string
 	Proxy            string
-	ProxyBypass      string
-	Headless         bool
 	TemporaryChat    bool
 	AuthUser         int
-	CacheDirectory   string
-	ReadyTimeout     time.Duration
 	Log              io.Writer
 	StartupProgress  func(StartupStage)
-	liveView         bool
-}
-
-func (options Options) reportStartup(stage StartupStage) {
-	if options.StartupProgress != nil {
-		options.StartupProgress(stage)
-	}
 }
 
 // State 返回 runtime 的当前页面与 bootstrap 结果

@@ -3,15 +3,13 @@ package history
 import (
 	"bytes"
 	"encoding/json"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 )
 
 func TestRetentionKeepsNewestFinishedRowsAcrossTies(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 2)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 2)
 	now := float64(time.Now().Unix())
 	for _, rec := range []Record{
 		{RequestID: "done-a", StartedAt: now - 1, Result: "error", StatusCode: 429},
@@ -23,8 +21,7 @@ func TestRetentionKeepsNewestFinishedRowsAcrossTies(t *testing.T) {
 		s.Finish(rec)
 	}
 	s.Begin(Record{RequestID: "running", StartedAt: now - 9*86400, Result: "running"})
-	s.lastCleanup = time.Time{}
-	if err := s.cleanupLocked(); err != nil {
+	if err := s.cleanupNow(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -69,8 +66,7 @@ func TestRetentionKeepsNewestFinishedRowsAcrossTies(t *testing.T) {
 }
 
 func TestUnfilteredExportKeepsSnapshotWhenRowsAreCleared(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	for _, id := range []string{"before-a", "before-b"} {
 		s.Finish(Record{RequestID: id, StartedAt: now, Result: "success"})

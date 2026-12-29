@@ -1018,17 +1018,3 @@ func newProbeHTTPClient(proxy string) (*http.Client, func(), error) {
 	}
 	return client, tr.CloseIdleConnections, nil
 }
-
-func probeHTTPWithClient(ctx context.Context, client *http.Client, target string) (bool, int, string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return false, 0, logging.RedactText(err.Error())
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, 0, logging.RedactText(err.Error())
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode < 400, resp.StatusCode, ""
-}

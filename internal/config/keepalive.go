@@ -27,34 +27,19 @@ var keepaliveAlwaysDisallowedPrefixes = func() []netip.Prefix {
 	return out
 }()
 
-var keepaliveDisallowedPrefixes = func() []netip.Prefix {
+var publicOnlyDisallowedPrefixes = func() []netip.Prefix {
 	cidrs := []string{
-		"0.0.0.0/8",       // "this network"
-		"10.0.0.0/8",      // RFC1918
 		"100.64.0.0/10",   // CGNAT
-		"127.0.0.0/8",     // loopback
-		"169.254.0.0/16",  // link-local / cloud metadata
-		"172.16.0.0/12",   // RFC1918
 		"192.0.0.0/24",    // IETF protocol assignments
 		"192.0.2.0/24",    // TEST-NET-1
-		"192.168.0.0/16",  // RFC1918
 		"198.18.0.0/15",   // benchmarking
 		"198.51.100.0/24", // TEST-NET-2
 		"203.0.113.0/24",  // TEST-NET-3
-		"224.0.0.0/4",     // multicast
-		"240.0.0.0/4",     // reserved / broadcast 255.255.255.255
-		"::/128",          // unspecified
-		"::1/128",         // loopback
 		"64:ff9b::/96",    // NAT64 well-known
 		"64:ff9b:1::/48",  // NAT64 local-use
-		"100::/64",        // discard-only
 		"2001::/32",       // Teredo
 		"2001:db8::/32",   // documentation
 		"2002::/16",       // 6to4
-		"fc00::/7",        // ULA
-		"fe80::/10",       // link-local
-		"fec0::/10",       // deprecated site-local
-		"ff00::/8",        // multicast
 	}
 	out := make([]netip.Prefix, 0, len(cidrs))
 	for _, c := range cidrs {
@@ -85,9 +70,8 @@ func IsAlwaysDisallowedKeepaliveAddr(addr netip.Addr) bool {
 	return false
 }
 
-// IsDisallowedKeepaliveAddr reports whether addr is rejected under the strict
-// public-only keepalive policy.
-func IsDisallowedKeepaliveAddr(addr netip.Addr) bool {
+// IsDisallowedPublicAddr applies the strict public-only policy shared by keepalive and remote media.
+func IsDisallowedPublicAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	if IsAlwaysDisallowedKeepaliveAddr(addr) {
 		return true
@@ -95,7 +79,7 @@ func IsDisallowedKeepaliveAddr(addr netip.Addr) bool {
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() {
 		return true
 	}
-	for _, p := range keepaliveDisallowedPrefixes {
+	for _, p := range publicOnlyDisallowedPrefixes {
 		if p.Contains(addr) {
 			return true
 		}
@@ -108,7 +92,7 @@ func IsDisallowedKeepaliveAddrWithPolicy(addr netip.Addr, allowPrivate bool) boo
 	if allowPrivate {
 		return IsAlwaysDisallowedKeepaliveAddr(addr)
 	}
-	return IsDisallowedKeepaliveAddr(addr)
+	return IsDisallowedPublicAddr(addr)
 }
 
 // IsDisallowedKeepaliveHost checks whether host is a disallowed literal IP,
@@ -120,7 +104,7 @@ func IsDisallowedKeepaliveHost(host string) bool {
 		return true
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		return IsDisallowedKeepaliveAddr(addr)
+		return IsDisallowedPublicAddr(addr)
 	}
 	return false
 }
@@ -154,13 +138,6 @@ func ValidateKeepaliveURL(rawURL string, allowPrivate bool) (*url.URL, bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return nil, false
-	}
-	afterScheme := strings.SplitN(rawURL, "://", 2)
-	if len(afterScheme) == 2 {
-		authority := strings.SplitN(afterScheme[1], "/", 2)[0]
-		if strings.Contains(authority, "@") {
-			return nil, false
-		}
 	}
 	if portStr := u.Port(); portStr != "" {
 		port, err := strconv.Atoi(portStr)

@@ -359,56 +359,41 @@ func CompatIntegerDigits(raw string) string {
 
 func shapeInt(v any, countOnly bool) (any, string) {
 	const integer = "Input should be a valid integer"
-	var digits string
-	var fromFloat float64
+	original := v
 	switch x := v.(type) {
 	case bool:
 		if x {
 			return 1, ""
 		}
 		return 0, ""
-	case int:
-		return x, ""
-	case int64:
-		digits = strconv.FormatInt(x, 10)
 	case string:
-		digits = CompatIntegerDigits(x)
+		digits := CompatIntegerDigits(x)
 		if digits == "" {
 			return nil, integer + ", unable to parse string as an integer"
 		}
-	case json.Number:
-		if !strings.ContainsAny(x.String(), ".eE") {
-			digits = x.String()
-		} else {
-			fromFloat, _ = x.Float64()
+		v = json.Number(digits)
+	}
+	n, status := coerceInt(v)
+	switch status {
+	case integerExact:
+		return n, ""
+	case integerFractional:
+		return nil, integer + ", got a number with a fractional part"
+	case integerNonFinite:
+		return nil, "Input should be a finite number"
+	case integerRange:
+		// Preserve the finite-number diagnostic for overflow of a JSON
+		// decimal/exponent, but never use a float to accept an integer.
+		if x, ok := v.(json.Number); ok && strings.ContainsAny(x.String(), ".eE") {
+			if f, _ := x.Float64(); math.IsInf(f, 0) {
+				return nil, "Input should be a finite number"
+			}
 		}
-	case float64:
-		fromFloat = x
+		if countOnly {
+			return original, ""
+		}
+		return nil, "Integer exceeds the supported range"
 	default:
 		return nil, integer
 	}
-	if digits != "" {
-		n, err := strconv.Atoi(digits)
-		if err == nil {
-			return n, ""
-		}
-		if countOnly {
-			return v, ""
-		}
-		return nil, "Integer exceeds the supported range"
-	}
-	if math.IsNaN(fromFloat) || math.IsInf(fromFloat, 0) {
-		return nil, "Input should be a finite number"
-	}
-	if math.Trunc(fromFloat) != fromFloat {
-		return nil, integer + ", got a number with a fractional part"
-	}
-	upper := math.Ldexp(1, strconv.IntSize-1)
-	if fromFloat >= upper || fromFloat < -upper {
-		if countOnly {
-			return v, ""
-		}
-		return nil, "Integer exceeds the supported range"
-	}
-	return int(fromFloat), ""
 }

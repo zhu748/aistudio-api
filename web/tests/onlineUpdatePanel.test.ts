@@ -1,3 +1,4 @@
+import { preserveGlobals } from './browserGlobals.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createRenderer } from 'vue'
@@ -55,15 +56,12 @@ const renderer = createRenderer<Host, Host>({
   parentNode: node => node.parent,
   nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
 })
-const orig = ['window', 'sessionStorage', 'fetch'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+const restoreGlobals = preserveGlobals('window', 'sessionStorage', 'fetch')
 let cleanup: (() => void) | undefined
 afterEach(() => {
   cleanup?.()
   cleanup = undefined
-  for (const [key, descriptor] of orig) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-    else Reflect.deleteProperty(globalThis, key)
-  }
+  restoreGlobals()
 })
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
 const target = 'b'.repeat(40)

@@ -1,22 +1,6 @@
 package main
 
-import (
-	"flag"
-	"testing"
-)
-
-func TestLocalListenOverridesPlatformPort(t *testing.T) {
-	// 平台 PORT 为主服务生成公网默认值，但子进程的 -listen 必须优先。
-	flags := flag.NewFlagSet("signer", flag.ContinueOnError)
-	listen := flags.String("listen", "0.0.0.0:10000", "")
-	secret := flags.String("shared-secret", "", "")
-	if err := flags.Parse([]string{"-listen", "127.0.0.1:8081"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateListenAddress(*listen, *secret); err != nil {
-		t.Fatal(err)
-	}
-}
+import "testing"
 
 func TestValidateListenAddress(t *testing.T) {
 	for _, tc := range []struct {

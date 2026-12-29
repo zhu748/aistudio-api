@@ -8,6 +8,21 @@ import (
 	"aistudioapi/internal/wire"
 )
 
+// Reuse each caller-owned buffer immediately after Feed, as real readers do.
+func feedSplit(p *Parser, input string, split int) ([]any, error) {
+	var rows []any
+	for _, piece := range []string{input[:split], input[split:]} {
+		buf := []byte(piece)
+		got, err := p.Feed(buf)
+		clear(buf)
+		rows = append(rows, got...)
+		if err != nil {
+			return rows, err
+		}
+	}
+	return rows, nil
+}
+
 func TestCloseJSONFragmentBackslashAndUnclosedString(t *testing.T) {
 	// Even number of trailing backslashes inside a string: must keep them!
 	got := closeJSONFragment([]byte(`{"a":"path\\`))
@@ -88,19 +103,7 @@ func TestFeedSurrogateBoundaries(t *testing.T) {
 	} {
 		input := prefix + tc.row + "]]"
 		for split := 0; split <= len(input); split++ {
-			p := New(1024)
-			var rows []any
-			var err error
-			for _, piece := range []string{input[:split], input[split:]} {
-				buf := []byte(piece)
-				got, e := p.Feed(buf)
-				clear(buf) // The caller can reuse its read buffer immediately.
-				rows = append(rows, got...)
-				if e != nil {
-					err = e
-					break
-				}
-			}
+			rows, err := feedSplit(New(1024), input, split)
 			if tc.problem == "" {
 				if err != nil || len(rows) != 3 || rows[2].([]any)[0] != "last" {
 					t.Fatalf("split %d: %v, %v", split, rows, err)
@@ -175,28 +178,44 @@ func TestEOFRecoveryCutOrder(t *testing.T) {
 }
 
 func TestFeedChunkSizeAcrossReads(t *testing.T) {
+	const first = `[[[1],`
 	for _, tc := range []struct {
-		tail string
-		rows int
-		err  error
+		data     string
+		wantRows int
+		wantErr  error
 	}{
-		{`["abcd"]]]`, 2, nil}, // closing bracket is byte eight
-		{`["abcdef`, 1, nil},
-		{`["abcde"]]]`, 1, ErrChunkTooLarge},
-		{`["abcdefg`, 1, ErrChunkTooLarge},
-		{`["abcde"}`, 1, ErrChunkTooLarge}, // size error before delimiter error
+		{first + `["abcd"]]]`, 2, nil}, // closing bracket is byte eight
+		{first + `["abcdef`, 1, nil},
+		{first + `["abcde"]]]`, 1, ErrChunkTooLarge},
+		{first + `["abcdefg`, 1, ErrChunkTooLarge},
+		{first + `["abcde"}`, 1, ErrChunkTooLarge}, // size error before delimiter error
+		// Inter-row framing has the same independent limit.
+		{"[[" + strings.Repeat(" ", 6) + "[1]]]", 1, nil},
+		{"[[" + strings.Repeat(" ", 7) + "[1]]]", 0, ErrChunkTooLarge},
+		{first + strings.Repeat(" ", 7) + "[2]]]", 2, nil},
+		{first + strings.Repeat(" ", 8) + "[2]]]", 1, ErrChunkTooLarge},
 	} {
-		data := []byte(`[[[1],` + tc.tail)
-		for split := 0; split <= len(data); split++ {
-			p := New(8)
-			rows, err := p.Feed(data[:split])
-			if err == nil {
-				var more []any
-				more, err = p.Feed(data[split:])
-				rows = append(rows, more...)
+		for split := 0; split <= len(tc.data); split++ {
+			rows, err := feedSplit(New(8), tc.data, split)
+			if err != tc.wantErr || len(rows) != tc.wantRows ||
+				(len(rows) != 0 && rows[0].([]any)[0] != json.Number("1")) {
+				t.Fatalf("split %d of %q: got %v, %v; want %d rows, %v", split, tc.data, rows, err, tc.wantRows, tc.wantErr)
 			}
-			if err != tc.err || len(rows) != tc.rows || rows[0].([]any)[0] != json.Number("1") {
-				t.Fatalf("split %d of %q: got %v, %v", split, data, rows, err)
+		}
+	}
+}
+
+func TestStringSpanRespectsChunkBudgetAtEverySplit(t *testing.T) {
+	for _, row := range []string{`["ab\\\\cd"]`, `["ab\"cd"]`, `["\uD83D\uDE42"]`, `["中文"]`} {
+		for split := 0; split <= len(row)+4; split++ {
+			input := "[[" + row + "]]"
+			rows, err := feedSplit(New(len(row)), input, split)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("%q split %d: exact budget rejected (%v, %v)", row, split, rows, err)
+			}
+			rows, err = feedSplit(New(len(row)-1), input, split)
+			if err != ErrChunkTooLarge || len(rows) != 0 {
+				t.Fatalf("%q split %d: oversized accepted (%v, %v)", row, split, rows, err)
 			}
 		}
 	}

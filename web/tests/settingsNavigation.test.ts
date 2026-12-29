@@ -1,3 +1,4 @@
+import { preserveGlobals } from './browserGlobals.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
@@ -8,7 +9,7 @@ import { compileScript, parse } from 'vue/compiler-sfc'
 import { systemApi } from '../src/api/system.ts'
 import { parseConfig } from '../src/components/config/configYamlDraft.ts'
 import { operationsApi } from '../src/api/operations.ts'
-import { ApiError, setToken } from '../src/api/client.ts'
+import { ApiError, getToken, setToken } from '../src/api/client.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 import { useConfirm } from '../src/composables/useConfirm.ts'
 import { refreshCurrentPage, refreshSuperseded, useRefreshFeedback } from '../src/composables/usePageRefresh.ts'
@@ -335,6 +336,32 @@ test('both leaving and jumping to another settings entry protect a dirty editor'
   await nav.go(1)
   expect(tab('models').props['aria-selected']).toBeTrue()
   expect(panel('models').find(n => n.tag === 'textarea')).toBeUndefined()
+})
+
+test('a retired session cannot block the login redirect with its old YAML draft', async () => {
+  const nav = settingsHistory()
+  const { tab, panel, guards } = await mount(Page, {}, nav)
+  tab('models').fire('onClick')
+  await nextTick()
+  panel('models').find(n => n.props['data-card'] === 'SegmentedControl.vue')!.fire('onUpdate:modelValue', 'yaml')
+  await nextTick()
+  const editor = panel('models').find(n => n.tag === 'textarea')!
+  editor.type('name: unsaved')
+  await nextTick()
+
+  const token = getToken()
+  const dialog = useConfirm()
+  try {
+    // A 401 or explicit logout retires the old editor before navigating to /login.
+    setToken('')
+    const [leave] = guards.leaveGuards
+    const result = leave()
+    expect(dialog.isOpen.value).toBeFalse()
+    expect(await result).toBeTrue()
+  } finally {
+    dialog.handleCancel()
+    setToken(token)
+  }
 })
 
 test('a failed read does not reset a restored editor; retry uses the latest config', async () => {
@@ -1426,42 +1453,47 @@ async function overrideEditor(source = overrides) {
   return { ...ui, name, add, enter }
 }
 
-test.each([{ isComposing: true }, { keyCode: 229 }])(
-  'an IME confirmation must not add the unfinished override name: %p', async event => {
-    const { name, enter, write, openYaml } = await overrideEditor()
-    name.type('Models/Pre-')
+test('IME confirmation never adds the unfinished override name', async () => {
+  const { name, enter, write, openYaml } = await overrideEditor()
+  name.type('Models/Pre-')
+  for (const event of [{ isComposing: true }, { keyCode: 229 }]) {
     expect(await enter(event)).toBeFalse()
     expect(name.value).toBe('Models/Pre-')
-    name.type('Models/Pre-Name')
-    expect(await enter()).toBeTrue()
-    expect(name.value).toBe('')
-    const yaml = (await openYaml()).value
-    expect(yaml).toContain('pre-name: {}')
-    expect(yaml).not.toContain('pre-:')
-    expect(write).not.toHaveBeenCalled()
-  },
-)
-
-test.each(['onCompositionend', 'onBlur'])('no add via button or unmarked Enter until %s', async end => {
-  const { name, add, enter, openYaml } = await overrideEditor()
-  name.type('base')
-  name.fire('onCompositionstart')
-  await nextTick()
-  expect(add.props.disabled).toBeTrue()
-  add.fire('onClick')
-  expect(await enter()).toBeFalse()
-  expect(name.value).toBe('base')
-  name.fire(end)
-  name.type('  Models/Completed ')
-  await nextTick()
-  expect(add.props.disabled).toBeFalse()
-  add.fire('onClick')
-  await nextTick()
+  }
+  name.type('Models/Pre-Name')
+  expect(await enter()).toBeTrue()
   expect(name.value).toBe('')
-  expect(add.props.disabled).toBeTrue()
   const yaml = (await openYaml()).value
-  expect(yaml).not.toContain('base:')
-  expect(yaml).toContain('completed: {}')
+  expect(yaml).toContain('pre-name: {}')
+  expect(yaml).not.toContain('pre-:')
+  expect(write).not.toHaveBeenCalled()
+})
+
+test('no add via button or unmarked Enter until composition ends or blurs', async () => {
+  const { name, add, enter, openYaml } = await overrideEditor()
+  const endings = ['onCompositionend', 'onBlur'] as const
+  for (const [i, end] of endings.entries()) {
+    name.type('base-' + i)
+    name.fire('onCompositionstart')
+    await nextTick()
+    expect(add.props.disabled).toBeTrue()
+    add.fire('onClick')
+    expect(await enter()).toBeFalse()
+    expect(name.value).toBe('base-' + i)
+    name.fire(end)
+    name.type('  Models/Completed-' + i + ' ')
+    await nextTick()
+    expect(add.props.disabled).toBeFalse()
+    add.fire('onClick')
+    await nextTick()
+    expect(name.value).toBe('')
+    expect(add.props.disabled).toBeTrue()
+  }
+  const yaml = (await openYaml()).value
+  for (const i of endings.keys()) {
+    expect(yaml).not.toContain('base-' + i + ':')
+    expect(yaml).toContain('completed-' + i + ': {}')
+  }
 })
 
 test('an override entered after a category visit still uses the full list, not the filter', async () => {
@@ -2716,6 +2748,38 @@ test('quick tags disable duplicates and emit a new list without mutating the dra
   action('b').fire('onClick')
   action('').fire('onClick')
   expect(changes).toEqual([['a', 'b'], []])
+})
+
+test('editing tags with IME commits only after ordinary Enter', async () => {
+  const { default: Tags } = await import('../src/components/config/ConfigTagList.vue')
+  const changes: unknown[] = []
+  const { root } = await mount(Tags, {
+    label: '条件', description: '', modelValue: ['original'],
+    'onUpdate:modelValue': (value: unknown) => changes.push(value),
+  })
+  const input = root.find(n => n.tag === 'input')!
+  const restoreGlobals = preserveGlobals('Document', 'ShadowRoot')
+  Object.defineProperty(globalThis, 'Document', { value: Object, configurable: true })
+  Object.defineProperty(globalThis, 'ShadowRoot', { value: Object, configurable: true })
+  try {
+    const enter = async (modifiers = {}) => {
+      let prevented = false
+      input.fire('onKeydown', { key: 'Enter', preventDefault() { prevented = true }, ...modifiers })
+      await nextTick()
+      return prevented
+    }
+    input.type('pre-')
+    await nextTick()
+    for (const event of [{ isComposing: true }, { keyCode: 229 }]) {
+      expect(await enter(event)).toBeFalse()
+      expect(input.value).toBe('pre-')
+      expect(changes).toEqual([])
+    }
+    input.type('中文标签')
+    await nextTick()
+    expect(await enter()).toBeTrue()
+    expect(changes).toEqual([['original', '中文标签']])
+  } finally { restoreGlobals() }
 })
 
 test('erasing the directory does not prepend the template value to the next keystroke', async () => {

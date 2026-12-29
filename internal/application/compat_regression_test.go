@@ -90,17 +90,17 @@ func TestStatsSnapshotOwnsItsValuesAcrossSaveAndReload(t *testing.T) {
 }
 
 func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) {
-	frames := make(chan map[string]any, 2)
-	frames <- map[string]any{
-		"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
-			map[string]any{"text": "prior reasoning", "thought": true},
-			map[string]any{"functionCall": map[string]any{"id": "call_1", "name": "lookup"}},
-			map[string]any{"text": "unfinished message"},
-		}}}},
-		"usageMetadata": map[string]any{"promptTokenCount": 17},
-	}
-	frames <- map[string]any{"error": map[string]any{"code": 429, "message": "rate limited"}}
-	close(frames)
+	frames := closedFrames(
+		map[string]any{
+			"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+				map[string]any{"text": "prior reasoning", "thought": true},
+				map[string]any{"functionCall": map[string]any{"id": "call_1", "name": "lookup"}},
+				map[string]any{"text": "unfinished message"},
+			}}}},
+			"usageMetadata": map[string]any{"promptTokenCount": 17},
+		},
+		map[string]any{"error": map[string]any{"code": 429, "message": "rate limited"}},
+	)
 
 	var created, failed map[string]any
 	var done []map[string]any
@@ -301,9 +301,7 @@ func TestOpenAICompatRegressions(t *testing.T) {
 		t.Fatalf("expected completion_tokens=50 (visible 30 + thoughts 20, no double-count), got %v", usage["completion_tokens"])
 	}
 	// OpenAIStreamWithContext must set finish_reason="tool_calls" when tools were streamed.
-	frames := make(chan map[string]any, 2)
-	frames <- gemini
-	close(frames)
+	frames := closedFrames(gemini)
 	var lastFinish any
 	for ev := range OpenAIStreamWithContext(t.Context(), frames, "gpt-4o", false) {
 		if choices, ok := ev.Data["choices"].([]any); ok && len(choices) > 0 {
@@ -368,9 +366,7 @@ func TestClaudeCompatRegressions(t *testing.T) {
 	if cresp["usage"].(map[string]any)["input_tokens"] != 0 {
 		t.Fatalf("expected input_tokens clamped to 0, got %v", cresp["usage"])
 	}
-	frames := make(chan map[string]any, 1)
-	frames <- gemini
-	close(frames)
+	frames := closedFrames(gemini)
 	stopReason := ""
 	for ev := range ClaudeStreamWithContext(t.Context(), frames, "claude-test") {
 		if ev.Event == "message_delta" {
@@ -409,22 +405,22 @@ func TestResponsesCompatRegressions(t *testing.T) {
 	}
 
 	// ResponsesStreamWithContext: stable msgID, incrementing output_index, and done events.
-	frames := make(chan map[string]any, 2)
-	frames <- map[string]any{
-		"candidates": []any{map[string]any{
-			"content": map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Hello "}}},
-		}},
-	}
-	frames <- map[string]any{
-		"candidates": []any{map[string]any{
-			"finishReason": "STOP",
-			"content": map[string]any{"role": "model", "parts": []any{
-				map[string]any{"text": "world"},
-				map[string]any{"functionCall": map[string]any{"id": "c1", "name": "ping", "args": map[string]any{}}},
+	frames := closedFrames(
+		map[string]any{
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Hello "}}},
 			}},
-		}},
-	}
-	close(frames)
+		},
+		map[string]any{
+			"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content": map[string]any{"role": "model", "parts": []any{
+					map[string]any{"text": "world"},
+					map[string]any{"functionCall": map[string]any{"id": "c1", "name": "ping", "args": map[string]any{}}},
+				}},
+			}},
+		},
+	)
 
 	var msgID string
 	sawTextDone := false
@@ -552,14 +548,12 @@ func TestResponsesBudgetKeepsOnlyAdmittedStreamOutput(t *testing.T) {
 			defer mem.Close()
 			tracker := requestctx.NewTracker(time.Now())
 			ctx := requestctx.WithTracker(mem.Context(t.Context()), tracker)
-			frames := make(chan map[string]any, 1)
-			frames <- map[string]any{"candidates": []any{map[string]any{
+			frames := closedFrames(map[string]any{"candidates": []any{map[string]any{
 				"finishReason": "STOP", "content": map[string]any{"parts": []any{
 					map[string]any{"text": prior, "thought": !tc.thought},
 					map[string]any{"text": visible, "thought": tc.thought}, tc.next,
 				}},
-			}}}
-			close(frames)
+			}}})
 			var added, failed int
 			var done []any
 			var response map[string]any

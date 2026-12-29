@@ -16,7 +16,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 log() { printf '[setup-env] %s\n' "$*" >&2; }
 
 is_termux() {
-    [[ -n "${PREFIX:-}" && "${PREFIX}" == *"/com.termux"* ]] || command -v pkg >/dev/null 2>&1
+    [[ "${PREFIX:-}" == *"/com.termux/"* ]]
 }
 
 if is_termux; then
@@ -38,29 +38,13 @@ if is_termux; then
 fi
 
 # 2. Verify the Go toolchain (go.mod requires go 1.27)
-if command -v go >/dev/null 2>&1; then
-    GO_VER_RAW="$(go version | awk '{print $3}' | sed 's/^go//; s/[^0-9.].*$//')"
-    IFS='.' read -r GO_MAJOR GO_MINOR _ <<< "${GO_VER_RAW}"
-    GO_MAJOR="${GO_MAJOR:-0}"
-    GO_MINOR="${GO_MINOR:-0}"
-    if (( GO_MAJOR < 1 || (GO_MAJOR == 1 && GO_MINOR < 27) )); then
-        log "检测到 Go ${GO_VER_RAW}，但 go.mod 要求 >= 1.27。"
-        if is_termux; then
-            log "  Termux: pkg upgrade golang（或安装 golang-1.27 侧加载）"
-        else
-            log "  请从 https://go.dev/dl/ 安装最新版 Go。"
-        fi
-    else
-        log "Go toolchain ready: $(go version)"
-    fi
-else
-    log "未检测到 Go。"
-    if is_termux; then
-        log "  Termux: pkg install -y golang"
-    else
-        log "  请从 https://go.dev/dl/ 安装 Go 1.27+。"
-    fi
+# `go` can also be an unrelated executable (e.g. the board game).
+if ! version=$(go version 2>/dev/null) || [[ ! $version =~ ^go[[:space:]]version[[:space:]]go([0-9]+)\.([0-9]+) ]] ||
+    (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 27) )); then
+    log "未检测到 Go 1.27+。请从 https://go.dev/dl/ 安装或升级 Go。"
+    exit 1
 fi
+log "Go toolchain ready: $version"
 
 # 3. WAA Signer status check and guidance
 SIGNER_BIN="${PROJECT_ROOT}/waa-signer/bin/waa-signer"

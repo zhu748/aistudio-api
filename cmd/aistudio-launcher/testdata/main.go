@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"syscall"
-	"time"
 
 	"aistudioapi/internal/nativeupdate"
 )
@@ -36,6 +35,7 @@ func main() {
 	}
 	fail, _ := os.ReadFile("unhealthy")
 	unhealthy := string(fail) == sha
+	rejected := make(chan struct{}, 1)
 	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" {
 			http.NotFound(w, r)
@@ -43,6 +43,13 @@ func main() {
 		}
 		if unhealthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			// Exit only after the launcher has actually checked this failed
+			// instance. A fixed sleep can end probation before its first probe.
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case rejected <- struct{}{}:
+			default:
+			}
 			return
 		}
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -51,7 +58,10 @@ func main() {
 	ready := nativeupdate.Request{Action: "ready", Commit: sha}
 	if unhealthy {
 		go c.Call(ready)
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-rejected:
+		case <-ctx.Done():
+		}
 		return
 	}
 	if r := c.Call(ready); r.Commit != sha || r.Tag == "" || r.Error != "" {

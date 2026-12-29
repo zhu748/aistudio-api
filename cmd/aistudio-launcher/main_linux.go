@@ -169,7 +169,13 @@ func (l *launcher) load(init bool) error {
 		if err := os.Rename(seed, target); err != nil {
 			return err
 		}
-		return l.save(state{Format: stateFormat, Active: r.Tag, High: serial(r.Tag), Fingerprint: fingerprint, Outcome: "installed"})
+		err = l.save(state{Format: stateFormat, Active: r.Tag, High: serial(r.Tag), Fingerprint: fingerprint, Outcome: "installed"})
+		if err != nil && l.state.Active == "" {
+			// No journal was published. Restore the seed for installCurrent's
+			// cleanup so this version can be installed again after the error.
+			return errors.Join(err, os.Rename(target, seed))
+		}
+		return err
 	}
 	data, err := readPrivate(path, 256<<10)
 	var s state

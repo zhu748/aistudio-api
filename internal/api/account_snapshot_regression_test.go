@@ -38,6 +38,26 @@ func checkSnapshotStatus(t *testing.T, w *httptest.ResponseRecorder, status int)
 	}
 }
 
+func checkSnapshotPostGuards(t *testing.T, srv *Server, h http.Handler, body string, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		checkSnapshotStatus(t, snapshotRequest(h, http.MethodPost, path, "", body), http.StatusUnauthorized)
+		checkSnapshotStatus(t, snapshotRequest(h, http.MethodPost, path, "sk-test-key", body), http.StatusForbidden)
+	}
+	enableSnapshotUpdateGuard(t, srv)
+	for _, path := range paths {
+		checkSnapshotStatus(t, snapshotRequest(h, http.MethodPost, path, snapshotAdmin, body), http.StatusConflict)
+	}
+}
+
+func enableSnapshotUpdateGuard(t *testing.T, srv *Server) {
+	t.Helper()
+	t.Setenv("RENDER", "true")
+	t.Setenv("AISTUDIO_UPDATE_STATELESS", "1")
+	srv.Settings.WebPassword = snapshotAdmin
+	srv.updateGuard.submitting = true
+}
+
 func readSavedSnapshot(t *testing.T, w *httptest.ResponseRecorder, ids ...string) accounts.Preset {
 	t.Helper()
 	checkSnapshotStatus(t, w, http.StatusOK)

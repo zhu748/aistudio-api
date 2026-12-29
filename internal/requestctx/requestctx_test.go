@@ -71,3 +71,39 @@ func TestOutcomeMatchesSnapshotAndRemainsIndependent(t *testing.T) {
 		t.Fatal("outcome must be an independent value")
 	}
 }
+
+func TestTrackerSnapshotDetachesNestedDiagnostics(t *testing.T) {
+	tr := NewTracker(time.Now())
+	ctx := WithTracker(t.Context(), tr)
+	u := map[string]any{"completion_tokens_details": map[string]any{"reasoning_tokens": 2}}
+	e := map[string]any{"array": []any{map[string]any{"value": 1}}}
+	tr.SetUsage(u)
+	SetEffectiveParameters(ctx, e)
+	RecordRequestedParameters(ctx, map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 4}})
+	u["completion_tokens_details"].(map[string]any)["reasoning_tokens"] = 3
+	e["array"].([]any)[0].(map[string]any)["value"] = 7
+	first := tr.Snapshot()
+	first.Usage["completion_tokens_details"].(map[string]any)["reasoning_tokens"] = 10
+	first.EffectiveParameters["array"].([]any)[0].(map[string]any)["value"] = 9
+	first.RequestParameters["thinkingConfig"].(map[string]any)["thinkingBudget"] = 12
+	s := tr.Snapshot()
+	if s.Usage["completion_tokens_details"].(map[string]any)["reasoning_tokens"] != 2 ||
+		s.EffectiveParameters["array"].([]any)[0].(map[string]any)["value"] != 1 ||
+		s.RequestParameters["thinkingConfig"].(map[string]any)["thinkingBudget"] != 4 {
+		t.Fatalf("tracker's diagnostics were mutated by caller: %+v", s)
+	}
+}
+
+func TestAttemptKeepsIdentityFromBegin(t *testing.T) {
+	tr := NewTracker(time.Now())
+	ctx := WithTracker(t.Context(), tr)
+	tr.SetAccount("a", "Account A", "http://proxy-a")
+	BeginUpstream(ctx)
+	tr.MarkUpstreamStatus(200)
+	tr.SetAccount("b", "Account B", "")
+	EndAttempt(ctx, time.Millisecond, 0, "")
+	a := tr.Snapshot().Attempts[0]
+	if a.AccountID != "a" || a.Proxy != "http://proxy-a" || a.StatusCode != 200 {
+		t.Fatalf("completed attempt was assigned another account: %+v", a)
+	}
+}

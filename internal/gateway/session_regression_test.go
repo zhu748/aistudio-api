@@ -141,3 +141,13 @@ func TestPreparedRequestUsesCapturedAccountAfterSwitch(t *testing.T) {
 		t.Fatalf("old updates modified the current account: %+v", live)
 	}
 }
+
+func TestEmptySessionSnapshotDoesNotShareItsCookieMap(t *testing.T) {
+	session := &Session{}
+	session.SetCookies(map[string]string{})
+	snapshot := session.Context()
+	snapshot.Cookies["test"] = "snapshot-only"
+	if len(session.Cookies()) != 0 {
+		t.Fatal("editing an initially empty snapshot changed the live session")
+	}
+}

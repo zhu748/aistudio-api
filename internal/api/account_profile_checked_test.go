@@ -179,10 +179,7 @@ func TestAccountProfileCheckedGuardAndConcurrentSiblings(t *testing.T) {
 		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, "", one), 401)
 		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, "sk-test-key", one), 403)
 	}
-	t.Setenv("RENDER", "true")
-	t.Setenv("AISTUDIO_UPDATE_STATELESS", "1")
-	s.Settings.WebPassword = snapshotAdmin
-	s.updateGuard.submitting = true
+	enableSnapshotUpdateGuard(t, s)
 	for _, path := range paths {
 		w := snapshotRequest(h, "POST", path, snapshotAdmin, one)
 		checkSnapshotStatus(t, w, 409)

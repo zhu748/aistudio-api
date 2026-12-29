@@ -8,17 +8,11 @@ import (
 
 func TestClosedStreamRowPreservesLiteralLineBreaks(t *testing.T) {
 	const row = "[[[[[[[[null,\"blue\npixel\"]],\"model\"],1]]]]]"
-	for i := 1; i < len(row); i++ {
-		p := New(1024)
-		r, err := p.Feed([]byte(row[:i]))
-		if err != nil {
-			t.Fatalf("split %d: %v", i, err)
+	for i := 0; i <= len(row); i++ {
+		rows, err := feedSplit(New(1024), row, i)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("split %d: %v, rows %v", i, err, rows)
 		}
-		s, err := p.Feed([]byte(row[i:]))
-		if err != nil || len(r)+len(s) != 1 {
-			t.Fatalf("split %d: %v, rows %v %v", i, err, r, s)
-		}
-		var rows = append(r, s...)
 		got := wire.ParseResponseChunk(rows[0].([]any))
 		if got.Text != "blue\npixel" {
 			t.Fatalf("text: %q", got.Text)

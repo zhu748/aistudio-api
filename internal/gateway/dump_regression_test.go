@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -29,15 +28,12 @@ func TestStreamCaptureKeepsBoundedPrefixOnParseFailure(t *testing.T) {
 	// One read can include the end of a valid row and a corrupt next row.
 	raw := string(valid[:len(valid)-2]) + ",[bad]]]"
 	prepared := &Prepared{URL: "https://example.test/GenerateContent", requestID: "req_stream_capture", attempt: 2}
-	client := NewClient(nil, nil, nil, &config.Settings{
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	events := startMockStream(t, ctx, io.NopCloser(strings.NewReader(raw)), &config.Settings{
 		UpstreamCaptureMaxBytes: upstreamdump.SampleBytes + 2048,
 		MaxStreamChunkBytes:     128 << 10,
-	})
-	response := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(raw)), Header: make(http.Header)}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	events := make(chan Event)
-	go client.pumpStream(ctx, response, time.Now(), events, nil, nil, prepared, nil)
+	}, prepared)
 	var visible string
 	var failed bool
 	for event := range events {
@@ -73,5 +69,21 @@ func TestStreamCaptureKeepsBoundedPrefixOnParseFailure(t *testing.T) {
 	if err != nil || snapshot.Success || snapshot.ModelExchange != prepared.requestID+":2" ||
 		!strings.Contains(string(body), "TAIL") {
 		t.Fatalf("failed stream capture: bytes=%d success=%t ordinal=%s err=%v", len(body), snapshot.Success, snapshot.ModelExchange, err)
+	}
+}
+
+func TestConfigureDumpDirPreservesPendingWritesAndCanDisable(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() { upstreamdump.SetDir("") })
+	ConfigureDumpDir("", dir)
+	epoch := upstreamdump.CaptureEpoch(false)
+	ConfigureDumpDir("", dir)
+	ex := upstreamdump.Exchange{URL: "https://example.test/GenerateContent", Status: 500, RequestID: "req_configure", Epoch: epoch}
+	if path := upstreamdump.Save(ex, 0); path == "" {
+		t.Error("reapplying the same directory discarded a pending snapshot")
+	}
+	ConfigureDumpDir("")
+	if got := upstreamdump.Dir(); got != "" {
+		t.Errorf("empty configuration retained old snapshot directory %q", got)
 	}
 }

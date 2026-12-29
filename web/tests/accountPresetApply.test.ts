@@ -1,7 +1,8 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia, disposePinia } from 'pinia'
-import { createRenderer, defineComponent, h } from 'vue'
+import { defineComponent, h } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { Node, renderer as controls } from './dashboardRenderer.ts'
@@ -61,11 +62,6 @@ function setup(read: Response | Promise<Response> = response(plan), deleting?: A
   spyOn(systemApi, 'getRotation').mockResolvedValue({ enabled: true, mode: '', accounts: {} })
   const emit = mock(() => {})
   let d!: ReturnType<typeof Modal.setup>
-  const renderer = createRenderer<object, object>({
-    createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-    insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {},
-    parentNode: () => null, nextSibling: () => null,
-  })
   const app = renderer.createApp(defineComponent({ setup() {
     if (deleting) {
       d = DeleteModal.setup({ preset: deleting, fallbackFocus: null, ownsVisit: () => true }, { emit, expose() {} })

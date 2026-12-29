@@ -1,12 +1,7 @@
 export class ApiError extends Error {
-  status: number
-  detail: string
-
-  constructor(status: number, detail: string, readonly code?: string) {
-    super(detail)
+  constructor(readonly status: number, message: string, readonly code?: string) {
+    super(message)
     this.name = 'ApiError'
-    this.status = status
-    this.detail = detail
   }
 }
 
@@ -49,13 +44,15 @@ export function getToken(): string {
 }
 
 export function setToken(token: string): void {
+  const previous = cachedToken
   const trimmed = token.trim()
   tokenGeneration++
   cachedToken = trimmed
   try {
     if (trimmed) {
       localStorage.setItem(TOKEN_KEY, trimmed)
-    } else {
+    } else if (previous === null || localStorage.getItem(TOKEN_KEY) === previous) {
+      // Another tab may have saved a newer session while this one was open.
       localStorage.removeItem(TOKEN_KEY)
     }
   } catch {
@@ -147,14 +144,14 @@ async function readResponse<T>(
       try {
         const errJson = await response.json()
         if (typeof errJson?.code === 'string') errorCode = errJson.code
-        if (errJson && typeof errJson.detail === 'string') {
+        if (typeof errJson?.detail === 'string') {
           errorDetail = errJson.detail
-        } else if (errJson && typeof errJson.detail?.message === 'string') {
+        } else if (typeof errJson?.detail?.message === 'string') {
           // 后端 detail 可能是对象（本项目大量返回结构化 detail）
           errorDetail = errJson.detail.message
-        } else if (errJson && typeof errJson.error?.message === 'string') {
+        } else if (typeof errJson?.error?.message === 'string') {
           errorDetail = errJson.error.message
-        } else if (errJson && typeof errJson.message === 'string') {
+        } else if (typeof errJson?.message === 'string') {
           errorDetail = errJson.message
         }
       } catch {

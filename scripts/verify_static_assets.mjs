@@ -62,7 +62,7 @@ async function normalizedTree(root) {
       }
       if (path.extname(entry.path).toLowerCase() === '.js') {
         // Bun's minifier may emit either equivalent form for Vite's preload helper.
-        content = content.replaceAll('new Error(', 'Error(')
+        content = content.replaceAll('new Error(`Unable to preload CSS for ${', 'Error(`Unable to preload CSS for ${')
       }
       bytes = Buffer.from(content)
     }

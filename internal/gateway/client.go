@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"aistudioapi/internal/config"
@@ -77,7 +77,6 @@ type Prepared struct {
 type Event struct {
 	Type         string
 	Status       int
-	Text         string
 	Parts        []domain.ResponsePart
 	Usage        map[string]any
 	FinishReason int
@@ -264,7 +263,7 @@ func (c *Client) ExecutePrepared(ctx context.Context, prepared *Prepared) (*doma
 		recordCandidateProgress(ctx, &output.Candidates[0])
 	}
 	exchange := c.newResponseCapture()
-	exchange.add(resp.Body)
+	exchange.takeBuffered(resp.Body)
 	exchange.complete = resp.BodyComplete
 	if exchange.extended && !exchange.complete && exchange.reason == "" {
 		exchange.reason = "response_sample_only"
@@ -544,40 +543,21 @@ func (c *Client) ExecutePreparedStream(ctx context.Context, prepared *Prepared) 
 	ch := make(chan Event, 1)
 	go func() {
 		defer cancel()
-		c.pumpStream(requestCtx, resp, start, ch, prepared.ModelTurn, streamTrace(prepared), prepared, func() { c.scheduleBrowserCountTokensFollowup(prepared) })
+		c.pumpStream(requestCtx, resp, start, ch, prepared.ModelTurn, prepared.trace, prepared, func() { c.scheduleBrowserCountTokensFollowup(prepared) })
 	}()
 	return ch, nil
-}
-
-// streamTrace extracts the trace captured on the prepared request.
-func streamTrace(prepared *Prepared) *signatures.Trace {
-	if prepared == nil {
-		return nil
-	}
-	return prepared.trace
 }
 
 func requestHeadersSnapshot(resp *http.Response) [][2]string {
 	if resp == nil || resp.Request == nil {
 		return nil
 	}
-	keys := make([]string, 0, len(resp.Request.Header))
-	for k := range resp.Request.Header {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([][2]string, 0, len(keys))
-	for _, k := range keys {
-		for _, v := range resp.Request.Header[k] {
-			out = append(out, [2]string{k, v})
-		}
-	}
-	return out
+	return transport.SnapshotHeaders(resp.Request.Header)
 }
 
 func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time.Time, ch chan<- Event, modelTurn *ModelTurnContext, trace *signatures.Trace, prepared *Prepared, onFirstData func()) {
 	defer close(ch)
-	defer resp.Body.Close()
+	closeBody := sync.OnceFunc(func() { _ = resp.Body.Close() })
 
 	send := func(ev Event) bool {
 		select {
@@ -604,6 +584,9 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 		}
 		c.saveExchange(prepared, resp.StatusCode, resp.Header, exchange, requestHeadersSnapshot(resp), resp.Proto, elapsedMs, failed)
 	}()
+	defer closeBody()
+	stopCloseOnCancel := context.AfterFunc(ctx, closeBody)
+	defer stopCloseOnCancel()
 	capture := (*ModelTurnCapture)(nil)
 	if modelTurn != nil {
 		capture = modelTurn.Capture()
@@ -623,7 +606,7 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 			return
 		}
 		if readTimer == nil {
-			readTimer = time.AfterFunc(readTimeout, func() { _ = resp.Body.Close() })
+			readTimer = time.AfterFunc(readTimeout, closeBody)
 		} else {
 			readTimer.Reset(readTimeout)
 		}
@@ -632,7 +615,7 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 	if resp.StatusCode != 200 {
 		startRead()
 		sample, err := io.ReadAll(io.LimitReader(resp.Body, upstreamdump.SampleBytes+1))
-		exchange.add(sample)
+		exchange.takeBuffered(sample)
 		exchange.complete = !readExpired() && err == nil && len(sample) <= upstreamdump.SampleBytes
 		send(Event{Type: "error", Err: classifyStatus(resp.StatusCode, string(exchange.sample()), resp.Header)})
 		return
@@ -655,7 +638,7 @@ func (c *Client) pumpStream(ctx context.Context, resp *http.Response, start time
 		}
 		if usage := wire.ParseChunkUsage(row, previousUsage); len(usage) > 0 {
 			previousUsage = usage
-			if !send(Event{Type: "usage", Usage: usage}) {
+			if !send(Event{Type: "usage", Usage: cloneJSONMap(usage)}) {
 				return false
 			}
 		}
@@ -900,33 +883,4 @@ func (c *Client) ListQuotaModels(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	return resp.Body, nil
-}
-
-// GetBenefitTier signs and sends a GetAiStudioBenefitTier RPC.
-func (c *Client) GetBenefitTier(ctx context.Context) (string, error) {
-	sess := c.Session.Context()
-	proxy, err := c.Session.ResolveProxyFor(sess)
-	if err != nil {
-		return "", domain.TransportErrorf("%s", err.Error())
-	}
-	resp, err := c.Transport.Do(ctx, transport.RequestOptions{
-		URL: transport.BenefitTierURL, Body: []byte("[]"), Cookies: sess.Cookies,
-		AuthUser: sess.AuthUser, Tier: sess.Tier, Proxy: proxy,
-		Headers: map[string]string{
-			"Content-Type":        "application/json+protobuf",
-			"X-AIStudio-Visit-Id": VisitIDFor(sess),
-		},
-		Timeout: 8 * time.Second,
-	})
-	if err != nil {
-		return "", domain.AsError(err)
-	}
-	c.observeSetCookies(sess.AuthFile, sess.Cookies, resp.Header)
-	if resp.Status != 200 {
-		return "", classifyStatus(resp.Status, string(resp.Body), resp.Header)
-	}
-	if err := classifyHTTP200Sample(string(resp.Body), resp.Header.Get("Content-Type")); err != nil {
-		return "", err
-	}
-	return transport.ParseBenefitTierResponse(string(resp.Body)), nil
 }

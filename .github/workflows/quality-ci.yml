@@ -43,6 +43,7 @@ jobs:
             backend:
               - 'cmd/**'
               - 'internal/**'
+              - '*.go'
               - 'go.mod'
               - 'go.sum'
               - 'README.md'
@@ -57,22 +58,18 @@ jobs:
               - '.env.example'
               - '.gitattributes'
               - '.github/scripts/**'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/docker.yml'
+              - '.github/workflows/*.yml'
             frontend:
               - 'web/**'
               - 'static/**'
-              - 'scripts/verify_static_assets.mjs'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/docker.yml'
+              - 'scripts/verify_static_assets*.mjs'
+              - '.github/workflows/*.yml'
             bridge:
               - 'proxybridge/**'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/docker.yml'
+              - '.github/workflows/*.yml'
             signer:
               - 'waa-signer/**'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/docker.yml'
+              - '.github/workflows/*.yml'
 
   backend-check:
     name: Backend Quality & Tests
@@ -92,13 +89,15 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check gofmt
-        run: test -z "$(gofmt -l cmd internal)"
+        run: test -z "$(gofmt -l *.go cmd internal)"
       - name: Run go vet
-        run: go vet ./...
+        run: go vet ./cmd/... ./internal/...
+      - name: Test local toolchain detection
+        run: bash scripts/test_setup_env.sh
       - name: Test release guards and manifest promotion offline
         run: bash .github/scripts/test-docker-release-ref.sh
       - name: Run Go Test Suite
-        run: go test -race ./...
+        run: go test -race ./cmd/... ./internal/...
 
   frontend-check:
     name: Frontend Quality & Build
@@ -125,6 +124,9 @@ jobs:
         run: bun run lint
       - name: Run Web Unit Tests
         run: bun test ./tests
+      - name: Test static asset comparison
+        working-directory: .
+        run: node --test scripts/verify_static_assets.test.mjs
       - name: Preserve Committed Static Assets
         working-directory: .
         run: cp -a static "$RUNNER_TEMP/aistudio-api-committed-static"
@@ -176,6 +178,9 @@ jobs:
           cache-dependency-path: waa-signer/go.sum
       # These listener tests have no native dependencies. The Docker build, not
       # this unit job, compiles the complete signer with Zig and SpiderMonkey.
+      - name: Test atomic file writes
+        working-directory: waa-signer
+        run: go test -race -mod=readonly ./internal/atomicwrite
       - name: Test signer listener policy
         working-directory: waa-signer/cmd/waa-signer
         run: go test -race -mod=readonly listen.go listen_test.go

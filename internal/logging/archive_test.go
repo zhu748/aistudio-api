@@ -233,7 +233,7 @@ func TestArchiveReadTracksOpenWriterAcrossRenames(t *testing.T) {
 }
 
 func TestArchiveCriticalLevelAndCancellation(t *testing.T) {
-	fillAuditRing(t, 0)
+	fillAuditRing(t, 0, 5000)
 	if err := StartArchive(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}

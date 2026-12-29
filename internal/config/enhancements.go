@@ -13,12 +13,6 @@ type CacheReplaySettings struct {
 	MaxEntries int  `json:"max_entries"`
 }
 
-// HideNativeThinkingSettings controls stripping mode=1 (includeThoughts) from gc[16]
-// while preserving thinking level/budget.
-type HideNativeThinkingSettings struct {
-	Enabled bool `json:"enabled"`
-}
-
 // DefaultCacheReplaySettings returns safe defaults (disabled by default).
 func DefaultCacheReplaySettings() CacheReplaySettings {
 	return CacheReplaySettings{
@@ -40,14 +34,7 @@ func HideNativeThinking() bool {
 
 // HideNativeThinkingFrom reads enhancements.hide_native_thinking.enabled from snap.
 func HideNativeThinkingFrom(snap Snapshot) bool {
-	enh := enhancementSection(snap)
-	if enh == nil {
-		return false
-	}
-	raw, _ := enh["hide_native_thinking"].(map[string]any)
-	if raw == nil {
-		return false
-	}
+	raw, _ := enhancementSection(snap)["hide_native_thinking"].(map[string]any)
 	b, _ := raw["enabled"].(bool)
 	return b
 }
@@ -60,14 +47,7 @@ func CacheReplayConfig() CacheReplaySettings {
 // CacheReplayConfigFrom reads and clamps enhancements.cache_replay from snap.
 func CacheReplayConfigFrom(snap Snapshot) CacheReplaySettings {
 	out := DefaultCacheReplaySettings()
-	enh := enhancementSection(snap)
-	if enh == nil {
-		return out
-	}
-	raw, _ := enh["cache_replay"].(map[string]any)
-	if raw == nil {
-		return out
-	}
+	raw, _ := enhancementSection(snap)["cache_replay"].(map[string]any)
 	if b, ok := raw["enabled"].(bool); ok {
 		out.Enabled = b
 	}
@@ -94,23 +74,9 @@ func ValidateCacheReplayInput(ttlSeconds, maxEntries *int) error {
 }
 
 func parseConfigInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		if n != float64(int(n)) {
-			return 0, false
-		}
-		return int(n), true
-	case string:
-		i, err := strconv.Atoi(strings.TrimSpace(n))
-		if err != nil {
-			return 0, false
-		}
-		return i, true
-	default:
-		return 0, false
+	if raw, ok := v.(string); ok {
+		i, err := strconv.Atoi(strings.TrimSpace(raw))
+		return i, err == nil
 	}
+	return quotaInteger(v)
 }

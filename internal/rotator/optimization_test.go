@@ -19,14 +19,17 @@ func TestWave2ScalarOverridesSiblingsRemoveAndCleanupGhosts(t *testing.T) {
 			},
 		},
 	}
-	if got := resolveTierQuota(raw, "Free", "models/gemini-2.5-pro"); got != 77 {
-		t.Fatalf("scalar override = %d, want 77", got)
-	}
-	if got := resolveTierQuota(raw, "pro", "gemini-2.5-flash"); got != 88 {
-		t.Fatalf("map tier override = %d, want 88", got)
-	}
-	if got := resolveTierQuota(raw, "Free", "gemini-2.5-flash"); got != 12 {
-		t.Fatalf("map default_limit = %d, want 12", got)
+	for _, tc := range []struct {
+		tier, model string
+		want        int
+	}{
+		{"Free", "models/gemini-2.5-pro", 77},
+		{"pro", "gemini-2.5-flash", 88},
+		{"Free", "gemini-2.5-flash", 12},
+	} {
+		if got := resolveTierQuotaLimits(raw, tc.tier, tc.model).DailyLimit; got != tc.want {
+			t.Fatalf("%s/%s = %d, want %d", tc.tier, tc.model, got, tc.want)
+		}
 	}
 
 	// 2. Sibling quota cooldown propagation + RateLimitedRequest + RemoveAccount + CleanupGhosts slice encoding.

@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -53,22 +52,17 @@ func (e protocolError) Error() string {
 }
 func (e protocolError) Unwrap() error { return e.cause }
 
-var diagnostics atomic.Uint32
-
-// ENG-P3-3（2026-11 审查）：诊断上限从「进程生命周期 128 条」改为
-// 「每类 code 至多 8 条 + 全局 128 条兑底」。旧硬上限永不复位，长运行
-// 进程在早期噪声（如瞬时 DNS 抖动）耗尽配额后，新出现的错误模式全部
-// 静默——恰好是后期最需要看到的。code 集合来自本包受控错误串与少数
-// 库错误（context canceled 等），天然有界；防御性限制 map 宺量。
+// Bound both diagnostic output and its accounting state by the lifetime
+// output limit. Individual codes also have a smaller independent cap.
 var (
-	diagMu     sync.Mutex
-	diagByCode = make(map[string]int)
+	diagMu      sync.Mutex
+	diagnostics int
+	diagByCode  = make(map[string]int)
 )
 
 const (
 	diagPerCodeLimit = 8
 	diagGlobalLimit  = 128
-	diagMaxCodes     = 256
 )
 
 // Diagnostic messages are controlled codes: peer-provided errors can contain
@@ -91,18 +85,14 @@ func diagnostic(message string) {
 		message = message[:idx]
 	}
 	diagMu.Lock()
-	if len(diagByCode) < diagMaxCodes {
-		n := diagByCode[message]
-		if n >= diagPerCodeLimit {
-			diagMu.Unlock()
-			return
-		}
-		diagByCode[message] = n + 1
+	if diagnostics >= diagGlobalLimit || diagByCode[message] >= diagPerCodeLimit {
+		diagMu.Unlock()
+		return
 	}
+	diagnostics++
+	diagByCode[message]++
 	diagMu.Unlock()
-	if diagnostics.Add(1) <= diagGlobalLimit {
-		fmt.Fprintln(os.Stderr, message)
-	}
+	fmt.Fprintln(os.Stderr, message)
 }
 
 func main() {
@@ -126,10 +116,11 @@ func run(path string) error {
 	if err != nil {
 		return errors.New("config_read_failed")
 	}
-	var cfg config
-	err = json.NewDecoder(io.LimitReader(f, 65536)).Decode(&cfg)
+	const maxConfigBytes = 65536
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	f.Close()
-	if err != nil || cfg.Server == "" || cfg.Port < 1 || cfg.Port > 65535 ||
+	var cfg config
+	if err != nil || len(raw) > maxConfigBytes || json.Unmarshal(raw, &cfg) != nil || cfg.Server == "" || cfg.Port < 1 || cfg.Port > 65535 ||
 		cfg.ListenPort < 1 || cfg.ListenPort > 65535 {
 		return errors.New("invalid_config")
 	}
@@ -193,7 +184,6 @@ func run(path string) error {
 	defer closeTunnel()
 	if cfg.ReadyFile != "" {
 		if err := os.WriteFile(cfg.ReadyFile, []byte("ready\n"), 0600); err != nil {
-			listener.Close()
 			return errors.New("ready_write_failed")
 		}
 		defer os.Remove(cfg.ReadyFile)

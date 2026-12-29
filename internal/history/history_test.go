@@ -28,9 +28,19 @@ func (s *Store) encodedSummaryPage(ctx context.Context, page, pageSize int, filt
 	return encoded, total, nil
 }
 
+// Use the production open/close path and isolate each fixture on disk.
+func newTestHistory(t testing.TB, days, maxRows int) *Store {
+	t.Helper()
+	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, days, maxRows)
+	t.Cleanup(s.Close)
+	if s.db == nil {
+		t.Fatal("history database unavailable")
+	}
+	return s
+}
+
 func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	firstByte := 17.25
 	history := Record{
@@ -104,8 +114,7 @@ func TestSQLiteHistoryRoundTrip(t *testing.T) {
 }
 
 func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	for i, name := range []string{"New name", "Old name", ""} {
 		store.Finish(Record{
@@ -125,8 +134,7 @@ func TestMetricsSelectsLatestNonEmptyAccountName(t *testing.T) {
 }
 
 func TestMetricsDoesNotReuseOptionalFieldsFromPreviousRow(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer store.Close()
+	store := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	firstByte := 120.0
 	store.Finish(Record{
@@ -146,8 +154,7 @@ func TestMetricsDoesNotReuseOptionalFieldsFromPreviousRow(t *testing.T) {
 }
 
 func TestClearContextCountsDeletedRowsAndPreservesRunning(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	for _, id := range []string{"a", "b"} {
 		s.Finish(Record{RequestID: id, StartedAt: now, Result: "success"})
@@ -171,8 +178,7 @@ func TestClearContextCountsDeletedRowsAndPreservesRunning(t *testing.T) {
 }
 
 func TestGetContextDistinguishesMissingAndUnreadableHistory(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	s.Finish(Record{RequestID: "saved", StartedAt: float64(time.Now().Unix()), Result: "success"})
 	if _, found, err := s.GetContext(t.Context(), "missing"); err != nil || found {
 		t.Fatalf("missing row: found=%v err=%v", found, err)
@@ -186,8 +192,7 @@ func TestGetContextDistinguishesMissingAndUnreadableHistory(t *testing.T) {
 }
 
 func TestExportFitsExactBudgetAndReportsSkippedRecords(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	s.Finish(Record{RequestID: "saved", StartedAt: now, Result: "success"})
 	var payload string
@@ -213,8 +218,7 @@ func TestExportFitsExactBudgetAndReportsSkippedRecords(t *testing.T) {
 }
 
 func TestInterruptedRecoveryRollsBackOnWriteFailure(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix())
 	s.Begin(Record{RequestID: "running", StartedAt: now, Result: "running"})
 	s.Finish(Record{RequestID: "delivery", StartedAt: now, Result: "awaiting_delivery", DeliveryState: "awaiting_delivery"})
@@ -284,8 +288,7 @@ func TestHistoryAppliesRetentionOnReopen(t *testing.T) {
 }
 
 func TestFullHistoryPageSharesFiltersAndHonorsCancellation(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().UnixMilli()) / 1000
 	s.Finish(Record{RequestID: "r0", StartedAt: now, Model: "models/gemini", Result: "success", ClientBody: "first"})
 	s.Finish(Record{RequestID: "r1", StartedAt: now, Model: "gemini", Result: "success", ClientBody: "second"})

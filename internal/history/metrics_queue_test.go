@@ -3,7 +3,6 @@ package history
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -57,11 +56,7 @@ func startWindowRead(t *testing.T, ctx context.Context, s *Store) func() (int, e
 
 func blockedDashboard(t *testing.T) *Store {
 	t.Helper()
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
-	if s.db == nil {
-		t.Fatal("history unavailable")
-	}
+	s := newTestHistory(t, 7, 1000)
 	for range cap(s.metricsGate) {
 		s.metricsGate <- struct{}{}
 	}

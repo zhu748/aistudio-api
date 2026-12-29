@@ -65,20 +65,28 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 	}
 	var out []any
 	for ; p.pos < len(p.buf); p.pos++ {
-		// Include the closing byte, before parsing it. This also covers
-		// an unfinished row, even when it spans multiple reads.
+		c := p.buf[p.pos]
+		// Bound each continuous run of framing bytes independently of how
+		// the network split it. A row's opening '[' belongs to the row.
+		if p.chunkStart < 0 && p.pos-p.emitFrom >= p.maxChunk &&
+			(p.inString || c != '[' || len(p.stack) != 2) {
+			return out, ErrChunkTooLarge
+		}
+		// Count the closing byte of a row, including across multiple reads.
 		if p.chunkStart >= 0 && p.pos-p.chunkStart >= p.maxChunk {
 			return out, ErrChunkTooLarge
 		}
-		c := p.buf[p.pos]
 		if p.inString {
-			if p.escaped {
-				p.escaped = false
-			} else if c == '\\' {
-				p.escaped = true
-			} else if c == '"' {
-				p.inString = false
+			start := p.chunkStart
+			if start < 0 {
+				start = p.emitFrom
 			}
+			// Scan a whole string span with one size check rather than doing
+			// framing and nesting bookkeeping for every ordinary text byte.
+			end := p.pos + min(len(p.buf)-p.pos, p.maxChunk-(p.pos-start))
+			n, escaped, closed := scanString(p.buf[p.pos:end], p.escaped)
+			p.pos += n - 1
+			p.escaped, p.inString = escaped, !closed
 			continue
 		}
 		switch c {
@@ -133,11 +141,23 @@ func (p *Parser) Feed(data []byte) ([]any, error) {
 		}
 	}
 	p.compact()
-	// Outside a row, still bound unconsumed framing and garbage.
-	if p.chunkStart < 0 && len(p.buf) > p.maxChunk {
-		return out, ErrChunkTooLarge
-	}
 	return out, nil
+}
+
+// scanString consumes a string span up through its closing quote, carrying
+// the escape state into the next span when the read or chunk limit cuts it.
+func scanString(data []byte, escaped bool) (int, bool, bool) {
+	for i, c := range data {
+		switch {
+		case escaped:
+			escaped = false
+		case c == '\\':
+			escaped = true
+		case c == '"':
+			return i + 1, false, true
+		}
+	}
+	return len(data), escaped, false
 }
 
 func decodeChunk(raw []byte, chunk *any) error {
@@ -223,8 +243,10 @@ func trimIncompleteTextSuffix(fragment []byte) []byte {
 	if len(fragment) > 0 && fragment[len(fragment)-1] == '\\' && !isEscaped(fragment, len(fragment)-1) {
 		fragment = fragment[:len(fragment)-1]
 	}
-	i := bytes.LastIndex(fragment, []byte("\\u"))
-	if i >= 0 && len(fragment)-i < 6 && !isEscaped(fragment, i) {
+	tailStart := max(0, len(fragment)-5)
+	i := bytes.LastIndex(fragment[tailStart:], []byte("\\u"))
+	if i >= 0 && !isEscaped(fragment, tailStart+i) {
+		i += tailStart
 		digits := fragment[i+2:]
 		if _, err := strconv.ParseUint(string(digits), 16, 16); len(digits) == 0 || err == nil {
 			fragment = fragment[:i]
@@ -272,44 +294,47 @@ func repairTruncatedJSON(fragment []byte) (any, error) {
 
 func closeJSONFragment(fragment []byte) []byte {
 	b := make([]byte, 0, len(fragment)+8)
-	var stack []byte
-	inString := false
-	escaped := false
-	for _, c := range fragment {
+	var stackBuf [maxNestingDepth]byte
+	stack := stackBuf[:0]
+	inString, escaped := false, false
+	copied := 0
+	for i, c := range fragment {
 		if inString {
 			if escaped {
 				escaped = false
-				b = append(b, c)
 				continue
 			}
 			switch c {
 			case '\\':
 				escaped = true
-				b = append(b, c)
 			case '"':
 				inString = false
-				b = append(b, c)
-			case '\n':
-				b = append(b, "\\n"...)
-			case '\r':
-				b = append(b, "\\r"...)
-			case '\t':
-				b = append(b, "\\t"...)
-			case '\b':
-				b = append(b, "\\b"...)
-			case '\f':
-				b = append(b, "\\f"...)
 			default:
-				if c < 0x20 {
+				if c >= 0x20 {
+					continue
+				}
+				// Copy unchanged spans in bulk. Only literal controls
+				// inside the string need an escape.
+				b = append(b, fragment[copied:i]...)
+				copied = i + 1
+				switch c {
+				case '\n':
+					b = append(b, "\\n"...)
+				case '\r':
+					b = append(b, "\\r"...)
+				case '\t':
+					b = append(b, "\\t"...)
+				case '\b':
+					b = append(b, "\\b"...)
+				case '\f':
+					b = append(b, "\\f"...)
+				default:
 					const hex = "0123456789abcdef"
 					b = append(b, '\\', 'u', '0', '0', hex[c>>4], hex[c&15])
-				} else {
-					b = append(b, c)
 				}
 			}
 			continue
 		}
-		b = append(b, c)
 		switch c {
 		case '"':
 			inString = true
@@ -323,6 +348,7 @@ func closeJSONFragment(fragment []byte) []byte {
 			}
 		}
 	}
+	b = append(b, fragment[copied:]...)
 	if inString {
 		if escaped {
 			b = b[:len(b)-1]
@@ -342,21 +368,11 @@ func closeJSONFragment(fragment []byte) []byte {
 func recoveryCuts(fragment []byte) [4]int {
 	var cuts [6]int
 	depth := 0
-	inString, escaped := false, false
-	for i, c := range fragment {
-		if inString {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch c {
+	for i := 0; i < len(fragment); i++ {
+		switch fragment[i] {
 		case '"':
-			inString = true
+			n, _, _ := scanString(fragment[i+1:], false)
+			i += n
 		case '[', '{':
 			depth++
 		case ']', '}':

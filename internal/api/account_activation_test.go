@@ -166,10 +166,7 @@ func TestAccountActivationGuardAndConcurrentSelections(t *testing.T) {
 		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, "", activationBody(b, revision)), 401)
 		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, "sk-test-key", activationBody(c, revision)), 403)
 	}
-	t.Setenv("RENDER", "true")
-	t.Setenv("AISTUDIO_UPDATE_STATELESS", "1")
-	srv.Settings.WebPassword = snapshotAdmin
-	srv.updateGuard.submitting = true
+	enableSnapshotUpdateGuard(t, srv)
 	for _, path := range paths {
 		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, snapshotAdmin, activationBody(b, revision)), 409)
 	}

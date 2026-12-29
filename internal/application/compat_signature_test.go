@@ -29,11 +29,6 @@ func TestChatCompletionPreservesOnlyAnOwnedThoughtSignature(t *testing.T) {
 		{"signed empty", []any{map[string]any{"thought": true, "text": "", "thoughtSignature": sig}, answer}, "", sig, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			frame := func(parts []any) map[string]any {
-				return map[string]any{"candidates": []any{map[string]any{
-					"finishReason": "STOP", "content": map[string]any{"parts": parts},
-				}}}
-			}
 			for _, stream := range []bool{false, true} {
 				trace := signatures.NewTrace("openai")
 				ctx := requestctx.WithTrace(context.Background(), trace)
@@ -42,7 +37,7 @@ func TestChatCompletionPreservesOnlyAnOwnedThoughtSignature(t *testing.T) {
 				if stream {
 					frames := make(chan map[string]any, len(tt.parts))
 					for _, part := range tt.parts {
-						frames <- frame([]any{part})
+						frames <- compatFrame("STOP", part)
 					}
 					close(frames)
 					for event := range OpenAIStreamWithContext(ctx, frames, "fixture", false) {
@@ -54,7 +49,7 @@ func TestChatCompletionPreservesOnlyAnOwnedThoughtSignature(t *testing.T) {
 						}
 					}
 				} else {
-					result := OpenAIResponseWithContext(ctx, frame(tt.parts), "fixture")
+					result := OpenAIResponseWithContext(ctx, compatFrame("STOP", tt.parts...), "fixture")
 					carrier = pickMap(asMap(pickList(result, "choices")[0]), "message")
 					reasoning = pickString(carrier, "reasoning_content")
 				}
@@ -140,9 +135,7 @@ func TestResponsesKeepsSignaturesOnTheirOwnReasoningItems(t *testing.T) {
 		}
 	}
 	check(toMapSlice(t, ResponsesResponseWithContext(t.Context(), frame, "fixture")["output"]))
-	frames := make(chan map[string]any, 1)
-	frames <- frame
-	close(frames)
+	frames := closedFrames(frame)
 	var streamed []map[string]any
 	for event := range ResponsesStreamWithContext(t.Context(), frames, "fixture") {
 		if event.Event == "response.output_item.done" {

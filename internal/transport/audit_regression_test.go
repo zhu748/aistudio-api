@@ -34,13 +34,6 @@ func TestFilterMinimalCookiesDeterministicOrder(t *testing.T) {
 	}
 }
 
-func TestNormalizeProxyURLPreservesSocks5h(t *testing.T) {
-	in := "socks5h://user:pass@127.0.0.1:1080"
-	if got := NormalizeProxyURL(in); got != in {
-		t.Fatalf("NormalizeProxyURL(%q) = %q, want unchanged", in, got)
-	}
-}
-
 func TestPreflightCacheEvictsOldestAtCapacity(t *testing.T) {
 	preflightMu.Lock()
 	orig := preflightCache

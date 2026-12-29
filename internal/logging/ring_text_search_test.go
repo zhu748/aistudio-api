@@ -9,7 +9,7 @@ import (
 
 func seedTextSearchRing(t testing.TB, repeats int) {
 	t.Helper()
-	fillAuditRing(t, 0)
+	fillAuditRing(t, 0, 5000)
 	body := strings.Repeat("Synthetic REQUEST log 慢查詢 ", repeats)
 	for i := 1; i <= 5010; i++ {
 		std.seq = int64(i)

@@ -306,7 +306,7 @@ type KeepaliveSettings struct {
 func KeepaliveFromYAML(network map[string]any) KeepaliveSettings {
 	target, _ := network["keepalive_url"].(string)
 	allow, _ := network["keepalive_allow_private"].(bool)
-	interval, ok := asIntOK(network["keepalive_interval"])
+	interval, ok := parseConfigInt(network["keepalive_interval"])
 	if !ok || interval <= 0 {
 		interval = 60
 	}
@@ -340,29 +340,11 @@ func DisconnectGrace(network map[string]any) (int, string) {
 	if raw == nil {
 		return 30, "default"
 	}
-	n, ok := asIntOK(raw)
-	if f, isFloat := raw.(float64); isFloat && f != float64(n) {
-		ok = false
-	}
+	n, ok := parseConfigInt(raw)
 	if !ok || n < 0 || n > 120 {
 		return 0, "invalid"
 	}
 	return n, source
-}
-
-func asIntOK(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		return int(n), true
-	case string:
-		i, err := strconv.Atoi(strings.TrimSpace(n))
-		return i, err == nil
-	}
-	return 0, false
 }
 
 func discoverProxyURL() string {
@@ -680,17 +662,7 @@ func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath strin
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
+	if err := writeSyncClose(tmp, raw); err != nil {
 		os.Remove(tmpName)
 		return err
 	}
@@ -707,24 +679,35 @@ func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath strin
 		if statErr != nil || !info.Mode().IsRegular() {
 			return err
 		}
+		// Bind mounts that cannot be renamed must be updated in place.
+		// Hold the reload lock across truncate, write and publish: a
+		// concurrent reader may retain the old snapshot, but must not decode
+		// the transient empty file as a valid default configuration.
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
 		f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
 			return err
 		}
-		if _, werr := f.Write(raw); werr != nil {
-			f.Close()
-			return werr
+		if err := writeSyncClose(f, raw); err != nil {
+			return err
 		}
-		if serr := f.Sync(); serr != nil {
-			f.Close()
-			return serr
-		}
-		if cerr := f.Close(); cerr != nil {
-			return cerr
-		}
+		cfgCache.Store(nil)
+		return nil
 	}
 	Invalidate()
 	return nil
+}
+
+func writeSyncClose(f *os.File, raw []byte) error {
+	_, err := f.Write(raw)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func writeYAMLLocked(path string, raw []byte) error {
@@ -782,20 +765,6 @@ func ParseAPIKeyItem(raw any) (APIKeyItem, bool) {
 	return item, item.Key != ""
 }
 
-// AllAPIKeys merges env keys and config keys.
-func AllAPIKeys(s *Settings) map[string]struct{} {
-	out := map[string]struct{}{}
-	for k := range s.APIKeys {
-		out[k] = struct{}{}
-	}
-	for _, item := range APIKeyItems() {
-		if item.Key != "" {
-			out[item.Key] = struct{}{}
-		}
-	}
-	return out
-}
-
 // CookieKeepaliveSettings controls automatic Google session cookie renewal.
 type CookieKeepaliveSettings struct {
 	Enabled           bool `json:"enabled"`
@@ -819,7 +788,7 @@ func (s Snapshot) CookieKeepalive() CookieKeepaliveSettings {
 		if v, ok := m["enabled"].(bool); ok {
 			def.Enabled = v
 		}
-		if n, ok := asIntOK(m["interval_minutes"]); ok {
+		if n, ok := parseConfigInt(m["interval_minutes"]); ok {
 			def.IntervalMinutes = n
 		}
 		if v, ok := m["allow_direct_rotate"].(bool); ok {
@@ -882,7 +851,7 @@ func (s Snapshot) Logging() LoggingSettings {
 		if v, ok := m["dump_dir"].(string); ok {
 			def.DumpDir = strings.TrimSpace(v)
 		}
-		if n, ok := asIntOK(m["upstream_snapshot_keep"]); ok {
+		if n, ok := parseConfigInt(m["upstream_snapshot_keep"]); ok {
 			def.UpstreamSnapshotKeep = n
 		}
 	}

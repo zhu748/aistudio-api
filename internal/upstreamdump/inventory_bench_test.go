@@ -9,7 +9,7 @@ import (
 )
 
 func BenchmarkSnapshotInventory(b *testing.B) {
-	dir := b.TempDir()
+	dir := useSnapshotDir(b)
 	const errors, successes = 1800, 10
 	payload := []byte("{}\n")
 	for i := range errors + successes {
@@ -28,9 +28,6 @@ func BenchmarkSnapshotInventory(b *testing.B) {
 		}
 	})
 	b.Run("stats", func(b *testing.B) {
-		oldDir := Dir()
-		SetDir(dir)
-		b.Cleanup(func() { SetDir(oldDir) })
 		b.ReportAllocs()
 		for b.Loop() {
 			stats, err := Stats(context.Background())
@@ -40,9 +37,6 @@ func BenchmarkSnapshotInventory(b *testing.B) {
 		}
 	})
 	b.Run("save_parallel", func(b *testing.B) {
-		oldDir := Dir()
-		SetDir(dir)
-		b.Cleanup(func() { SetDir(oldDir) })
 		exchange := Exchange{RequestID: "req_0000", URL: "https://example.test/GenerateContent", Status: 500, Body: "[]"}
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
@@ -54,4 +48,23 @@ func BenchmarkSnapshotInventory(b *testing.B) {
 		})
 	})
 
+}
+
+func BenchmarkValidateRequestID(b *testing.B) {
+	for _, tc := range []struct {
+		name, id string
+		want     bool
+	}{
+		{"valid", "req_01HR8MRQSYQJ5P6EJ85Z2DNC0F", true},
+		{"invalid", "invalid/path", false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if IsValidRequestID(tc.id) != tc.want {
+					b.Fatal("changed request ID validity")
+				}
+			}
+		})
+	}
 }

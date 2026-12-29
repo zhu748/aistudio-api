@@ -23,16 +23,14 @@ func WriteFile(filePath string, data []byte, mode os.FileMode) error {
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
+	defer temporary.Close()
 	if err := temporary.Chmod(mode); err != nil {
-		temporary.Close()
 		return fmt.Errorf("设置文件权限: %w", err)
 	}
 	if _, err := temporary.Write(data); err != nil {
-		temporary.Close()
 		return fmt.Errorf("写入临时文件: %w", err)
 	}
 	if err := temporary.Sync(); err != nil {
-		temporary.Close()
 		return fmt.Errorf("同步临时文件: %w", err)
 	}
 	if err := temporary.Close(); err != nil {

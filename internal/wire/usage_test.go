@@ -36,3 +36,25 @@ func TestUsageExplicitZeroAndInvalidCounters(t *testing.T) {
 		}
 	}
 }
+
+func TestPartialUsagePreservesReportedTotalAndDetails(t *testing.T) {
+	first := make([]any, UsageTotalTokens+1)
+	first[UsageTotalTokens] = 100
+	cached := make([]any, UsageCachedTokens+1)
+	cached[UsageCachedTokens] = 25
+	usage := ParseUsageMetadata(cached, ParseUsageMetadata(first, nil))
+	if usage["total_tokens"] != 100 || usage["cached_tokens"] != 25 {
+		t.Fatalf("partial counters lost reported usage: %v", usage)
+	}
+	details := make([]any, UsagePromptDetails+1)
+	details[UsagePromptDetails] = []any{[]any{1, 75}}
+	usage = ParseUsageMetadata(details, usage)
+	if usage["total_tokens"] != 100 || usage["cached_tokens"] != 25 ||
+		CompactJSON(usage["prompt_tokens_details"]) != "[[1,75]]" {
+		t.Fatalf("detail-only snapshot lost usage: %v", usage)
+	}
+	first[UsageTotalTokens] = 0
+	if usage = ParseUsageMetadata(first, usage); usage["total_tokens"] != 0 {
+		t.Fatalf("explicit zero total did not override previous usage: %v", usage)
+	}
+}

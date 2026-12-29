@@ -24,8 +24,6 @@ type Daemon struct {
 	mu        sync.Mutex
 	cmd       *exec.Cmd
 	done      chan struct{}
-	binary    string
-	listen    string
 	closed    bool
 	starting  bool
 	startDone chan struct{}
@@ -34,11 +32,6 @@ type Daemon struct {
 
 var defaultDaemon = &Daemon{}
 
-// EnsureSignerReady starts a local signer when needed.
-func EnsureSignerReady(serverURL, proxy string) error {
-	return EnsureSignerReadyContext(context.Background(), serverURL, proxy)
-}
-
 // EnsureSignerReadyContext starts a local signer when needed, honoring ctx cancellation.
 func EnsureSignerReadyContext(ctx context.Context, serverURL, proxy string) error {
 	return defaultDaemon.ensure(ctx, serverURL, proxy)
@@ -46,9 +39,6 @@ func EnsureSignerReadyContext(ctx context.Context, serverURL, proxy string) erro
 
 // StopSignerDaemon stops the managed signer process and prevents further spawns.
 func StopSignerDaemon() { defaultDaemon.stopAndClose() }
-
-// IsRunning reports whether a managed process is alive.
-func IsRunning() bool { return defaultDaemon.alive() }
 
 func (d *Daemon) alive() bool {
 	d.mu.Lock()
@@ -169,8 +159,6 @@ func (d *Daemon) startLocked(ctx context.Context, serverURL, proxy string) error
 	}
 	d.cmd = cmd
 	d.done = done
-	d.binary = bin
-	d.listen = listen
 	d.mu.Unlock()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -335,10 +323,6 @@ func HealthCheck(ctx context.Context, serverURL string) bool {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
-}
-
-func healthy(serverURL string) bool {
-	return healthyContext(context.Background(), serverURL)
 }
 
 func healthyContext(parent context.Context, serverURL string) bool {

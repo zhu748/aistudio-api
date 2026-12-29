@@ -135,17 +135,7 @@ func TestPresetDeleteHTTPAuthAndUpdateGuard(t *testing.T) {
 	p, _ := srv.Store.GetPreset("p")
 	body := presetApplyPayload(p.DeleteRevision())
 	paths := []string{presetApplyBase + "p/delete/checked", "/accounts/presets/p/delete/checked"}
-	for _, path := range paths {
-		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, "", body), 401)
-		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, "sk-test-key", body), 403)
-	}
-	t.Setenv("RENDER", "true")
-	t.Setenv("AISTUDIO_UPDATE_STATELESS", "1")
-	srv.Settings.WebPassword = snapshotAdmin
-	srv.updateGuard.submitting = true
-	for _, path := range paths {
-		checkSnapshotStatus(t, snapshotRequest(h, "POST", path, snapshotAdmin, body), 409)
-	}
+	checkSnapshotPostGuards(t, srv, h, body, paths...)
 	if srv.updateGuard.accountsEdited || len(srv.Store.Presets()) != 1 {
 		t.Fatal("guarded delete changed state")
 	}

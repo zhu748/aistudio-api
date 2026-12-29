@@ -13,6 +13,18 @@ export function validLogFields(row: LogEntry) {
     && (fingerprints == null || (Array.isArray(fingerprints) && fingerprints.every(fp => typeof fp === 'string')))
 }
 
+// Both live snapshots and individual events must be safe for the same renderer.
+export function validLiveLog(row: LogEntry & { ring_seq?: number }) {
+  const pos = row?.ring_seq
+  return typeof row?.ts === 'string' && typeof row.message === 'string'
+    && (row.level === undefined || typeof row.level === 'string')
+    && (row.name == null || typeof row.name === 'string')
+    && (row.stage == null || typeof row.stage === 'string')
+    && (row.category == null || typeof row.category === 'string')
+    && (pos === undefined || (Number.isSafeInteger(pos) && pos > 0))
+    && validLogFields(row)
+}
+
 // Archive and memory both count the matches in the snapshot they can read.
 // A partial archive omits unavailable files *before* counting. A short last
 // page, an empty page past the end and repeated identical rows are valid.

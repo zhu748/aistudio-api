@@ -1,18 +1,13 @@
 package history
 
 import (
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 )
 
 func TestMetricWindowKeepsExactPercentilesAcrossBlocks(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 5000)
-	t.Cleanup(s.Close)
-	if s.db == nil {
-		t.Fatal("history unavailable")
-	}
+	s := newTestHistory(t, 7, 5000)
 	now := time.Now().Unix()
 	// Seed the compact projection used for a scan, independently of write cost.
 	// Two interleaved accounts; only one has first-byte samples. Both
@@ -46,11 +41,7 @@ func TestMetricWindowKeepsExactPercentilesAcrossBlocks(t *testing.T) {
 func BenchmarkHistoryMetricWindow(b *testing.B) {
 	for _, n := range []int{10, 32768} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 14, n)
-			b.Cleanup(s.Close)
-			if s.db == nil {
-				b.Fatal("history unavailable")
-			}
+			s := newTestHistory(b, 14, n)
 			now := time.Now().Unix() / 3600 * 3600
 			_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < ?)
 				INSERT INTO finished_requests SELECT i, ?-i, 'model-' || (i%8), 'a' || ((i/8)%4), 'k' || (i%3), 'success', 200,
@@ -70,8 +61,7 @@ func BenchmarkHistoryMetricWindow(b *testing.B) {
 }
 
 func TestWholeWindowGroupsKeepIndependentFields(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 1000)
 	now := float64(time.Now().Unix() / 3600 * 3600)
 	if s.db == nil {
 		t.Fatal("history unavailable")
@@ -108,11 +98,7 @@ func TestWholeWindowGroupsKeepIndependentFields(t *testing.T) {
 
 func BenchmarkMetricsSingleCohort(b *testing.B) {
 	const n = 2400
-	s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 14, n)
-	b.Cleanup(s.Close)
-	if s.db == nil {
-		b.Fatal("history unavailable")
-	}
+	s := newTestHistory(b, 14, n)
 	now := time.Now().Unix() / 3600 * 3600
 	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < ?)
 		INSERT INTO finished_requests SELECT i, ?+i, 'model', 'account', 'key', 'success', 200,

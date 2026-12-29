@@ -3,7 +3,7 @@ import { computed, onMounted, onScopeDispose, onUnmounted, shallowRef, watch, ty
 // 旧页面/筛选已被替换：既不是当前页面刷新成功，也不是需要提示的失败。
 export const refreshSuperseded = Symbol('refreshSuperseded')
 
-type Refresh = () => unknown | Promise<unknown>
+type Refresh = () => unknown
 const handlers = new Set<Refresh>()
 
 export function usePageRefresh(refresh: Refresh) {

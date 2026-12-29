@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -50,9 +51,6 @@ func ParseResponsePart(raw any) ParsedPart {
 	if len(row) == 2 {
 		if s, ok := row[1].(string); ok && roleNames[s] {
 			first := row[0]
-			if _, isList := first.([]any); isList {
-				return ParsedPart{}
-			}
 			if fs, ok := first.(string); ok && roleNames[fs] {
 				return ParsedPart{}
 			}
@@ -70,15 +68,8 @@ func ParseResponsePart(raw any) ParsedPart {
 	if s, ok := GetAt(row, PartThoughtSignature).(string); ok {
 		part.ThoughtSignature = s
 	}
-	if part.FunctionCall != nil {
-		if part.ThoughtSignature != "" {
-			part.FunctionCall["thought_signature"] = part.ThoughtSignature
-		}
-		if rawCall, ok := part.FunctionCall["raw"].([]any); ok && len(rawCall) > 2 {
-			if id, ok := rawCall[2].(string); ok {
-				part.FunctionCall["call_id"] = id
-			}
-		}
+	if part.FunctionCall != nil && part.ThoughtSignature != "" {
+		part.FunctionCall["thought_signature"] = part.ThoughtSignature
 	}
 	part.FunctionResponse = coerceStructuralPayload(GetAt(row, PartFunctionResponse), "functionResponse")
 	if part.FunctionResponse == nil {
@@ -86,12 +77,8 @@ func ParseResponsePart(raw any) ParsedPart {
 	}
 	part.ExecutableCode = GetAt(row, PartExecutableCode)
 	part.CodeExecutionResult = GetAt(row, PartCodeResult)
-	if len(row) > PartFileData {
-		part.FileData = fileData(row[PartFileData])
-	}
-	if len(row) > PartVideoMetadata {
-		part.VideoMetadata = videoMetadata(row[PartVideoMetadata])
-	}
+	part.FileData = fileData(GetAt(row, PartFileData))
+	part.VideoMetadata = videoMetadata(GetAt(row, PartVideoMetadata))
 	if s, ok := GetAt(row, PartText).(string); ok {
 		part.Text = s
 		part.TextPresent = true
@@ -111,21 +98,15 @@ func partIsThought(row []any) bool {
 }
 
 func coerceStructuralPayload(raw any, payloadType string) map[string]any {
-	switch raw.(type) {
-	case []any, map[string]any:
-		return coerceWirePayload(raw, payloadType)
-	}
-	return nil
-}
-
-func coerceWirePayload(raw any, payloadType string) map[string]any {
-	if raw == nil {
-		return nil
-	}
 	if m, ok := raw.(map[string]any); ok {
-		out := map[string]any{}
-		for k, v := range m {
-			out[k] = v
+		out := make(map[string]any, len(m)+2)
+		maps.Copy(out, m)
+		if payloadType == "functionCall" {
+			if rawCall, ok := out["raw"].([]any); ok {
+				if id, ok := GetAt(rawCall, 2).(string); ok {
+					out["call_id"] = id
+				}
+			}
 		}
 		if _, ok := out["type"]; !ok {
 			out["type"] = payloadType
@@ -134,7 +115,7 @@ func coerceWirePayload(raw any, payloadType string) map[string]any {
 	}
 	list, ok := raw.([]any)
 	if !ok {
-		return map[string]any{"type": payloadType, "raw": raw}
+		return nil
 	}
 	out := map[string]any{}
 	if payloadType == "functionCall" && len(list) > 1 {
@@ -162,7 +143,7 @@ func coerceWirePayload(raw any, payloadType string) map[string]any {
 				var parsed any
 				dec := json.NewDecoder(strings.NewReader(trimmed))
 				dec.UseNumber()
-				if err := dec.Decode(&parsed); err == nil {
+				if err := dec.Decode(&parsed); err == nil && dec.InputOffset() == int64(len(trimmed)) {
 					out["args"] = parsed
 				} else {
 					out["arguments"] = v
@@ -267,9 +248,8 @@ func decodeWireValue(value any, depth int) any {
 		}
 	}
 	if len(list) >= 2 {
-		switch n := list[1].(type) {
+		switch list[1].(type) {
 		case int, int64, float64, json.Number:
-			_ = n
 			return list[1]
 		}
 	}
@@ -403,7 +383,8 @@ func ParseUsageMetadata(raw any, previous map[string]any) map[string]any {
 	total, totalOK := coerceInt(GetAt(list, UsageTotalTokens))
 	cached, cachedOK := coerceInt(GetAt(list, UsageCachedTokens))
 	reasoning, reasoningOK := coerceInt(GetAt(list, UsageReasoningTokens))
-	if !promptOK && !visibleOK && !reasoningOK && !totalOK && !cachedOK {
+	promptDetails := GetAt(list, UsagePromptDetails)
+	if !promptOK && !visibleOK && !reasoningOK && !totalOK && !cachedOK && promptDetails == nil {
 		return map[string]any{}
 	}
 	// Meters can arrive in separate chunks. Preserve omitted counters, but
@@ -429,9 +410,12 @@ func ParseUsageMetadata(raw any, previous map[string]any) map[string]any {
 	}
 	completion := visible + reasoning
 	completionOK := visibleOK || reasoningOK
-	if !totalOK && promptOK && completionOK && prompt <= math.MaxInt-completion {
-		total = prompt + completion
-		totalOK = true
+	if !totalOK {
+		if promptOK && completionOK && prompt <= math.MaxInt-completion {
+			total, totalOK = prompt+completion, true
+		} else {
+			total, totalOK = previous["total_tokens"].(int)
+		}
 	}
 	out := map[string]any{}
 	if promptOK {
@@ -446,10 +430,11 @@ func ParseUsageMetadata(raw any, previous map[string]any) map[string]any {
 	if cachedOK {
 		out["cached_tokens"] = cached
 	}
-	if details := GetAt(list, UsagePromptDetails); details != nil {
-		out["prompt_tokens_details"] = details
-	} else if details := previous["prompt_tokens_details"]; details != nil {
-		out["prompt_tokens_details"] = details
+	if promptDetails == nil {
+		promptDetails = previous["prompt_tokens_details"]
+	}
+	if promptDetails != nil {
+		out["prompt_tokens_details"] = promptDetails
 	}
 	details := map[string]any{"reasoning_tokens": 0, "visible_tokens": 0}
 	if reasoningOK {
@@ -540,28 +525,17 @@ func WireSizeEstimate(v any) int {
 // ParseResponseChunk parses a single response chunk row into a candidate.
 func ParseResponseChunk(chunk []any) *domain.Candidate {
 	candidate := &domain.Candidate{OrderedParts: []domain.ResponsePart{}}
-	if len(chunk) == 0 {
-		return candidate
-	}
-	container, ok := chunk[0].([]any)
-	if !ok || len(container) == 0 {
-		return candidate
-	}
-	rawCandidate, ok := container[0].([]any)
+	container, _ := GetAt(chunk, ChunkCandidates).([]any)
+	rawCandidate, ok := GetAt(container, 0).([]any)
 	if !ok {
 		return candidate
 	}
-	var rawParts []any
-	if len(rawCandidate) > 0 {
-		if content, ok := rawCandidate[0].([]any); ok && len(content) > 0 {
-			rawParts, _ = content[0].([]any)
-		}
-	}
+	content, _ := GetAt(rawCandidate, CandContent).([]any)
+	rawParts, _ := GetAt(content, 0).([]any)
 	var textParts, thinkingParts, codeOutputs []string
 	var images, reasoningImages []domain.GeneratedImage
 	var functionCalls, functionResponses []map[string]any
 	thoughtSignature := ""
-	ordered := []domain.ResponsePart{}
 	for _, rawPart := range rawParts {
 		if list, ok := rawPart.([]any); ok {
 			candidate.RawParts = append(candidate.RawParts, list)
@@ -615,7 +589,7 @@ func ParseResponseChunk(chunk []any) *domain.Candidate {
 		if part.TextPresent || dp.Image != nil || part.FileData != nil || part.VideoMetadata != nil ||
 			part.FunctionCall != nil || part.FunctionResponse != nil || part.ThoughtSignature != "" ||
 			part.ExecutableCode != nil || part.CodeExecutionResult != nil {
-			ordered = append(ordered, dp)
+			candidate.OrderedParts = append(candidate.OrderedParts, dp)
 		}
 	}
 	candidate.Text = strings.Join(textParts, "")
@@ -626,18 +600,8 @@ func ParseResponseChunk(chunk []any) *domain.Candidate {
 	candidate.FunctionResponses = functionResponses
 	candidate.ThoughtSignature = thoughtSignature
 	candidate.CodeOutput = strings.Join(codeOutputs, "\n")
-	candidate.OrderedParts = ordered
-	if len(rawCandidate) > CandFinishReason {
-		if n, ok := asInt(rawCandidate[CandFinishReason]); ok {
-			candidate.FinishReason = n
-			candidate.FinishReasonSet = true
-		}
-	}
-	if len(rawCandidate) > CandFinishMessage {
-		if s, ok := rawCandidate[CandFinishMessage].(string); ok {
-			candidate.FinishMessage = s
-		}
-	}
+	candidate.FinishReason, candidate.FinishReasonSet = asInt(GetAt(rawCandidate, CandFinishReason))
+	candidate.FinishMessage, _ = GetAt(rawCandidate, CandFinishMessage).(string)
 	if len(rawCandidate) > CandSafetyRatings {
 		if ratings, ok := rawCandidate[CandSafetyRatings].([]any); ok {
 			for _, item := range ratings {
@@ -652,10 +616,8 @@ func ParseResponseChunk(chunk []any) *domain.Candidate {
 			}
 		}
 	}
-	if len(rawCandidate) > CandGroundingMetadata {
-		if sources := parseGroundingSources(rawCandidate[CandGroundingMetadata]); len(sources) > 0 {
-			candidate.Sources = sources
-		}
+	if grounding := GetAt(rawCandidate, CandGroundingMetadata); grounding != nil {
+		candidate.Sources = parseGroundingSources(grounding)
 	}
 	return candidate
 }
@@ -1075,21 +1037,12 @@ func PCMToWAV(pcm []byte) []byte {
 }
 
 func isPCMAudio(mime string) bool {
-	lower := strings.ToLower(strings.TrimSpace(mime))
-	if !strings.HasPrefix(lower, "audio/") {
-		return false
-	}
-	base := lower
-	if idx := strings.IndexByte(base, ';'); idx >= 0 {
-		base = strings.TrimSpace(base[:idx])
-	}
-	switch base {
-	case "audio/wav", "audio/x-wav", "audio/wave":
-		return false
+	base, _, _ := strings.Cut(mime, ";")
+	switch strings.ToLower(strings.TrimSpace(base)) {
 	case "audio/l16", "audio/pcm", "audio/raw":
 		return true
 	}
-	return strings.Contains(lower, "rate=24000")
+	return false
 }
 
 func audioPayload(img domain.GeneratedImage) []byte {
@@ -1191,6 +1144,11 @@ func mergeAudioResponseParts(parts []domain.ResponsePart) []domain.ResponsePart 
 			flush(parts[start:i])
 			result = append(result, p)
 			start = i + 1
+		} else if i > start && p.Thought != parts[start].Thought {
+			// A WAV belongs to one output channel; never fold reasoning
+			// audio into a visible part (or visible audio into reasoning).
+			flush(parts[start:i])
+			start = i
 		}
 	}
 	flush(parts[start:])

@@ -1,3 +1,5 @@
+import { preserveGlobals } from './browserGlobals.ts'
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, test, spyOn } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia, disposePinia } from 'pinia'
@@ -24,22 +26,12 @@ const { default: Layout } = await import('modal-fixture:Layout')
 const { default: Modal } = await import('modal-fixture:Modal')
 const { default: RenderedModal } = await import('modal-fixture:Render')
 const { default: ToastContainer } = await import('modal-fixture:Toasts')
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
-const globals = ['window', 'document', 'HTMLElement', 'requestAnimationFrame'].map(
-  name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
-)
+const restoreGlobals = preserveGlobals('window', 'document', 'HTMLElement', 'requestAnimationFrame')
 let cleanup: (() => void) | undefined
 afterEach(() => {
   cleanup?.()
   cleanup = undefined
-  for (const [key, descriptor] of globals) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-    else Reflect.deleteProperty(globalThis, key)
-  }
+  restoreGlobals()
 })
 
 function mountModals() {

@@ -402,16 +402,13 @@ func (p *Part) ToWire() []any {
 		SetAt(&wire, PartFunctionResponseAlt, out)
 	}
 	if len(p.ExecutableCode) > 0 {
-		lang := "PYTHON"
-		if len(p.ExecutableCode) > 0 {
-			lang = stringValue(p.ExecutableCode[0])
-		}
+		lang := stringValue(p.ExecutableCode[0])
 		code := ""
 		if len(p.ExecutableCode) > 1 {
 			code = stringValue(p.ExecutableCode[1])
 		}
 		langCode := 0
-		if strings.EqualFold(strings.ToUpper(lang), "PYTHON") || lang == "1" {
+		if strings.EqualFold(lang, "PYTHON") || lang == "1" {
 			langCode = 1
 		}
 		codeWire := []any{langCode, code}
@@ -427,20 +424,14 @@ func (p *Part) ToWire() []any {
 			output = p.CodeExecutionResult[1]
 		}
 		outcomeCode := 1
-		recognized := false
 		if n, ok := asInt(outcome); ok {
 			if _, valid := CodeResultOutcomes[n]; valid || output != nil {
 				outcomeCode = n
-				recognized = true
 			}
 		} else if s, ok := outcome.(string); ok {
 			if code, exists := CodeResultTags[strings.ToUpper(strings.TrimSpace(s))]; exists {
 				outcomeCode = code
-				recognized = true
 			}
-		}
-		if !recognized && output == nil {
-			outcomeCode = 1
 		}
 		resultWire := []any{outcomeCode}
 		if output != nil || (p.CodeResultID != nil && *p.CodeResultID != "") {

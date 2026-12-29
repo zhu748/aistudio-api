@@ -20,7 +20,7 @@ import Button from '@/components/ui/Button.vue'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
 import LogRow from '@/components/logs/LogRow.vue'
 import { firstVisibleLog, alignLog, restoredTop } from '@/components/logs/logViewport.ts'
-import { validLogFields } from '@/components/logs/validLogPage.ts'
+import { validLiveLog } from '@/components/logs/validLogPage.ts'
 import { useLiveLogConnection } from '@/composables/useLiveLogConnection.ts'
 import { historyEntry } from '@/composables/historyEntry.ts'
 import { useResultReveal } from '@/composables/useResultReveal.ts'
@@ -177,7 +177,7 @@ function keyOf(entry: LogEntry): number {
 
 // Entries are immutable. Cache lower-case fields across edits and the latest
 // match across batches; never create matches across adjacent fields.
-type SearchIndex = { message: string; fields?: string[]; needle: string; found: boolean }
+type SearchIndex = { message: string; fields?: string[]; metadata?: string; needle: string; found: boolean }
 const searchIndex = new WeakMap<LogEntry, SearchIndex>()
 function matchesSearch(entry: LogEntry, needle: string) {
   let index = searchIndex.get(entry)
@@ -189,11 +189,11 @@ function matchesSearch(entry: LogEntry, needle: string) {
   index.needle = needle
   index.found = index.message.includes(needle)
   if (!index.found) {
-    // A message match doesn't require serializing the optional signature metadata.
     index.fields ??= [entry.name, entry.level, entry.stage, entry.ts, entry.category,
-      entry.request_id, entry.model, entry.account_id, entry.sig_meta && JSON.stringify(entry.sig_meta)]
-      .map(text => text?.toLowerCase() ?? '')
+      entry.request_id, entry.model, entry.account_id].map(text => text?.toLowerCase() ?? '')
+    // Most ID/model searches never need a serialized copy of large metadata.
     index.found = index.fields.some(field => field.includes(needle))
+      || (!!entry.sig_meta && (index.metadata ??= JSON.stringify(entry.sig_meta).toLowerCase()).includes(needle))
   }
   return index.found
 }
@@ -225,6 +225,21 @@ function batchFloor(batch: LiveEntry[], floor = 50) {
 }
 
 const searchTerm = computed(() => search.value.trim().toLowerCase())
+
+// A batch replaces only a prefix (eviction) and appends a suffix. Remember
+// a single delta, not a history of retained arrays. If rendering skips a
+// batch or a filter changes, fall back to the complete, authoritative list.
+let entriesVersion = 0
+type Selection = { version: number; needle: string; minimum: number; descending: boolean; count: number }
+let selection: Selection | undefined
+let appended: { from: number; start: number; evicted?: LiveEntry[] } | undefined
+
+function replaceEntries(rows: LiveEntry[]) {
+  appended = undefined
+  entriesVersion++
+  entries.value = rows
+}
+
 const visibleLogs = computed<LiveEntry[]>((previous) => {
   const needle = searchTerm.value
   const minimum = levelRank(level.value)
@@ -233,12 +248,31 @@ const visibleLogs = computed<LiveEntry[]>((previous) => {
   const checkLevel = minimum > levelFloor.value
   let matches = list
   if (needle || checkLevel) {
-    matches = list.filter(entry =>
-      (!checkLevel || levelRank(entry.level) >= minimum) && (!needle || matchesSearch(entry, needle)))
-    if (descending) matches.reverse()
+    const accepts = (entry: LiveEntry) =>
+      (!checkLevel || levelRank(entry.level) >= minimum) && (!needle || matchesSearch(entry, needle))
+    const delta = appended
+    if (previous && delta && selection?.version === delta.from && selection.needle === needle
+      && selection.minimum === minimum && selection.descending === descending) {
+      const added = list.slice(delta.start).filter(accepts)
+      if (!delta.evicted) {
+        // Every old row matched. Reuse the retained prefix directly.
+        matches = added.length === list.length - delta.start ? list : list.slice(0, delta.start).concat(added)
+        if (descending) matches = matches.slice().reverse()
+      } else {
+        // Sparse results are cheaper to evict by identity than rescan the ring.
+        const evicted = new Set(delta.evicted)
+        const retained = evicted.size ? previous.filter(row => !evicted.has(row)) : previous
+        matches = descending ? added.reverse().concat(retained) : retained.concat(added)
+      }
+    } else {
+      matches = list.filter(accepts)
+      if (descending) matches.reverse()
+    }
   } else if (descending) {
     matches = list.slice().reverse()
   }
+  selection = needle || checkLevel ? { version: entriesVersion, needle, minimum, descending, count: matches.length } : undefined
+  appended = undefined
   // Row identity and order both matter: an unrelated arrival can evict a
   // match, and two distinct rows can have identical text.
   if (previous && previous.length === matches.length && matches.every((entry, i) => entry === previous[i])) {
@@ -291,15 +325,10 @@ function snapshotRows(data: Snapshot) {
   const rows = logs.length > MAX_LOCAL_ENTRIES ? logs.slice(-MAX_LOCAL_ENTRIES) : logs
   let previous = 0
   for (const row of rows) {
-    if (typeof row?.ts !== 'string' || typeof row.message !== 'string'
-      || (row.level !== undefined && typeof row.level !== 'string')
-      || (row.name != null && typeof row.name !== 'string')
-      || (row.stage != null && typeof row.stage !== 'string')
-      || (row.category != null && typeof row.category !== 'string')
-      || !validLogFields(row)) return
+    if (!validLiveLog(row)) return
     const pos = row.ring_seq
     if (pos === undefined) continue
-    if (!Number.isSafeInteger(pos) || pos <= previous || (mark !== undefined && pos > mark)) return
+    if (pos <= previous || (mark !== undefined && pos > mark)) return
     previous = pos
   }
   return rows
@@ -638,8 +667,17 @@ watch([followedLogs, search], ([rows], _, onCleanup) => {
 function appendEntries(incoming: LiveEntry[]) {
   if (!incoming.length) return
   levelFloor.value = batchFloor(incoming, levelFloor.value)
-  const merged = entries.value.concat(incoming)
-  entries.value = merged.length > MAX_LOCAL_ENTRIES ? merged.slice(-MAX_LOCAL_ENTRIES) : merged
+  const prior = entries.value
+  const merged = prior.concat(incoming)
+  const drop = Math.max(0, merged.length - MAX_LOCAL_ENTRIES)
+  // Dense partial matches are cheaper with one full filter than a keyed
+  // eviction pass. The all-match and sparse cases need only the new rows.
+  const all = selection?.count === prior.length
+  appended = selection?.version === entriesVersion && (all || selection.count * 2 < prior.length)
+    ? { from: entriesVersion, start: Math.max(0, prior.length - drop), evicted: all ? undefined : prior.slice(0, drop) }
+    : undefined
+  entriesVersion++
+  entries.value = drop ? merged.slice(drop) : merged
 }
 
 // SSE log 事件批量缓冲：逐条 appendEntries 会让 visibleLogs computed 每条都
@@ -778,7 +816,7 @@ async function openStream(seq: number) {
     if (!logs) {
       // Keep the last view and any arriving events, but never merge rows
       // or overrun counts across processes after a restart.
-      if (entries.value.length && entries.value[0]!.ring_id !== ring) entries.value = []
+      if (entries.value.length && entries.value[0]!.ring_id !== ring) replaceEntries([])
       if (logGap.value?.ring !== ring) logGap.value = undefined
       discardPosition()
       snapshotState.value = 'incomplete'
@@ -789,7 +827,7 @@ async function openStream(seq: number) {
     // Check actual scroll before patching the DOM. A scrollbar drag may
     // have moved the viewport without any wheel or key event.
     if (pendingViewport && logContainer.value?.scrollTop !== pendingViewport.top) pendingViewport = undefined
-    entries.value = reconcileSnapshot(logs, ring, data.ring_seq)
+    replaceEntries(reconcileSnapshot(logs, ring, data.ring_seq))
     levelFloor.value = batchFloor(entries.value)
     if (restoring.value) restorePosition(seq)
     if (pendingViewport) void nextTick(() => {
@@ -804,10 +842,9 @@ async function openStream(seq: number) {
   source.addEventListener('log', (ev) => {
     if (!isCurrent(seq)) return
     const entry = parseEventData<LiveEntry>(ev)
-    if (entry) {
-      entry.ring_id = ring
-      if (survivesClear(entry)) queueLogEntry(entry)
-    }
+    if (!entry || !validLiveLog(entry)) return
+    entry.ring_id = ring
+    if (survivesClear(entry)) queueLogEntry(entry)
   })
   source.addEventListener('gap', (ev) => {
     if (!isCurrent(seq) || !ring) return
@@ -875,11 +912,11 @@ function applyClear(data: StreamStats | null, position?: { ring: string; cut: nu
     // The server cut owns both rendered and queued rows, even for out-of-order receipts.
     clearedThrough.set(ring, Math.max(clearedThrough.get(ring) ?? -1, cut))
     if (logGap.value?.ring === ring && logGap.value.through <= cut) logGap.value = undefined
-    entries.value = entries.value.filter(survivesClear)
+    replaceEntries(entries.value.filter(survivesClear))
     pendingEntries = pendingEntries.filter(survivesClear)
     if (statsRing === undefined || statsRing === ring) applyStats(data, ring)
   } else {
-    entries.value = []
+    replaceEntries([])
     logGap.value = undefined
     pendingEntries.length = 0
     total.value = data?.total ?? 0
@@ -925,7 +962,7 @@ const { reconnect: connectStream, isCurrent, canOpen } = useLiveLogConnection({
   close: closeStream,
   idle: () => { connState.value = 'idle' },
   clearScope: () => {
-    entries.value = []
+    replaceEntries([])
     logGap.value = undefined
     loadError.value = ''
     snapshotState.value = 'waiting'

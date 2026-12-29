@@ -1,50 +1,51 @@
 package application
 
-import "maps"
+import (
+	"maps"
+
+	"aistudioapi/internal/wire"
+)
 
 // OutToolAssembler buffers real tool calls until STOP while anti-truncation
 // synthetic calls still stream live.
 type OutToolAssembler struct {
 	pending []OutPart
-	hasCall bool
-	byID    map[string]int
+	byID    map[outToolKey]int
 	blocked bool
 }
 
 // NewOutToolAssembler creates an OutPart assembler for streaming execution.
 func NewOutToolAssembler() *OutToolAssembler {
-	return &OutToolAssembler{byID: map[string]int{}}
+	return &OutToolAssembler{byID: make(map[outToolKey]int)}
 }
 
 func isOutToolPart(part map[string]any) bool {
-	if part == nil {
-		return false
-	}
 	return part["functionCall"] != nil || part["functionResponse"] != nil
 }
 
-func outPartCallID(part map[string]any) string {
+// A response may reference the call's ID. Coalesce only repeated updates
+// to the same kind of part, never a call and the response to that call.
+type outToolKey struct {
+	kind string
+	id   string
+}
+
+func outPartKey(part map[string]any) outToolKey {
 	if fc := asMap(part["functionCall"]); fc != nil {
-		if id, _ := fc["id"].(string); id != "" {
-			return id
-		}
-		if id, _ := fc["call_id"].(string); id != "" {
-			return id
-		}
-	}
-	if fr := asMap(part["functionResponse"]); fr != nil {
-		if id, _ := fr["id"].(string); id != "" {
-			return id
+		for _, field := range [...]string{"id", "call_id"} {
+			if id, _ := fc[field].(string); id != "" {
+				return outToolKey{"functionCall", id}
+			}
 		}
 	}
-	return ""
+	if id, _ := pickMap(part, "functionResponse")["id"].(string); id != "" {
+		return outToolKey{"functionResponse", id}
+	}
+	return outToolKey{}
 }
 
 func stripCallFromOutPart(p OutPart) (OutPart, bool) {
 	rest := maps.Clone(p.Part)
-	if rest == nil {
-		return OutPart{}, false
-	}
 	delete(rest, "functionCall")
 	delete(rest, "functionResponse")
 	delete(rest, "thoughtSignature")
@@ -70,19 +71,18 @@ func (a *OutToolAssembler) Feed(parts []OutPart) []OutPart {
 			}
 		}
 		if isOutToolPart(p.Part) {
-			callID := outPartCallID(p.Part)
-			if callID != "" {
-				if idx, exists := a.byID[callID]; exists {
+			key := outPartKey(p.Part)
+			if key.id != "" {
+				if idx, exists := a.byID[key]; exists {
 					a.pending[idx] = p
 					continue
 				}
-				a.byID[callID] = len(a.pending)
+				a.byID[key] = len(a.pending)
 			}
-			a.hasCall = true
 			a.pending = append(a.pending, p)
 			continue
 		}
-		if a.hasCall {
+		if len(a.pending) > 0 {
 			a.pending = append(a.pending, p)
 			continue
 		}
@@ -105,8 +105,7 @@ func (a *OutToolAssembler) BlockTools() []OutPart {
 		safe = append(safe, p)
 	}
 	a.pending = nil
-	a.hasCall = false
-	a.byID = map[string]int{}
+	clear(a.byID)
 	return safe
 }
 
@@ -116,12 +115,11 @@ func (a *OutToolAssembler) Finish(finishReason int, finishSet bool) []OutPart {
 	if len(a.pending) == 0 {
 		return nil
 	}
-	if a.blocked || (finishSet && finishReason != 1) {
+	if a.blocked || (finishSet && finishReason != wire.FinishStop) {
 		return a.BlockTools()
 	}
 	out := a.pending
 	a.pending = nil
-	a.hasCall = false
-	a.byID = map[string]int{}
+	clear(a.byID)
 	return out
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"aistudioapi/internal/config"
 	"aistudioapi/internal/domain"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/proxybridge"
@@ -24,42 +25,6 @@ import (
 )
 
 const maxRemoteMediaBytes = 20 << 20
-
-var disallowedIPPrefixes = func() []netip.Prefix {
-	cidrs := []string{
-		"0.0.0.0/8",       // "this network"
-		"10.0.0.0/8",      // RFC1918
-		"100.64.0.0/10",   // CGNAT
-		"127.0.0.0/8",     // loopback
-		"169.254.0.0/16",  // link-local / cloud metadata
-		"172.16.0.0/12",   // RFC1918
-		"192.0.0.0/24",    // IETF protocol assignments
-		"192.0.2.0/24",    // TEST-NET-1
-		"192.168.0.0/16",  // RFC1918
-		"198.18.0.0/15",   // benchmarking
-		"198.51.100.0/24", // TEST-NET-2
-		"203.0.113.0/24",  // TEST-NET-3
-		"224.0.0.0/4",     // multicast
-		"240.0.0.0/4",     // reserved / broadcast 255.255.255.255
-		"::/128",          // unspecified
-		"::1/128",         // loopback
-		"64:ff9b::/96",    // NAT64 well-known
-		"64:ff9b:1::/48",  // NAT64 local-use
-		"100::/64",        // discard-only
-		"2001::/32",       // Teredo
-		"2001:db8::/32",   // documentation
-		"2002::/16",       // 6to4
-		"fc00::/7",        // ULA
-		"fe80::/10",       // link-local
-		"fec0::/10",       // deprecated site-local
-		"ff00::/8",        // multicast
-	}
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
-	}
-	return out
-}()
 
 func mediaRequestError(err error) error {
 	var typed *domain.Error
@@ -304,25 +269,8 @@ func FetchRemoteMedia(ctx context.Context, rawURL, proxy string) (string, string
 }
 
 func isDisallowedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	for _, p := range disallowedIPPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	addr, _ := netip.AddrFromSlice(ip)
+	return config.IsDisallowedPublicAddr(addr)
 }
 
 func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -350,9 +298,6 @@ func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, e
 			return conn, nil
 		}
 		lastErr = derr
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("failed to connect to media host")
 	}
 	return nil, lastErr
 }

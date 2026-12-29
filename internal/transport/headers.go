@@ -3,7 +3,6 @@ package transport
 
 import (
 	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -369,12 +368,6 @@ func IsLocalhost(host string) bool {
 		return ip.IsLoopback() || ip.IsUnspecified()
 	}
 	return false
-}
-
-// HashKey returns a short sha256 prefix for identifiers.
-func HashKey(v string) string {
-	sum := sha256.Sum256([]byte(v))
-	return hex.EncodeToString(sum[:])[:12]
 }
 
 // ParseInt coerces an integer string.

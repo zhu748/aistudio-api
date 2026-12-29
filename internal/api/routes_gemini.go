@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"runtime/debug"
 	"strconv"
@@ -36,11 +37,11 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 		s.handleGeminiAction(w, r)
 		return
 	}
-	if strings.HasPrefix(path, "/v1beta/models") {
+	if path == "/v1beta/models" || strings.HasPrefix(path, "/v1beta/models/") {
 		s.handleGeminiModels(w, r)
 		return
 	}
-	s.handleGeminiAction(w, r)
+	s.writeError(w, http.StatusNotFound, "Not found", "NOT_FOUND")
 }
 
 // handleGeminiAction dispatches :generateContent / :streamGenerateContent /
@@ -78,9 +79,6 @@ func splitGeminiAction(path string) (string, string) {
 }
 
 func isMediaModelInfo(info map[string]any) bool {
-	if info == nil {
-		return false
-	}
 	img, _ := info["is_image_model"].(bool)
 	vid, _ := info["is_video_model"].(bool)
 	aud, _ := info["is_audio_model"].(bool)
@@ -223,7 +221,11 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1beta/models")
 	rest = strings.TrimPrefix(rest, "/")
 	if rest == "" {
-		q := r.URL.Query()
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "Invalid model catalog query", "INVALID_ARGUMENT")
+			return
+		}
 		rawRefresh := strings.ToLower(strings.TrimSpace(q.Get("force_refresh")))
 		if rawRefresh == "true" || rawRefresh == "1" {
 			if !s.isManagementSession(r) {
@@ -698,6 +700,33 @@ func (out *unaryJSONWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+// Render the same success/error envelope for fresh and replayed requests,
+// including late failures after a keepalive has committed HTTP 200.
+func (sw *sseWriter) writeUnaryResult(r *http.Request, result map[string]any, err error, committed bool, formatOK func(map[string]any) any) {
+	out := &unaryJSONWriter{stream: sw, status: http.StatusOK, committed: committed}
+	failure := func(status int, message, statusStr string) any {
+		out.status = status
+		requestctx.GetTracker(r.Context()).SetFailure(status, message)
+		if committed && r.URL.Path == "/v1/responses" {
+			return application.ResponsesUnaryFailure(r.Context(), status, message)
+		}
+		return modelErrorBody(r, status, message, statusStr)
+	}
+	var body any
+	if err != nil {
+		body = failure(domain.ClassifyPayload(err))
+	} else {
+		body = formatOK(result)
+	}
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(body); err != nil && !sw.closed {
+		// Encoding failed before Write. Never append a second body after
+		// a partial write or a failed flush.
+		_ = enc.Encode(failure(http.StatusInternalServerError, "Unable to encode model response", "INTERNAL"))
+	}
+}
+
 // serveUnary writes one JSON response. Whitespace heartbeats can commit the
 // status early, in which case a late error is written as the JSON body.
 func (s *Server) serveUnary(
@@ -722,36 +751,12 @@ func (s *Server) serveUnaryRaw(
 	formatOK func(resp map[string]any) any,
 ) {
 	sw := &sseWriter{w: w, sendTimeout: s.streamSendTimeout()}
-	respond := func(result map[string]any, err error, committed bool) {
-		out := &unaryJSONWriter{stream: sw, status: http.StatusOK, committed: committed}
-		failure := func(status int, message, statusStr string) any {
-			out.status = status
-			requestctx.GetTracker(r.Context()).SetFailure(status, message)
-			if committed && r.URL.Path == "/v1/responses" {
-				return application.ResponsesUnaryFailure(r.Context(), status, message)
-			}
-			return modelErrorBody(r, status, message, statusStr)
-		}
-		var body any
-		if err != nil {
-			body = failure(domain.ClassifyPayload(err))
-		} else {
-			body = formatOK(result)
-		}
-		enc := json.NewEncoder(out)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(body); err != nil && !sw.closed {
-			// Encoding failed before Write. Never append a second body after
-			// a partial write or a failed flush.
-			_ = enc.Encode(failure(http.StatusInternalServerError, "Unable to encode model response", "INTERNAL"))
-		}
-	}
 	if s.Settings == nil || !s.Settings.NonstreamKeepalive {
 		resp, err := run(r.Context())
 		if err == nil && r.Context().Err() != nil {
 			err = r.Context().Err()
 		}
-		respond(resp, err, false)
+		sw.writeUnaryResult(r, resp, err, false, formatOK)
 		return
 	}
 	type unaryOutcome struct {
@@ -787,7 +792,7 @@ func (s *Server) serveUnaryRaw(
 			if out.err == nil && ctx.Err() != nil {
 				out.err = ctx.Err()
 			}
-			respond(out.resp, out.err, committed)
+			sw.writeUnaryResult(r, out.resp, out.err, committed, formatOK)
 			return
 		case <-ticker.C:
 			if !committed {
@@ -802,7 +807,7 @@ func (s *Server) serveUnaryRaw(
 				return
 			}
 		case <-ctx.Done():
-			respond(nil, ctx.Err(), committed)
+			sw.writeUnaryResult(r, nil, ctx.Err(), committed, formatOK)
 			return
 		}
 	}

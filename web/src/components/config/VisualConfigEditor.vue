@@ -412,7 +412,9 @@ function syncYamlScroll() {
 
 function confirmLeave() {
   cancelRecovery()
-  if (!draft.dirty.value) return true
+  // A logout/401 has already retired this editor. Its draft cannot veto
+  // navigation to the login page after the management layout is removed.
+  if (!ownsEditor() || !draft.dirty.value) return true
   return confirm({
     title: '存在未保存的配置修改',
     message: '当前配置有未保存的修改，离开本页将丢失修改，确定离开吗？',

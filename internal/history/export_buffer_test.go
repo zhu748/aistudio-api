@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,8 +12,7 @@ import (
 )
 
 func TestExportMixedCapturesRespectExactByteLimit(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := float64(time.Now().Unix())
 	body := strings.Repeat("中", 32<<10)
 	for i, raw := range []string{
@@ -47,8 +45,7 @@ func TestExportMixedCapturesRespectExactByteLimit(t *testing.T) {
 }
 
 func TestExportSkipsEmptyRowsButStopsAtOversizedDocument(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "requests.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := float64(time.Now().Unix())
 	for i, raw := range []string{
 		`{"id":"first"}`,
@@ -81,8 +78,7 @@ func BenchmarkHistoryExportCaptures(b *testing.B) {
 	const count = 32
 	for _, n := range []int{0, 32 << 10, 240 << 10} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 7, 1000)
-			b.Cleanup(s.Close)
+			s := newTestHistory(b, 7, 1000)
 			rec := Record{Result: "success", StatusCode: 200, StartedAt: float64(time.Now().Unix())}
 			if n > 0 {
 				rec.ClientBody = strings.Repeat("x", n)
@@ -212,8 +208,7 @@ func TestFilteredDetailsDeferDocumentsUntilNeeded(t *testing.T) {
 
 func BenchmarkFilteredCaptures(b *testing.B) {
 	const n = 256
-	s := New(filepath.Join(b.TempDir(), "history.sqlite3"), true, 7, n)
-	b.Cleanup(s.Close)
+	s := newTestHistory(b, 7, n)
 	now := float64(time.Now().Unix())
 	body := strings.Repeat("x", 32<<10)
 	for i := range n {
@@ -298,5 +293,24 @@ func TestExportStopsBeforeCancelledBody(t *testing.T) {
 	}
 	if res, err := s.Export(t.Context(), io.Discard, QueryFilters{}, true, 1<<20); err != nil || res.Count != 2 || res.Truncated {
 		t.Fatalf("export after cancellation=%+v: %v", res, err)
+	}
+}
+
+func TestExportPreservesAlreadyProtectedHeaderRows(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{` { "z":9007199254740993, "client_headers":[["Authorization","[REDACTED]"],["Content-Type","application/json"]], "a":1 } `, ""},
+		{`{"client_headers":[["X-Page-Token","cursor","hidden-extra-value"]]}`, `{"client_headers":[["X-Page-Token","cursor"]]}`},
+		{`{"client_headers":[["Authorization","hidden-previous-value"]],"client_he\u0061ders":[["Authorization","[REDACTED]"]]}`, `{"client_headers":[["Authorization","[REDACTED]"]]}`},
+	} {
+		var row exportRow
+		row.WriteString(tc.raw)
+		var protected bytes.Buffer
+		want := tc.want
+		if want == "" {
+			want = tc.raw
+		}
+		if got := row.protect(&protected); string(got) != want {
+			t.Errorf("protect %q = %q, want %q", tc.raw, got, want)
+		}
 	}
 }

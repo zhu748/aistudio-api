@@ -83,7 +83,7 @@ export const accountsApi = {
       return active
     } catch (err) {
       // An empty/disabled pool is authoritative; a transient or unrelated 404 is not.
-      if (err instanceof ApiError && err.status === 404 && err.detail === '没有活跃账号') return null
+      if (err instanceof ApiError && err.status === 404 && err.message === '没有活跃账号') return null
       throw err
     }
   },

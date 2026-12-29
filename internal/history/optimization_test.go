@@ -2,14 +2,12 @@ package history
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestWave3DZeroAttemptCountNotClampedToOne(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
-	t.Cleanup(store.Close)
+	store := newTestHistory(t, 7, 100)
 
 	now := float64(time.Now().Unix())
 	finishedAt := now + 0.05

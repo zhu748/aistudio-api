@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -286,8 +287,6 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 			t.Fatalf("invalid cursor parameter reached SSE: %d %s", bad.Code, bad.Body)
 		}
 	}
-	server := httptest.NewServer(h)
-	defer server.Close()
 	for _, tc := range []struct {
 		name, query, level string
 		cursor, positions  bool
@@ -299,78 +298,88 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 		{"no-cursor", "snapshot_positions=1", "INFO", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-			defer cancel()
-			marker := "audit-cursor-" + tc.name
-			logging.Warning("model", "%s before", marker)
-			before, _ := logging.RecentSnapshot(tc.level, 1, marker, "asc", "model", "", "", "")
-			if len(before) != 1 {
-				t.Fatal("missing fixture")
-			}
-			logging.Warning("model", "filtered row advances the snapshot watermark")
-			r, err := http.NewRequestWithContext(ctx, http.MethodGet,
-				server.URL+"/api/logs/stream?search="+marker+"&"+tc.query, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.Header.Set("Authorization", "Bearer admin-fixture")
-			response, err := server.Client().Do(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer response.Body.Close()
-			if response.StatusCode != 200 || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
-				t.Fatalf("unexpected stream status %d: %v", response.StatusCode, response.Header)
-			}
-			scanner := bufio.NewScanner(response.Body)
-			read := func(want string) map[string]json.RawMessage {
-				t.Helper()
-				event := ""
-				for scanner.Scan() {
-					line := scanner.Text()
-					if text, ok := strings.CutPrefix(line, "event: "); ok {
-						event = text
-					}
-					if data, ok := strings.CutPrefix(line, "data: "); ok {
-						var got map[string]json.RawMessage
-						if err := json.Unmarshal([]byte(data), &got); err != nil || event != want {
-							t.Fatalf("want %s, got %s: %s (%v)", want, event, data, err)
+			synctest.Test(t, func(t *testing.T) {
+				// Negotiation depends on the SSE frames, not a real socket.
+				// Keep the stream lifetime and its polling ticker in the
+				// same virtual clock; the transport has dedicated tests.
+				previous := s.lifetime
+				lifetime, stopLifetime := context.WithCancel(t.Context())
+				s.lifetime = lifetime
+				defer func() { stopLifetime(); s.lifetime = previous }()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				marker := "audit-cursor-" + tc.name
+				logging.Warning("model", "%s before", marker)
+				before, _ := logging.RecentSnapshot(tc.level, 1, marker, "asc", "model", "", "", "")
+				if len(before) != 1 {
+					t.Fatal("missing fixture")
+				}
+				logging.Warning("model", "filtered row advances the snapshot watermark")
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/logs/stream?search="+marker+"&"+tc.query, nil)
+				r.Header.Set("Authorization", "Bearer admin-fixture")
+				response := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() { h.ServeHTTP(response, r); close(done) }()
+				// Initial snapshot emitted. Then append a log and let the
+				// half-second production poll advance on the virtual clock.
+				synctest.Wait()
+				if !tc.cursor {
+					logging.Clear()
+				}
+				logging.Warning("model", "%s after", marker)
+				time.Sleep(500 * time.Millisecond)
+				synctest.Wait()
+				cancel()
+				<-done
+				if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream") {
+					t.Fatalf("unexpected stream status %d: %v", response.Code, response.Header())
+				}
+				scanner := bufio.NewScanner(response.Body)
+				read := func(want string) map[string]json.RawMessage {
+					t.Helper()
+					event := ""
+					for scanner.Scan() {
+						line := scanner.Text()
+						if text, ok := strings.CutPrefix(line, "event: "); ok {
+							event = text
 						}
-						return got
+						if data, ok := strings.CutPrefix(line, "data: "); ok {
+							var got map[string]json.RawMessage
+							if err := json.Unmarshal([]byte(data), &got); err != nil || event != want {
+								t.Fatalf("want %s, got %s: %s (%v)", want, event, data, err)
+							}
+							return got
+						}
+					}
+					t.Fatalf("missing %s: %v", want, scanner.Err())
+					return nil
+				}
+				ready := read("ready")
+				if string(ready["level"]) != `"`+tc.level+`"` || (ready["ring_id"] != nil) != tc.cursor ||
+					(ready["ring_seq"] != nil) != tc.cursor {
+					t.Fatalf("wrong ready negotiation: %+v", ready)
+				}
+				snapshot := read("snapshot")
+				var rows []map[string]json.RawMessage
+				if err := json.Unmarshal(snapshot["logs"], &rows); err != nil || len(rows) != 1 ||
+					(rows[0]["ring_seq"] != nil) != tc.positions || (snapshot["ring_seq"] != nil) != tc.cursor {
+					t.Fatalf("wrong snapshot cursor shape: %s %s", snapshot["ring_seq"], snapshot["logs"])
+				}
+				if tc.positions {
+					var pos, mark int64
+					if json.Unmarshal(rows[0]["ring_seq"], &pos) != nil || json.Unmarshal(snapshot["ring_seq"], &mark) != nil || pos != before[0].RingSeq || mark <= pos {
+						t.Fatalf("expected row %d before watermark; got %d and %d", before[0].RingSeq, pos, mark)
 					}
 				}
-				t.Fatalf("missing %s: %v", want, scanner.Err())
-				return nil
-			}
-			ready := read("ready")
-			if string(ready["level"]) != `"`+tc.level+`"` || (ready["ring_id"] != nil) != tc.cursor ||
-				(ready["ring_seq"] != nil) != tc.cursor {
-				t.Fatalf("wrong ready negotiation: %+v", ready)
-			}
-			snapshot := read("snapshot")
-			var rows []map[string]json.RawMessage
-			if err := json.Unmarshal(snapshot["logs"], &rows); err != nil || len(rows) != 1 ||
-				(rows[0]["ring_seq"] != nil) != tc.positions || (snapshot["ring_seq"] != nil) != tc.cursor {
-				t.Fatalf("wrong snapshot cursor shape: %s %s", snapshot["ring_seq"], snapshot["logs"])
-			}
-			if tc.positions {
-				var pos, mark int64
-				if json.Unmarshal(rows[0]["ring_seq"], &pos) != nil || json.Unmarshal(snapshot["ring_seq"], &mark) != nil || pos != before[0].RingSeq || mark <= pos {
-					t.Fatalf("expected row %d before watermark; got %d and %d", before[0].RingSeq, pos, mark)
+				entry := read("log")
+				if !strings.Contains(string(entry["message"]), "after") || (entry["ring_seq"] != nil) != tc.cursor {
+					t.Fatalf("wrong incremental cursor shape: %+v", entry)
 				}
-			}
-			if !tc.cursor {
-				logging.Clear()
-			}
-			logging.Warning("model", "%s after", marker)
-			entry := read("log")
-			if !strings.Contains(string(entry["message"]), "after") || (entry["ring_seq"] != nil) != tc.cursor {
-				t.Fatalf("wrong incremental cursor shape: %+v", entry)
-			}
-			ping := logStreamStats(1, 2, 3, tc.cursor)
-			if (ping["ring_seq"] != nil) != tc.cursor || ping["ring_id"] != nil {
-				t.Fatalf("wrong heartbeat shape: %+v", ping)
-			}
+				ping := logStreamStats(1, 2, 3, tc.cursor)
+				if (ping["ring_seq"] != nil) != tc.cursor || ping["ring_id"] != nil {
+					t.Fatalf("wrong heartbeat shape: %+v", ping)
+				}
+			})
 		})
 	}
 }

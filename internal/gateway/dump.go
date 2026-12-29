@@ -9,6 +9,7 @@ import (
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/requestmemory"
+	"aistudioapi/internal/transport"
 	"aistudioapi/internal/upstreamdump"
 )
 
@@ -81,14 +82,31 @@ func (c *Client) newResponseCapture() *responseCapture {
 	return capture
 }
 
+// add copies a borrowed stream-read buffer.
 func (capture *responseCapture) add(data []byte) {
-	capture.total += int64(len(data))
+	capture.data = append(capture.data, data[:capture.retain(len(data))]...)
+}
+
+// takeBuffered transfers a body no other caller will use. Do not retain an
+// oversized or truncated backing array; only the admitted bytes are budgeted.
+func (capture *responseCapture) takeBuffered(data []byte) {
+	n := capture.retain(len(data))
+	if len(capture.data) == 0 && n == len(data) && cap(data) <= max(n, upstreamdump.SampleBytes) {
+		capture.data = data
+		return
+	}
+	capture.data = append(capture.data, data[:n]...)
+}
+
+// retain accounts for the response and returns the number of admitted bytes.
+func (capture *responseCapture) retain(size int) int {
+	capture.total += int64(size)
 	limit := capture.limit
 	if capture.extended {
 		// The classification sample remains available even under capture pressure.
 		limit = max(limit, upstreamdump.SampleBytes)
 	}
-	n := min(len(data), max(0, limit-len(capture.data)))
+	n := min(size, max(0, limit-len(capture.data)))
 	if retained := len(capture.data) + n - upstreamdump.SampleBytes; retained > 0 {
 		if err := capture.reservation.ReserveResponse(retained); err != nil {
 			capture.reason = "capture_memory_limit"
@@ -96,10 +114,10 @@ func (capture *responseCapture) add(data []byte) {
 			capture.limit = len(capture.data) + n
 		}
 	}
-	capture.data = append(capture.data, data[:n]...)
 	if capture.reason == "" && capture.extended && capture.total > int64(capture.limit) {
 		capture.reason = "capture_size_limit"
 	}
+	return n
 }
 
 func (capture *responseCapture) sample() []byte {
@@ -130,12 +148,6 @@ func (c *Client) saveExchange(prepared *Prepared, status int, header http.Header
 	if len(prepared.Body) <= upstreamdump.WireBodyLimit {
 		body = string(prepared.Body)
 	}
-	responseHeaders := make([][2]string, 0, len(header))
-	for name, values := range header {
-		for _, value := range values {
-			responseHeaders = append(responseHeaders, [2]string{name, value})
-		}
-	}
 	modelExchange := ""
 	if prepared.requestID != "" && prepared.attempt > 0 {
 		modelExchange = upstreamdump.ModelExchangeID(prepared.requestID, prepared.attempt)
@@ -148,7 +160,7 @@ func (c *Client) saveExchange(prepared *Prepared, status int, header http.Header
 	ex := upstreamdump.Exchange{
 		URL: prepared.URL, Method: http.MethodPost, WireHeaders: sentHeaders,
 		Body: body, BodyBytes: len(prepared.Body), Status: status, Failed: failed,
-		ResponseHeaders: responseHeaders, ResponseSample: sample, ResponseBytes: capture.total,
+		ResponseHeaders: transport.SnapshotHeaders(header), ResponseSample: sample, ResponseBytes: capture.total,
 		CapturedBody: bodyCapture, BodyComplete: capture.complete && int64(len(bodyCapture)) == capture.total,
 		CaptureReason: capture.reason, HTTPVersion: httpVersion, ElapsedMs: elapsedMs,
 		Epoch:    upstreamdump.CaptureEpoch(!failed && status >= 200 && status < 300),
@@ -173,7 +185,8 @@ func ConfigureDumpDir(dataDir string, dumpDir ...string) {
 	if target == "" && dataDir != "" {
 		target = filepath.Join(dataDir, "dump")
 	}
-	if target != "" {
+	// Rebinding the same directory would invalidate pending snapshot writes.
+	if upstreamdump.Dir() != target {
 		upstreamdump.SetDir(target)
 	}
 }

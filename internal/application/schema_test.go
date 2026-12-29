@@ -157,3 +157,24 @@ func TestSchemaBranchLists(t *testing.T) {
 		}
 	}
 }
+
+func TestSchemaPointerPercentEncodedURIFragment(t *testing.T) {
+	schema := map[string]any{
+		"$ref": "#/$defs/%E6%A8%A1%E5%9E%8B%20Name+%25",
+		"$defs": map[string]any{
+			"模型 Name+%": map[string]any{"type": "integer", "minimum": 2},
+		},
+	}
+	assert := func(out []any) {
+		t.Helper()
+		if min, ok := asInt(wire.GetAt(out, wire.SchemaMinimum)); wire.GetAt(out, wire.SchemaType) != 3 || !ok || min != 2 {
+			t.Fatalf("valid URI fragment did not resolve to the schema: %v", out)
+		}
+	}
+	assert(EncodeResponseSchema(schema, ""))
+	decl, err := EncodeFunctionDeclaration(map[string]any{"name": "lookup", "parameters": schema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert(decl[2].([]any))
+}

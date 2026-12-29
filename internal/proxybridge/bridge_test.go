@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,6 +81,7 @@ func TestIdleMinutesRejectsInvalidValues(t *testing.T) {
 		{"+Inf", 30},
 		{"-Inf", 30},
 		{"abc", 30},
+		{"1e100", 30},
 	} {
 		t.Setenv("AISTUDIO_PROXY_BRIDGE_IDLE_MINUTES", tc.env)
 		if got := idleMinutes(); got != tc.want {
@@ -206,5 +208,33 @@ func TestWave3DProxyBridgeURIValidation(t *testing.T) {
 	cfg := bridgeConfig(u, 19090, "")
 	if cfg["username"] != "alice" || cfg["password"] != "secret" || cfg["mtu"] != 1280 || cfg["insecure"] != true {
 		t.Fatalf("unexpected bridgeConfig with query credentials: %#v", cfg)
+	}
+}
+
+func TestFindBinaryResolvesExplicitRelativeFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	const binary = "bridge-test"
+	if err := os.WriteFile(binary, []byte("fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AISTUDIO_PROXY_BRIDGE_BIN", binary)
+	if got := findBinary(); got != filepath.Join(dir, binary) {
+		t.Fatalf("explicit executable resolved to %q; want an absolute path independent of PATH", got)
+	}
+}
+
+func TestResolveInvalidAddressDoesNotEchoUserinfo(t *testing.T) {
+	_, err := Resolve("http://fixture:secret-value@example.invalid:bad")
+	if err == nil || strings.Contains(err.Error(), "secret-value") {
+		t.Fatal("expected an invalid-address error without credentials")
+	}
+}
+
+func TestRejectUnknownParameterWithoutReflectingRawKey(t *testing.T) {
+	const secret = "credential-mistaken-for-query-key"
+	_, err := parseAndValidateBridgeURI("turn://fixture.invalid:3478?" + secret + "=1")
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("invalid parameter leaked its raw key: %v", err)
 	}
 }

@@ -4,6 +4,7 @@ package application
 import (
 	"encoding/json"
 	"maps"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -29,8 +30,15 @@ func EncodeSchemaToWire(schema map[string]any) []any {
 }
 
 func lookupJSONPointer(root map[string]any, ref string, active map[string]bool) (map[string]any, bool) {
-	path, local := strings.CutPrefix(ref, "#/")
+	fragment, local := strings.CutPrefix(ref, "#")
 	if !local || active[ref] {
+		return nil, false
+	}
+	// JSON Pointer references in schemas are URI fragments. Decode percent
+	// escapes before splitting the pointer; plus signs remain literal.
+	decoded, err := url.PathUnescape(fragment)
+	path, pointer := strings.CutPrefix(decoded, "/")
+	if err != nil || !pointer {
 		return nil, false
 	}
 	var cur any = root

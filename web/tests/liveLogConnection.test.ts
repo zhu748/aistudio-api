@@ -1,12 +1,8 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, jest, test } from 'bun:test'
-import { createRenderer, nextTick, ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { useLiveLogConnection } from '../src/composables/useLiveLogConnection.ts'
 
-const renderer = createRenderer<object, object>({
-  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-  insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
-  parentNode: () => null, nextSibling: () => null,
-})
 
 let cleanup: (() => void) | undefined
 afterEach(() => { cleanup?.() })

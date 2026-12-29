@@ -957,7 +957,7 @@ func extractThinkingConfigLevel(raw any) string {
 }
 
 // Display [] even without a declaration. Only a declared list constrains edits.
-func extractThinkingIntLevels(raw any) ([]int, bool) {
+func (s *Server) selectableThinkingLevels(model string, raw any) ([]int, bool) {
 	out := []int{}
 	switch list := raw.(type) {
 	case []int:
@@ -976,7 +976,10 @@ func extractThinkingIntLevels(raw any) ([]int, bool) {
 	default:
 		return out, false
 	}
-	sort.Ints(out)
+	// Live catalogs use a leading 6 as an off marker. Filter before sorting
+	// or it becomes indistinguishable from a selectable EXTRA_HIGH level.
+	out = s.Discovery.FilterThinkingLevels(model, out)
+	slices.Sort(out)
 	return out, true
 }
 
@@ -1041,10 +1044,7 @@ func (s *Server) buildThinkingLevelsPayload(snapshot config.Snapshot) map[string
 		resolved := modeldefs.ResolveDefaultsFrom(snapshot, id)
 		effLevel := extractThinkingConfigLevel(modeldefs.EffectiveGenerationConfigOverrides(resolved)["thinking_config"])
 		_, effLocked := modeldefs.LockedGenerationConfigOverrides(resolved)["thinking_config"]
-		levels, _ := extractThinkingIntLevels(m["thinkingLevels"])
-		if s.Discovery != nil && len(levels) > 0 {
-			levels = s.Discovery.FilterThinkingLevels(normID, levels)
-		}
+		levels, _ := s.selectableThinkingLevels(normID, m["thinkingLevels"])
 		row := thinkingLevelRow{
 			ID: id, DefaultLevel: m["defaultThinkingLevel"],
 			SupportedLevels: levels,
@@ -1097,12 +1097,12 @@ func thinkingLevelCode(name string) wire.ThinkingLevel {
 	return 0
 }
 
-func supportedThinkingLevels(catalog []map[string]any) map[string][]int {
+func (s *Server) supportedThinkingLevels(catalog []map[string]any) map[string][]int {
 	supported := make(map[string][]int, len(catalog))
 	for _, m := range catalog {
 		id, _ := m["id"].(string)
 		if key := modeldefs.NormalizeModelName(id); key != "" {
-			if levels, declared := extractThinkingIntLevels(m["thinkingLevels"]); declared {
+			if levels, declared := s.selectableThinkingLevels(key, m["thinkingLevels"]); declared {
 				supported[key] = levels
 			}
 		}
@@ -1158,10 +1158,7 @@ func (s *Server) handleThinkingLevels(w http.ResponseWriter, r *http.Request) {
 			}
 			// Lock-only edits and resets need no catalog before the write.
 			if supportedByModel == nil && s.Discovery != nil {
-				supportedByModel = supportedThinkingLevels(s.Discovery.Models())
-				for mk, lvls := range supportedByModel {
-					supportedByModel[mk] = s.Discovery.FilterThinkingLevels(mk, lvls)
-				}
+				supportedByModel = s.supportedThinkingLevels(s.Discovery.Models())
 			}
 			if levels, known := supportedByModel[key]; known {
 				if _, ok := slices.BinarySearch(levels, int(v.level)); !ok {

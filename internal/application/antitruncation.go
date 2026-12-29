@@ -1793,21 +1793,3 @@ func (s *AntiTruncationStream) Done() []OutPart {
 	}
 	return nil
 }
-
-// AuditFields returns the runtime audit summary.
-func (c *AntiTruncationContext) AuditFields() map[string]any {
-	fields := map[string]any{
-		"transport":      c.Active,
-		"skip_reason":    c.Skip,
-		"restored":       c.Restored,
-		"synthetic_seen": c.SyntheticSeen,
-		"plain_seen":     c.PlainSeen,
-		"stream_done":    c.StreamDone,
-		"reused_tool":    c.ReusedTool,
-		"meow_compat":    c.MeowCompat,
-	}
-	if c.StopMarker != "" {
-		fields["stop_after"] = c.StopMarker
-	}
-	return fields
-}

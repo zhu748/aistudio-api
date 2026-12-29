@@ -80,8 +80,7 @@ func BenchmarkHistoryDetailPage(b *testing.B) {
 	const count = 32
 	for _, n := range []int{0, 32 << 10, 240 << 10} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 7, count)
-			b.Cleanup(s.Close)
+			s := newTestHistory(b, 7, count)
 			now := float64(time.Now().Unix())
 			for i := range count {
 				rec := Record{RequestID: fmt.Sprintf("req_%d", i), StartedAt: now - float64(i), Result: "success", StatusCode: 200, Model: "fixture", Usage: map[string]any{"total_tokens": 7}}
@@ -124,8 +123,7 @@ func BenchmarkHistoryDetailPage(b *testing.B) {
 }
 
 func TestSummaryProjectionPreservesOptionalFieldsAndIntegerCounts(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := float64(time.Now().Unix())
 	for i, raw := range []string{
 		`{"is_stream":1.0,"protocol":"openai","attempts":[{}],"elapsed_ms":1.5,"first_byte_ms":0,"usage":{"prompt_tokens":9007199254740993,"completion_tokens":2}}`,
@@ -159,8 +157,7 @@ func TestSummaryProjectionPreservesOptionalFieldsAndIntegerCounts(t *testing.T) 
 }
 
 func TestArchivedDurationsAreOptionalNotCoerced(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := time.Now().Unix()
 	values := []string{`"30000"`, `"unknown"`, `{"v":4}`, `[7]`, `true`, `false`, `1e999`, `null`, `0`, `102.93`}
 	for i, value := range values {
@@ -223,8 +220,7 @@ func TestArchivedDurationsDoNotMaskOtherErrors(t *testing.T) {
 }
 
 func TestUnknownDurationsDoNotLowerPercentiles(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := time.Now().Unix()
 	values := []string{`"1000"`, `[]`, `{}`, `1e999`, `null`, `0`, `100`}
 	for i, v := range values {
@@ -253,8 +249,7 @@ func TestUnknownDurationsDoNotLowerPercentiles(t *testing.T) {
 }
 
 func TestNullDetailIsNotAnEmptyRecord(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, 7, 100)
-	t.Cleanup(s.Close)
+	s := newTestHistory(t, 7, 100)
 	now := time.Now().Unix()
 	for i, raw := range []string{" \t null\n", `{"request_id":"1"}`} {
 		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", fmt.Sprint(i), now-int64(i), raw); err != nil {
@@ -272,8 +267,11 @@ func TestNullDetailIsNotAnEmptyRecord(t *testing.T) {
 
 // Without a time index, sorting documents instead of keys would read
 // off-page bodies and even the last body before returning the first.
+// Large pagination fixtures test both SQL projection branches (UTF-8 BLOB
+// versus UTF-16 TEXT). The separate detail and export encoding matrices
+// still cover all three database encodings; alternate the two UTF-16 forms.
 func TestDeepDetailPage(t *testing.T) {
-	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+	for _, enc := range []string{"UTF-8", "UTF-16le"} {
 		t.Run(enc, func(t *testing.T) {
 			s := newEncodedStore(t, enc)
 			s.db.SetMaxOpenConns(1)
@@ -346,11 +344,7 @@ func TestDeepDetailPage(t *testing.T) {
 
 func BenchmarkDeepDetailPage(b *testing.B) {
 	const n = 8192
-	s := New(filepath.Join(b.TempDir(), "requests.sqlite3"), true, 7, n)
-	b.Cleanup(s.Close)
-	if s.db == nil {
-		b.Fatal("history unavailable")
-	}
+	s := newTestHistory(b, 7, n)
 	_, err := s.db.Exec(`WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i+1 < ?)
 		INSERT INTO requests SELECT printf('req_%032x',(i*131)%?),1000.25+i/4,'m','a','k','success',200,
 			json_object('request_id',printf('req_%032x',(i*131)%?),'protocol','openai') FROM ids`, n, n, n)
@@ -373,7 +367,7 @@ func BenchmarkDeepDetailPage(b *testing.B) {
 // Counting a model or protocol doesn't need the oldest ID. An unordered
 // key sort would touch it even when the newest keys fill the page.
 func TestRecentDetailPage(t *testing.T) {
-	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+	for _, enc := range []string{"UTF-8", "UTF-16be"} {
 		t.Run(enc, func(t *testing.T) {
 			s := newEncodedStore(t, enc)
 			s.db.SetMaxOpenConns(1)

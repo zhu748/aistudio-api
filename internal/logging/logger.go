@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,7 +67,6 @@ type Logger struct {
 	head           int     // oldest row; zero until the full ring wraps
 	minRank        atomic.Int32
 	file           *os.File
-	fileDir        string
 	fileSize       int64
 	archiveDir     string
 	archiveFile    *os.File
@@ -221,45 +221,15 @@ func (l *Logger) writeFileLog(e Entry) {
 	}
 	line := fmt.Sprintf("%s [%s] %s: %s\n", e.TS, e.Level, e.Name, e.Message)
 	if l.fileSize+int64(len(line)) > fileLogMaxBytes {
-		l.rotateFileLogLocked()
-		if l.file == nil {
+		var rotated bool
+		l.file, rotated = rotateLog(l.file, fileLogMaxBackups)
+		if !rotated {
 			return
 		}
-	}
-	if n, err := io.WriteString(l.file, line); err == nil {
-		l.fileSize += int64(n)
-	}
-}
-
-func (l *Logger) rotateFileLogLocked() {
-	if l.file != nil {
-		_ = l.file.Close()
-		l.file = nil
-	}
-	if l.fileDir == "" {
-		return
-	}
-	base := filepath.Join(l.fileDir, fileLogName)
-	for i := fileLogMaxBackups; i >= 1; i-- {
-		dst := fmt.Sprintf("%s.%d", base, i)
-		if i == fileLogMaxBackups {
-			_ = os.Remove(dst)
-		}
-		src := base
-		if i > 1 {
-			src = fmt.Sprintf("%s.%d", base, i-1)
-		}
-		if _, err := os.Stat(src); err == nil {
-			_ = os.Rename(src, dst)
-		}
-	}
-	f, err := os.OpenFile(base, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
 		l.fileSize = 0
-		return
 	}
-	l.file = f
-	l.fileSize = 0
+	n, _ := io.WriteString(l.file, line)
+	l.fileSize += int64(n)
 }
 
 func (l *Logger) appendArchive(e Entry) {
@@ -308,43 +278,53 @@ func (l *Logger) writeArchiveLocked(line []byte) bool {
 }
 
 func (l *Logger) rotateArchiveLocked() bool {
-	// Move only as far as the first free slot. A retry after a failed
-	// rename must not keep aging out older backups across a new gap.
-	paths := [archiveMaxBackups + 1]string{l.archiveFile.Name()}
-	used := 0
-	for i := range paths {
-		if i > 0 {
-			paths[i] = fmt.Sprintf("%s.%d", paths[0], i)
+	f, rotated := rotateLog(l.archiveFile, archiveMaxBackups)
+	if f != l.archiveFile {
+		l.archiveOpen++
+		l.archiveFile = f
+	}
+	if rotated {
+		l.archiveSize = 0
+		l.archivePartial = false
+	}
+	return rotated
+}
+
+// Move only as far as the first free slot. A retry after a failed rename
+// must not keep aging out older backups across a new gap.
+func rotateLog(f *os.File, backups int) (*os.File, bool) {
+	base := f.Name()
+	path := func(i int) string {
+		if i == 0 {
+			return base
 		}
-		info, err := os.Lstat(paths[i])
+		return base + "." + strconv.Itoa(i)
+	}
+	used := 0
+	for used <= backups {
+		info, err := os.Lstat(path(used))
 		if errors.Is(err, os.ErrNotExist) {
 			break
 		}
 		if err != nil || !info.Mode().IsRegular() {
-			return false
+			return f, false
 		}
 		used++
 	}
-	// Only a full set replaces the oldest backup.
-	for i := min(used, archiveMaxBackups); i > 1; i-- {
-		if err := os.Rename(paths[i-1], paths[i]); err != nil {
-			return false
+	for i := min(used, backups); i > 1; i-- {
+		if err := os.Rename(path(i-1), path(i)); err != nil {
+			return f, false
 		}
 	}
-	l.archiveOpen++ // A failed rename may also reopen the file.
-	_ = l.archiveFile.Close()
+	_ = f.Close()
 	if used > 0 {
-		if err := os.Rename(paths[0], paths[1]); err != nil {
-			// Reopen without resetting size or tail state so rotation can retry.
-			l.archiveFile, _ = os.OpenFile(paths[0], os.O_APPEND|os.O_WRONLY, 0)
-			return false
+		if err := os.Rename(base, path(1)); err != nil {
+			f, _ = os.OpenFile(base, os.O_APPEND|os.O_WRONLY, 0)
+			return f, false
 		}
 	}
-	f, err := os.OpenFile(paths[0], os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_WRONLY, 0o600)
-	l.archiveFile = f
-	l.archiveSize = 0
-	l.archivePartial = false
-	return err == nil
+	f, err := os.OpenFile(base, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_WRONLY, 0o600)
+	return f, err == nil
 }
 
 // StartArchive enables persistent rotating JSONL log archiving under dir.
@@ -368,18 +348,12 @@ func StartArchive(dir string) error {
 			name = pythonArchiveName
 		}
 	}
-	if st, err := root.Lstat(name); err == nil && !st.Mode().IsRegular() {
-		return fmt.Errorf("archive is not a regular file: %s", name)
-	}
-	f, err := root.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return err
-	}
 	std.archiveMu.Lock()
+	f, err := openPrivateLog(root, name)
+	if err != nil {
+		std.archiveMu.Unlock()
+		return err
+	}
 	size, err := separateArchiveTail(root, name, f)
 	if err != nil {
 		std.archiveMu.Unlock()
@@ -398,6 +372,22 @@ func StartArchive(dir string) error {
 		_ = old.Close()
 	}
 	return nil
+}
+
+// OpenFile's creation mode does not protect logs left by older versions.
+func openPrivateLog(root *os.Root, name string) (*os.File, error) {
+	if st, err := root.Lstat(name); err == nil && !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("log is not a regular file: %s", name)
+	}
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // A legacy or interrupted writer can leave a final row without a delimiter.
@@ -763,15 +753,36 @@ func WithMeta(level, name, requestID, model, accountID, stage string, sigMeta ma
 
 type entryFilter struct {
 	minRank                                                      int32
+	asciiRequired                                                uint32
 	search, category, categoryExact, requestID, model, accountID string
 	hasModel                                                     bool
 }
+
+// A lowercase ASCII letter must have an ASCII source byte, except where
+// Unicode maps another rune to that letter (e.g. İ → i or K → k). Derive
+// these exceptions from Go's casing table, not from a fixed Unicode version.
+var nonASCIILowercaseLetters = func() (mask uint32) {
+	for _, r := range unicode.CaseRanges {
+		for c := max(r.Lo, utf8.RuneSelf); c <= r.Hi; c++ {
+			if lower := unicode.ToLower(rune(c)); lower >= 'a' && lower <= 'z' {
+				mask |= 1 << (lower - 'a')
+			}
+		}
+	}
+	return
+}()
 
 func newEntryFilter(level, search, category, requestID, model, accountID string) entryFilter {
 	f := entryFilter{
 		minRank: parseRank(level, true), search: strings.ToLower(strings.TrimSpace(search)),
 		requestID: requestID, model: strings.TrimPrefix(model, "models/"), hasModel: model != "", accountID: accountID,
 	}
+	for i := range len(f.search) {
+		if c := f.search[i]; c >= 'a' && c <= 'z' {
+			f.asciiRequired |= 1 << (c - 'a')
+		}
+	}
+	f.asciiRequired &^= nonASCIILowercaseLetters
 	switch normalized := strings.ToLower(strings.TrimSpace(category)); normalized {
 	case "", "all":
 	case "model", "system", "thought_signature":
@@ -802,6 +813,14 @@ func (f *entryMatcher) contains(text string) bool {
 	}
 	if strings.Contains(text, f.search) {
 		return true
+	}
+	// A missing required letter rules out a lowercase substring before the
+	// expensive conversion. IndexByte is SIMD-accelerated on common hosts.
+	for required := f.asciiRequired; required != 0; required &= required - 1 {
+		c := byte('a' + bits.TrailingZeros32(required))
+		if strings.IndexByte(text, c) < 0 && strings.IndexByte(text, c-'a'+'A') < 0 {
+			return false
+		}
 	}
 	// Skip the unchanged prefix and leave all-lowercase fields alone.
 	i := 0
@@ -1031,24 +1050,27 @@ func StartFileLogging(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, fileLogName)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	var size int64
-	if st, err := f.Stat(); err == nil {
-		size = st.Size()
-	}
+	defer root.Close()
 	std.fileMu.Lock()
-	old := std.file
-	std.file = f
-	std.fileDir = dir
-	std.fileSize = size
-	std.fileMu.Unlock()
-	if old != nil {
-		_ = old.Close()
+	defer std.fileMu.Unlock()
+	f, err := openPrivateLog(root, fileLogName)
+	if err != nil {
+		return err
 	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if std.file != nil {
+		_ = std.file.Close()
+	}
+	std.file = f
+	std.fileSize = st.Size()
 	return nil
 }
 
@@ -1057,7 +1079,6 @@ func StopFileLogging() {
 	std.fileMu.Lock()
 	f := std.file
 	std.file = nil
-	std.fileDir = ""
 	std.fileSize = 0
 	std.fileMu.Unlock()
 	if f != nil {

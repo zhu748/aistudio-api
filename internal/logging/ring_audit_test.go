@@ -8,10 +8,10 @@ import (
 	"testing"
 )
 
-func fillAuditRing(t testing.TB, total int) {
+func fillAuditRing(t testing.TB, total, capacity int) {
 	t.Helper()
 	saved := std
-	std = newLogger(5000)
+	std = newLogger(capacity)
 	std.ringID = "fixture"
 	t.Cleanup(func() { std = saved })
 	for i := 1; i <= total; i++ {
@@ -76,7 +76,7 @@ func checkRecent(t *testing.T, level string, limit int, search, order, category,
 }
 
 func TestRecentSnapshotBoundedFilterKeepsNewestAcrossWrap(t *testing.T) {
-	fillAuditRing(t, 5010)
+	fillAuditRing(t, 5010, 5000)
 	// The ring spans [11,5010], of which 1667 have DEBUG level.
 	for _, order := range []string{"asc", "desc"} {
 		items, total, cursor := checkRecent(t, "INFO", 4, "", order, " MODEL ", "fixture")
@@ -107,7 +107,7 @@ func TestRecentSnapshotBoundedFilterKeepsNewestAcrossWrap(t *testing.T) {
 }
 
 func BenchmarkRecentSnapshotFullRing(b *testing.B) {
-	fillAuditRing(b, 5010)
+	fillAuditRing(b, 5010, 5000)
 	for _, level := range []string{"INFO", "ALL"} {
 		b.Run(level, func(b *testing.B) {
 			b.ReportAllocs()
@@ -122,11 +122,14 @@ func BenchmarkRecentSnapshotFullRing(b *testing.B) {
 }
 
 func TestRecentSnapshotMatchesCountedRowsAndCursor(t *testing.T) {
-	fillAuditRing(t, 5010)
-	for _, limit := range []int{1, 103, 5000, 5001, 0, -1} {
+	// The full-size ring is covered separately. This matrix exercises all
+	// limit, ordering and filter combinations on a small wrapped ring.
+	const capacity = 37
+	fillAuditRing(t, 49, capacity)
+	for _, limit := range []int{1, 10, capacity, capacity + 1, 0, -1} {
 		for _, order := range []string{"asc", "desc", " AsC "} {
 			for _, filter := range []struct{ level, search, category string }{
-				{"ALL", "", ""}, {"INFO", "", "model"}, {"INFO", "49", "model"}, {"INFO", "", "system"},
+				{"ALL", "", ""}, {"INFO", "", "model"}, {"INFO", "4", "model"}, {"INFO", "", "system"},
 			} {
 				checkRecent(t, filter.level, limit, filter.search, order, filter.category, "")
 			}
@@ -137,7 +140,7 @@ func TestRecentSnapshotMatchesCountedRowsAndCursor(t *testing.T) {
 // Model the short critical section shared by HTTP and SSE snapshots and
 // concurrent log writers. Excludes formatting, redaction and disk operations.
 func BenchmarkLiveRingMixedWrites(b *testing.B) {
-	fillAuditRing(b, 5010)
+	fillAuditRing(b, 5010, 5000)
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
@@ -156,7 +159,7 @@ func BenchmarkLiveRingMixedWrites(b *testing.B) {
 }
 
 func TestMemoryLogPageCountsBeforeSlicing(t *testing.T) {
-	fillAuditRing(t, 5010)
+	fillAuditRing(t, 5010, 5000)
 	for _, tc := range []struct {
 		order string
 		page  int
@@ -183,7 +186,7 @@ func TestMemoryLogPageCountsBeforeSlicing(t *testing.T) {
 }
 
 func TestLevelChangesAndQueryAliases(t *testing.T) {
-	fillAuditRing(t, 0)
+	fillAuditRing(t, 0, 5000)
 	if got := Level(); got != "INFO" {
 		t.Fatalf("initial level = %q", got)
 	}

@@ -1,5 +1,6 @@
+import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, test } from 'bun:test'
-import { createRenderer, h, reactive } from 'vue'
+import { h, reactive } from 'vue'
 import { setToken } from '../src/api/client.ts'
 import {
   createRequestHistorySnapshot, provideRequestHistorySnapshot, useRequestHistorySnapshot,
@@ -77,10 +78,6 @@ test.each([[3, 5], [2, 6]])('clears saved data when session or history generatio
 })
 
 function provideReader() {
-  const renderer = createRenderer<object, object>({
-    createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {},
-    remove() {}, patchProp() {}, setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
-  })
   const state = reactive({ token: 'fixture', access: true, generation: 0 })
   let reader!: ReturnType<typeof useRequestHistorySnapshot>
   const app = renderer.createApp({

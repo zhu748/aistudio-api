@@ -172,7 +172,7 @@ func TestThinkingPanelMixedBatch(t *testing.T) {
 
 func TestThinkingPanelDeclaredLists(t *testing.T) {
 	raw := []int{3, 1}
-	levels := supportedThinkingLevels([]map[string]any{
+	levels := (&Server{}).supportedThinkingLevels([]map[string]any{
 		{"id": "missing"},
 		{"id": "blank", "thinkingLevels": []any(nil)},
 		{"id": "typed", "thinkingLevels": []any{6}},
@@ -184,5 +184,19 @@ func TestThinkingPanelDeclaredLists(t *testing.T) {
 		!slices.Equal(levels["typed"], []int{1, 3}) || !slices.Equal(raw, []int{3, 1}) ||
 		!slices.Equal(levels["mixed"], []int{0, 1, 1, 2, 3}) {
 		t.Fatalf("declared levels = %v, input = %v", levels, raw)
+	}
+}
+
+func TestThinkingPanelFiltersLiveOffMarkerBeforeSorting(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	raw := []int{6, 4, 1, 2, 3}
+	models := []map[string]any{
+		{"id": "live-model", "thinkingLevels": raw},
+		{"id": "extra-high-model", "thinkingLevels": []int{3, 6}},
+	}
+	levels := s.supportedThinkingLevels(models)
+	if !slices.Equal(levels["live-model"], []int{1, 2, 3, 4}) ||
+		!slices.Equal(levels["extra-high-model"], []int{3, 6}) || raw[0] != 6 {
+		t.Fatalf("selectable levels=%v, catalog mutated=%v", levels, raw[0] != 6)
 	}
 }

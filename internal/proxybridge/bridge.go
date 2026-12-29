@@ -236,7 +236,7 @@ func parseAndValidateBridgeURI(raw string) (*url.URL, error) {
 	}
 	for k := range q {
 		if !allowed[k] {
-			return nil, &bridgeError{msg: fmt.Sprintf("%s 代理包含不支持的高级参数：%s", strings.ToUpper(scheme), k)}
+			return nil, &bridgeError{msg: fmt.Sprintf("%s 代理包含不支持的高级参数，请检查参数名称。", strings.ToUpper(scheme))}
 		}
 	}
 	if v, ok := q["transport"]; ok && strings.ToLower(v[0]) != "tcp" {
@@ -311,18 +311,6 @@ func (m *Manager) releaseURILock(key [sha256.Size]byte, lock *uriLock) {
 	}
 }
 
-func (m *Manager) shutdownSignal() (<-chan struct{}, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return nil, true
-	}
-	if m.closeCh == nil {
-		m.closeCh = make(chan struct{})
-	}
-	return m.closeCh, false
-}
-
 // Resolve returns a SOCKS5 URL for a proxy URI, spawning a bridge for
 // turn/turns/sstp schemes. Other schemes pass through unchanged.
 func Resolve(raw string) (string, error) {
@@ -332,7 +320,7 @@ func Resolve(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", &bridgeError{msg: fmt.Sprintf("代理地址无效：%s", err)}
+		return "", &bridgeError{msg: "代理地址无效，请检查地址格式和百分号编码。"}
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https", "socks5":
@@ -351,7 +339,8 @@ func Resolve(raw string) (string, error) {
 // original port can be reused (stable client-pool signature); a listen_failed
 // retry switches to a fresh port once.
 func (m *Manager) GetLocalSocks5(uri string) (string, error) {
-	if _, err := parseAndValidateBridgeURI(uri); err != nil {
+	u, err := parseAndValidateBridgeURI(uri)
+	if err != nil {
 		return "", err
 	}
 	if cached, err := m.CachedLocalSocks5(uri); err != nil {
@@ -391,14 +380,14 @@ func (m *Manager) GetLocalSocks5(uri string) (string, error) {
 		}
 		port = p
 	}
-	inst, err := m.launch(uri, port, stopCh)
+	inst, err := m.launch(uri, u, port, stopCh)
 	var berr *bridgeError
 	if err != nil {
 		if errors.As(err, &berr) && berr.retryNewPort {
 			// Port may have been taken by another process (either a stale port
 			// or a race after freePort): retry once on a fresh ephemeral port.
 			if p, perr := freePort(); perr == nil {
-				inst, err = m.launch(uri, p, stopCh)
+				inst, err = m.launch(uri, u, p, stopCh)
 			}
 		}
 		if err != nil {
@@ -442,14 +431,9 @@ func (m *Manager) CachedLocalSocks5(uri string) (string, error) {
 
 // launch starts one bridge subprocess and waits for readiness; failures
 // follow the controlled error-code contract with Chinese guidance.
-func (m *Manager) launch(uri string, port int, stopCh <-chan struct{}) (*instance, error) {
-	trimmed := strings.TrimSpace(uri)
-	u, err := parseAndValidateBridgeURI(trimmed)
-	if err != nil {
-		return nil, err
-	}
+func (m *Manager) launch(uri string, u *url.URL, port int, stopCh <-chan struct{}) (*instance, error) {
 	scheme := strings.ToLower(u.Scheme)
-	uri = normalizeBridgeURI(trimmed)
+	uri = normalizeBridgeURI(strings.TrimSpace(uri))
 	bin := findBinary()
 	if bin == "" {
 		return nil, &bridgeError{msg: "未找到 TURN/SSTP 转换器 aistudio-proxy-bridge。解决方法任选其一：" +
@@ -668,7 +652,7 @@ func idleMinutes() float64 {
 		return 30
 	}
 	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= float64(math.MaxInt64)/float64(time.Minute) {
 		return 30
 	}
 	return v
@@ -767,14 +751,6 @@ func (m *Manager) ShutdownAll() {
 		terminate(inst) // outside the lock: terminate+kill can take seconds
 		removeInstanceFiles(inst)
 	}
-}
-
-// Reopen re-enables the manager after shutdown (test isolation).
-func (m *Manager) Reopen() {
-	m.mu.Lock()
-	m.closed = false
-	m.closeCh = make(chan struct{})
-	m.mu.Unlock()
 }
 
 // startReaper sweeps idle instances every 5 minutes until stopCh is closed.
@@ -889,8 +865,8 @@ func freePort() (int, error) {
 
 func findBinary() string {
 	if v := strings.TrimSpace(os.Getenv("AISTUDIO_PROXY_BRIDGE_BIN")); v != "" {
-		if isExecutableFile(v) {
-			return v
+		if path, err := filepath.Abs(v); err == nil && isExecutableFile(path) {
+			return path
 		}
 	}
 	binName := "aistudio-proxy-bridge"

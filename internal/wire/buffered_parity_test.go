@@ -103,3 +103,29 @@ func TestBufferedPCMRuns(t *testing.T) {
 		t.Fatalf("ordered=%+v images=%+v", ordered, images)
 	}
 }
+
+func TestBufferedPCMDoesNotMergeThoughtAndOutput(t *testing.T) {
+	inline := func(data string, thought bool) []any {
+		var p []any
+		SetAt(&p, PartInlineData, []any{"audio/pcm", data})
+		SetAt(&p, PartThoughtFlag, thought)
+		return p
+	}
+	var row, cand []any
+	SetAt(&cand, CandContent, []any{[]any{
+		inline("AQI=", false), inline("AwQ=", true), inline("BQY=", true),
+	}, "model"})
+	SetAt(&row, ChunkCandidates, []any{cand})
+	out, err := ParseTextOutput(CompactJSON(row))
+	if err != nil || len(out.Candidates) != 1 {
+		t.Fatalf("parse: %v, %v", out, err)
+	}
+	ordered := out.Candidates[0].OrderedParts
+	visible := base64.StdEncoding.EncodeToString(PCMToWAV([]byte{1, 2}))
+	thought := base64.StdEncoding.EncodeToString(PCMToWAV([]byte{3, 4, 5, 6}))
+	if len(ordered) != 2 || ordered[0].Thought || !ordered[1].Thought ||
+		ordered[0].InlineData == nil || ordered[0].InlineData[1] != visible ||
+		ordered[1].InlineData == nil || ordered[1].InlineData[1] != thought {
+		t.Fatalf("thought and visible data were merged: %+v", ordered)
+	}
+}

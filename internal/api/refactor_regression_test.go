@@ -205,15 +205,21 @@ func TestStreamingTimeoutContract(t *testing.T) {
 	}
 
 	h := srv.Handler()
-	srv.Settings.StreamHeartbeatInterval = 1
-	srv.Settings.RequestTimeout = .08
+	// The total timeout starts before preflight and signing. Give the
+	// race-instrumented fixture enough time to reach its blocking upstream,
+	// while keeping the first heartbeat well past the early-deadline case.
+	srv.Settings.StreamHeartbeatInterval = 2
+	srv.Settings.RequestTimeout = .3
 	chat := `{"model":"gemini-3.8-flash","stream":true,"messages":[{"role":"user","content":"test"}]}`
-	if w := modelRequest(h, "/v1/chat/completions", strings.NewReader(chat)); w.Code != 504 || !strings.Contains(w.Body.String(), "Request exceeded total timeout") {
+	if w := modelRequest(h, "/v1/chat/completions", strings.NewReader(chat)); w.Code != http.StatusGatewayTimeout || strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") || !strings.Contains(w.Body.String(), "Request exceeded total timeout") {
 		t.Fatalf("early timeout: got %d %s", w.Code, w.Body)
 	}
 
-	srv.Settings.StreamHeartbeatInterval = .005
-	srv.Settings.RequestTimeout = .15
+	// A late timeout requires a heartbeat to actually commit the response.
+	// Leave a wide margin for local signing, SQLite and race instrumentation
+	// under concurrent builds; a deadline before SSE startup is a valid 504.
+	srv.Settings.StreamHeartbeatInterval = .02
+	srv.Settings.RequestTimeout = 1.25
 	srv.Settings.NonstreamKeepalive = true
 	for _, tt := range []struct {
 		path, body, want, forbidden string

@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"aistudioapi/internal/requestmemory"
+	"aistudioapi/internal/wire"
 )
 
 // ErrBodyTooLarge indicates the request body exceeded the configured cap.
@@ -36,6 +37,9 @@ func decodeBodyLimit(r *http.Request, v any, limit int) error {
 	// A management update must not persist a silently altered value.
 	if !utf8.Valid(data) {
 		return errors.New("request body is not valid UTF-8")
+	}
+	if err := wire.ValidateJSONSurrogates(data, false); err != nil {
+		return errors.New("request body contains an unpaired Unicode surrogate")
 	}
 	return json.Unmarshal(data, v)
 }
