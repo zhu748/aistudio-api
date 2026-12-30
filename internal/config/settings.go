@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -566,10 +568,29 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("failed to parse config.yaml: %w", err)
 	}
+	isJSON := json.Valid(raw)
+	var before map[string]any
+	if isJSON {
+		before = deepCloneMap(doc)
+	}
 	if err := fn(doc); err != nil {
 		return Snapshot{}, err
 	}
-	out, err := yaml.Marshal(doc)
+	var out []byte
+	if isJSON {
+		// The callback still sees the existing YAML-decoded types. Preserve
+		// exact unchanged JSON numbers, including nested values that YAML
+		// represented as float64, rather than rewriting unrelated settings.
+		var original map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&original); err != nil {
+			return Snapshot{}, err
+		}
+		out, err = json.Marshal(mergeUnchangedJSON(original, before, doc))
+	} else {
+		out, err = yaml.Marshal(doc)
+	}
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -577,6 +598,46 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 		return Snapshot{}, err
 	}
 	return Snapshot{Document: doc, Raw: string(out), Revision: yamlRevision(out)}, nil
+}
+
+// mergeUnchangedJSON uses the exact original value wherever the editor did
+// not change its decoded value. Changed map and array entries are merged
+// independently so adjacent settings are not rounded.
+func mergeUnchangedJSON(original, before, after any) any {
+	if reflect.DeepEqual(before, after) {
+		return original
+	}
+	switch next := after.(type) {
+	case map[string]any:
+		old, ok := before.(map[string]any)
+		exact, exactOK := original.(map[string]any)
+		if ok && exactOK {
+			result := make(map[string]any, len(next))
+			for k, value := range next {
+				if previous, exists := old[k]; exists {
+					result[k] = mergeUnchangedJSON(exact[k], previous, value)
+				} else {
+					result[k] = value
+				}
+			}
+			return result
+		}
+	case []any:
+		old, ok := before.([]any)
+		exact, exactOK := original.([]any)
+		if ok && exactOK && len(old) == len(exact) {
+			result := make([]any, len(next))
+			for i, value := range next {
+				if i < len(old) {
+					result[i] = mergeUnchangedJSON(exact[i], old[i], value)
+				} else {
+					result[i] = value
+				}
+			}
+			return result
+		}
+	}
+	return after
 }
 
 // PrepareYAML parses the editor text once. The save function writes only that

@@ -207,3 +207,27 @@ func BenchmarkReadReconnectRevision(b *testing.B) {
 		}
 	}
 }
+
+func TestGenericEditPreservesUnchangedJSONNumbers(t *testing.T) {
+	const big = "184467440737095516171"
+	const raw = `{"display":{"enabled":false,"note":` + big + `,"values":[` + big + `,1]},"unrelated":{"number":` + big + `}}`
+	withTempConfig(t, raw)
+	before := Read()
+	saved, err := Edit(&before.Revision, func(doc map[string]any) error {
+		display := doc["display"].(map[string]any)
+		display["enabled"] = true
+		values := display["values"].([]any)
+		values[1] = 2
+		display["values"] = append(values, 3)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid([]byte(saved.Raw)) || strings.Count(saved.Raw, big) != 3 || !strings.Contains(saved.Raw, "["+big+",2,3]") || saved.Document["display"].(map[string]any)["enabled"] != true {
+		t.Fatalf("unrelated JSON values were changed: %s", saved.Raw)
+	}
+	if got := Read(); got.Raw != saved.Raw || got.Revision != saved.Revision {
+		t.Fatalf("saved snapshot mismatch: %+v", got)
+	}
+}
