@@ -626,6 +626,7 @@ func (s *Server) buildMeowWrapPayload(snapshot config.Snapshot) map[string]any {
 	cfg := application.MeowWrapSettingsFrom(snapshot)
 	return map[string]any{
 		"enabled":        cfg.Enabled,
+		"deep_think":     cfg.DeepThink,
 		"custom_persona": cfg.CustomPersona,
 		"env_override":   application.MeowWrapEnvOverride(),
 		"yaml_revision":  snapshot.Revision,
@@ -642,6 +643,7 @@ func (s *Server) handleMeowWrap(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Enabled       *bool   `json:"enabled"`
+		DeepThink     *bool   `json:"deep_think"`
 		CustomPersona *string `json:"custom_persona"`
 		BaseRevision  *string `json:"base_revision"`
 	}
@@ -662,6 +664,9 @@ func (s *Server) handleMeowWrap(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.Enabled != nil {
 			mw["enabled"] = *body.Enabled
+		}
+		if body.DeepThink != nil {
+			mw["deep_think"] = *body.DeepThink
 		}
 		if body.CustomPersona != nil {
 			mw["custom_persona"] = strings.TrimSpace(*body.CustomPersona)

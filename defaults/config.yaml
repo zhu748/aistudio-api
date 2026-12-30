@@ -25,12 +25,14 @@ anti_truncation:
     models: []
 
 # 小猫全局人设套壳（纯对话轮次，不注入或强制工具调用）
-# 开启后，对文本生成请求注入顶层 SoliUmbra 身份锁 systemInstruction、
+# 开启后，对文本生成请求注入预设同款顶层 systemInstruction（SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.）、
 # 固定 1 轮普通对话序幕（user/model，可吃前缀缓存，无伪造工具调用/签名）、
 # <preset_system_instructions> 下位包裹与末尾口吻分流锚点（扮演其他角色时隐藏猫神身份与口癖）。
+# deep_think: true 时每轮锚点追加「大思考」5 步必答维度，要求 <think_nya> 标号逐段推演。
 # 不占用抗截断传输工具，原生流式正文逐字直出，亦可与抗截断传输独立叠加。
 meow_wrap:
   enabled: false
+  deep_think: false
   custom_persona: ""
 
 # 输出增强与断连缓存回放策略

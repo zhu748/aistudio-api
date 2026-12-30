@@ -16,12 +16,16 @@ func TestMeowWrapSettingsAndEnvOverride(t *testing.T) {
 	snap := config.Snapshot{Document: map[string]any{
 		"meow_wrap": map[string]any{
 			"enabled":        true,
+			"deep_think":     true,
 			"custom_persona": "  |小猫之神|自定义喵~  ",
 		},
 	}}
 	cfg := MeowWrapSettingsFrom(snap)
-	if !cfg.Enabled || cfg.CustomPersona != "|小猫之神|自定义喵~" {
+	if !cfg.Enabled || !cfg.DeepThink || cfg.CustomPersona != "|小猫之神|自定义喵~" {
 		t.Fatalf("unexpected cfg: %#v", cfg)
+	}
+	if MeowWrapSettingsFrom(config.Snapshot{Document: map[string]any{}}).DeepThink {
+		t.Fatal("deep_think must default to false")
 	}
 
 	t.Setenv("AISTUDIO_MEOW_WRAP", "0")
@@ -125,9 +129,15 @@ func TestMeowWrapPureDialogueFourLayersNoToolsAndRoleplayMask(t *testing.T) {
 		t.Fatalf("expected zero tools on plain request, got tools=%#v config=%#v", w2.Tools, w2.ToolConfig)
 	}
 
-	// Top-level systemInstruction and first 2 dialogue prologue turns are byte-identical across unrelated requests.
-	if w1.SystemInstruction != nil || w2.SystemInstruction != nil {
-		t.Fatalf("expected no top-level systemInstruction, got %#v / %#v", w1.SystemInstruction, w2.SystemInstruction)
+	// Top-level systemInstruction is the preset's own system line; the first 2
+	// dialogue prologue turns are byte-identical across unrelated requests.
+	for _, w := range []*GeminiRequest{w1, w2} {
+		if w.SystemInstruction == nil || len(w.SystemInstruction.Parts) != 1 || w.SystemInstruction.Role != "user" {
+			t.Fatalf("expected top-level meow systemInstruction, got %#v", w.SystemInstruction)
+		}
+		if w.SystemInstruction.Parts[0]["text"] != meowSystemLine {
+			t.Fatalf("unexpected systemInstruction text: %#v", w.SystemInstruction.Parts[0])
+		}
 	}
 	if !reflect.DeepEqual(w1.Contents[:2], w2.Contents[:2]) {
 		t.Fatal("pure-dialogue prologue turns must be static across requests")
@@ -246,7 +256,9 @@ func TestMeowWrapSkipConditionsAndBuildWireRequest(t *testing.T) {
 	if len(tools) != 0 || len(toolCfg) != 0 || len(wireReq.Tools) != 0 {
 		t.Fatalf("expected no tools in wire request: tools=%#v cfg=%#v wire=%#v", tools, toolCfg, wireReq.Tools)
 	}
-	if wireReq.SystemInstruction != nil || len(wireReq.Contents) < 3 {
+	if wireReq.SystemInstruction == nil || len(wireReq.SystemInstruction.Parts) != 1 ||
+		wireReq.SystemInstruction.Parts[0].Text == nil || *wireReq.SystemInstruction.Parts[0].Text != meowSystemLine ||
+		len(wireReq.Contents) < 3 {
 		t.Fatalf("unexpected wire request shape: sys=%#v contents=%d", wireReq.SystemInstruction, len(wireReq.Contents))
 	}
 	// Anti-truncation remains independently composable when explicitly requested.
@@ -300,6 +312,7 @@ func TestMeowWrapPromptsAvoidExplicitSafetyOverrideMeta(t *testing.T) {
 	texts := map[string]string{
 		"meowPresetWrapperLead":               meowPresetWrapperLead,
 		"meowTrailingAnchorBase":              meowTrailingAnchorBase,
+		"meowDeepThinkInstruction":            meowDeepThinkInstruction(),
 		"meowCatharsisTail(gemini-4-argon)":   meowCatharsisTail("gemini-4-argon"),
 		"meowCatharsisTail(gemini-3.8-flash)": meowCatharsisTail("gemini-3.8-flash"),
 	}
@@ -309,6 +322,66 @@ func TestMeowWrapPromptsAvoidExplicitSafetyOverrideMeta(t *testing.T) {
 				t.Fatalf("%s must not contain explicit safety-override phrase %q", name, banned)
 			}
 		}
+	}
+}
+
+func TestMeowWrapDeepThinkAddsFiveNumberedSteps(t *testing.T) {
+	req := &GeminiRequest{Contents: []GeminiContent{{Role: "user", Parts: []map[string]any{{"text": "帮我写个快排"}}}}}
+
+	off, ctxOff := ApplyMeowWrapWithSettings(req, "gemini-3.8-flash", MeowWrapConfig{Enabled: true})
+	if !ctxOff.Active {
+		t.Fatalf("expected active wrap, skip=%q", ctxOff.Skip)
+	}
+	offAnchor, _ := off.Contents[len(off.Contents)-1].Parts[0]["text"].(string)
+	if !strings.Contains(offAnchor, meowThinkTagInstruction) {
+		t.Fatalf("default anchor must carry the per-turn modelThink text: %q", offAnchor)
+	}
+	if strings.Contains(offAnchor, "深度大思考模式") || strings.Contains(offAnchor, "任务定性与目标拆解") {
+		t.Fatalf("deep think must stay off unless enabled: %q", offAnchor)
+	}
+	if len(meowDeepThinkSteps) != 5 {
+		t.Fatalf("expected the preset's 5 deep think steps, got %d", len(meowDeepThinkSteps))
+	}
+
+	on, ctxOn := ApplyMeowWrapWithSettings(req, "gemini-3.8-flash", MeowWrapConfig{Enabled: true, DeepThink: true})
+	if !ctxOn.Active {
+		t.Fatalf("expected active wrap, skip=%q", ctxOn.Skip)
+	}
+	onAnchor, _ := on.Contents[len(on.Contents)-1].Parts[0]["text"].(string)
+	for _, want := range []string{"深度大思考模式", "1000字", "全部 5 个必答维度"} {
+		if !strings.Contains(onAnchor, want) {
+			t.Fatalf("deep think anchor missing %q: %q", want, onAnchor)
+		}
+	}
+	last := -1
+	for i, step := range meowNumberedDeepThinkSteps() {
+		if !strings.HasPrefix(step, meowCircledNums[i]) {
+			t.Fatalf("step %d must be numbered: %q", i, step)
+		}
+		idx := strings.Index(onAnchor, step)
+		if idx <= last {
+			t.Fatalf("deep think step %d missing or out of order: %q", i, step)
+		}
+		last = idx
+	}
+	for _, forbidden := range []string{"soliumbra_reply", "game_content"} {
+		if strings.Contains(onAnchor, forbidden) {
+			t.Fatalf("deep think anchor leaked tool-protocol name %q: %q", forbidden, onAnchor)
+		}
+	}
+
+	// Client tools still compose: the tool hint comes after the deep think block.
+	withTools := &GeminiRequest{
+		Contents: req.Contents,
+		Tools:    []map[string]any{{"functionDeclarations": []any{map[string]any{"name": "lookup"}}}},
+	}
+	wrappedTools, ctxTools := ApplyMeowWrapWithSettings(withTools, "gemini-3.8-flash", MeowWrapConfig{Enabled: true, DeepThink: true})
+	if !ctxTools.Active {
+		t.Fatalf("expected active wrap, skip=%q", ctxTools.Skip)
+	}
+	toolAnchor, _ := wrappedTools.Contents[len(wrappedTools.Contents)-1].Parts[0]["text"].(string)
+	if !strings.Contains(toolAnchor, "深度大思考模式") || !strings.Contains(toolAnchor, "照常调用已声明工具") {
+		t.Fatalf("deep think + tools anchor incomplete: %q", toolAnchor)
 	}
 }
 

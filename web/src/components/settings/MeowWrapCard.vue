@@ -15,6 +15,7 @@ const toast = useToastStore()
 const current = ref<MeowWrapForm | null>(null)
 const draft = ref<MeowWrapForm>({
   enabled: false,
+  deep_think: false,
   custom_persona: '',
 })
 const revision = ref<string | null>(null)
@@ -35,17 +36,23 @@ function setEnabled(value: boolean) {
   if (active && editable.value) draft.value.enabled = value
 }
 
+function setDeepThink(value: boolean) {
+  if (active && editable.value) draft.value.deep_think = value
+}
+
 function setCustomPersona(value: string) {
   if (active && editable.value) draft.value.custom_persona = value
 }
 
 function accept(res: MeowWrapConfig, keepDraft: boolean) {
   if (typeof res?.yaml_revision !== 'string' || !/^[0-9a-f]{64}$/.test(res.yaml_revision) ||
-    typeof res.enabled !== 'boolean' || typeof res.custom_persona !== 'string') {
+    typeof res.enabled !== 'boolean' || typeof res.deep_think !== 'boolean' ||
+    typeof res.custom_persona !== 'string') {
     throw new Error('未能安全读取小猫套壳配置或版本，请检查 config.yaml 原文后重试')
   }
   const next: MeowWrapForm = {
     enabled: res.enabled,
+    deep_think: res.deep_think,
     custom_persona: res.custom_persona,
   }
   const edits = keepDraft && current.value ? meowWrapPatch(current.value, draft.value, next) : {}
@@ -170,6 +177,13 @@ onMounted(() => { void loadConfig() })
         description="开启后将客户端 system 指令下放至 <preset_system_instructions> 块，并在头部注入固定 1 轮普通对话序幕；若已设置 AISTUDIO_MEOW_WRAP，环境变量优先"
         @update:model-value="setEnabled"
       />
+      <ConfigSwitch
+        :disabled="!editable"
+        :model-value="draft.deep_think"
+        label="大思考 5 步（每轮 <think_nya> 逐段推演）"
+        description="开启后在每轮锚点追加「深度大思考模式」：要求 <think_nya> 显式标出 ①…⑤ 五个必答维度（任务定性、事实核对、方案推演、结构编排、成稿自查）并写满千字；仅在套壳开启时生效"
+        @update:model-value="setDeepThink"
+      />
       <p
         v-if="envOverride"
         class="text-[11px] text-amber-700"
@@ -213,6 +227,11 @@ onMounted(() => { void loadConfig() })
           <b>小猫思考</b>：回复开头的 <code class="font-mono">&lt;think_nya&gt;…&lt;/think_nya&gt;</code> 会被拆出来当思考栏
           （reasoning），正文照常逐字流式；原生思考会压到该模型最低合法档并隐藏（思考交给 think_nya）。
           全程不声明、不强制任何工具调用。
+        </p>
+        <p>
+          <b>预设请求结构</b>：顶层 systemInstruction 下发预设同款
+          <code class="font-mono">SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.</code>；
+          每轮锚点带 <code class="font-mono">&lt;think_nya&gt;</code> 输出规范；开启「大思考 5 步」后追加预设的 5 个必答维度（①…⑤）。
         </p>
         <p class="text-[11px] text-slate-500">
           图片/视频/音频/TTS/Live/Embedding 等非文本模型、媒体输出、JSON 结构化输出、纯 system 请求及末尾 assistant 预填充会自动跳过。

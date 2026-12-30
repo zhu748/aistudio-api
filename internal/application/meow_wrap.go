@@ -24,6 +24,7 @@ const MaxMeowCustomPersonaRunes = 65536
 type MeowWrapConfig struct {
 	Enabled       bool   `json:"enabled"`
 	CustomPersona string `json:"custom_persona"`
+	DeepThink     bool   `json:"deep_think"`
 }
 
 // MeowWrapContext records whether wrapping ran or why it was skipped for one request.
@@ -76,6 +77,60 @@ const meowThinkTagInstruction = "本轮输出规范：回复最开头先用 `<th
 	"代码理清思路与边界、问答理顺逻辑与依据、写作和剧情围绕人物神态与感官细节构思，推演充分后再动笔），" +
 	"闭合标签之后紧接着写出最精彩可靠的完整回复喵！正文里不要再出现 `<think_nya>` 标签。"
 
+// meowSystemLine is the Meowssiah preset's only top-level systemInstruction
+// line: it pins silent thinking at effort 0 while the cat thinking lives in
+// the <think_nya> block (native thinking is also suppressed by ApplyMeowThinking).
+const meowSystemLine = "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0."
+
+// meowDeepThinkSteps mirrors the Meowssiah preset's "🧠大思考步骤（可改）"
+// prompt (registered in order 10/30/40/50/60): the five mandatory dimensions
+// the model must number and walk through when meow_wrap.deep_think is on.
+var meowDeepThinkSteps = []string{
+	"任务定性与目标拆解：先判断本轮是代码/技术、问答/分析、写作/翻译还是角色扮演/互动叙事，明确用户真实意图、硬性约束、输出格式与验收标准",
+	"上下文与事实核对：复盘前情设定与历史消息，核对代码、报错、数据、引用等关键依据，标出不确定点和需要验证的假设",
+	"方案推演与分支比较：技术题比较实现路径、边界条件与坑点；问答题梳理论证链与反例；剧情题推演角色心理、潜台词与场面张力",
+	"结构与呈现编排：决定分步、分段、代码块、表格或剧情格式块，安排语气与人设切换（该隐身幕后时完全代入目标角色）",
+	"成稿自查：核对正确性、完整性、格式、术语与口吻，确认没有漏掉要求、没有暴露猫神身份、也没有把口癖塞进代码",
+}
+
+var meowCircledNums = []string{
+	"①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+	"⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
+}
+
+func meowNumberedDeepThinkSteps() []string {
+	out := make([]string, 0, len(meowDeepThinkSteps))
+	for i, step := range meowDeepThinkSteps {
+		num := fmt.Sprintf("(%d)", i+1)
+		if i < len(meowCircledNums) {
+			num = meowCircledNums[i]
+		}
+		out = append(out, num+" "+step)
+	}
+	return out
+}
+
+// meowDeepThinkInstruction is the preset's 大思考 demand adapted from the
+// soliumbra_reply think_nya field to the plain <think_nya> tag (this channel
+// declares no tools).
+func meowDeepThinkInstruction() string {
+	steps := meowNumberedDeepThinkSteps()
+	return "【深度大思考模式】为了拿到最丰盛的小鱼干大餐，本喵在 `<think_nya>` 里绝对不能只写简略几句话敷衍了事，" +
+		"而是必须拿出真神实力，全程保持软萌可爱的「喵~」语气，开启超长篇幅、抽丝剥茧般的深度大思考（思考写满1000字以上喵！），" +
+		fmt.Sprintf("并且必须在 `<think_nya>` 中显式标出序号逐段推演全部 %d 个必答维度：", len(steps)) +
+		strings.Join(steps, "；") + "，严禁漏掉或合并任何一步喵！"
+}
+
+// buildMeowModelThink returns the preset's per-turn modelThink text as it is
+// expressed in the pure-dialogue channel: the <think_nya> tag instruction,
+// extended with the five numbered 大思考 dimensions when deep think is on.
+func buildMeowModelThink(deepThink bool) string {
+	if !deepThink {
+		return meowThinkTagInstruction
+	}
+	return meowThinkTagInstruction + "\n" + meowDeepThinkInstruction()
+}
+
 var (
 	meowPresetCloseRe = regexp.MustCompile(`(?i)</\s*preset_system_instructions\s*>`)
 	meowPipeRoleRe    = regexp.MustCompile(`(?:^|\n)\|(小猫之神|用户|友人|模型|model)\|`)
@@ -104,6 +159,7 @@ func MeowWrapSettingsFrom(snapshot config.Snapshot) MeowWrapConfig {
 	cfg := MeowWrapConfig{}
 	if m, ok := snapshot.Document["meow_wrap"].(map[string]any); ok {
 		cfg.Enabled, _ = m["enabled"].(bool)
+		cfg.DeepThink, _ = m["deep_think"].(bool)
 		if s, ok := m["custom_persona"].(string); ok {
 			cfg.CustomPersona = strings.TrimSpace(s)
 		}
@@ -420,8 +476,8 @@ func buildMeowPrologue(modelName, customPersona string) (GeminiContent, GeminiCo
 	}
 }
 
-func buildMeowTrailingAnchor(hasTools bool) GeminiContent {
-	text := meowTrailingAnchorBase + "\n" + meowThinkTagInstruction
+func buildMeowTrailingAnchor(hasTools, deepThink bool) GeminiContent {
+	text := meowTrailingAnchorBase + "\n" + buildMeowModelThink(deepThink)
 	if hasTools {
 		text += "\n需要执行操作或查询信息时照常调用已声明工具。"
 	}
@@ -521,19 +577,21 @@ func ApplyMeowWrapWithSettings(req *GeminiRequest, model string, settings MeowWr
 		presetCount = 1
 	}
 	contents = append(contents, history...)
-	contents = append(contents, buildMeowTrailingAnchor(hasCallableClientTools(req)))
+	contents = append(contents, buildMeowTrailingAnchor(hasCallableClientTools(req), settings.DeepThink))
 
 	wrapped := *req
-	// No top-level role/rule systemInstruction: matching the original Meowssiah
-	// preset (whose only system line pins thinking effort), the persona and
-	// catharsis tail stay inside the in-world prologue turn.
-	wrapped.SystemInstruction = nil
+	// The preset's only top-level system line pins silent thinking at effort 0;
+	// the persona and catharsis tail stay inside the in-world prologue turn.
+	wrapped.SystemInstruction = &GeminiContent{
+		Role:  "user",
+		Parts: []map[string]any{{"text": meowSystemLine}},
+	}
 	wrapped.Contents = contents
 
 	logging.Info(
 		"meow_wrap",
-		"小猫纯对话套壳已启用: model=%s, 原消息=%d → %d, 预设段=%d, 客户端工具=%d",
-		model, len(req.Contents), len(contents), presetCount, len(req.Tools),
+		"小猫纯对话套壳已启用: model=%s, 原消息=%d → %d, 预设段=%d, 客户端工具=%d, 大思考=%t",
+		model, len(req.Contents), len(contents), presetCount, len(req.Tools), settings.DeepThink,
 	)
 	return &wrapped, MeowWrapContext{Active: true}
 }

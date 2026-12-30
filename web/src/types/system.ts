@@ -152,6 +152,7 @@ export interface UpdateAntiTruncationConfigRequest {
 export interface MeowWrapConfig {
   yaml_revision: string | null
   enabled: boolean
+  deep_think: boolean
   custom_persona: string
   env_override?: string
 }
@@ -159,6 +160,7 @@ export interface MeowWrapConfig {
 export interface UpdateMeowWrapConfigRequest {
   base_revision: string
   enabled?: boolean
+  deep_think?: boolean
   custom_persona?: string
 }
 
@@ -312,4 +314,3 @@ export interface SyncRotatorDefaultsRequest {
   sync_quotas?: boolean
   preserve_overrides?: boolean
 }
-

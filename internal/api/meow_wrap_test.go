@@ -56,7 +56,7 @@ func TestMeowWrapConfigAPI(t *testing.T) {
 		t.Fatalf("decode GET: %v", err)
 	}
 	rev, _ := got["yaml_revision"].(string)
-	if got["enabled"] != false || got["custom_persona"] != "" || rev == "" {
+	if got["enabled"] != false || got["deep_think"] != false || got["custom_persona"] != "" || rev == "" {
 		t.Fatalf("unexpected GET payload: %#v", got)
 	}
 
@@ -79,7 +79,7 @@ func TestMeowWrapConfigAPI(t *testing.T) {
 	}
 
 	// Save valid config with matching revision.
-	putRec := do(http.MethodPut, `{"enabled":true,"custom_persona":"  |小猫之神|自定义喵~  ","base_revision":"`+rev+`"}`)
+	putRec := do(http.MethodPut, `{"enabled":true,"deep_think":true,"custom_persona":"  |小猫之神|自定义喵~  ","base_revision":"`+rev+`"}`)
 	if putRec.Code != 200 {
 		t.Fatalf("PUT valid = %d %s", putRec.Code, putRec.Body.String())
 	}
@@ -87,7 +87,7 @@ func TestMeowWrapConfigAPI(t *testing.T) {
 	if err := json.Unmarshal(putRec.Body.Bytes(), &saved); err != nil {
 		t.Fatalf("decode PUT: %v", err)
 	}
-	if saved["ok"] != true || saved["enabled"] != true || saved["custom_persona"] != "|小猫之神|自定义喵~" {
+	if saved["ok"] != true || saved["enabled"] != true || saved["deep_think"] != true || saved["custom_persona"] != "|小猫之神|自定义喵~" {
 		t.Fatalf("unexpected PUT payload: %#v", saved)
 	}
 	if saved["yaml_revision"] == rev {
@@ -154,8 +154,14 @@ func TestMeowWrapOpenAIStreamingEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(captured, &payload); err != nil {
 		t.Fatalf("decode upstream wire payload: %v", err)
 	}
-	if len(payload) > wire.IdxSystemInstruction && payload[wire.IdxSystemInstruction] != nil {
-		t.Fatalf("expected no top-level systemInstruction in upstream payload, got %#v", payload[wire.IdxSystemInstruction])
+	if len(payload) <= wire.IdxSystemInstruction || payload[wire.IdxSystemInstruction] == nil {
+		t.Fatalf("expected top-level meow systemInstruction in upstream payload, got %#v", payload)
+	}
+	sysInst, _ := payload[wire.IdxSystemInstruction].([]any)
+	sysParts, _ := wire.GetAt(sysInst, 0).([]any)
+	sysPart, _ := wire.GetAt(sysParts, 0).([]any)
+	if text, _ := wire.GetAt(sysPart, wire.PartText).(string); text != "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0." {
+		t.Fatalf("unexpected systemInstruction text: %#v", payload[wire.IdxSystemInstruction])
 	}
 	if len(payload) > wire.IdxTools && payload[wire.IdxTools] != nil {
 		t.Fatalf("expected zero tools in upstream payload, got %#v", payload[wire.IdxTools])

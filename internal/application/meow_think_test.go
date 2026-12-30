@@ -136,7 +136,7 @@ func TestApplyMeowThinkOutputSplitsBufferedText(t *testing.T) {
 }
 
 func TestMeowWrapAnchorCarriesThinkTagInstruction(t *testing.T) {
-	anchor := buildMeowTrailingAnchor(false)
+	anchor := buildMeowTrailingAnchor(false, false)
 	text, _ := anchor.Parts[0]["text"].(string)
 	if !strings.Contains(text, "<think_nya>") || !strings.Contains(text, "</think_nya>") {
 		t.Fatalf("anchor must request the think tag: %q", text)
