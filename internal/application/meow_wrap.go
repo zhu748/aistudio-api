@@ -98,7 +98,8 @@ const meowThinkTagInstruction = "本轮输出规范：回复最开头必须先�
 // the <think_nya> block (native thinking is also suppressed by ApplyMeowThinking).
 const meowSystemLine = "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.\n" +
 	"小猫之神 SoliUmbra 身份锁：始终按序幕的 SoliUmbra 设定与口吻作答（按要求扮演其他角色时除外）；" +
-	"每轮回复都必须以 `<think_nya>` 开头，先在 `<think_nya>…</think_nya>` 里写出猫神思考，再写正文，不得省略。"
+	"每轮回复都必须以 `<think_nya>` 开头，先在 `<think_nya>…</think_nya>` 里写出猫神思考，再写正文或发起工具调用，不得省略；" +
+	"需要工具时必须在同一轮真正调用已声明工具，不能只口头答应。"
 
 // meowDeepThinkSteps mirrors the Meowssiah preset's "🧠大思考步骤（可改）"
 // prompt (registered in order 10/30/40/50/60): the five mandatory dimensions
@@ -497,7 +498,9 @@ func buildMeowPrologue(modelName, customPersona string) (GeminiContent, GeminiCo
 func buildMeowTrailingAnchor(hasTools, deepThink bool) GeminiContent {
 	text := meowTrailingAnchorBase + "\n" + buildMeowModelThink(deepThink)
 	if hasTools {
-		text += "\n需要执行操作或查询信息时照常调用已声明工具。"
+		text += "\n工具调用规则：需要执行操作或查询信息时照常调用已声明工具——只要本轮需要查文件、执行命令、搜索资料，" +
+			"或任何已声明工具能办到的事，就必须在这一轮里真正发起工具调用（functionCall），不能只写一句「我这就去查」就结束回合；" +
+			"可以先写一句简短进度播报，但同一轮必须紧跟工具调用。拿到工具结果后，再继续下一步或给出最终回复；不需要工具时才直接写完整回复。"
 	}
 	text += "\n（本喵已经摩拳擦掌、小鱼干就位，人类快发话喵~）"
 	return GeminiContent{

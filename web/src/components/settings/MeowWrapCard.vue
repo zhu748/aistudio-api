@@ -229,6 +229,11 @@ onMounted(() => { void loadConfig() })
           全程不声明、不强制任何工具调用。
         </p>
         <p>
+          <b>客户端工具</b>：客户端声明的工具与 <code class="font-mono">tool_choice</code> 原样保留，不伪造也不强制；
+          有工具时锚点会追加「工具调用规则」——本轮需要工具就必须同一轮真正发起 <code class="font-mono">functionCall</code>，
+          不能只写一句「我这就去查」就结束回合。
+        </p>
+        <p>
           <b>预设请求结构</b>：顶层 systemInstruction 下发预设同款
           <code class="font-mono">SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.</code>
           并附带 SoliUmbra 身份锁与「每轮必须以 <code class="font-mono">&lt;think_nya&gt;</code> 开头」的硬性格式；

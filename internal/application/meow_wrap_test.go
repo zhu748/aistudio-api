@@ -183,8 +183,15 @@ func TestMeowWrapPureDialogueFourLayersNoToolsAndRoleplayMask(t *testing.T) {
 	if !strings.Contains(nudge1, "口吻判定：") || !strings.Contains(nudge1, "照常调用已声明工具") {
 		t.Fatalf("unexpected nudge1: %q", nudge1)
 	}
+	if !strings.Contains(nudge1, "工具调用规则：") || !strings.Contains(nudge1, "functionCall") ||
+		!strings.Contains(nudge1, "不能只写一句「我这就去查」就结束回合") {
+		t.Fatalf("tool anchor must forbid text-only promises: %q", nudge1)
+	}
 	if strings.Contains(nudge2, "照常调用已声明工具") {
 		t.Fatalf("plain request nudge should not mention tools: %q", nudge2)
+	}
+	if strings.Contains(nudge2, "工具调用规则：") {
+		t.Fatalf("plain request nudge must not carry tool rules: %q", nudge2)
 	}
 
 	// Non-flash catharsis branch + custom persona fallback.

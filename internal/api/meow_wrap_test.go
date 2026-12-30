@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -348,5 +349,131 @@ func TestMeowWrapThinkStreamKeepsMultiByteRunes(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "ufffd") || strings.Contains(w.Body.String(), "\uFFFD") {
 		t.Fatalf("stream contains replacement characters: %s", w.Body.String())
+	}
+}
+
+func TestMeowWrapGeminiStreamKeepsToolCall(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("meow_wrap:\n  enabled: true\n  custom_persona: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	t.Setenv("AISTUDIO_MEOW_WRAP", "")
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+	if err := s.Store.Create(accounts.Meta{ID: "acct-meow-gemini-tool", Enabled: true}, map[string]string{"SAPISID": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true,"proof":"fixture"}`)
+	}))
+	defer signer.Close()
+	s.Client.Signer = waa.NewSigner(signer.URL, "")
+
+	encodeRow := func(finish int, parts ...*wire.Part) string {
+		candidate := make([]any, wire.CandFinishReason+1)
+		candidate[wire.CandContent] = (&wire.Content{Role: "model", Parts: parts}).ToWire()
+		candidate[wire.CandFinishReason] = finish
+		row := make([]any, wire.ChunkResponseID+1)
+		row[wire.ChunkCandidates] = []any{candidate}
+		data, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	text := "<think_nya>想一下喵</think_nya>鲸鱼娘这就去查喵~"
+	initial := encodeRow(wire.FinishContinuing, &wire.Part{Text: &text})
+	call := encodeRow(wire.FinishContinuing, &wire.Part{FunctionCall: []any{"glob", map[string]any{"pattern": "*"}, "call-1"}})
+	stop := encodeRow(wire.FinishStop)
+	var captured []byte
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured = append([]byte(nil), body...)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, "[[%s,%s,%s]]", initial, call, stop)
+	}))
+	defer upstream.Close()
+	previous := transport.GenerateContentURL
+	transport.GenerateContentURL = upstream.URL
+	defer func() { transport.GenerateContentURL = previous }()
+
+	body := `{"contents":[{"role":"user","parts":[{"text":"看看文件"}]}],"tools":[{"functionDeclarations":[{"name":"glob","parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}}]}]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", strings.NewReader(body))
+	r.Header.Set("x-goog-api-key", "sk-test-key")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("gemini stream status=%d body=%s", w.Code, w.Body.String())
+	}
+	out := w.Body.String()
+	if !strings.Contains(out, "functionCall") || !strings.Contains(out, "glob") {
+		t.Fatalf("meow wrap dropped the client tool call: %s", out)
+	}
+	if strings.Contains(out, "<think_nya>") {
+		t.Fatalf("think tag leaked into the gemini stream: %s", out)
+	}
+	if !strings.Contains(string(captured), "glob") {
+		t.Fatalf("client tool declaration lost upstream: %s", string(captured))
+	}
+	if !strings.Contains(string(captured), "工具调用规则") {
+		t.Fatalf("tool anchor missing tool-call rule: %s", string(captured))
+	}
+}
+
+func TestMeowWrapOpenAIStreamKeepsToolCall(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("meow_wrap:\n  enabled: true\n  custom_persona: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	t.Setenv("AISTUDIO_MEOW_WRAP", "")
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+	if err := s.Store.Create(accounts.Meta{ID: "acct-meow-openai-tool", Enabled: true}, map[string]string{"SAPISID": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+
+	text1 := "<think_nya>想一下喵</think_nya>我这就去查喵~"
+	candidate1 := make([]any, wire.CandFinishReason+1)
+	candidate1[0] = (&wire.Content{Role: "model", Parts: []*wire.Part{{Text: &text1}}}).ToWire()
+	row1 := make([]any, wire.ChunkCandidates+1)
+	row1[wire.ChunkCandidates] = []any{candidate1}
+
+	candidate2 := make([]any, wire.CandFinishReason+1)
+	candidate2[0] = (&wire.Content{Role: "model", Parts: []*wire.Part{
+		{FunctionCall: []any{"glob", map[string]any{"pattern": "*"}, "call-1"}},
+	}}).ToWire()
+	candidate2[wire.CandFinishReason] = wire.FinishStop
+	row2 := make([]any, wire.ChunkCandidates+1)
+	row2[wire.ChunkCandidates] = []any{candidate2}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]any{[]any{row1, row2}})
+	}))
+	defer upstream.Close()
+	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"proof":"fixture"}`))
+	}))
+	defer signer.Close()
+	s.Client.Signer = waa.NewSigner(signer.URL, "")
+	previous := transport.GenerateContentURL
+	transport.GenerateContentURL = upstream.URL
+	defer func() { transport.GenerateContentURL = previous }()
+
+	w := modelRequest(s.Handler(), "/v1/chat/completions", strings.NewReader(
+		`{"model":"gemini-3.8-flash","stream":true,"messages":[{"role":"user","content":"看看文件"}],"tools":[{"type":"function","function":{"name":"glob","parameters":{"type":"object"}}}]}`))
+	if w.Code != 200 {
+		t.Fatalf("chat completions status=%d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "tool_calls") || !strings.Contains(body, "glob") {
+		t.Fatalf("meow wrap dropped the OpenAI tool call: %s", body)
+	}
+	if !strings.Contains(body, "reasoning_content") || !strings.Contains(body, "想一下喵") {
+		t.Fatalf("missing reasoning_content: %s", body)
 	}
 }
