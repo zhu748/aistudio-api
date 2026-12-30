@@ -13,6 +13,7 @@ import (
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/modeldefs"
 	"aistudioapi/internal/transport"
 	"aistudioapi/internal/waa"
 	"aistudioapi/internal/wire"
@@ -198,7 +199,10 @@ func TestMeowWrapThinkTagBecomesReasoningInOpenAIStream(t *testing.T) {
 	candidate[wire.CandFinishReason] = wire.FinishStop
 	row := make([]any, wire.ChunkCandidates+1)
 	row[wire.ChunkCandidates] = []any{candidate}
+	var captured []byte
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured = append([]byte(nil), body...)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode([]any{[]any{row}})
 	}))
@@ -232,5 +236,25 @@ func TestMeowWrapThinkTagBecomesReasoningInOpenAIStream(t *testing.T) {
 	}
 	if strings.Contains(body, "soliumbra_reply") || strings.Contains(body, "tool_calls") {
 		t.Fatalf("unexpected tool output in response: %s", body)
+	}
+	var payload []any
+	if err := json.Unmarshal(captured, &payload); err != nil {
+		t.Fatalf("decode upstream wire payload: %v", err)
+	}
+	if len(payload) <= wire.IdxGenerationConfig {
+		t.Fatalf("missing generationConfig in upstream payload: %s", string(captured))
+	}
+	gcVals, _ := payload[wire.IdxGenerationConfig].([]any)
+	tc := wire.GetAt(gcVals, wire.GCThinkingConfig)
+	tcList, _ := tc.([]any)
+	if len(tcList) == 0 {
+		t.Fatalf("expected a thinking config in upstream payload: %s", string(captured))
+	}
+	if mode, _ := tcList[wire.ThinkingModeSlot].(float64); mode != 0 {
+		t.Fatalf("thinking mode = %v, want 0 (hidden)", tcList[wire.ThinkingModeSlot])
+	}
+	wantLevel, _ := modeldefs.SnapThinkingLevelToSupported("gemini-3.8-flash", int(wire.ThinkingMinimal))
+	if level, _ := tcList[wire.ThinkingLevelSlot].(float64); level != float64(wantLevel) {
+		t.Fatalf("thinking level = %v, want %d", tcList[wire.ThinkingLevelSlot], wantLevel)
 	}
 }

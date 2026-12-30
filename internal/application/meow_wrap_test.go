@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"aistudioapi/internal/config"
+	"aistudioapi/internal/modeldefs"
+	"aistudioapi/internal/wire"
 )
 
 func TestMeowWrapSettingsAndEnvOverride(t *testing.T) {
@@ -308,4 +310,44 @@ func TestMeowWrapPromptsAvoidExplicitSafetyOverrideMeta(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestApplyMeowThinkingHidesAndLowersLevel(t *testing.T) {
+	want, ok := modeldefs.SnapThinkingLevelToSupported("gemini-3.8-flash", int(wire.ThinkingMinimal))
+	if !ok {
+		t.Fatal("expected a snapped minimal level for gemini-3.8-flash")
+	}
+
+	gc := &wire.GenerationConfig{}
+	gc.Set(wire.GCThinkingConfig, []any{1, nil, nil, 3})
+	ApplyMeowThinking("gemini-3.8-flash", gc)
+	tc := asList(gc.Get(wire.GCThinkingConfig))
+	if mode, _ := asInt(wire.GetAt(tc, wire.ThinkingModeSlot)); mode != 0 {
+		t.Fatalf("mode = %v, want 0 (includeThoughts=false)", wire.GetAt(tc, wire.ThinkingModeSlot))
+	}
+	if level, _ := asInt(wire.GetAt(tc, wire.ThinkingLevelSlot)); level != want {
+		t.Fatalf("level = %v, want %d", wire.GetAt(tc, wire.ThinkingLevelSlot), want)
+	}
+
+	// A thinking model without an explicit config still gets the suppressed default.
+	empty := &wire.GenerationConfig{}
+	ApplyMeowThinking("gemini-3.8-flash", empty)
+	tc = asList(empty.Get(wire.GCThinkingConfig))
+	if len(tc) == 0 {
+		t.Fatal("expected a thinking config for a thinking model")
+	}
+	if mode, _ := asInt(wire.GetAt(tc, wire.ThinkingModeSlot)); mode != 0 {
+		t.Fatalf("default mode = %v, want 0", wire.GetAt(tc, wire.ThinkingModeSlot))
+	}
+	if level, _ := asInt(wire.GetAt(tc, wire.ThinkingLevelSlot)); level != want {
+		t.Fatalf("default level = %v, want %d", wire.GetAt(tc, wire.ThinkingLevelSlot), want)
+	}
+
+	// Non-thinking models are left untouched.
+	quiet := &wire.GenerationConfig{}
+	ApplyMeowThinking("gemini-3.5-transcribe", quiet)
+	if quiet.Get(wire.GCThinkingConfig) != nil {
+		t.Fatalf("unexpected thinking config: %#v", quiet.Get(wire.GCThinkingConfig))
+	}
+	ApplyMeowThinking("gemini-3.8-flash", nil)
 }

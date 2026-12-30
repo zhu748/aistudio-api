@@ -11,6 +11,7 @@ import (
 	"aistudioapi/internal/config"
 	"aistudioapi/internal/logging"
 	"aistudioapi/internal/modeldefs"
+	"aistudioapi/internal/wire"
 )
 
 // MaxMeowCustomPersonaRunes bounds the custom persona text stored in config.yaml.
@@ -427,6 +428,51 @@ func buildMeowTrailingAnchor(hasTools bool) GeminiContent {
 	return GeminiContent{
 		Role:  "user",
 		Parts: []map[string]any{{"text": text}},
+	}
+}
+
+// ApplyMeowThinking suppresses native thinking for a meow-wrapped request the
+// same way vertex2openai does: snap the thinking level to the model's lowest
+// legal one and hide the thoughts (mode 0 / includeThoughts=false), because
+// the cat thinking now lives in the <think_nya> block. It never touches tools
+// or tool_choice: this channel cannot stream tool arguments.
+func ApplyMeowThinking(model string, gc *wire.GenerationConfig) {
+	if gc == nil {
+		return
+	}
+	tc := asList(gc.Get(wire.GCThinkingConfig))
+	if len(tc) == 0 {
+		if len(meowThinkingLevels(model)) == 0 {
+			return // non-thinking model: leave it alone
+		}
+		tc = modeldefs.BrowserDefaultThinkingWire(model)
+	}
+	updated := append([]any(nil), tc...)
+	wire.SetAt(&updated, wire.ThinkingModeSlot, 0)
+	if _, ok := asInt(wire.GetAt(updated, wire.ThinkingLevelSlot)); ok {
+		if snapped, ok := modeldefs.SnapThinkingLevelToSupported(model, int(wire.ThinkingMinimal)); ok {
+			wire.SetAt(&updated, wire.ThinkingLevelSlot, snapped)
+		}
+	}
+	gc.Set(wire.GCThinkingConfig, wire.TrimTrailingNil(updated))
+}
+
+// meowThinkingLevels returns the catalog's discrete thinking levels for a model
+// (empty for models that do not think).
+func meowThinkingLevels(model string) []int {
+	switch list := modeldefs.CachedInfo(model)["thinkingLevels"].(type) {
+	case []int:
+		return list
+	case []any:
+		out := make([]int, 0, len(list))
+		for _, v := range list {
+			if n, ok := asInt(v); ok {
+				out = append(out, n)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
 }
 

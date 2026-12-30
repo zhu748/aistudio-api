@@ -202,7 +202,7 @@ onMounted(() => { void loadConfig() })
         <p>
           <b>纯对话模式优势</b>：相比工具协议套壳，本模式把伪造序幕改成普通 <code class="font-mono">user/model</code> 对话轮次，
           不声明 <code class="font-mono">context</code> / <code class="font-mono">soliumbra_reply</code>，也不改动客户端工具与 <code class="font-mono">tool_choice</code>；
-          原生思维链与正文都可即时逐字流式返回，且可与下方「抗截断传输」独立叠加。
+          正文即时逐字流式返回，且可与下方「抗截断传输」独立叠加。
         </p>
         <p>
           <b>全能助手 + 角色扮演隐身</b>：代码、问答、写作、翻译、分析、角色扮演通用；默认用软萌猫神口吻
@@ -211,7 +211,8 @@ onMounted(() => { void loadConfig() })
         </p>
         <p>
           <b>小猫思考</b>：回复开头的 <code class="font-mono">&lt;think_nya&gt;…&lt;/think_nya&gt;</code> 会被拆出来当思考栏
-          （reasoning），正文照常逐字流式；全程不声明、不强制任何工具调用。
+          （reasoning），正文照常逐字流式；原生思考会压到该模型最低合法档并隐藏（思考交给 think_nya）。
+          全程不声明、不强制任何工具调用。
         </p>
         <p class="text-[11px] text-slate-500">
           图片/视频/音频/TTS/Live/Embedding 等非文本模型、媒体输出、JSON 结构化输出、纯 system 请求及末尾 assistant 预填充会自动跳过。

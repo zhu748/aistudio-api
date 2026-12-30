@@ -641,6 +641,9 @@ func newGeneration(ctx context.Context, model string, req *GeminiRequest, antiOv
 	if err != nil {
 		return nil, err
 	}
+	if meowCtx.Active {
+		ApplyMeowThinking(model, wireReq.GenerationConfig)
+	}
 	recordGenerationConfig(ctx, wireReq.GenerationConfig)
 	override := antiOverride
 	if variant.AntiTruncation && override == nil {
