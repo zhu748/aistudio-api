@@ -66,29 +66,26 @@ function renderTrend() {
   }
 }
 
-test('the tooltip and slider distinguish both 01:00 buckets during the New York fall back', async () => {
-  const saved = process.env.TZ
-  process.env.TZ = 'America/New_York'
-  const chart = renderTrend()
-  try {
-    for (const [key, offset] of [['Home', '4'], ['ArrowRight', '5']]) {
-      await chart.key(key)
-      const slider = chart.slider()
-      const date = String(slider.props['aria-valuetext']).split('，')[0]
-      expect(date).toContain('01:00')
-      expect(date).toMatch(new RegExp(`(?:GMT|UTC)[-−]0?${offset}\\b`))
-      expect(slider.label).toContain(date)
+test('the tooltip and slider distinguish both 01:00 buckets during the New York fall back', () =>
+  inTimeZone('America/New_York', async () => {
+    const chart = renderTrend()
+    try {
+      for (const [key, offset] of [['Home', '4'], ['ArrowRight', '5']]) {
+        await chart.key(key)
+        const slider = chart.slider()
+        const date = String(slider.props['aria-valuetext']).split('，')[0]
+        expect(date).toContain('01:00')
+        expect(date).toMatch(new RegExp(`(?:GMT|UTC)[-−]0?${offset}\\b`))
+        expect(slider.label).toContain(date)
+      }
+      await chart.refresh([Date.parse('2026-11-01T00:00:00Z') / 1000], 86400)
+      await chart.key('Home')
+      expect(chart.slider().label).toContain('2026-11-01 UTC')
+      expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
+    } finally {
+      chart.unmount()
     }
-    await chart.refresh([Date.parse('2026-11-01T00:00:00Z') / 1000], 86400)
-    await chart.key('Home')
-    expect(chart.slider().label).toContain('2026-11-01 UTC')
-    expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
-  } finally {
-    chart.unmount()
-    if (saved === undefined) delete process.env.TZ
-    else process.env.TZ = saved
-  }
-})
+  }))
 
 test('a rolling refresh keeps the selected timestamp with fresh values until the bucket disappears', async () => {
   const chart = renderTrend()

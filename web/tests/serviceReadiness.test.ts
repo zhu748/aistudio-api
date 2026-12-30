@@ -1,4 +1,4 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { expect, spyOn, test } from 'bun:test'
 import { createPinia, disposePinia } from 'pinia'
 import { h } from 'vue'
@@ -26,14 +26,12 @@ function sidebar(mobile = false, open = false, onNavigate?: (name: string) => vo
   const requests = { name: 'requests', path: '/requests', meta: { navigation: { group: 'observability', order: 0 } } }
   app.provide(routerKey, { getRoutes: () => onNavigate ? [requests] : [] } as never)
   app.component('RouterLink', { render: () => h('a') })
-  const restoreGlobals = preserveGlobals('window', 'document')
   const reads = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
   const page = Object.assign(new EventTarget(), { hidden: false })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: page })
   let timer: (() => void) | undefined
   let delay: number | undefined
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
-    location: { protocol: 'https:' },
+  const restoreGlobals = installGlobals({ document: page, window: {
+    location: { protocol: 'https:', origin: 'https://console.test' },
     setTimeout(fn: () => void, ms: number) { timer = fn; delay = ms },
   } })
   let mounted = false
@@ -87,6 +85,20 @@ test('the drawer reports the destination before RouterLink can open the settings
     expect(visits).toEqual(['requests'])
     expect(event.defaultPrevented).toBe(false)
   } finally { ui.close() }
+})
+
+test('the protocol list distinguishes the Responses route from the base URL copied for an SDK', async () => {
+  const ui = sidebar()
+  const calls: string[] = []
+  const undo = installGlobals({ navigator: { clipboard: { async writeText(text: string) { calls.push(text) } } } })
+  try {
+    ui.reads.mockResolvedValueOnce(Response.json({ ready: true }))
+    ui.run()
+    const button = ui.root.find('button').find(n => n.props['aria-label'] === '复制 OpenAI Responses Base URL')
+    expect(button?.label).toContain('/v1/responses')
+    await (button!.props.onClick as () => void)()
+    expect(calls).toEqual(['https://console.test/v1'])
+  } finally { ui.close(); undo() }
 })
 
 test.each([[true, false], [true, true], [false, false]])(

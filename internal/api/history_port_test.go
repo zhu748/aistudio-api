@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -181,6 +182,10 @@ func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
 	check("archive", 1, 0)
 	// This other request cannot be encoded. The failure is global, not filtered.
 	logging.WithMeta("INFO", "requests", "other", "", "", "", map[string]any{"bad": make(chan int)}, "bad")
+	w := historyV2Request(h, "/api/logs?request_id=other&category=all", "log-fixture")
+	if w.Code != http.StatusInternalServerError || !json.Valid(w.Body.Bytes()) {
+		t.Fatalf("unencodable report returned HTTP %d: %q", w.Code, w.Body)
+	}
 	logging.Clear()
 	if logging.StartArchive(bad) == nil {
 		t.Fatal("unexpected archive replacement")
@@ -344,4 +349,33 @@ func TestLogArchivePositionsAreOptionalAndNotCached(t *testing.T) {
 		t.Fatal(err)
 	}
 	read("&with_positions=1", false)
+}
+
+type partialReportWriter struct {
+	*httptest.ResponseRecorder
+	writes, commits int
+}
+
+func (w *partialReportWriter) WriteHeader(status int) {
+	w.commits++
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+func (w *partialReportWriter) Write(p []byte) (int, error) {
+	w.writes++
+	n, _ := w.ResponseRecorder.Write(p[:1])
+	return n, io.ErrClosedPipe
+}
+
+func TestReportAbortsRatherThanWritingErrorAfterPartialResponse(t *testing.T) {
+	s, _ := newTestServer(t, "fixture")
+	w := &partialReportWriter{ResponseRecorder: httptest.NewRecorder()}
+	r := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	r.Header.Set("Authorization", "Bearer fixture")
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler || w.Code != 200 || w.commits != 1 || w.writes != 1 || w.Body.String() != "{" {
+			t.Fatalf("broken transport: panic=%v, HTTP %d, commits=%d, writes=%d, body=%q", got, w.Code, w.commits, w.writes, w.Body)
+		}
+	}()
+	s.Handler().ServeHTTP(w, r)
 }

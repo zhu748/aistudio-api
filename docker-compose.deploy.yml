@@ -17,12 +17,6 @@ services:
       - AISTUDIO_STATS_FILE=/app/data/stats.json
       - AISTUDIO_ROTATOR_STATE_FILE=/app/data/rotator_state.json
       - AISTUDIO_CONFIG_FILE=/app/data/config.yaml
-    healthcheck:
-      test: ["CMD-SHELL", "curl --noproxy '*' -fsS \"http://localhost:$${AISTUDIO_PORT:-$${PORT:-8080}}/healthz\" || exit 1"]
-      interval: 30s
-      timeout: 10s
-      start_period: 15s
-      retries: 3
 
 volumes:
   aistudio-api-data:

@@ -1,6 +1,6 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { headlessRenderer as renderer } from './headlessRenderer.ts'
-import { expect, test } from 'bun:test'
+import { expect, jest, test } from 'bun:test'
 import { plugin } from 'bun'
 import { nextTick, Teleport, type VNode } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
@@ -15,7 +15,6 @@ plugin({ name: 'field-help-fixture', setup(build) {
 const { default: Tip } = await import('../src/components/config/FieldHelpTip.vue')
 
 test('help tip ignores stationary cursor entries on dismissal and follows scroll only while open', async () => {
-  const restoreGlobals = preserveGlobals('document', 'window')
   const events = new EventTarget()
   const listeners = new Set<EventListener>()
   const viewport = {
@@ -43,9 +42,10 @@ test('help tip ignores stationary cursor entries on dismissal and follows scroll
     }
   } })
   const escape = () => events.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }))
+  const restoreGlobals = installGlobals({ document: events, window: viewport })
+  jest.useFakeTimers()
+  async function finishHideDelay() { jest.advanceTimersByTime(100); await nextTick() }
   try {
-    Object.defineProperty(globalThis, 'document', { configurable: true, value: events })
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: viewport })
     app.mount({})
     expect(listeners.size).toBe(0)
     button.onFocus(); await nextTick()
@@ -70,16 +70,16 @@ test('help tip ignores stationary cursor entries on dismissal and follows scroll
     expect(listeners.size).toBe(1)
     trigger.onMouseleave()
     popup.onMouseenter()
-    await Bun.sleep(125)
+    await finishHideDelay()
     expect(listeners.size).toBe(1)
     popup.onMouseleave()
-    await Bun.sleep(125)
+    await finishHideDelay()
     expect(listeners.size).toBe(0)
     button.onFocus(); await nextTick()
     button.onBlur()
     const click = () => button.onClick(new Event('click'))
     click()
-    await Bun.sleep(125)
+    await finishHideDelay()
     expect(listeners.size).toBe(1)
     click(); await nextTick()
     expect(listeners.size).toBe(0)
@@ -87,6 +87,7 @@ test('help tip ignores stationary cursor entries on dismissal and follows scroll
     expect(listeners.size).toBe(1)
   } finally {
     app.unmount()
+    jest.useRealTimers()
     restoreGlobals()
   }
   expect(listeners.size).toBe(0)

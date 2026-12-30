@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { nextTick } from 'vue'
+import { nextTick, useId } from 'vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 
+const fieldId = useId()
 const props = defineProps<{
   modelValue: string | number | null | undefined
   label: string
@@ -32,7 +33,10 @@ async function handleChange(e: Event) {
   <div class="space-y-1.5">
     <div class="flex items-center justify-between gap-2">
       <div class="flex items-center gap-1 min-w-0">
-        <label class="block text-xs font-semibold text-slate-700 truncate">
+        <label
+          :for="fieldId"
+          class="block text-xs font-semibold text-slate-700 truncate"
+        >
           {{ label }}
         </label>
         <FieldHelpTip
@@ -44,6 +48,7 @@ async function handleChange(e: Event) {
 
     <div class="relative">
       <select
+        :id="fieldId"
         :value="modelValue ?? '__null__'"
         :disabled="disabled"
         class="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all cursor-pointer disabled:opacity-50"

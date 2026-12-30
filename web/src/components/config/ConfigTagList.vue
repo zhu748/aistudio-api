@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, useId } from 'vue'
 import { Plus, X } from 'lucide-vue-next'
 import FieldHelpTip from './FieldHelpTip.vue'
 
@@ -25,6 +25,7 @@ const emit = defineEmits<{
 }>()
 
 const inputVal = ref('')
+const fieldId = useId()
 
 function addTag(valToAdd?: string | number) {
   const raw = (valToAdd !== undefined ? String(valToAdd) : inputVal.value).trim()
@@ -55,7 +56,10 @@ function handleKeydown(e: KeyboardEvent) {
   <div class="space-y-1.5">
     <div class="flex items-center justify-between gap-2 flex-wrap">
       <div class="flex items-center gap-1 min-w-0">
-        <label class="block text-xs font-semibold text-slate-700">
+        <label
+          :for="fieldId"
+          class="block text-xs font-semibold text-slate-700"
+        >
           {{ label }}
         </label>
         <FieldHelpTip
@@ -79,6 +83,7 @@ function handleKeydown(e: KeyboardEvent) {
         <button
           type="button"
           class="text-slate-400 hover:text-rose-600 rounded p-0.5 transition-colors cursor-pointer"
+          :aria-label="`移除 ${tag}`"
           @click="removeTag(idx)"
         >
           <X class="w-3 h-3" />
@@ -88,6 +93,7 @@ function handleKeydown(e: KeyboardEvent) {
       <!-- Input box for custom tag -->
       <div class="flex items-center gap-1 min-w-[120px] flex-1">
         <input
+          :id="fieldId"
           v-model="inputVal"
           type="text"
           :placeholder="modelValue.length ? '+ 继续添加' : placeholder"

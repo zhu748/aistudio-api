@@ -20,8 +20,8 @@ test('asset verifier accepts only generated differences', async (t) => {
   const committed = 'reject(Error(`Unable to preload CSS for ${url}`));'
   await writeFile(left, built)
   await writeFile(right, committed)
-  await writeFile(path.join(a, 'index.html'), 'assets/app-ABCDEFGH.js')
-  await writeFile(path.join(b, 'index.html'), 'assets/app-IJKLMNOP.js')
+  await writeFile(path.join(a, 'index.html'), '<script src="/assets/app-ABCDEFGH.js?v=1#top"></script>')
+  await writeFile(path.join(b, 'index.html'), '<script src="/assets/app-IJKLMNOP.js?v=1#top"></script>')
   assert.equal(compare(), 0)
 
   await t.test('unrelated application text must match', async () => {
@@ -43,6 +43,16 @@ test('asset verifier accepts only generated differences', async (t) => {
     await writeFile(publicB, 'public')
     assert.equal(compare(), 1)
     await Promise.all([rm(publicA), rm(publicB)])
+  })
+  await t.test('a generated name inside a different filename remains literal', async (t) => {
+    const leftIndex = path.join(a, 'links.txt')
+    const rightIndex = path.join(b, 'links.txt')
+    t.after(() => Promise.all([leftIndex, rightIndex].map(file => rm(file))))
+    for (const literal of ['docs/snapshot-app-HASH.js', 'docs/app-HASH.js.map']) {
+      await writeFile(leftIndex, literal.replace('HASH', 'ABCDEFGH'))
+      await writeFile(rightIndex, literal.replace('HASH', 'IJKLMNOP'))
+      assert.equal(compare(), 1)
+    }
   })
   await t.test('extra symlink is rejected', async () => {
     await symlink('index.html', path.join(a, 'unexpected.html'))

@@ -43,7 +43,6 @@ async function normalizedTree(root) {
   const replacements = entries
     .map(file => [path.posix.basename(file), path.posix.basename(normalizeAssetPath(file))])
     .filter(([name, normalized]) => name !== normalized)
-    .sort(([left], [right]) => right.length - left.length)
 
   const files = new Map()
   for (const entry of entries) {
@@ -57,7 +56,10 @@ async function normalizedTree(root) {
     if (textExtensions.has(ext)) {
       let content = decoder.decode(bytes)
       for (const [name, normalized] of replacements) {
-        content = content.replaceAll(name, normalized)
+        // Do not rewrite a prefix/suffix of another filename (e.g. app-[hash].js.map).
+        content = content.replaceAll(name, (match, i) =>
+          /[^\s/"'`(=]/.test(content.charAt(i - 1)) || /[^\s"'`)?#]/.test(content.charAt(i + match.length))
+            ? match : normalized)
       }
       if (ext === '.js') {
         // Bun's minifier may emit either equivalent form for Vite's preload helper.

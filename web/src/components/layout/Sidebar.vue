@@ -25,7 +25,8 @@ defineExpose({ noticeHost, panel, focusDrawer: () => closeButton.value?.focus() 
 
 const protocolEndpoints = [
   { id: 'gemini', label: 'Gemini', path: '/v1beta', copyPath: '/v1beta' },
-  { id: 'openai', label: 'OpenAI', path: '/v1/chat/*', copyPath: '/v1' },
+  { id: 'openai', label: 'OpenAI', path: '/v1/chat/completions', copyPath: '/v1' },
+  { id: 'responses', label: 'OpenAI Responses', path: '/v1/responses', copyPath: '/v1' },
   { id: 'claude', label: 'Claude', path: '/v1/messages', copyPath: '' },
 ]
 

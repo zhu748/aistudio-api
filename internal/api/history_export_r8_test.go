@@ -188,10 +188,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 func TestHistoryExportDuringShutdown(t *testing.T) {
 	app, _ := newTestServer(t, "history-fixture")
 	app.StartShutdown()
-	req := httptest.NewRequest(http.MethodGet, "/api/requests/export", nil)
-	req.Header.Set("Authorization", "Bearer history-fixture")
-	w := httptest.NewRecorder()
-	app.Handler().ServeHTTP(w, req)
+	w := historyV2Request(app.Handler(), "/api/requests/export", "history-fixture")
 	if w.Code != http.StatusServiceUnavailable || app.exporting.Load() {
 		t.Fatalf("shutdown export: HTTP %d, busy=%t", w.Code, app.exporting.Load())
 	}

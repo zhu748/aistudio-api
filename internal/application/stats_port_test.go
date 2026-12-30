@@ -97,6 +97,7 @@ func TestStatsRestoreCapAndRejectCorruptTail(t *testing.T) {
 		}
 		fmt.Fprintf(&b, `"m%04d":{"requests":%d}`, i, i+1)
 	}
+	b.WriteString(`,"m0000":{"requests":42}`) // A replacement doesn't consume another model slot.
 	for _, suffix := range []string{"", `,"extra":`, `} false`, "}"} {
 		if err := os.WriteFile(path, []byte(b.String()+suffix), 0600); err != nil {
 			t.Fatal(err)
@@ -109,13 +110,13 @@ func TestStatsRestoreCapAndRejectCorruptTail(t *testing.T) {
 			}
 			continue
 		}
-		if len(snap) != maxTrackedModels || snap["m0000"].Requests != 1 || snap["m0999"].Requests != 1000 {
+		if len(snap) != maxTrackedModels || snap["m0000"].Requests != 42 || snap["m0999"].Requests != 1000 {
 			t.Fatalf("loaded %d rows; first=%v last=%v", len(snap), snap["m0000"].Requests, snap["m0999"].Requests)
 		}
 	}
 	st.Record("m0000", "success", nil, "")
 	st.Record("new", "success", nil, "")
-	if snap := st.Snapshot(); len(snap) != maxTrackedModels || snap["m0000"].Requests != 2 || snap["new"].Requests != 0 {
+	if snap := st.Snapshot(); len(snap) != maxTrackedModels || snap["m0000"].Requests != 43 || snap["new"].Requests != 0 {
 		t.Fatal("cap should admit updates to existing rows only")
 	}
 }

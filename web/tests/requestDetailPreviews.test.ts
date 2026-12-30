@@ -1,4 +1,4 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
@@ -551,11 +551,10 @@ test.each(['overview', 'logs', 'payload'])('refresh stays focusable and guards b
 
 for (const outcome of ['delivered', 'expired'] as const) {
   test(`receipt-only polling updates a finished record after ${outcome} and then stops reading`, async () => {
-    const restoreGlobals = preserveGlobals('window', 'document')
-    const install = (key: string, value: unknown) => Object.defineProperty(globalThis, key, { configurable: true, value })
-    install('document', Object.assign(new EventTarget(), { hidden: false }))
     jest.useFakeTimers()
-    install('window', { location: { protocol: 'http:' }, setTimeout })
+    const restoreGlobals = installGlobals({
+      document: Object.assign(new EventTarget(), { hidden: false }), window: { location: { protocol: 'http:' }, setTimeout },
+    })
     const tick = async (ms: number) => {
       jest.advanceTimersByTime(ms)
       for (let i = 0; i < 20; i++) await Promise.resolve()

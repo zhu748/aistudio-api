@@ -1,4 +1,4 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
@@ -2725,6 +2725,8 @@ test('model options distinguish an empty string from an explicit reset', async (
     'onUpdate:modelValue': (value: unknown) => changes.push(value),
   })
   const select = root.find(n => n.tag === 'select')!
+  expect(select.props.id).toBeTruthy()
+  expect(root.find(n => n.tag === 'label')!.props.for).toBe(select.props.id)
   expect(select.props.value).toBe('')
   for (const option of select.children.filter(n => n.tag === 'option')) {
     select.value = String(option.props.value)
@@ -2744,6 +2746,10 @@ test('quick tags disable duplicates and emit a new list without mutating the dra
     'onUpdate:modelValue': (value: unknown) => changes.push(value),
   })
   const action = (label: string) => root.find(n => n.tag === 'button' && n.content === label)!
+  const input = root.find(n => n.tag === 'input')!
+  expect(input.props.id).toBeTruthy()
+  expect(root.find(n => n.tag === 'label')!.props.for).toBe(input.props.id)
+  expect(action('').props['aria-label']).toBe('移除 a')
   expect(action('a').props.disabled).toBeTrue()
   action('b').fire('onClick')
   action('').fire('onClick')
@@ -2758,9 +2764,7 @@ test('editing tags with IME commits only after ordinary Enter', async () => {
     'onUpdate:modelValue': (value: unknown) => changes.push(value),
   })
   const input = root.find(n => n.tag === 'input')!
-  const restoreGlobals = preserveGlobals('Document', 'ShadowRoot')
-  Object.defineProperty(globalThis, 'Document', { value: Object, configurable: true })
-  Object.defineProperty(globalThis, 'ShadowRoot', { value: Object, configurable: true })
+  const restoreGlobals = installGlobals({ Document: Object, ShadowRoot: Object })
   try {
     const enter = async (modifiers = {}) => {
       let prevented = false

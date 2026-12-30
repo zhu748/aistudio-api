@@ -301,6 +301,7 @@ func waitAndDrainServer(ctx context.Context, srv *http.Server, serveErrors <-cha
 	var serveErr error
 	select {
 	case serveErr = <-serveErrors:
+		serveErrors = nil
 	case <-ctx.Done():
 	}
 	begin()
@@ -308,6 +309,14 @@ func waitAndDrainServer(ctx context.Context, srv *http.Server, serveErrors <-cha
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		_ = srv.Close()
+	}
+	// If cancellation arrived first, join Serve before finalizing. Only
+	// ErrServerClosed is the expected result of our own Shutdown.
+	if serveErrors != nil {
+		serveErr = <-serveErrors
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		}
 	}
 	finish(shutdownCtx)
 	return serveErr

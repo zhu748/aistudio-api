@@ -259,7 +259,7 @@ func TestLargeValidClientCaptureIsStoredWithoutLimit(t *testing.T) {
 func TestDashboardReportsAreNotStored(t *testing.T) {
 	s, _ := newTestServer(t, "fixture")
 	h := s.Handler()
-	for _, path := range []string{"/api/logs", "/api/logs/history", "/api/requests", "/api/requests?summary=1", "/api/requests/options", "/api/requests/stats"} {
+	for _, path := range []string{"/stats", "/memory", "/api/logs", "/api/logs/history", "/api/requests", "/api/requests?summary=1", "/api/requests/options", "/api/requests/stats"} {
 		w := historyV2Request(h, path, "fixture")
 		if w.Code != 200 || w.Result().Header.Get("Cache-Control") != "no-store" {
 			t.Errorf("%s: HTTP %d, Cache-Control %q", path, w.Code, w.Header().Get("Cache-Control"))

@@ -234,10 +234,7 @@ func TestStatsRestoredModelAndDailyUsageAgree(t *testing.T) {
 	if err := config.WriteYAML("tier_quotas: {overrides: {fixture: 2}}\n"); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/stats", nil)
-	req.Header.Set("Authorization", "Bearer dashboard")
-	w := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(w, req)
+	w := historyV2Request(srv.Handler(), "/stats", "dashboard")
 	var got struct {
 		Models map[string]struct {
 			application.ModelStatsItem
@@ -289,10 +286,7 @@ func TestStatsDashboardUsesOneQuotaGeneration(t *testing.T) {
 		if want == 0 {
 			writeQuota(0)
 		}
-		req := httptest.NewRequest(http.MethodGet, "/stats", nil)
-		req.Header.Set("Authorization", "Bearer dashboard")
-		w := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(w, req)
+		w := historyV2Request(srv.Handler(), "/stats", "dashboard")
 		srv.Rotator.SetQuotaSiblingsProvider(nil)
 		type quota struct {
 			Limit int     `json:"configured_quota"`
@@ -385,10 +379,7 @@ func TestStatsUnseenModelInSharedCooldown(t *testing.T) {
 	for _, model := range []string{"b", "c"} {
 		srv.Stats.Record(model, "success", nil, "STOP")
 	}
-	req := httptest.NewRequest(http.MethodGet, "/stats", nil)
-	req.Header.Set("Authorization", "Bearer dashboard")
-	w := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(w, req)
+	w := historyV2Request(srv.Handler(), "/stats", "dashboard")
 	var got struct {
 		Models map[string]struct {
 			Rows []statsRow `json:"account_breakdown"`
@@ -524,10 +515,7 @@ func BenchmarkPopulatedAccountReports(b *testing.B) {
 				b.Run(path[1:], func(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
-						req := httptest.NewRequest(http.MethodGet, path, nil)
-						req.Header.Set("Authorization", "Bearer dashboard")
-						w := httptest.NewRecorder()
-						handler.ServeHTTP(w, req)
+						w := historyV2Request(handler, path, "dashboard")
 						if w.Code != 200 || w.Body.Len() == 0 {
 							b.Fatalf("missing stats: %d", w.Code)
 						}

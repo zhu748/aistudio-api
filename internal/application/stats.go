@@ -77,7 +77,7 @@ func (s *Stats) Load() {
 		}
 		var row *ModelStatsItem
 		var dest any = &row
-		if len(sanitized) == maxTrackedModels {
+		if len(sanitized) == maxTrackedModels && sanitized[key] == nil {
 			// Consume and check the rest of the document without retaining more models.
 			dest = &struct{}{}
 		}

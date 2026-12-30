@@ -301,3 +301,17 @@ func TestListenerFailureDrainsBeforeFinalizing(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// If cancellation wins the select, Serve may still report an independent
+// listener failure. The command must join Serve rather than exit successfully.
+func TestShutdownJoinsServeResult(t *testing.T) {
+	for result, want := range map[error]error{net.ErrClosed: net.ErrClosed, http.ErrServerClosed: nil} {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		ch := make(chan error, 1)
+		got := waitAndDrainServer(ctx, &http.Server{}, ch, func() { ch <- result }, func(context.Context) {})
+		if !errors.Is(got, want) {
+			t.Errorf("Serve returned %v during shutdown; command reported %v", result, got)
+		}
+	}
+}

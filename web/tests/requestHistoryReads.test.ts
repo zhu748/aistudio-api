@@ -1,4 +1,4 @@
-import { installGlobals, preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { createHeadlessRenderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { Node, renderer as controlRenderer } from './dashboardRenderer.ts'

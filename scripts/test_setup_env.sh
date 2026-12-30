@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the setup entrypoint without installing packages or using the network.
 set -euo pipefail
-setup=$(cd "$(dirname "$0")" && pwd)/setup-env.sh
+setup=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/setup-env.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export PATH="$tmp:$PATH" PREFIX=''
@@ -34,3 +34,6 @@ chmod +x "$tmp/dpkg-query" "$tmp/pkg"
 export PREFIX=/data/data/com.termux/files/usr VERSION='go version go1.27.4 linux/arm64' RETURN=0 PKG_CALLS="$tmp/packages"
 bash "$setup" >"$tmp/output" 2>&1
 [[ $(<"$PKG_CALLS") == $'update -y\ninstall -y ca-certificates' ]]
+
+# A relative invocation must not search the caller's CDPATH or capture cd output.
+(cd "$EXPECTED_PWD" && CDPATH=. PREFIX='' bash scripts/setup-env.sh) >"$tmp/output" 2>&1

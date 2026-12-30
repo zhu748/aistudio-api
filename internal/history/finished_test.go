@@ -91,6 +91,20 @@ func TestFinishedIndexTracksReplaceUpdateAndClear(t *testing.T) {
 	check("", 0)
 }
 
+func TestBrokenReceiptPreservesLegacyProducerOutcome(t *testing.T) {
+	s := newTestHistory(t, 7, 1000)
+	const id = "legacy"
+	s.Finish(Record{RequestID: id, StartedAt: float64(time.Now().Unix()), Result: "success", StatusCode: 200})
+	if err := s.SyncResumeReceipt(id, 502, new(42.5), "broken"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := s.GetContext(t.Context(), id)
+	if err != nil || !ok || got.Result != "success" || got.StatusCode != 502 || got.DeliveryState != "broken" ||
+		got.FirstByteMs == nil || *got.FirstByteMs != 42.5 {
+		t.Fatalf("broken delivery receipt: %+v, found=%v err=%v", got, ok, err)
+	}
+}
+
 func TestResumeReceiptPreservesFirstByteAndRespectsClear(t *testing.T) {
 	s := newTestHistory(t, 7, 1000)
 	r := Record{RequestID: "pending", StartedAt: float64(time.Now().Unix()), FirstByteMs: new(0.0),

@@ -32,12 +32,3 @@ services:
       #   - AISTUDIO_COOKIES=socks5://user:pass@host:1080+SID=xxx; HSID=yyy
       #   - AISTUDIO_COOKIES_1=SID=aaa; HSID=bbb
       #   - AISTUDIO_COOKIES_2=SID=ccc; HSID=ddd+http://proxy:8080
-    healthcheck:
-      # 与 Dockerfile HEALTHCHECK 一致：HEALTHCHECK/healthcheck 是独立
-      # 进程，继承容器原始 ENV，看不到 entrypoint 里 export 的值，
-      # 因此必须同时兼容 PaaS 注入的 PORT。
-      test: ["CMD-SHELL", "curl --noproxy '*' -fsS \"http://localhost:$${AISTUDIO_PORT:-$${PORT:-8080}}/healthz\" || exit 1"]
-      interval: 30s
-      timeout: 10s
-      start_period: 15s
-      retries: 3

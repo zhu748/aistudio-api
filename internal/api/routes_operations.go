@@ -619,7 +619,18 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 // Large log pages, request details and snapshot downloads can block on the
 // same client backpressure as an export. Do not arm a timer during a DB read.
 func (s *Server) writeReportJSON(w http.ResponseWriter, r *http.Request, v any) {
-	s.writeDownload(w, r, func(out http.ResponseWriter) { s.writeJSON(out, http.StatusOK, v) })
+	s.writeDownload(w, r, func(out http.ResponseWriter) {
+		out.Header().Set("Content-Type", "application/json")
+		enc := json.NewEncoder(out)
+		enc.SetEscapeHTML(false)
+		// Encode marshals before its first write. downloadWriter aborts on
+		// write failures instead of returning them, so any returned error
+		// here precedes the implicit 200 and can still be answered.
+		if err := enc.Encode(v); err != nil {
+			out.Header().Del("Content-Disposition")
+			s.writeJSON(out, http.StatusInternalServerError, map[string]string{"detail": "无法编码报告"})
+		}
+	})
 }
 
 func (s *Server) writeDownload(w http.ResponseWriter, r *http.Request, send func(http.ResponseWriter)) {

@@ -102,3 +102,12 @@ func TestZeroByteCgroupLimitsAreFinite(t *testing.T) {
 		})
 	}
 }
+
+func TestV2LargeNumericLimitIsNotV1UnlimitedSentinel(t *testing.T) {
+	root := t.TempDir()
+	writeCgroupFile(t, filepath.Join(root, "memory.max"), "35184372088832\n")
+	got := detectCgroupFrom(filepath.Join(root, "missing-proc-cgroup"), root)
+	if !got.HasLimit || got.LimitMB != 32<<20 {
+		t.Fatalf("32 TiB numeric v2 limit treated as unlimited: %+v", got)
+	}
+}

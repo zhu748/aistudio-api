@@ -61,20 +61,20 @@ func readHierarchy(root, rel string, v1 bool) CgroupMemory {
 	cur, ok := readNonnegativeBytes(filepath.Join(dirs[0], usageFile))
 	out := CgroupMemory{CurrentMB: bytesToMB(cur), HasCur: ok}
 
-	// Usage is local. For the limit, take the smallest finite byte count
-	// before converting to MiB, so even a sub-MiB limit stays nonzero.
-	limit := maxReasonableBytes
-	if v1 {
-		limit = readHierarchicalLimit(filepath.Join(dirs[0], "memory.stat"))
-	}
-	for _, dir := range dirs {
-		if n, ok := readNonnegativeBytes(filepath.Join(dir, limitFile)); ok {
-			limit = min(limit, n)
+	// Only v1 encodes "unlimited" as a large numeric sentinel; v2 uses "max".
+	consider := func(n int64, ok bool) {
+		if ok && (!v1 || n < maxReasonableBytes) {
+			mb := max(1, bytesToMB(n))
+			if !out.HasLimit || mb < out.LimitMB {
+				out.LimitMB, out.HasLimit = mb, true
+			}
 		}
 	}
-	if limit < maxReasonableBytes {
-		out.LimitMB = max(1, bytesToMB(limit))
-		out.HasLimit = true
+	if v1 {
+		consider(readHierarchicalLimit(filepath.Join(dirs[0], "memory.stat")))
+	}
+	for _, dir := range dirs {
+		consider(readNonnegativeBytes(filepath.Join(dir, limitFile)))
 	}
 	return out
 }
@@ -121,11 +121,7 @@ func ancestorDirs(root, rel string) []string {
 		if cur == cleanRoot {
 			break
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
+		cur = filepath.Dir(cur)
 	}
 	return dirs
 }
@@ -142,21 +138,19 @@ func readNonnegativeBytes(path string) (int64, bool) {
 	return val, true
 }
 
-func readHierarchicalLimit(statPath string) int64 {
+func readHierarchicalLimit(statPath string) (int64, bool) {
 	data, err := os.ReadFile(statPath)
 	if err != nil {
-		return maxReasonableBytes
+		return 0, false
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == "hierarchical_memory_limit" {
 			val, err := strconv.ParseInt(fields[1], 10, 64)
-			if err == nil && val >= 0 && val < maxReasonableBytes {
-				return val
-			}
+			return val, err == nil && val >= 0
 		}
 	}
-	return maxReasonableBytes
+	return 0, false
 }
 
 func bytesToMB(b int64) int {

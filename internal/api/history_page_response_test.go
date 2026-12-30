@@ -45,10 +45,7 @@ func TestCapturedPageMatchesHistoryResponse(t *testing.T) {
 		if err := enc.Encode(map[string]any{"items": items, "total": total, "page": page, "page_size": 8}); err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/requests?page=%d&page_size=8", page), nil)
-		req.Header.Set("Authorization", "Bearer dashboard")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
+		w := historyV2Request(h, fmt.Sprintf("/api/requests?page=%d&page_size=8", page), "dashboard")
 		if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" || !bytes.Equal(w.Body.Bytes(), want.Bytes()) || bytes.Contains(w.Body.Bytes(), []byte("secret-fixture")) {
 			t.Fatalf("page %d: status=%d, got %d bytes, want %d", page, w.Code, w.Body.Len(), want.Len())
 		}

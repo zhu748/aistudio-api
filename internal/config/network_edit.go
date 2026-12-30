@@ -167,14 +167,45 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 	if !changed {
 		return Snapshot{Document: doc, Raw: string(raw), Revision: revision}, nil
 	}
+	encoded, err := renderSection(raw, syntax, standaloneComments, section, updates)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	saved, err := ParseYAML(encoded)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := writeYAMLLocked(path, encoded); err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Document: saved, Raw: string(encoded), Revision: yamlRevision(encoded)}, nil
+}
+
+func renderSection(raw []byte, syntax *yaml.Node, standaloneComments bool, section string, updates map[string]any) ([]byte, error) {
+	if json.Valid(raw) {
+		// Do not round unrelated JSON numbers through YAML's float64 values.
+		var doc map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&doc); err != nil {
+			return nil, err
+		}
+		block, ok := doc[section].(map[string]any)
+		if !ok {
+			block = make(map[string]any, len(updates))
+			doc[section] = block
+		}
+		maps.Copy(block, updates)
+		return json.Marshal(doc)
+	}
 	var rendered bytes.Buffer
 	enc := yaml.NewEncoder(&rendered)
 	enc.SetIndent(2)
 	if err := enc.Encode(syntax); err != nil {
-		return Snapshot{}, err
+		return nil, err
 	}
 	if err := enc.Close(); err != nil {
-		return Snapshot{}, err
+		return nil, err
 	}
 	output := rendered.String()
 	newline := "\n"
@@ -189,22 +220,7 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 		}
 		output = prefix + output
 	}
-	encoded := []byte(output)
-	saved, err := ParseYAML(encoded)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if json.Valid(raw) {
-		encoded, err = json.Marshal(saved)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		output = string(encoded)
-	}
-	if err := writeYAMLLocked(path, encoded); err != nil {
-		return Snapshot{}, err
-	}
-	return Snapshot{Document: saved, Raw: output, Revision: yamlRevision(encoded)}, nil
+	return []byte(output), nil
 }
 
 func directYAMLSetting(mapping *yaml.Node, name string) (int, *yaml.Node) {

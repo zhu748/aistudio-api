@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useId } from 'vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 
 // Forward native range and accessibility attributes to the input, not its wrapper.
@@ -15,6 +16,7 @@ interface Props {
   schemaKey?: string
 }
 
+const fieldId = useId()
 const props = withDefaults(defineProps<Props>(), {
   id: undefined,
   description: '',
@@ -42,7 +44,7 @@ function handleInput(e: Event) {
     <div class="flex items-center justify-between gap-2">
       <div class="flex items-center gap-1 min-w-0">
         <label
-          :for="id"
+          :for="id ?? fieldId"
           class="block text-xs font-semibold text-slate-700 truncate"
         >
           {{ label }}
@@ -61,7 +63,7 @@ function handleInput(e: Event) {
     </div>
 
     <input
-      :id="id"
+      :id="id ?? fieldId"
       v-bind="$attrs"
       :type="type"
       :value="modelValue ?? ''"

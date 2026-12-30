@@ -17,6 +17,7 @@ import (
 )
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if !s.requireJSONMethod(w, r, http.MethodGet) {
 		return
 	}
@@ -146,6 +147,7 @@ func intFromAny(v any) int {
 }
 
 func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if !s.requireJSONMethod(w, r, http.MethodGet) {
 		return
 	}

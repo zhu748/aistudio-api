@@ -118,12 +118,13 @@ func TestEditCommentOnlyFilePreservesLineEndings(t *testing.T) {
 }
 
 func TestLoggingEditPreservesJSONAndRejectsSharedValues(t *testing.T) {
-	withTempConfig(t, `{"logging":{"level":"ERROR"},"other":{"enabled":true}}`)
+	const big = "184467440737095516171"
+	withTempConfig(t, `{"logging":{"level":"ERROR","note":`+big+`},"other":{"enabled":true,"value":`+big+`}}`)
 	level := "INFO"
 	if _, err := UpdateLogging(&level, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if saved := Read(); !json.Valid([]byte(saved.Raw)) || saved.Document["other"].(map[string]any)["enabled"] != true {
+	if saved := Read(); !json.Valid([]byte(saved.Raw)) || strings.Count(saved.Raw, big) != 2 || saved.Document["other"].(map[string]any)["enabled"] != true {
 		t.Fatalf("JSON document changed format or lost data: %q", saved.Raw)
 	}
 	for _, raw := range []string{
