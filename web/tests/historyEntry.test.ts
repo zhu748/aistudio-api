@@ -1,3 +1,4 @@
+import { installGlobals } from './browserGlobals.ts'
 import { expect, mock, test } from 'bun:test'
 import { effectScope } from 'vue'
 import type { Router } from 'vue-router'
@@ -7,12 +8,11 @@ const controls = () => createHistoryReturns<string>(text => text.length)
 const entry = (position: number) => ({ position, path: '/same' })
 
 test('only a committed push cuts the Forward branch for both views; leaving the layout detaches both hooks', () => {
-  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const scope = effectScope()
   const removeBefore = mock()
   const removeAfter = mock()
   const history = { state: { position: 1, current: '/accounts' } }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history } })
+  const restore = installGlobals({ window: { history } })
   try {
     const first = controls(), second = controls()
     const beforeResolve = mock(() => removeBefore)
@@ -47,8 +47,7 @@ test('only a committed push cuts the Forward branch for both views; leaving the 
     }
   } finally {
     scope.stop()
-    if (previous) Object.defineProperty(globalThis, 'window', previous)
-    else Reflect.deleteProperty(globalThis, 'window')
+    restore()
   }
   expect(removeBefore).toHaveBeenCalledTimes(1)
   expect(removeAfter).toHaveBeenCalledTimes(1)

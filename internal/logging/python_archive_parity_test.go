@@ -21,10 +21,7 @@ func TestUpgradeReadsPythonAndGoArchivesInTimestampOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 	for _, tc := range []struct {
 		order  string
 		page   int
@@ -44,10 +41,7 @@ func TestFreshUpgradeKeepsPythonRotationFamily(t *testing.T) {
 	if err := os.WriteFile(old, []byte("{\"level\":\"INFO\",\"message\":\"before upgrade\"}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 	std.archiveMu.Lock()
 	std.rotateArchiveLocked()
 	std.archiveMu.Unlock()

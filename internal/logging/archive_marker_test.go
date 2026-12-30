@@ -24,10 +24,7 @@ func markedPage(t *testing.T, page int) ArchivePage {
 
 func TestArchivePositionsFollowOnlyTheOpenWriter(t *testing.T) {
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	e := Entry{Level: "INFO", TSMs: 8, RequestID: "same", Message: "identical"}
 	for range 500 {
 		std.appendArchive(e)
@@ -101,10 +98,7 @@ func TestArchivePositionsRequireContinuity(t *testing.T) {
 		}
 	}
 	write(initial)
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	mark := func() string {
 		t.Helper()
 		page := markedPage(t, 1)
@@ -137,10 +131,7 @@ func TestArchivePositionsRequireContinuity(t *testing.T) {
 }
 
 func TestArchivePositionsConcurrentReadsAndAppends(t *testing.T) {
-	if err := StartArchive(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, t.TempDir())
 	appendEntry := func(i int) { std.appendArchive(Entry{TSMs: int64(i), Level: "INFO", Message: "sample"}) }
 	appendEntry(1)
 	initial := markedPage(t, 1)

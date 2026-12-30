@@ -1,3 +1,4 @@
+import { installGlobals } from './browserGlobals.ts'
 import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, jest, test } from 'bun:test'
 import { nextTick, ref } from 'vue'
@@ -9,9 +10,8 @@ afterEach(() => { cleanup?.() })
 
 function mount(hidden = false) {
   jest.useFakeTimers()
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document')
   const doc = Object.assign(new EventTarget(), { hidden })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  const restore = installGlobals({ document: doc })
   const live = ref(true), archive = ref(false), level = ref('INFO'), model = ref('')
   const opens: string[][] = [], actions: string[] = []
   let gate!: ReturnType<typeof useLiveLogConnection>
@@ -32,8 +32,7 @@ function mount(hidden = false) {
   const unmount = () => { if (mounted) app.unmount(); mounted = false }
   cleanup = () => {
     unmount()
-    if (original) Object.defineProperty(globalThis, 'document', original)
-    else Reflect.deleteProperty(globalThis, 'document')
+    restore()
     jest.useRealTimers()
   }
   function visibility(value: boolean) {

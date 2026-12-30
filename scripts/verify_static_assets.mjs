@@ -9,10 +9,13 @@ if (!builtDir || !committedDir) {
 }
 
 const hashedAssetPattern = /-([A-Za-z0-9_-]{8})(?=\.[^.]+$)/g
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const textExtensions = new Set(['.css', '.html', '.js', '.json', '.map', '.svg', '.txt'])
 
-function normalizeAssetName(name) {
-  return name.replace(hashedAssetPattern, '-<hash>')
+// Vite's configured output pattern is assets/[name]-[hash].[ext].
+// Literal public filenames and directory names must not be normalized.
+function normalizeAssetPath(file) {
+  return path.posix.dirname(file) === 'assets' ? file.replace(hashedAssetPattern, '-<hash>') : file
 }
 
 async function readTree(root) {
@@ -28,7 +31,9 @@ async function readTree(root) {
         await visit(absolutePath)
       } else if (child.isFile()) {
         const relativePath = path.relative(root, absolutePath).split(path.sep).join('/')
-        entries.push({ name: child.name, path: relativePath, bytes: await readFile(absolutePath) })
+        entries.push(relativePath)
+      } else {
+        throw new Error(`Unexpected non-regular asset: ${absolutePath}`)
       }
     }
   }
@@ -40,27 +45,24 @@ async function readTree(root) {
 async function normalizedTree(root) {
   const entries = await readTree(root)
   const replacements = entries
-    .map(({ name }) => [name, normalizeAssetName(name)])
+    .map(file => [path.posix.basename(file), path.posix.basename(normalizeAssetPath(file))])
     .filter(([name, normalized]) => name !== normalized)
     .sort(([left], [right]) => right.length - left.length)
 
   const files = new Map()
   for (const entry of entries) {
-    const normalizedPath = entry.path
-      .split('/')
-      .map(normalizeAssetName)
-      .join('/')
+    const normalizedPath = normalizeAssetPath(entry)
     if (files.has(normalizedPath)) {
       throw new Error(`Multiple assets normalize to ${normalizedPath} in ${root}`)
     }
 
-    let bytes = entry.bytes
-    if (textExtensions.has(path.extname(entry.path).toLowerCase())) {
-      let content = bytes.toString('utf8')
+    let bytes = await readFile(path.join(root, entry))
+    if (textExtensions.has(path.extname(entry).toLowerCase())) {
+      let content = decoder.decode(bytes)
       for (const [name, normalized] of replacements) {
         content = content.replaceAll(name, normalized)
       }
-      if (path.extname(entry.path).toLowerCase() === '.js') {
+      if (path.extname(entry).toLowerCase() === '.js') {
         // Bun's minifier may emit either equivalent form for Vite's preload helper.
         content = content.replaceAll('new Error(`Unable to preload CSS for ${', 'Error(`Unable to preload CSS for ${')
       }

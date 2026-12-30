@@ -1,4 +1,4 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals, preserveGlobals } from './browserGlobals.ts'
 import { createHeadlessRenderer } from './headlessRenderer.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { Node, renderer as controlRenderer } from './dashboardRenderer.ts'
@@ -116,6 +116,23 @@ function setup(query: LocationQuery = {}, pinia = createPinia(), slot?: ReturnTy
       await nextTick()
     } }
 }
+
+test('detail, tab and equivalent filters retain the derived list and its read scope', async () => {
+  const ui = setup({ model: 'alpha' })
+  ui.active[0].reply({ items: [current], total: 1 })
+  await flush()
+  const { appliedFilters, visibleActive, submitted } = ui.state
+  const original = [appliedFilters.value, visibleActive.value, submitted.value]
+  for (const query of [
+    { model: 'alpha', request_id: 'req_a' },
+    { model: ['ignored', 'alpha'], request_id: 'req_a', tab: 'timeline' },
+  ]) {
+    await ui.navigate(query as LocationQuery)
+    expect(appliedFilters.value === original[0] && visibleActive.value === original[1] &&
+      submitted.value === original[2]).toBe(true)
+  }
+  expect([ui.active.length, ui.history.length]).toEqual([1, 1])
+})
 
 test('rapid filters abort prior list reads and share pending unfiltered active requests', async () => {
   const ui = setup()
@@ -1480,11 +1497,9 @@ test.each([true, false])('logout cancels an export and its late receipt cannot r
 // Model completed router transitions, including the destination already being
 // current when Vue unmounts the outgoing view. No browser state holds a draft.
 async function withReturn(check: (visit: ReturnType<typeof returnFixture>) => Promise<void>) {
-  const restoreGlobals = preserveGlobals('window', 'document')
+  const visit = returnFixture()
+  const restoreGlobals = installGlobals({ window: visit.browser, document: new EventTarget() })
   try {
-    const visit = returnFixture()
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: visit.browser })
-    Object.defineProperty(globalThis, 'document', { configurable: true, value: new EventTarget() })
     await check(visit)
   } finally {
     stop?.(); stop = undefined
@@ -1498,7 +1513,7 @@ function returnFixture() {
   const { calls, ready, pinia } = exportFixture()
   const stops: number[] = []
   const browser = Object.assign(new EventTarget(), {
-    history, location: { protocol: 'test:' }, scrollY: 0,
+    history, location: { protocol: 'https:' }, setTimeout, scrollY: 0,
     matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
     scrollTo({ top }: { top: number }) { this.scrollY = top; stops.push(top) },
   })
@@ -2373,6 +2388,17 @@ async function coldDetail(visit: ReturnType<typeof returnFixture>, list: Locatio
   }
   return { ...back, focus, anchor, close, list }
 }
+
+test.each([800, 0])('delayed focus compares against its registration offset at %i', end =>
+  withReturn(async visit => {
+    const ui = await coldDetail(visit)
+    visit.browser.scrollY = 800
+    await ui.close()
+    visit.browser.scrollY = end
+    ui.history[0].reply(page(1, 50, [saved]))
+    await flush()
+    expect(ui.focus.mock.calls).toEqual(end === 800 ? [['req_a']] : [])
+  }))
 
 test.each(['first', 'second', 'tab', 'closing panel', 'stale scope', 'stale page'])('return focus once after the cold list renders: %s', kind =>
   withReturn(async visit => {

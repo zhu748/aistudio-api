@@ -1,4 +1,4 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { expect, spyOn, test } from 'bun:test'
 import { usePolling, type PollingOptions } from '../src/composables/usePolling.ts'
@@ -16,26 +16,24 @@ function mountPoll(fn: () => Promise<unknown>, options?: PollingOptions) {
   return () => app.unmount()
 }
 
-function clock() {
-  const restoreGlobals = preserveGlobals('window', 'document', 'clearTimeout')
-  const install = (key: string, value: unknown) => Object.defineProperty(globalThis, key, {
-    configurable: true, writable: true, value,
-  })
+function clock(protocol = 'https:') {
   const visibility = Object.assign(new EventTarget(), { hidden: false })
   const attach = spyOn(visibility, 'addEventListener')
   const detach = spyOn(visibility, 'removeEventListener')
   const timers = new Map<number, { fn: () => void; delay: number }>()
   let nextTimer = 0
-  install('window', {
-    location: { protocol: 'https:' },
-    setTimeout: (fn: () => void, delay: number) => {
-      const id = nextTimer++
-      timers.set(id, { fn, delay })
-      return id
+  const restore = installGlobals({
+    window: {
+      location: { protocol },
+      setTimeout: (fn: () => void, delay: number) => {
+        const id = nextTimer++
+        timers.set(id, { fn, delay })
+        return id
+      },
     },
+    document: visibility,
+    clearTimeout: (id: number) => timers.delete(id),
   })
-  install('document', visibility)
-  install('clearTimeout', (id: number) => timers.delete(id))
   return {
     attach, detach,
     delays: () => Array.from(timers.values(), t => t.delay),
@@ -49,11 +47,25 @@ function clock() {
       timers.delete(id)
       fn()
     },
-    restore() {
-      restoreGlobals()
-    },
+    restore,
   }
 }
+
+test('non-HTTP previews never register a visibility listener or start polling', () => {
+  const page = clock('file:')
+  let calls = 0
+  const unmount = mountPoll(async () => { calls++ })
+  try {
+    page.hide(true)
+    page.hide(false)
+    expect(calls).toBe(0)
+    expect(page.attach).not.toHaveBeenCalled()
+    expect(page.delays()).toEqual([])
+  } finally {
+    unmount()
+    page.restore()
+  }
+})
 
 test('only the live registration replays queued returns to the tab, even with the same callback', async () => {
   const page = clock()

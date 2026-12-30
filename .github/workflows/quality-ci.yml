@@ -94,6 +94,8 @@ jobs:
         run: go vet ./cmd/... ./internal/...
       - name: Test local toolchain detection
         run: bash scripts/test_setup_env.sh
+      - name: Test runtime entrypoint initialization
+        run: bash scripts/test_docker_entrypoint.sh
       - name: Test release guards and manifest promotion offline
         run: bash .github/scripts/test-docker-release-ref.sh
       - name: Run Go Test Suite

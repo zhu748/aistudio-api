@@ -39,7 +39,7 @@ fi
 
 # 2. Verify the Go toolchain (go.mod requires go 1.27)
 # `go` can also be an unrelated executable (e.g. the board game).
-if ! version=$(go version 2>/dev/null) || [[ ! $version =~ ^go[[:space:]]version[[:space:]]go([0-9]+)\.([0-9]+) ]] ||
+if ! version=$(cd "$PROJECT_ROOT" && go version 2>/dev/null) || [[ ! $version =~ ^go[[:space:]]version[[:space:]]go([0-9]+)\.([0-9]+) ]] ||
     (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 27) )); then
     log "未检测到 Go 1.27+。请从 https://go.dev/dl/ 安装或升级 Go。"
     exit 1

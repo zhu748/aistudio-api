@@ -98,3 +98,39 @@ func TestSnapshotInventoryHTTP(t *testing.T) {
 	s.StartShutdown()
 	get(t, bg, "fixture-pass", 503, map[string]any{"detail": "服务正在关闭"})
 }
+
+func TestSnapshotClearScope(t *testing.T) {
+	s, _ := newTestServer(t, "fixture-pass")
+	h := s.Handler()
+	for _, tc := range []struct {
+		query             string
+		status, remaining int
+	}{
+		{"", 200, 0}, {"?scope=all", 200, 0}, {"?scope=success", 200, 1},
+		{"?s%63ope=succe%73s", 200, 1}, {"?scope=other", 400, 2},
+		{"?scope=success%ZZ", 400, 2}, {"?scope=all;scope=success", 400, 2},
+		{"?scope=", 400, 2}, {"?scope=all&scope=success", 400, 2},
+		{"?scope=success&scope=success", 400, 2},
+		{"?scpoe=success", 400, 2}, {"?Scope=success", 400, 2},
+		{"?%FFscope=success", 400, 2}, {"?scope=success&other=1", 400, 2},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			dir := t.TempDir()
+			upstreamdump.SetDir(dir)
+			for _, name := range []string{"req_success.upstream.ok.json", "req_error.upstream.json"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := httptest.NewRequest(http.MethodDelete, "/api/requests/upstream-snapshots"+tc.query, nil)
+			req.Header.Set("Authorization", "Bearer fixture-pass")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			files, err := os.ReadDir(dir)
+			if err != nil || w.Code != tc.status || len(files) != tc.remaining ||
+				(tc.remaining == 1 && files[0].Name() != "req_error.upstream.json") {
+				t.Fatalf("HTTP %d, remaining files %v (err %v); want HTTP %d and %d files", w.Code, files, err, tc.status, tc.remaining)
+			}
+		})
+	}
+}

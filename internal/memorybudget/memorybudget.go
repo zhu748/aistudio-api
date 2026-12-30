@@ -31,10 +31,8 @@ func DetectMB() int {
 
 // OverrideMB returns the explicit positive budget or zero, without probing cgroups.
 func OverrideMB() int {
-	if override := strings.TrimSpace(os.Getenv("AISTUDIO_MEMORY_BUDGET_MB")); override != "" {
-		if value, err := strconv.Atoi(override); err == nil && value > 0 {
-			return value
-		}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("AISTUDIO_MEMORY_BUDGET_MB"))); err == nil && value > 0 {
+		return value
 	}
 	return 0
 }
@@ -137,11 +135,7 @@ func readNonnegativeBytes(path string) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	raw := strings.TrimSpace(string(data))
-	if raw == "" || raw == "max" {
-		return 0, false
-	}
-	val, err := strconv.ParseInt(raw, 10, 64)
+	val, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
 	if err != nil || val < 0 {
 		return 0, false
 	}

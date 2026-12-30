@@ -39,7 +39,7 @@ function onVisibilityChange() {
 }
 
 async function runTask(task: ActiveTask) {
-  if (!activeTasks.has(task) || (typeof document !== 'undefined' && document.hidden)) return
+  if (!activeTasks.has(task) || document.hidden) return
   if (task.running) {
     task.rerunPending = true
     return
@@ -64,8 +64,7 @@ async function runTask(task: ActiveTask) {
 }
 
 function scheduleNext(task: ActiveTask, initialDelay?: number) {
-  if (!activeTasks.has(task) || task.timer !== undefined || task.running
-    || typeof window === 'undefined' || !window.location.protocol.startsWith('http') || document.hidden) return
+  if (!activeTasks.has(task) || task.timer !== undefined || task.running || document.hidden) return
 
   let delay = initialDelay ?? task.intervalMs
   if (task.failureCount > 1) {
@@ -94,7 +93,7 @@ export function usePolling(
   intervalMs: number,
   options: PollingOptions = {},
 ): void {
-  const immediate = options.immediate !== false
+  if (typeof window === 'undefined' || !/^https?:$/.test(window.location.protocol)) return
   const task: ActiveTask = {
     fn,
     intervalMs,
@@ -104,17 +103,17 @@ export function usePolling(
     failureCount: 0,
   }
   // One listener for the mounted console, none after the last consumer (e.g. logout).
-  if (!activeTasks.size && typeof window !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
+  if (!activeTasks.size) document.addEventListener('visibilitychange', onVisibilityChange)
   activeTasks.add(task)
 
-  if (typeof window !== 'undefined' && window.location.protocol.startsWith('http') && !document.hidden) {
-    if (immediate && !options.initialDelayMs) void runTask(task)
+  if (!document.hidden) {
+    if (options.immediate !== false && !options.initialDelayMs) void runTask(task)
     else scheduleNext(task, options.initialDelayMs)
   }
 
   onUnmounted(() => {
     stopTaskTimer(task)
     activeTasks.delete(task)
-    if (!activeTasks.size && typeof window !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
+    if (!activeTasks.size) document.removeEventListener('visibilitychange', onVisibilityChange)
   })
 }

@@ -83,12 +83,17 @@ func syncPath(path string) error {
 	return f.Sync()
 }
 
-func durable(path string, b []byte) error {
+func durable(path string, b []byte) (err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		err = errors.Join(err, f.Close())
+		if err != nil {
+			err = errors.Join(err, os.Remove(path))
+		}
+	}()
 	if _, err := f.Write(b); err != nil {
 		return err
 	}
@@ -101,18 +106,11 @@ func (l *launcher) save(s state) error {
 		return err
 	}
 	next := filepath.Join(l.base, ".state.tmp")
-	f, err := os.OpenFile(next, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
+	if err := durable(next, b); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(b); err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		return errLayout
-	}
-	if err := os.Rename(f.Name(), filepath.Join(l.base, "state.json")); err != nil {
+	defer os.Remove(next)
+	if err := os.Rename(next, filepath.Join(l.base, "state.json")); err != nil {
 		return err
 	}
 	l.state = s

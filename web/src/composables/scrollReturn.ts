@@ -20,7 +20,8 @@ export function restoreScroll(target: ScrollTarget, checks: Ready[], invalidate?
   const session = getTokenGeneration()
   // A snapshot view already has its content. Leave its scroll entirely to
   // the router and check focus from the first frame at the restored offset.
-  let start = 0
+  // Focus-only handoffs can start anywhere; offset restoration starts at the router reset.
+  let start = target.focus && target.top === undefined && !target.horizontal ? window.scrollY : 0
   let anchor: number | undefined
   const anchorTop = () => layout?.anchor()?.getBoundingClientRect().top
   const settled = target.afterRouter && ref(false)

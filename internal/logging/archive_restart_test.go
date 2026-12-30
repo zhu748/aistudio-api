@@ -26,10 +26,7 @@ func TestLogArchiveRestartSeparatesUnterminatedTail(t *testing.T) {
 			if err := os.WriteFile(file, []byte(tc.input), 0o200); err != nil {
 				t.Fatal(err)
 			}
-			if err := StartArchive(dir); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(StopArchive)
+			startTestArchive(t, dir)
 			if err := StartArchive(dir); err != nil {
 				t.Fatal(err)
 			}
@@ -69,10 +66,7 @@ func TestArchiveRotationPreservesBackupsPastGap(t *testing.T) {
 	if err := os.Mkdir(base+".1", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 	next := Entry{Message: "next"}
 	line, err := json.Marshal(next)
 	if err != nil {

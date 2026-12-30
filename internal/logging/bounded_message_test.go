@@ -8,10 +8,7 @@ import (
 
 func TestMemoryAndArchiveUseDifferentBoundedMessageWindows(t *testing.T) {
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 	msg := strings.Repeat("测", 9000) + "END-STORAGE-MARKER"
 	WithContext("INFO", "requests", "req_longmessage", "", "", "%s", msg)
 	live, _ := RecentSnapshot("INFO", 1, "", "desc", "model", "req_longmessage", "", "")
@@ -29,10 +26,7 @@ func TestMemoryAndArchiveUseDifferentBoundedMessageWindows(t *testing.T) {
 }
 
 func TestArchiveWriteFailureIsCounted(t *testing.T) {
-	if err := StartArchive(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, t.TempDir())
 	std.archiveMu.Lock()
 	err := std.archiveFile.Close()
 	std.archiveMu.Unlock()

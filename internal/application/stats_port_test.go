@@ -1,7 +1,6 @@
 package application
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,31 +49,6 @@ func TestStatsReasoningPrefersPresentDetails(t *testing.T) {
 	}
 }
 
-func TestPythonStatsRestoreUsesSameBoundAsRecord(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "stats.json")
-	var s strings.Builder
-	s.WriteByte('{')
-	for i := 0; i < 1002; i++ {
-		if i != 0 {
-			s.WriteByte(',')
-		}
-		fmt.Fprintf(&s, `"m%04d":{"requests":%d}`, i, i+1)
-	}
-	s.WriteByte('}')
-	if !json.Valid([]byte(s.String())) {
-		t.Fatal("invalid fixture")
-	}
-	if err := os.WriteFile(p, []byte(s.String()), 0600); err != nil {
-		t.Fatal(err)
-	}
-	st := NewStats(p, true, "UTC")
-	st.Load()
-	snap := st.Snapshot()
-	if len(snap) != 1000 || snap["m0000"].Requests != 1 || snap["m0999"].Requests != 1000 {
-		t.Fatalf("restored %d rows; first=%v, last=%v", len(snap), snap["m0000"].Requests, snap["m0999"].Requests)
-	}
-}
-
 func TestPythonStatsOptOutDoesNotReadOldSnapshot(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "stats.json")
 	if err := os.WriteFile(p, []byte(`{"before":{"requests":4}}`), 0600); err != nil {
@@ -111,25 +85,37 @@ func TestStatsSaveRetriesFailedReplacement(t *testing.T) {
 	}
 }
 
-func TestStatsLoadRejectsCorruptionAfterModelCap(t *testing.T) {
+func TestStatsRestoreCapAndRejectCorruptTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stats.json")
 	st := NewStats(path, true, "UTC")
 	st.Record("previous", "success", nil, "")
 	var b strings.Builder
 	b.WriteByte('{')
-	for i := range maxTrackedModels {
+	for i := range maxTrackedModels + 2 {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, "%q:{}", fmt.Sprint(i))
+		fmt.Fprintf(&b, `"m%04d":{"requests":%d}`, i, i+1)
 	}
-	for _, suffix := range []string{"", `,"extra":`, `} false`} {
+	for _, suffix := range []string{"", `,"extra":`, `} false`, "}"} {
 		if err := os.WriteFile(path, []byte(b.String()+suffix), 0600); err != nil {
 			t.Fatal(err)
 		}
 		st.Load()
-		if got := st.Snapshot(); len(got) != 1 || got["previous"].Requests != 1 {
-			t.Fatalf("invalid suffix %q replaced the live counters with %d models", suffix, len(got))
+		snap := st.Snapshot()
+		if suffix != "}" {
+			if len(snap) != 1 || snap["previous"].Requests != 1 {
+				t.Fatalf("invalid suffix %q replaced live counters: %d", suffix, len(snap))
+			}
+			continue
 		}
+		if len(snap) != maxTrackedModels || snap["m0000"].Requests != 1 || snap["m0999"].Requests != 1000 {
+			t.Fatalf("loaded %d rows; first=%v last=%v", len(snap), snap["m0000"].Requests, snap["m0999"].Requests)
+		}
+	}
+	st.Record("m0000", "success", nil, "")
+	st.Record("new", "success", nil, "")
+	if snap := st.Snapshot(); len(snap) != maxTrackedModels || snap["m0000"].Requests != 2 || snap["new"].Requests != 0 {
+		t.Fatal("cap should admit updates to existing rows only")
 	}
 }

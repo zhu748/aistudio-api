@@ -35,8 +35,14 @@ Write-Step "正在检查 Windows 开发环境..."
 # 1. 检查 Go 1.27+
 $goFound = $false
 if (Get-Command "go" -ErrorAction SilentlyContinue) {
-    $ver = (go version)
-    if ($LASTEXITCODE -eq 0 -and $ver -match "^go version go(\d+)\.(\d+)") {
+    Push-Location -LiteralPath $ProjectRoot
+    try {
+        $ver = (go version)
+        $goExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($goExit -eq 0 -and $ver -match "^go version go(\d+)\.(\d+)") {
         $major = [int]$Matches[1]
         $minor = [int]$Matches[2]
         if ($major -gt 1 -or ($major -eq 1 -and $minor -ge 27)) {

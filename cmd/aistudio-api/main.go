@@ -97,18 +97,13 @@ func run(portOverride int) error {
 		logging.Warning("archive", "logging.StartArchive failed: %v", err)
 	}
 	defer logging.StopArchive()
-	dumpToFile := settings.DumpToFile || logCfg.DumpToFile
-	dumpDir := settings.DumpDir
-	if dumpDir == "" {
-		dumpDir = logCfg.DumpDir
-	}
-	if dumpToFile && dumpDir != "" {
-		if err := logging.StartFileLogging(dumpDir); err != nil {
+	if logCfg.DumpToFile && logCfg.DumpDir != "" {
+		if err := logging.StartFileLogging(logCfg.DumpDir); err != nil {
 			logging.Warning("logging", "logging.StartFileLogging failed: %v", err)
 		}
 	}
 	defer logging.StopFileLogging()
-	if err := ensureAuthConfigured(settings); err != nil {
+	if err := configureAuthWithConsole(settings, os.Stderr); err != nil {
 		return fmt.Errorf("configure authentication: %w", err)
 	}
 	// Bind before launching workers. An explicit --port 0 requests an OS-
@@ -185,7 +180,7 @@ func run(portOverride int) error {
 
 	signatures.Global.ResolvePath(settings.DataDir)
 	upstreamdump.Configure(settings.DumpMaxBytes, settings.DumpMaxFiles, settings.DumpMaxAgeDays, settings.DumpMaxTotalBytes)
-	gateway.ConfigureDumpDir(settings.DataDir, dumpDir)
+	gateway.ConfigureDumpDir(settings.DataDir, logCfg.DumpDir)
 
 	// Activate the persisted account before serving; only fall back to
 	// settings.AuthFile when no store account is active so account metadata
@@ -280,21 +275,15 @@ func run(portOverride int) error {
 		errCh <- srv.Serve(listener)
 	}()
 	if err := server.AwaitNative(); err != nil {
+		stop()
 		_ = srv.Close()
 		return err
 	}
-	select {
-	case err := <-errCh:
+	return waitAndDrainServer(ctx, srv, errCh, func() {
 		stop()
-		return err
-	case <-ctx.Done():
 		logging.Info("server", "shutting down")
 		server.StartShutdown()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			_ = srv.Close()
-		}
+	}, func(shutdownCtx context.Context) {
 		ka.Stop()
 		discovery.StopBackgroundRefresh()
 		bgWG.Wait()
@@ -303,8 +292,25 @@ func run(portOverride int) error {
 		}
 		saveRuntimeState()
 		signatures.Global.Flush()
-		return nil
+	})
+}
+
+// A failed listener stops accepting but leaves active HTTP handlers alive.
+// Drain and finalize for both signals and listener errors before returning.
+func waitAndDrainServer(ctx context.Context, srv *http.Server, serveErrors <-chan error, begin func(), finish func(context.Context)) error {
+	var serveErr error
+	select {
+	case serveErr = <-serveErrors:
+	case <-ctx.Done():
 	}
+	begin()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+	}
+	finish(shutdownCtx)
+	return serveErr
 }
 
 type keepaliveRunner struct {
@@ -356,10 +362,6 @@ func (k *keepaliveRunner) Reconfigure(rawURL string, intervalSec int, allowPriva
 		defer k.wg.Done()
 		keepaliveLoop(runCtx, target, time.Duration(intervalSec)*time.Second, allowPrivate)
 	}()
-}
-
-func ensureAuthConfigured(settings *config.Settings) error {
-	return configureAuthWithConsole(settings, os.Stderr)
 }
 
 func configureAuthWithConsole(settings *config.Settings, console io.Writer) error {

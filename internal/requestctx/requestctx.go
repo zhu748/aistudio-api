@@ -5,12 +5,12 @@ package requestctx
 import (
 	"context"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"sync"
 	"time"
 
+	"aistudioapi/internal/jsonfields"
 	"aistudioapi/internal/logging"
 )
 
@@ -245,7 +245,7 @@ func (t *Tracker) SetUsage(usage map[string]any) {
 	if t == nil || len(usage) == 0 {
 		return
 	}
-	copied := cloneDiagnosticMap(usage)
+	copied := jsonfields.CloneMap(usage)
 	t.mu.Lock()
 	t.usage = copied
 	t.mu.Unlock()
@@ -435,52 +435,30 @@ func (t *Tracker) Snapshot() TrackerSnapshot {
 		return TrackerSnapshot{}
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	attempts := slices.Clone(t.attempts)
 	if !t.upstreamStart.IsZero() {
 		attempts[len(attempts)-1].ElapsedMs = float64(time.Since(t.upstreamStart).Microseconds()) / 1000
 	}
-	return TrackerSnapshot{
+	snapshot := TrackerSnapshot{
 		Progress:            t.progressLocked(),
 		KeyID:               t.keyID,
 		Proxy:               t.proxy,
 		Signer:              t.signer,
 		Outcome:             t.outcome,
-		Usage:               cloneDiagnosticMap(t.usage),
+		Usage:               t.usage,
 		FirstThoughtMs:      copyTiming(t.firstThoughtMs),
 		FirstContentMs:      copyTiming(t.firstContentMs),
 		Attempts:            attempts,
 		Events:              slices.Clone(t.events),
-		RequestParameters:   cloneDiagnosticMap(t.requestParameters),
-		EffectiveParameters: cloneDiagnosticMap(t.effectiveParameters),
+		RequestParameters:   t.requestParameters,
+		EffectiveParameters: t.effectiveParameters,
 	}
-}
-
-// Clone JSON-shaped diagnostics so no snapshot can mutate the tracker's
-// published data. Scalar values (including json.Number) need no copy.
-func cloneDiagnosticMap(values map[string]any) map[string]any {
-	result := maps.Clone(values)
-	for key, value := range result {
-		result[key] = cloneDiagnosticValue(value)
-	}
-	return result
-}
-
-func cloneDiagnosticValue(value any) any {
-	switch v := value.(type) {
-	case map[string]any:
-		return cloneDiagnosticMap(v)
-	case []any:
-		result := slices.Clone(v)
-		for i, item := range result {
-			result[i] = cloneDiagnosticValue(item)
-		}
-		return result
-	case []string:
-		return slices.Clone(v)
-	default:
-		return v
-	}
+	t.mu.Unlock()
+	// Maps are published by replacement, not mutated after publication.
+	snapshot.Usage = jsonfields.CloneMap(snapshot.Usage)
+	snapshot.RequestParameters = jsonfields.CloneMap(snapshot.RequestParameters)
+	snapshot.EffectiveParameters = jsonfields.CloneMap(snapshot.EffectiveParameters)
+	return snapshot
 }
 
 func copyTiming(ms *float64) *float64 {
@@ -498,10 +476,8 @@ func WithTracker(ctx context.Context, t *Tracker) context.Context {
 
 // GetTracker returns the request telemetry tracker (nil when absent).
 func GetTracker(ctx context.Context) *Tracker {
-	if t, ok := ctx.Value(trackerKey).(*Tracker); ok {
-		return t
-	}
-	return nil
+	t, _ := ctx.Value(trackerKey).(*Tracker)
+	return t
 }
 
 // WithKeyID attaches the authenticated API key identity.
@@ -527,10 +503,8 @@ func WithRequestID(ctx context.Context, id string) context.Context {
 
 // RequestID returns the gateway request id ("" when absent).
 func RequestID(ctx context.Context) string {
-	if v, ok := ctx.Value(requestIDKey).(string); ok {
-		return v
-	}
-	return ""
+	v, _ := ctx.Value(requestIDKey).(string)
+	return v
 }
 
 // WithTrace attaches the signature trace.

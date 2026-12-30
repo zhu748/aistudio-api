@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"aistudioapi/internal/jsonfields"
 	"aistudioapi/internal/logging"
 )
 
@@ -101,8 +102,9 @@ func parameterScalar(value any) any {
 // SetEffectiveParameters records the allowlisted fields taken from the final wire configuration.
 func SetEffectiveParameters(ctx context.Context, parameters map[string]any) {
 	if t := GetTracker(ctx); t != nil {
+		owned := jsonfields.CloneMap(parameters)
 		t.mu.Lock()
-		t.effectiveParameters = cloneDiagnosticMap(parameters)
+		t.effectiveParameters = owned
 		t.mu.Unlock()
 	}
 }

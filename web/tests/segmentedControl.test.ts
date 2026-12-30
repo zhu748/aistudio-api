@@ -24,3 +24,18 @@ test('segmented filters keep zero distinct from unknown and style the selected v
     expect(added.props).toMatchObject({ class: 'item chosen', 'aria-pressed': true })
   } finally { app.unmount() }
 })
+
+test('replacing a control subtree with text detaches its children', async () => {
+  const root = new Node('root'), busy = ref(false)
+  const app = renderer.createApp(() => h('div', busy.value ? 'waiting' : [h('button', 'refresh')]))
+  app.mount(root)
+  try {
+    const original = root.find('button')[0]
+    expect(original.parent).not.toBeNull()
+    busy.value = true
+    await nextTick()
+    expect(root.label).toBe('waiting')
+    expect(root.find('button')).toEqual([])
+    expect(original.parent).toBeNull()
+  } finally { app.unmount() }
+})

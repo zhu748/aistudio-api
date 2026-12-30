@@ -10,10 +10,7 @@ import (
 
 func TestArchiveIndexTracksAppendRotationAndFilters(t *testing.T) {
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	path := filepath.Join(dir, archiveFileName)
 	appendEntry := func(message string) {
 		t.Helper()
@@ -49,10 +46,7 @@ func TestArchiveIndexTracksAppendRotationAndFilters(t *testing.T) {
 }
 
 func TestArchiveTinyFirstReadCoversFullIndexDepth(t *testing.T) {
-	if err := StartArchive(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, t.TempDir())
 	for i := range 501 {
 		std.appendArchive(Entry{Level: "INFO", TSMs: int64(i), Message: "中Key Ⱥ Σς"})
 	}
@@ -68,10 +62,7 @@ func TestArchiveTinyFirstReadCoversFullIndexDepth(t *testing.T) {
 // midway through a record. In either case the shallow page must be rebuilt.
 func TestArchivePageAfterNonAppendGrowth(t *testing.T) {
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	path := filepath.Join(dir, archiveFileName)
 	write := func(content string) {
 		t.Helper()
@@ -109,10 +100,7 @@ func TestArchivePageAfterNonAppendGrowth(t *testing.T) {
 }
 
 func TestArchiveAppendAndRotationWithConcurrentReaders(t *testing.T) {
-	if err := StartArchive(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, t.TempDir())
 	var wg sync.WaitGroup
 	const rows = 300
 	// Pair each success with a failed write. A snapshot may fall between the
@@ -175,10 +163,7 @@ func TestArchiveExactFiltersPreserveJSONSemantics(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	for _, tc := range []struct {
 		id, model, account string
 		want               []string
@@ -216,10 +201,7 @@ func TestArchiveSearchPreservesDecodedFields(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	for _, tc := range []struct {
 		search string
 		want   []int64

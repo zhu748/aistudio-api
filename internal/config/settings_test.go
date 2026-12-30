@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -110,6 +111,21 @@ api_keys:
 	}
 }
 
+func TestLoggingDirectoryEnvOverrideMatchesRuntime(t *testing.T) {
+	withTempConfig(t, "logging:\n  dump_dir: from-config\n")
+	for _, tc := range []struct{ env, wantEnv, wantEffective string }{
+		{"   ", "", "from-config"}, {"  from-env ", "from-env", "from-env"},
+	} {
+		t.Setenv("AISTUDIO_DUMP_DIR", tc.env)
+		if got := Load().DumpDir; got != tc.wantEnv {
+			t.Errorf("runtime env directory = %q, want %q", got, tc.wantEnv)
+		}
+		if got := Logging().DumpDir; got != tc.wantEffective {
+			t.Errorf("resolved directory = %q, want %q", got, tc.wantEffective)
+		}
+	}
+}
+
 func TestActiveWAAServerByIDAndURL(t *testing.T) {
 	withTempConfig(t, `
 waa:
@@ -144,27 +160,22 @@ waa:
 func TestConcurrentUpdateAndGet(t *testing.T) {
 	withTempConfig(t, "network:\n  disconnect_grace_seconds: 15\n")
 	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(2)
-		go func(v int) {
-			defer wg.Done()
-			_ = Update(func(doc map[string]any) error {
-				net, _ := doc["network"].(map[string]any)
-				if net == nil {
-					net = map[string]any{}
-				}
-				net["disconnect_grace_seconds"] = v
-				doc["network"] = net
+	for i := range 6 {
+		wg.Go(func() {
+			if err := Update(func(doc map[string]any) error {
+				doc["network"].(map[string]any)["disconnect_grace_seconds"] = i
 				return nil
-			})
-		}(i)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 20; j++ {
-				doc := Get()
-				_ = doc["network"]
+			}); err != nil {
+				t.Error(err)
 			}
-		}()
+		})
+		wg.Go(func() {
+			for range 20 {
+				if _, ok := Get()["network"].(map[string]any)["disconnect_grace_seconds"]; !ok {
+					t.Error("reader observed incomplete network configuration")
+				}
+			}
+		})
 	}
 	wg.Wait()
 }
@@ -230,12 +241,12 @@ func TestPreparedYAMLWritesOnlyValidatedTextAgainstCurrentFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte(newer), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := save(&base); !errors.Is(err, ErrConfigConflict) || RawYAML() != newer {
+	if _, err := save(&base); !errors.Is(err, ErrConfigConflict) || Read().Raw != newer {
 		t.Fatalf("stale save did not preserve the external edit: %v", err)
 	}
 	current := Read().Revision
 	revision, err := save(&current)
-	if err != nil || revision != yamlRevision([]byte(raw)) || RawYAML() != raw {
+	if err != nil || revision != yamlRevision([]byte(raw)) || Read().Raw != raw {
 		t.Fatalf("saved text or receipt mismatch: %v", err)
 	}
 }
@@ -244,9 +255,19 @@ func TestWriteYAMLFileBindMountFallback(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.EBUSY, syscall.EXDEV, syscall.EPERM, syscall.EACCES} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			path := withTempConfig(t, "setting: old\n")
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
 			const next = "setting: fallback-ok\n"
 			if err := writeYAMLFile(path, []byte(next), func(string, string) error { return errno }); err != nil {
 				t.Fatalf("writeYAMLFile fallback failed for %v: %v", errno, err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+				t.Errorf("fallback mode %o; want 600", info.Mode().Perm())
 			}
 			got, err := os.ReadFile(path)
 			if err != nil || string(got) != next {

@@ -375,13 +375,16 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		s.handleHistoryExport(w, r)
 	case path == "/upstream-snapshots":
 		if r.Method == http.MethodDelete {
-			scope := r.URL.Query().Get("scope")
-			if scope == "" {
-				scope = "all"
-			}
-			if scope != "all" && scope != "success" {
-				s.writeJSON(w, 400, map[string]any{"detail": "scope must be all or success"})
-				return
+			// Only an omitted filter defaults to deleting all snapshots.
+			scope := "all"
+			if raw := r.URL.RawQuery; raw != "" {
+				params, err := url.ParseQuery(raw)
+				scopes := params["scope"]
+				if err != nil || len(params) != 1 || len(scopes) != 1 || (scopes[0] != "all" && scopes[0] != "success") {
+					s.writeJSON(w, 400, map[string]any{"detail": "scope must be all or success"})
+					return
+				}
+				scope = scopes[0]
 			}
 			s.writeJSON(w, 200, map[string]any{"ok": true, "scope": scope, "removed": upstreamdump.Clear(scope)})
 			return

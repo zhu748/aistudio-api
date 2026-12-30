@@ -644,3 +644,20 @@ func TestUpdateReleaseNeedsCachedValue(t *testing.T) {
 		t.Fatal("uncached 304 was not reported as a release metadata error")
 	}
 }
+
+func TestUpdateCheckBodyContract(t *testing.T) {
+	f := updateFixture(t)
+	for _, body := range []string{
+		"null", "[]", "{} {}", `{"unknown":false}`, `{"accept-restart":false}`, `{"acceptrestart":false}`,
+		`{"target":"\uD800"}`, `{"target":"\uDC00"}`, "{\"target\":\"\xff\"}",
+		"{}" + strings.Repeat(" ", 4095),
+	} {
+		f.do("/check", body, 400)
+	}
+	if f.calls.Load() != 0 {
+		t.Fatalf("invalid body reached update transport %d times", f.calls.Load())
+	}
+	for _, body := range []string{`{"TARGET":"\uD83D\uDE00","ACCEPT_RESTART":false}`, "{}" + strings.Repeat(" ", 4094)} {
+		f.do("/check", body, 200)
+	}
+}

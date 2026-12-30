@@ -81,7 +81,7 @@ const slowOnly = computed({
   set: (enabled: boolean) => { filters.value.min_elapsed_ms = enabled ? String(slowThreshold) : undefined },
 })
 const filterKeys = Object.keys(filters.value) as (keyof typeof filters.value)[]
-const appliedFilters = computed(() => {
+const appliedFilters = computed<Record<string, string>>(previous => {
   const result: Record<string, string> = {}
   for (const key of filterKeys) {
     const value = lastQueryValue(route.query[key])
@@ -90,7 +90,8 @@ const appliedFilters = computed(() => {
     if (value || key === 'since' || key === 'until' || key === 'min_elapsed_ms' || key === 'retried')
       result[key] = value
   }
-  return result
+  // Detail and tab navigation replace route.query without changing the list.
+  return previous && filterKeys.every(key => previous[key] === result[key]) ? previous : result
 })
 // A zone change may alter the projection of an instant. Keep edited fields as drafts.
 const shownMinutes = reactive({ since: '', until: '' })

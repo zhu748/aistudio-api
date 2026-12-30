@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -15,8 +16,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"aistudioapi/internal/nativeupdate"
+	"aistudioapi/internal/wire"
 )
 
 const upstreamRepo = nativeupdate.Repo
@@ -162,7 +165,15 @@ func decodeUpdateBody(w http.ResponseWriter, r *http.Request, out any) bool {
 	if err != nil || media != "application/json" {
 		return false
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil || !utf8.Valid(data) || wire.ValidateJSONSurrogates(data, false) != nil {
+		return false
+	}
+	data = bytes.TrimLeft(data, " \t\r\n")
+	if len(data) == 0 || data[0] != '{' {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	return d.Decode(out) == nil && d.Decode(new(any)) == io.EOF
 }

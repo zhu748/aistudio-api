@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,15 +21,36 @@ import (
 	"aistudioapi/internal/config"
 )
 
+func withCLIConfig(t *testing.T, raw string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", path)
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+	return dir
+}
+
 func TestParseServerPort(t *testing.T) {
-	for _, args := range [][]string{{"--port", "9123"}, {"server", "--port", "9123"}, {"--port", "9123", "server"}} {
-		port, err := parseServerArgs(args, io.Discard)
-		if err != nil || port != 9123 {
-			t.Fatalf("parseServerArgs(%v) = %d, %v", args, port, err)
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"--port", "9123"}, 9123}, {[]string{"server", "--port", "9123"}, 9123},
+		{[]string{"--port", "9123", "server"}, 9123}, {[]string{"server"}, -1},
+		{[]string{"server", "--port", "0"}, 0},
+	} {
+		if got, err := parseServerArgs(tc.args, io.Discard); err != nil || got != tc.want {
+			t.Errorf("parseServerArgs(%v) = %d, %v; want %d", tc.args, got, err, tc.want)
 		}
 	}
-	if _, err := parseServerArgs([]string{"server", "--port", "65536"}, io.Discard); err == nil {
-		t.Fatal("accepted a port outside the TCP range")
+	for _, args := range [][]string{{"server", "server"}, {"--port", "-1"}, {"--port", "65536"}} {
+		if _, err := parseServerArgs(args, io.Discard); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }
 
@@ -81,22 +107,13 @@ func TestKeepaliveRunnerStopsCleanly(t *testing.T) {
 }
 
 func TestLoadConfigPresetsSkipsUnchangedSystemPresets(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.yaml")
-	yamlContent := `account_presets:
+	dir := withCLIConfig(t, `account_presets:
   - id: preset_sys
     name: System Pool
     description: desc
     action: enable_all
     is_system: true
-`
-	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
-	config.Invalidate()
-	t.Cleanup(config.Invalidate)
-
+`)
 	store, err := accounts.NewStore(filepath.Join(dir, "accounts"))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -178,32 +195,8 @@ func TestKeepaliveMetadataBlockedEvenWithAllowPrivateAndImmediatePing(t *testing
 	}
 }
 
-func TestEnsureAuthConfiguredGeneratesEphemeralPassword(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte("api_keys: []\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
-	config.Invalidate()
-	t.Cleanup(config.Invalidate)
-
-	s := &config.Settings{AllowNoAuth: false}
-	ensureAuthConfigured(s)
-	if len(s.WebPassword) < 12 {
-		t.Fatalf("expected generated ephemeral WebPassword, got %q", s.WebPassword)
-	}
-	sOpen := &config.Settings{AllowNoAuth: true}
-	ensureAuthConfigured(sOpen)
-	if sOpen.WebPassword != "" {
-		t.Fatalf("expected open mode with AllowNoAuth=true not to generate WebPassword, got %q", sOpen.WebPassword)
-	}
-}
-
 func TestStartupDoesNotAccumulateSystemPresetsWithoutIDs(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	const raw = `account_presets:
+	dir := withCLIConfig(t, `account_presets:
   - name: no id
   - id: 42
     name: not a string
@@ -212,13 +205,7 @@ func TestStartupDoesNotAccumulateSystemPresetsWithoutIDs(t *testing.T) {
     account_ids: [a, null, b]
     target_groups: [first, second]
     target_tiers: [tier]
-`
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AISTUDIO_CONFIG_FILE", path)
-	config.Invalidate()
-	t.Cleanup(config.Invalidate)
+`)
 	var presets []accounts.Preset
 	for range 2 {
 		store, err := accounts.NewStore(filepath.Join(dir, "accounts"))
@@ -233,5 +220,84 @@ func TestStartupDoesNotAccumulateSystemPresetsWithoutIDs(t *testing.T) {
 		!slices.Equal(presets[0].TargetGroups, []string{"first", "second"}) ||
 		!slices.Equal(presets[0].TargetTiers, []string{"tier"}) {
 		t.Fatalf("after two starts, expected only the stable template: %+v", presets)
+	}
+}
+
+func TestStartupUsesResolvedFileLoggingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "file-logs")
+	withCLIConfig(t, "logging:\n  dump_to_file: true\n  dump_dir: "+strconv.Quote(logDir)+"\n")
+	t.Setenv("AISTUDIO_DATA_DIR", dir)
+	t.Setenv("AISTUDIO_DUMP_DIR", "   ")
+	t.Setenv("AISTUDIO_DUMP_FILE", "true")
+	t.Setenv("AISTUDIO_WEB_PASSWORD", "test-only")
+	// Fail at bind, after opening local log sinks but before starting workers.
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	err = run(l.Addr().(*net.TCPAddr).Port)
+	if err == nil || !strings.Contains(err.Error(), "listen:") {
+		t.Fatalf("expected bind failure, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "aistudio.log")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Closing the listener causes Serve to return before this handler exits.
+func TestListenerFailureDrainsBeforeFinalizing(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+		close(finished)
+	})}
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	srv.RegisterOnShutdown(releaseHandler)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(l) }()
+	defer srv.Close()
+	defer releaseHandler()
+	request := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + l.Addr().String())
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				err = errors.New(resp.Status)
+			}
+		}
+		request <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-request:
+		t.Fatalf("request before handler entry: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler not entered")
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	began, drained := false, false
+	err = waitAndDrainServer(t.Context(), srv, serveErr, func() { began = true }, func(context.Context) {
+		select {
+		case <-finished:
+			drained = true
+		default:
+		}
+	})
+	if !errors.Is(err, net.ErrClosed) || !began || !drained {
+		t.Fatalf("listener error = %v, cleanup started = %t, handler drained = %t", err, began, drained)
+	}
+	if err := <-request; err != nil {
+		t.Fatal(err)
 	}
 }

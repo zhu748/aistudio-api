@@ -14,14 +14,7 @@ import (
 )
 
 func TestBootstrapSecretNotRetainedByManagementLogs(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("api_keys: []\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AISTUDIO_CONFIG_FILE", path)
-	config.Invalidate()
-	t.Cleanup(config.Invalidate)
+	dir := withCLIConfig(t, "api_keys: []\n")
 	if err := logging.StartArchive(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +33,10 @@ func TestBootstrapSecretNotRetainedByManagementLogs(t *testing.T) {
 	}
 	if len(s.WebPassword) < 12 {
 		t.Fatal("bootstrap did not configure a password")
+	}
+	open := &config.Settings{AllowNoAuth: true}
+	if err := configureAuthWithConsole(open, io.Discard); err != nil || open.WebPassword != "" {
+		t.Fatal("explicit open mode must not generate a bootstrap password")
 	}
 	es, _ := logging.RecentSnapshot("ALL", 100, "", "desc", "", "", "", "")
 	for _, e := range es {
@@ -70,29 +67,8 @@ type unavailableConsole struct{}
 
 func (unavailableConsole) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
-func TestParseConfiguredPortDiffersFromEphemeral(t *testing.T) {
-	unset, err := parseServerArgs([]string{"server"}, io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ephemeral, err := parseServerArgs([]string{"server", "--port", "0"}, io.Discard)
-	if err != nil || ephemeral != 0 || unset == ephemeral {
-		t.Errorf("configured and ephemeral ports are indistinguishable: %d / %d (%v)", unset, ephemeral, err)
-	}
-	if _, err := parseServerArgs([]string{"server", "server"}, io.Discard); err == nil {
-		t.Error("accepted duplicate subcommand")
-	}
-}
-
 func TestStartupPreservesCustomPresetWithTemplateID(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "cfg.yaml")
-	if err := os.WriteFile(p, []byte("account_presets:\n  - id: shared\n    name: Template\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AISTUDIO_CONFIG_FILE", p)
-	config.Invalidate()
-	t.Cleanup(config.Invalidate)
+	dir := withCLIConfig(t, "account_presets:\n  - id: shared\n    name: Template\n")
 	store, err := accounts.NewStore(filepath.Join(dir, "accounts"))
 	if err != nil {
 		t.Fatal(err)

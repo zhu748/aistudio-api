@@ -1,3 +1,4 @@
+import { installGlobals } from './browserGlobals.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { createPinia } from 'pinia'
 import { h, nextTick, reactive, shallowReactive } from 'vue'
@@ -52,13 +53,9 @@ async function visit() {
     requestAnimationFrame(fn: () => void) { frame = fn; return 0 },
     cancelAnimationFrame() { frame = undefined },
   }
-  const restore = Object.entries(globals).map(([key, value]) => {
-    const old = Object.getOwnPropertyDescriptor(globalThis, key)
-    Object.defineProperty(globalThis, key, { value, configurable: true })
-    return () => old ? Object.defineProperty(globalThis, key, old) : Reflect.deleteProperty(globalThis, key)
-  })
+  const restore = installGlobals(globals)
   let unmount: (() => void) | undefined
-  dispose = () => { unmount?.(); restore.forEach(fn => fn()) }
+  dispose = () => { unmount?.(); restore() }
   const item = { requests: 5, success: 3, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
   const accounts = ['one', 'two'].map(account_id => ({ ...item, account_id, name: 'same' }))
   const props = reactive({ stats: {

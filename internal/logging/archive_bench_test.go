@@ -20,10 +20,7 @@ func BenchmarkArchiveDescendingUncached(b *testing.B) {
 
 func benchmarkArchiveDescending(b *testing.B, page int) {
 	dir := b.TempDir()
-	if err := StartArchive(dir); err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(StopArchive)
+	startTestArchive(b, dir)
 	const count = 50000
 	entry := []byte("{\"ts\":\"2026-01-01 10:00:00\",\"level\":\"INFO\",\"name\":\"requests\",\"message\":\"generation complete\"}\n")
 	data := bytes.Repeat(entry, count)
@@ -64,10 +61,7 @@ func BenchmarkArchiveFirstPageWithAppends(b *testing.B) {
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName), bytes.Repeat(line, count), 0600); err != nil {
 		b.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(StopArchive)
+	startTestArchive(b, dir)
 	query := func() ([]Entry, int) {
 		b.Helper()
 		result, err := QueryArchivePageWithPositions(b.Context(), "INFO", "", "desc", "model", "", "", "", 1, 100, false)
@@ -101,10 +95,7 @@ func BenchmarkArchiveRequestLookup(b *testing.B) {
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), data.Bytes(), 0600); err != nil {
 		b.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(StopArchive)
+	startTestArchive(b, dir)
 	b.SetBytes(int64(data.Len()))
 	b.ReportAllocs()
 	i := 0
@@ -135,10 +126,7 @@ func BenchmarkArchiveTextSearch(b *testing.B) {
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), data.Bytes(), 0600); err != nil {
 		b.Fatal(err)
 	}
-	if err := StartArchive(dir); err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(StopArchive)
+	startTestArchive(b, dir)
 	for _, tc := range []struct {
 		search string
 		total  int

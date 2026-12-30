@@ -23,7 +23,7 @@ func BenchmarkHistoryWithLargePayloads(b *testing.B) {
 		Model: "gemini", Protocol: "openai", ElapsedMs: new(200.0),
 		AccountName: "fixture account", Attempts: []Attempt{{StatusCode: 200}},
 		Usage: map[string]any{"total_tokens": 25}, ClientBody: strings.Repeat("x", 32<<10),
-	}.payload()
+	}.encodePayload()
 	for i := range count {
 		if _, err := tx.Exec("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 			fmt.Sprintf("r%d", i), now-float64(i), "gemini", "account", "key", "success", 200, raw); err != nil {
@@ -105,5 +105,26 @@ func BenchmarkHistoryPersistPayload(b *testing.B) {
 				s.Finish(r)
 			}
 		})
+	}
+}
+
+func BenchmarkHistoryDetailDiagnostics(b *testing.B) {
+	r := Record{RequestID: "history", Attempts: make([]Attempt, 32), Events: make([]Event, 100)}
+	for i := range r.Attempts {
+		r.Attempts[i].Error = "unavailable"
+	}
+	for i := range r.Events {
+		r.Events[i].Message = "progress"
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		result, valid := decodeRecord(raw)
+		if !valid || len(result.Events) != 100 || len(result.Attempts) != 32 {
+			b.Fatal("incomplete detail")
+		}
 	}
 }

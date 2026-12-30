@@ -107,3 +107,34 @@ func TestAttemptKeepsIdentityFromBegin(t *testing.T) {
 		t.Fatalf("completed attempt was assigned another account: %+v", a)
 	}
 }
+
+func TestConcurrentDiagnosticSnapshots(t *testing.T) {
+	tr := NewTracker(time.Now())
+	ctx := WithTracker(t.Context(), tr)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 300 {
+			tr.SetUsage(map[string]any{"value": []int{i}})
+			SetEffectiveParameters(ctx, map[string]any{"value": []any{i}})
+			RecordRequestedParameters(ctx, map[string]any{"temperature": i})
+		}
+	}()
+	for range 300 {
+		s := tr.Snapshot()
+		if s.Usage != nil {
+			s.Usage["value"].([]int)[0] = -1
+		}
+		if s.EffectiveParameters != nil {
+			s.EffectiveParameters["value"].([]any)[0] = -1
+		}
+		if s.RequestParameters != nil {
+			s.RequestParameters["temperature"] = -1
+		}
+	}
+	<-done
+	last := tr.Snapshot()
+	if last.Usage["value"].([]int)[0] != 299 || last.EffectiveParameters["value"].([]any)[0] != 299 || last.RequestParameters["temperature"] != 299 {
+		t.Fatal("snapshot mutation leaked into tracker")
+	}
+}

@@ -46,10 +46,7 @@ func TestLogArchiveDescendingQueryAcrossBlocks(t *testing.T) {
 
 func TestLogArchiveScanClearsOmittedFields(t *testing.T) {
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopArchive)
+	startTestArchive(t, dir)
 	input := "{\"level\":\"ERROR\",\"request_id\":\"fixture\",\"message\":\"first\"}\n{\"message\":\"second\"}\n"
 	if err := os.WriteFile(filepath.Join(dir, archiveFileName+".1"), []byte(input), 0600); err != nil {
 		t.Fatal(err)
@@ -81,10 +78,7 @@ func TestLogArchivePersistRotateAndQuery(t *testing.T) {
 	dir := t.TempDir()
 	SetLevel("DEBUG")
 	Clear()
-	if err := StartArchive(dir); err != nil {
-		t.Fatalf("StartArchive: %v", err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 
 	WithContext("INFO", "test.archive", "req_1", "gemini-3.8-flash", "acc_a", "archive entry one")
 	WithContext("WARNING", "test.archive", "req_2", "gemini-3.8-flash", "acc_b", "archive entry two")
@@ -199,10 +193,7 @@ func TestArchiveReadTracksOpenWriterAcrossRenames(t *testing.T) {
 		t.Skip("renaming an open file is not portable to Windows")
 	}
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 	std.appendArchive(Entry{Message: "first"})
 	check := func(total int, partial bool) {
 		t.Helper()
@@ -234,10 +225,7 @@ func TestArchiveReadTracksOpenWriterAcrossRenames(t *testing.T) {
 
 func TestArchiveCriticalLevelAndCancellation(t *testing.T) {
 	fillAuditRing(t, 0, 5000)
-	if err := StartArchive(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, t.TempDir())
 	for _, level := range []string{"critical", "ERROR", "FATAL"} {
 		Log(level, "fixture", "level %s", level)
 	}

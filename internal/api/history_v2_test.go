@@ -47,6 +47,8 @@ func TestPythonPortInvalidHistoryFiltersNeverBroadenRead(t *testing.T) {
 		"/api/requests/export?since=invalid-filter-fixture", "/api/requests/export?since=%FF",
 		"/api/requests/export?since=0x1p0", "/api/requests/export?until=NaN",
 		"/api/requests/export?items_only=never",
+		"/api/requests?until=1e-999", "/api/requests/export?until=-1e-999",
+		"/api/requests/stats?since=1.0e-999", "/api/requests?min_elapsed_ms=1e-9_99",
 		"/api/requests/export?search=%ZZ",
 		"/api/requests/active?summary=never", "/api/requests/stats?lookback_hours=337",
 		"/api/requests/stats?since=1&since=bad",
@@ -61,6 +63,11 @@ func TestPythonPortInvalidHistoryFiltersNeverBroadenRead(t *testing.T) {
 				t.Fatalf("invalid query was not safely rejected: %d %q", w.Code, w.Body.String())
 			}
 		})
+	}
+	for _, since := range []string{"0", "-0.00e999", "0_0.000e1", "5e-324"} {
+		if w := historyV2Request(h, "/api/requests?since="+since, "admin-fixture"); w.Code != 200 {
+			t.Errorf("valid since=%s: HTTP %d", since, w.Code)
+		}
 	}
 	w := historyV2Request(h, "/api/requests/export?retried=true&retried=&search="+strings.Repeat("x", 257), "admin-fixture")
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "invalid query parameter retried") {

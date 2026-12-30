@@ -25,6 +25,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"aistudioapi/internal/jsonfields"
 )
 
 const (
@@ -190,6 +192,7 @@ func emit(e Entry, message string, args ...any) {
 	if e.Name == "" {
 		e.Name = e.Category
 	}
+	e.SigMeta = jsonfields.CloneMap(e.SigMeta)
 	ringEntry := e
 	ringEntry.Message = TextPrefix(message, 2048)
 	if len(ringEntry.Message) < len(message) {
@@ -573,7 +576,7 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 		} else {
 			entries = entries[start:min(end, total)]
 		}
-		return ArchivePage{Entries: entries, Total: total, Capacity: cursor.Capacity, Source: "memory"}, nil
+		return ArchivePage{Entries: detachMetadata(entries), Total: total, Capacity: cursor.Capacity, Source: "memory"}, nil
 	}
 	defer func() {
 		for _, f := range files {
@@ -930,7 +933,8 @@ func (l *Logger) cursorLocked() RingCursor {
 // match count, so a limited query may stop at the last row it needs.
 func RecentSnapshot(level string, limit int, search, order, category, requestID, model, accountID string) ([]Entry, RingCursor) {
 	filter := newEntryFilter(level, search, category, requestID, model, accountID)
-	return querySnapshot(filter, limit, strings.ToLower(strings.TrimSpace(order)) == "asc")
+	entries, cursor := querySnapshot(filter, limit, strings.ToLower(strings.TrimSpace(order)) == "asc")
+	return detachMetadata(entries), cursor
 }
 
 func querySnapshot(filter entryFilter, limit int, asc bool) ([]Entry, RingCursor) {
@@ -1021,7 +1025,16 @@ func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, ac
 	if n == 0 {
 		return nil, cursor
 	}
-	return entries[:n], cursor
+	return detachMetadata(entries[:n]), cursor
+}
+
+// Snapshot row storage is already private. Detach only metadata on the
+// selected rows, after filtering and outside the ring lock.
+func detachMetadata(entries []Entry) []Entry {
+	for i := range entries {
+		entries[i].SigMeta = jsonfields.CloneMap(entries[i].SigMeta)
+	}
+	return entries[:len(entries):len(entries)]
 }
 
 // Clear removes all entries.

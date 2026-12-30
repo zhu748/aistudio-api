@@ -5,8 +5,11 @@ setup=$(cd "$(dirname "$0")" && pwd)/setup-env.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export PATH="$tmp:$PATH" PREFIX=''
+cd "$tmp" # toolchain selection must follow the project's go.mod, not the caller
+export EXPECTED_PWD="$(cd "$(dirname "$setup")/.." && pwd)"
 cat > "$tmp/go" <<'SH'
 #!/bin/sh
+[ "$PWD" = "$EXPECTED_PWD" ] || exit 1
 printf '%s\n' "$VERSION"
 exit "$RETURN"
 SH

@@ -8,3 +8,11 @@ export function preserveGlobals(...keys: string[]) {
     }
   }
 }
+
+export function installGlobals(values: Record<string, unknown>) {
+  const restore = preserveGlobals(...Object.keys(values))
+  for (const [key, value] of Object.entries(values)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+  return restore
+}

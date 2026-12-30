@@ -77,7 +77,17 @@ func (q *operationalQuery) nonnegative(name string) float64 {
 	// The decimal grammar excludes NaN and Inf; ParseFloat reports overflow.
 	if decimalNumber.MatchString(value) {
 		if n, err := strconv.ParseFloat(value, 64); err == nil && n >= 0 {
-			return n
+			if n != 0 {
+				return n
+			}
+			// A nonzero significand may underflow to ±0 without an error.
+			// Only a literal zero may select the no-filter sentinel.
+			if i := strings.IndexAny(value, "eE"); i >= 0 {
+				value = value[:i]
+			}
+			if !strings.ContainsAny(value, "123456789") {
+				return 0
+			}
 		}
 	}
 	q.invalid(name, "expected a finite nonnegative number")

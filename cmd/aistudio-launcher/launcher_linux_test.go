@@ -17,9 +17,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -329,7 +331,7 @@ func TestSignedNativeLifecycle(t *testing.T) {
 		// Refuse the atomic journal write, including the cleanup marker.
 		must(t, durable(filepath.Join(l.base, ".state.tmp"), []byte("busy")))
 		q.Action = "activate"
-		if r := call(q); r.Error != nativeupdate.Storage.Error() || r.Commit != old.Commit {
+		if r := call(q); r.Error != nativeupdate.Storage.Error() || r.Commit != old.Commit || !r.CleanupPending {
 			t.Fatal("failed journal write not reported")
 		}
 		if r := call(nativeupdate.Request{Action: "status"}); r.Commit != old.Commit || !r.CleanupPending || r.Error != "" {
@@ -496,5 +498,29 @@ func TestAssetRedirectAllowlist(t *testing.T) {
 		if (err == nil) != (host == "pkg-containers.githubusercontent.com") || (err == nil && (req.Referer() != "" || req.Header.Get("Authorization") != "")) {
 			t.Fatalf("bad redirect policy %q", host)
 		}
+	}
+}
+
+// Run the failing file write in a subprocess: RLIMIT_FSIZE is process-wide.
+func TestDurableFileFailureAllowsRetry(t *testing.T) {
+	if path := os.Getenv("LAUNCHER_FSIZE_TEST_FILE"); path != "" {
+		signal.Ignore(syscall.SIGXFSZ)
+		must(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1, Max: 1}))
+		if durable(path, []byte("partial")) == nil {
+			t.Fatal("expected write failure")
+		}
+		absent(t, path)
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "file")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDurableFileFailureAllowsRetry$")
+	cmd.Env = append(os.Environ(), "LAUNCHER_FSIZE_TEST_FILE="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("limited writer: %s: %v", out, err)
+	}
+	must(t, durable(path, []byte("ok")))
+	if durable(path, []byte("replacement")) == nil || string(read(t, path)) != "ok" {
+		t.Fatal("existing file was overwritten or removed")
 	}
 }

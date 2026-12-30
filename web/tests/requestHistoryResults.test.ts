@@ -1,3 +1,4 @@
+import { installGlobals } from './browserGlobals.ts'
 import { expect, spyOn, test } from 'bun:test'
 import { h, isVNode, nextTick, shallowRef } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
@@ -6,20 +7,13 @@ const { default: Results } = await import('../src/components/logs/RequestHistory
 
 async function layout(wide: boolean, run: (ctx: ReturnType<typeof fixture>) => Promise<void>) {
   const ctx = fixture(wide)
-  const saved = Object.entries(ctx.globals).map(([k, value]) => {
-    const descriptor = Object.getOwnPropertyDescriptor(globalThis, k)
-    Object.defineProperty(globalThis, k, { configurable: true, value })
-    return [k, descriptor] as const
-  })
+  const restore = installGlobals(ctx.globals)
   try {
     ctx.app.mount(ctx.root)
     await run(ctx)
   } finally {
     ctx.app.unmount()
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else Reflect.deleteProperty(globalThis, key)
-    }
+    restore()
   }
   expect(ctx.remove).toHaveBeenCalledTimes(1)
   expect(ctx.observers.every(o => !o.target)).toBe(true)

@@ -1,3 +1,4 @@
+import { installGlobals } from './browserGlobals.ts'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { createPinia } from 'pinia'
 import { h, nextTick, shallowReactive } from 'vue'
@@ -28,13 +29,9 @@ async function visit() {
     requestAnimationFrame(fn: () => void) { scheduled = fn; return 0 },
     cancelAnimationFrame() { scheduled = undefined },
   }
-  const reset = Object.entries(globals).map(([key, value]) => {
-    const old = Object.getOwnPropertyDescriptor(globalThis, key)
-    Object.defineProperty(globalThis, key, { value, configurable: true })
-    return () => old ? Object.defineProperty(globalThis, key, old) : Reflect.deleteProperty(globalThis, key)
-  })
+  const restore = installGlobals(globals)
   let unmount: (() => void) | undefined
-  dispose = () => { unmount?.(); reset.forEach(restore => restore()) }
+  dispose = () => { unmount?.(); restore() }
 
   const pinia = createPinia()
   const pool = useAccountsStore(pinia)

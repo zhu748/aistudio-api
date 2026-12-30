@@ -29,10 +29,7 @@ func TestArchiveShortWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := StartArchive(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer StopArchive()
+	startTestArchive(t, dir)
 	path := filepath.Join(dir, archiveFileName)
 	entry := Entry{Level: "INFO", Message: "interrupted"}
 	row := func(e Entry) string {

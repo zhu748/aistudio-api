@@ -164,7 +164,6 @@ type Store struct {
 	// writeGate serializes database mutations, lastCleanup and Close.
 	// mu protects the published active requests, database pointer and metrics cache; never
 	// hold it while performing SQLite I/O or waiting to become a writer.
-	writeOnce sync.Once
 	writeGate chan struct{}
 	closeOnce sync.Once
 	closeCh   chan struct{}
@@ -238,6 +237,7 @@ func NewDeferred(path string, enabled bool, days, maxRows int) *Store {
 func openStore(path string, enabled bool, days, maxRows int, deferCleanup bool) *Store {
 	s := &Store{
 		active: map[string]Record{}, maxRows: maxRows, days: days,
+		writeGate:      make(chan struct{}, 1),
 		closeCh:        make(chan struct{}),
 		cleanupCh:      make(chan struct{}, 1),
 		metricsPending: make(map[metricsCacheKey]*metricsFlight),
@@ -287,9 +287,6 @@ func openStore(path string, enabled bool, days, maxRows int, deferCleanup bool) 
 }
 
 func (s *Store) scheduleCleanup() {
-	if s.cleanupCh == nil {
-		return
-	}
 	select {
 	case s.cleanupCh <- struct{}{}:
 	default:
@@ -323,6 +320,11 @@ func (s *Store) runPeriodicCleanup(initialDelay time.Duration) {
 }
 
 func prepareHistoryFile(path string) error {
+	// Opening an existing FIFO for writing waits for a reader. Reject it
+	// before opening; keep following normal database-file symlinks.
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("history file is not a regular file: %s", path)
+	}
 	// Prepare the file before SQLite creates WAL and SHM companions using its mode.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -346,20 +348,13 @@ func initSchema(db *sql.DB) error {
 	return initFinishedIndex(db)
 }
 
-func (s *Store) writers() chan struct{} {
-	s.writeOnce.Do(func() { s.writeGate = make(chan struct{}, 1) })
-	return s.writeGate
-}
-
-func (s *Store) lockWrite() { s.writers() <- struct{}{} }
+func (s *Store) lockWrite() { s.writeGate <- struct{}{} }
 
 func (s *Store) unlockWrite() { <-s.writeGate }
 
 func (s *Store) stopCleanup() {
-	if s.closeCh != nil {
-		s.closeOnce.Do(func() { close(s.closeCh) })
-		s.cleanupWG.Wait()
-	}
+	s.closeOnce.Do(func() { close(s.closeCh) })
+	s.cleanupWG.Wait()
 }
 
 // Close releases the database handles.
@@ -523,36 +518,39 @@ func protectTextFields(fields map[string]json.RawMessage, names ...string) (chan
 	return changed, present, true
 }
 
+// Input records borrow caller slices. Decoded records already own their
+// diagnostic arrays, so they can be sanitized directly.
+func (r *Record) prepareBorrowedRecord() {
+	r.Attempts = slices.Clone(r.Attempts)
+	r.Events = slices.Clone(r.Events)
+	r.prepareRecord()
+}
+
 func (r *Record) prepareRecord() {
 	r.ClientHeaders = safeHeaders(r.ClientHeaders)
 	r.Proxy, r.Signer, r.Error = logging.RedactText(r.Proxy), logging.RedactText(r.Signer), logging.RedactText(r.Error)
 	if r.Attempts == nil {
 		r.Attempts = []Attempt{}
 	} else {
-		r.Attempts = slices.Clone(r.Attempts)
 		for i := range r.Attempts {
 			a := &r.Attempts[i]
 			a.Proxy, a.Error = logging.RedactText(a.Proxy), logging.RedactText(a.Error)
 		}
 	}
-	if len(r.Events) > 0 {
-		r.Events = slices.Clone(r.Events)
-		for i := range r.Events {
-			r.Events[i].Message = logging.RedactText(r.Events[i].Message)
-		}
+	for i := range r.Events {
+		r.Events[i].Message = logging.RedactText(r.Events[i].Message)
 	}
 }
 
-func (r *Record) prepareRead() {
-	r.prepareRecord()
+func (r *Record) ensureUsage() {
 	// Callers expect a map, but empty usage is omitted on disk.
 	if r.Usage == nil {
 		r.Usage = map[string]any{}
 	}
 }
 
-func (r Record) payload() string {
-	r.prepareRecord()
+// encodePayload expects a record with its diagnostic fields already masked.
+func (r Record) encodePayload() string {
 	// Encode directly into the string passed to SQLite. Marshal followed
 	// by a string conversion would copy the entire captured body again.
 	var data strings.Builder
@@ -576,7 +574,7 @@ func (s *Store) insert(r *Record) error {
 	_, err := s.db.Exec(
 		"INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 		r.RequestID, r.StartedAt, r.Model, r.AccountID, r.KeyID, r.Result,
-		r.StatusCode, r.payload(),
+		r.StatusCode, r.encodePayload(),
 	)
 	return err
 }
@@ -667,9 +665,6 @@ func (s *Store) cleanupNow() error {
 }
 
 func (s *Store) pauseCleanupBatch() bool {
-	if s.closeCh == nil {
-		return true
-	}
 	timer := time.NewTimer(cleanupBatchPause)
 	defer timer.Stop()
 	select {
@@ -733,12 +728,10 @@ func (s *Store) drainCleanup() {
 	}
 	// Leave small routine trims to SQLite's automatic WAL checkpoint.
 	if removed >= historyBatchSize {
-		if s.closeCh != nil {
-			select {
-			case <-s.closeCh:
-				return
-			default:
-			}
+		select {
+		case <-s.closeCh:
+			return
+		default:
 		}
 		s.lockWrite()
 		if s.db != nil {
@@ -750,7 +743,8 @@ func (s *Store) drainCleanup() {
 
 // Begin records a running request.
 func (s *Store) Begin(r Record) {
-	r.prepareRead()
+	r.prepareBorrowedRecord()
+	r.ensureUsage()
 	s.lockWrite()
 	defer s.unlockWrite()
 	err := s.insert(&r)
@@ -766,7 +760,11 @@ func (s *Store) Begin(r Record) {
 func (s *Store) Finish(r Record) {
 	s.lockWrite()
 	defer s.unlockWrite()
-	insertErr := s.insert(&r)
+	var insertErr error
+	if s.db != nil {
+		r.prepareBorrowedRecord()
+		insertErr = s.insert(&r)
+	}
 	s.mu.Lock()
 	delete(s.active, r.RequestID)
 	if s.enabled {
@@ -1110,15 +1108,16 @@ func (m *storedMillis) UnmarshalJSON(raw []byte) error {
 }
 
 func decodeRecord(payload []byte) (Record, bool) {
-	// Shadow just the top-level timings on read. Keep the rest of Record
+	// Shadow optional timings and exact usage counters on read. Keep the rest of Record
 	// strict, and leave the persisted document and raw export alone.
 	var row struct {
 		Record
-		ElapsedMs      storedMillis `json:"elapsed_ms"`
-		FirstByteMs    storedMillis `json:"first_byte_ms"`
-		FirstThoughtMs storedMillis `json:"first_thought_ms"`
-		FirstContentMs storedMillis `json:"first_content_ms"`
-		GenerationMs   storedMillis `json:"generation_ms"`
+		Usage          map[string]storedCounter `json:"usage"`
+		ElapsedMs      storedMillis             `json:"elapsed_ms"`
+		FirstByteMs    storedMillis             `json:"first_byte_ms"`
+		FirstThoughtMs storedMillis             `json:"first_thought_ms"`
+		FirstContentMs storedMillis             `json:"first_content_ms"`
+		GenerationMs   storedMillis             `json:"generation_ms"`
 	}
 	if !decodeDocument(payload, &row) {
 		return Record{}, false
@@ -1127,7 +1126,14 @@ func decodeRecord(payload []byte) (Record, bool) {
 	record.ElapsedMs, record.FirstByteMs = row.ElapsedMs.value, row.FirstByteMs.value
 	record.FirstThoughtMs, record.FirstContentMs = row.FirstThoughtMs.value, row.FirstContentMs.value
 	record.GenerationMs = row.GenerationMs.value
-	record.prepareRead()
+	if row.Usage != nil {
+		record.Usage = make(map[string]any, len(row.Usage))
+		for k, v := range row.Usage {
+			record.Usage[k] = v.value
+		}
+	}
+	record.prepareRecord()
+	record.ensureUsage()
 	return record, true
 }
 
@@ -1145,32 +1151,33 @@ func (s *Store) QueryPage(ctx context.Context, page, pageSize int, filters Query
 // The compact SQLite projection uses integer flags and flattened token fields.
 // Keep those storage details separate from the wire format shared with live rows.
 type summaryData struct {
-	RequestedModel string         `json:"requested_model"`
-	Protocol       string         `json:"protocol"`
-	AccountName    string         `json:"account_name"`
-	Stage          string         `json:"stage"`
-	DeliveryState  string         `json:"delivery_state"`
-	IsStream       float64        `json:"is_stream"`
-	ElapsedMs      storedMillis   `json:"elapsed_ms"`
-	FirstByteMs    storedMillis   `json:"first_byte_ms"`
-	AttemptCount   int            `json:"attempt_count"`
-	Prompt         summaryCounter `json:"prompt_tokens"`
-	Completion     summaryCounter `json:"completion_tokens"`
-	Total          summaryCounter `json:"total_tokens"`
+	RequestedModel string        `json:"requested_model"`
+	Protocol       string        `json:"protocol"`
+	AccountName    string        `json:"account_name"`
+	Stage          string        `json:"stage"`
+	DeliveryState  string        `json:"delivery_state"`
+	IsStream       float64       `json:"is_stream"`
+	ElapsedMs      storedMillis  `json:"elapsed_ms"`
+	FirstByteMs    storedMillis  `json:"first_byte_ms"`
+	AttemptCount   int           `json:"attempt_count"`
+	Prompt         storedCounter `json:"prompt_tokens"`
+	Completion     storedCounter `json:"completion_tokens"`
+	Total          storedCounter `json:"total_tokens"`
 }
 
 // Avoid rounding SQLite integers through float64. Keep null distinct from
 // a known zero and let UsageTotal handle legacy non-integer counters.
-type summaryCounter struct{ value any }
+type storedCounter struct{ value any }
 
-func (c *summaryCounter) UnmarshalJSON(raw []byte) error {
-	if bytes.Equal(raw, []byte("null")) {
-		c.value = nil
-		return nil
-	}
+func (c *storedCounter) UnmarshalJSON(raw []byte) error {
 	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
 		c.value = n
 		return nil
+	}
+	if raw[0] == '{' || raw[0] == '[' {
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		return d.Decode(&c.value)
 	}
 	return json.Unmarshal(raw, &c.value)
 }
@@ -1385,7 +1392,7 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	select {
-	case s.writers() <- struct{}{}:
+	case s.writeGate <- struct{}{}:
 		defer s.unlockWrite()
 	case <-ctx.Done():
 		return 0, ctx.Err()

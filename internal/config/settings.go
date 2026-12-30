@@ -30,7 +30,6 @@ import (
 type Settings struct {
 	Port                    int
 	AuthFile                string
-	TmpDir                  string
 	ProxyURL                string
 	WebPassword             string
 	APIKeys                 map[string]struct{}
@@ -39,7 +38,6 @@ type Settings struct {
 	AccountsDir             string
 	StatsFile               string
 	RotatorStateFile        string
-	ConfigFile              string
 	PersistStats            bool
 	PersistRotator          bool
 	DumpToFile              bool
@@ -223,7 +221,6 @@ func Load() *Settings {
 	s := &Settings{
 		Port:                    port,
 		AuthFile:                strings.TrimSpace(env("AISTUDIO_AUTH_FILE")),
-		TmpDir:                  env("AISTUDIO_TMP_DIR"),
 		ProxyURL:                discoverProxyURL(),
 		WebPassword:             strings.TrimSpace(env("AISTUDIO_WEB_PASSWORD", "AISTUDIO_ADMIN_PASSWORD")),
 		APIKeys:                 loadEnvAPIKeys(),
@@ -232,11 +229,10 @@ func Load() *Settings {
 		AccountsDir:             env("AISTUDIO_ACCOUNTS_DIR"),
 		StatsFile:               env("AISTUDIO_STATS_FILE"),
 		RotatorStateFile:        env("AISTUDIO_ROTATOR_STATE_FILE"),
-		ConfigFile:              ConfigFileResolution(),
 		PersistStats:            envBool(true, "AISTUDIO_PERSIST_STATS"),
 		PersistRotator:          envBool(true, "AISTUDIO_PERSIST_ROTATOR"),
 		DumpToFile:              envDumpBool(false, "AISTUDIO_DUMP_FILE", "AISTUDIO_DUMP_TO_FILE"),
-		DumpDir:                 env("AISTUDIO_DUMP_DIR"),
+		DumpDir:                 strings.TrimSpace(env("AISTUDIO_DUMP_DIR")),
 		ReadLegacyClientDumps:   envBool(false, "AISTUDIO_READ_LEGACY_CLIENT_DUMPS"),
 		AllowNoAuth:             envBool(false, "AISTUDIO_ALLOW_NO_AUTH"),
 		SignerSecret:            env("AISTUDIO_SIGNER_SECRET"),
@@ -259,9 +255,6 @@ func Load() *Settings {
 		StreamSendTimeout:       envFloat(30, "AISTUDIO_STREAM_SEND_TIMEOUT"),
 		UpstreamReadTimeout:     envFloat(0, "AISTUDIO_UPSTREAM_READ_TIMEOUT"),
 		NonstreamKeepalive:      envBool(true, "AISTUDIO_NONSTREAM_KEEPALIVE"),
-	}
-	if s.TmpDir == "" {
-		s.TmpDir = os.TempDir()
 	}
 	if s.StatsFile == "" {
 		s.StatsFile = filepath.Join(dataDir, "stats.json")
@@ -541,9 +534,6 @@ func (s Snapshot) EditorYAML() (raw, revision string) {
 // Revision returns the current config revision.
 func Revision() string { return Read().Revision }
 
-// RawYAML returns the raw config text.
-func RawYAML() string { return Read().Raw }
-
 // Get returns the read-only config document. Callers must NOT mutate the
 // returned map; use Update to perform serialized read-modify-write mutations.
 func Get() map[string]any { return Read().Document }
@@ -615,15 +605,6 @@ func PrepareYAML(text string) (doc map[string]any, save func(*string) (string, e
 	}, nil
 }
 
-// UpdateRawYAML replaces config.yaml and returns the revision of the saved text.
-func UpdateRawYAML(text string, baseRevision *string) (string, error) {
-	_, save, err := PrepareYAML(text)
-	if err != nil {
-		return "", err
-	}
-	return save(baseRevision)
-}
-
 func readForWrite(path string, baseRevision *string) ([]byte, string, error) {
 	raw, err := os.ReadFile(path)
 	var revision string
@@ -642,7 +623,10 @@ func readForWrite(path string, baseRevision *string) ([]byte, string, error) {
 
 // WriteYAML atomically replaces config.yaml with the given text.
 func WriteYAML(text string) error {
-	_, err := UpdateRawYAML(text, nil)
+	_, save, err := PrepareYAML(text)
+	if err == nil {
+		_, err = save(nil)
+	}
 	return err
 }
 
@@ -662,34 +646,32 @@ func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath strin
 		return err
 	}
 	tmpName := tmp.Name()
-	if err := writeSyncClose(tmp, raw); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		os.Remove(tmpName)
+	defer os.Remove(tmpName)
+	if err := writePrivateConfig(tmp, raw); err != nil {
 		return err
 	}
 	if err := renameFn(tmpName, path); err != nil {
-		os.Remove(tmpName)
 		if !isInPlaceFallbackRenameErr(err) {
 			return err
 		}
+		// A bind mount cannot be renamed. Readers must not observe the
+		// transient empty generation during the in-place update.
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
 		info, statErr := os.Lstat(path)
 		if statErr != nil || !info.Mode().IsRegular() {
 			return err
 		}
-		// Bind mounts that cannot be renamed must be updated in place.
-		// Hold the reload lock across truncate, write and publish: a
-		// concurrent reader may retain the old snapshot, but must not decode
-		// the transient empty file as a valid default configuration.
-		reloadMu.Lock()
-		defer reloadMu.Unlock()
-		f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
+		f, openErr := os.OpenFile(path, os.O_WRONLY, 0)
 		if openErr != nil {
-			return err
+			return openErr
 		}
-		if err := writeSyncClose(f, raw); err != nil {
+		current, statErr := f.Stat()
+		if statErr != nil || !os.SameFile(info, current) {
+			f.Close()
+			return fmt.Errorf("config changed during in-place open")
+		}
+		if err := writePrivateConfig(f, raw); err != nil {
 			return err
 		}
 		cfgCache.Store(nil)
@@ -699,15 +681,20 @@ func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath strin
 	return nil
 }
 
-func writeSyncClose(f *os.File, raw []byte) error {
-	_, err := f.Write(raw)
-	if err == nil {
-		err = f.Sync()
+// Set mode on the open descriptor before replacing any existing bytes. The
+// temporary-file and mounted-file paths publish the same private permissions.
+func writePrivateConfig(f *os.File, raw []byte) (err error) {
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := f.Chmod(0o600); err != nil {
+		return err
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
+	if err := f.Truncate(0); err != nil {
+		return err
 	}
-	return err
+	if _, err := f.Write(raw); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func writeYAMLLocked(path string, raw []byte) error {

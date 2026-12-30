@@ -16,9 +16,12 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/logs")
 	switch {
 	case path == "" || path == "/":
+		if r.Method != http.MethodDelete && !s.requireJSONMethod(w, r, http.MethodGet) {
+			return
+		}
+		query := parseOperationalQuery(r)
+		withCursor := query.boolean("with_cursor")
 		if r.Method == http.MethodDelete {
-			query := parseOperationalQuery(r)
-			withCursor := query.boolean("with_cursor")
 			if !s.validOperationalQuery(w, query) {
 				return
 			}
@@ -31,11 +34,6 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 200, resp)
 			return
 		}
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
-		query := parseOperationalQuery(r)
-		withCursor := query.boolean("with_cursor")
 		limit := min(1000, max(1, query.intRange("limit", 300, math.MinInt, math.MaxInt)))
 		if !s.validOperationalQuery(w, query) {
 			return
@@ -58,8 +56,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		resp["logs"] = entries
 		s.writeReportJSON(w, r, resp)
 	case path == "/stream-ticket":
-		if r.Method != http.MethodPost {
-			s.writeJSON(w, 405, map[string]any{"detail": "Method not allowed"})
+		if !s.requireJSONMethod(w, r, http.MethodPost) {
 			return
 		}
 		s.writeJSON(w, 200, map[string]any{"ok": true, "ticket": s.newStreamTicket()})

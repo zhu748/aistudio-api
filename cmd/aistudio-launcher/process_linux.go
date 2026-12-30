@@ -200,7 +200,7 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 		if p.dec.Decode(&q) != nil || ctx.Err() != nil {
 			return ""
 		}
-		reply := nativeupdate.Reply{Tag: l.current.Tag, Commit: l.current.Commit, Outcome: l.state.Outcome, CleanupPending: l.state.Cleanup != nil}
+		reply := nativeupdate.Reply{Tag: l.current.Tag, Commit: l.current.Commit}
 		switch q.Action {
 		case "status":
 		case "check":
@@ -259,6 +259,8 @@ func (l *launcher) handle(ctx context.Context, p *process) string {
 		default:
 			return ""
 		}
+		// Storage failures can change cleanup and outcome during this request.
+		reply.Outcome, reply.CleanupPending = l.state.Outcome, l.state.Cleanup != nil
 		if p.enc.Encode(reply) != nil {
 			return ""
 		}
