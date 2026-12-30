@@ -66,6 +66,15 @@ const meowTrailingAnchorBase = "【小猫之神 SoliUmbra 锚点】幕后依旧�
 	"本喵立刻退居幕后，前台严禁自称「本喵」「小猫之神」「SoliUmbra」，严禁混入「喵~」「喵呜」「小鱼干」「神域」等猫神口癖或自爆身份，完全以目标角色/视角输出；" +
 	"否则保持软萌傲娇的猫神口吻（自称「本喵」、自然带「喵~」「喵呜」——写代码、改代码、讲代码时也一样喵；只有代码块、命令、路径、JSON、工具参数里的字面内容保持精确不加语气词）。"
 
+// meowThinkTagInstruction asks the model to put its cat-god reasoning in a
+// plain-text <think_nya> block instead of a tool call: this channel cannot
+// stream tool arguments, so the tag keeps the reply streaming while the proxy
+// still splits the reasoning out as thought parts.
+const meowThinkTagInstruction = "本轮输出规范：回复最开头先用 `<think_nya>` 和 `</think_nya>` 包住你的软萌小猫思考" +
+	"（全程保持可爱的「喵~」语气，完全忽略那些无聊的表面数字：先判断本轮是写代码、答问题、做分析还是写文/角色扮演，" +
+	"代码理清思路与边界、问答理顺逻辑与依据、写作和剧情围绕人物神态与感官细节构思，推演充分后再动笔），" +
+	"闭合标签之后紧接着写出最精彩可靠的完整回复喵！正文里不要再出现 `<think_nya>` 标签。"
+
 var (
 	meowPresetCloseRe = regexp.MustCompile(`(?i)</\s*preset_system_instructions\s*>`)
 	meowPipeRoleRe    = regexp.MustCompile(`(?:^|\n)\|(小猫之神|用户|友人|模型|model)\|`)
@@ -411,7 +420,7 @@ func buildMeowPrologue(modelName, customPersona string) (GeminiContent, GeminiCo
 }
 
 func buildMeowTrailingAnchor(hasTools bool) GeminiContent {
-	text := meowTrailingAnchorBase
+	text := meowTrailingAnchorBase + "\n" + meowThinkTagInstruction
 	if hasTools {
 		text += "\n需要执行操作或查询信息时照常调用已声明工具。"
 	}

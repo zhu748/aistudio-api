@@ -619,6 +619,7 @@ type generation struct {
 	tools, toolConfig []any
 	nameRestore       map[string]string
 	anti              *AntiTruncationContext
+	meow              bool
 	buffered          bool
 	migration         *gateway.HistorySignatureMigration
 	trace             *signatures.Trace
@@ -635,7 +636,7 @@ func newGeneration(ctx context.Context, model string, req *GeminiRequest, antiOv
 		tracker.SetModel(strings.TrimPrefix(model, "models/"), requestedModel)
 	}
 	nameRestore := ExtractFunctionNameRestore(req.Tools)
-	wrappedReq, _ := ApplyMeowWrap(req, model)
+	wrappedReq, meowCtx := ApplyMeowWrap(req, model)
 	wireReq, normTools, normToolConfig, err := BuildWireRequest(wrappedReq)
 	if err != nil {
 		return nil, err
@@ -656,7 +657,8 @@ func newGeneration(ctx context.Context, model string, req *GeminiRequest, antiOv
 		trace.RecordClientContents(wireReq.Contents)
 	}
 	return &generation{model: model, req: wrappedReq, wireReq: wireReq, tools: normTools, toolConfig: normToolConfig,
-		nameRestore: nameRestore, anti: atCtx, buffered: variant.Buffered && atCtx.Active, migration: migration, trace: trace}, nil
+		nameRestore: nameRestore, anti: atCtx, meow: meowCtx.Active, buffered: variant.Buffered && atCtx.Active,
+		migration: migration, trace: trace}, nil
 }
 
 func (s *Service) prepareAttempt(ctx context.Context, g *generation, retries *generationRetries, attempt int, serving accounts.Meta, sess gateway.SessionContext) (*gateway.Prepared, time.Time, error) {
@@ -770,6 +772,9 @@ func (s *Service) generateBuffered(ctx context.Context, g *generation, stream bo
 			waa.Default.RecordProofAccepted(servingID)
 			RestoreAntiTruncationOutput(output, g.anti)
 			RestoreOutputFunctionNames(output, g.nameRestore)
+			if g.meow {
+				ApplyMeowThinkOutput(output)
+			}
 			responseModel := output.Model
 			if responseModel == "" {
 				responseModel = strings.TrimPrefix(model, "models/")
@@ -1304,6 +1309,10 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 			}
 			atStream := NewAntiTruncationStream(g.anti)
 			outAsm := NewOutToolAssembler()
+			var meowThink *MeowThinkSplitter
+			if g.meow {
+				meowThink = NewMeowThinkSplitter()
+			}
 			yielded := false
 			hasVisibleOutput := false
 			var lastUsage map[string]any
@@ -1361,7 +1370,11 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 				case "response_id":
 					responseID = ev.ResponseID
 				case "ordered_parts":
-					if !emitOutParts(outAsm.Feed(atStream.FeedParts(ev.Parts))) {
+					outParts := outAsm.Feed(atStream.FeedParts(ev.Parts))
+					if meowThink != nil {
+						outParts = meowThink.SplitOutParts(outParts)
+					}
+					if !emitOutParts(outParts) {
 						cancelAttempt()
 						recordAttempt(ctx, attemptStart, ctx.Err())
 						if hasVisibleOutput {
@@ -1428,6 +1441,14 @@ func (s *Service) StreamGenerateContent(ctx context.Context, model string, req *
 						s.recordStatsAndRotator(servingID, model, attemptStart, true, lastUsage, "CANCELLED")
 					}
 					return
+				}
+				if meowThink != nil {
+					if !emitOutParts(meowThink.FlushOutParts()) {
+						if hasVisibleOutput {
+							s.recordStatsAndRotator(servingID, model, attemptStart, true, lastUsage, "CANCELLED")
+						}
+						return
+					}
 				}
 				finalCalls := outAsm.Finish(finishReason, finishSet)
 				if !emitOutParts(finalCalls) {

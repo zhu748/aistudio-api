@@ -176,3 +176,61 @@ func TestMeowWrapOpenAIStreamingEndToEnd(t *testing.T) {
 		t.Fatalf("upstream payload leaked tool-wrap identifiers: %s", sysText)
 	}
 }
+
+func TestMeowWrapThinkTagBecomesReasoningInOpenAIStream(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("meow_wrap:\n  enabled: true\n  custom_persona: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	t.Setenv("AISTUDIO_MEOW_WRAP", "")
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	if err := s.Store.Create(accounts.Meta{ID: "acct-meow-think", Enabled: true}, map[string]string{"SAPISID": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+
+	msg := "<think_nya>猫神思考喵~</think_nya>你好呀"
+	candidate := make([]any, wire.CandFinishReason+1)
+	candidate[0] = (&wire.Content{Role: "model", Parts: []*wire.Part{{Text: &msg}}}).ToWire()
+	candidate[wire.CandFinishReason] = wire.FinishStop
+	row := make([]any, wire.ChunkCandidates+1)
+	row[wire.ChunkCandidates] = []any{candidate}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]any{[]any{row}})
+	}))
+	defer upstream.Close()
+	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"proof":"fixture"}`))
+	}))
+	defer signer.Close()
+	s.Client.Signer = waa.NewSigner(signer.URL, "")
+	previous := transport.GenerateContentURL
+	transport.GenerateContentURL = upstream.URL
+	defer func() { transport.GenerateContentURL = previous }()
+
+	w := modelRequest(
+		s.Handler(),
+		"/v1/chat/completions",
+		strings.NewReader(`{"model":"gemini-3.8-flash","stream":true,"messages":[{"role":"user","content":"你好"}]}`),
+	)
+	if w.Code != 200 {
+		t.Fatalf("chat completions status=%d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "reasoning_content") || !strings.Contains(body, "猫神思考喵~") {
+		t.Fatalf("expected think_nya reasoning in stream: %s", body)
+	}
+	if !strings.Contains(body, "你好呀") {
+		t.Fatalf("expected visible reply in stream: %s", body)
+	}
+	if strings.Contains(body, "<think_nya>") || strings.Contains(body, "</think_nya>") {
+		t.Fatalf("think tag leaked into stream: %s", body)
+	}
+	if strings.Contains(body, "soliumbra_reply") || strings.Contains(body, "tool_calls") {
+		t.Fatalf("unexpected tool output in response: %s", body)
+	}
+}

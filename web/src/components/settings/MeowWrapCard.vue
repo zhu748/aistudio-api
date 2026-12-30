@@ -209,6 +209,10 @@ onMounted(() => { void loadConfig() })
           （写代码、改代码、讲代码也照样带「喵~」；只有代码块、命令、路径、JSON、工具参数里的字面内容保持精确）；
           当提示词要求扮演其他角色、指定人称/叙事视角或文风时，自动退居幕后，前台不暴露小猫身份与口癖。
         </p>
+        <p>
+          <b>小猫思考</b>：回复开头的 <code class="font-mono">&lt;think_nya&gt;…&lt;/think_nya&gt;</code> 会被拆出来当思考栏
+          （reasoning），正文照常逐字流式；全程不声明、不强制任何工具调用。
+        </p>
         <p class="text-[11px] text-slate-500">
           图片/视频/音频/TTS/Live/Embedding 等非文本模型、媒体输出、JSON 结构化输出、纯 system 请求及末尾 assistant 预填充会自动跳过。
         </p>
