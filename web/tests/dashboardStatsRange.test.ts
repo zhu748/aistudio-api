@@ -73,6 +73,19 @@ test('invalid explicit Query neither dispatches nor invalidates an already submi
   expect(queries()).toEqual([custom, custom])
 })
 
+test('a custom range cannot turn the epoch into a rolling lookback or install a rejected negative bound', () =>
+  inTimeZone('UTC', async () => {
+    const { store, queries, custom } = setup()
+    await store.applyStatsRange()
+    for (const time of ['1970-01-01T00:00', '1969-12-31T23:59']) {
+      store.customSince = time
+      expect(await store.applyStatsRange()).toBe(false)
+      expect(store.statsRangeError).toContain('有效')
+    }
+    await store.fetchStats()
+    expect(queries()).toEqual([custom, custom])
+  }))
+
 test('a skipped local minute cannot replace the last applied range or enter polling', () =>
   inTimeZone('America/New_York', async () => {
     const { store, queries } = setup()

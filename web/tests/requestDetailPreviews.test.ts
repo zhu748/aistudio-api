@@ -2,7 +2,8 @@ import { installGlobals } from './browserGlobals.ts'
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
 import { createPinia } from 'pinia'
-import { createRenderer, h, nextTick, reactive, shallowRef } from 'vue'
+import { Node, renderer } from './renderTree.ts'
+import { h, nextTick, reactive, shallowRef } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { getToken, setToken } from '../src/api/client.ts'
 import { operationsApi } from '../src/api/operations.ts'
@@ -36,37 +37,6 @@ plugin({ name: 'request-detail-preview-test', setup(build) {
 } })
 const { default: Detail } = await import('../src/components/RequestDetail.vue')
 
-class Node {
-  constructor(readonly tag: string, public text = '') {}
-  moved = false
-  parent: Node | null = null
-  children: Node[] = []
-  props: Record<string, unknown> = {}
-  get label(): string { return this.text + this.children.map(child => child.label).join('') }
-  get descendants(): Node[] { return this.children.flatMap(child => [child, ...child.descendants]) }
-}
-function detach(node: Node) {
-  if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1)
-  node.parent = null
-}
-const renderer = createRenderer<Node, Node>({
-  createElement: tag => new Node(tag),
-  createText: text => new Node('#text', text),
-  createComment: () => new Node('#comment'),
-  insert(node, parent, anchor) {
-    if (node.parent) node.moved = true
-    detach(node)
-    node.parent = parent
-    const index = anchor ? parent.children.indexOf(anchor) : -1
-    parent.children.splice(index < 0 ? parent.children.length : index, 0, node)
-  },
-  remove: detach,
-  setText(node, text) { node.text = text },
-  setElementText(node, text) { node.children.slice().forEach(detach); node.text = text },
-  patchProp(node, key, _, value) { node.props[key] = value },
-  parentNode: node => node.parent,
-  nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
-})
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 let dispose: (() => Promise<void>) | undefined
 afterEach(async () => {

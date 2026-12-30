@@ -106,17 +106,24 @@ func TestStaticAssetsAndAccountsSPAAndSessionFingerprint(t *testing.T) {
 		t.Fatalf("expected 16-char fingerprint, got %q", fp)
 	}
 
-	// /assets/app.js must resolve inside static/assets/.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "console.log") {
-		t.Fatalf("GET /assets/app.js = %d %q", rec.Code, rec.Body.String())
+	// Only the content-addressed Vite name can outlive the deployment.
+	if err := os.WriteFile(filepath.Join(srv.StaticDir, "assets", "app-A1b2_C3d.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, cache string }{
+		{"/assets/app.js", "no-cache"},
+		{"/static/assets/app-A1b2_C3d.js", "public, max-age=31536000, immutable"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "console.log") || w.Header().Get("Cache-Control") != tc.cache {
+			t.Errorf("%s = %d %q, cache=%q", tc.path, w.Code, w.Body, w.Header().Get("Cache-Control"))
+		}
 	}
 
 	// Browser refresh on /accounts (Accept: text/html) must serve SPA HTML without 401.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/accounts", nil)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/accounts", nil)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "SPA") {

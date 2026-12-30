@@ -594,6 +594,9 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 		if err := ctx.Err(); err != nil {
 			return ArchivePage{}, err
 		}
+		if f.info.Size() == 0 {
+			continue // No rows or position markers in this pinned snapshot.
+		}
 		var seed *archiveIndex
 		if i == writerSlot {
 			seed = &writerSeed

@@ -60,8 +60,7 @@ finally:
 	if err := json.Unmarshal(data, &python); err != nil {
 		t.Fatalf("Python output: %v", err)
 	}
-	store := New(filepath.Join(temp, "requests.sqlite3"), true, 7, 100)
-	defer store.Close()
+	store := openTestHistory(t, filepath.Join(temp, "requests.sqlite3"), 7, 100)
 	items, total, err := store.QueryPage(t.Context(), 1, 50, QueryFilters{})
 	if err != nil || total != 4 || len(items) != 4 || len(python.Items) != 4 {
 		t.Fatalf("Go migration: %d of %d: %v", len(items), total, err)

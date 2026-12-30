@@ -65,7 +65,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if collector != nil {
 		totals = total
 	}
-	s.writeJSON(w, 200, map[string]any{
+	s.writeReportJSON(w, r, map[string]any{
 		"models": models, "totals": totals,
 		"accounts": statsRows(allAccounts, rotation, "", false),
 		"enabled":  true, "mode": rotation.Strategy, "rotation": rotation.Accounts,

@@ -1,6 +1,9 @@
 import { onUnmounted, ref } from 'vue'
 import { useToastStore } from '@/stores/toast.ts'
 
+// All copy controls write the same system clipboard. Only the latest may retry.
+let latestAttempt = 0
+
 /**
  * 复制文本到剪贴板，并在 2 秒内记录“已复制”的键；
  * 同一键重复触发时重置计时。
@@ -11,7 +14,7 @@ export function useClipboard() {
   // 计时器放在实例作用域：模块级共享会让两个组件互相取消对方的复位计时，
   // 先复制的那个「已复制」高亮会永久残留。
   let timer: ReturnType<typeof setTimeout> | undefined
-  let attempt = 0
+  let active = true
 
   /**
    * 非安全上下文兜底：管理面板常以 http://<服务器IP>:8080 访问，
@@ -45,7 +48,7 @@ export function useClipboard() {
   }
 
   async function copy(text: string, key: string | number, message = '已复制到剪贴板') {
-    const current = ++attempt
+    const current = ++latestAttempt
     const source = document.activeElement
     let ok = false
     let unsupportedContext = false
@@ -61,7 +64,7 @@ export function useClipboard() {
     }
     // Permission prompts can outlive the action. Don't replay a stale write
     // or even briefly blur a field the user has since started editing.
-    if (current !== attempt) return
+    if (!active || current !== latestAttempt) return
     if (!ok && document.activeElement === source) ok = legacyCopy(text, source)
     if (!ok) {
       toast.error(
@@ -80,7 +83,7 @@ export function useClipboard() {
   }
 
   onUnmounted(() => {
-    attempt++
+    active = false
     clearTimeout(timer)
   })
 

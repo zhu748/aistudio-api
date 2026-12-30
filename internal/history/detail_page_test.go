@@ -24,11 +24,7 @@ func newEncodedStore(t *testing.T, enc string) *Store {
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := New(path, true, 7, 100)
-	t.Cleanup(s.Close)
-	if s.db == nil {
-		t.Fatal("history unavailable")
-	}
+	s := openTestHistory(t, path, 7, 100)
 	var actual string
 	if err := s.db.QueryRow("PRAGMA encoding").Scan(&actual); err != nil || actual != enc {
 		t.Fatalf("encoding = %q: %v", actual, err)

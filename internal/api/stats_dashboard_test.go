@@ -178,11 +178,13 @@ func TestStatsDashboardSeparatesModelAndAccountTotals(t *testing.T) {
 }
 
 func TestStatsModelTotals(t *testing.T) {
-	srv := &Server{}
+	srv, _ := newTestServer(t, "dashboard")
+	t.Cleanup(srv.StartShutdown)
+	srv.Stats, srv.Store, srv.Rotator = nil, nil, nil
+	h := srv.Handler()
 	check := func(want map[string]int, names ...string) {
 		t.Helper()
-		w := httptest.NewRecorder()
-		srv.handleStats(w, httptest.NewRequest(http.MethodGet, "/stats", nil))
+		w := historyV2Request(h, "/stats", "dashboard")
 		var got struct {
 			Models map[string]application.ModelStatsItem
 			Totals map[string]int
@@ -544,7 +546,8 @@ func BenchmarkStatsDashboard(b *testing.B) {
 	for i := range 10 {
 		stats.Record(fmt.Sprintf("fixture-%d", i), "success", nil, "STOP")
 	}
-	srv := &Server{Store: store, Stats: stats}
+	srv := NewServer(&config.Settings{DataDir: b.TempDir()}, store, nil, nil, nil, nil, nil, nil, stats, nil)
+	b.Cleanup(srv.StartShutdown)
 	r := httptest.NewRequest(http.MethodGet, "/stats", nil)
 	b.ReportAllocs()
 	b.ResetTimer()

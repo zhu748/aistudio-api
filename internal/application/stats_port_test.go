@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
@@ -61,14 +63,18 @@ func TestPythonStatsOptOutDoesNotReadOldSnapshot(t *testing.T) {
 	}
 }
 
-func TestStatsSaveRetriesFailedReplacement(t *testing.T) {
+func TestStatsSaveRetriesWithIsolatedSnapshot(t *testing.T) {
 	// The temporary file can be written, but it cannot replace a directory.
 	path := filepath.Join(t.TempDir(), "stats.json")
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
 	s := NewStats(path, true, "UTC")
-	s.Record("model", "success", nil, "stop")
+	s.Record("models/model", "success", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 17}, "stop")
+	item := s.Snapshot()["model"]
+	lastUsed := *item.LastUsed
+	*item.LastUsed = "mutated timestamp"
+	item.FinishReasons["STOP"] = 999
 	if s.Save() == nil {
 		t.Fatal("replacement unexpectedly succeeded")
 	}
@@ -80,7 +86,8 @@ func TestStatsSaveRetriesFailedReplacement(t *testing.T) {
 	}
 	restarted := NewStats(path, true, "UTC")
 	restarted.Load()
-	if got := restarted.Snapshot()["model"]; got.Requests != 1 || got.FinishReasons["STOP"] != 1 {
+	if got := restarted.Snapshot()["model"]; got.Requests != 1 || got.TotalTokens != 17 ||
+		got.FinishReasons["STOP"] != 1 || got.LastUsed == nil || *got.LastUsed != lastUsed {
 		t.Fatalf("retry lost counters: %+v", got)
 	}
 }
@@ -119,4 +126,18 @@ func TestStatsRestoreCapAndRejectCorruptTail(t *testing.T) {
 	if snap := st.Snapshot(); len(snap) != maxTrackedModels || snap["m0000"].Requests != 43 || snap["new"].Requests != 0 {
 		t.Fatal("cap should admit updates to existing rows only")
 	}
+}
+
+func TestStatsLastUsedTracksWallClockSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewStats("", false, "America/Los_Angeles")
+		s.Record("first", "success", nil, "")
+		s.Record("second", "success", nil, "")
+		time.Sleep(time.Second)
+		s.Record("second", "success", nil, "")
+		rows := s.Snapshot()
+		if first, second := *rows["first"].LastUsed, *rows["second"].LastUsed; first != "1999-12-31 16:00:00" || second != "1999-12-31 16:00:01" {
+			t.Fatalf("last_used across a second boundary: %q, %q", first, second)
+		}
+	})
 }

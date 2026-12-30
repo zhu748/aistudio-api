@@ -38,6 +38,10 @@ type Stats struct {
 	tz       *time.Location
 	stateGen uint64 // Protected by mu with models.
 	savedGen uint64 // Only Save accesses this, under saveMu.
+
+	// Records in one second share an immutable timestamp. Snapshot copies it.
+	lastSecond int64
+	lastStamp  *string
 }
 
 const maxTrackedModels = 1000
@@ -203,7 +207,11 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 	if finishReason = strings.ToUpper(strings.TrimSpace(finishReason)); finishReason != "" {
 		item.FinishReasons[finishReason]++
 	}
-	now := time.Now().In(s.tz).Format("2006-01-02 15:04:05")
-	item.LastUsed = &now
+	now := time.Now()
+	if sec := now.Unix(); s.lastStamp == nil || sec != s.lastSecond {
+		stamp := now.In(s.tz).Format(time.DateTime)
+		s.lastStamp, s.lastSecond = &stamp, sec
+	}
+	item.LastUsed = s.lastStamp
 	s.stateGen++
 }

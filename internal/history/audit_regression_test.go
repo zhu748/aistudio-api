@@ -19,8 +19,7 @@ func TestHistoryFilePermissions(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	store := New(path, true, 7, 1000)
-	defer store.Close()
+	store := openTestHistory(t, path, 7, 1000)
 	store.Finish(Record{RequestID: "req_fixture", StartedAt: float64(time.Now().Unix()), Result: "success"})
 	if _, ok := store.Get("req_fixture"); !ok {
 		t.Fatal("history database was not opened")
@@ -119,8 +118,7 @@ func TestRecoverInterruptedMarksAwaitingDelivery(t *testing.T) {
 	// Reopening calls RecoverInterrupted and must expire awaiting_delivery rows
 	// while preserving an already-terminal result (success) and converting
 	// result='awaiting_delivery' to 'cancelled'.
-	reopened := New(dbPath, true, 14, 1000)
-	defer reopened.Close()
+	reopened := openTestHistory(t, dbPath, 14, 1000)
 
 	rec, ok := reopened.Get("req-awaiting")
 	if !ok {

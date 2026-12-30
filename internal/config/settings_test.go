@@ -32,7 +32,7 @@ func TestConfigRequiresOneYAMLDocumentAndKeepsLastGoodSnapshot(t *testing.T) {
 		t.Fatalf("single document was rejected: %+v", before)
 	}
 	disk := old
-	for _, invalid := range []string{multiple, "null\n", "~\n", "[one, two]"} {
+	for _, invalid := range []string{multiple, "null\n", "~\n", `!!null ""`, "[one, two]"} {
 		if err := WriteYAML(invalid); err == nil {
 			t.Fatalf("WriteYAML accepted %q", invalid)
 		}

@@ -454,7 +454,12 @@ func decodeYAML(raw []byte) (map[string]any, *yaml.Node, error) {
 	var doc map[string]any
 	if err := dec.Decode(&syntax); err == nil {
 		root := syntax.Content[0]
-		if root.Kind != yaml.MappingNode && !(root.ShortTag() == "!!null" && root.Value == "") {
+		// An explicitly delimited but empty document has an implicit null
+		// node. Treat it like the empty mapping our settings editor exposes.
+		if root.Kind == yaml.ScalarNode && root.Tag == "!!null" && root.Value == "" && root.Style == 0 && root.Anchor == "" {
+			root.Kind, root.Tag = yaml.MappingNode, "!!map"
+		}
+		if root.Kind != yaml.MappingNode {
 			return nil, nil, errors.New("config.yaml must contain a mapping")
 		}
 		if err := syntax.Decode(&doc); err != nil {

@@ -40,14 +40,14 @@ function mount(writeText?: (text: string) => Promise<void>) {
     Object.defineProperty(globalThis, key, { configurable: true, value })
   }
   const pinia = createPinia()
-  let clipboard!: ReturnType<typeof useClipboard>
+  let clipboard!: ReturnType<typeof useClipboard>, sibling!: ReturnType<typeof useClipboard>
   const app = renderer.createApp({
-    setup() { clipboard = useClipboard(); return () => null },
+    setup() { clipboard = useClipboard(); sibling = useClipboard(); return () => null },
   })
   app.use(pinia).mount({})
   const store = useToastStore(pinia)
   cleanup = () => { app.unmount(); store.$dispose() }
-  return { doc, button, other, textarea, calls, attached, store, ...clipboard }
+  return { doc, button, other, textarea, calls, attached, store, sibling, ...clipboard }
 }
 
 for (const result of ['success', 'failure', 'throw']) {
@@ -109,17 +109,19 @@ for (const change of ['moved', 'disconnected', 'disabled']) {
   })
 }
 
-test('a stale denial does not replay an older copy over the latest one', async () => {
-  let deny!: () => void
-  const { calls, copied, copy, store } = mount(text => text === 'first'
-    ? new Promise<void>((_, reject) => { deny = reject })
-    : Promise.resolve())
-  const pending = copy('first', 1)
-  await copy('second', 2)
-  deny()
-  await pending
-  expect([calls, copied.value, store.toasts.length]).toEqual([[], 2, 1])
-})
+for (const separate of [false, true]) {
+  test(`a late denial cannot replay an older copy across ${separate ? 'two controls' : 'one control'}`, async () => {
+    const first = Promise.withResolvers<void>()
+    const ui = mount(text => text === 'old' ? first.promise : Promise.resolve())
+    const latest = separate ? ui.sibling : ui
+    // Touch/keyboard activations need not move activeElement between buttons.
+    const late = ui.copy('old', 1)
+    await latest.copy('new', 2)
+    first.reject(Error('denied'))
+    await late
+    expect([ui.calls, latest.copied.value, ui.copied.value, ui.store.toasts.length]).toEqual([[], 2, separate ? null : 2, 1])
+  })
+}
 
 test('an unmounted owner cannot start a fallback or publish late feedback', async () => {
   const { calls, copied, copy, store } = mount(async () => { throw Error() })

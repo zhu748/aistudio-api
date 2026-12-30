@@ -74,6 +74,14 @@ func TestEmbeddedDefaultsMatchesRepoDefaultsFile(t *testing.T) {
 	}
 }
 
+func TestReconnectEditAcceptsEmptyYAMLDocument(t *testing.T) {
+	withTempConfig(t, "---\n# deployment note\n...\n")
+	saved, err := EditReconnect(Read().ReconnectRevision(), 10)
+	if err != nil || !strings.Contains(saved.Raw, "# deployment note") || !strings.Contains(saved.Raw, "disconnect_grace_seconds: 10") {
+		t.Fatalf("edit empty YAML document: %q, %v", saved.Raw, err)
+	}
+}
+
 func TestLoggingEditPreservesDocumentAndSkipsUnchangedWrites(t *testing.T) {
 	t.Setenv("DEBUG", "")
 	t.Setenv("AISTUDIO_DEBUG", "")

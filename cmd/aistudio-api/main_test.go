@@ -41,7 +41,8 @@ func TestParseServerPort(t *testing.T) {
 	}{
 		{[]string{"--port", "9123"}, 9123}, {[]string{"server", "--port", "9123"}, 9123},
 		{[]string{"--port", "9123", "server"}, 9123}, {[]string{"server"}, -1},
-		{[]string{"server", "--port", "0"}, 0},
+		{[]string{"server", "--port", "0"}, 0}, {[]string{"--port=08080"}, 8080},
+		{[]string{"--port=01234"}, 1234},
 	} {
 		if got, err := parseServerArgs(tc.args, io.Discard); err != nil || got != tc.want {
 			t.Errorf("parseServerArgs(%v) = %d, %v; want %d", tc.args, got, err, tc.want)

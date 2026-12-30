@@ -273,8 +273,16 @@ cd web
 bun install --frozen-lockfile
 bun run lint
 bun run build
-cd ..
-bun scripts/verify_static_assets.mjs static static
+```
+
+要像 CI 一样检查已提交的 `static/` 是否与源码一致，在仓库根目录独立构建后比较（不改写 `static/`）：
+
+```bash
+(
+  out=$(mktemp -d) || exit 1
+  trap 'rm -rf "$out"' EXIT
+  (cd web && bun run build --outDir "$out") && bun scripts/verify_static_assets.mjs "$out" static
+)
 ```
 
 ---

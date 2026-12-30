@@ -87,6 +87,38 @@ func TestPythonPortRootIndexAndMissingAssetsFallback(t *testing.T) {
 	}
 }
 
+// The embedded and on-disk shells both support HEAD and ranges. A date
+// validator for an older deployment must never hide a new entry point.
+func TestConsoleIndexHTTPMetadata(t *testing.T) {
+	for _, source := range []string{"disk", "embedded"} {
+		t.Run(source, func(t *testing.T) {
+			if source == "embedded" && nativeUI == nil {
+				t.Skip("embedded console requires a native build")
+			}
+			s, _ := newTestServer(t, "")
+			if source == "embedded" {
+				s.native = &mockLauncher{}
+			}
+			h := s.Handler()
+			get := httptest.NewRequest("GET", "/", nil)
+			get.Header.Set("If-Modified-Since", "Fri, 31 Dec 9999 23:59:59 GMT")
+			full := httptest.NewRecorder()
+			h.ServeHTTP(full, get)
+			head := httptest.NewRecorder()
+			h.ServeHTTP(head, httptest.NewRequest("HEAD", "/", nil))
+			if full.Code != 200 || full.Body.Len() < 5 || head.Code != 200 || head.Body.Len() != 0 || head.Result().ContentLength != int64(full.Body.Len()) {
+				t.Fatalf("conditional GET %d/%d bytes, HEAD %d/%v", full.Code, full.Body.Len(), head.Code, head.Header())
+			}
+			part := httptest.NewRecorder()
+			get.Header.Set("Range", "bytes=0-4")
+			h.ServeHTTP(part, get)
+			if part.Code != http.StatusPartialContent || !bytes.Equal(part.Body.Bytes(), full.Body.Bytes()[:5]) {
+				t.Fatalf("range: status %d, length %d", part.Code, part.Body.Len())
+			}
+		})
+	}
+}
+
 func TestPythonPortReadinessUsesConsoleGate(t *testing.T) {
 	s, _ := newTestServer(t, "admin-fixture")
 	h := s.Handler()

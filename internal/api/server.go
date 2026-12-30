@@ -16,9 +16,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -220,7 +220,7 @@ func (s *Server) handleAccountsOrSPA(w http.ResponseWriter, r *http.Request) {
 	// Python serves this namespace as SPA navigation only for browser HTML;
 	// JSON and mixed Accept requests always use the authenticated API.
 	w.Header().Set("Cache-Control", "no-store")
-	if browserNavigation(r) && s.serveSPA(w, r, "index.html") {
+	if browserNavigation(r) && s.serveUIFile(w, r, "index.html", true) {
 		return
 	}
 	s.requireWebAuth(s.handleAccounts)(w, r)
@@ -899,7 +899,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		}
 		// Python serves its index at the exact root regardless of Accept,
 		// and falls back to the API message if static files are not installed.
-		if s.serveSPA(w, r, "index.html") {
+		if s.serveUIFile(w, r, "index.html", true) {
 			return
 		}
 		s.writeJSON(w, 200, map[string]any{"message": "AI Studio API Web UI"})
@@ -920,35 +920,9 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if !s.serveSPA(w, r, "index.html") {
+	if !s.serveUIFile(w, r, "index.html", true) {
 		http.NotFound(w, r)
 	}
-}
-
-// serveSPA returns false without modifying the response if no index exists.
-func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, name string) bool {
-	var data []byte
-	var err error
-	if s.native != nil {
-		data, err = fs.ReadFile(nativeUI, "static/"+name)
-	} else {
-		root, errOpen := os.OpenRoot(s.staticDir())
-		if errOpen != nil {
-			return false
-		}
-		defer root.Close()
-		data, err = root.ReadFile(name)
-	}
-	if err != nil {
-		return false
-	}
-	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
-	}
-	return true
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -971,6 +945,17 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if !s.serveUIFile(w, r, rel, false) {
+		http.NotFound(w, r)
+	}
+}
+
+// Only Vite's assets/[name]-[hash].[ext] paths have versioned URLs.
+var fingerprintedUIAsset = regexp.MustCompile(`^assets/[^/]+-[A-Za-z0-9_-]{8}\.[^./]+$`)
+
+// The root and SPA routes use the same file server as the public asset aliases.
+// On failure leave the response untouched so each route can choose its fallback.
+func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string, shell bool) bool {
 	var f fs.File
 	var err error
 	if s.native != nil {
@@ -978,30 +963,34 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	} else {
 		root, errOpen := os.OpenRoot(s.staticDir())
 		if errOpen != nil {
-			http.NotFound(w, r)
-			return
+			return false
 		}
 		defer root.Close()
 		f, err = root.Open(rel)
 	}
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return false
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	reader, ok := f.(io.ReadSeeker)
 	if err != nil || fi.IsDir() || !ok {
-		http.NotFound(w, r)
-		return
+		return false
 	}
 	w.Header().Set("Content-Type", contentType(rel))
-	if strings.EqualFold(filepath.Ext(rel), ".html") {
-		w.Header().Set("Cache-Control", "no-cache")
-	} else {
+	modified := fi.ModTime()
+	switch {
+	case shell:
+		// Always send the current entry point, even across same-second deployments.
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+		modified = time.Time{}
+	case !strings.EqualFold(filepath.Ext(rel), ".html") && fingerprintedUIAsset.MatchString(rel):
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	default:
+		w.Header().Set("Cache-Control", "no-cache")
 	}
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), reader)
+	http.ServeContent(w, r, fi.Name(), modified, reader)
+	return true
 }
 
 func contentType(path string) string {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the setup entrypoint without installing packages or using the network.
+# Exercise setup and local output paths without installing packages or using the network.
 set -euo pipefail
 setup=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/setup-env.sh
 tmp=$(mktemp -d)
@@ -37,3 +37,13 @@ bash "$setup" >"$tmp/output" 2>&1
 
 # A relative invocation must not search the caller's CDPATH or capture cd output.
 (cd "$EXPECTED_PWD" && CDPATH=. PREFIX='' bash scripts/setup-env.sh) >"$tmp/output" 2>&1
+
+# With an output directory containing spaces, clean must remove only that directory.
+(
+  mkdir "$tmp/make-output"
+  cd "$tmp/make-output"
+  mkdir neighbor output 'neighbor output'
+  touch neighbor/keep output/keep 'neighbor output/built'
+  make -f "$EXPECTED_PWD/Makefile" BIN_DIR='neighbor output' clean
+  [[ -f neighbor/keep && -f output/keep && ! -e 'neighbor output' ]]
+)

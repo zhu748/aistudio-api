@@ -92,7 +92,7 @@ jobs:
         run: test -z "$(gofmt -l *.go cmd internal)"
       - name: Run go vet
         run: go vet ./cmd/... ./internal/...
-      - name: Test local toolchain detection
+      - name: Test local toolchain detection and output paths
         run: bash scripts/test_setup_env.sh
       - name: Test runtime entrypoint initialization
         run: bash scripts/test_docker_entrypoint.sh
@@ -129,14 +129,11 @@ jobs:
       - name: Test static asset comparison
         working-directory: .
         run: node --test scripts/verify_static_assets.test.mjs
-      - name: Preserve Committed Static Assets
-        working-directory: .
-        run: cp -a static "$RUNNER_TEMP/aistudio-api-committed-static"
       - name: Type-check and Build Web Production Assets
-        run: bun run build
+        run: bun run build --outDir "$RUNNER_TEMP/aistudio-api-built-static"
       - name: Verify Committed Static Assets Match Build Content
         working-directory: .
-        run: bun scripts/verify_static_assets.mjs static "$RUNNER_TEMP/aistudio-api-committed-static"
+        run: bun scripts/verify_static_assets.mjs "$RUNNER_TEMP/aistudio-api-built-static" static
 
   bridge-check:
     name: Proxy Bridge Unit Tests

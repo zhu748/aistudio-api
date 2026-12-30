@@ -31,7 +31,12 @@ func (s *Store) encodedSummaryPage(ctx context.Context, page, pageSize int, filt
 // Use the production open/close path and isolate each fixture on disk.
 func newTestHistory(t testing.TB, days, maxRows int) *Store {
 	t.Helper()
-	s := New(filepath.Join(t.TempDir(), "history.sqlite3"), true, days, maxRows)
+	return openTestHistory(t, filepath.Join(t.TempDir(), "history.sqlite3"), days, maxRows)
+}
+
+func openTestHistory(t testing.TB, path string, days, maxRows int) *Store {
+	t.Helper()
+	s := New(path, true, days, maxRows)
 	t.Cleanup(s.Close)
 	if s.db == nil {
 		t.Fatal("history database unavailable")
@@ -73,9 +78,7 @@ func TestSummaryProjectionMatchesRecordContract(t *testing.T) {
 }
 
 func TestSQLiteHistoryRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "requests.sqlite3")
-	s := New(path, true, 7, 1000)
-	defer s.Close()
+	s := newTestHistory(t, 7, 1000)
 	s.Finish(Record{RequestID: "r1", StartedAt: float64(time.Now().Unix()) - 100, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "success", StatusCode: 200, Protocol: "gemini", ElapsedMs: new(120.0)})
 	s.Finish(Record{RequestID: "r2", StartedAt: float64(time.Now().Unix()) - 50, Model: "gemini-3.7-flash", AccountID: "acc1", KeyID: "k1", Result: "error", StatusCode: 500, Protocol: "openai", ElapsedMs: new(900.0)})
 
@@ -252,11 +255,9 @@ func TestInterruptedRecoveryRollsBackOnWriteFailure(t *testing.T) {
 
 func TestRecoverInterrupted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.sqlite3")
-	s := New(path, true, 7, 1000)
-	defer s.Close()
+	s := openTestHistory(t, path, 7, 1000)
 	s.Begin(Record{RequestID: "run1", StartedAt: float64(time.Now().Unix()), Model: "m", Result: "running"})
-	s2 := New(path, true, 7, 1000)
-	defer s2.Close()
+	s2 := openTestHistory(t, path, 7, 1000)
 	if r, ok := s2.Get("run1"); !ok || r.Result != "interrupted" {
 		t.Fatalf("expected interrupted after reload, got %+v ok=%v", r, ok)
 	}
@@ -279,8 +280,7 @@ func TestHistoryAppliesRetentionOnReopen(t *testing.T) {
 		t.Fatalf("age retention on reopen: expired row found=%v, recent row found=%v", expired, retained)
 	}
 
-	reopened := New(path, true, 7, 1)
-	defer reopened.Close()
+	reopened := openTestHistory(t, path, 7, 1)
 	items, total, err := reopened.QueryPage(context.Background(), 1, 10, QueryFilters{})
 	if err != nil || total != 1 || len(items) != 1 || items[0].RequestID != "newest" {
 		t.Fatalf("reopened history: items=%+v total=%d err=%v", items, total, err)

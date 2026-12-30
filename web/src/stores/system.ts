@@ -114,7 +114,8 @@ export const useSystemStore = defineStore('system', () => {
     if (statsRange.value === 'custom') {
       const since = historyTimeBound(customSince.value)
       const until = historyTimeBound(customUntil.value)
-      if (!since || !until || Number(since) > Number(until)) {
+      // The metrics API treats zero as an omitted bound, not a fixed epoch.
+      if (!since || !until || Number(since) <= 0 || Number(since) > Number(until)) {
         const msg = since === null || until === null
           ? invalidLocalTime(since === null)
           : '请选择有效的开始和结束时间'

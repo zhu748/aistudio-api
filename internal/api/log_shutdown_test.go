@@ -33,6 +33,7 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 		{"ring", "/api/logs?request_id=req_shutdown", `"logs":[`},
 		{"archive", "/api/logs/history?request_id=req_shutdown&items_only=true", `"items":[`},
 		{"detail", "/api/requests/req_shutdown", "req_shutdown"},
+		{"stats", "/stats", `"models":{`},
 		{"page", "/api/requests?page_size=4", `"items":[`},
 	} {
 		for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
@@ -40,6 +41,9 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 				app, _ := newTestServer(t, "fixture")
 				defer app.StartShutdown()
 				app.Settings.StreamSendTimeout = 10
+				if tc.name == "stats" {
+					app.Stats.Record("fixture", "success", nil, strings.Repeat("x", 1<<20))
+				}
 				if tc.name == "detail" {
 					app.History.Finish(history.Record{
 						RequestID: "req_shutdown", StartedAt: float64(time.Now().Unix()),

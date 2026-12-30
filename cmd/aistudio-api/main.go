@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -58,26 +59,22 @@ func parseServerArgs(args []string, output io.Writer) (int, error) {
 	}
 	flags := flag.NewFlagSet("aistudio-api [server]", flag.ContinueOnError)
 	flags.SetOutput(output)
-	port := flags.Int("port", 0, "listen port (defaults to the configured port)")
+	port := -1
+	flags.Func("port", "listen port (defaults to the configured port)", func(raw string) error {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 65535 {
+			return errors.New("port must be a decimal number in the range 0–65535")
+		}
+		port = n
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return 0, err
 	}
 	if flags.NArg() != 0 && (leadingServer || flags.NArg() != 1 || flags.Arg(0) != "server") {
 		return 0, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	if *port < 0 || *port > 65535 {
-		return 0, fmt.Errorf("port must be in the range 0–65535")
-	}
-	specified := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "port" {
-			specified = true
-		}
-	})
-	if !specified {
-		return -1, nil
-	}
-	return *port, nil
+	return port, nil
 }
 
 func run(portOverride int) error {

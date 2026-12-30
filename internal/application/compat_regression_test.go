@@ -69,26 +69,6 @@ func TestUsageMetadataPresence(t *testing.T) {
 	}
 }
 
-func TestStatsSnapshotOwnsItsValuesAcrossSaveAndReload(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "stats.json")
-	stats := NewStats(path, true, "UTC")
-	stats.Record("models/fixture", "success", map[string]any{"total_tokens": 9}, "STOP")
-
-	item := stats.Snapshot()["fixture"]
-	lastUsed := *item.LastUsed
-	*item.LastUsed = "mutated timestamp"
-	item.FinishReasons["STOP"] = 999
-	if err := stats.Save(); err != nil {
-		t.Fatal(err)
-	}
-	reloaded := NewStats(path, true, "UTC")
-	reloaded.Load()
-	saved := reloaded.Snapshot()["fixture"]
-	if saved.LastUsed == nil || *saved.LastUsed != lastUsed || saved.FinishReasons["STOP"] != 1 || saved.TotalTokens != 9 {
-		t.Fatalf("persisted statistics changed through a snapshot: %+v", saved)
-	}
-}
-
 func TestResponsesFailureRetainsResponseMetadataAndCompletedItems(t *testing.T) {
 	frames := closedFrames(
 		map[string]any{
@@ -496,7 +476,7 @@ func TestResponseCodeTupleFields(t *testing.T) {
 	}
 }
 
-func TestMediaSSRFAndDataURLAndResponseEnumsAndStats(t *testing.T) {
+func TestMediaSSRFAndDataURLAndResponseEnums(t *testing.T) {
 	// SSRF protection: loopback server must be blocked.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("secret"))
@@ -522,12 +502,6 @@ func TestMediaSSRFAndDataURLAndResponseEnumsAndStats(t *testing.T) {
 		t.Fatalf("unexpected code execution encoding: %#v", part)
 	}
 
-	// Recorded model IDs must be normalized before taking a snapshot.
-	st := NewStats("", false, "UTC")
-	st.Record("models/gemini-3.7-flash", "success", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, "STOP")
-	if got := st.Snapshot()["gemini-3.7-flash"]; got.TotalTokens != 15 || got.Requests != 1 {
-		t.Fatalf("expected counters for normalized model id, got %#v", got)
-	}
 }
 
 func TestResponsesBudgetKeepsOnlyAdmittedStreamOutput(t *testing.T) {

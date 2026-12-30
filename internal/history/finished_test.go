@@ -38,8 +38,7 @@ func TestFinishedIndexMigratesExistingHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		store := New(path, true, 7, 1000)
-		t.Cleanup(store.Close)
+		store := openTestHistory(t, path, 7, 1000)
 		filter := QueryFilters{AccountID: "__unknown__", Protocol: "openai", Search: "Legacy", Retried: true, MinElapsed: 100}
 		items, total, err := store.encodedSummaryPage(t.Context(), 1, 50, filter)
 		if err != nil || len(items) != 1 || total != 1 || strings.Contains(string(items[0]), "client request") {
@@ -176,8 +175,7 @@ func TestHistorySummariesExposeDeliveryState(t *testing.T) {
 
 func TestDashboardCountsExpiredReceiptAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.sqlite3")
-	s := New(path, true, 7, 1000)
-	t.Cleanup(s.Close)
+	s := openTestHistory(t, path, 7, 1000)
 	now := float64(time.Now().Unix() - 1)
 	s.Finish(Record{RequestID: "pending", StartedAt: now, Result: "success",
 		ProducerResult: "success", DeliveryState: "awaiting_delivery"})
@@ -190,8 +188,7 @@ func TestDashboardCountsExpiredReceiptAfterRestart(t *testing.T) {
 	}
 	check(0)
 	s.Close()
-	s = New(path, true, 7, 1000)
-	t.Cleanup(s.Close)
+	s = openTestHistory(t, path, 7, 1000)
 	check(1)
 	if r, ok := s.Get("pending"); !ok || r.DeliveryState != "expired" || r.Result != "cancelled" {
 		t.Fatalf("missing expiry on restart: %+v", r)

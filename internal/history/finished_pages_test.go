@@ -16,15 +16,7 @@ import (
 
 func TestFinishedPageIndexMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.sqlite3")
-	open := func() *Store {
-		t.Helper()
-		s := New(path, true, 7, 1000)
-		t.Cleanup(s.Close)
-		if s.db == nil {
-			t.Fatal("history unavailable")
-		}
-		return s
-	}
+	open := func() *Store { return openTestHistory(t, path, 7, 1000) }
 	now := float64(time.Now().Unix())
 	store := open()
 	for _, r := range []Record{
