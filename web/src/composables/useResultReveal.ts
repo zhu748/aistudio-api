@@ -37,12 +37,15 @@ export function useResultReveal(displayed: WatchSource) {
       window.addEventListener(event, cancel, { capture: true, passive: true, signal })
     }
     horizontal?.addEventListener('scroll', cancel, { signal })
-    window.addEventListener('scroll', checkScroll, { signal })
+    window.addEventListener('scroll', checkScroll, { capture: !!pane, signal })
     window.addEventListener('blur', cancel, { signal })
-    return function claim() {
+    return function claim(unchangedRows = false) {
       if (signal.aborted) return false
+      // Failure doesn't replace displayed rows or trigger the pre-render scroll check.
+      if (unchangedRows) checkScroll()
+      const allowed = !signal.aborted && !document.hidden && session === getTokenGeneration()
       cancel()
-      return !document.hidden && session === getTokenGeneration()
+      return allowed
     }
   }
 }

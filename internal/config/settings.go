@@ -89,9 +89,6 @@ func envDumpBool(defaultValue bool, names ...string) bool {
 }
 
 func parseEnvBool(raw string, defaultValue, allowDump bool) bool {
-	if raw == "" {
-		return defaultValue
-	}
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "0", "false", "no", "off", "n", "f":
 		return false
@@ -128,13 +125,7 @@ func envFloat(def float64, names ...string) float64 {
 }
 
 func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
+	return min(max(v, lo), hi)
 }
 
 func loadEnvAPIKeys() map[string]struct{} {
@@ -315,9 +306,7 @@ func (k KeepaliveSettings) WithEnvironment() KeepaliveSettings {
 			k.Interval = clampInt(n, 5, 86400)
 		}
 	}
-	if raw := strings.TrimSpace(env("AISTUDIO_KEEPALIVE_ALLOW_PRIVATE")); raw != "" {
-		k.AllowPrivate = envBool(k.AllowPrivate, "AISTUDIO_KEEPALIVE_ALLOW_PRIVATE")
-	}
+	k.AllowPrivate = envBool(k.AllowPrivate, "AISTUDIO_KEEPALIVE_ALLOW_PRIVATE")
 	return k
 }
 
@@ -464,6 +453,10 @@ func decodeYAML(raw []byte) (map[string]any, *yaml.Node, error) {
 	var syntax yaml.Node
 	var doc map[string]any
 	if err := dec.Decode(&syntax); err == nil {
+		root := syntax.Content[0]
+		if root.Kind != yaml.MappingNode && !(root.ShortTag() == "!!null" && root.Value == "") {
+			return nil, nil, errors.New("config.yaml must contain a mapping")
+		}
 		if err := syntax.Decode(&doc); err != nil {
 			return nil, nil, err
 		}

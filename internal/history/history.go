@@ -422,12 +422,6 @@ func (row *exportRow) Scan(src any) error {
 	return nil
 }
 
-// JSON null unmarshals into a struct without error. It is not a record,
-// either in a detail response or in a download.
-func decodeDocument(payload []byte, dst any) bool {
-	return !bytes.Equal(bytes.TrimSpace(payload), []byte("null")) && json.Unmarshal(payload, dst) == nil
-}
-
 // Keep unknown legacy fields (including exact JSON numbers) while masking
 // known diagnostic fields. Preserve unchanged rows verbatim, including their
 // original byte count; re-encode when duplicate keys could conceal a secret.
@@ -542,13 +536,6 @@ func (r *Record) prepareRecord() {
 	}
 }
 
-func (r *Record) ensureUsage() {
-	// Callers expect a map, but empty usage is omitted on disk.
-	if r.Usage == nil {
-		r.Usage = map[string]any{}
-	}
-}
-
 // encodePayload expects a record with its diagnostic fields already masked.
 func (r Record) encodePayload() string {
 	// Encode directly into the string passed to SQLite. Marshal followed
@@ -586,9 +573,6 @@ func (s *Store) deleteExpiredBatchLocked(cutoff float64) (int64, error) {
 }
 
 func (s *Store) deleteExcessBatchLocked() (int64, error) {
-	if s.db == nil || s.maxRows <= 0 {
-		return 0, nil
-	}
 	// For small limits, find the last retained key in the ordering index.
 	// Avoid recounting a large legacy database after every 200 deletions.
 	if s.maxRows <= historyBatchSize {
@@ -605,10 +589,8 @@ func (s *Store) deleteExcessBatchLocked() (int64, error) {
 	)`, historyBatchSize, s.maxRows)
 }
 
+// Cleanup runs only on an open store. Close joins the worker before closing db.
 func (s *Store) deleteRetentionBatchLocked(query string, args ...any) (int64, error) {
-	if s.db == nil {
-		return 0, nil
-	}
 	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return 0, err
@@ -684,47 +666,35 @@ func (s *Store) drainCleanup() {
 	cutoff := float64(now.Unix()) - float64(s.days)*86400
 
 	s.lockWrite()
-	if s.db != nil && now.Sub(s.lastCleanup) > 60*time.Second {
+	if now.Sub(s.lastCleanup) > 60*time.Second {
 		s.lastCleanup = now
 		runExpired = true
 	}
 	s.unlockWrite()
 
-	if runExpired {
+	trim := func(batch func() (int64, error), name string) bool {
 		for {
 			s.lockWrite()
-			n, err := s.deleteExpiredBatchLocked(cutoff)
+			n, err := batch()
 			s.unlockWrite()
 			if err != nil {
-				logging.Warning("history", "定时清理过期请求历史失败: %v", err)
-				return
+				logging.Warning("history", "定时清理%s请求历史失败: %v", name, err)
+				return false
 			}
 			removed += n
 			if n < historyBatchSize {
-				break
+				return true
 			}
 			if !s.pauseCleanupBatch() {
-				return
+				return false
 			}
 		}
 	}
-	if s.maxRows > 0 {
-		for {
-			s.lockWrite()
-			n, err := s.deleteExcessBatchLocked()
-			s.unlockWrite()
-			if err != nil {
-				logging.Warning("history", "定时清理超量请求历史失败: %v", err)
-				return
-			}
-			removed += n
-			if n < historyBatchSize {
-				break
-			}
-			if !s.pauseCleanupBatch() {
-				return
-			}
-		}
+	if runExpired && !trim(func() (int64, error) { return s.deleteExpiredBatchLocked(cutoff) }, "过期") {
+		return
+	}
+	if s.maxRows > 0 && !trim(s.deleteExcessBatchLocked, "超量") {
+		return
 	}
 	// Leave small routine trims to SQLite's automatic WAL checkpoint.
 	if removed >= historyBatchSize {
@@ -734,9 +704,7 @@ func (s *Store) drainCleanup() {
 		default:
 		}
 		s.lockWrite()
-		if s.db != nil {
-			_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
-		}
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
 		s.unlockWrite()
 	}
 }
@@ -744,7 +712,10 @@ func (s *Store) drainCleanup() {
 // Begin records a running request.
 func (s *Store) Begin(r Record) {
 	r.prepareBorrowedRecord()
-	r.ensureUsage()
+	// Callers expect a map, but empty usage is omitted on disk.
+	if r.Usage == nil {
+		r.Usage = map[string]any{}
+	}
 	s.lockWrite()
 	defer s.unlockWrite()
 	err := s.insert(&r)
@@ -1119,21 +1090,19 @@ func decodeRecord(payload []byte) (Record, bool) {
 		FirstContentMs storedMillis             `json:"first_content_ms"`
 		GenerationMs   storedMillis             `json:"generation_ms"`
 	}
-	if !decodeDocument(payload, &row) {
+	// Unmarshal accepts null as a zero-valued struct, but it is not a record.
+	if bytes.Equal(bytes.TrimSpace(payload), []byte("null")) || json.Unmarshal(payload, &row) != nil {
 		return Record{}, false
 	}
 	record := row.Record
 	record.ElapsedMs, record.FirstByteMs = row.ElapsedMs.value, row.FirstByteMs.value
 	record.FirstThoughtMs, record.FirstContentMs = row.FirstThoughtMs.value, row.FirstContentMs.value
 	record.GenerationMs = row.GenerationMs.value
-	if row.Usage != nil {
-		record.Usage = make(map[string]any, len(row.Usage))
-		for k, v := range row.Usage {
-			record.Usage[k] = v.value
-		}
+	record.Usage = make(map[string]any, len(row.Usage))
+	for k, v := range row.Usage {
+		record.Usage[k] = v.value
 	}
 	record.prepareRecord()
-	record.ensureUsage()
 	return record, true
 }
 
@@ -1170,6 +1139,11 @@ type summaryData struct {
 type storedCounter struct{ value any }
 
 func (c *storedCounter) UnmarshalJSON(raw []byte) error {
+	// SQLite writes a null for every missing counter in the projection.
+	if raw[0] == 'n' {
+		c.value = nil
+		return nil
+	}
 	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
 		c.value = n
 		return nil

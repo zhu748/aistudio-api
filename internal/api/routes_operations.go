@@ -241,6 +241,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.History == nil {
 		s.writeJSON(w, 503, map[string]any{"detail": "请求历史存储未初始化"})
 		return
@@ -250,6 +251,10 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "" || path == "/":
 		if r.Method == http.MethodDelete {
+			if r.URL.RawQuery != "" {
+				s.writeError(w, 400, "clearing history does not accept filters", "INVALID_ARGUMENT")
+				return
+			}
 			removed, err := s.History.ClearContext(r.Context())
 			if err != nil {
 				s.writeHistoryError(w, r.Context(), err, "无法清空请求历史")
@@ -312,7 +317,6 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		active := s.History.Active()
 		nowMs := time.Now().UnixMilli()
-		w.Header().Set("Cache-Control", "no-store")
 		if summaryOnly {
 			out := make([]history.RequestSummary, len(active))
 			for i := range active {
@@ -338,7 +342,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
-		result, err := s.History.DashboardMetricsContext(r.Context(), since, until, lookback, query.text("model", 0), query.text("account_id", 0))
+		result, err := s.History.DashboardMetricsContext(r.Context(), since, until, lookback, query.values["model"], query.values["account_id"])
 		if err != nil {
 			if errors.Is(err, history.ErrBadRange) {
 				s.writeJSON(w, 400, map[string]any{"message": err.Error(), "type": "bad_request"})
@@ -375,16 +379,10 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		s.handleHistoryExport(w, r)
 	case path == "/upstream-snapshots":
 		if r.Method == http.MethodDelete {
-			// Only an omitted filter defaults to deleting all snapshots.
-			scope := "all"
-			if raw := r.URL.RawQuery; raw != "" {
-				params, err := url.ParseQuery(raw)
-				scopes := params["scope"]
-				if err != nil || len(params) != 1 || len(scopes) != 1 || (scopes[0] != "all" && scopes[0] != "success") {
-					s.writeJSON(w, 400, map[string]any{"detail": "scope must be all or success"})
-					return
-				}
-				scope = scopes[0]
+			scope := clearOption(r.URL.RawQuery, "scope", "all")
+			if scope != "all" && scope != "success" {
+				s.writeJSON(w, 400, map[string]any{"detail": "scope must be all or success"})
+				return
 			}
 			s.writeJSON(w, 200, map[string]any{"ok": true, "scope": scope, "removed": upstreamdump.Clear(scope)})
 			return
@@ -418,7 +416,6 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 					s.applyLiveProgress(&rec, time.Now().UnixMilli())
 				}
 				labels.prepareDetail(&rec)
-				w.Header().Set("Cache-Control", "no-store")
 				s.writeReportJSON(w, r, rec)
 				return
 			case action == "payload":
@@ -444,13 +441,11 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 					}
 					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(file.Name())+"\"")
-					w.Header().Set("Cache-Control", "no-store")
 					s.writeDownload(w, r, func(out http.ResponseWriter) {
 						http.ServeContent(out, r, file.Name(), info.ModTime(), file)
 					})
 					return
 				}
-				w.Header().Set("Cache-Control", "no-store")
 				snapshot, ok := upstreamdump.ReadPreview(id)
 				if !ok {
 					s.writeJSON(w, 200, map[string]any{
@@ -472,12 +467,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSnapshotInventory(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	stop := context.AfterFunc(s.lifetime, cancel)
-	defer stop()
+	ctx, done := s.reportContext(r.Context())
+	defer done()
 
-	w.Header().Set("Cache-Control", "no-store")
 	stats, err := upstreamdump.Stats(ctx)
 	switch {
 	case s.lifetime.Err() != nil:
@@ -545,8 +537,8 @@ func (s *Server) writeHistoryError(w http.ResponseWriter, ctx context.Context, e
 func (s *Server) requestHistoryFilters(query *operationalQuery) history.QueryFilters {
 	filters := history.QueryFilters{
 		Retried: query.boolean("retried"),
-		Model:   query.text("model", 0), AccountID: query.text("account_id", 0), KeyID: query.text("key_id", 0),
-		Result: query.text("result", 0), Search: query.text("search", 256), Protocol: query.text("protocol", 0),
+		Model:   query.values["model"], AccountID: query.values["account_id"], KeyID: query.values["key_id"],
+		Result: query.values["result"], Search: query.historySearch(), Protocol: query.values["protocol"],
 		MinElapsed: query.nonnegative("min_elapsed_ms"),
 		Since:      query.nonnegative("since"), Until: query.nonnegative("until"),
 	}
@@ -573,17 +565,14 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.exporting.CompareAndSwap(false, true) {
 		w.Header().Set("Retry-After", "1")
-		w.Header().Set("Cache-Control", "no-store")
 		s.writeJSON(w, 429, map[string]any{"detail": "已有历史导出正在进行"})
 		return
 	}
 	defer s.exporting.Store(false)
 
 	// Stop preparing the snapshot or writing it when the process shuts down.
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	stopShutdown := context.AfterFunc(s.lifetime, cancel)
-	defer stopShutdown()
+	ctx, done := s.reportContext(r.Context())
+	defer done()
 
 	file, err := os.CreateTemp(s.Settings.DataDir, ".history-export-*.json")
 	if err != nil {
@@ -617,7 +606,6 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("X-AIStudio-Export-Count", strconv.Itoa(result.Count))
@@ -635,10 +623,19 @@ func (s *Server) writeReportJSON(w http.ResponseWriter, r *http.Request, v any) 
 }
 
 func (s *Server) writeDownload(w http.ResponseWriter, r *http.Request, send func(http.ResponseWriter)) {
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
+	s.serveReport(w, r, func(ctx context.Context) { s.writeDownloadContext(ctx, w, send) })
+}
+
+// Reports end on either a canceled request or server shutdown.
+func (s *Server) reportContext(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
 	stop := context.AfterFunc(s.lifetime, cancel)
-	defer stop()
+	return ctx, func() { stop(); cancel() }
+}
+
+func (s *Server) serveReport(w http.ResponseWriter, r *http.Request, send func(context.Context)) {
+	ctx, done := s.reportContext(r.Context())
+	defer done()
 	if s.lifetime.Err() != nil {
 		w.Header().Del("Content-Disposition")
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "服务正在关闭"})
@@ -649,7 +646,7 @@ func (s *Server) writeDownload(w http.ResponseWriter, r *http.Request, send func
 		s.writeHistoryError(w, ctx, err, "无法发送记录")
 		return
 	}
-	s.writeDownloadContext(ctx, w, send)
+	send(ctx)
 }
 
 // watchWriteDeadline bounds each management stream write and interrupts a
@@ -742,7 +739,6 @@ func (s *Server) writeDownloadContext(ctx context.Context, w http.ResponseWriter
 }
 
 func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, rec history.Record) {
-	w.Header().Set("Cache-Control", "no-store")
 	query := parseOperationalQuery(r)
 	isDownload, preview := query.boolean("download"), query.boolean("preview")
 	if !s.validOperationalQuery(w, query) {

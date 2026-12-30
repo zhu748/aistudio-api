@@ -22,8 +22,7 @@ interface ActiveTask {
   failureCount: number
 }
 
-// 用 Set 而非以 key 为键的 Map：以 key 为键时两个同 key 消费者会互相覆盖
-// 注册项，先卸载者还会无条件删掉共享条目，使另一个的计时器不再被页面隐藏冻结。
+// Each mounted consumer owns its timer, even when callbacks are shared.
 const activeTasks = new Set<ActiveTask>()
 
 function onVisibilityChange() {
@@ -66,10 +65,9 @@ async function runTask(task: ActiveTask) {
 function scheduleNext(task: ActiveTask, initialDelay?: number) {
   if (!activeTasks.has(task) || task.timer !== undefined || task.running || document.hidden) return
 
-  let delay = initialDelay ?? task.intervalMs
-  if (task.failureCount > 1) {
-    delay = Math.min(task.intervalMs * Math.pow(1.5, task.failureCount - 1), maxBackoffMs)
-  }
+  const delay = task.failureCount > 1
+    ? Math.min(task.intervalMs * 1.5 ** (task.failureCount - 1), maxBackoffMs)
+    : initialDelay ?? task.intervalMs
 
   task.timer = window.setTimeout(() => {
     task.timer = undefined
@@ -107,8 +105,9 @@ export function usePolling(
   activeTasks.add(task)
 
   if (!document.hidden) {
-    if (options.immediate !== false && !options.initialDelayMs) void runTask(task)
-    else scheduleNext(task, options.initialDelayMs)
+    const delay = options.initialDelayMs
+    if (options.immediate === false || delay) scheduleNext(task, delay)
+    else void runTask(task)
   }
 
   onUnmounted(() => {

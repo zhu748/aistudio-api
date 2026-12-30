@@ -22,3 +22,15 @@ for spec in 'go version go1.27.4 linux/amd64|0|0' 'go version go1.26.9 linux/amd
   if [[ $result != "$expected" ]]; then cat "$tmp/output"; exit 1; fi
   if [[ $result != 0 ]] && grep -q '环境就绪' "$tmp/output"; then exit 1; fi
 done
+
+# A residual dpkg record (e.g. package removed with config files left) is not installed.
+printf '#!/bin/sh\necho "$*" >>"$PKG_CALLS"\n' >"$tmp/pkg"
+cat >"$tmp/dpkg-query" <<'SH2'
+#!/bin/sh
+[ "$2" = '-f=${db:Status-Status}' ] || exit 1
+if [ "$3" = ca-certificates ]; then printf 'config-files'; else printf 'installed'; fi
+SH2
+chmod +x "$tmp/dpkg-query" "$tmp/pkg"
+export PREFIX=/data/data/com.termux/files/usr VERSION='go version go1.27.4 linux/arm64' RETURN=0 PKG_CALLS="$tmp/packages"
+bash "$setup" >"$tmp/output" 2>&1
+[[ $(<"$PKG_CALLS") == $'update -y\ninstall -y ca-certificates' ]]

@@ -473,11 +473,11 @@ test('active rows and filter submissions use the same inclusive decimal window a
   ui.active[0].reply({ items, total: items.length })
   await flush()
   expect(ui.state.visibleActive.value).toEqual(items.slice(1, 3))
-  await ui.navigate({ ...raw, until: '0_0' })
+  await ui.navigate({ ...raw, until: '0_0.0e-999' })
   expect(ui.state.visibleActive.value).toEqual(items.slice(1))
   ui.state.filters.value.search = 'fixture'
   await ui.state.apply()
-  expect(ui.queries()).toEqual({ ...raw, until: '0_0', search: 'fixture' })
+  expect(ui.queries()).toEqual({ ...raw, until: '0_0.0e-999', search: 'fixture' })
 })
 
 test('slow requests use the same decimal threshold for the checkbox and active rows without rewriting deep links', async () => {
@@ -625,7 +625,7 @@ test('empty, bare or invalid numeric filters cannot become an unfiltered read on
   ui.active[0].reply({ items: [current], total: 1 })
   await flush()
   for (const key of ['since', 'until', 'min_elapsed_ms']) {
-    for (const value of [null, '', ' ', '-1', 'wrong', '0x1', '1e999', '\uFEFF10']) {
+    for (const value of [null, '', ' ', '-1', 'wrong', '0x1', '1e999', '1e-999', '-9e-900', '\uFEFF10']) {
       await ui.navigate({ [key]: ['0', value] })
       expect(ui.historyParams.at(-1)?.getAll(key)).toEqual([value ?? ''])
       expect(ui.state.params().getAll(key)).toEqual([value ?? ''])

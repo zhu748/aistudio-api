@@ -177,13 +177,15 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 		return Snapshot{}, err
 	}
 	output := rendered.String()
-	if strings.Contains(string(raw), "\r\n") && !strings.Contains(strings.ReplaceAll(string(raw), "\r\n", ""), "\n") {
-		output = strings.ReplaceAll(output, "\n", "\r\n")
+	newline := "\n"
+	if crlf := bytes.Count(raw, []byte("\r\n")); crlf > 0 && crlf == bytes.Count(raw, []byte("\n")) {
+		newline = "\r\n"
+		output = strings.ReplaceAll(output, "\n", newline)
 	}
 	if standaloneComments && len(raw) > 0 {
 		prefix := string(raw)
 		if !strings.HasSuffix(prefix, "\n") {
-			prefix += "\n"
+			prefix += newline
 		}
 		output = prefix + output
 	}

@@ -128,3 +128,22 @@ func BenchmarkHistoryDetailDiagnostics(b *testing.B) {
 		}
 	}
 }
+
+// The SQLite summary projection includes a null for every absent counter.
+func BenchmarkDecodeSummaryCounters(b *testing.B) {
+	for _, counters := range []string{
+		`"prompt_tokens":null,"completion_tokens":null,"total_tokens":null`,
+		`"prompt_tokens":12,"completion_tokens":2,"total_tokens":14`,
+	} {
+		b.Run(counters, func(b *testing.B) {
+			raw := []byte(`{"is_stream":1,` + counters + `}`)
+			b.ReportAllocs()
+			for b.Loop() {
+				var row summaryData
+				if err := json.Unmarshal(raw, &row); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

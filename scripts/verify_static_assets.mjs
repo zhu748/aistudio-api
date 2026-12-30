@@ -22,16 +22,12 @@ async function readTree(root) {
   const entries = []
 
   async function visit(directory) {
-    const children = await readdir(directory, { withFileTypes: true })
-    children.sort((left, right) => left.name.localeCompare(right.name))
-
-    for (const child of children) {
+    for (const child of await readdir(directory, { withFileTypes: true })) {
       const absolutePath = path.join(directory, child.name)
       if (child.isDirectory()) {
         await visit(absolutePath)
       } else if (child.isFile()) {
-        const relativePath = path.relative(root, absolutePath).split(path.sep).join('/')
-        entries.push(relativePath)
+        entries.push(path.relative(root, absolutePath).split(path.sep).join('/'))
       } else {
         throw new Error(`Unexpected non-regular asset: ${absolutePath}`)
       }
@@ -57,12 +53,13 @@ async function normalizedTree(root) {
     }
 
     let bytes = await readFile(path.join(root, entry))
-    if (textExtensions.has(path.extname(entry).toLowerCase())) {
+    const ext = path.extname(entry).toLowerCase()
+    if (textExtensions.has(ext)) {
       let content = decoder.decode(bytes)
       for (const [name, normalized] of replacements) {
         content = content.replaceAll(name, normalized)
       }
-      if (path.extname(entry).toLowerCase() === '.js') {
+      if (ext === '.js') {
         // Bun's minifier may emit either equivalent form for Vite's preload helper.
         content = content.replaceAll('new Error(`Unable to preload CSS for ${', 'Error(`Unable to preload CSS for ${')
       }

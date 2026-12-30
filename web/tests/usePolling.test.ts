@@ -163,6 +163,14 @@ test('deferred polls cap consecutive failures at one minute and reset on success
   expect(page.delays()).toEqual([])
 })
 
+test('mount schedules the initial remaining delay it actually observed', () => {
+  const page = clock()
+  let reads = 0
+  const unmount = mountPoll(async () => true, { get initialDelayMs() { return ++reads === 1 ? 350 : undefined } })
+  try { expect([reads, page.delays()]).toEqual([1, [350]]) }
+  finally { unmount(); page.restore() }
+})
+
 test('visibility refresh during initial delay lookup does not arm a second timer', async () => {
   const page = clock()
   const unmount = mountPoll(async () => true, {

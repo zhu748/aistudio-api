@@ -23,6 +23,8 @@ export function historyNumber(raw = '') {
   const decimal = numericToken(raw).replace(/(\d)_(?=\d)/g, '$1')
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return NaN
   const value = Number(decimal)
+  // Only a literal zero may disable a bound; a nonzero decimal can round to ±0.
+  if (value === 0 && !/^[+-]?[0.]+(?:e|$)/i.test(decimal)) return NaN
   return Number.isFinite(value) ? value : NaN
 }
 

@@ -31,24 +31,27 @@ func TestConfigRequiresOneYAMLDocumentAndKeepsLastGoodSnapshot(t *testing.T) {
 	if before.Document["setting"] != "original" {
 		t.Fatalf("single document was rejected: %+v", before)
 	}
-	if err := WriteYAML(multiple); err == nil {
-		t.Fatal("WriteYAML saved multiple documents")
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || string(raw) != old {
-		t.Fatalf("rejected write modified config: %q, err=%v", raw, err)
-	}
-	if err := os.WriteFile(path, []byte(multiple), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := Update(func(map[string]any) error {
-		t.Fatal("structured update attempted to rewrite a multi-document file")
-		return nil
-	}); err == nil {
-		t.Fatal("structured update accepted multiple YAML documents")
-	}
-	if snapshot := Read(); snapshot.Document["setting"] != "original" || snapshot.Revision != before.Revision {
-		t.Fatalf("discarded the last valid configuration: %+v", snapshot)
+	disk := old
+	for _, invalid := range []string{multiple, "null\n", "~\n", "[one, two]"} {
+		if err := WriteYAML(invalid); err == nil {
+			t.Fatalf("WriteYAML accepted %q", invalid)
+		}
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != disk {
+			t.Fatalf("rejected write modified config: %q, err=%v", raw, err)
+		}
+		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		disk = invalid
+		if err := Update(func(map[string]any) error {
+			t.Fatal("structured update attempted to rewrite invalid configuration")
+			return nil
+		}); err == nil {
+			t.Fatal("structured update accepted invalid configuration")
+		}
+		if snapshot := Read(); snapshot.Document["setting"] != "original" || snapshot.Revision != before.Revision {
+			t.Fatalf("discarded the last valid configuration after %q: %+v", invalid, snapshot)
+		}
 	}
 	if err := WriteYAML("setting: repaired\n"); err != nil {
 		t.Fatal(err)
@@ -344,7 +347,6 @@ func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
 		t.Fatal("initial configuration not loaded")
 	}
 	stop := make(chan struct{})
-	broken := make(chan Snapshot, 1)
 	var readers sync.WaitGroup
 	for range 4 {
 		readers.Go(func() {
@@ -356,10 +358,7 @@ func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
 				}
 				snap := Read()
 				if snap.Raw != old && snap.Raw != next {
-					select {
-					case broken <- snap:
-					default:
-					}
+					t.Errorf("runtime published a partially written generation: %q", snap.Raw)
 					return
 				}
 			}
@@ -368,11 +367,6 @@ func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
 	defer func() {
 		close(stop)
 		readers.Wait()
-		select {
-		case invalid := <-broken:
-			t.Errorf("runtime published a partially written generation: %q", invalid.Raw)
-		default:
-		}
 	}()
 	for i := range 128 {
 		raw := old
@@ -381,11 +375,6 @@ func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
 		}
 		if err := writeYAMLFile(path, []byte(raw), func(string, string) error { return syscall.EBUSY }); err != nil {
 			t.Fatal(err)
-		}
-		select {
-		case invalid := <-broken:
-			t.Fatalf("runtime published a partially written generation: %q", invalid.Raw)
-		default:
 		}
 	}
 }

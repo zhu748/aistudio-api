@@ -68,7 +68,7 @@ func readHierarchy(root, rel string, v1 bool) CgroupMemory {
 		limit = readHierarchicalLimit(filepath.Join(dirs[0], "memory.stat"))
 	}
 	for _, dir := range dirs {
-		if n, ok := readNonnegativeBytes(filepath.Join(dir, limitFile)); ok && n > 0 {
+		if n, ok := readNonnegativeBytes(filepath.Join(dir, limitFile)); ok {
 			limit = min(limit, n)
 		}
 	}
@@ -151,7 +151,7 @@ func readHierarchicalLimit(statPath string) int64 {
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == "hierarchical_memory_limit" {
 			val, err := strconv.ParseInt(fields[1], 10, 64)
-			if err == nil && val > 0 && val < maxReasonableBytes {
+			if err == nil && val >= 0 && val < maxReasonableBytes {
 				return val
 			}
 		}

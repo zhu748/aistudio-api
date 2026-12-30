@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +29,7 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 		name, path, prefix string
 	}{
 		{"stream", "/api/logs/stream?request_id=req_shutdown", "event: snapshot\n"},
+		{"stream-request-cancel", "/api/logs/stream?request_id=req_shutdown", "event: snapshot\n"},
 		{"ring", "/api/logs?request_id=req_shutdown", `"logs":[`},
 		{"archive", "/api/logs/history?request_id=req_shutdown&items_only=true", `"items":[`},
 		{"detail", "/api/requests/req_shutdown", "req_shutdown"},
@@ -57,6 +60,9 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 					defer close(done)
 					h.ServeHTTP(w, r)
 				}))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
 				if proto == "HTTP/2.0" {
 					srv.EnableHTTP2 = true
 					srv.StartTLS()
@@ -86,12 +92,16 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 					t.Fatalf("snapshot not in progress: %v", err)
 				}
 				start := time.Now()
-				app.StartShutdown()
+				if tc.name == "stream-request-cancel" {
+					cancel() // Cancel the request context without closing its socket.
+				} else {
+					app.StartShutdown()
+				}
 				select {
 				case <-done:
 					t.Logf("snapshot released in %v", time.Since(start))
 				case <-time.After(time.Second):
-					t.Fatal("snapshot still blocked after shutdown")
+					t.Fatal("snapshot still blocked after cancellation")
 				}
 			})
 		}

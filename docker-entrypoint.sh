@@ -4,7 +4,7 @@ set -e
 CONFIG_FILE="${AISTUDIO_CONFIG_FILE:-/app/data/config.yaml}"
 TEMPLATE_FILE="$(dirname -- "$0")/defaults/config.yaml"
 
-if [ ! -f "$CONFIG_FILE" ] && [ -f "$TEMPLATE_FILE" ]; then
+if [ ! -f "$CONFIG_FILE" ]; then
     mkdir -p -- "$(dirname -- "$CONFIG_FILE")"
     # Install only a complete private file; concurrent initializers never overwrite.
     (

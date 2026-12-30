@@ -9,20 +9,19 @@ import (
 	"strings"
 	"time"
 
+	"aistudioapi/internal/application"
 	"aistudioapi/internal/logging"
 )
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	path := strings.TrimPrefix(r.URL.Path, "/api/logs")
 	switch {
 	case path == "" || path == "/":
-		if r.Method != http.MethodDelete && !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
-		query := parseOperationalQuery(r)
-		withCursor := query.boolean("with_cursor")
 		if r.Method == http.MethodDelete {
-			if !s.validOperationalQuery(w, query) {
+			withCursor, ok := application.CompatBoolString(clearOption(r.URL.RawQuery, "with_cursor", "false"))
+			if !ok {
+				s.writeError(w, 400, "clearing logs accepts only a boolean with_cursor option", "INVALID_ARGUMENT")
 				return
 			}
 			removed, cursor := logging.ClearWithCursor()
@@ -34,19 +33,24 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 200, resp)
 			return
 		}
+		if !s.requireJSONMethod(w, r, http.MethodGet) {
+			return
+		}
+		query := parseOperationalQuery(r)
+		withCursor := query.boolean("with_cursor")
 		limit := min(1000, max(1, query.intRange("limit", 300, math.MinInt, math.MaxInt)))
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
-		level := cleanRuntimeLogLevel(query.text("level", 0))
+		level := cleanRuntimeLogLevel(query.values["level"])
 		entries, cursor := logging.RecentSnapshot(
 			level, limit,
-			query.text("search", 0),
-			query.text("order", 0),
+			query.values["search"],
+			query.values["order"],
 			query.logCategory(),
-			query.text("request_id", 0),
-			query.text("model", 0),
-			query.text("account_id", 0),
+			query.values["request_id"],
+			query.values["model"],
+			query.values["account_id"],
 		)
 		if !withCursor {
 			omitLogPositions(entries)
@@ -65,20 +69,20 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		query := parseOperationalQuery(r)
-		level := query.text("level", 0)
+		level := query.values["level"]
 		if level == "" {
 			level = "INFO"
 		}
 		page := query.intRange("page", 1, 1, math.MaxInt)
 		pageSize := query.intRange("page_size", 100, 1, 500)
-		search := query.text("search", 256)
+		search := query.historySearch()
 		itemsOnly := query.boolean("items_only")
 		withRunning := query.boolean("with_running")
 		withPositions := query.boolean("with_positions")
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
-		reqID := query.text("request_id", 0)
+		reqID := query.values["request_id"]
 		// Sample before pinning the log page: the request may finish during
 		// the scan. Do not read SQLite or hold a history lock while scanning.
 		sampledRunning := withRunning && reqID != "" && s.History != nil && s.History.IsActive(reqID)
@@ -86,11 +90,11 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			r.Context(),
 			level,
 			search,
-			query.text("order", 0),
+			query.values["order"],
 			query.logCategory(),
 			reqID,
-			query.text("model", 0),
-			query.text("account_id", 0),
+			query.values["model"],
+			query.values["account_id"],
 			page, pageSize, withPositions,
 		)
 		if err != nil {
@@ -114,9 +118,6 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			"source":          result.Source,
 			"dropped":         result.Dropped,
 		}
-		if withRunning || withPositions {
-			w.Header().Set("Cache-Control", "no-store")
-		}
 		if sampledRunning {
 			resp["sampled_running"] = true
 		}
@@ -134,14 +135,14 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
-		s.handleLogStream(w, r)
+		s.serveReport(w, r, func(ctx context.Context) { s.handleLogStream(w, r.WithContext(ctx)) })
 	default:
 		s.writeJSON(w, 404, map[string]any{"detail": "Not found"})
 	}
 }
 
 func (q *operationalQuery) logCategory() string {
-	category := q.text("category", 0)
+	category := q.values["category"]
 	if strings.TrimSpace(category) == "" {
 		return "model"
 	}
@@ -188,15 +189,15 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if !s.validOperationalQuery(w, query) {
 		return
 	}
-	level := cleanRuntimeLogLevel(query.text("level", 0))
-	search := query.text("search", 0)
+	level := cleanRuntimeLogLevel(query.values["level"])
+	search := query.values["search"]
 	category := query.logCategory()
-	reqID := query.text("request_id", 0)
-	model := query.text("model", 0)
-	accountID := query.text("account_id", 0)
+	reqID := query.values["request_id"]
+	model := query.values["model"]
+	accountID := query.values["account_id"]
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
 
@@ -204,7 +205,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if sendTimeout <= 0 {
 		sendTimeout = 15 * time.Second
 	}
-	deadline, stop := watchWriteDeadline(s.lifetime, w, sendTimeout)
+	deadline, stop := watchWriteDeadline(r.Context(), w, sendTimeout)
 	defer stop()
 	sw := &sseWriter{w: w, managedDeadline: deadline}
 
@@ -238,8 +239,6 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	defer ping.Stop()
 	for {
 		select {
-		case <-s.lifetime.Done():
-			return
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:

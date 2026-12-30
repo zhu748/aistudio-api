@@ -25,7 +25,7 @@ if is_termux; then
     # 1. Install necessary Termux host packages
     NEEDED_PKGS=()
     for p in ca-certificates curl golang; do
-        if ! command -v "${p}" >/dev/null 2>&1 && ! dpkg -s "${p}" >/dev/null 2>&1; then
+        if [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) != installed ]]; then
             NEEDED_PKGS+=("${p}")
         fi
     done

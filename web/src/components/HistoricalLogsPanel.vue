@@ -200,7 +200,7 @@ async function turnPage(delta: -1 | 1) {
   if (!error.value) turnError.value = true
   const claim = reserveReveal({ pane: pane.value })
   const ok = await turn(delta)
-  if (!claim() || !controls.value?.matches(':focus')) return
+  if (!claim(!ok) || !controls.value?.matches(':focus')) return
   if (ok && page !== displayed.value.page) revealResults()
   // A wrapped error can push the still-focused pager below the viewport.
   else if (!ok && error.value) {

@@ -53,6 +53,7 @@ func TestPythonPortInvalidHistoryFiltersNeverBroadenRead(t *testing.T) {
 		"/api/requests/active?summary=never", "/api/requests/stats?lookback_hours=337",
 		"/api/requests/stats?since=1&since=bad",
 		"/api/requests/req_single/payload?download=never",
+		"/api/logs?limit=invalid", "/api/logs/stream?limit=invalid",
 		"/api/logs/history?page_size=501", "/api/logs/history?items_only=not-a-bool",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -255,27 +256,39 @@ func TestLargeValidClientCaptureIsStoredWithoutLimit(t *testing.T) {
 	}
 }
 
-func TestPythonPortInvalidLogClearDoesNotMutate(t *testing.T) {
-	s, _ := newTestServer(t, "admin-fixture")
-	logging.Info("model", "v2-log-clear-synthetic-row")
-	path := "/api/logs?search=v2-log-clear-synthetic-row"
+func TestDashboardReportsAreNotStored(t *testing.T) {
+	s, _ := newTestServer(t, "fixture")
 	h := s.Handler()
-	if before := historyV2Request(h, path, "admin-fixture"); !strings.Contains(before.Body.String(), "v2-log-clear-synthetic-row") {
-		t.Fatal("synthetic log fixture missing")
+	for _, path := range []string{"/api/logs", "/api/logs/history", "/api/requests", "/api/requests?summary=1", "/api/requests/options", "/api/requests/stats"} {
+		w := historyV2Request(h, path, "fixture")
+		if w.Code != 200 || w.Result().Header.Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: HTTP %d, Cache-Control %q", path, w.Code, w.Header().Get("Cache-Control"))
+		}
 	}
-	r := httptest.NewRequest(http.MethodDelete, "/api/logs?with_cursor=invalid", nil)
-	r.Header.Set("Authorization", "Bearer admin-fixture")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_ARGUMENT") {
-		t.Fatalf("invalid clear did not fail before mutating: %d %s", w.Code, w.Body)
+}
+
+func TestClearRejectsFiltersWithoutErasingRecords(t *testing.T) {
+	s, _ := newTestServer(t, "admin-fixture")
+	h := s.Handler()
+	const marker = "req_clear_fixture"
+	s.History.Finish(history.Record{RequestID: marker, StartedAt: float64(time.Now().Unix()), Result: "success"})
+	logging.Info("model", marker)
+	for _, target := range []string{
+		"/api/requests?result=success", "/api/requests?search=%ZZ",
+		"/api/logs?search=abc", "/api/logs?with_cursor=invalid",
+		"/api/logs?with_cursor=1&with_cursor=0",
+	} {
+		r := httptest.NewRequest(http.MethodDelete, target, nil)
+		r.Header.Set("Authorization", "Bearer admin-fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_ARGUMENT") {
+			t.Errorf("DELETE %s: %d %s", target, w.Code, w.Body)
+		}
 	}
-	if after := historyV2Request(h, path, "admin-fixture"); !strings.Contains(after.Body.String(), "v2-log-clear-synthetic-row") {
-		t.Fatal("invalid clear erased a log row")
-	}
-	for _, path := range []string{"/api/logs?limit=invalid", "/api/logs/stream?limit=invalid"} {
-		if w := historyV2Request(h, path, "admin-fixture"); w.Code != http.StatusBadRequest {
-			t.Fatalf("%s silently used default limit: %d %s", path, w.Code, w.Body)
+	for _, path := range []string{"/api/requests", "/api/logs"} {
+		if w := historyV2Request(h, path+"?search="+marker, "admin-fixture"); !strings.Contains(w.Body.String(), marker) {
+			t.Errorf("%s lost its fixture after rejected DELETE: %s", path, w.Body)
 		}
 	}
 }
@@ -338,7 +351,8 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 				synctest.Wait()
 				cancel()
 				<-done
-				if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream") {
+				if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream") ||
+					response.Result().Header.Get("Cache-Control") != "no-store, no-transform" {
 					t.Fatalf("unexpected stream status %d: %v", response.Code, response.Header())
 				}
 				scanner := bufio.NewScanner(response.Body)

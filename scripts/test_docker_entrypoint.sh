@@ -17,6 +17,11 @@ echo 'user config' >"$AISTUDIO_CONFIG_FILE"
 out=$(AISTUDIO_PORT=8765 "$entry" sh -c 'echo "$AISTUDIO_PORT"')
 [[ "${out##*$'\n'}" == 8765 && $(<"$AISTUDIO_CONFIG_FILE") == 'user config' ]]
 
+# A broken image must not start the service without its initial configuration.
+cp "$entry" "$tmp/entry-without-defaults"
+if AISTUDIO_CONFIG_FILE="$tmp/missing.yaml" "$tmp/entry-without-defaults" touch started; then exit 1; fi
+[[ ! -e started && ! -e missing.yaml ]]
+
 # Alternate control tools fault-inject only the operations performed on test files.
 mkdir "$tmp/bin"
 export PATH="$tmp/bin:$PATH" AISTUDIO_CONFIG_FILE="$tmp/data/config.yaml"

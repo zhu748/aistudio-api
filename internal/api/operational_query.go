@@ -22,6 +22,19 @@ type operationalQuery struct {
 	err    error
 }
 
+// Only omission can select the default on a bulk clear. Both callers reject
+// the empty string, including malformed or ambiguous options.
+func clearOption(raw, name, fallback string) string {
+	if raw == "" {
+		return fallback
+	}
+	values, err := url.ParseQuery(raw)
+	if err != nil || len(values) != 1 || len(values[name]) != 1 {
+		return ""
+	}
+	return values.Get(name)
+}
+
 func parseOperationalQuery(r *http.Request) *operationalQuery {
 	q := &operationalQuery{values: make(map[string]string)}
 	for entry := range strings.SplitSeq(r.URL.RawQuery, "&") {
@@ -46,10 +59,10 @@ func (q *operationalQuery) invalid(name, rule string) {
 	}
 }
 
-func (q *operationalQuery) text(name string, maxRunes int) string {
-	raw := q.values[name]
-	if maxRunes > 0 && utf8.RuneCountInString(raw) > maxRunes {
-		q.invalid(name, fmt.Sprintf("maximum length is %d", maxRunes))
+func (q *operationalQuery) historySearch() string {
+	raw := q.values["search"]
+	if utf8.RuneCountInString(raw) > 256 {
+		q.invalid("search", "maximum length is 256")
 	}
 	return raw
 }
@@ -110,7 +123,6 @@ func (s *Server) validOperationalQuery(w http.ResponseWriter, q *operationalQuer
 	if q.err == nil {
 		return true
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	s.writeError(w, http.StatusBadRequest, q.err.Error(), "INVALID_ARGUMENT")
 	return false
 }

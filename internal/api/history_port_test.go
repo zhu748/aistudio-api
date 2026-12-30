@@ -25,10 +25,7 @@ func TestHistoryManagementContractFromPython(t *testing.T) {
 	}
 	get := func(path string) (map[string]any, http.Header, int) {
 		t.Helper()
-		req := httptest.NewRequest("GET", path, nil)
-		req.Header.Set("Authorization", "Bearer local-fixture")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := historyV2Request(h, path, "local-fixture")
 		var resp map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("bad response at %s: %v", path, err)
@@ -75,10 +72,7 @@ func TestLogRoutesReportRingOccupancyAndDefaultCategory(t *testing.T) {
 	logging.Info("server", "chronology")
 	get := func(path string) map[string]any {
 		t.Helper()
-		req := httptest.NewRequest("GET", path, nil)
-		req.Header.Set("Authorization", "Bearer log-fixture")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := historyV2Request(h, path, "log-fixture")
 		var resp map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
 			t.Fatalf("%s: %d %v", path, rec.Code, err)
@@ -329,8 +323,8 @@ func TestLogArchivePositionsAreOptionalAndNotCached(t *testing.T) {
 		if ok != marked || (marked && (len(pos) != 1 || pos[0] == "")) || bytes.Contains(w.Body.Bytes(), []byte("logs.jsonl")) {
 			t.Fatalf("unexpected position for %q", query)
 		}
-		if query == "&with_positions=1" && w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatal("cacheable position query")
+		if w.Result().Header.Get("Cache-Control") != "no-store" {
+			t.Fatal("cacheable log history")
 		}
 	}
 	logging.WithContext("INFO", "requests", "position-test", "", "", "memory only")

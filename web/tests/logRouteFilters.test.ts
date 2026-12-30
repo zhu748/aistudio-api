@@ -1,3 +1,4 @@
+import { installGlobals, preserveGlobals } from './browserGlobals.ts'
 import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, jest, mock, spyOn, test } from 'bun:test'
 import { plugin } from 'bun'
@@ -63,14 +64,10 @@ test('log rows link only eligible requests, with a short live label but the full
 })
 
 let stop: (() => void) | undefined
-const doc = Object.getOwnPropertyDescriptor(globalThis, 'document')
-const view = Object.getOwnPropertyDescriptor(globalThis, 'window')
+const restoreGlobals = preserveGlobals('document', 'window', 'EventSource')
 afterEach(() => {
   stop?.(); stop = undefined
-  if (doc) Object.defineProperty(globalThis, 'document', doc)
-  else Reflect.deleteProperty(globalThis, 'document')
-  if (view) Object.defineProperty(globalThis, 'window', view)
-  else Reflect.deleteProperty(globalThis, 'window')
+  restoreGlobals()
   jest.useRealTimers(); mock.restore()
 })
 const initial = { category: 'system', request_id: 'req-A', model: 'model-A', account_id: 'acct-A', search: 'term-A' }
@@ -122,23 +119,17 @@ test('CLOSED reconnect probes the current session without delaying the next stre
     close() {}
     constructor() { super(); sources.push(this) }
   }
-  const previous = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
   Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Source })
-  try {
-    filters()
-    const read = spyOn(client, 'request').mockImplementation(() => new Promise<never>(() => {}))
-    Object.assign(document, { hidden: false }); document.dispatchEvent(new Event('visibilitychange'))
-    expect(sources).toHaveLength(1)
-    sources[0]!.onerror!()
-    jest.advanceTimersByTime(4999)
-    expect(read).not.toHaveBeenCalled(); expect(sources).toHaveLength(1)
-    jest.advanceTimersByTime(1)
-    expect(read.mock.calls).toEqual([['/auth/verify']])
-    expect(sources).toHaveLength(2)
-  } finally {
-    if (previous) Object.defineProperty(globalThis, 'EventSource', previous)
-    else Reflect.deleteProperty(globalThis, 'EventSource')
-  }
+  filters()
+  const read = spyOn(client, 'request').mockImplementation(() => new Promise<never>(() => {}))
+  Object.assign(document, { hidden: false }); document.dispatchEvent(new Event('visibilitychange'))
+  expect(sources).toHaveLength(1)
+  sources[0]!.onerror!()
+  jest.advanceTimersByTime(4999)
+  expect(read).not.toHaveBeenCalled(); expect(sources).toHaveLength(1)
+  jest.advanceTimersByTime(1)
+  expect(read.mock.calls).toEqual([['/auth/verify']])
+  expect(sources).toHaveLength(2)
 })
 
 function panel(previous?: ArchivePosition, first?: ReturnType<typeof operationsApi.logs>, takeHandoff?: () => unknown) {
@@ -238,16 +229,18 @@ test('a failed query alert stays in place until its replacement turn finishes', 
   expect(pane.scrollTop).toBe(600)
 })
 
-test.each(['untouched', 'wheel', 'blur'])('a failed turn keeps only an unclaimed archive pager in view: %s', async mode => {
+test.each(['untouched', 'wheel', 'blur', 'outer scroll', 'inner scroll'])('a failed turn keeps only an unclaimed archive pager in view: %s', async mode => {
   const { d, read, pane, browser, blur } = await archiveFocus()
   read.mockRejectedValueOnce(new Error('archive unavailable'))
   const pending = d.turnPage(1)
   if (mode === 'wheel') browser.dispatchEvent(new Event('wheel'))
   if (mode === 'blur') blur()
+  if (mode === 'outer scroll') browser.scrollY += 60
+  if (mode === 'inner scroll') pane.scrollTop -= 60
   await pending
   expect(d.controls.value.scrollIntoView.mock.calls).toEqual(mode === 'untouched' ? [[{ block: 'nearest' }]] : [])
   expect(pane.scrollIntoView).not.toHaveBeenCalled()
-  expect(pane.scrollTop).toBe(600)
+  expect(pane.scrollTop).toBe(mode === 'inner scroll' ? 540 : 600)
 })
 
 test.each(['wheel', 'touchmove', 'pointerdown', 'keydown', 'click', 'focusin', 'blur', 'hidden', 'session', 'offset', 'inner', 'round trip'])(
@@ -617,11 +610,6 @@ async function flushRefreshFeedback() {
   for (let i = 0; i < 12; i++) await Promise.resolve()
 }
 
-const eventSourceDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
-afterEach(() => {
-  if (eventSourceDescriptor) Object.defineProperty(globalThis, 'EventSource', eventSourceDescriptor)
-  else Reflect.deleteProperty(globalThis, 'EventSource')
-})
 function logWindow() {
   return Object.assign(new EventTarget(), { scrollY: 310, history: { state: { position: 1 } } })
 }
@@ -1192,14 +1180,11 @@ test('same-position reconnect stays stable but replacement rings and cursorless 
 test('following scrolls on enable and search; following and full batches flush on time', async () => {
   const ui = liveRows(); ui.ready()
   const now = spyOn(performance, 'now').mockReturnValue(0)
-  const frame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame')
-  const cancel = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame')
   const follow = mock((_callback: FrameRequestCallback) => 1)
   const stopFollow = mock(() => {})
   const viewport = { scrollTop: 0, scrollHeight: 100 }
   ui.d.logContainer.value = viewport
-  Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: follow })
-  Object.defineProperty(globalThis, 'cancelAnimationFrame', { configurable: true, value: stopFollow })
+  const restore = installGlobals({ requestAnimationFrame: follow, cancelAnimationFrame: stopFollow })
   try {
     ui.d.order.value = 'asc'
     await nextTick()
@@ -1245,10 +1230,7 @@ test('following scrolls on enable and search; following and full batches flush o
     expect(follow).not.toHaveBeenCalled()
   } finally {
     stop?.(); stop = undefined
-    if (frame) Object.defineProperty(globalThis, 'requestAnimationFrame', frame)
-    else Reflect.deleteProperty(globalThis, 'requestAnimationFrame')
-    if (cancel) Object.defineProperty(globalThis, 'cancelAnimationFrame', cancel)
-    else Reflect.deleteProperty(globalThis, 'cancelAnimationFrame')
+    restore()
   }
 })
 
@@ -1901,19 +1883,15 @@ test('a full-ring burst bounds pending rows without confusing the local view lim
 })
 
 function withLogHistory(check: (slot: ReturnSlot, move: (position: number, path: string, forward?: string, traversal?: boolean) => void) => void) {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const history = { state: {} }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { history } })
+  const restore = installGlobals({ window: { history } })
   try {
     const slot = createLogReturn()
     check(slot, (position, current, forward = '', traversal = !!forward) => {
       slot.commit(position, traversal ? position : position - 1)
       history.state = { current, position, forward }
     })
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'window', original)
-    else Reflect.deleteProperty(globalThis, 'window')
-  }
+  } finally { restore() }
 }
 
 const archiveReturn = {

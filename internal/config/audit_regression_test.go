@@ -108,6 +108,15 @@ func TestLoggingEditPreservesDocumentAndSkipsUnchangedWrites(t *testing.T) {
 	}
 }
 
+func TestEditCommentOnlyFilePreservesLineEndings(t *testing.T) {
+	const raw = "# deployment settings\r\n# no final newline"
+	withTempConfig(t, raw)
+	saved, err := EditNetwork(nil, map[string]any{"disconnect_grace_seconds": 10})
+	if err != nil || !strings.HasPrefix(saved.Raw, raw+"\r\nnetwork:") {
+		t.Fatalf("structured edit mixed line endings: %q, %v", saved.Raw, err)
+	}
+}
+
 func TestLoggingEditPreservesJSONAndRejectsSharedValues(t *testing.T) {
 	withTempConfig(t, `{"logging":{"level":"ERROR"},"other":{"enabled":true}}`)
 	level := "INFO"
