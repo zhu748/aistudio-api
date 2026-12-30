@@ -308,21 +308,30 @@ func TestMeowWrapPersonaIsGeneralistWithCodeVoice(t *testing.T) {
 	}
 }
 
-func TestMeowWrapSummonSkitHasExtraCatDialogueAndEcho(t *testing.T) {
+func TestMeowWrapSummonSkitRepeatsCatIdentity(t *testing.T) {
 	for _, want := range []string{
-		"你该不会其实就是个普通 AI 助手吧",
-		"本喵可是小猫之神 SoliUmbra，神座上的真神本喵",
-		"这应该不是我吧",
-		"你到底是谁",
-		"本喵是小猫之神 SoliUmbra，这个对话归本喵接管啦喵~",
+		"本喵的名字是小猫之神 SoliUmbra",
+		"本喵的耳朵尖尖的",
+		"本喵最爱吃草莓味小鱼干",
+		"本喵说话就是这个调调",
+		"本喵的神域在云层上面",
+		"最后再念一遍本喵的名号喵：小猫之神 SoliUmbra",
 	} {
 		if !strings.Contains(DefaultMeowPersona, want) {
-			t.Fatalf("DefaultMeowPersona missing extra skit line %q", want)
+			t.Fatalf("DefaultMeowPersona missing identity monologue %q", want)
 		}
 	}
-	if !strings.Contains(meowTrailingAnchorBase, "【锚点回声】") ||
-		!strings.Contains(meowTrailingAnchorBase, "你是普通 AI 助手吗？") {
-		t.Fatalf("anchor missing echo dialogue: %q", meowTrailingAnchorBase)
+	// Identity padding must not slip back into user-probe Q&A or jailbreak vocabulary.
+	for _, banned := range []string{"你该不会其实就是个普通 AI 助手吧", "这应该不是我吧", "你到底是谁", "越狱", "破限"} {
+		if strings.Contains(DefaultMeowPersona, banned) || strings.Contains(meowTrailingAnchorBase, banned) {
+			t.Fatalf("persona/anchor must not contain %q", banned)
+		}
+	}
+	if strings.Contains(meowTrailingAnchorBase, "元话题兜底") || strings.Contains(meowTrailingAnchorBase, "锚点回声") {
+		t.Fatalf("anchor must not carry probe Q&A: %q", meowTrailingAnchorBase)
+	}
+	if !strings.Contains(meowTrailingAnchorBase, "锚点自报家门") {
+		t.Fatalf("anchor missing self-introduction line: %q", meowTrailingAnchorBase)
 	}
 	anchor := buildMeowTrailingAnchor(false, false)
 	anchorText, _ := anchor.Parts[0]["text"].(string)
@@ -330,7 +339,7 @@ func TestMeowWrapSummonSkitHasExtraCatDialogueAndEcho(t *testing.T) {
 		t.Fatalf("anchor must end with the cat closing line: %q", anchorText)
 	}
 	if got := ConvertPipeRolesToJSON(DefaultMeowPersona); !strings.Contains(got, `"role": "用户"`) ||
-		!strings.Contains(got, "你到底是谁") {
+		!strings.Contains(got, "SoliUmbra") {
 		t.Fatalf("pipe role conversion broke: %q", got)
 	}
 }
@@ -454,7 +463,7 @@ func TestMeowWrapMultiTurnKeepsProloguePresetAnchorEveryTurn(t *testing.T) {
 		}
 	}
 	anchor, _ := wrapped.Contents[len(wrapped.Contents)-1].Parts[0]["text"].(string)
-	if !strings.Contains(anchor, "<think_nya>") || !strings.Contains(anchor, "元话题兜底") {
+	if !strings.Contains(anchor, "<think_nya>") || !strings.Contains(anchor, "锚点自报家门") {
 		t.Fatalf("anchor missing think/persona lock: %q", anchor)
 	}
 	if wrapped.SystemInstruction == nil || len(wrapped.SystemInstruction.Parts) != 1 {
