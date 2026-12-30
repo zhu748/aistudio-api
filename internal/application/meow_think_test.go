@@ -3,6 +3,7 @@ package application
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"aistudioapi/internal/domain"
 )
@@ -45,6 +46,33 @@ func TestMeowThinkSplitterStreamsThoughtBeforeCloseTag(t *testing.T) {
 	thought, text := thinkPiecesText(out)
 	if thought == "" || text != "" {
 		t.Fatalf("expected streamed thought, got thought=%q text=%q", thought, text)
+	}
+}
+
+func TestMeowThinkSplitterKeepsMultiByteRunesIntact(t *testing.T) {
+	s := NewMeowThinkSplitter()
+	var pieces []MeowThinkPiece
+	pieces = append(pieces, s.Feed("<think_nya>")...)
+	// Every chunk below used to land the hold-back cut (len(hold)-11) inside a
+	// 3-byte rune, so JSON encoders turned the dangling bytes into U+FFFD.
+	for _, chunk := range []string{"电力电子技术", "移相范围", "晶闸管导通角", "功率因数"} {
+		pieces = append(pieces, s.Feed(chunk)...)
+	}
+	pieces = append(pieces, s.Feed("</think_nya>正文")...)
+	pieces = append(pieces, s.Flush()...)
+	var thought, text strings.Builder
+	for _, p := range pieces {
+		if !utf8.ValidString(p.Text) {
+			t.Fatalf("splitter emitted invalid UTF-8 piece: %q", p.Text)
+		}
+		if p.Thought {
+			thought.WriteString(p.Text)
+		} else {
+			text.WriteString(p.Text)
+		}
+	}
+	if thought.String() != "电力电子技术移相范围晶闸管导通角功率因数" || text.String() != "正文" {
+		t.Fatalf("thought=%q text=%q", thought.String(), text.String())
 	}
 }
 

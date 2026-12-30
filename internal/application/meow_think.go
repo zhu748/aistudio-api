@@ -2,6 +2,7 @@ package application
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"aistudioapi/internal/domain"
 )
@@ -111,8 +112,16 @@ func (s *MeowThinkSplitter) drain(final bool) []MeowThinkPiece {
 			keep := len(meowThinkCloseTag) - 1
 			if len(s.hold) > keep {
 				cut := len(s.hold) - keep
-				out = append(out, MeowThinkPiece{Thought: true, Text: s.hold[:cut]})
-				s.hold = s.hold[cut:]
+				// Never cut a multi-byte UTF-8 rune in half: the dangling
+				// bytes would be JSON-encoded as U+FFFD and the next piece
+				// would start with continuation bytes, showing up as "���".
+				for back := 0; back < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(s.hold[cut]); back++ {
+					cut--
+				}
+				if cut > 0 {
+					out = append(out, MeowThinkPiece{Thought: true, Text: s.hold[:cut]})
+					s.hold = s.hold[cut:]
+				}
 			}
 			return out
 		default:

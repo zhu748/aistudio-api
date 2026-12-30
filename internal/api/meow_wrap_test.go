@@ -264,3 +264,88 @@ func TestMeowWrapThinkTagBecomesReasoningInOpenAIStream(t *testing.T) {
 		t.Fatalf("thinking level = %v, want %d", tcList[wire.ThinkingLevelSlot], wantLevel)
 	}
 }
+
+func TestMeowWrapThinkStreamKeepsMultiByteRunes(t *testing.T) {
+	s, _ := newTestServer(t, "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("meow_wrap:\n  enabled: true\n  custom_persona: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", cfgPath)
+	t.Setenv("AISTUDIO_MEOW_WRAP", "")
+	config.Invalidate()
+	t.Cleanup(config.Invalidate)
+
+	if err := s.Store.Create(accounts.Meta{ID: "acct-meow-utf8", Enabled: true}, map[string]string{"SAPISID": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each row ends mid-phrase so the splitter must hold back a suffix; it must
+	// never cut a 3-byte rune (regression: 电力电���技术 in reasoning_content).
+	chunks := []string{"<think_nya>电力电子技术", "移相范围", "晶闸管导通角", "功率因数</think_nya>", "正文"}
+	rows := make([]any, 0, len(chunks))
+	for i, text := range chunks {
+		msg := text
+		candidate := make([]any, wire.CandFinishReason+1)
+		candidate[0] = (&wire.Content{Role: "model", Parts: []*wire.Part{{Text: &msg}}}).ToWire()
+		if i == len(chunks)-1 {
+			candidate[wire.CandFinishReason] = wire.FinishStop
+		}
+		row := make([]any, wire.ChunkCandidates+1)
+		row[wire.ChunkCandidates] = []any{candidate}
+		rows = append(rows, row)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]any{rows})
+	}))
+	defer upstream.Close()
+	signer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"proof":"fixture"}`))
+	}))
+	defer signer.Close()
+	s.Client.Signer = waa.NewSigner(signer.URL, "")
+	previous := transport.GenerateContentURL
+	transport.GenerateContentURL = upstream.URL
+	defer func() { transport.GenerateContentURL = previous }()
+
+	w := modelRequest(
+		s.Handler(),
+		"/v1/chat/completions",
+		strings.NewReader(`{"model":"gemini-3.8-flash","stream":true,"messages":[{"role":"user","content":"帮我算一下"}]}`),
+	)
+	if w.Code != 200 {
+		t.Fatalf("chat completions status=%d body=%s", w.Code, w.Body.String())
+	}
+	var reasoning, content strings.Builder
+	for line := range strings.SplitSeq(w.Body.String(), "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok || data == "[DONE]" {
+			continue
+		}
+		var event struct {
+			Choices []struct {
+				Delta struct {
+					Reasoning string `json:"reasoning_content"`
+					Content   string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatalf("decode stream chunk %q: %v", data, err)
+		}
+		for _, c := range event.Choices {
+			reasoning.WriteString(c.Delta.Reasoning)
+			content.WriteString(c.Delta.Content)
+		}
+	}
+	if reasoning.String() != "电力电子技术移相范围晶闸管导通角功率因数" {
+		t.Fatalf("reasoning = %q", reasoning.String())
+	}
+	if content.String() != "正文" {
+		t.Fatalf("content = %q", content.String())
+	}
+	if strings.Contains(w.Body.String(), "ufffd") || strings.Contains(w.Body.String(), "\uFFFD") {
+		t.Fatalf("stream contains replacement characters: %s", w.Body.String())
+	}
+}
