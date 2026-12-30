@@ -160,7 +160,8 @@ func TestMeowWrapOpenAIStreamingEndToEnd(t *testing.T) {
 	sysInst, _ := payload[wire.IdxSystemInstruction].([]any)
 	sysParts, _ := wire.GetAt(sysInst, 0).([]any)
 	sysPart, _ := wire.GetAt(sysParts, 0).([]any)
-	if text, _ := wire.GetAt(sysPart, wire.PartText).(string); text != "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0." {
+	if text, _ := wire.GetAt(sysPart, wire.PartText).(string); !strings.HasPrefix(text, "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.") ||
+		!strings.Contains(text, "<think_nya>") {
 		t.Fatalf("unexpected systemInstruction text: %#v", payload[wire.IdxSystemInstruction])
 	}
 	if len(payload) > wire.IdxTools && payload[wire.IdxTools] != nil {

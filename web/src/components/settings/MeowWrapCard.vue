@@ -230,8 +230,10 @@ onMounted(() => { void loadConfig() })
         </p>
         <p>
           <b>预设请求结构</b>：顶层 systemInstruction 下发预设同款
-          <code class="font-mono">SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.</code>；
-          每轮锚点带 <code class="font-mono">&lt;think_nya&gt;</code> 输出规范；开启「大思考 5 步」后追加预设的 5 个必答维度（①…⑤）。
+          <code class="font-mono">SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.</code>
+          并附带 SoliUmbra 身份锁与「每轮必须以 <code class="font-mono">&lt;think_nya&gt;</code> 开头」的硬性格式；
+          序幕的模型轮次也带一段 <code class="font-mono">&lt;think_nya&gt;</code> 示范，多轮每轮都会重挂序幕与锚点；
+          开启「大思考 5 步」后追加预设的 5 个必答维度（①…⑤）。
         </p>
         <p class="text-[11px] text-slate-500">
           图片/视频/音频/TTS/Live/Embedding 等非文本模型、媒体输出、JSON 结构化输出、纯 system 请求及末尾 assistant 预填充会自动跳过。

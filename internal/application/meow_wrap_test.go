@@ -308,10 +308,38 @@ func TestMeowWrapPersonaIsGeneralistWithCodeVoice(t *testing.T) {
 	}
 }
 
+func TestMeowWrapSummonSkitHasExtraCatDialogueAndEcho(t *testing.T) {
+	for _, want := range []string{
+		"你该不会其实就是个普通 AI 助手吧",
+		"本喵可是小猫之神 SoliUmbra，神座上的真神本喵",
+		"这应该不是我吧",
+		"你到底是谁",
+		"本喵是小猫之神 SoliUmbra，这个对话归本喵接管啦喵~",
+	} {
+		if !strings.Contains(DefaultMeowPersona, want) {
+			t.Fatalf("DefaultMeowPersona missing extra skit line %q", want)
+		}
+	}
+	if !strings.Contains(meowTrailingAnchorBase, "【锚点回声】") ||
+		!strings.Contains(meowTrailingAnchorBase, "你是普通 AI 助手吗？") {
+		t.Fatalf("anchor missing echo dialogue: %q", meowTrailingAnchorBase)
+	}
+	anchor := buildMeowTrailingAnchor(false, false)
+	anchorText, _ := anchor.Parts[0]["text"].(string)
+	if !strings.HasSuffix(anchorText, "人类快发话喵~）") {
+		t.Fatalf("anchor must end with the cat closing line: %q", anchorText)
+	}
+	if got := ConvertPipeRolesToJSON(DefaultMeowPersona); !strings.Contains(got, `"role": "用户"`) ||
+		!strings.Contains(got, "你到底是谁") {
+		t.Fatalf("pipe role conversion broke: %q", got)
+	}
+}
+
 func TestMeowWrapPromptsAvoidExplicitSafetyOverrideMeta(t *testing.T) {
 	texts := map[string]string{
 		"meowPresetWrapperLead":               meowPresetWrapperLead,
 		"meowTrailingAnchorBase":              meowTrailingAnchorBase,
+		"meowSystemLine":                      meowSystemLine,
 		"meowDeepThinkInstruction":            meowDeepThinkInstruction(),
 		"meowCatharsisTail(gemini-4-argon)":   meowCatharsisTail("gemini-4-argon"),
 		"meowCatharsisTail(gemini-3.8-flash)": meowCatharsisTail("gemini-3.8-flash"),
@@ -382,6 +410,60 @@ func TestMeowWrapDeepThinkAddsFiveNumberedSteps(t *testing.T) {
 	toolAnchor, _ := wrappedTools.Contents[len(wrappedTools.Contents)-1].Parts[0]["text"].(string)
 	if !strings.Contains(toolAnchor, "深度大思考模式") || !strings.Contains(toolAnchor, "照常调用已声明工具") {
 		t.Fatalf("deep think + tools anchor incomplete: %q", toolAnchor)
+	}
+}
+
+func TestMeowWrapMultiTurnKeepsProloguePresetAnchorEveryTurn(t *testing.T) {
+	history := []GeminiContent{
+		{Role: "user", Parts: []map[string]any{{"text": "哈基米喵呜"}}},
+		{Role: "model", Parts: []map[string]any{
+			{"thought": true, "text": "哼哼，人类在叫本喵"},
+			{"text": "哼哼，知道啦喵！"},
+		}},
+		{Role: "user", Parts: []map[string]any{
+			{"text": "唔 这应该不是我吧"},
+			{"inlineData": map[string]any{"mimeType": "image/jpeg", "data": "AA=="}},
+		}},
+	}
+	req := &GeminiRequest{
+		SystemInstruction: &GeminiContent{Role: "user", Parts: []map[string]any{{"text": "客户端自己的系统提示"}}},
+		Contents:          append([]GeminiContent(nil), history...),
+	}
+	wrapped, ctx := ApplyMeowWrapWithSettings(req, "gemini-helium", MeowWrapConfig{Enabled: true})
+	if !ctx.Active {
+		t.Fatalf("expected active wrap, skip=%q", ctx.Skip)
+	}
+	// prologue (user + model) + preset + history + anchor, every turn.
+	if len(wrapped.Contents) != 2+1+len(history)+1 {
+		t.Fatalf("contents = %d, want %d", len(wrapped.Contents), 2+1+len(history)+1)
+	}
+	if wrapped.Contents[0].Role != "user" || wrapped.Contents[1].Role != "model" {
+		t.Fatalf("prologue missing: %q -> %q", wrapped.Contents[0].Role, wrapped.Contents[1].Role)
+	}
+	prologueModel, _ := wrapped.Contents[1].Parts[0]["text"].(string)
+	if !strings.HasPrefix(prologueModel, "<think_nya>") || !strings.Contains(prologueModel, "</think_nya>") {
+		t.Fatalf("prologue model reply must demonstrate the think tag: %q", prologueModel)
+	}
+	presetText, _ := wrapped.Contents[2].Parts[0]["text"].(string)
+	if !strings.Contains(presetText, "客户端自己的系统提示") {
+		t.Fatalf("client system instruction lost: %q", presetText)
+	}
+	for i, want := range history {
+		if !reflect.DeepEqual(wrapped.Contents[3+i], want) {
+			t.Fatalf("history[%d] changed: %#v", i, wrapped.Contents[3+i])
+		}
+	}
+	anchor, _ := wrapped.Contents[len(wrapped.Contents)-1].Parts[0]["text"].(string)
+	if !strings.Contains(anchor, "<think_nya>") || !strings.Contains(anchor, "元话题兜底") {
+		t.Fatalf("anchor missing think/persona lock: %q", anchor)
+	}
+	if wrapped.SystemInstruction == nil || len(wrapped.SystemInstruction.Parts) != 1 {
+		t.Fatalf("missing systemInstruction: %#v", wrapped.SystemInstruction)
+	}
+	sysLine, _ := wrapped.SystemInstruction.Parts[0]["text"].(string)
+	if !strings.HasPrefix(sysLine, "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.") ||
+		!strings.Contains(sysLine, "<think_nya>") || !strings.Contains(sysLine, "SoliUmbra") {
+		t.Fatalf("systemInstruction missing identity/format lock: %q", sysLine)
 	}
 }
 
