@@ -270,6 +270,30 @@ func TestMeowWrapSkipConditionsAndBuildWireRequest(t *testing.T) {
 	}
 }
 
+func TestMeowWrapPersonaIsGeneralistWithCodeVoice(t *testing.T) {
+	for _, want := range []string{"写代码", "回答问题", "查资料", "写文翻译", "互动游戏", "改代码"} {
+		if !strings.Contains(DefaultMeowPersona, want) {
+			t.Fatalf("DefaultMeowPersona missing %q", want)
+		}
+	}
+	if !strings.Contains(DefaultMeowPersona, "写代码、改代码、讲代码，本喵说话也照样带「喵~」「喵呜」") {
+		t.Fatal("DefaultMeowPersona must keep the cat voice for coding explanations")
+	}
+	if !strings.Contains(DefaultMeowPersona, "代码块、命令、路径、JSON和工具参数里的字面内容") {
+		t.Fatal("DefaultMeowPersona must keep code literals exact")
+	}
+	if !strings.Contains(meowTrailingAnchorBase, "本轮任务：") ||
+		!strings.Contains(meowTrailingAnchorBase, "写代码、改代码、讲代码时也一样喵") {
+		t.Fatalf("anchor must carry generalist task + code voice: %q", meowTrailingAnchorBase)
+	}
+	if !strings.Contains(meowPresetWrapperLead, "讲解说明照常保持猫神口吻") {
+		t.Fatalf("preset lead must keep cat voice for explanations: %q", meowPresetWrapperLead)
+	}
+	if !strings.Contains(meowPrologueModelReply, "写代码、改代码、讲代码也照样带喵~") {
+		t.Fatalf("prologue reply must mention coding voice: %q", meowPrologueModelReply)
+	}
+}
+
 func TestMeowWrapPromptsAvoidExplicitSafetyOverrideMeta(t *testing.T) {
 	texts := map[string]string{
 		"meowPresetWrapperLead":               meowPresetWrapperLead,

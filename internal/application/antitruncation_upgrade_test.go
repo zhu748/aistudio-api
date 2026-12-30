@@ -374,7 +374,7 @@ func TestMeowCompatAliasingAndBuiltinFallback(t *testing.T) {
 	steps := []string{"步骤甲", "步骤乙"}
 	prompt := meowDeepStart + fmt.Sprintf("并且必须在 think_nya 中显式标出序号逐段推演全部 %d 个必答维度：", len(steps)) +
 		strings.Join(steps, "；") + "，严禁漏掉或合并任何一步喵！" + meowDeepEnd
-	status := fmt.Sprintf("喵呼呼，收到人类的指令啦！本轮已开启【深度大思考模式】，请立刻调用 soliumbra_reply，先在 think_nya 中严格对照 deep_think_required_steps 显式标出序号（①②…）逐段展开千字以上的深度软萌推演（共 %d 步，每一步都必须结合当前剧情与人物写出具体分析，严禁简略敷衍或跳步！），推演完毕后再写出最精彩生动的完整回复喵！", len(steps))
+	status := fmt.Sprintf("喵呼呼，收到人类的指令啦！本轮已开启【深度大思考模式】，请立刻调用 soliumbra_reply，先在 think_nya 中严格对照 deep_think_required_steps 显式标出序号（①②…）逐段展开千字以上的深度软萌推演（共 %d 步，每一步都必须结合本轮的实际任务——不管是代码、问答还是剧情——写出具体分析，严禁简略敷衍或跳步！），推演完毕后再写出最精彩可靠的完整回复喵！", len(steps))
 
 	decl := map[string]any{
 		"name": SoliumbraToolName,
