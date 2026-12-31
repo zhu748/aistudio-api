@@ -10,13 +10,17 @@ import (
 	"testing"
 )
 
+func requireFileOp(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func withTempConfig(t *testing.T, yamlContent string) string {
 	t.Helper()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	requireFileOp(t, os.WriteFile(path, []byte(yamlContent), 0o600))
 	t.Setenv("AISTUDIO_CONFIG_FILE", path)
 	Invalidate()
 	t.Cleanup(Invalidate)
@@ -39,9 +43,7 @@ func TestConfigRequiresOneYAMLDocumentAndKeepsLastGoodSnapshot(t *testing.T) {
 		if raw, err := os.ReadFile(path); err != nil || string(raw) != disk {
 			t.Fatalf("rejected write modified config: %q, err=%v", raw, err)
 		}
-		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireFileOp(t, os.WriteFile(path, []byte(invalid), 0o600))
 		disk = invalid
 		if err := Update(func(map[string]any) error {
 			t.Fatal("structured update attempted to rewrite invalid configuration")
@@ -191,15 +193,9 @@ func TestSnapshotAndEditUseTheCurrentFileGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := path + ".new"
-	if err := os.WriteFile(replacement, []byte("setting: 2.0\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(replacement, path); err != nil {
-		t.Fatal(err)
-	}
+	requireFileOp(t, os.WriteFile(replacement, []byte("setting: 2.0\n"), 0o600))
+	requireFileOp(t, os.Chtimes(replacement, info.ModTime(), info.ModTime()))
+	requireFileOp(t, os.Rename(replacement, path))
 	current := Read()
 	if current.Document["setting"] != 2.0 || current.Revision == original.Revision {
 		t.Fatalf("snapshot missed a same-size replacement: %+v", current)
@@ -241,9 +237,7 @@ func TestPreparedYAMLWritesOnlyValidatedTextAgainstCurrentFile(t *testing.T) {
 	}
 	doc["setting"] = "not the submitted text"
 	const newer = "setting: external\n"
-	if err := os.WriteFile(path, []byte(newer), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireFileOp(t, os.WriteFile(path, []byte(newer), 0o600))
 	if _, err := save(&base); !errors.Is(err, ErrConfigConflict) || Read().Raw != newer {
 		t.Fatalf("stale save did not preserve the external edit: %v", err)
 	}
@@ -254,13 +248,30 @@ func TestPreparedYAMLWritesOnlyValidatedTextAgainstCurrentFile(t *testing.T) {
 	}
 }
 
+func TestWriteYAMLThroughLinkedParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Win32 cleans .. before following directory links")
+	}
+	t.Chdir(t.TempDir())
+	if err := os.Symlink(t.TempDir(), "link"); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	t.Setenv("AISTUDIO_CONFIG_FILE", "link/../nested/config.yaml")
+	t.Cleanup(Invalidate)
+	const raw = "setting: linked\n"
+	if err := WriteYAML(raw); err != nil || Read().Raw != raw {
+		t.Errorf("save through linked parent: %v", err)
+	}
+	if _, err := os.Stat("nested"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("created directory under the lexical parent: %v", err)
+	}
+}
+
 func TestWriteYAMLFileBindMountFallback(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.EBUSY, syscall.EXDEV, syscall.EPERM, syscall.EACCES} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			path := withTempConfig(t, "setting: old\n")
-			if err := os.Chmod(path, 0o644); err != nil {
-				t.Fatal(err)
-			}
+			requireFileOp(t, os.Chmod(path, 0o644))
 			const next = "setting: fallback-ok\n"
 			if err := writeYAMLFile(path, []byte(next), func(string, string) error { return errno }); err != nil {
 				t.Fatalf("writeYAMLFile fallback failed for %v: %v", errno, err)
@@ -346,16 +357,12 @@ func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
 	if Read().Document["setting"] != "old" {
 		t.Fatal("initial configuration not loaded")
 	}
-	stop := make(chan struct{})
+	ctx := t.Context()
 	var readers sync.WaitGroup
+	t.Cleanup(readers.Wait)
 	for range 4 {
 		readers.Go(func() {
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
+			for ctx.Err() == nil {
 				snap := Read()
 				if snap.Raw != old && snap.Raw != next {
 					t.Errorf("runtime published a partially written generation: %q", snap.Raw)
@@ -364,10 +371,6 @@ func TestBindMountFallbackPublishesOnlyCompleteGenerations(t *testing.T) {
 			}
 		})
 	}
-	defer func() {
-		close(stop)
-		readers.Wait()
-	}()
 	for i := range 128 {
 		raw := old
 		if i%2 == 0 {

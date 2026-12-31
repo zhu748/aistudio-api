@@ -134,10 +134,6 @@ const columns = [
   ['尝试 / Token', 'p-3 text-right'],
   ['操作', 'p-4 text-right'],
 ] as const
-
-function shortId(id: string) {
-  return id.length > 16 ? `${id.slice(0, 16)}…` : id
-}
 </script>
 
 <template>
@@ -189,10 +185,10 @@ function shortId(id: string) {
           <td class="p-4 text-xs">
             {{ new Date(row.started_at * 1000).toLocaleString() }}
             <div
-              class="text-slate-500 font-mono mt-1"
+              class="mt-1 max-w-[17ch] truncate font-mono text-slate-500"
               :title="row.request_id"
             >
-              {{ shortId(row.request_id) }}
+              {{ row.request_id }}
             </div>
           </td>
           <td class="p-3">
@@ -276,7 +272,7 @@ function shortId(id: string) {
         <span>{{ duration(row.elapsed_ms) }} · {{ row.attempt_count }} 次尝试 · {{ row.total_tokens ?? '—' }} Token</span>
       </div>
       <div class="flex items-center justify-between gap-2 text-xs text-brand-700">
-        <span class="font-mono">{{ shortId(row.request_id) }}</span>
+        <span class="max-w-[17ch] truncate font-mono">{{ row.request_id }}</span>
         <span class="inline-flex items-center gap-1">查看<ChevronRight
           aria-hidden="true"
           class="size-3.5"

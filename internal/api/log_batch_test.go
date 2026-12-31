@@ -142,12 +142,11 @@ func TestLogStreamCursorOverrunsExcludeClearsAndPolledRows(t *testing.T) {
 			next := logging.RingCursor{ID: before.ID, Seq: tc.seq, Size: tc.size, Capacity: 5, ClearedThrough: tc.cut}
 			w := httptest.NewRecorder()
 			sw := &sseWriter{w: w}
-			if err := sendLogCursorChanges(sw, before, next); err != nil {
-				t.Fatal(err)
-			}
-			// Advancing the cursor must not resend either notice on an idle poll.
-			if err := sendLogCursorChanges(sw, next, next); err != nil {
-				t.Fatal(err)
+			// Poll once, then poll the advanced cursor: neither notice should repeat.
+			for _, previous := range []logging.RingCursor{before, next} {
+				if err := sendLogCursorChanges(sw, previous, next); err != nil {
+					t.Fatal(err)
+				}
 			}
 			body := w.Body.String()
 			if tc.cut > before.ClearedThrough {

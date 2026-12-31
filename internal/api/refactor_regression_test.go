@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -84,22 +85,29 @@ func TestHistoryRoutesReportDeadlineExpiry(t *testing.T) {
 	h := srv.Handler()
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
-	for _, entry := range []struct{ method, path string }{
-		{http.MethodGet, "/api/requests"},
-		{http.MethodGet, "/api/requests?summary=true"},
-		{http.MethodGet, "/api/requests/req_fixture"},
-		{http.MethodGet, "/api/requests/options"},
-		{http.MethodGet, "/api/requests/stats"},
-		{http.MethodGet, "/api/requests/export"},
-		{http.MethodDelete, "/api/requests"},
-	} {
-		req := httptest.NewRequestWithContext(ctx, entry.method, entry.path, nil)
+	check := func(method, path string, code int) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, method, path, nil)
 		req.Header.Set("Authorization", "Bearer admin-fixture")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		if w.Code != http.StatusGatewayTimeout || !strings.Contains(w.Body.String(), "超时") {
-			t.Errorf("%s %s: got %d %s, want a 504 error", entry.method, entry.path, w.Code, w.Body)
+		if w.Code != code || code == http.StatusGatewayTimeout && !strings.Contains(w.Body.String(), "超时") {
+			t.Errorf("%s %s: got %d %s, want %d", method, path, w.Code, w.Body, code)
 		}
+	}
+	for _, path := range []string{
+		"/api/requests", "/api/requests?summary=true", "/api/requests/req_fixture", "/api/requests/options",
+		"/api/requests/stats", "/api/requests/export", "/api/logs/history",
+	} {
+		check(http.MethodGet, path, http.StatusGatewayTimeout)
+	}
+	check(http.MethodDelete, "/api/requests", http.StatusGatewayTimeout)
+	srv.StartShutdown()
+	check(http.MethodGet, "/api/logs/history", http.StatusServiceUnavailable)
+	srv.Settings.DataDir = filepath.Join(t.TempDir(), "unavailable")
+	w := historyV2Request(h, "/api/requests/export", "admin-fixture")
+	if w.Code != http.StatusServiceUnavailable || srv.exporting.Load() {
+		t.Fatalf("shutdown export: HTTP %d, busy=%t", w.Code, srv.exporting.Load())
 	}
 }
 

@@ -82,8 +82,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		// Sample before pinning the log page: the request may finish during
 		// the scan. Do not read SQLite or hold a history lock while scanning.
 		sampledRunning := withRunning && reqID != "" && s.History != nil && s.History.IsActive(reqID)
+		ctx, done := s.reportContext(r.Context())
+		defer done()
 		result, err := logging.QueryArchivePageWithPositions(
-			r.Context(),
+			ctx,
 			query.values["level"],
 			search,
 			query.values["order"],
@@ -94,10 +96,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			page, pageSize, withPositions,
 		)
 		if err != nil {
-			switch {
-			case errors.Is(err, context.DeadlineExceeded):
+			if errors.Is(err, context.DeadlineExceeded) && s.lifetime.Err() == nil {
 				s.writeJSON(w, http.StatusGatewayTimeout, map[string]any{"detail": "读取归档日志超时"})
-			case !errors.Is(err, context.Canceled):
+			} else if s.reportReady(w, ctx) {
 				s.writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "无法读取归档日志"})
 			}
 			return
@@ -255,14 +256,13 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 // Base both notices on the poll's unfiltered snapshot. A jump between
 // matching rows (or in a heartbeat) says nothing about lost records.
 func sendLogCursorChanges(sw *sseWriter, previous, current logging.RingCursor) error {
+	send := func(event string, data map[string]any) error {
+		data["ring_id"], data["ring_seq"] = current.ID, current.Seq
+		data["total"], data["capacity"] = current.Size, current.Capacity
+		return sw.event(event, data)
+	}
 	if current.ClearedThrough > previous.ClearedThrough {
-		if err := sw.event("clear", map[string]any{
-			"ring_id":         current.ID,
-			"cleared_through": current.ClearedThrough,
-			"ring_seq":        current.Seq,
-			"total":           current.Size,
-			"capacity":        current.Capacity,
-		}); err != nil {
+		if err := send("clear", map[string]any{"cleared_through": current.ClearedThrough}); err != nil {
 			return err
 		}
 	}
@@ -273,14 +273,7 @@ func sendLogCursorChanges(sw *sseWriter, previous, current logging.RingCursor) e
 	if through <= after {
 		return nil
 	}
-	return sw.event("gap", map[string]any{
-		"ring_id":     current.ID,
-		"from_seq":    after + 1,
-		"through_seq": through,
-		"ring_seq":    current.Seq,
-		"total":       current.Size,
-		"capacity":    current.Capacity,
-	})
+	return send("gap", map[string]any{"from_seq": after + 1, "through_seq": through})
 }
 
 // json.Encoder writes one newline-terminated JSON value at a time. Keep

@@ -35,9 +35,7 @@ func TestConcurrentReloadSharesFileGeneration(t *testing.T) {
 		t.Fatal("missing initial receipt")
 	}
 	bad := initial.Raw + "\nnew: [\n"
-	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireFileOp(t, os.WriteFile(path, []byte(bad), 0o600))
 	rejected := burst()
 	if raw, rev := rejected.EditorYAML(); raw != bad || rev != yamlRevision([]byte(bad)) ||
 		rejected.Revision != initial.Revision || rejected.ReconnectRevision() != "" {
@@ -49,9 +47,7 @@ func TestConcurrentReloadSharesFileGeneration(t *testing.T) {
 	if fresh := burst(); fresh.Document["setting"] != "repaired" || fresh.Revision == initial.Revision {
 		t.Fatal("the new generation was not published")
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
+	requireFileOp(t, os.Remove(path))
 	if Read().Revision != "" || initial.ReconnectRevision() == "" {
 		t.Fatal("deletion kept stale settings or mutated a previous snapshot")
 	}

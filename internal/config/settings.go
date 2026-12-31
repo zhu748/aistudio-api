@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -691,26 +692,27 @@ func isInPlaceFallbackRenameErr(err error) bool {
 }
 
 func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath string) error) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir, _ := filepath.Split(path) // Dir would clean symlink/../ before resolving the link.
+	dir = cmp.Or(dir, ".")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.yaml")
+	tmp, err := os.CreateTemp(dir, ".config-*.yaml")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	defer os.Remove(tmp.Name())
 	if err := writePrivateConfig(tmp, raw); err != nil {
 		return err
 	}
-	if err := renameFn(tmpName, path); err != nil {
+	reloadMu.Lock()
+	defer reloadMu.Unlock()
+	if err := renameFn(tmp.Name(), path); err != nil {
 		if !isInPlaceFallbackRenameErr(err) {
 			return err
 		}
 		// A bind mount cannot be renamed. Readers must not observe the
 		// transient empty generation during the in-place update.
-		reloadMu.Lock()
-		defer reloadMu.Unlock()
 		info, statErr := os.Lstat(path)
 		if statErr != nil || !info.Mode().IsRegular() {
 			return err
@@ -727,10 +729,8 @@ func writeYAMLFile(path string, raw []byte, renameFn func(oldpath, newpath strin
 		if err := writePrivateConfig(f, raw); err != nil {
 			return err
 		}
-		cfgCache.Store(nil)
-		return nil
 	}
-	Invalidate()
+	cfgCache.Store(nil)
 	return nil
 }
 

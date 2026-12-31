@@ -4,6 +4,7 @@ import { h, isVNode, nextTick, shallowRef } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
 
 const { default: Results } = await import('../src/components/logs/RequestHistoryResults.vue')
+const requestIds = ['1234567890abcdef-A', '1234567890abcdef-B']
 
 async function layout(wide: boolean, run: (ctx: ReturnType<typeof fixture>) => Promise<void>) {
   const ctx = fixture(wide)
@@ -82,7 +83,7 @@ function fixture(wide: boolean) {
     document: doc, HTMLButtonElement: Action, IntersectionObserver: Observer, CSSTransition: Transition,
     window: win,
   }
-  const rows = shallowRef(['A', 'B'].map(request_id => ({ request_id, result: 'success', started_at: 1 })))
+  const rows = shallowRef(requestIds.map(request_id => ({ request_id, result: 'success', started_at: 1 })))
   const results = shallowRef<InstanceType<typeof Results>>()
   const opened: string[] = []
   const app = renderer.createApp({ render: () => h(Results, {
@@ -112,19 +113,18 @@ function fixture(wide: boolean) {
 
 test('only the visible layout mounts row actions, retaining one focus target per request', async () => {
   await layout(true, async ({ root, actions, focus, opened, hold, cross }) => {
-    expect(actions()).toHaveLength(2)
     const ids = actions().map(b => String(b.props.id))
-    expect(new Set(ids).size).toBe(2)
+    expect([ids.length, new Set(ids).size]).toEqual([2, 2])
     for (const matches of [false, true]) {
       hold(1)
       await cross()
       expect(root.find('table')).toHaveLength(matches ? 1 : 0)
       expect(actions().map(b => b.props.id)).toEqual(ids)
-      const click = actions()[1].props.onClick as () => void
-      click()
+      actions().forEach((button, i) => expect(button.props['aria-label'] ?? button.label).toContain(requestIds[i]))
+      ;(actions()[1].props.onClick as () => void)()
     }
     expect(focus).toEqual([ids[1], ids[1]].map(id => ({ id, preventScroll: false })))
-    expect(opened).toEqual(['B', 'B'])
+    expect(opened).toEqual([requestIds[1], requestIds[1]])
   })
 })
 

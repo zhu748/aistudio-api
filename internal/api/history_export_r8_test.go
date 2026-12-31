@@ -180,13 +180,3 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 		})
 	}
 }
-
-func TestHistoryExportDuringShutdown(t *testing.T) {
-	app, _ := newTestServer(t, "history-fixture")
-	app.StartShutdown()
-	app.Settings.DataDir = filepath.Join(t.TempDir(), "unavailable")
-	w := historyV2Request(app.Handler(), "/api/requests/export", "history-fixture")
-	if w.Code != http.StatusServiceUnavailable || app.exporting.Load() {
-		t.Fatalf("shutdown export: HTTP %d, busy=%t", w.Code, app.exporting.Load())
-	}
-}
