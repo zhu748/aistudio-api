@@ -2,6 +2,7 @@ package application
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -55,9 +56,18 @@ func NewStats(path string, persist bool, timezone string) *Stats {
 	return &Stats{path: path, persist: persist, models: map[string]*ModelStatsItem{}, tz: loc}
 }
 
+// A special file can block startup on open or be replaced by Save's rename.
+func (s *Stats) checkSnapshotFile() error {
+	info, err := os.Stat(s.path)
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("stats snapshot %q is not a regular file", s.path)
+	}
+	return err
+}
+
 // Load reads persisted stats.
 func (s *Stats) Load() {
-	if s == nil || !s.persist {
+	if s == nil || !s.persist || s.checkSnapshotFile() != nil {
 		return
 	}
 	f, err := os.Open(s.path)
@@ -150,6 +160,9 @@ func (s *Stats) Save() error {
 	}
 	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
+	if err := s.checkSnapshotFile(); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err := accounts.AtomicWriteJSON(s.path, snapshot, true); err != nil {
 		return err
 	}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the actual runtime entrypoint against isolated local files.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 entry="$root/docker-entrypoint.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

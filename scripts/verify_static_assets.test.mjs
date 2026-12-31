@@ -18,8 +18,9 @@ test('asset verifier accepts only generated differences', async (t) => {
   const right = path.join(b, 'assets/app-IJKLMNOP.js')
   const built = 'reject(new Error(`Unable to preload CSS for ${url}`));'
   const committed = 'reject(Error(`Unable to preload CSS for ${url}`));'
-  await writeFile(left, built)
-  await writeFile(right, committed)
+  const imports = hash => `import('./app-${hash}.js'); const urls = ["assets/app-${hash}.js", "/assets/app-${hash}.js"]`
+  await writeFile(left, built + imports('ABCDEFGH'))
+  await writeFile(right, committed + imports('IJKLMNOP'))
   await writeFile(path.join(a, 'index.html'), '<script src="/assets/app-ABCDEFGH.js?v=1#top"></script>')
   await writeFile(path.join(b, 'index.html'), '<script src="/assets/app-IJKLMNOP.js?v=1#top"></script>')
   assert.equal(compare(), 0)
@@ -44,14 +45,17 @@ test('asset verifier accepts only generated differences', async (t) => {
     assert.equal(compare(), 1)
     await Promise.all([rm(publicA), rm(publicB)])
   })
-  await t.test('a generated name inside a different filename remains literal', async (t) => {
-    const leftIndex = path.join(a, 'links.txt')
-    const rightIndex = path.join(b, 'links.txt')
-    t.after(() => Promise.all([leftIndex, rightIndex].map(file => rm(file))))
-    for (const literal of ['docs/snapshot-app-HASH.js', 'docs/app-HASH.js.map']) {
-      await writeFile(leftIndex, literal.replace('HASH', 'ABCDEFGH'))
-      await writeFile(rightIndex, literal.replace('HASH', 'IJKLMNOP'))
-      assert.equal(compare(), 1)
+  await t.test('only local generated asset references are normalized', async (t) => {
+    const links = [a, b].map(root => path.join(root, 'docs', 'links.txt'))
+    await Promise.all(links.map(file => mkdir(path.dirname(file))))
+    t.after(() => Promise.all(links.map(file => rm(file))))
+    for (const [value, expected] of [
+      ['../assets/app-HASH.js', 0], ['assets/app-HASH.js', 1], ['/docs/app-HASH.js', 1],
+      ['https://cdn.example/assets/app-HASH.js', 1], ['/assets/snapshot-app-HASH.js', 1], ['/assets/app-HASH.js.map', 1],
+    ]) {
+      await writeFile(links[0], value.replace('HASH', 'ABCDEFGH'))
+      await writeFile(links[1], value.replace('HASH', 'IJKLMNOP'))
+      assert.equal(compare(), expected, value)
     }
   })
   await t.test('extra symlink is rejected', async () => {

@@ -41,8 +41,8 @@ async function readTree(root) {
 async function normalizedTree(root) {
   const entries = await readTree(root)
   const replacements = entries
+    .filter(file => file !== normalizeAssetPath(file))
     .map(file => [path.posix.basename(file), path.posix.basename(normalizeAssetPath(file))])
-    .filter(([name, normalized]) => name !== normalized)
 
   const files = new Map()
   for (const entry of entries) {
@@ -54,12 +54,19 @@ async function normalizedTree(root) {
     let bytes = await readFile(path.join(root, entry))
     const ext = path.extname(entry).toLowerCase()
     if (textExtensions.has(ext)) {
+      // Only normalize paths to this build's assets, never a matching CDN or public filename.
+      const relative = path.posix.relative(path.posix.dirname(entry), 'assets')
+      const dir = relative ? relative + '/' : ''
+      const prefixes = ['/assets/', dir, './' + dir]
+      if (ext === '.js' && entry !== normalizedPath) prefixes.push('assets/') // Vite preload dependency list
       let content = decoder.decode(bytes)
       for (const [name, normalized] of replacements) {
-        // Do not rewrite a prefix/suffix of another filename (e.g. app-[hash].js.map).
-        content = content.replaceAll(name, (match, i) =>
-          /[^\s/"'`(=]/.test(content.charAt(i - 1)) || /[^\s"'`)?#]/.test(content.charAt(i + match.length))
-            ? match : normalized)
+        content = content.replaceAll(name, (match, i) => {
+          if (/[^\s"'`)?#]/.test(content.charAt(i + name.length))) return match
+          const local = prefixes.some(prefix => content.endsWith(prefix, i) &&
+            !/[^\s"'`(=]/.test(content.charAt(i - prefix.length - 1)))
+          return local ? normalized : match
+        })
       }
       if (ext === '.js') {
         // Bun's minifier may emit either equivalent form for Vite's preload helper.

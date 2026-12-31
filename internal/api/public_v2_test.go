@@ -109,6 +109,13 @@ func TestConsoleIndexHTTPMetadata(t *testing.T) {
 			if full.Code != 200 || full.Body.Len() < 5 || head.Code != 200 || head.Body.Len() != 0 || head.Result().ContentLength != int64(full.Body.Len()) {
 				t.Fatalf("conditional GET %d/%d bytes, HEAD %d/%v", full.Code, full.Body.Len(), head.Code, head.Header())
 			}
+			alias := httptest.NewRecorder()
+			aliasGet := httptest.NewRequest("GET", "/static/index.html", nil)
+			aliasGet.Header = get.Header.Clone()
+			h.ServeHTTP(alias, aliasGet)
+			if alias.Code != 200 || !bytes.Equal(alias.Body.Bytes(), full.Body.Bytes()) || alias.Header().Get("Cache-Control") != full.Header().Get("Cache-Control") {
+				t.Errorf("static index alias: status %d, cache %q", alias.Code, alias.Header().Get("Cache-Control"))
+			}
 			part := httptest.NewRecorder()
 			get.Header.Set("Range", "bytes=0-4")
 			h.ServeHTTP(part, get)

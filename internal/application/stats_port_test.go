@@ -64,7 +64,7 @@ func TestPythonStatsOptOutDoesNotReadOldSnapshot(t *testing.T) {
 }
 
 func TestStatsSaveRetriesWithIsolatedSnapshot(t *testing.T) {
-	// The temporary file can be written, but it cannot replace a directory.
+	// A directory at the snapshot path must not be replaced.
 	path := filepath.Join(t.TempDir(), "stats.json")
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)

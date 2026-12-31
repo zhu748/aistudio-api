@@ -220,7 +220,7 @@ func (s *Server) handleAccountsOrSPA(w http.ResponseWriter, r *http.Request) {
 	// Python serves this namespace as SPA navigation only for browser HTML;
 	// JSON and mixed Accept requests always use the authenticated API.
 	w.Header().Set("Cache-Control", "no-store")
-	if browserNavigation(r) && s.serveUIFile(w, r, "index.html", true) {
+	if browserNavigation(r) && s.serveUIFile(w, r, "index.html") {
 		return
 	}
 	s.requireWebAuth(s.handleAccounts)(w, r)
@@ -899,7 +899,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		}
 		// Python serves its index at the exact root regardless of Accept,
 		// and falls back to the API message if static files are not installed.
-		if s.serveUIFile(w, r, "index.html", true) {
+		if s.serveUIFile(w, r, "index.html") {
 			return
 		}
 		s.writeJSON(w, 200, map[string]any{"message": "AI Studio API Web UI"})
@@ -920,7 +920,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if !s.serveUIFile(w, r, "index.html", true) {
+	if !s.serveUIFile(w, r, "index.html") {
 		http.NotFound(w, r)
 	}
 }
@@ -934,18 +934,13 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	var rel string
-	if strings.HasPrefix(clean, "/assets/") {
-		rel = filepath.Join("assets", strings.TrimPrefix(clean, "/assets/"))
-	} else {
-		rel = strings.TrimPrefix(clean, "/static/")
-	}
-	rel = strings.TrimPrefix(filepath.ToSlash(rel), "/")
+	// Both aliases resolve to the same path inside the static directory.
+	rel := strings.TrimPrefix(strings.TrimPrefix(filepath.ToSlash(clean), "/static/"), "/")
 	if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
 		http.NotFound(w, r)
 		return
 	}
-	if !s.serveUIFile(w, r, rel, false) {
+	if !s.serveUIFile(w, r, rel) {
 		http.NotFound(w, r)
 	}
 }
@@ -955,7 +950,7 @@ var fingerprintedUIAsset = regexp.MustCompile(`^assets/[^/]+-[A-Za-z0-9_-]{8}\.[
 
 // The root and SPA routes use the same file server as the public asset aliases.
 // On failure leave the response untouched so each route can choose its fallback.
-func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string, shell bool) bool {
+func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string) bool {
 	var f fs.File
 	var err error
 	if s.native != nil {
@@ -980,7 +975,7 @@ func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string,
 	w.Header().Set("Content-Type", contentType(rel))
 	modified := fi.ModTime()
 	switch {
-	case shell:
+	case rel == "index.html":
 		// Always send the current entry point, even across same-second deployments.
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 		modified = time.Time{}
@@ -1013,7 +1008,9 @@ func contentType(path string) string {
 		return "image/gif"
 	case ".ico":
 		return "image/x-icon"
-	case ".woff", ".woff2":
+	case ".woff":
+		return "font/woff"
+	case ".woff2":
 		return "font/woff2"
 	default:
 		return "application/octet-stream"

@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -612,12 +614,10 @@ func mergeUnchangedJSON(original, before, after any) any {
 		old, ok := before.(map[string]any)
 		exact, exactOK := original.(map[string]any)
 		if ok && exactOK {
-			result := make(map[string]any, len(next))
+			result := maps.Clone(next)
 			for k, value := range next {
 				if previous, exists := old[k]; exists {
 					result[k] = mergeUnchangedJSON(exact[k], previous, value)
-				} else {
-					result[k] = value
 				}
 			}
 			return result
@@ -626,13 +626,9 @@ func mergeUnchangedJSON(original, before, after any) any {
 		old, ok := before.([]any)
 		exact, exactOK := original.([]any)
 		if ok && exactOK && len(old) == len(exact) {
-			result := make([]any, len(next))
-			for i, value := range next {
-				if i < len(old) {
-					result[i] = mergeUnchangedJSON(exact[i], old[i], value)
-				} else {
-					result[i] = value
-				}
+			result := slices.Clone(next)
+			for i := range min(len(next), len(old)) {
+				result[i] = mergeUnchangedJSON(exact[i], old[i], next[i])
 			}
 			return result
 		}

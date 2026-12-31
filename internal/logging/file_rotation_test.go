@@ -40,3 +40,20 @@ func TestFileLogRotationPreservesOlderBackupsPastGap(t *testing.T) {
 		t.Fatalf("new active file = %q, %v", data, err)
 	}
 }
+
+func TestFileLoggingSeparatesUnterminatedPreviousLine(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, fileLogName)
+	if err := os.WriteFile(base, []byte("previous line"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartFileLogging(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopFileLogging)
+	Info("test", "next line")
+	data, err := os.ReadFile(base)
+	if err != nil || !strings.HasPrefix(string(data), "previous line\n") || !strings.HasSuffix(string(data), "test: next line\n") {
+		t.Fatalf("reopened log = %q, %v", data, err)
+	}
+}

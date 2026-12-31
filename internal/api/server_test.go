@@ -97,6 +97,22 @@ logging:
 	return srv, dir
 }
 
+func TestStaticFontContentTypes(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	h := srv.Handler()
+	for _, ext := range []string{"woff", "woff2"} {
+		name := "typeface." + ext
+		if err := os.WriteFile(filepath.Join(srv.StaticDir, "assets", name), []byte("font fixture"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/assets/"+name, nil))
+		if w.Code != 200 || w.Header().Get("Content-Type") != "font/"+ext {
+			t.Errorf("%s: HTTP %d, Content-Type %q", name, w.Code, w.Header().Get("Content-Type"))
+		}
+	}
+}
+
 func TestStaticAssetsAndAccountsSPAAndSessionFingerprint(t *testing.T) {
 	srv, _ := newTestServer(t, "secret-pass")
 	h := srv.Handler()

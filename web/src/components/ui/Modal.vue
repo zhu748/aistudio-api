@@ -38,24 +38,26 @@ function closeModal() {
   emit('close')
 }
 
+function needsFocus() {
+  return document.activeElement === document.body || panel.value?.contains(document.activeElement)
+}
+
 function releaseModal() {
   const wasTop = isTopModal(titleId)
   removeModal(titleId)
-  // A reused list can still contain the opener belonging to a different
-  // history entry. Focusing it would scroll the new destination away.
-  // A v-if dialog can unmount without receiving a final focusOwner update.
-  if (wasTop && previousOwner === props.focusOwner && props.canRestoreFocus?.() !== false) {
-    // Responsive views may have replaced the opener with its other layout.
-    if (previousFocus?.isConnected) previousFocus.focus()
-    else if (previousFocus?.id) document.getElementById(previousFocus.id)?.focus()
-    // The opener may have been filtered out. The leaving panel can still hold focus.
-    const fallback = props.fallbackFocus
-    if (fallback && (document.activeElement === document.body || panel.value?.contains(document.activeElement))) {
-      if (typeof fallback === 'function') fallback()
-      else fallback.focus()
-    }
-  }
+  const opener = previousFocus
   previousFocus = null
+  // Neither a different history entry nor an already focused destination
+  // should be moved back to the old opener.
+  if (!wasTop || previousOwner !== props.focusOwner || props.canRestoreFocus?.() === false || !needsFocus()) return
+  if (opener?.isConnected) opener.focus()
+  else if (opener?.id) document.getElementById(opener.id)?.focus()
+  // The opener can be hidden or filtered out. Use the fallback only if needed.
+  const fallback = props.fallbackFocus
+  if (fallback && needsFocus()) {
+    if (typeof fallback === 'function') fallback()
+    else fallback.focus()
+  }
 }
 
 onUnmounted(releaseModal)

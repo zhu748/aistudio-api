@@ -3,6 +3,7 @@ package memorybudget
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -109,5 +110,24 @@ func TestV2LargeNumericLimitIsNotV1UnlimitedSentinel(t *testing.T) {
 	got := detectCgroupFrom(filepath.Join(root, "missing-proc-cgroup"), root)
 	if !got.HasLimit || got.LimitMB != 32<<20 {
 		t.Fatalf("32 TiB numeric v2 limit treated as unlimited: %+v", got)
+	}
+}
+
+func TestDetectCgroupPreservesPathSpaces(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows normalizes trailing spaces in directory names")
+	}
+	root := t.TempDir()
+	for group, limit := range map[string]string{"build": "1048576", "build ": "2097152"} {
+		dir := filepath.Join(root, group)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeCgroupFile(t, filepath.Join(dir, "memory.max"), limit)
+	}
+	proc := filepath.Join(root, "proc_cgroup")
+	writeCgroupFile(t, proc, "0::/build \n")
+	if got := detectCgroupFrom(proc, root); !got.HasLimit || got.LimitMB != 2 {
+		t.Fatalf("budget from wrong cgroup: %+v", got)
 	}
 }

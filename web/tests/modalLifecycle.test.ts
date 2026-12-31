@@ -34,6 +34,17 @@ afterEach(() => {
   restoreGlobals()
 })
 
+// Opening first renders the panel, then the modal focuses it on Vue's next tick.
+async function afterModalOpen() {
+  await nextTick()
+  await nextTick()
+}
+
+async function openModal({ props }: { props: { modelValue: boolean } }) {
+  props.modelValue = true
+  await afterModalOpen()
+}
+
 function mountModals() {
   const window = new EventTarget()
   class MockElement {
@@ -83,11 +94,9 @@ test('only the top nested modal handles Escape and Tab; final close restores ori
   const { outer, inner, opener, document, key } = mountModals()
   expect(document.body.style.overflow).toBe('clip') // Mounting closed dialogs is a no-op.
   opener.focus()
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   expect(document.activeElement).toBe(outer.panel)
-  inner.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(inner)
   expect(document.activeElement).toBe(inner.panel)
   expect(document.body.style.overflow).toBe('hidden')
 
@@ -112,8 +121,7 @@ test('leaving an opener behind releases the scroll lock without refocusing its s
   const { outer, opener, document } = mountModals()
   opener.focus()
   outer.props.focusOwner = 1
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   outer.props.focusOwner = 3
   outer.props.modelValue = false
   await nextTick()
@@ -150,8 +158,7 @@ test('a final native disclosure summary participates in both directions of the T
   const { outer, document, key } = mountModals()
   const { panel, first, last } = outer
   panel.querySelectorAll = selector => selector.includes('summary') ? [first, last] : [first]
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   first.focus()
   expect(key('Tab').defaultPrevented).toBe(false)
   expect(key('Tab', true).defaultPrevented).toBe(true)
@@ -167,8 +174,7 @@ test('Tab skips folded descendants without measuring them and respects the reope
   let open = false
   last.closest = selector => !open && selector.includes('details:not([open])') ? last : null
   const measure = spyOn(last, 'getClientRects')
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   first.focus()
   key('Tab', true)
   expect(document.activeElement).toBe(summary)
@@ -182,10 +188,8 @@ test('Tab skips folded descendants without measuring them and respects the reope
 test('closing a lower modal leaves the top dialog focused and body locked', async () => {
   const { outer, inner, document, opener } = mountModals()
   opener.focus()
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
-  inner.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
+  await openModal(inner)
   const refocus = spyOn(opener, 'focus')
   outer.props.modelValue = false
   await nextTick()
@@ -302,7 +306,7 @@ function renderLayers() {
 test.each(['same', 'new'])('the overlay can animate only in its original entry: %s owner', async owner => {
   const { open, doc } = renderLayers()
   open.session = true
-  await nextTick(); await nextTick()
+  await afterModalOpen()
   const layer = toRaw(doc.activeElement)!.parent!
   expect(layer.isConnected).toBe(true)
   if (owner === 'new') open.owner++
@@ -339,7 +343,7 @@ test('one notification region follows nested dialogs without importing earlier f
   expect(buttons()).toHaveLength(1)
   for (const panel of ['session', 'confirmation'] as const) {
     open[panel] = true
-    await nextTick(); await nextTick()
+    await afterModalOpen()
     expect(notices()).toHaveLength(1)
     expect(notices()[0] === region).toBe(true)
     expect(toRaw(doc.activeElement)?.contains(region)).toBe(true)
@@ -396,51 +400,43 @@ test('closing a dialog restores the same action if a layout change replaced its 
   Object.assign(opener, { id: 'request-row-action' })
   Object.assign(document, { getElementById: (id: string) => id === 'request-row-action' ? inner.first : null })
   opener.focus()
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   opener.isConnected = false
   outer.props.modelValue = false
   await nextTick()
   expect(document.activeElement).toBe(inner.first)
 })
 
-test('a removed opener uses the fallback, but an available opener still takes priority', async () => {
+test.each([
+  { reason: 'missing', connected: false, expected: 'fallback', elementFallback: true },
+  { reason: 'available', connected: true, expected: 'opener', elementFallback: true },
+  { reason: 'missing', connected: false, expected: 'fallback' },
+  { reason: 'hidden', connected: true, expected: 'fallback' },
+  { reason: 'available', connected: true, expected: 'opener' },
+  { reason: 'new owner', connected: false, expected: 'panel' },
+  { reason: 'moved focus', connected: false, expected: 'destination' },
+  { reason: 'moved focus', connected: true, expected: 'destination' },
+] as const)('dialog focus handoff: %o', async (scenario) => {
+  const { reason, connected, expected } = scenario
   const { outer, inner, opener, document, key } = mountModals()
-  Object.assign(outer.props, { fallbackFocus: markRaw(inner.first) })
-  for (const available of [true, false]) {
-    opener.focus()
-    outer.props.modelValue = true
-    await nextTick(); await nextTick()
-    opener.isConnected = available
-    key('Escape')
-    await nextTick()
-    expect(document.activeElement).toBe(available ? opener : inner.first)
-  }
+  const fallback = spyOn(inner.first, 'focus')
+  Object.assign(outer.props, { focusOwner: 1, fallbackFocus: 'elementFallback' in scenario ? markRaw(inner.first) : () => inner.first.focus() })
+  opener.focus()
+  await openModal(outer)
+  opener.isConnected = connected
+  if (reason === 'hidden') spyOn(opener, 'focus').mockImplementation(() => {})
+  if (reason === 'new owner') outer.props.focusOwner = 2
+  if (reason === 'moved focus') inner.last.focus()
+  key('Escape')
+  await nextTick()
+  expect(fallback).toHaveBeenCalledTimes(expected === 'fallback' ? 1 : 0)
+  const targets = { fallback: inner.first, opener, panel: outer.panel, destination: inner.last }
+  expect(document.activeElement).toBe(targets[expected])
 })
-
-test.each(['missing', 'hidden', 'available', 'new owner', 'moved focus'])(
-  'a deferred focus fallback belongs to this dialog only: %s', async reason => {
-    const { outer, inner, opener, document, key } = mountModals()
-    const fallback = spyOn(inner.first, 'focus')
-    Object.assign(outer.props, { focusOwner: 1, fallbackFocus: () => inner.first.focus() })
-    opener.focus()
-    outer.props.modelValue = true
-    await nextTick(); await nextTick()
-    opener.isConnected = reason === 'available' || reason === 'hidden'
-    if (reason === 'hidden') spyOn(opener, 'focus').mockImplementation(() => {})
-    if (reason === 'new owner') outer.props.focusOwner = 2
-    if (reason === 'moved focus') inner.last.focus()
-    key('Escape')
-    await nextTick()
-    expect(fallback).toHaveBeenCalledTimes(reason === 'missing' || reason === 'hidden' ? 1 : 0)
-    if (reason === 'moved focus') expect(document.activeElement).toBe(inner.last)
-    if (reason === 'available') expect(document.activeElement).toBe(opener)
-  })
 
 test('Escape and Tab selecting or dismissing IME candidates belong to the input method', async () => {
   const { outer, key, document } = mountModals()
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   outer.last.focus()
   for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
     expect(key('Tab', false, ime).defaultPrevented).toBe(false)
@@ -563,8 +559,7 @@ test('a settings leave confirmation can still return focus to the menu on cancel
   layout.onNavigate('accounts')
   await nextTick()
   expect(document.activeElement).toBe(opener)
-  inner.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(inner)
   await nextTask()
   expect(document.activeElement).toBe(inner.panel)
   expect(document.body.style.overflow).toBe('hidden')
@@ -590,8 +585,7 @@ test.each([false, true])('drawer recovers Tab after a label click and closes fro
 
 test('a confirmation over the drawer owns both keys and the lock until it closes', async () => {
   const { document, key, inner, layout, outer } = await mountDrawer()
-  inner.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(inner)
   outer.first.focus()
   key('Tab')
   expect(document.activeElement).toBe(inner.first)
@@ -624,8 +618,7 @@ test('a same-route history traversal closes the drawer but replacing filters in 
 
 test('back navigation underneath a confirmation never focuses the covered menu', async () => {
   const { state, router, document, layout, inner } = await mountDrawer()
-  inner.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(inner)
   state.position--
   await router.push(state.current = '/accounts')
   await nextTick()
@@ -690,8 +683,7 @@ test.each([true, false])('unmount checks live focus ownership even without a fin
   let current = true
   Object.assign(outer.props, { canRestoreFocus: () => current })
   opener.focus()
-  outer.props.modelValue = true
-  await nextTick(); await nextTick()
+  await openModal(outer)
   current = owns
   if (!current) inner.last.focus()
   outer.unmount()

@@ -231,3 +231,21 @@ func TestGenericEditPreservesUnchangedJSONNumbers(t *testing.T) {
 		t.Fatalf("saved snapshot mismatch: %+v", got)
 	}
 }
+
+func TestGenericEditPreservesNullAndEmptyContainers(t *testing.T) {
+	withTempConfig(t, `{"items":[1],"options":{"mode":"demo"},"emptyItems":[2],"emptyOptions":{"key":3}}`)
+	saved, err := Edit(nil, func(doc map[string]any) error {
+		doc["items"] = []any(nil)
+		doc["options"] = map[string]any(nil)
+		doc["emptyItems"] = []any{}
+		doc["emptyOptions"] = map[string]any{}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"emptyItems":[],"emptyOptions":{},"items":null,"options":null}`
+	if saved.Raw != want || Read().Raw != want {
+		t.Fatalf("saved %s, want %s", saved.Raw, want)
+	}
+}

@@ -85,7 +85,7 @@ func parseProcCgroup(path string) (v2Rel string, v1Rel string) {
 		return "", ""
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
-		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 {
 			continue
 		}
@@ -106,7 +106,7 @@ func parseProcCgroup(path string) (v2Rel string, v1Rel string) {
 
 func ancestorDirs(root, rel string) []string {
 	cleanRoot := filepath.Clean(root)
-	trimmed := strings.TrimPrefix(strings.TrimSpace(rel), "/")
+	trimmed := strings.TrimPrefix(rel, "/")
 	if trimmed == "" {
 		return []string{cleanRoot}
 	}

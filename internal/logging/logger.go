@@ -352,16 +352,10 @@ func StartArchive(dir string) error {
 		}
 	}
 	std.archiveMu.Lock()
-	f, err := openPrivateLog(root, name)
+	f, size, err := openPrivateLog(root, name)
 	if err != nil {
 		std.archiveMu.Unlock()
 		return err
-	}
-	size, err := separateArchiveTail(root, name, f)
-	if err != nil {
-		std.archiveMu.Unlock()
-		_ = f.Close()
-		return fmt.Errorf("prepare archive tail: %w", err)
 	}
 	old := std.archiveFile
 	std.archiveDir = dir
@@ -378,24 +372,29 @@ func StartArchive(dir string) error {
 }
 
 // OpenFile's creation mode does not protect logs left by older versions.
-func openPrivateLog(root *os.Root, name string) (*os.File, error) {
+func openPrivateLog(root *os.Root, name string) (*os.File, int64, error) {
 	if st, err := root.Lstat(name); err == nil && !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("log is not a regular file: %s", name)
+		return nil, 0, fmt.Errorf("log is not a regular file: %s", name)
 	}
 	f, err := root.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
-		return nil, err
+		return nil, 0, err
 	}
-	return f, nil
+	size, err := separateLogTail(root, name, f)
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("prepare %s tail: %w", name, err)
+	}
+	return f, size, nil
 }
 
 // A legacy or interrupted writer can leave a final row without a delimiter.
 // Keep that row intact and ensure it cannot consume the next appended record.
-func separateArchiveTail(root *os.Root, name string, f *os.File) (int64, error) {
+func separateLogTail(root *os.Root, name string, f *os.File) (int64, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return 0, err
@@ -404,8 +403,8 @@ func separateArchiveTail(root *os.Root, name string, f *os.File) (int64, error) 
 	if size == 0 {
 		return size, nil
 	}
-	// StartArchive also accepts owner-write-only files and restores mode
-	// 0600. Open for reading only after that, and check the same file.
+	// A legacy log can be write-only. Open for reading after chmod
+	// and check that the reader points at the writer's file.
 	reader, err := root.Open(name)
 	if err != nil {
 		return 0, err
@@ -416,7 +415,7 @@ func separateArchiveTail(root *os.Root, name string, f *os.File) (int64, error) 
 		return 0, err
 	}
 	if !os.SameFile(info, target) {
-		return 0, errors.New("archive changed during open")
+		return 0, errors.New("log changed during open")
 	}
 	var last [1]byte
 	if _, err := reader.ReadAt(last[:], size-1); err != nil {
@@ -1073,20 +1072,15 @@ func StartFileLogging(dir string) error {
 	defer root.Close()
 	std.fileMu.Lock()
 	defer std.fileMu.Unlock()
-	f, err := openPrivateLog(root, fileLogName)
+	f, size, err := openPrivateLog(root, fileLogName)
 	if err != nil {
-		return err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
 		return err
 	}
 	if std.file != nil {
 		_ = std.file.Close()
 	}
 	std.file = f
-	std.fileSize = st.Size()
+	std.fileSize = size
 	return nil
 }
 
