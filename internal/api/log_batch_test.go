@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"aistudioapi/internal/logging"
 )
@@ -29,7 +28,7 @@ func (w *logFlushRecorder) Flush() {
 }
 
 func TestLogStreamFlushesCompleteEventsWithinAPoll(t *testing.T) {
-	app, _ := newTestServer(t, "fixture")
+	app, _ := newTestServer(t, "admin-fixture")
 	defer app.StartShutdown()
 	defer logging.SetLevel(logging.Level())
 	logging.SetLevel("INFO")
@@ -57,16 +56,14 @@ func TestLogStreamFlushesCompleteEventsWithinAPoll(t *testing.T) {
 		for _, entry := range entries {
 			if entry.Category == "model" && entry.RequestID == "batch-id" && entry.SigMeta["bad"] == nil {
 				if err := single.event("log", entry); err != nil {
-					t.Fatal(err)
+					t.Error(err)
 				}
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, "GET", "/api/logs/stream?request_id=batch-id&category=+&with_cursor=1", nil)
-	req.Header.Set("Authorization", "Bearer fixture")
-	app.Handler().ServeHTTP(w, req)
+	withLogStreamClock(t, app, "request_id=batch-id&category=+&with_cursor=1", func(_ *testing.T, req *http.Request, _ context.CancelFunc) {
+		app.Handler().ServeHTTP(w, req)
+	})
 	if w.Code != http.StatusOK || len(w.frames) != 6 || !strings.HasPrefix(w.frames[2], "event: clear\n") {
 		t.Fatalf("expected ready, snapshot, clear, two batches and a direct write; HTTP %d, %d flushes", w.Code, len(w.frames))
 	}

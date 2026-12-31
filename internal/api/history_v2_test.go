@@ -293,19 +293,32 @@ func TestClearRejectsFiltersWithoutErasingRecords(t *testing.T) {
 	}
 }
 
+// Run the handler and its poll ticker on one virtual clock; socket delivery has separate tests.
+func withLogStreamClock(t *testing.T, s *Server, query string, run func(*testing.T, *http.Request, context.CancelFunc)) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		previous := s.lifetime
+		s.lifetime = t.Context()
+		defer func() { s.lifetime = previous }()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/logs/stream?"+query, nil)
+		req.Header.Set("Authorization", "Bearer admin-fixture")
+		run(t, req, cancel)
+	})
+}
+
 func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 	s, _ := newTestServer(t, "admin-fixture")
 	h := s.Handler()
 	for _, badQuery := range []string{"with_cursor=typo", "with_cursor=1&snapshot_positions=typo"} {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/logs/stream?"+badQuery, nil)
-		req.Header.Set("Authorization", "Bearer admin-fixture")
-		bad := httptest.NewRecorder()
-		h.ServeHTTP(bad, req)
-		cancel()
-		if bad.Code != http.StatusBadRequest || strings.HasPrefix(bad.Header().Get("Content-Type"), "text/event-stream") {
-			t.Fatalf("invalid cursor parameter reached SSE: %d %s", bad.Code, bad.Body)
-		}
+		withLogStreamClock(t, s, badQuery, func(t *testing.T, req *http.Request, _ context.CancelFunc) {
+			bad := httptest.NewRecorder()
+			h.ServeHTTP(bad, req)
+			if bad.Code != http.StatusBadRequest || strings.HasPrefix(bad.Header().Get("Content-Type"), "text/event-stream") {
+				t.Fatalf("invalid cursor parameter reached SSE: %d %s", bad.Code, bad.Body)
+			}
+		})
 	}
 	for _, tc := range []struct {
 		name, query, level string
@@ -318,25 +331,14 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 		{"no-cursor", "snapshot_positions=1&level=WaRn", "WARNING", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				// Negotiation depends on the SSE frames, not a real socket.
-				// Keep the stream lifetime and its polling ticker in the
-				// same virtual clock; the transport has dedicated tests.
-				previous := s.lifetime
-				lifetime, stopLifetime := context.WithCancel(t.Context())
-				s.lifetime = lifetime
-				defer func() { stopLifetime(); s.lifetime = previous }()
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				marker := "audit-cursor-" + tc.name
+			marker := "audit-cursor-" + tc.name
+			withLogStreamClock(t, s, "search="+marker+"&"+tc.query, func(t *testing.T, r *http.Request, cancel context.CancelFunc) {
 				logging.Warning("model", "%s before", marker)
 				before, _ := logging.RecentSnapshot(tc.level, 1, marker, "asc", "model", "", "", "")
 				if len(before) != 1 {
 					t.Fatal("missing fixture")
 				}
 				logging.Warning("model", "filtered row advances the snapshot watermark")
-				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/logs/stream?search="+marker+"&"+tc.query, nil)
-				r.Header.Set("Authorization", "Bearer admin-fixture")
 				response := httptest.NewRecorder()
 				done := make(chan struct{})
 				go func() { h.ServeHTTP(response, r); close(done) }()
