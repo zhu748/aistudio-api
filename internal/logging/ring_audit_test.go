@@ -24,10 +24,19 @@ func fillAuditRing(t testing.TB, total, capacity int) {
 	}
 }
 
+func checkSequences(t *testing.T, rows []Entry, want []int64) {
+	t.Helper()
+	got := make([]int64, len(rows))
+	for i := range rows {
+		got[i] = rows[i].RingSeq
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got sequences %v, want %v", got, want)
+	}
+}
+
 func TestClearWrappedRingAndRefill(t *testing.T) {
-	saved := std
-	std = newLogger(3)
-	t.Cleanup(func() { std = saved })
+	fillAuditRing(t, 0, 3)
 	for range 5 {
 		Info("server", "before clear")
 	}
@@ -47,10 +56,10 @@ func TestClearWrappedRingAndRefill(t *testing.T) {
 		Info("server", "after clear")
 	}
 	rows, current := QuerySinceSeq(0, "INFO", "", "", "", "", "")
-	if current.Capacity != 3 || current.Size != 3 || current.ClearedThrough != 5 || current.Seq != 9 ||
-		len(rows) != 3 || rows[0].RingSeq != 7 || rows[1].RingSeq != 8 || rows[2].RingSeq != 9 {
-		t.Fatalf("refill cursor %+v, rows %+v", current, rows)
+	if current.Capacity != 3 || current.Size != 3 || current.ClearedThrough != 5 || current.Seq != 9 {
+		t.Fatalf("refill cursor %+v", current)
 	}
+	checkSequences(t, rows, []int64{7, 8, 9})
 }
 
 // Compare the bounded read with a chronological scan from sequence zero.
@@ -87,13 +96,7 @@ func TestRecentSnapshotBoundedFilterKeepsNewestAcrossWrap(t *testing.T) {
 		if order == "desc" {
 			slices.Reverse(want)
 		}
-		var got []int64
-		for _, item := range items {
-			got = append(got, item.RingSeq)
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("%s got %v, want %v", order, got, want)
-		}
+		checkSequences(t, items, want)
 	}
 	items, total, _ := checkRecent(t, "INFO", 4, "", "asc", "system", "")
 	if items == nil || len(items) != 0 || total != 0 {
@@ -175,13 +178,7 @@ func TestMemoryLogPageCountsBeforeSlicing(t *testing.T) {
 		if err != nil || page.Source != "memory" || page.Total != 3333 || page.Capacity != 5000 || page.Entries == nil {
 			t.Fatalf("page %d: %+v, %v", tc.page, page, err)
 		}
-		got := make([]int64, len(page.Entries))
-		for i := range page.Entries {
-			got[i] = page.Entries[i].RingSeq
-		}
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("page %d: got %v, want %v", tc.page, got, tc.want)
-		}
+		checkSequences(t, page.Entries, tc.want)
 	}
 }
 

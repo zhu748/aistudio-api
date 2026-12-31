@@ -41,14 +41,10 @@ func TestRecentTextSearchKeepsNewestMatchesAcrossWrap(t *testing.T) {
 				slices.Reverse(want)
 			}
 			rows, total, cursor := checkRecent(t, "INFO", 3, c.search, order, "model", "")
-			if len(rows) != len(want) || total != c.total || cursor.Seq != 5010 || cursor.Size != 5000 {
+			if total != c.total || cursor.Seq != 5010 || cursor.Size != 5000 {
 				t.Fatalf("search %q order %s returned %d recent, %d total and cursor %+v", c.search, order, len(rows), total, cursor)
 			}
-			for i, seq := range want {
-				if rows[i].RingSeq != seq {
-					t.Errorf("search %q order %s item %d = %d, want %d", c.search, order, i, rows[i].RingSeq, seq)
-				}
-			}
+			checkSequences(t, rows, want)
 		}
 	}
 }

@@ -18,7 +18,7 @@ import (
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.requireJSONMethod(w, r, http.MethodGet) {
+	if !s.allowReportMethod(w, r, false) {
 		return
 	}
 	collector := s.Stats
@@ -146,29 +146,28 @@ func intFromAny(v any) int {
 	}
 }
 
-func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !s.requireJSONMethod(w, r, http.MethodGet) {
-		return
-	}
-	var rssMB, peakMB any
-	if data, err := os.ReadFile("/proc/self/status"); err == nil {
-		for line := range strings.SplitSeq(string(data), "\n") {
-			if strings.HasPrefix(line, "VmRSS:") {
-				if fields := strings.Fields(line); len(fields) >= 2 {
-					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
-						rssMB = kb / 1024
-					}
-				}
-			}
-			if strings.HasPrefix(line, "VmHWM:") {
-				if fields := strings.Fields(line); len(fields) >= 2 {
-					if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
-						peakMB = kb / 1024
-					}
-				}
+func procStatusMiB(status, field string) any {
+	for line := range strings.SplitSeq(status, "\n") {
+		if !strings.HasPrefix(line, field) {
+			continue
+		}
+		if fields := strings.Fields(line); len(fields) >= 2 {
+			if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
+				return kb / 1024
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.allowReportMethod(w, r, false) {
+		return
+	}
+	var status string
+	if data, err := os.ReadFile("/proc/self/status"); err == nil {
+		status = string(data)
 	}
 	cg := memorybudget.DetectCgroup()
 	var cgroupCurrent, cgroupLimit any
@@ -184,7 +183,8 @@ func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
 		budgetMB = s.Settings.InflightMemoryBytes / (1024 * 1024)
 	}
 	s.writeJSON(w, 200, map[string]any{
-		"pid": os.Getpid(), "rss_mb": rssMB, "rss_peak_mb": peakMB, "children": []any{},
+		"pid": os.Getpid(), "children": []any{},
+		"rss_mb": procStatusMiB(status, "VmRSS:"), "rss_peak_mb": procStatusMiB(status, "VmHWM:"),
 		"cgroup_current_mb": cgroupCurrent, "cgroup_limit_mb": cgroupLimit,
 		"budget_mb":                  budgetMB,
 		"malloc_arena_max":           os.Getenv("MALLOC_ARENA_MAX"),

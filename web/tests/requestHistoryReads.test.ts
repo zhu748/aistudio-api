@@ -240,25 +240,25 @@ test('reset clears native edits and Vue filters with just one read', () =>
     expect(ui.historyParams[1]?.has('retried')).toBe(false)
   }))
 
-test('a skipped local filter minute neither changes the history URL nor supersedes a pending read', () =>
+test('a skipped local minute or unrepresentable epoch end preserves the URL and pending read', () =>
   inTimeZone('America/New_York', async () => {
-    const applied = { model: 'saved', page: '2' }
-    const pinia = createPinia()
+    const applied = { model: 'saved', page: '2' }, pinia = createPinia()
     const ui = setup(applied, pinia)
-    for (const field of ['since', 'until']) {
+    for (const [field, draft] of [['since', '2026-03-08T02:15'], ['until', '2026-03-08T02:15'], ['until', '1969-12-31T19:00']]) {
       ui.state.advanced.value = false
-      ui.state.filters.value[field] = '2026-03-08T02:15'
-      const submitted = ui.state.apply()
-      await nextTick()
+      ui.state.filters.value[field] = draft
+      await ui.state.apply()
       expect(ui.queries()).toEqual(applied)
-      expect(ui.history).toHaveLength(1)
-      expect(ui.history[0].signal?.aborted).toBe(false)
+      expect([ui.history.length, ui.history[0].signal?.aborted]).toEqual([1, false])
       expect(ui.state.advanced.value).toBe(true)
-      expect(ui.state.filters.value[field]).toBe('2026-03-08T02:15')
+      expect(ui.state.filters.value[field]).toBe(draft)
       expect(useToastStore(pinia).toasts.at(-1)?.message).toContain(field === 'since' ? '开始时间' : '结束时间')
-      await submitted
       ui.state.filters.value[field] = ''
     }
+    await ui.navigate({ until: '0' })
+    ui.state.filters.value.search = '保留'
+    await ui.state.apply()
+    expect(ui.queries()).toEqual({ until: '0', search: '保留' })
   }))
 
 test('a slow active read does not block paging a completed history response', async () => {

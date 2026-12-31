@@ -34,9 +34,7 @@ func TestHistoryManagementContractFromPython(t *testing.T) {
 		return resp, rec.Header(), rec.Code
 	}
 	for _, tc := range []struct {
-		path string
-		want string
-		not  string
+		path, want, not string
 	}{{"/api/requests/active", "method", "attempt_count"}, {"/api/requests/active?summary=true", "attempt_count", "method"}} {
 		result, _, code := get(tc.path)
 		rows := result["items"].([]any)
@@ -123,6 +121,7 @@ func TestManagementRouteBoundaries(t *testing.T) {
 		{"POST", "/api/requests/", "GET, DELETE", 405}, {"POST", "/api/requests/upstream-snapshots", "GET, DELETE", 405},
 		{"DELETE", "/api/requests/export", "GET", 405}, {"PUT", "/api/logs", "GET, DELETE", 405},
 		{"POST", "/api/logs/history", "GET", 405}, {"DELETE", "/api/logs/stream", "GET", 405},
+		{"POST", "/stats", "GET", 405}, {"DELETE", "/memory", "GET", 405},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		if tc.allow != "" {

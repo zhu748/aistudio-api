@@ -132,15 +132,7 @@ func TestLogCursorAfterRingWrap(t *testing.T) {
 		ring.pushLocked(Entry{RingSeq: seq})
 	}
 	for cursor, want := range map[int64][]int64{0: {3, 4, 5, 6}, 3: {4, 5, 6}, 5: {6}, 6: nil, 7: nil} {
-		rows := ring.snapshotSinceLocked(cursor)
-		if len(rows) != len(want) {
-			t.Fatalf("after %d: got %d rows, want %d", cursor, len(rows), len(want))
-		}
-		for i, seq := range want {
-			if rows[i].RingSeq != seq {
-				t.Fatalf("after %d: row %d has sequence %d, want %d", cursor, i, rows[i].RingSeq, seq)
-			}
-		}
+		checkSequences(t, ring.snapshotSinceLocked(cursor), want)
 	}
 }
 

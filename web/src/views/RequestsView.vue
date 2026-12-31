@@ -330,9 +330,9 @@ async function apply() {
     const raw = appliedFilters.value[key]
     if (key === 'since' || key === 'until') {
       const value = historyTimeBound(draft, raw, shownMinutes[key])
-      if (value === null) {
+      if (value === null || (key === 'until' && value === '0' && value !== raw)) {
         advanced.value = true
-        toast.error(invalidLocalTime(key === 'since'))
+        toast.error(value === null ? invalidLocalTime(key === 'since') : '结束时间必须晚于 1970-01-01 00:00 UTC；零值表示不设上限')
         return
       }
       if (value || raw === '') query[key] = value

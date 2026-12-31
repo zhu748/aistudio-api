@@ -584,10 +584,8 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 	if dir == "" {
 		entries, cursor := querySnapshot(filter.entryFilter, 0, asc)
 		total := len(entries) // Count all matches before paging, not the ring size.
-		if start >= total {
-			entries = []Entry{}
-		} else {
-			entries = entries[start:min(end, total)]
+		if start > 0 || end < total {
+			entries = slices.Clone(entries[min(start, total):min(end, total)])
 		}
 		return ArchivePage{Entries: detachMetadata(entries), Total: total, Capacity: cursor.Capacity, Source: "memory"}, nil
 	}
@@ -975,6 +973,11 @@ func querySnapshot(filter entryFilter, limit int, asc bool) ([]Entry, RingCursor
 		entries := std.snapshotFromLocked(0)
 		std.mu.Unlock()
 		out = recentMatches(entries, 0, entries[cursor.Size-limit:], filter, false)
+		if limit < len(entries) || len(out) == 0 {
+			out = slices.Clone(out)
+		} else {
+			clear(entries[:len(entries)-len(out)]) // Release excluded log data.
+		}
 	}
 	if !asc {
 		slices.Reverse(out)
@@ -1027,19 +1030,13 @@ func QuerySinceSeq(afterSeq int64, level, search, category, requestID, model, ac
 		return nil, cursor
 	}
 	matcher := entryMatcher{entryFilter: newEntryFilter(level, search, category, requestID, model, accountID)}
-	n := 0
-	for i := range entries {
-		if matcher.matches(&entries[i]) {
-			if n != i {
-				entries[n] = entries[i]
-			}
-			n++
-		}
+	if !matcher.all() {
+		entries = slices.DeleteFunc(entries, func(e Entry) bool { return !matcher.matches(&e) })
 	}
-	if n == 0 {
+	if len(entries) == 0 {
 		return nil, cursor
 	}
-	return detachMetadata(entries[:n]), cursor
+	return detachMetadata(entries), cursor
 }
 
 // Snapshot row storage is already private. Detach only metadata on the
