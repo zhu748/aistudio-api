@@ -221,11 +221,8 @@ func TestGenericEditPreservesUnchangedJSONNumbers(t *testing.T) {
 		display["values"] = append(values, 3)
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !json.Valid([]byte(saved.Raw)) || strings.Count(saved.Raw, big) != 3 || !strings.Contains(saved.Raw, "["+big+",2,3]") || saved.Document["display"].(map[string]any)["enabled"] != true {
-		t.Fatalf("unrelated JSON values were changed: %s", saved.Raw)
+	if err != nil || !json.Valid([]byte(saved.Raw)) || strings.Count(saved.Raw, big) != 3 || !strings.Contains(saved.Raw, "["+big+",2,3]") || saved.Document["display"].(map[string]any)["enabled"] != true {
+		t.Fatalf("unrelated JSON values were changed: %s, %v", saved.Raw, err)
 	}
 	if got := Read(); got.Raw != saved.Raw || got.Revision != saved.Revision {
 		t.Fatalf("saved snapshot mismatch: %+v", got)
@@ -241,24 +238,25 @@ func TestGenericEditPreservesNullAndEmptyContainers(t *testing.T) {
 		doc["emptyOptions"] = map[string]any{}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	const want = `{"emptyItems":[],"emptyOptions":{},"items":null,"options":null}`
-	if saved.Raw != want || Read().Raw != want {
-		t.Fatalf("saved %s, want %s", saved.Raw, want)
+	if err != nil || saved.Raw != want || Read().Raw != want {
+		t.Fatalf("saved %s, want %s: %v", saved.Raw, want, err)
 	}
 }
 
-func TestGenericNoOpKeepsJSONFileAndRevision(t *testing.T) {
-	const raw = "{\n  \"z\": 1,\n  \"display\": {\"enabled\":true}\n}\n"
-	withTempConfig(t, raw)
-	before := Read()
-	saved, err := Edit(&before.Revision, func(doc map[string]any) error {
-		doc["display"].(map[string]any)["enabled"] = true
-		return nil
-	})
-	if err != nil || saved.Revision != before.Revision || saved.Raw != raw || Read().Raw != raw {
-		t.Fatalf("no-op changed JSON or its revision: %q, %v", saved.Raw, err)
+func TestGenericNoOpKeepsFileAndRevision(t *testing.T) {
+	for _, raw := range []string{
+		"{\n  \"z\": 1,\n  \"display\": {\"enabled\":true}\n}\n",
+		"# operator note\nz: 1.0\ndisplay: {enabled: true} # keep this\n",
+	} {
+		withTempConfig(t, raw)
+		before := Read()
+		saved, err := Edit(&before.Revision, func(doc map[string]any) error {
+			doc["display"].(map[string]any)["enabled"] = true
+			return nil
+		})
+		if err != nil || saved.Revision != before.Revision || saved.Raw != raw || Read().source != before.source {
+			t.Errorf("no-op changed file or revision: %q, %v", saved.Raw, err)
+		}
 	}
 }

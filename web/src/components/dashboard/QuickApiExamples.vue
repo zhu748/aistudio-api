@@ -14,12 +14,7 @@ const protocolTabs: { key: ProtocolTab; label: string; endpoint: string }[] = [
   { key: 'claude', label: 'Claude 兼容协议', endpoint: '/v1/messages' },
 ]
 
-const baseUrl = computed(() => {
-  if (typeof window !== 'undefined' && window.location.origin) {
-    return window.location.origin
-  }
-  return 'http://localhost:8080'
-})
+const baseUrl = globalThis.location?.origin || 'http://localhost:8080'
 
 const currentSnippets = computed(() => {
   if (activeProtocol.value === 'openai') {
@@ -27,7 +22,7 @@ const currentSnippets = computed(() => {
       {
         id: 'openai-curl',
         title: 'cURL (OpenAI /v1/chat/completions)',
-        code: `curl -X POST "${baseUrl.value}/v1/chat/completions" \\
+        code: `curl -X POST "${baseUrl}/v1/chat/completions" \\
   -H "Authorization: Bearer your-api-key" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -43,7 +38,7 @@ const currentSnippets = computed(() => {
 
 client = OpenAI(
     api_key="your-api-key",
-    base_url="${baseUrl.value}/v1",
+    base_url="${baseUrl}/v1",
 )
 
 resp = client.chat.completions.create(
@@ -60,7 +55,7 @@ print(resp.choices[0].message.content)`,
       {
         id: 'claude-curl',
         title: 'cURL (Anthropic /v1/messages)',
-        code: `curl -X POST "${baseUrl.value}/v1/messages" \\
+        code: `curl -X POST "${baseUrl}/v1/messages" \\
   -H "x-api-key: your-api-key" \\
   -H "anthropic-version: 2023-06-01" \\
   -H "Content-Type: application/json" \\
@@ -77,7 +72,7 @@ print(resp.choices[0].message.content)`,
 
 client = anthropic.Anthropic(
     api_key="your-api-key",
-    base_url="${baseUrl.value}",
+    base_url="${baseUrl}",
 )
 
 msg = client.messages.create(
@@ -95,7 +90,7 @@ print(msg.content[0].text)`,
       id: 'gemini-curl',
       title: 'cURL (Gemini /v1beta)',
       code: `curl -X POST \\
-  "${baseUrl.value}/v1beta/models/gemini-3.7-flash:generateContent" \\
+  "${baseUrl}/v1beta/models/gemini-3.7-flash:generateContent" \\
   -H "x-goog-api-key: your-api-key" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -111,7 +106,7 @@ client = genai.Client(
     api_key="your-api-key",
     http_options={
         "api_version": "v1beta",
-        "base_url": "${baseUrl.value}",
+        "base_url": "${baseUrl}",
     },
 )
 
@@ -123,10 +118,6 @@ print(response.text)`,
     },
   ]
 })
-
-function handleCopy(code: string, id: string) {
-  void copy(code, id, '已复制调用示例到剪贴板')
-}
 </script>
 
 <template>
@@ -139,11 +130,11 @@ function handleCopy(code: string, id: string) {
         </h3>
       </div>
 
-      <!-- Protocol Switcher Tabs -->
       <div class="flex items-center bg-slate-100 p-1 rounded-lg text-xs font-medium flex-wrap">
         <button
           v-for="tab in protocolTabs"
           :key="tab.key"
+          :aria-pressed="activeProtocol === tab.key"
           type="button"
           class="px-2.5 py-1 rounded-md transition-all flex items-center gap-1.5 cursor-pointer"
           :class="
@@ -178,15 +169,12 @@ function handleCopy(code: string, id: string) {
           <button
             type="button"
             class="flex items-center gap-1 text-[11px] text-slate-300 hover:text-white px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
-            @click="handleCopy(snippet.code, snippet.id)"
+            @click="copy(snippet.code, snippet.id, '已复制调用示例到剪贴板')"
           >
-            <Check
-              v-if="copied === snippet.id"
-              class="w-3 h-3 text-emerald-400"
-            />
-            <Copy
-              v-else
+            <component
+              :is="copied === snippet.id ? Check : Copy"
               class="w-3 h-3"
+              :class="{ 'text-emerald-400': copied === snippet.id }"
             />
             <span>{{ copied === snippet.id ? '已复制' : '复制' }}</span>
           </button>

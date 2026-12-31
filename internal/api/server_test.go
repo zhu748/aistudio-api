@@ -97,7 +97,7 @@ logging:
 	return srv, dir
 }
 
-func TestStaticAssetContentTypes(t *testing.T) {
+func TestUnversionedAssetRevalidationAndContentTypes(t *testing.T) {
 	srv, _ := newTestServer(t, "")
 	h := srv.Handler()
 	for name, want := range map[string]string{
@@ -110,8 +110,8 @@ func TestStaticAssetContentTypes(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(srv.StaticDir, "assets", name), []byte("fixture"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		w := uiResponse(h, "GET", "/assets/"+name, nil)
-		if w.Code != 200 || w.Header().Get("Content-Type") != want {
+		w := uiResponse(h, "GET", "/assets/"+name, http.Header{"If-Modified-Since": {time.Now().UTC().Format(http.TimeFormat)}})
+		if w.Code != 200 || w.Body.String() != "fixture" || w.Header().Get("Content-Type") != want {
 			t.Errorf("%s: HTTP %d, Content-Type %q", name, w.Code, w.Header().Get("Content-Type"))
 		}
 	}

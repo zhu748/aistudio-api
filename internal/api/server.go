@@ -963,13 +963,13 @@ func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string)
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
 	w.Header().Set("Content-Type", cmp.Or(uiContentTypes[ext], "application/octet-stream"))
-	modified := fi.ModTime()
+	// Unversioned URLs can change within the one-second precision of HTTP dates.
+	var modified time.Time
 	switch {
 	case rel == "index.html":
-		// Always send the current entry point, even across same-second deployments.
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-		modified = time.Time{}
 	case ext != ".html" && fingerprintedUIAsset.MatchString(rel):
+		modified = fi.ModTime()
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	default:
 		w.Header().Set("Cache-Control", "no-cache")

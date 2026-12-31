@@ -184,14 +184,14 @@ func TestConcurrentUpdateAndGet(t *testing.T) {
 }
 
 func TestSnapshotAndEditUseTheCurrentFileGeneration(t *testing.T) {
-	path := withTempConfig(t, "setting: old\n")
+	path := withTempConfig(t, "setting: 1.0\n")
 	original := Read()
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	replacement := path + ".new"
-	if err := os.WriteFile(replacement, []byte("setting: new\n"), 0o600); err != nil {
+	if err := os.WriteFile(replacement, []byte("setting: 2.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
@@ -201,7 +201,7 @@ func TestSnapshotAndEditUseTheCurrentFileGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := Read()
-	if current.Document["setting"] != "new" || current.Revision == original.Revision {
+	if current.Document["setting"] != 2.0 || current.Revision == original.Revision {
 		t.Fatalf("snapshot missed a same-size replacement: %+v", current)
 	}
 	_, err = Edit(&original.Revision, func(map[string]any) error {
@@ -212,10 +212,10 @@ func TestSnapshotAndEditUseTheCurrentFileGeneration(t *testing.T) {
 		t.Fatalf("edit conflict = %v", err)
 	}
 	saved, err := Edit(&current.Revision, func(doc map[string]any) error {
-		doc["setting"] = "saved"
+		doc["setting"] = 2 // Same number, different YAML type.
 		return nil
 	})
-	if err != nil || saved.Document["setting"] != "saved" || saved.Revision != Revision() {
+	if err != nil || saved.Document["setting"] != 2 || Read().Document["setting"] != 2 || saved.Revision != Revision() {
 		t.Fatalf("edit receipt = %+v, %v", saved, err)
 	}
 }

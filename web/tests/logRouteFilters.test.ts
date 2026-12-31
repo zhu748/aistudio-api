@@ -39,12 +39,14 @@ const { default: RenderedArchive } = await import('log-scope:components/Historic
 
 const { default: LogRow } = await import('log-scope:components/logs/LogRow?render')
 
+const rowRouter = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
+const rowHTML = (entry: object, props = {}) => renderToString(createSSRApp(LogRow, {
+  entry: { ts: 'now', message: 'hello', ...entry }, ...props,
+}).use(rowRouter))
+
 test('log rows link only eligible requests, with a short live label but the full destination', async () => {
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/requests', component: {} }] })
   const id = '0123456789abcdef+雪'
-  const render = (category: string, options = {}, request_id = id) => renderToString(createSSRApp(LogRow, {
-    entry: { ts: 'now', message: 'hello', level: 'WARNING', category, request_id }, ...options,
-  }).use(router))
+  const render = (category: string, options = {}, request_id = id) => rowHTML({ level: 'WARNING', category, request_id }, options)
   const href = 'href="/requests?request_id=0123456789abcdef%2B%E9%9B%AA"'
   const live = await render('model')
   expect(live).toContain(href)
@@ -64,24 +66,22 @@ test('log rows link only eligible requests, with a short live label but the full
 })
 
 test('legacy severities use the same badge and row emphasis as their minimum-level filters', async () => {
-  const router = createRouter({ history: createMemoryHistory(), routes: [] })
-  const render = (level: string | undefined, compact = false) => renderToString(createSSRApp(LogRow, {
-    entry: { ts: 'now', message: 'system log', level, category: 'system' }, compact,
-  }).use(router))
-  for (const [input, normalized] of [[' warn ', 'WARNING'], ['fatal', 'CRITICAL'], [' eRroR ', 'ERROR']]) {
-    for (const compact of [false, true]) {
-      const row = await render(input, compact)
+  for (const compact of [false, true]) {
+    const render = (level?: string) => rowHTML({ level, category: 'system' }, { compact })
+    for (const [input, normalized] of [[' warn ', 'WARNING'], ['fatal', 'CRITICAL'], [' eRroR ', 'ERROR']]) {
+      const row = await render(input)
       expect(row).toContain('>' + input + '<')
-      expect(row.replace(input, normalized)).toBe(await render(normalized, compact))
+      expect(row.replace(input, normalized)).toBe(await render(normalized))
     }
+    for (const blank of [undefined, '', '  ']) expect(await render(blank)).toBe(await render('INFO'))
   }
-  expect(await render(undefined)).toBe(await render('INFO'))
 })
 
 let stop: (() => void) | undefined
+function unmountView() { stop?.(); stop = undefined }
 const restoreGlobals = preserveGlobals('document', 'window', 'EventSource')
 afterEach(() => {
-  stop?.(); stop = undefined
+  unmountView()
   restoreGlobals()
   jest.useRealTimers(); mock.restore()
 })
@@ -104,8 +104,7 @@ function filters(query: Record<string, unknown> = {}, protectedLogs = false, slo
     account_id: d.accountFilter.value, search: d.searchInput.value })
   const leave = (id: string) => {
     Object.assign(route, { name: 'requests', query: { request_id: id } })
-    stop?.()
-    stop = undefined
+    unmountView()
   }
   return { d, state, leave, async navigate(q: Record<string, unknown>) { route.query = q; await nextTick() } }
 }
@@ -201,8 +200,7 @@ async function archiveFocus() {
   await flushRefreshFeedback()
   const browser = Object.assign(new EventTarget(), { scrollY: 400 })
   const doc = { hidden: false, activeElement: {} }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  installGlobals({ window: browser, document: doc })
   const pane = { scrollTop: 600, focus: mock(), scrollIntoView: mock(), querySelector: () => null }
   d.pane.value = pane
   let controlsFocused = false
@@ -362,8 +360,7 @@ test.each([1, 2])('leaving while archive page %i is restoring keeps its offset a
   d.search.value = 'edited again'
   d.level.value = 'DEBUG'
   expect(d.position()).toEqual({ ...saved, draftSearch: 'edited again', draftLevel: 'DEBUG' })
-  stop?.()
-  stop = undefined
+  unmountView()
   expect(read.mock.calls[0]![1]?.aborted).toBe(true)
   reply.resolve(archiveResult(page))
   await flushRefreshFeedback()
@@ -1244,7 +1241,7 @@ test('following scrolls on enable and search; following and full batches flush o
     await nextTick()
     expect(follow).not.toHaveBeenCalled()
   } finally {
-    stop?.(); stop = undefined
+    unmountView()
     restore()
   }
 })
@@ -1483,7 +1480,7 @@ test('unmount cancels live refresh while a ticket request is pending', async () 
   spyOn(systemApi, 'createLogStreamTicket').mockReturnValue(ticket.promise)
   const ui = liveRows(true)
   const refresh = refreshCurrentPage()
-  stop?.(); stop = undefined
+  unmountView()
   expect(await refresh).toBe(refreshSuperseded)
   ticket.resolve({ ok: true, ticket: 'late-fixture' })
   jest.advanceTimersByTime(15000); await flushRefreshFeedback()
@@ -2614,8 +2611,7 @@ async function archiveVisit(before = archivedPage()) {
   })
   const doc = { body, activeElement: body, hidden: false,
     elementFromPoint: (x: number, y: number) => x === 170 && y === 280 ? link : null }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  installGlobals({ window: browser, document: doc })
   const pane = { scrollTop: 520, querySelector: () => null, contains: () => true, focus: mock() }
   const rows = Object.freeze({
     querySelector: () => link, contains: () => true, parentElement: pane,
@@ -2632,8 +2628,7 @@ async function archiveVisit(before = archivedPage()) {
   expect(JSON.stringify(saved)).not.toContain('private note')
   expect(JSON.stringify(saved)).not.toContain('req-A')
   source.read.mockRestore()
-  stop?.()
-  stop = undefined
+  unmountView()
   pane.scrollTop = 0
   const reply = Promise.withResolvers<ReturnType<typeof archivedPage>>()
   const { d, read } = panel(saved, reply.promise)
@@ -2848,8 +2843,7 @@ async function readingVisit(before = markedArchive(), scroll = 345, tab?: 'previ
   const browser = logWindow()
   Object.assign(browser.history.state, { current: '/logs' })
   const doc = { hidden: false }
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: browser })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc })
+  installGlobals({ window: browser, document: doc })
   let height = 300
   const pane = { scrollTop: scroll, getBoundingClientRect: () => ({ top: 20 }), querySelector: () => null, focus: mock() }
   const rows = Object.freeze({
@@ -2874,8 +2868,7 @@ async function readingVisit(before = markedArchive(), scroll = 345, tab?: 'previ
   const preview = tab && tab !== 'blank' ? source.d.preview() : undefined
   expect(JSON.stringify(saved)).not.toMatch(/req-A|private note|positions/)
   source.read.mockRestore()
-  stop?.()
-  stop = undefined
+  unmountView()
   pane.scrollTop = 0
   const reply = Promise.withResolvers<ReturnType<typeof markedArchive>>()
   // Clicking a source button changes the document scroll independently.

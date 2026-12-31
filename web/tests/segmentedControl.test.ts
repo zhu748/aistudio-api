@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { createPinia } from 'pinia'
 import { h, nextTick, ref } from 'vue'
 import { Node, renderer } from './dashboardRenderer.ts'
 
@@ -14,8 +15,7 @@ test('segmented filters keep zero distinct from unknown and style the selected v
   app.mount(root)
   try {
     const [all, added] = root.find('button')
-    expect(all.label).toBe('全部 (0)')
-    expect(added.label).toBe('新增')
+    expect([all.label, added.label]).toEqual(['全部 (0)', '新增'])
     expect(all.props.class).not.toBe(added.props.class)
     ;(added.props.onClick as () => void)()
     await nextTick()
@@ -25,12 +25,19 @@ test('segmented filters keep zero distinct from unknown and style the selected v
   } finally { app.unmount() }
 })
 
-test('replacing a control subtree with text detaches its children', async () => {
+test('dashboard examples expose the active protocol and detach cleanly when replaced by text', async () => {
+  const { default: Examples } = await import('../src/components/dashboard/QuickApiExamples.vue')
   const root = new Node('root'), busy = ref(false)
-  const app = renderer.createApp(() => h('div', busy.value ? 'waiting' : [h('button', 'refresh')]))
+  const app = renderer.createApp(() => h('div', busy.value ? 'waiting' : [h(Examples)])).use(createPinia())
   app.mount(root)
   try {
-    const original = root.find('button')[0]
+    const original = root.children[0].children[0], buttons = root.find('button').slice(0, 3)
+    const selection = () => buttons.map(button => button.props['aria-pressed'])
+    expect(selection()).toEqual([true, false, false])
+    ;(buttons[2].props.onClick as () => void)()
+    await nextTick()
+    expect(selection()).toEqual([false, false, true])
+    expect(root.find('code')[0].label).toContain('/v1/messages')
     expect(original.parent).not.toBeNull()
     busy.value = true
     await nextTick()

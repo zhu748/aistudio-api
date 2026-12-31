@@ -455,32 +455,28 @@ func ParseYAML(raw []byte) (map[string]any, error) {
 func decodeYAML(raw []byte) (map[string]any, *yaml.Node, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var syntax yaml.Node
-	var doc map[string]any
-	if err := dec.Decode(&syntax); err == nil {
-		root := syntax.Content[0]
-		// An explicitly delimited but empty document has an implicit null
-		// node. Treat it like the empty mapping our settings editor exposes.
-		if root.Kind == yaml.ScalarNode && root.Tag == "!!null" && root.Value == "" && root.Style == 0 && root.Anchor == "" {
-			root.Kind, root.Tag = yaml.MappingNode, "!!map"
-		}
-		if root.Kind != yaml.MappingNode {
-			return nil, nil, errors.New("config.yaml must contain a mapping")
-		}
-		if err := syntax.Decode(&doc); err != nil {
-			return nil, nil, err
-		}
-	} else if !errors.Is(err, io.EOF) {
+	doc := map[string]any{}
+	if err := dec.Decode(&syntax); errors.Is(err, io.EOF) {
+		return doc, &syntax, nil
+	} else if err != nil {
 		return nil, nil, err
 	}
-	var extra yaml.Node
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, nil, errors.New("config.yaml must contain a single YAML document")
+	root := syntax.Content[0]
+	// An explicitly delimited but empty document has an implicit null
+	// node. Treat it like the empty mapping our settings editor exposes.
+	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" && root.Value == "" && root.Style == 0 && root.Anchor == "" {
+		root.Kind, root.Tag = yaml.MappingNode, "!!map"
 	}
-	if doc == nil {
-		doc = map[string]any{}
+	if root.Kind != yaml.MappingNode {
+		return nil, nil, errors.New("config.yaml must contain a mapping")
+	}
+	if err := syntax.Decode(&doc); err != nil {
+		return nil, nil, err
+	}
+	if err := dec.Decode(new(yaml.Node)); err == nil {
+		return nil, nil, errors.New("config.yaml must contain a single YAML document")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, nil, err
 	}
 	return doc, &syntax, nil
 }
@@ -566,26 +562,27 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 	if err != nil {
 		return Snapshot{}, err
 	}
-	doc, err := ParseYAML(raw)
+	doc, syntax, err := decodeYAML(raw)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("failed to parse config.yaml: %w", err)
 	}
-	isJSON := json.Valid(raw)
-	var before map[string]any
-	if isJSON {
-		before = deepCloneMap(doc)
+	// Decode from the same syntax tree: even a nested YAML map with integer
+	// keys must be independent of the map the callback is allowed to mutate.
+	before := map[string]any{}
+	if len(syntax.Content) > 0 {
+		if err := syntax.Decode(&before); err != nil {
+			return Snapshot{}, err
+		}
 	}
 	if err := fn(doc); err != nil {
 		return Snapshot{}, err
 	}
+	if revision != "" && reflect.DeepEqual(before, doc) {
+		return Snapshot{Document: doc, Raw: string(raw), Revision: revision}, nil
+	}
 	var out []byte
-	if isJSON {
-		// The callback still sees the existing YAML-decoded types. Preserve
-		// exact unchanged JSON numbers, including nested values that YAML
-		// represented as float64, rather than rewriting unrelated settings.
-		if reflect.DeepEqual(before, doc) {
-			return Snapshot{Document: doc, Raw: string(raw), Revision: revision}, nil
-		}
+	if json.Valid(raw) {
+		// Reuse the original JSON tokens for values the YAML decoder rounded.
 		var original map[string]any
 		if err := decodeJSONDocument(raw, &original); err != nil {
 			return Snapshot{}, err

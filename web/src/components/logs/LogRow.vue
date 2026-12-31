@@ -13,6 +13,7 @@ const { entry, compact, variant = 'inline' } = defineProps<{
   variant?: 'inline' | 'archive'
 }>()
 
+const label = computed(() => entry.level?.trim() ? entry.level : 'INFO')
 const severity = computed(() => logLevel(entry.level))
 
 const emit = defineEmits<{
@@ -29,7 +30,7 @@ const emit = defineEmits<{
     <span
       class="mx-1 inline-flex rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
       :class="severity.badge"
-    >{{ entry.level ?? 'INFO' }}</span>
+    >{{ label }}</span>
     {{ entry.message }}
   </p>
   <div
@@ -42,7 +43,7 @@ const emit = defineEmits<{
       <span
         class="inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
         :class="severity.badge"
-      >{{ entry.level ?? 'INFO' }}</span>
+      >{{ label }}</span>
       <span
         v-if="variant === 'inline' && entry.category !== 'model'"
         class="max-w-full text-[11px] text-brand-300"

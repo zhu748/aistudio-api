@@ -7,7 +7,7 @@ GO_PACKAGES := ./cmd/... ./internal/...
 all: build
 
 build:
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" -o "$(BIN_DIR)/aistudio-api" ./cmd/aistudio-api
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" -o "$(BIN_DIR)/" ./cmd/aistudio-api
 
 test:
 	$(GO) test -race $(GO_PACKAGES)
