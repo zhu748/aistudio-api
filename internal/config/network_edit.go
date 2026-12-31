@@ -181,13 +181,17 @@ func editSection(section string, baseRevision *string, updates map[string]any, r
 	return Snapshot{Document: saved, Raw: string(encoded), Revision: yamlRevision(encoded)}, nil
 }
 
+// decodeJSONDocument preserves number literals in a JSON settings file during edits.
+func decodeJSONDocument(raw []byte, doc *map[string]any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder.Decode(doc)
+}
+
 func renderSection(raw []byte, syntax *yaml.Node, standaloneComments bool, section string, updates map[string]any) ([]byte, error) {
 	if json.Valid(raw) {
-		// Do not round unrelated JSON numbers through YAML's float64 values.
 		var doc map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&doc); err != nil {
+		if err := decodeJSONDocument(raw, &doc); err != nil {
 			return nil, err
 		}
 		block, ok := doc[section].(map[string]any)

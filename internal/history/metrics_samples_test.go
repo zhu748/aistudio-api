@@ -126,3 +126,20 @@ func TestMetricInterpolationKeepsFiniteExtremesEncodable(t *testing.T) {
 		t.Errorf("p95 = %v, want about 9e307", p95)
 	}
 }
+
+func TestDashboardBucketWidthOnEmptyReports(t *testing.T) {
+	s := New("", false, 7, 100)
+	defer s.Close()
+	for _, ageDays := range []int{0, 8} {
+		end := float64(time.Now().AddDate(0, 0, -ageDays).Unix())
+		for _, tc := range []struct{ span, interval int64 }{{2 * 86400, 3600}, {2*86400 + 1, 86400}} {
+			m, err := s.DashboardMetricsContext(t.Context(), end-float64(tc.span), end, 0, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.IntervalSeconds != tc.interval || len(m.Series) != 0 {
+				t.Errorf("age=%d days, span=%d: interval=%d, buckets=%d", ageDays, tc.span, m.IntervalSeconds, len(m.Series))
+			}
+		}
+	}
+}

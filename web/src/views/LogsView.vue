@@ -18,6 +18,7 @@ import { errorMessage } from '@/utils/errors.ts'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import Button from '@/components/ui/Button.vue'
 import LogConsoleHeader from '@/components/logs/LogConsoleHeader.vue'
+import { logLevel } from '@/components/logs/logLevel.ts'
 import LogRow from '@/components/logs/LogRow.vue'
 import { firstVisibleLog, alignLog, restoredTop } from '@/components/logs/logViewport.ts'
 import { validLiveLog } from '@/components/logs/validLogPage.ts'
@@ -198,20 +199,6 @@ function matchesSearch(entry: LogEntry, needle: string) {
   return index.found
 }
 
-// Match the gateway's minimum-level semantics, including legacy aliases.
-// The previous snapshot stays available while paused or awaiting a reconnect.
-function levelRank(value?: string) {
-  switch (value?.trim().toUpperCase()) {
-    case 'DEBUG': return 10
-    case 'WARN':
-    case 'WARNING': return 30
-    case 'ERROR': return 40
-    case 'FATAL':
-    case 'CRITICAL': return 50
-    default: return 20 // INFO
-  }
-}
-
 // Track a lower bound once per received batch, not once per retained row
 // on every tick. Eviction and clear can only leave this bound too low,
 // in which case we filter until the next snapshot instead of skipping it.
@@ -219,7 +206,7 @@ const levelFloor = ref(10)
 function batchFloor(batch: LiveEntry[], floor = 50) {
   for (const row of batch) {
     if (floor === 10) break
-    floor = Math.min(floor, levelRank(row.level))
+    floor = Math.min(floor, logLevel(row.level).rank)
   }
   return floor
 }
@@ -242,14 +229,14 @@ function replaceEntries(rows: LiveEntry[]) {
 
 const visibleLogs = computed<LiveEntry[]>((previous) => {
   const needle = searchTerm.value
-  const minimum = levelRank(level.value)
+  const minimum = logLevel(level.value).rank
   const list = entries.value
   const descending = order.value === 'desc'
   const checkLevel = minimum > levelFloor.value
   let matches = list
   if (needle || checkLevel) {
     const accepts = (entry: LiveEntry) =>
-      (!checkLevel || levelRank(entry.level) >= minimum) && (!needle || matchesSearch(entry, needle))
+      (!checkLevel || logLevel(entry.level).rank >= minimum) && (!needle || matchesSearch(entry, needle))
     const delta = appended
     if (previous && delta && selection?.version === delta.from && selection.needle === needle
       && selection.minimum === minimum && selection.descending === descending) {

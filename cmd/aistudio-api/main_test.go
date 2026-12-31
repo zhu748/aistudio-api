@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"aistudioapi/internal/accounts"
@@ -314,5 +315,40 @@ func TestShutdownJoinsServeResult(t *testing.T) {
 		if !errors.Is(got, want) {
 			t.Errorf("Serve returned %v during shutdown; command reported %v", result, got)
 		}
+	}
+}
+
+// A timed-out drain forcibly closes a live request; it is not a clean exit.
+func TestShutdownReportsInterruptedRequest(t *testing.T) {
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	done := make(chan error, 1)
+	go func() {
+		resp, err := srv.Client().Get(srv.URL)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("request before handler entry: %v", err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		serve := make(chan error, 1)
+		err := waitAndDrainServer(ctx, srv.Config, serve, func() { serve <- http.ErrServerClosed }, func(context.Context) {})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("forced shutdown returned %v", err)
+		}
+	})
+	if err := <-done; err == nil {
+		t.Fatal("client request was not interrupted")
 	}
 }

@@ -249,3 +249,16 @@ func TestGenericEditPreservesNullAndEmptyContainers(t *testing.T) {
 		t.Fatalf("saved %s, want %s", saved.Raw, want)
 	}
 }
+
+func TestGenericNoOpKeepsJSONFileAndRevision(t *testing.T) {
+	const raw = "{\n  \"z\": 1,\n  \"display\": {\"enabled\":true}\n}\n"
+	withTempConfig(t, raw)
+	before := Read()
+	saved, err := Edit(&before.Revision, func(doc map[string]any) error {
+		doc["display"].(map[string]any)["enabled"] = true
+		return nil
+	})
+	if err != nil || saved.Revision != before.Revision || saved.Raw != raw || Read().Raw != raw {
+		t.Fatalf("no-op changed JSON or its revision: %q, %v", saved.Raw, err)
+	}
+}

@@ -63,6 +63,21 @@ test('log rows link only eligible requests, with a short live label but the full
   for (const row of noLinks) expect(row).not.toContain('<a ')
 })
 
+test('legacy severities use the same badge and row emphasis as their minimum-level filters', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: [] })
+  const render = (level: string | undefined, compact = false) => renderToString(createSSRApp(LogRow, {
+    entry: { ts: 'now', message: 'system log', level, category: 'system' }, compact,
+  }).use(router))
+  for (const [input, normalized] of [[' warn ', 'WARNING'], ['fatal', 'CRITICAL'], [' eRroR ', 'ERROR']]) {
+    for (const compact of [false, true]) {
+      const row = await render(input, compact)
+      expect(row).toContain('>' + input + '<')
+      expect(row.replace(input, normalized)).toBe(await render(normalized, compact))
+    }
+  }
+  expect(await render(undefined)).toBe(await render('INFO'))
+})
+
 let stop: (() => void) | undefined
 const restoreGlobals = preserveGlobals('document', 'window', 'EventSource')
 afterEach(() => {

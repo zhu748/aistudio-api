@@ -379,3 +379,40 @@ func TestReportAbortsRatherThanWritingErrorAfterPartialResponse(t *testing.T) {
 	}()
 	s.Handler().ServeHTTP(w, r)
 }
+
+// A buffering writer can accept a whole report and detect the output error
+// only when asked to flush. The first byte has already reached the client.
+type bufferedReportFailure struct{ http.ResponseWriter }
+
+func (w bufferedReportFailure) Write(p []byte) (int, error) {
+	_, err := w.ResponseWriter.Write(p[:1])
+	return len(p), err
+}
+
+func (w bufferedReportFailure) FlushError() error {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	return io.ErrClosedPipe
+}
+
+func TestLogReportAbortsOnBufferedFlushFailure(t *testing.T) {
+	s, _ := newTestServer(t, "fixture")
+	h := s.Handler()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(bufferedReportFailure{w}, r)
+	}))
+	defer server.Close()
+	req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+"/api/logs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer fixture")
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(data) != "{" || err != io.ErrUnexpectedEOF {
+		t.Fatalf("partial report: status %d, body %q, read error %v", resp.StatusCode, data, err)
+	}
+}

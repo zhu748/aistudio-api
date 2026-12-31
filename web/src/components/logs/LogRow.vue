@@ -1,20 +1,6 @@
-<script lang="ts">
-const levelBadgeClass: Readonly<Record<string, string>> = {
-  ERROR: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
-  CRITICAL: 'bg-rose-500/25 text-rose-300 border-rose-500/40',
-  WARNING: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-  INFO: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
-  DEBUG: 'bg-slate-800 text-slate-400 border-slate-700',
-}
-
-const rowAccentClass: Readonly<Record<string, string>> = {
-  ERROR: 'border-l-2 border-l-rose-500 bg-rose-950/20',
-  CRITICAL: 'border-l-2 border-l-rose-500 bg-rose-950/30',
-  WARNING: 'border-l-2 border-l-amber-400 bg-amber-950/15',
-}
-</script>
-
 <script setup lang="ts">
+import { computed } from 'vue'
+import { logLevel } from '@/components/logs/logLevel.ts'
 import ThoughtSignatureBadges from '@/components/ThoughtSignatureBadges.vue'
 import type { LogEntry } from '@/types'
 import { stageLabels } from '@/utils/requests.ts'
@@ -26,6 +12,8 @@ const { entry, compact, variant = 'inline' } = defineProps<{
   compact?: boolean
   variant?: 'inline' | 'archive'
 }>()
+
+const severity = computed(() => logLevel(entry.level))
 
 const emit = defineEmits<{
   filterFp: [fp: string]
@@ -40,21 +28,21 @@ const emit = defineEmits<{
     <span class="text-slate-400">{{ entry.ts }}</span>
     <span
       class="mx-1 inline-flex rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
-      :class="levelBadgeClass[entry.level] || levelBadgeClass.DEBUG"
-    >{{ entry.level }}</span>
+      :class="severity.badge"
+    >{{ entry.level ?? 'INFO' }}</span>
     {{ entry.message }}
   </p>
   <div
     v-else
     class="min-w-0 border-l-2 px-2.5 py-2.5 transition-colors [overflow-wrap:anywhere] hover:bg-white/[0.04]"
-    :class="rowAccentClass[entry.level] || 'border-l-transparent'"
+    :class="severity.accent"
   >
     <div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
       <span class="text-[11px] text-slate-400 tabular-nums">{{ entry.ts }}</span>
       <span
         class="inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
-        :class="levelBadgeClass[entry.level] || levelBadgeClass.DEBUG"
-      >{{ entry.level }}</span>
+        :class="severity.badge"
+      >{{ entry.level ?? 'INFO' }}</span>
       <span
         v-if="variant === 'inline' && entry.category !== 'model'"
         class="max-w-full text-[11px] text-brand-300"

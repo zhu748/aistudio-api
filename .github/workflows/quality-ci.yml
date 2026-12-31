@@ -62,6 +62,7 @@ jobs:
             frontend:
               - 'web/**'
               - 'static/**'
+              - '.gitattributes'
               - 'scripts/verify_static_assets*.mjs'
               - '.github/workflows/*.yml'
             bridge:
@@ -89,7 +90,12 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check gofmt
-        run: test -z "$(gofmt -l *.go cmd internal)"
+        run: |
+          unformatted=$(gofmt -l *.go cmd internal)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt on:\n%s\n' "$unformatted"
+            exit 1
+          fi
       - name: Run go vet
         run: go vet ./cmd/... ./internal/...
       - name: Test local toolchain detection and output paths

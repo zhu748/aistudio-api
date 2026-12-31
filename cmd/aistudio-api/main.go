@@ -304,7 +304,8 @@ func waitAndDrainServer(ctx context.Context, srv *http.Server, serveErrors <-cha
 	begin()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
 		_ = srv.Close()
 	}
 	// If cancellation arrived first, join Serve before finalizing. Only
@@ -316,7 +317,7 @@ func waitAndDrainServer(ctx context.Context, srv *http.Server, serveErrors <-cha
 		}
 	}
 	finish(shutdownCtx)
-	return serveErr
+	return errors.Join(serveErr, shutdownErr)
 }
 
 type keepaliveRunner struct {

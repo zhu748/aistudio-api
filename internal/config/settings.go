@@ -562,7 +562,7 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 	defer writeMu.Unlock()
 
 	path := ConfigFileResolution()
-	raw, _, err := readForWrite(path, baseRevision)
+	raw, revision, err := readForWrite(path, baseRevision)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -583,10 +583,11 @@ func Edit(baseRevision *string, fn func(doc map[string]any) error) (Snapshot, er
 		// The callback still sees the existing YAML-decoded types. Preserve
 		// exact unchanged JSON numbers, including nested values that YAML
 		// represented as float64, rather than rewriting unrelated settings.
+		if reflect.DeepEqual(before, doc) {
+			return Snapshot{Document: doc, Raw: string(raw), Revision: revision}, nil
+		}
 		var original map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&original); err != nil {
+		if err := decodeJSONDocument(raw, &original); err != nil {
 			return Snapshot{}, err
 		}
 		out, err = json.Marshal(mergeUnchangedJSON(original, before, doc))

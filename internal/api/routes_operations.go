@@ -742,11 +742,14 @@ func (s *Server) writeDownloadContext(ctx context.Context, w http.ResponseWriter
 	setDeadline, stop := watchWriteDeadline(ctx, w, sendTimeout)
 	defer stop()
 	send(downloadWriter{w, setDeadline})
-	if err := setDeadline(true); err == nil {
-		if err := http.NewResponseController(w).Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
-			_ = setDeadline(false)
-		}
+	// A buffered writer may report a partial transfer only on its final flush.
+	if err := setDeadline(true); err != nil {
+		panic(http.ErrAbortHandler)
 	}
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		panic(http.ErrAbortHandler)
+	}
+	_ = setDeadline(false)
 }
 
 func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, rec history.Record) {

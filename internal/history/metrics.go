@@ -335,10 +335,7 @@ func (s *Store) scanMetrics(ctx context.Context, since, until float64, model, ac
 		at   float64
 	}
 	labels := map[string]accountLabel{}
-	interval := int64(3600)
-	if until-since > 2*86400 {
-		interval = 86400
-	}
+	interval := metricBucketWidth(since, until)
 	bucketID := func(t float64) int64 { return int64(math.Floor(t / float64(interval))) }
 	series := map[int64]*metricsGroup{}
 
@@ -490,12 +487,19 @@ func emptyMetricRow() MetricRow {
 	return MetricRow{Results: map[string]int{}, FinishReasons: map[string]int{}}
 }
 
+func metricBucketWidth(since, until float64) int64 {
+	if until-since > 2*86400 {
+		return 86400
+	}
+	return 3600
+}
+
 func (s *Store) emptyMetrics(since, until float64, active int) *MetricsReport {
 	return &MetricsReport{
 		HistoryDays: s.days, HistoryEnabled: s.enabled, Active: active,
 		Totals: emptyMetricRow(), Models: map[string]*MetricRow{}, Accounts: map[string]*MetricRow{},
 		Keys: map[string]*MetricRow{}, Series: []MetricRow{}, Since: since, Until: until,
-		IntervalSeconds: 3600, Basis: "final_client_outcome",
+		IntervalSeconds: metricBucketWidth(since, until), Basis: "final_client_outcome",
 	}
 }
 
