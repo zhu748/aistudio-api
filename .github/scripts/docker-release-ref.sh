@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-refs=$(git ls-remote --exit-code origin "$GITHUB_REF" "${GITHUB_REF}^{}")
+refs=$(git ls-remote origin "$GITHUB_REF" "${GITHUB_REF}^{}")
 tip=$(awk -v ref="$GITHUB_REF" '$2 == ref {base=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : base}' <<< "$refs")
 if [[ $(git rev-parse HEAD) != "$GITHUB_SHA" || $tip != "$GITHUB_SHA" ]]; then
   echo "::error::The checkout or current ref no longer matches the verified commit; not publishing."

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/config"
@@ -240,6 +241,20 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Local report collections support clearing; their individual views are read-only.
+func (s *Server) allowReportMethod(w http.ResponseWriter, r *http.Request, canDelete bool) bool {
+	if r.Method == http.MethodGet || canDelete && r.Method == http.MethodDelete {
+		return true
+	}
+	allow := "GET"
+	if canDelete {
+		allow = "GET, DELETE"
+	}
+	w.Header().Set("Allow", allow)
+	s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"detail": "Method not allowed"})
+	return false
+}
+
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if s.History == nil {
@@ -249,13 +264,7 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	labels := requestLabels{store: s.Store, seen: make(map[string]accountNames)}
 	path := strings.TrimPrefix(r.URL.Path, "/api/requests")
 	collection := path == "" || path == "/"
-	methods := []string{http.MethodGet}
-	if collection || path == "/upstream-snapshots" {
-		methods = []string{http.MethodGet, http.MethodDelete}
-	}
-	if !slices.Contains(methods, r.Method) {
-		w.Header().Set("Allow", strings.Join(methods, ", "))
-		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"detail": "Method not allowed"})
+	if !s.allowReportMethod(w, r, collection || path == "/upstream-snapshots") {
 		return
 	}
 	switch {
@@ -789,12 +798,12 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 	}
 	const previewLimit = 32 << 10
 	previewTruncated := !isDownload && preview && len(body) > previewLimit
-	var bodyText string
 	if previewTruncated {
-		bodyText = truncateUTF8(body, previewLimit)
-		body = body[:len(bodyText)]
-	} else {
-		bodyText = string(body)
+		cut := previewLimit
+		for cut > 0 && !utf8.RuneStart(body[cut]) {
+			cut--
+		}
+		body = body[:cut]
 	}
 	clientReq := map[string]any{
 		"source":            "client",
@@ -802,7 +811,7 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 		"target":            rec.Path,
 		"http_version":      rec.ClientHTTPVersion,
 		"headers":           headers,
-		"body":              bodyText,
+		"body":              string(body),
 		"body_encoding":     "utf-8",
 		"body_bytes":        bodyBytes,
 		"complete":          !rec.ClientBodyTruncated,
@@ -815,7 +824,8 @@ func (s *Server) handleRequestPayload(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	var parsedBody json.RawMessage
-	if json.Valid(body) {
+	// A numeric prefix can be valid JSON without representing the captured value.
+	if !rec.ClientBodyTruncated && !previewTruncated && json.Valid(body) {
 		parsedBody = body
 	}
 	note := "已保存客户端请求正文（鉴权凭据与敏感字段已脱敏）。"

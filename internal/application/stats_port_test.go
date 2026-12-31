@@ -21,7 +21,7 @@ func loadStatsFixture(t *testing.T, s *Stats, raw string) {
 func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 	const saved = `{
 		"first":{"last_used":"2026-12-10 01:02:03","requests":4,"finish_reasons":{"STOP":4}},
-		"broken":{"requests":{}},"partial":{"requests":7,"finish_reasons":{"STOP":[]}}, "nil":null,
+		"nil":null, "broken":{"requests":{}}, "partial":{"last_used":"discard me","requests":7,"finish_reasons":{"STOP":[]}},
 		"missing":{"requests":1}, "last":{"requests":2,"finish_reasons":null}
 	}`
 	active := NewStats(filepath.Join(t.TempDir(), "stats.json"), true, "UTC")
@@ -34,7 +34,8 @@ func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 	snap := active.Snapshot()
 	if len(snap) != 3 || snap["first"].Requests != 4 || snap["last"].Requests != 2 ||
 		snap["first"].LastUsed == nil || *snap["first"].LastUsed != "2026-12-10 01:02:03" ||
-		snap["missing"].FinishReasons == nil || snap["last"].FinishReasons == nil || snap["last"].LastUsed != nil {
+		snap["missing"].FinishReasons == nil || snap["missing"].LastUsed != nil ||
+		snap["last"].FinishReasons == nil || snap["last"].LastUsed != nil {
 		t.Errorf("valid Python records not independently restored: %#v", snap)
 	}
 	loadStatsFixture(t, active, `{"first":{"requests":99},"broken":`)
@@ -49,20 +50,17 @@ func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 
 func TestStatsReasoningPrefersPresentDetails(t *testing.T) {
 	stats := NewStats("", false, "UTC")
-	for _, details := range []any{nil, map[string]any{}, map[string]any{"reasoning_tokens": 2}} {
+	for _, details := range []any{nil, map[string]any(nil), map[string]any{}, map[string]any{"reasoning_tokens": 2}} {
 		stats.Record("m", "success", map[string]any{"reasoning_tokens": 7, "completion_tokens_details": details}, "")
 	}
-	if got := stats.Snapshot()["m"].ReasoningTokens; got != 7+0+2 {
-		t.Fatalf("reasoning tokens: got %d, want 9", got)
+	if got := stats.Snapshot()["m"].ReasoningTokens; got != 7+7+0+2 {
+		t.Fatalf("reasoning tokens: got %d, want 16", got)
 	}
 }
 
 func TestStatsSaveRetriesWithIsolatedSnapshot(t *testing.T) {
 	// A directory at the snapshot path must not be replaced.
-	path := filepath.Join(t.TempDir(), "stats.json")
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	path := t.TempDir()
 	s := NewStats(path, true, "UTC")
 	s.Record("models/model", "success", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 17}, "stop")
 	item := s.Snapshot()["model"]

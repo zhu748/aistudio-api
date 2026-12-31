@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 # Real local Git refs, no GitHub credentials, transports or registry writes.
 set -euo pipefail
-script=$(cd "$(dirname "$0")" && pwd)/docker-release-ref.sh
+script=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/docker-release-ref.sh
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export HOME=$tmp GIT_CONFIG_NOSYSTEM=1
 mkdir "$tmp/bin"
-cat > "$tmp/bin/gh" <<'SH'
-#!/bin/sh
-echo "$FIXTURE_DEFAULT"
-SH
+printf '#!/bin/sh\necho "$FIXTURE_DEFAULT"\n' > "$tmp/bin/gh"
 chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH" FIXTURE_DEFAULT=main GITHUB_REPOSITORY=fixture/repo GITHUB_OUTPUT="$tmp/output"
 
@@ -59,7 +56,7 @@ if [[ $1 == --override-arch ]]; then
 fi
 [[ $1 == copy && $2 == --all && $3 == --preserve-digests && $5 == docker://*@sha256:* ]]
 echo "$5" >> "$RUNNER_TEMP/uploads"
-if [[ ${DENY:-} == true ]]; then exit 1; fi
+if [[ ${FAIL_COPY:-} == arm64 && $4 == *-arm64 ]]; then echo 'fixture: transfer interrupted' >&2; exit 1; fi
 if [[ ${MOVE_REF:-} == true && $4 == *-arm64 ]]; then
   git -C "$RUNNER_TEMP/origin" -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm B
 fi
@@ -91,14 +88,16 @@ reject_publish() {
 }
 BAD_REV=other reject_publish
 [[ ! -s $tmp/uploads ]]
-DENY=true reject_publish
-grep -q 'write_package' "$tmp/rejected.log"
+FAIL_COPY=arm64 reject_publish
+grep -Fxq 'fixture: transfer interrupted' "$tmp/rejected.log"
+grep -Fxq '::error::Failed to stage arm64 for ghcr.io/fixture/repo; see the preceding skopeo copy error.' "$tmp/rejected.log"
 MOVE_REF=true reject_publish
 [[ $(wc -l < "$tmp/uploads") == 2 ]]
 reject_publish
 [[ ! -s $tmp/uploads ]]
-: > "$GITHUB_OUTPUT"
-if GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main bash "$script" > "$tmp/rejected.log" 2>&1; then exit 1; fi
-[[ ! -s $GITHUB_OUTPUT ]]
-if GITHUB_REF=refs/heads/deleted GITHUB_REF_NAME=deleted bash "$script" > "$tmp/rejected.log" 2>&1; then exit 1; fi
-[[ ! -s $GITHUB_OUTPUT ]]
+for ref in main deleted; do
+  : > "$GITHUB_OUTPUT"
+  if GITHUB_REF=refs/heads/$ref GITHUB_REF_NAME=$ref bash "$script" > "$tmp/rejected.log" 2>&1; then exit 1; fi
+  [[ ! -s $GITHUB_OUTPUT ]]
+  grep -q 'no longer matches' "$tmp/rejected.log"
+done

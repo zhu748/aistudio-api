@@ -63,20 +63,20 @@ function leave(event: PointerEvent) {
   if (event.pointerType !== 'touch') visible.value = false
 }
 function move(event: KeyboardEvent) {
-  const next: Record<string, number> = {
-    ArrowLeft: cursor.value - 1,
-    ArrowDown: cursor.value - 1,
-    ArrowRight: cursor.value + 1,
-    ArrowUp: cursor.value + 1,
-    Home: 0,
-    End: count.value - 1,
+  if (event.altKey || event.ctrlKey || event.metaKey) return
+  const { key } = event
+  let next: number
+  if (key === 'Home') next = 0
+  else if (key === 'End') next = count.value - 1
+  else if (key === 'ArrowLeft' || key === 'ArrowDown') next = cursor.value - 1
+  else if (key === 'ArrowRight' || key === 'ArrowUp') next = cursor.value + 1
+  else {
+    if (key === 'Escape') visible.value = false
+    return
   }
-  if (event.key === 'Escape') visible.value = false
-  if (typeof next[event.key] === 'number') {
-    event.preventDefault()
-    cursor.value = Math.max(0, Math.min(next[event.key], count.value - 1))
-    visible.value = true
-  }
+  event.preventDefault()
+  cursor.value = Math.max(0, Math.min(next, count.value - 1))
+  visible.value = true
 }
 </script>
 

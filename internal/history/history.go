@@ -5,6 +5,7 @@ package history
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -204,14 +205,8 @@ type metricsCacheEntry struct {
 }
 
 func sqliteDSN(path string) string {
-	abs := path
-	if resolved, err := filepath.Abs(path); err == nil {
-		abs = resolved
-	}
-	slash := filepath.ToSlash(abs)
-	if !strings.HasPrefix(slash, "/") {
-		slash = "/" + slash
-	}
+	// Use an absolute URI path on Windows drive letters as well as on Unix.
+	slash := "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")
 	u := &url.URL{
 		Scheme: "file",
 		Path:   slash,
@@ -246,15 +241,7 @@ func openStore(path string, enabled bool, days, maxRows int, deferCleanup bool) 
 	if !enabled {
 		return s
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		logging.Warning("history", "创建历史记录目录失败，已降级禁用持久化: %v", err)
-		return s
-	}
-	if err := prepareHistoryFile(path); err != nil {
-		logging.Warning("history", "无法保护请求历史数据库，已禁用持久化: %v", err)
-		return s
-	}
-	db, err := sql.Open("sqlite", sqliteDSN(path))
+	db, err := openHistoryDB(path)
 	if err != nil {
 		logging.Warning("history", "打开历史记录数据库失败，已降级禁用持久化: %v", err)
 		return s
@@ -281,8 +268,7 @@ func openStore(path string, enabled bool, days, maxRows int, deferCleanup bool) 
 	} else if err := s.cleanupNow(); err != nil {
 		logging.Warning("history", "启动时清理请求历史失败: %v", err)
 	}
-	s.cleanupWG.Add(1)
-	go s.runPeriodicCleanup(initialDelay)
+	s.cleanupWG.Go(func() { s.runPeriodicCleanup(initialDelay) })
 	return s
 }
 
@@ -294,7 +280,6 @@ func (s *Store) scheduleCleanup() {
 }
 
 func (s *Store) runPeriodicCleanup(initialDelay time.Duration) {
-	defer s.cleanupWG.Done()
 	if initialDelay > 0 {
 		initial := time.NewTimer(initialDelay)
 		defer initial.Stop()
@@ -318,18 +303,34 @@ func (s *Store) runPeriodicCleanup(initialDelay time.Duration) {
 	}
 }
 
-func prepareHistoryFile(path string) error {
+func openHistoryDB(path string) (*sql.DB, error) {
+	// Split, not Dir: link/../ can name a different parent than its lexical cleanup.
+	dir, _ := filepath.Split(path)
+	if err := os.MkdirAll(cmp.Or(dir, "."), 0o700); err != nil {
+		return nil, err
+	}
 	// Opening an existing FIFO for writing waits for a reader. Reject it
 	// before opening; keep following normal database-file symlinks.
 	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("history file is not a regular file: %s", path)
+		return nil, fmt.Errorf("history file is not a regular file: %s", path)
 	}
 	// Prepare the file before SQLite creates WAL and SHM companions using its mode.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return errors.Join(f.Chmod(0o600), f.Close())
+	if err := errors.Join(f.Chmod(0o600), f.Close()); err != nil {
+		return nil, err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", sqliteDSN(path))
 }
 
 func initSchema(db *sql.DB) error {
@@ -1385,41 +1386,35 @@ func (s *Store) ClearContext(ctx context.Context) (int, error) {
 			_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
 		}
 	}()
-	// Delete in small batches via the covering finished_requests index so clearing
-	// thousands of large payloads stays responsive and honors ctx cancellation.
-	for {
+	deleteRows := func(query string, args ...any) (int64, error) {
 		if err := ctx.Err(); err != nil {
-			return int(removed), err
+			return 0, err
 		}
-		res, err := s.db.ExecContext(ctx, `DELETE FROM requests WHERE request_id IN (
+		res, err := s.db.ExecContext(ctx, query, args...)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err == nil {
+			removed += n
+		}
+		return n, err
+	}
+	// The finished index bounds each batch even for very large payloads.
+	for {
+		n, err := deleteRows(`DELETE FROM requests WHERE request_id IN (
 			SELECT request_id FROM finished_requests LIMIT ?
 		)`, historyBatchSize)
 		if err != nil {
 			return int(removed), err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return int(removed), err
-		}
-		removed += n
 		if n < historyBatchSize {
 			break
 		}
 	}
 	// Safety sweep for any legacy non-running row absent from finished_requests.
-	if err := ctx.Err(); err != nil {
-		return int(removed), err
-	}
-	res, err := s.db.ExecContext(ctx, "DELETE FROM requests WHERE result != 'running'")
-	if err != nil {
-		return int(removed), err
-	}
-	extra, err := res.RowsAffected()
-	if err != nil {
-		return int(removed), err
-	}
-	removed += extra
-	return int(removed), nil
+	_, err := deleteRows("DELETE FROM requests WHERE result != 'running'")
+	return int(removed), err
 }
 
 // Both Go and Python use indexed BINARY TEXT columns: nonempty values

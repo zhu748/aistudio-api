@@ -15,15 +15,17 @@ func TestHistoryFilePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix file permissions")
 	}
-	path := filepath.Join(t.TempDir(), "requests.sqlite3")
+	dir := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "requests.sqlite3")
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	store := openTestHistory(t, path, 7, 1000)
+	store := openTestHistory(t, filepath.Join(alias, "requests.sqlite3"), 7, 1000)
 	store.Finish(Record{RequestID: "req_fixture", StartedAt: float64(time.Now().Unix()), Result: "success"})
-	if _, ok := store.Get("req_fixture"); !ok {
-		t.Fatal("history database was not opened")
-	}
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		info, err := os.Stat(path + suffix)
 		if err != nil {
@@ -32,6 +34,18 @@ func TestHistoryFilePermissions(t *testing.T) {
 		if mode := info.Mode().Perm(); mode != 0o600 {
 			t.Errorf("history file suffix %q has permissions %04o", suffix, mode)
 		}
+	}
+	// After the deployment switches the alias, even a fresh connection
+	// must still see records in this store's original database.
+	store.db.SetMaxIdleConns(0)
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Get("req_fixture"); !ok {
+		t.Fatal("new pool connection did not read the original database")
 	}
 }
 
@@ -77,42 +91,14 @@ func TestRecoverInterruptedMarksAwaitingDelivery(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "history.sqlite3")
 	store := New(dbPath, true, 14, 1000)
 	now := float64(time.Now().Unix())
-	store.Begin(Record{
-		RequestID:     "req-awaiting",
-		StartedAt:     now,
-		Protocol:      "openai",
-		Model:         "gemini-3.7-flash",
-		Result:        "success",
-		StatusCode:    200,
-		DeliveryState: "awaiting_delivery",
-	})
-	store.Finish(Record{
-		RequestID:     "req-awaiting",
-		StartedAt:     now,
-		Protocol:      "openai",
-		Model:         "gemini-3.7-flash",
-		Result:        "success",
-		StatusCode:    200,
-		DeliveryState: "awaiting_delivery",
-	})
-	store.Begin(Record{
-		RequestID:     "req-awaiting-only",
-		StartedAt:     now,
-		Protocol:      "openai",
-		Model:         "gemini-3.7-flash",
-		Result:        "awaiting_delivery",
-		StatusCode:    200,
-		DeliveryState: "awaiting_delivery",
-	})
-	store.Finish(Record{
-		RequestID:     "req-awaiting-only",
-		StartedAt:     now,
-		Protocol:      "openai",
-		Model:         "gemini-3.7-flash",
-		Result:        "awaiting_delivery",
-		StatusCode:    200,
-		DeliveryState: "awaiting_delivery",
-	})
+	for _, tc := range []struct{ id, result string }{
+		{"req-awaiting", "success"}, {"req-awaiting-only", "awaiting_delivery"},
+	} {
+		r := Record{RequestID: tc.id, StartedAt: now, Protocol: "openai", Model: "gemini-3.7-flash",
+			Result: tc.result, StatusCode: 200, DeliveryState: "awaiting_delivery"}
+		store.Begin(r)
+		store.Finish(r)
+	}
 	store.Close()
 
 	// Reopening calls RecoverInterrupted and must expire awaiting_delivery rows

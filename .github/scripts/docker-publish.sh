@@ -31,7 +31,7 @@ for image in "${images[@]}"; do
     # Upload content by digest only, preserving the BuildKit attestations.
     source_ref="$image@${digests[$arch]}"
     if ! skopeo copy --all --preserve-digests "oci:$RUNNER_TEMP/images/oci-$GITHUB_SHA-$arch" "docker://$source_ref"; then
-      echo "::error::Failed to stage $arch for $image. For GHCR write_package errors, grant $GITHUB_REPOSITORY Write in the package's Manage Actions access settings."
+      echo "::error::Failed to stage $arch for $image; see the preceding skopeo copy error."
       exit 1
     fi
     sources+=("$source_ref")

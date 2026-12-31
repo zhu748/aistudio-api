@@ -258,46 +258,51 @@ func TestLateUnaryRateLimitKeepsActualHTTPStatusAndFirstByte(t *testing.T) {
 	}
 }
 
+type capturedClient struct {
+	Body             string
+	Bytes            int    `json:"body_bytes"`
+	HTTPVersion      string `json:"http_version"`
+	Truncated        bool
+	PreviewTruncated bool `json:"preview_truncated"`
+}
+
+type capturedPayloadResponse struct {
+	Payload struct {
+		Client capturedClient `json:"client_request"`
+		Body   json.RawMessage
+	}
+}
+
 func TestClientCaptureDownloadsValidEnvelopeAndBoundsPreview(t *testing.T) {
 	srv, _ := newTestServer(t, "admin-fixture")
-	body := strings.Repeat("中文", 8500)
-	srv.History.Finish(history.Record{
-		RequestID: "req_capture", StartedAt: float64(time.Now().Unix()), Result: "success",
-		ClientBody: body, ClientBodyBytes: len(body) + 10, ClientBodyTruncated: true, ClientHTTPVersion: "HTTP/2.0",
-	})
-	type capture struct {
-		Body             string `json:"body"`
-		HTTPVersion      string `json:"http_version"`
-		Truncated        bool   `json:"truncated"`
-		PreviewTruncated bool   `json:"preview_truncated"`
-	}
-	get := func(query string, dest any) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRequest(http.MethodGet, "/api/requests/req_capture/payload?"+query, nil)
-		r.Header.Set("Authorization", "Bearer admin-fixture")
-		w := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(w, r)
-		if err := json.Unmarshal(w.Body.Bytes(), dest); w.Code != 200 || err != nil {
-			t.Fatalf("capture %s: %d %v", query, w.Code, err)
+	h := srv.Handler()
+	for body, missing := range map[string]int{strings.Repeat("中文", 8500): 10, strings.Repeat("1", 32<<10) + "2": 0, "12": 1} {
+		id := fmt.Sprintf("req_capture_%d", len(body))
+		srv.History.Finish(history.Record{
+			RequestID: id, StartedAt: float64(time.Now().Unix()), Result: "success",
+			ClientBody: body, ClientBodyBytes: len(body) + missing, ClientBodyTruncated: missing != 0, ClientHTTPVersion: "HTTP/2.0",
+		})
+		get := func(query string, dest any) *httptest.ResponseRecorder {
+			t.Helper()
+			w := historyV2Request(h, "/api/requests/"+id+"/payload?"+query, "admin-fixture")
+			if err := json.Unmarshal(w.Body.Bytes(), dest); w.Code != 200 || err != nil {
+				t.Fatalf("capture %s: %d %v", query, w.Code, err)
+			}
+			return w
 		}
-		return w
-	}
-	var preview struct {
-		Payload struct {
-			Client capture `json:"client_request"`
+		want := capturedClient{Body: body, Bytes: len(body) + missing, Truncated: missing != 0, HTTPVersion: "HTTP/2.0"}
+		var download capturedClient
+		w := get("download=1", &download)
+		if download != want || w.Header().Get("Content-Disposition") != `attachment; filename="`+id+`.client.json"` {
+			t.Fatalf("wrong downloaded capture: %s %v", id, w.Header())
 		}
-	}
-	get("preview=1", &preview)
-	p := preview.Payload.Client
-	if !p.PreviewTruncated || !p.Truncated || p.HTTPVersion != "HTTP/2.0" ||
-		len(p.Body) > 32<<10 || !strings.HasPrefix(body, p.Body) {
-		t.Fatalf("wrong capture preview: %d bytes, %+v", len(p.Body), p.HTTPVersion)
-	}
-	var download capture
-	w := get("download=1", &download)
-	if download.Body != body || !download.Truncated || download.PreviewTruncated ||
-		w.Header().Get("Content-Disposition") != `attachment; filename="req_capture.client.json"` {
-		t.Fatalf("wrong downloaded capture: %d bytes, %s", len(download.Body), w.Header())
+		want.Body = strings.ToValidUTF8(body[:min(len(body), 32<<10)], "")
+		want.PreviewTruncated = len(body) > 32<<10
+		var preview capturedPayloadResponse
+		get("preview=1", &preview)
+		if preview.Payload.Client != want || string(preview.Payload.Body) != "null" {
+			t.Errorf("wrong preview for %s: parsed %d bytes", id, len(preview.Payload.Body))
+		}
 	}
 }
 
@@ -381,16 +386,7 @@ func TestCapturePreviewMasksBeforeCutting(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/requests/req_preview/payload?preview=%t", preview), nil)
 		w := httptest.NewRecorder()
 		srv.handleRequestPayload(w, req, rec)
-		var out struct {
-			Payload struct {
-				Client struct {
-					Body    string `json:"body"`
-					Bytes   int    `json:"body_bytes"`
-					Preview bool   `json:"preview_truncated"`
-				} `json:"client_request"`
-				Body json.RawMessage `json:"body"`
-			} `json:"payload"`
-		}
+		var out capturedPayloadResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
 			t.Fatalf("preview=%t: %d %v", preview, w.Code, err)
 		}
@@ -400,7 +396,7 @@ func TestCapturePreviewMasksBeforeCutting(t *testing.T) {
 			want, parsed = prefix+text, "null"
 		}
 		client := out.Payload.Client
-		if client.Body != want || client.Bytes != len(full) || client.Preview != preview || string(out.Payload.Body) != parsed || string(rec.Payload) != raw {
+		if client.Body != want || client.Bytes != len(full) || client.PreviewTruncated != preview || string(out.Payload.Body) != parsed || string(rec.Payload) != raw {
 			t.Fatalf("preview=%t: body %d, count %d, raw %d", preview, len(client.Body), client.Bytes, len(out.Payload.Body))
 		}
 	}

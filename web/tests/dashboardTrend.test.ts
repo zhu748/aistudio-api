@@ -10,8 +10,7 @@ const bucket = (success: number, errors: number, total_tokens: number) => ({
 })
 
 test('trend scale keeps idle and sparse ranges readable and contains the peak', () => {
-  expect(trendTicks(0)).toEqual([4, 3, 2, 1, 0])
-  expect(trendTicks(1)).toEqual([4, 3, 2, 1, 0])
+  for (const peak of [0, 1]) expect(trendTicks(peak)).toEqual([4, 3, 2, 1, 0])
   expect(trendTicks(9035)).toEqual([12000, 9000, 6000, 3000, 0])
 })
 
@@ -53,10 +52,12 @@ function renderTrend() {
   return {
     slider,
     labels: () => root.find('span').map(node => node.label).filter(text => /^\d\d:\d\d$/.test(text)),
-    async key(key: string) {
+    async key(key: string, modifiers: Partial<KeyboardEvent> = {}) {
       const move = slider().props.onKeydown as (event: Partial<KeyboardEvent>) => void
-      move({ key, preventDefault() {} })
+      const event = Object.assign(new Event('keydown', { cancelable: true }), { key, ...modifiers })
+      move(event)
       await nextTick()
+      return event.defaultPrevented
     },
     async refresh(times: number[], interval?: number) {
       stats.value = data(times, interval)
@@ -83,10 +84,16 @@ test('the tooltip and slider distinguish both 01:00 buckets during the New York 
     expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
   }))
 
-test('a rolling refresh keeps the selected timestamp with fresh values until the bucket disappears', async () => {
+test('native shortcuts leave an unused chart alone; rolling refresh tracks only the selected bucket', async () => {
   using chart = renderTrend()
-  await chart.key('End')
+  await chart.refresh([first - 3600, first, second])
+  for (const modifier of [{ altKey: true }, { metaKey: true }, { ctrlKey: true }])
+    expect(await chart.key('ArrowRight', modifier)).toBe(false)
+  expect(chart.slider().props['aria-valuenow']).toBe(1)
+  expect(await chart.key('End')).toBe(true)
+  await chart.refresh([first, second, second + 3600])
   expect(chart.slider().props['aria-valuenow']).toBe(2)
+  expect(chart.slider().label).toContain('总调用')
   expect(chart.slider().props['aria-valuetext']).toContain('Token 11')
   await chart.refresh([second, second + 3600])
   expect(chart.slider().props['aria-valuenow']).toBe(1)
@@ -99,16 +106,6 @@ test('a rolling refresh keeps the selected timestamp with fresh values until the
   await chart.refresh([first, second])
   expect(chart.slider().props['aria-valuenow']).toBe(1)
   expect(chart.slider().label).not.toContain('总调用')
-})
-
-test('a new range does not select the previous first bucket before the chart is used', async () => {
-  using chart = renderTrend()
-  await chart.refresh([first - 3600, first, second])
-  expect(chart.slider().props['aria-valuenow']).toBe(1)
-  await chart.key('End')
-  await chart.refresh([first, second, second + 3600])
-  expect(chart.slider().props['aria-valuenow']).toBe(2)
-  expect(chart.slider().label).toContain('总调用')
 })
 
 test('a new response reprojects the same hourly buckets in the current zone without losing selection', () =>

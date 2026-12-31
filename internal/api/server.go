@@ -23,7 +23,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"aistudioapi/internal/accounts"
 	"aistudioapi/internal/application"
@@ -270,17 +269,6 @@ func checkAdminCSRF(r *http.Request) bool {
 		return false
 	}
 	return strings.EqualFold(u.Host, r.Host)
-}
-
-func truncateUTF8(b []byte, limit int) string {
-	if len(b) <= limit {
-		return string(b)
-	}
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(b[cut]) {
-		cut--
-	}
-	return string(b[:cut])
 }
 
 func classifyHistoryResult(statusCode int, snap requestctx.Outcome, ctxErr error, panicked bool) string {

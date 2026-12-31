@@ -82,13 +82,13 @@ func (s *Stats) Load() {
 		return
 	}
 	sanitized := make(map[string]*ModelStatsItem)
+	var row *ModelStatsItem
 	for d.More() {
 		token, err := d.Token()
 		key, ok := token.(string)
 		if err != nil || !ok {
 			return
 		}
-		var row *ModelStatsItem
 		var dest any = &row
 		if len(sanitized) == maxTrackedModels && sanitized[key] == nil {
 			// Consume and check the rest of the document without retaining more models.
@@ -96,17 +96,16 @@ func (s *Stats) Load() {
 		}
 		if err := d.Decode(dest); err != nil {
 			// A type mismatch consumes the row. Syntax and read errors invalidate the snapshot.
-			if _, ok := err.(*json.UnmarshalTypeError); ok {
-				continue
+			if _, mismatch := err.(*json.UnmarshalTypeError); !mismatch {
+				return
 			}
-			return
-		}
-		if row != nil {
+		} else if row != nil {
 			if row.FinishReasons == nil {
 				row.FinishReasons = map[string]int{}
 			}
 			sanitized[key] = row
 		}
+		row = nil // Decode the next row from scratch, even after a type mismatch.
 	}
 	if end, err := d.Token(); err != nil || end != json.Delim('}') {
 		return
@@ -203,8 +202,8 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 		item.CompletionTokens += completion
 		item.TotalTokens += total
 		cached, _ := asInt(usage["cached_tokens"])
-		details, ok := usage["completion_tokens_details"].(map[string]any)
-		if !ok {
+		details, _ := usage["completion_tokens_details"].(map[string]any)
+		if details == nil {
 			details = usage
 		}
 		reasoning, _ := asInt(details["reasoning_tokens"])

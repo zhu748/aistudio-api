@@ -121,7 +121,8 @@ func TestManagementRouteBoundaries(t *testing.T) {
 	}{
 		{"POST", "/api/ready", "", 405}, {"GET", "/api/requestsnot-a-route", "", 404}, {"GET", "/api/logsx", "", 404},
 		{"POST", "/api/requests/", "GET, DELETE", 405}, {"POST", "/api/requests/upstream-snapshots", "GET, DELETE", 405},
-		{"DELETE", "/api/requests/export", "GET", 405},
+		{"DELETE", "/api/requests/export", "GET", 405}, {"PUT", "/api/logs", "GET, DELETE", 405},
+		{"POST", "/api/logs/history", "GET", 405}, {"DELETE", "/api/logs/stream", "GET", 405},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		if tc.allow != "" {

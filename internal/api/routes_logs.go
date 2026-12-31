@@ -18,6 +18,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/logs")
 	switch {
 	case path == "" || path == "/":
+		if !s.allowReportMethod(w, r, true) {
+			return
+		}
 		if r.Method == http.MethodDelete {
 			withCursor, ok := application.CompatBoolString(clearOption(r.URL.RawQuery, "with_cursor", "false"))
 			if !ok {
@@ -31,9 +34,6 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 				resp["cleared_through"] = cursor.ClearedThrough
 			}
 			s.writeJSON(w, 200, resp)
-			return
-		}
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -65,7 +65,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeJSON(w, 200, map[string]any{"ok": true, "ticket": s.newStreamTicket()})
 	case path == "/history":
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
+		if !s.allowReportMethod(w, r, false) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -128,7 +128,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, resp)
 	case path == "/stream":
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
+		if !s.allowReportMethod(w, r, false) {
 			return
 		}
 		s.serveReport(w, r, func(ctx context.Context) { s.handleLogStream(w, r.WithContext(ctx)) })
