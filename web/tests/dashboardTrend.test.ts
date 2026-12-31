@@ -28,10 +28,8 @@ test('failed requests stack above successful ones without affecting token scale'
 })
 
 test('ticks include both ends and the pointer resolves to the original, unmerged bucket', () => {
-  expect(tickIndices(0, 5)).toEqual([])
-  expect(tickIndices(1, 5)).toEqual([0])
-  expect(tickIndices(4, 5)).toEqual([0, 1, 2, 3])
-  expect(tickIndices(5001, 5)).toEqual([0, 1250, 2500, 3750, 5000])
+  expect([0, 1, 4, 5001].map(length => tickIndices(length, 5)))
+    .toEqual([[], [0], [0, 1, 2, 3], [0, 1250, 2500, 3750, 5000]])
   expect([-0.01, 0, .5, .999, 1, 1.5].map(ratio => bucketAt(ratio, 25))).toEqual([0, 0, 12, 24, 24, 24])
 })
 
@@ -78,10 +76,12 @@ test('the tooltip and slider distinguish both 01:00 buckets during the New York 
       expect(date).toMatch(new RegExp(`(?:GMT|UTC)[-−]0?${offset}\\b`))
       expect(slider.label).toContain(date)
     }
-    await chart.refresh([Date.parse('2026-11-01T00:00:00Z') / 1000], 86400)
-    await chart.key('Home')
-    expect(chart.slider().label).toContain('2026-11-01 UTC')
-    expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
+    for (const date of ['2026-11-01', '+010000-01-01']) {
+      await chart.refresh([Date.parse(date + 'T00:00:00Z') / 1000], 86400)
+      await chart.key('Home')
+      expect(chart.slider().label).toContain(date + ' UTC')
+      expect(chart.slider().props['aria-valuetext']).toContain(date + ' UTC')
+    }
   }))
 
 test('native shortcuts leave an unused chart alone; rolling refresh tracks only the selected bucket', async () => {

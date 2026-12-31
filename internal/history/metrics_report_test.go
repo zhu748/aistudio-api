@@ -11,37 +11,36 @@ import (
 
 func TestMetricsEpochAndUnnamedGroups(t *testing.T) {
 	s := newTestHistory(t, 7, 1000)
-	s.Finish(Record{RequestID: "unnamed", Result: "error"})
-	m, err := s.scanMetrics(t.Context(), 0, 0, "", "")
-	if err != nil {
-		t.Fatal(err)
+	for _, model := range []string{"", "models/"} {
+		s.Finish(Record{RequestID: "unnamed" + model, Model: model, Result: "error"})
 	}
-	got, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
+	// The dashboard links its unnamed group to this exact history filter.
+	if rows, total, err := s.QuerySummaryPage(t.Context(), 1, 10, QueryFilters{Model: "__unknown__"}); err != nil || total != 2 || len(rows) != 2 {
+		t.Errorf("unnamed history: %d rows, total=%d, err=%v", len(rows), total, err)
 	}
-	for _, part := range []string{`"accounts":{"未调度":{`, `"keys":{"匿名":{`, `"models":{"未识别模型":{"accounts":[{"account_id":"未调度"`, `"timestamp":0,`, `"last_used":null`} {
-		if !bytes.Contains(got, []byte(part)) {
-			t.Errorf("missing %s in %s", part, got)
+	checkReport := func(parts ...string) []byte {
+		t.Helper()
+		m, err := s.scanMetrics(t.Context(), 0, 0, "", "")
+		if err != nil {
+			t.Fatal(err)
 		}
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range parts {
+			if !bytes.Contains(out, []byte(part)) {
+				t.Errorf("missing %s in %s", part, out)
+			}
+		}
+		return out
 	}
+	got := checkReport(`"accounts":{"未调度":{`, `"keys":{"匿名":{`, `"models":{"未识别模型":{"accounts":[{"account_id":"未调度"`, `"timestamp":0,`, `"last_used":null`)
 	if bytes.Count(got, []byte(`"name":"未调度"`)) != 2 || bytes.Count(got, []byte(`"account_id":`)) != 1 || bytes.Count(got, []byte(`"timestamp":`)) != 1 {
 		t.Fatalf("wrong dimensions: %s", got)
 	}
 	s.Close()
-	empty, err := s.scanMetrics(t.Context(), 0, 0, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err = json.Marshal(empty)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, part := range []string{`"accounts":{}`, `"keys":{}`, `"models":{}`, `"series":[]`, `"success_rate":null`} {
-		if !bytes.Contains(got, []byte(part)) {
-			t.Errorf("missing %s in %s", part, got)
-		}
-	}
+	checkReport(`"accounts":{}`, `"keys":{}`, `"models":{}`, `"series":[]`, `"success_rate":null`)
 }
 
 func BenchmarkDashboardEncode(b *testing.B) {

@@ -31,7 +31,7 @@ const current = computed(() => props.stats.series[cursor.value])
 const dateLabel = computed(() => {
   if (!current.value) return ''
   const time = current.value.timestamp * 1000
-  return hourly.value ? hourly.value.detail.format(time) : new Date(time).toISOString().slice(0, 10) + ' UTC'
+  return hourly.value ? hourly.value.detail.format(time) : new Date(time).toISOString().split('T', 1)[0] + ' UTC'
 })
 const cursorText = computed(() => {
   const item = current.value

@@ -265,9 +265,7 @@ func (g *metricsGroup) add(sample metricsSample) {
 			g.firstByte = g.firstByte.append(sample.firstByte)
 		}
 	}
-	if sample.startedAt > g.lastUsed {
-		g.lastUsed = sample.startedAt
-	}
+	g.lastUsed = max(g.lastUsed, sample.startedAt)
 }
 
 // scanMetrics aggregates final client outcomes. The active count belongs
@@ -348,7 +346,7 @@ func (s *Store) scanMetrics(ctx context.Context, since, until float64, model, ac
 			&row.total, &row.reasoning, &row.cached, &row.finish, &row.attempts); err != nil {
 			return nil, err
 		}
-		modelKey := strings.TrimPrefix(cmp.Or(row.model, "未识别模型"), "models/")
+		modelKey := cmp.Or(strings.TrimPrefix(row.model, "models/"), "未识别模型")
 		accountKey := cmp.Or(row.accountID, "未调度")
 		keyKey := cmp.Or(row.keyID, "匿名")
 		if name, ok := accountName.(string); ok && name != "" {

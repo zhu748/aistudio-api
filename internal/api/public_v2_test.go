@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,15 +52,20 @@ func TestPythonPortClaudeCountHttpContract(t *testing.T) {
 	}
 }
 
+func uiResponse(h http.Handler, method, path string, headers http.Header) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, nil)
+	maps.Copy(r.Header, headers)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
 func TestPythonPortRootIndexAndMissingAssetsFallback(t *testing.T) {
 	s, _ := newTestServer(t, "admin-fixture")
 	h := s.Handler()
 	for _, accept := range []string{"*/*", "application/json", "text/html", "text/html, application/json", ""} {
 		for _, path := range []string{"/", "/healthz", "/api/unknown"} {
-			r := httptest.NewRequest(http.MethodGet, path, nil)
-			r.Header.Set("Accept", accept)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
+			w := uiResponse(h, "GET", path, http.Header{"Accept": {accept}})
 			if path == "/" && (w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "text/html") ||
 				!strings.Contains(w.Body.String(), "SPA") || !strings.Contains(w.Header().Get("Cache-Control"), "no-store")) {
 				t.Errorf("root index with %q: %d %v %s", accept, w.Code, w.Header(), w.Body)
@@ -76,11 +82,8 @@ func TestPythonPortRootIndexAndMissingAssetsFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, accept := range []string{"*/*", "application/json", "text/html", ""} {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r.Header.Set("Accept", accept)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
+		w := uiResponse(h, "GET", "/", http.Header{"Accept": {accept}})
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Header().Get("Content-Type"), "application/json") ||
 			!strings.Contains(w.Body.String(), "AI Studio API Web UI") {
 			t.Errorf("missing index with %q: %d %s", accept, w.Code, w.Body)
 		}
@@ -100,25 +103,18 @@ func TestConsoleIndexHTTPMetadata(t *testing.T) {
 				s.native = &mockLauncher{}
 			}
 			h := s.Handler()
-			get := httptest.NewRequest("GET", "/", nil)
-			get.Header.Set("If-Modified-Since", "Fri, 31 Dec 9999 23:59:59 GMT")
-			full := httptest.NewRecorder()
-			h.ServeHTTP(full, get)
-			head := httptest.NewRecorder()
-			h.ServeHTTP(head, httptest.NewRequest("HEAD", "/", nil))
+			headers := http.Header{"If-Modified-Since": {"Fri, 31 Dec 9999 23:59:59 GMT"}}
+			full := uiResponse(h, "GET", "/", headers)
+			head := uiResponse(h, "HEAD", "/", nil)
 			if full.Code != 200 || full.Body.Len() < 5 || head.Code != 200 || head.Body.Len() != 0 || head.Result().ContentLength != int64(full.Body.Len()) {
 				t.Fatalf("conditional GET %d/%d bytes, HEAD %d/%v", full.Code, full.Body.Len(), head.Code, head.Header())
 			}
-			alias := httptest.NewRecorder()
-			aliasGet := httptest.NewRequest("GET", "/static/index.html", nil)
-			aliasGet.Header = get.Header.Clone()
-			h.ServeHTTP(alias, aliasGet)
+			alias := uiResponse(h, "GET", "/static/index.html", headers)
 			if alias.Code != 200 || !bytes.Equal(alias.Body.Bytes(), full.Body.Bytes()) || alias.Header().Get("Cache-Control") != full.Header().Get("Cache-Control") {
 				t.Errorf("static index alias: status %d, cache %q", alias.Code, alias.Header().Get("Cache-Control"))
 			}
-			part := httptest.NewRecorder()
-			get.Header.Set("Range", "bytes=0-4")
-			h.ServeHTTP(part, get)
+			headers.Set("Range", "bytes=0-4")
+			part := uiResponse(h, "GET", "/", headers)
 			if part.Code != http.StatusPartialContent || !bytes.Equal(part.Body.Bytes(), full.Body.Bytes()[:5]) {
 				t.Fatalf("range: status %d, length %d", part.Code, part.Body.Len())
 			}

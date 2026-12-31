@@ -34,7 +34,7 @@ function handleKeydown(e: KeyboardEvent) {
   if (!owner) return
   if (e.key === 'Escape') {
     e.stopImmediatePropagation()
-    owner.close()
+    if (!e.repeat) owner.close()
   } else if (e.key === 'Tab') {
     const dialog = owner.panel()
     if (!dialog) return
@@ -42,14 +42,14 @@ function handleKeydown(e: KeyboardEvent) {
     const nodes = [
       ...dialog.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, summary, [tabindex]'),
     ]
-    const first = nodes.find(isTabStop)
-    const last = nodes.reverse().find(isTabStop)
+    if (!e.shiftKey) nodes.reverse() // Search the exit edge first; native Tab needs no destination.
+    const edge = nodes.find(isTabStop)
     // A loading button can become disabled while focused, or send focus back to the body.
     const lostFocus = !dialog.contains(active) || active?.matches(':disabled')
-    const atEdge = e.shiftKey ? active === first || active === dialog : active === last
-    if (lostFocus || atEdge || !first) {
+    const atEdge = active === edge || (e.shiftKey && active === dialog)
+    if (lostFocus || atEdge || !edge) {
       e.preventDefault()
-      const next = (e.shiftKey ? last : first) ?? dialog
+      const next = (edge && nodes.reverse().find(isTabStop)) ?? dialog
       next.focus()
     }
   }

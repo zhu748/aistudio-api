@@ -979,14 +979,15 @@ func (f QueryFilters) conditions(preferTime bool) (string, []any) {
 		}
 		if value == emptyValue {
 			value = ""
-		} else if name == "model" {
+		}
+		if name == "model" {
 			clean := strings.TrimPrefix(value, "models/")
 			clauses = append(clauses, "(model = ? OR model = ?)")
 			params = append(params, clean, "models/"+clean)
 			return
 		}
 		term := name + " = ?"
-		if name != "model" && f.Result != "" && f.Result != "success" && f.Result != "failed" {
+		if f.Result != "" && f.Result != "success" && f.Result != "failed" {
 			// An individual failure can be much rarer than the key or account.
 			// Let SQLite prefer the result index over scanning the entire time
 			// range for that identity. likely() does not change the predicate.

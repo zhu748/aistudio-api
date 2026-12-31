@@ -2,6 +2,7 @@
 package api
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/rand"
@@ -887,10 +888,10 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		}
 		// Python serves its index at the exact root regardless of Accept,
 		// and falls back to the API message if static files are not installed.
-		if s.serveUIFile(w, r, "index.html") {
-			return
+		if !s.serveUIFile(w, r, "index.html") {
+			w.Header().Set("Cache-Control", "no-store")
+			s.writeJSON(w, 200, map[string]any{"message": "AI Studio API Web UI"})
 		}
-		s.writeJSON(w, 200, map[string]any{"message": "AI Studio API Web UI"})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/static/") || strings.HasPrefix(r.URL.Path, "/assets/") {
@@ -960,14 +961,15 @@ func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string)
 	if err != nil || fi.IsDir() || !ok {
 		return false
 	}
-	w.Header().Set("Content-Type", contentType(rel))
+	ext := strings.ToLower(filepath.Ext(rel))
+	w.Header().Set("Content-Type", cmp.Or(uiContentTypes[ext], "application/octet-stream"))
 	modified := fi.ModTime()
 	switch {
 	case rel == "index.html":
 		// Always send the current entry point, even across same-second deployments.
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 		modified = time.Time{}
-	case !strings.EqualFold(filepath.Ext(rel), ".html") && fingerprintedUIAsset.MatchString(rel):
+	case ext != ".html" && fingerprintedUIAsset.MatchString(rel):
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	default:
 		w.Header().Set("Cache-Control", "no-cache")
@@ -976,33 +978,20 @@ func (s *Server) serveUIFile(w http.ResponseWriter, r *http.Request, rel string)
 	return true
 }
 
-func contentType(path string) string {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".html":
-		return "text/html; charset=utf-8"
-	case ".js":
-		return "application/javascript; charset=utf-8"
-	case ".css":
-		return "text/css; charset=utf-8"
-	case ".json":
-		return "application/json"
-	case ".svg":
-		return "image/svg+xml"
-	case ".png":
-		return "image/png"
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".gif":
-		return "image/gif"
-	case ".ico":
-		return "image/x-icon"
-	case ".woff":
-		return "font/woff"
-	case ".woff2":
-		return "font/woff2"
-	default:
-		return "application/octet-stream"
-	}
+var uiContentTypes = map[string]string{
+	".html":  "text/html; charset=utf-8",
+	".js":    "application/javascript; charset=utf-8",
+	".mjs":   "application/javascript; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".json":  "application/json",
+	".svg":   "image/svg+xml",
+	".png":   "image/png",
+	".jpg":   "image/jpeg",
+	".jpeg":  "image/jpeg",
+	".gif":   "image/gif",
+	".ico":   "image/x-icon",
+	".woff":  "font/woff",
+	".woff2": "font/woff2",
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

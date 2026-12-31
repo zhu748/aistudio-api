@@ -76,6 +76,7 @@ async function normalizedTree(root) {
     }
     files.set(normalizedPath, bytes)
   }
+  if (!files.has('index.html')) throw new Error(`Missing index.html in ${root}`)
   return files
 }
 
@@ -84,12 +85,10 @@ const [built, committed] = await Promise.all([
   normalizedTree(path.resolve(committedDir)),
 ])
 
-const names = [...new Set([...built.keys(), ...committed.keys()])].sort()
-const differences = names.filter((name) => {
-  const builtBytes = built.get(name)
-  const committedBytes = committed.get(name)
-  return !builtBytes || !committedBytes || !builtBytes.equals(committedBytes)
-})
+const differences = [...new Set([...built.keys(), ...committed.keys()])].filter(name => {
+  const expected = committed.get(name)
+  return !expected || !built.get(name)?.equals(expected)
+}).sort()
 
 if (differences.length) {
   console.error('Committed static assets differ from the build after normalizing 8-character asset hashes:')

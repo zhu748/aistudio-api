@@ -97,17 +97,21 @@ logging:
 	return srv, dir
 }
 
-func TestStaticFontContentTypes(t *testing.T) {
+func TestStaticAssetContentTypes(t *testing.T) {
 	srv, _ := newTestServer(t, "")
 	h := srv.Handler()
-	for _, ext := range []string{"woff", "woff2"} {
-		name := "typeface." + ext
-		if err := os.WriteFile(filepath.Join(srv.StaticDir, "assets", name), []byte("font fixture"), 0o644); err != nil {
+	for name, want := range map[string]string{
+		"typeface.woff":  "font/woff",
+		"typeface.woff2": "font/woff2",
+		"entry.mjs":      "application/javascript; charset=utf-8",
+		"legacy.MJS":     "application/javascript; charset=utf-8",
+		"data.bin":       "application/octet-stream",
+	} {
+		if err := os.WriteFile(filepath.Join(srv.StaticDir, "assets", name), []byte("fixture"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/assets/"+name, nil))
-		if w.Code != 200 || w.Header().Get("Content-Type") != "font/"+ext {
+		w := uiResponse(h, "GET", "/assets/"+name, nil)
+		if w.Code != 200 || w.Header().Get("Content-Type") != want {
 			t.Errorf("%s: HTTP %d, Content-Type %q", name, w.Code, w.Header().Get("Content-Type"))
 		}
 	}

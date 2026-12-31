@@ -6,7 +6,7 @@ entry="$root/docker-entrypoint.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-export AISTUDIO_CONFIG_FILE=-relative.yaml PORT=9876
+export AISTUDIO_CONFIG_FILE="-$(printf '%0244d' 0).yaml" PORT=9876
 
 # First start creates private bytes; restarts preserve both file and port override.
 out=$(env -u AISTUDIO_PORT "$entry" sh -c 'echo "$AISTUDIO_PORT"')
@@ -25,12 +25,11 @@ if AISTUDIO_CONFIG_FILE="$tmp/missing.yaml" "$tmp/entry-without-defaults" touch 
 # Alternate control tools fault-inject only the operations performed on test files.
 mkdir "$tmp/bin"
 export PATH="$tmp/bin:$PATH" AISTUDIO_CONFIG_FILE="$tmp/data/config.yaml"
+assert_no_temps() { [[ -z $(find "$tmp/data" -type f ! -name config.yaml -print -quit) ]]; }
 assert_failed_init() {
     if "$entry" true; then echo 'entrypoint ignored a failure' >&2; return 1; fi
     [[ ! -e "$AISTUDIO_CONFIG_FILE" ]]
-    if compgen -G "$AISTUDIO_CONFIG_FILE.tmp.*" >/dev/null; then
-        echo 'entrypoint left temporary files' >&2; return 1
-    fi
+    assert_no_temps
 }
 cat >"$tmp/bin/cat" <<'SH'
 #!/bin/sh
@@ -51,4 +50,4 @@ assert_failed_init
 printf '#!/bin/sh\nprintf "first initializer" >"$AISTUDIO_CONFIG_FILE"\nexit 1\n' >"$tmp/bin/mv"
 "$entry" true
 [[ $(<"$AISTUDIO_CONFIG_FILE") == 'first initializer' ]]
-if compgen -G "$AISTUDIO_CONFIG_FILE.tmp.*" >/dev/null; then exit 1; fi
+assert_no_temps

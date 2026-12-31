@@ -90,7 +90,7 @@ function mountModals() {
   return { outer, inner, key, document, opener: new MockElement() }
 }
 
-test('only the top nested modal handles Escape and Tab; final close restores original overflow and focus', async () => {
+test('one Escape press closes only the top modal, preserving Tab, scroll and focus ownership', async () => {
   const { outer, inner, opener, document, key } = mountModals()
   expect(document.body.style.overflow).toBe('clip') // Mounting closed dialogs is a no-op.
   opener.focus()
@@ -105,6 +105,7 @@ test('only the top nested modal handles Escape and Tab; final close restores ori
   expect(document.activeElement).toBe(inner.first)
   key('Escape')
   await nextTick()
+  key('Escape', false, { repeat: true }) // Still holding the press that closed the inner dialog.
   expect(outer.props.modelValue).toBe(true)
   expect(inner.props.modelValue).toBe(false)
   expect(document.activeElement).toBe(outer.panel)
@@ -131,11 +132,8 @@ test('leaving an opener behind releases the scroll lock without refocusing its s
 
 test('Tab stays in the top dialog when an async action disables the focused control or drops focus', async () => {
   const { outer, inner, document, key } = mountModals()
-  outer.props.modelValue = true
-  await nextTick()
-  inner.props.modelValue = true
-  await nextTick()
-  await nextTick()
+  await openModal(outer)
+  await openModal(inner)
 
   // A focused submit button may still be active briefly after becoming disabled.
   inner.last.focus()
@@ -160,7 +158,9 @@ test('a final native disclosure summary participates in both directions of the T
   panel.querySelectorAll = selector => selector.includes('summary') ? [first, last] : [first]
   await openModal(outer)
   first.focus()
+  const measureFirst = spyOn(first, 'getClientRects')
   expect(key('Tab').defaultPrevented).toBe(false)
+  expect(measureFirst).not.toHaveBeenCalled() // Native forward Tab only needs to check the last stop.
   expect(key('Tab', true).defaultPrevented).toBe(true)
   expect(document.activeElement).toBe(last)
   expect(key('Tab').defaultPrevented).toBe(true)

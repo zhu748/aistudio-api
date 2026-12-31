@@ -20,6 +20,7 @@ test('asset verifier accepts only generated differences', async (t) => {
   const committed = 'reject(Error(`Unable to preload CSS for ${url}`));'
   const imports = hash => `import('./app-${hash}.js'); const urls = ["assets/app-${hash}.js", "/assets/app-${hash}.js"]`
   await writeChunks(built + imports('ABCDEFGH'), committed + imports('IJKLMNOP'))
+  assert.equal(compare(), 1, 'matching chunks alone cannot launch the console without index.html')
   await writeFile(path.join(a, 'index.html'), '<script src="/assets/app-ABCDEFGH.js?v=1#top"></script>')
   await writeFile(path.join(b, 'index.html'), '<script src="/assets/app-IJKLMNOP.js?v=1#top"></script>')
   assert.equal(compare(), 0)
