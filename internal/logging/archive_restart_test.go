@@ -26,10 +26,12 @@ func TestLogArchiveRestartSeparatesUnterminatedTail(t *testing.T) {
 			if err := os.WriteFile(file, []byte(tc.input), 0o200); err != nil {
 				t.Fatal(err)
 			}
-			startTestArchive(t, dir)
-			if err := StartArchive(dir); err != nil {
+			t.Chdir(dir)
+			startTestArchive(t, ".")
+			if err := StartArchive("."); err != nil {
 				t.Fatal(err)
 			}
+			t.Chdir(t.TempDir())
 			wantBytes := tc.input
 			if wantBytes != "" && !strings.HasSuffix(wantBytes, "\n") {
 				wantBytes += "\n"
@@ -43,10 +45,7 @@ func TestLogArchiveRestartSeparatesUnterminatedTail(t *testing.T) {
 			std.appendArchive(Entry{Level: "INFO", Message: "next", TSMs: 1})
 
 			result, err := QueryArchivePageWithPositions(t.Context(), "INFO", "", "asc", "", "", "", "", 1, 10, false)
-			got := make([]string, 0, len(result.Entries))
-			for _, row := range result.Entries {
-				got = append(got, row.Message)
-			}
+			got := archiveMessages(result)
 			if err != nil || result.Total != len(tc.want) || !slices.Equal(got, tc.want) {
 				t.Fatalf("archive after first append: rows=%q total=%d err=%v; want %q", got, result.Total, err, tc.want)
 			}

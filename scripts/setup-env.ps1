@@ -33,30 +33,25 @@ function Write-Warn([string]$msg) {
 Write-Step "正在检查 Windows 开发环境..."
 
 # 1. 检查 Go 1.27+
-$goFound = $false
+$ver = $null
 if (Get-Command "go" -ErrorAction SilentlyContinue) {
     Push-Location -LiteralPath $ProjectRoot
     try {
         $ver = (go version)
-        $goExit = $LASTEXITCODE
+        if ($LASTEXITCODE -ne 0) { $ver = $null }
     } finally {
         Pop-Location
     }
-    if ($goExit -eq 0 -and $ver -match "^go version go(\d+)\.(\d+)") {
-        $major = [int]$Matches[1]
-        $minor = [int]$Matches[2]
-        if ($major -gt 1 -or ($major -eq 1 -and $minor -ge 27)) {
-            Write-Success "检测到 $ver"
-            $goFound = $true
-        } else {
-            Write-Warn "检测到 Go $major.$minor，但 go.mod 要求 >= 1.27。请从 https://go.dev/dl/ 升级。"
-        }
-    }
 }
-if (-not $goFound) {
+if ($ver -notmatch "^go version (?:devel )?go(\d+\.\d+)") {
     Write-Warn "未检测到 Go 1.27+。推荐执行: winget install GoLang.Go （或从 https://go.dev/dl/ 下载安装）。"
     exit 1
 }
+if ([version]$Matches[1] -lt [version]"1.27") {
+    Write-Warn "检测到 $ver，但 go.mod 要求 >= 1.27。请从 https://go.dev/dl/ 升级。"
+    exit 1
+}
+Write-Success "检测到 $ver"
 
 # 2. 检查本地 WAA 签名服务产物
 $signerExe = "$ProjectRoot\waa-signer\bin\waa-signer.exe"

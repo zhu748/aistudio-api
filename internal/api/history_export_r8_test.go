@@ -26,19 +26,25 @@ func (l smallExportSocketListener) Accept() (net.Conn, error) {
 	return c, err
 }
 
+// Limit the receiving window so an unread report stalls on either protocol.
+func startStalledReportServer(srv *httptest.Server, h2 bool) {
+	if h2 {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		srv.Client().Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 65535}
+	} else {
+		srv.Listener = smallExportSocketListener{srv.Listener}
+		srv.Start()
+	}
+}
+
 func TestHistoryExportReleasesStalledDownload(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		mode string
-		h2   bool
-	}{
-		{"http1/write_timeout", "write_timeout", false},
-		{"http1/request_timeout", "request_timeout", false},
-		{"http1/shutdown", "shutdown", false},
-		{"http2/write_timeout", "write_timeout", true},
-		{"http2/shutdown", "shutdown", true},
+	for _, name := range []string{
+		"http1/write_timeout", "http1/request_timeout", "http1/shutdown",
+		"http2/write_timeout", "http2/shutdown",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		proto, mode, _ := strings.Cut(name, "/")
+		t.Run(name, func(t *testing.T) {
 			app, _ := newTestServer(t, "history-fixture")
 			defer app.StartShutdown()
 			app.Settings.StreamSendTimeout = .25
@@ -46,7 +52,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 			// Check reuse only after the deadline on the previous successful
 			// export would have expired, even on a race-instrumented build.
 			reuseWait := 350 * time.Millisecond
-			switch tc.mode {
+			switch mode {
 			case "request_timeout":
 				// The request timer includes serializing the multi-megabyte
 				// snapshot before the first response byte. Allow that work
@@ -74,13 +80,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 				}
 				h.ServeHTTP(w, r)
 			}))
-			if tc.h2 {
-				srv.EnableHTTP2 = true
-				srv.StartTLS()
-			} else {
-				srv.Listener = smallExportSocketListener{srv.Listener}
-				srv.Start()
-			}
+			startStalledReportServer(srv, proto == "http2")
 			defer srv.Close()
 			client := srv.Client()
 			client.Timeout = 3 * time.Second
@@ -95,10 +95,9 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 			}
 			var first *http.Response
 			var err error
-			if tc.h2 {
+			if proto == "http2" {
 				// Do not consume the body, so HTTP/2 stream flow control
 				// blocks the write once the client's buffer is full.
-				client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 65535}
 				first, err = client.Do(makeRequest(path))
 				if err == nil {
 					defer first.Body.Close()
@@ -151,7 +150,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 			if status := get(path+"?model=empty", nil); status != 429 {
 				t.Fatalf("the second export should remain bounded while the first is active, status=%d", status)
 			}
-			if tc.mode == "shutdown" {
+			if mode == "shutdown" {
 				app.StartShutdown()
 			}
 			start := time.Now()
@@ -161,13 +160,10 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 			case <-time.After(releaseWait):
 				t.Fatal("stalled export still held the gate")
 			}
-			if _, err := os.Stat(files[0]); !os.IsNotExist(err) {
-				t.Fatalf("temporary export not cleaned up: %v", err)
+			if _, err := os.Stat(files[0]); !os.IsNotExist(err) || app.exporting.Load() {
+				t.Fatalf("export cleanup: stat=%v, busy=%t", err, app.exporting.Load())
 			}
-			if app.exporting.Load() {
-				t.Fatal("export gate not released")
-			}
-			if tc.mode == "shutdown" {
+			if mode == "shutdown" {
 				return
 			}
 			if status := get(path+"?model=empty", nil); status != http.StatusOK {
@@ -188,6 +184,7 @@ func TestHistoryExportReleasesStalledDownload(t *testing.T) {
 func TestHistoryExportDuringShutdown(t *testing.T) {
 	app, _ := newTestServer(t, "history-fixture")
 	app.StartShutdown()
+	app.Settings.DataDir = filepath.Join(t.TempDir(), "unavailable")
 	w := historyV2Request(app.Handler(), "/api/requests/export", "history-fixture")
 	if w.Code != http.StatusServiceUnavailable || app.exporting.Load() {
 		t.Fatalf("shutdown export: HTTP %d, busy=%t", w.Code, app.exporting.Load())

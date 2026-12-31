@@ -40,12 +40,13 @@ import (
 
 func main() {
 	port, err := parseServerArgs(os.Args[1:], os.Stderr)
-	if err == nil {
-		err = run(port)
-	} else if errors.Is(err, flag.ErrHelp) {
+	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
 	if err != nil {
+		os.Exit(1) // The argument parser already printed its diagnostic.
+	}
+	if err := run(port); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}
@@ -75,7 +76,9 @@ func parseServerArgs(args []string, output io.Writer) (int, error) {
 		rest = rest[1:]
 	}
 	if len(rest) != 0 {
-		return 0, fmt.Errorf("unexpected argument %q", rest[0])
+		err := fmt.Errorf("unexpected argument %q", rest[0])
+		fmt.Fprintln(output, "fatal:", err)
+		return 0, err
 	}
 	return port, nil
 }
@@ -237,9 +240,7 @@ func run(portOverride int) error {
 			logging.Warning("rotator", "saving scheduler state: %v", err)
 		}
 	}
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
+	bgWG.Go(func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -250,7 +251,7 @@ func run(portOverride int) error {
 				saveRuntimeState()
 			}
 		}
-	}()
+	})
 	if signer.IsLocal() {
 		server.SetSignerStarting(true)
 		bgWG.Add(1)

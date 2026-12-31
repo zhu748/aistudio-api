@@ -34,10 +34,7 @@ func TestLogArchiveDescendingQueryAcrossBlocks(t *testing.T) {
 		}
 		result, err := QueryArchivePageWithPositions(t.Context(), "ALL", "", "desc", "", "", "", "", 1, 3, false)
 		StopArchive()
-		var messages []string
-		for _, row := range result.Entries {
-			messages = append(messages, row.Message)
-		}
+		messages := archiveMessages(result)
 		if err != nil || result.Total != 3 || !slices.Equal(messages, []string{"new", long, "old"}) {
 			t.Fatalf("archive query with %d padding bytes read %d of %d rows: %v", len(pad), len(messages), result.Total, err)
 		}

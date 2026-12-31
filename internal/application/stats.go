@@ -67,7 +67,7 @@ func (s *Stats) checkSnapshotFile() error {
 
 // Load reads persisted stats.
 func (s *Stats) Load() {
-	if s == nil || !s.persist || s.checkSnapshotFile() != nil {
+	if !s.persist || s.checkSnapshotFile() != nil {
 		return
 	}
 	f, err := os.Open(s.path)
@@ -144,7 +144,7 @@ func (s *Stats) snapshotLocked(detachTimestamps bool) map[string]ModelStatsItem 
 
 // Save persists dirty stats atomically.
 func (s *Stats) Save() error {
-	if s == nil || !s.persist {
+	if !s.persist {
 		return nil
 	}
 	s.saveMu.Lock()
@@ -169,9 +169,6 @@ func (s *Stats) Save() error {
 
 // Record updates counters for a request.
 func (s *Stats) Record(model, result string, usage map[string]any, finishReason string) {
-	if s == nil {
-		return
-	}
 	key := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
 	if key == "" {
 		key = "unknown"

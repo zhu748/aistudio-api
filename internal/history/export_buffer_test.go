@@ -11,22 +11,29 @@ import (
 	"time"
 )
 
-func TestExportMixedCapturesRespectExactByteLimit(t *testing.T) {
-	s := newTestHistory(t, 7, 100)
-	now := float64(time.Now().Unix())
-	body := strings.Repeat("中", 32<<10)
-	for i, raw := range []string{
-		"",
-		" null ",
-		`{"other":9007199254740993,"client_headers":[["Authorization","fixture"]],"body":"` + body + `"}`,
-		`{ "id" : "plain" }`,
-		`{"client_headers":"incorrect"}`,
-		`{"Client_Headers":[["X-Page-Token","page"]],"id":"tail"}`,
-	} {
-		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-float64(i), raw); err != nil {
+// Insert raw journal documents newest first, as returned by Export.
+func insertExportRows(t *testing.T, s *Store, rows ...string) int64 {
+	t.Helper()
+	now := time.Now().Unix()
+	for i, raw := range rows {
+		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-int64(i), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
+	return now
+}
+
+func TestExportMixedCapturesRespectExactByteLimit(t *testing.T) {
+	s := newTestHistory(t, 7, 100)
+	body := strings.Repeat("中", 32<<10)
+	insertExportRows(t, s,
+		"",
+		" null ",
+		`{"other":9007199254740993,"client_headers":[["Authorization","fixture"]],"body":"`+body+`"}`,
+		`{ "id" : "plain" }`,
+		`{"client_headers":"incorrect"}`,
+		`{"Client_Headers":[["X-Page-Token","page"]],"id":"tail"}`,
+	)
 	head := `[{"body":"` + body + `","client_headers":[["Authorization","[REDACTED]"]],"other":9007199254740993},{ "id" : "plain" }`
 	full := head + `,{"Client_Headers":[["X-Page-Token","page"]],"id":"tail"}` + "]\n"
 	for _, tc := range []struct {
@@ -46,18 +53,13 @@ func TestExportMixedCapturesRespectExactByteLimit(t *testing.T) {
 
 func TestExportSkipsEmptyRowsButStopsAtOversizedDocument(t *testing.T) {
 	s := newTestHistory(t, 7, 100)
-	now := float64(time.Now().Unix())
-	for i, raw := range []string{
+	insertExportRows(t, s,
 		`{"id":"first"}`,
 		"",
 		`{"id":"second"}`,
-		`{"large":"` + strings.Repeat("x", 1024) + `"}`,
+		`{"large":"`+strings.Repeat("x", 1024)+`"}`,
 		`{"id":"tail"}`,
-	} {
-		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-float64(i), raw); err != nil {
-			t.Fatal(err)
-		}
-	}
+	)
 	for _, limit := range []int{128, 2048} {
 		var dst bytes.Buffer
 		result, err := s.Export(t.Context(), &dst, QueryFilters{}, true, limit)
@@ -103,16 +105,11 @@ func TestExportUsesUTF8BudgetAcrossDatabaseEncodings(t *testing.T) {
 	for _, enc := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
 		t.Run(enc, func(t *testing.T) {
 			s := newEncodedStore(t, enc)
-			now := time.Now().Unix()
 			first := `{"id":"first","legacy":9007199254740993,"text":"` + strings.Repeat("abc中🙂", 120) + `"}`
 			// The raw row exceeds the budget in UTF-8 but not UTF-16. Do not
 			// admit it just because protecting old headers would shrink it.
 			large := `{"client_headers":[["Authorization","` + strings.Repeat("汉", 500) + `"]]}`
-			for i, raw := range []string{first, large, `{"id":"tail"}`} {
-				if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-int64(i), raw); err != nil {
-					t.Fatal(err)
-				}
-			}
+			now := insertExportRows(t, s, first, large, `{"id":"tail"}`)
 			array := "[" + first + "]\n"
 			wrapped := `{"items":[` + first + `],"total":1,"page":1,"page_size":5000,"truncated":false}` + "\n"
 			for _, tc := range []struct {
@@ -143,12 +140,7 @@ func TestExportUsesUTF8BudgetAcrossDatabaseEncodings(t *testing.T) {
 
 func TestExportFitsExactTruncatedEnvelope(t *testing.T) {
 	s := newEncodedStore(t, "UTF-8")
-	now := time.Now().Unix()
-	for i, raw := range []string{`{"id":"first"}`, `{"id":"second"}`} {
-		if _, err := s.db.Exec("INSERT INTO requests VALUES (?, ?, '', '', '', 'success', 200, ?)", strconv.Itoa(i), now-int64(i), raw); err != nil {
-			t.Fatal(err)
-		}
-	}
+	insertExportRows(t, s, `{"id":"first"}`, `{"id":"second"}`)
 	const want = `{"items":[{"id":"first"}],"total":2,"page":1,"page_size":5000,"truncated":true}` + "\n"
 	var dst bytes.Buffer
 	r, err := s.Export(t.Context(), &dst, QueryFilters{}, false, len(want))

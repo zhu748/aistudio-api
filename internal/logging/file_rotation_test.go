@@ -8,6 +8,16 @@ import (
 	"testing"
 )
 
+func startRelativeFileLog(t *testing.T, dir string) {
+	t.Helper()
+	t.Chdir(dir)
+	if err := StartFileLogging("."); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopFileLogging)
+	t.Chdir(t.TempDir())
+}
+
 func TestFileLogRotationPreservesOlderBackupsPastGap(t *testing.T) {
 	dir := t.TempDir()
 	base := filepath.Join(dir, fileLogName)
@@ -20,10 +30,7 @@ func TestFileLogRotationPreservesOlderBackupsPastGap(t *testing.T) {
 	if err := os.WriteFile(base+".3", []byte("oldest\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartFileLogging(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopFileLogging)
+	startRelativeFileLog(t, dir)
 	if st, err := os.Stat(base); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Errorf("log permission after reopening: %v, %v", st, err)
 	}
@@ -47,10 +54,7 @@ func TestFileLoggingSeparatesUnterminatedPreviousLine(t *testing.T) {
 	if err := os.WriteFile(base, []byte("previous line"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := StartFileLogging(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(StopFileLogging)
+	startRelativeFileLog(t, dir)
 	Info("test", "next line")
 	data, err := os.ReadFile(base)
 	if err != nil || !strings.HasPrefix(string(data), "previous line\n") || !strings.HasSuffix(string(data), "test: next line\n") {

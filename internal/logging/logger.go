@@ -83,10 +83,8 @@ type Logger struct {
 
 func newRingID() string {
 	var buf [6]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return hex.EncodeToString(buf[:])
-	}
-	return fmt.Sprintf("ring_%d", time.Now().UnixNano())
+	rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
 }
 
 var std = newLogger(5000)
@@ -158,8 +156,8 @@ func (l *Logger) pushLocked(e Entry) {
 
 func (l *Logger) snapshotFromLocked(offset int) []Entry {
 	count := len(l.ring) - offset
-	if count <= 0 {
-		return nil
+	if count == 0 {
+		return []Entry{}
 	}
 	start := (l.head + offset) % len(l.ring)
 	out := make([]Entry, count)
@@ -335,16 +333,30 @@ func rotateLog(f *os.File, backups int) (*os.File, bool) {
 	return f, err == nil
 }
 
-// StartArchive enables persistent rotating JSONL log archiving under dir.
-func StartArchive(dir string) error {
+// Resolve the directory once: rotation and archive readers reopen files by name.
+func openLogDir(dir string) (*os.Root, error) {
 	if strings.TrimSpace(dir) == "" {
-		return nil
+		return nil, nil // file logging is disabled
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return nil, err
 	}
-	root, err := os.OpenRoot(dir)
+	// Resolve symlink/.. with filesystem semantics before Abs cleans the path.
+	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
+		return nil, err
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(dir)
+}
+
+// StartArchive enables persistent rotating JSONL log archiving under dir.
+func StartArchive(dir string) error {
+	root, err := openLogDir(dir)
+	if root == nil {
 		return err
 	}
 	defer root.Close()
@@ -363,7 +375,7 @@ func StartArchive(dir string) error {
 		return err
 	}
 	old := std.archiveFile
-	std.archiveDir = dir
+	std.archiveDir = root.Name()
 	std.archiveFile = f
 	std.archiveOpen++
 	std.archiveDropped.Store(0)
@@ -476,13 +488,10 @@ func QueryArchivePageWithPositions(ctx context.Context, level, search, order, ca
 	if err := ctx.Err(); err != nil {
 		return ArchivePage{}, err
 	}
-	if page <= 0 {
-		page = 1
-	}
 	if pageSize <= 0 {
 		pageSize = 100
 	}
-	start := archivePageOffset(page, pageSize)
+	start := archivePageOffset(max(1, page), pageSize)
 	end := start + min(pageSize, math.MaxInt-start)
 	asc := strings.ToLower(strings.TrimSpace(order)) == "asc"
 	filter := archiveFilter{newEntryFilter(level, search, category, requestID, model, accountID), asc}
@@ -970,9 +979,6 @@ func querySnapshot(filter entryFilter, limit int, asc bool) ([]Entry, RingCursor
 	if !asc {
 		slices.Reverse(out)
 	}
-	if out == nil {
-		out = []Entry{}
-	}
 	return out, cursor
 }
 
@@ -1065,14 +1071,8 @@ func ClearWithCursor() (int, RingCursor) {
 
 // StartFileLogging opens a rotating log file with 0600 permissions, closing any previously open handle.
 func StartFileLogging(dir string) error {
-	if strings.TrimSpace(dir) == "" {
-		return nil
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
+	root, err := openLogDir(dir)
+	if root == nil {
 		return err
 	}
 	defer root.Close()

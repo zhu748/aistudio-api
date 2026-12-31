@@ -114,14 +114,23 @@ func TestLogRoutesReportRingOccupancyAndDefaultCategory(t *testing.T) {
 
 func TestManagementRouteBoundaries(t *testing.T) {
 	srv, _ := newTestServer(t, "local-fixture")
+	h := srv.Handler()
 	for _, tc := range []struct {
-		method, path string
-		want         int
-	}{{"POST", "/api/ready", 405}, {"GET", "/api/requestsnot-a-route", 404}, {"GET", "/api/logsx", 404}} {
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
-		if rec.Code != tc.want {
-			t.Fatalf("%s %s => %d (want %d)", tc.method, tc.path, rec.Code, tc.want)
+		method, path, allow string
+		want                int
+	}{
+		{"POST", "/api/ready", "", 405}, {"GET", "/api/requestsnot-a-route", "", 404}, {"GET", "/api/logsx", "", 404},
+		{"POST", "/api/requests/", "GET, DELETE", 405}, {"POST", "/api/requests/upstream-snapshots", "GET, DELETE", 405},
+		{"DELETE", "/api/requests/export", "GET", 405},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if tc.allow != "" {
+			req.Header.Set("Authorization", "Bearer local-fixture")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != tc.want || tc.allow != "" && w.Header().Get("Allow") != tc.allow {
+			t.Errorf("%s %s: HTTP %d, Allow %q; want %d %q", tc.method, tc.path, w.Code, w.Header().Get("Allow"), tc.want, tc.allow)
 		}
 	}
 }

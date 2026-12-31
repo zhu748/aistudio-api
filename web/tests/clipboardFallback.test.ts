@@ -1,20 +1,17 @@
-import { preserveGlobals } from './browserGlobals.ts'
+import { installGlobals } from './browserGlobals.ts'
 import { headlessRenderer as renderer } from './headlessRenderer.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { createPinia } from 'pinia'
 import { useClipboard } from '../src/composables/useClipboard.ts'
 import { useToastStore } from '../src/stores/toast.ts'
 
-
-const restoreGlobals = preserveGlobals('document', 'navigator', 'HTMLElement')
 let cleanup: (() => void) | undefined
 afterEach(() => {
   cleanup?.()
   cleanup = undefined
-  restoreGlobals()
 })
 
-function mount(writeText?: (text: string) => Promise<void>) {
+function mount(writeText?: (text: string) => Promise<void>, secure = true) {
   class Control {
     isConnected = true
     disabled = false
@@ -36,9 +33,7 @@ function mount(writeText?: (text: string) => Promise<void>) {
     execCommand(cmd: string) { calls.push(cmd); return true },
   }
   const navigator = writeText ? { clipboard: { writeText } } : {}
-  for (const [key, value] of Object.entries({ navigator, document: doc, HTMLElement: Control })) {
-    Object.defineProperty(globalThis, key, { configurable: true, value })
-  }
+  const restore = installGlobals({ navigator, document: doc, HTMLElement: Control, isSecureContext: secure })
   const pinia = createPinia()
   let clipboard!: ReturnType<typeof useClipboard>, sibling!: ReturnType<typeof useClipboard>
   const app = renderer.createApp({
@@ -46,13 +41,13 @@ function mount(writeText?: (text: string) => Promise<void>) {
   })
   app.use(pinia).mount({})
   const store = useToastStore(pinia)
-  cleanup = () => { app.unmount(); store.$dispose() }
+  cleanup = () => { app.unmount(); store.$dispose(); restore() }
   return { doc, button, other, textarea, calls, attached, store, sibling, ...clipboard }
 }
 
-for (const result of ['success', 'failure', 'throw']) {
-  test(`legacy copy restores keyboard focus without scrolling on ${result}`, async () => {
-    const { doc, button, textarea, attached, store, copy, copied } = mount()
+for (const [result, secure] of [['success', false], ['failure', false], ['failure', true], ['throw', true]] as const) {
+  test(`legacy copy preserves focus on ${result} (secure: ${secure})`, async () => {
+    const { doc, button, textarea, attached, store, copy, copied } = mount(undefined, secure)
     let selected = ''
     doc.execCommand = cmd => {
       if (cmd === 'copy' && doc.activeElement === textarea) selected = textarea.selected
@@ -65,12 +60,14 @@ for (const result of ['success', 'failure', 'throw']) {
     expect(doc.activeElement).toBe(button)
     expect(button.focused).toEqual([{ preventScroll: true }])
     expect(copied.value).toBe(result === 'success' ? 'example' : null)
+    if (result !== 'success') expect(store.toasts[0]?.message.includes('HTTPS')).toBe(!secure)
     expect(store.toasts[0]?.type).toBe(result === 'success' ? 'success' : 'error')
   })
 }
 
-test('a denied modern write still falls back while the copy button owns focus', async () => {
+test.each(['API access', 'write'])('denied clipboard %s falls back while the button owns focus', async denied => {
   const { doc, button, calls, copied, copy } = mount(async () => { throw Error() })
+  if (denied === 'API access') Object.defineProperty(navigator, 'clipboard', { get() { throw Error('unavailable') } })
   await copy('sample', 1)
   expect([calls, copied.value]).toEqual([['copy'], 1])
   expect(doc.activeElement).toBe(button)

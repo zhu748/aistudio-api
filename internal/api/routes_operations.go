@@ -248,8 +248,18 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	}
 	labels := requestLabels{store: s.Store, seen: make(map[string]accountNames)}
 	path := strings.TrimPrefix(r.URL.Path, "/api/requests")
+	collection := path == "" || path == "/"
+	methods := []string{http.MethodGet}
+	if collection || path == "/upstream-snapshots" {
+		methods = []string{http.MethodGet, http.MethodDelete}
+	}
+	if !slices.Contains(methods, r.Method) {
+		w.Header().Set("Allow", strings.Join(methods, ", "))
+		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"detail": "Method not allowed"})
+		return
+	}
 	switch {
-	case path == "" || path == "/":
+	case collection:
 		if r.Method == http.MethodDelete {
 			if r.URL.RawQuery != "" {
 				s.writeError(w, 400, "clearing history does not accept filters", "INVALID_ARGUMENT")
@@ -261,9 +271,6 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.writeJSON(w, 200, map[string]any{"removed": removed})
-			return
-		}
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
 			return
 		}
 		query := parseOperationalQuery(r)
@@ -307,9 +314,6 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, result)
 	case path == "/active":
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
 		query := parseOperationalQuery(r)
 		summaryOnly := query.boolean("summary")
 		if !s.validOperationalQuery(w, query) {
@@ -332,9 +336,6 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, requestList[history.Record]{Items: active, Total: len(active)})
 	case path == "/stats":
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
 		// Dashboard metrics: latency percentiles, token totals and series.
 		query := parseOperationalQuery(r)
 		since, until := query.nonnegative("since"), query.nonnegative("until")
@@ -353,9 +354,6 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeReportJSON(w, r, result)
 	case path == "/options":
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
 		options, err := s.History.ModelKeyOptionsContext(r.Context())
 		if err != nil {
 			s.writeHistoryError(w, r.Context(), err, "无法读取请求筛选选项")
@@ -387,14 +385,8 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 200, map[string]any{"ok": true, "scope": scope, "removed": upstreamdump.Clear(scope)})
 			return
 		}
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
 		s.handleSnapshotInventory(w, r)
 	default:
-		if !s.requireJSONMethod(w, r, http.MethodGet) {
-			return
-		}
 		id, action, hasAction := strings.Cut(strings.TrimPrefix(path, "/"), "/")
 		if strings.HasPrefix(id, "req_") && !strings.Contains(action, "/") {
 			if !upstreamdump.IsValidRequestID(id) {
@@ -554,13 +546,15 @@ func (s *Server) requestHistoryFilters(query *operationalQuery) history.QueryFil
 }
 
 func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
-	if !s.requireJSONMethod(w, r, http.MethodGet) {
-		return
-	}
 	query := parseOperationalQuery(r)
 	filters := s.requestHistoryFilters(query)
 	itemsOnly := query.boolean("items_only")
 	if !s.validOperationalQuery(w, query) {
+		return
+	}
+	ctx, done := s.reportContext(r.Context())
+	defer done()
+	if !s.reportReady(w, ctx) {
 		return
 	}
 	if !s.exporting.CompareAndSwap(false, true) {
@@ -569,10 +563,6 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.exporting.Store(false)
-
-	// Stop preparing the snapshot or writing it when the process shuts down.
-	ctx, done := s.reportContext(r.Context())
-	defer done()
 
 	file, err := os.CreateTemp(s.Settings.DataDir, ".history-export-*.json")
 	if err != nil {
@@ -583,10 +573,7 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	result, err := s.History.Export(ctx, file, filters, itemsOnly, s.Settings.HistoryExportMaxBytes)
-	// This cancellation came from the server, not a disconnected client.
-	// Before headers commit, don't let shutdown look like an empty HTTP 200.
-	if s.lifetime.Err() != nil {
-		s.writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "服务正在关闭"})
+	if !s.reportReady(w, ctx) {
 		return
 	}
 	if err != nil {
@@ -594,18 +581,10 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	size, err := file.Seek(0, io.SeekCurrent)
-	if err == nil {
-		_, err = file.Seek(0, io.SeekStart)
-	}
 	if err != nil {
 		s.writeJSON(w, 500, map[string]any{"detail": "无法读取历史导出文件"})
 		return
 	}
-	if err := ctx.Err(); err != nil {
-		s.writeHistoryError(w, ctx, err, "无法导出请求历史")
-		return
-	}
-
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("X-AIStudio-Export-Count", strconv.Itoa(result.Count))
@@ -613,7 +592,11 @@ func (s *Server) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	if result.Truncated {
 		w.Header().Set("X-AIStudio-Export-Truncated", "true")
 	}
-	s.writeDownloadContext(ctx, w, func(out http.ResponseWriter) { _, _ = io.Copy(out, file) })
+	s.writeDownloadContext(ctx, w, func(out http.ResponseWriter) {
+		if n, err := io.Copy(out, io.NewSectionReader(file, 0, size)); err != nil || n != size {
+			panic(http.ErrAbortHandler)
+		}
+	})
 }
 
 // Large log pages, request details and snapshot downloads can block on the
@@ -647,17 +630,23 @@ func (s *Server) reportContext(parent context.Context) (context.Context, func())
 func (s *Server) serveReport(w http.ResponseWriter, r *http.Request, send func(context.Context)) {
 	ctx, done := s.reportContext(r.Context())
 	defer done()
+	if s.reportReady(w, ctx) {
+		send(ctx)
+	}
+}
+
+// Before committing report headers, distinguish shutdown from a canceled client.
+func (s *Server) reportReady(w http.ResponseWriter, ctx context.Context) bool {
 	if s.lifetime.Err() != nil {
 		w.Header().Del("Content-Disposition")
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "服务正在关闭"})
-		return
-	}
-	if err := ctx.Err(); err != nil {
+	} else if err := ctx.Err(); err != nil {
 		w.Header().Del("Content-Disposition")
 		s.writeHistoryError(w, ctx, err, "无法发送记录")
-		return
+	} else {
+		return true
 	}
-	send(ctx)
+	return false
 }
 
 // watchWriteDeadline bounds each management stream write and interrupts a

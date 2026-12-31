@@ -67,14 +67,7 @@ func TestManagementShutdownDuringSnapshot(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
-				if proto == "HTTP/2.0" {
-					srv.EnableHTTP2 = true
-					srv.StartTLS()
-					srv.Client().Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 65535}
-				} else {
-					srv.Listener = smallExportSocketListener{srv.Listener}
-					srv.Start()
-				}
+				startStalledReportServer(srv, proto == "HTTP/2.0")
 				defer srv.Close()
 				client := srv.Client()
 				client.Timeout = 4 * time.Second

@@ -51,16 +51,14 @@ export function useClipboard() {
     const current = ++latestAttempt
     const source = document.activeElement
     let ok = false
-    let unsupportedContext = false
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text)
+    try {
+      const clipboard = navigator.clipboard
+      if (clipboard?.writeText) {
+        await clipboard.writeText(text)
         ok = true
-      } catch {
-        // Fall through to the legacy copy path.
       }
-    } else {
-      unsupportedContext = true
+    } catch {
+      // Fall back if the browser denies clipboard access.
     }
     // Permission prompts can outlive the action. Don't replay a stale write
     // or even briefly blur a field the user has since started editing.
@@ -68,9 +66,9 @@ export function useClipboard() {
     if (!ok && document.activeElement === source) ok = legacyCopy(text, source)
     if (!ok) {
       toast.error(
-        unsupportedContext
-          ? '复制失败：当前为 HTTP 环境，请改用 HTTPS 或 localhost 访问面板后复制'
-          : '复制失败，浏览器可能拒绝了剪贴板权限',
+        globalThis.isSecureContext === false
+          ? '复制失败：请在安全上下文（HTTPS 或 localhost）中打开面板后重试'
+          : '复制失败，请检查浏览器剪贴板权限或手动复制',
       )
       return
     }

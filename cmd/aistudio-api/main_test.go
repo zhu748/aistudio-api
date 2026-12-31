@@ -53,8 +53,9 @@ func TestParseServerPort(t *testing.T) {
 		t.Errorf("trailing argument: %v", err)
 	}
 	for _, args := range [][]string{{"server", "server"}, {"--port", "-1"}, {"--port", "65536"}} {
-		if _, err := parseServerArgs(args, io.Discard); err == nil {
-			t.Errorf("accepted %v", args)
+		var output strings.Builder
+		if _, err := parseServerArgs(args, &output); err == nil || strings.Count(output.String(), err.Error()) != 1 {
+			t.Errorf("parse %v: err %v, diagnostics %q", args, err, output.String())
 		}
 	}
 }

@@ -73,10 +73,7 @@ func TestArchivePageAfterNonAppendGrowth(t *testing.T) {
 	check := func(search string, want ...string) {
 		t.Helper()
 		result, err := QueryArchivePageWithPositions(t.Context(), "INFO", search, "desc", "", "", "", "", 1, 10, false)
-		var got []string
-		for _, row := range result.Entries {
-			got = append(got, row.Message)
-		}
+		got := archiveMessages(result)
 		if err != nil || result.Total != len(want) || !slices.Equal(got, want) {
 			t.Fatalf("search %q: rows=%q total=%d err=%v want=%q", search, got, result.Total, err, want)
 		}
@@ -175,10 +172,7 @@ func TestArchiveExactFiltersPreserveJSONSemantics(t *testing.T) {
 		{"req_\ufffd", "", "", []string{"repaired"}},
 	} {
 		result, err := QueryArchivePageWithPositions(t.Context(), "ALL", "", "asc", "", tc.id, tc.model, tc.account, 1, 100, false)
-		var got []string
-		for _, row := range result.Entries {
-			got = append(got, row.Message)
-		}
+		got := archiveMessages(result)
 		if err != nil || result.Total != len(tc.want) || !slices.Equal(got, tc.want) {
 			t.Errorf("filter %+v: got %q total=%d err=%v", tc, got, result.Total, err)
 		}

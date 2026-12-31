@@ -19,14 +19,18 @@ func loadStatsFixture(t *testing.T, s *Stats, raw string) {
 }
 
 func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "stats.json")
 	const saved = `{
 		"first":{"last_used":"2026-12-10 01:02:03","requests":4,"finish_reasons":{"STOP":4}},
 		"broken":{"requests":{}},"partial":{"requests":7,"finish_reasons":{"STOP":[]}}, "nil":null,
 		"missing":{"requests":1}, "last":{"requests":2,"finish_reasons":null}
 	}`
-	active := NewStats(p, true, "UTC")
+	active := NewStats(filepath.Join(t.TempDir(), "stats.json"), true, "UTC")
 	loadStatsFixture(t, active, saved)
+	disabled := NewStats(active.path, false, "UTC")
+	disabled.Load()
+	if n := len(disabled.Snapshot()); n != 0 {
+		t.Errorf("disabled persistence restored %d models", n)
+	}
 	snap := active.Snapshot()
 	if len(snap) != 3 || snap["first"].Requests != 4 || snap["last"].Requests != 2 ||
 		snap["first"].LastUsed == nil || *snap["first"].LastUsed != "2026-12-10 01:02:03" ||
@@ -50,15 +54,6 @@ func TestStatsReasoningPrefersPresentDetails(t *testing.T) {
 	}
 	if got := stats.Snapshot()["m"].ReasoningTokens; got != 7+0+2 {
 		t.Fatalf("reasoning tokens: got %d, want 9", got)
-	}
-}
-
-func TestPythonStatsOptOutDoesNotReadOldSnapshot(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "stats.json")
-	disabled := NewStats(p, false, "UTC")
-	loadStatsFixture(t, disabled, `{"before":{"requests":4}}`)
-	if n := len(disabled.Snapshot()); n != 0 {
-		t.Errorf("disabled persistence restored %d models", n)
 	}
 }
 

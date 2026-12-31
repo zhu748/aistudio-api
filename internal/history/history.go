@@ -623,27 +623,24 @@ func (s *Store) cleanupNow() error {
 	now := time.Now()
 	s.lastCleanup = now
 	cutoff := float64(now.Unix()) - float64(s.days)*86400
-	for {
-		n, err := s.deleteExpiredBatchLocked(cutoff)
-		if err != nil {
-			return err
-		}
-		removed += n
-		if n < historyBatchSize {
-			break
-		}
-	}
-	if s.maxRows > 0 {
-		// Count the finished projection and delete only excess oldest rows in batches.
+	trim := func(batch func() (int64, error)) error {
 		for {
-			n, err := s.deleteExcessBatchLocked()
+			n, err := batch()
 			if err != nil {
 				return err
 			}
 			removed += n
 			if n < historyBatchSize {
-				break
+				return nil
 			}
+		}
+	}
+	if err := trim(func() (int64, error) { return s.deleteExpiredBatchLocked(cutoff) }); err != nil {
+		return err
+	}
+	if s.maxRows > 0 {
+		if err := trim(s.deleteExcessBatchLocked); err != nil {
+			return err
 		}
 	}
 	if removed > 0 {
