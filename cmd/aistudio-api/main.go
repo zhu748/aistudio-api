@@ -40,11 +40,10 @@ import (
 
 func main() {
 	port, err := parseServerArgs(os.Args[1:], os.Stderr)
-	if errors.Is(err, flag.ErrHelp) {
-		return
-	}
 	if err == nil {
 		err = run(port)
+	} else if errors.Is(err, flag.ErrHelp) {
+		return
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
@@ -71,8 +70,12 @@ func parseServerArgs(args []string, output io.Writer) (int, error) {
 	if err := flags.Parse(args); err != nil {
 		return 0, err
 	}
-	if flags.NArg() != 0 && (leadingServer || flags.NArg() != 1 || flags.Arg(0) != "server") {
-		return 0, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	rest := flags.Args()
+	if !leadingServer && flags.Arg(0) == "server" {
+		rest = rest[1:]
+	}
+	if len(rest) != 0 {
+		return 0, fmt.Errorf("unexpected argument %q", rest[0])
 	}
 	return port, nil
 }

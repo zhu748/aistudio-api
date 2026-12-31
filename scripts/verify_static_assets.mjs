@@ -58,8 +58,12 @@ async function normalizedTree(root) {
       const relative = path.posix.relative(path.posix.dirname(entry), 'assets')
       const dir = relative ? relative + '/' : ''
       const prefixes = ['/assets/', dir, './' + dir]
-      if (ext === '.js' && entry !== normalizedPath) prefixes.push('assets/') // Vite preload dependency list
       let content = decoder.decode(bytes)
+      if (ext === '.js' && entry !== normalizedPath) {
+        // Generated Vite chunks carry preload asset paths and equivalent minified Error forms.
+        prefixes.push('assets/')
+        content = content.replaceAll('new Error(`Unable to preload CSS for ${', 'Error(`Unable to preload CSS for ${')
+      }
       for (const [name, normalized] of replacements) {
         content = content.replaceAll(name, (match, i) => {
           if (/[^\s"'`)?#]/.test(content.charAt(i + name.length))) return match
@@ -67,10 +71,6 @@ async function normalizedTree(root) {
             !/[^\s"'`(=]/.test(content.charAt(i - prefix.length - 1)))
           return local ? normalized : match
         })
-      }
-      if (ext === '.js') {
-        // Bun's minifier may emit either equivalent form for Vite's preload helper.
-        content = content.replaceAll('new Error(`Unable to preload CSS for ${', 'Error(`Unable to preload CSS for ${')
       }
       bytes = Buffer.from(content)
     }

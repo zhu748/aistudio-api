@@ -6,7 +6,13 @@ import { useToastStore } from '@/stores/toast.ts'
 
 defineProps<{ login?: boolean }>()
 const toastStore = useToastStore()
-const host = computed(() => topModal()?.host?.())
+const variants = {
+  success: { icon: CheckCircle2, border: 'border-emerald-200', color: 'text-emerald-500' },
+  error: { icon: AlertCircle, border: 'border-rose-200', color: 'text-rose-500' },
+  warning: { icon: AlertTriangle, border: 'border-amber-200', color: 'text-amber-500' },
+  info: { icon: Info, border: 'border-sky-200', color: 'text-sky-500' },
+}
+const host = computed(() => topModal()?.host())
 
 let previous: HTMLElement | null = null
 function trackFocus(event: FocusEvent) {
@@ -43,33 +49,14 @@ function beforeRemoval({ el }: VNode) {
         v-for="toast in toastStore.visible"
         :key="toast.id"
         class="flex shrink-0 items-start gap-2.5 rounded-xl border bg-white p-3 text-xs font-medium text-slate-800"
-        :class="{
-          'border-emerald-200': toast.type === 'success',
-          'border-rose-200': toast.type === 'error',
-          'border-amber-200': toast.type === 'warning',
-          'border-sky-200': toast.type === 'info',
-        }"
+        :class="variants[toast.type].border"
         @vue:before-unmount="beforeRemoval"
       >
-        <CheckCircle2
-          v-if="toast.type === 'success'"
+        <component
+          :is="variants[toast.type].icon"
           aria-hidden="true"
-          class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500"
-        />
-        <AlertCircle
-          v-else-if="toast.type === 'error'"
-          aria-hidden="true"
-          class="mt-0.5 h-4 w-4 shrink-0 text-rose-500"
-        />
-        <AlertTriangle
-          v-else-if="toast.type === 'warning'"
-          aria-hidden="true"
-          class="mt-0.5 h-4 w-4 shrink-0 text-amber-500"
-        />
-        <Info
-          v-else
-          aria-hidden="true"
-          class="mt-0.5 h-4 w-4 shrink-0 text-sky-500"
+          class="mt-0.5 h-4 w-4 shrink-0"
+          :class="variants[toast.type].color"
         />
 
         <div

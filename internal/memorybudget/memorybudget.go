@@ -106,11 +106,7 @@ func parseProcCgroup(path string) (v2Rel string, v1Rel string) {
 
 func ancestorDirs(root, rel string) []string {
 	cleanRoot := filepath.Clean(root)
-	trimmed := strings.TrimPrefix(rel, "/")
-	if trimmed == "" {
-		return []string{cleanRoot}
-	}
-	cur := filepath.Join(cleanRoot, filepath.FromSlash(trimmed))
+	cur := filepath.Join(cleanRoot, filepath.FromSlash(strings.TrimPrefix(rel, "/")))
 	// Reject path traversal outside root.
 	if r, err := filepath.Rel(cleanRoot, cur); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 		return []string{cleanRoot}
@@ -154,9 +150,5 @@ func readHierarchicalLimit(statPath string) (int64, bool) {
 }
 
 func bytesToMB(b int64) int {
-	mb := b / (1024 * 1024)
-	if mb > math.MaxInt {
-		return math.MaxInt
-	}
-	return int(mb)
+	return int(min(b/(1024*1024), int64(math.MaxInt)))
 }

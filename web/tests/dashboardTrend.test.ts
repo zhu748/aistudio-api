@@ -62,80 +62,79 @@ function renderTrend() {
       stats.value = data(times, interval)
       await nextTick()
     },
-    unmount: () => app.unmount(),
+    [Symbol.dispose]: () => app.unmount(),
   }
 }
 
 test('the tooltip and slider distinguish both 01:00 buckets during the New York fall back', () =>
   inTimeZone('America/New_York', async () => {
-    const chart = renderTrend()
-    try {
-      for (const [key, offset] of [['Home', '4'], ['ArrowRight', '5']]) {
-        await chart.key(key)
-        const slider = chart.slider()
-        const date = String(slider.props['aria-valuetext']).split('，')[0]
-        expect(date).toContain('01:00')
-        expect(date).toMatch(new RegExp(`(?:GMT|UTC)[-−]0?${offset}\\b`))
-        expect(slider.label).toContain(date)
-      }
-      await chart.refresh([Date.parse('2026-11-01T00:00:00Z') / 1000], 86400)
-      await chart.key('Home')
-      expect(chart.slider().label).toContain('2026-11-01 UTC')
-      expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
-    } finally {
-      chart.unmount()
+    using chart = renderTrend()
+    for (const [key, offset] of [['Home', '4'], ['ArrowRight', '5']]) {
+      await chart.key(key)
+      const slider = chart.slider()
+      const date = String(slider.props['aria-valuetext']).split('，')[0]
+      expect(date).toContain('01:00')
+      expect(date).toMatch(new RegExp(`(?:GMT|UTC)[-−]0?${offset}\\b`))
+      expect(slider.label).toContain(date)
     }
+    await chart.refresh([Date.parse('2026-11-01T00:00:00Z') / 1000], 86400)
+    await chart.key('Home')
+    expect(chart.slider().label).toContain('2026-11-01 UTC')
+    expect(chart.slider().props['aria-valuetext']).toContain('2026-11-01 UTC')
   }))
 
 test('a rolling refresh keeps the selected timestamp with fresh values until the bucket disappears', async () => {
-  const chart = renderTrend()
-  try {
-    await chart.key('End')
-    expect(chart.slider().props['aria-valuenow']).toBe(2)
-    expect(chart.slider().props['aria-valuetext']).toContain('Token 11')
-    await chart.refresh([second, second + 3600])
-    expect(chart.slider().props['aria-valuenow']).toBe(1)
-    expect(chart.slider().props['aria-valuetext']).toContain('Token 10')
-    expect(chart.slider().label).toContain('总调用')
-    await chart.refresh([second + 3600])
-    expect(chart.slider().label).not.toContain('总调用')
-    await chart.refresh([])
-    expect(chart.slider()).toBeUndefined()
-    await chart.refresh([first, second])
-    expect(chart.slider().props['aria-valuenow']).toBe(1)
-    expect(chart.slider().label).not.toContain('总调用')
-  } finally {
-    chart.unmount()
-  }
+  using chart = renderTrend()
+  await chart.key('End')
+  expect(chart.slider().props['aria-valuenow']).toBe(2)
+  expect(chart.slider().props['aria-valuetext']).toContain('Token 11')
+  await chart.refresh([second, second + 3600])
+  expect(chart.slider().props['aria-valuenow']).toBe(1)
+  expect(chart.slider().props['aria-valuetext']).toContain('Token 10')
+  expect(chart.slider().label).toContain('总调用')
+  await chart.refresh([second + 3600])
+  expect(chart.slider().label).not.toContain('总调用')
+  await chart.refresh([])
+  expect(chart.slider()).toBeUndefined()
+  await chart.refresh([first, second])
+  expect(chart.slider().props['aria-valuenow']).toBe(1)
+  expect(chart.slider().label).not.toContain('总调用')
 })
 
 test('a new range does not select the previous first bucket before the chart is used', async () => {
-  const chart = renderTrend()
-  try {
-    await chart.refresh([first - 3600, first, second])
-    expect(chart.slider().props['aria-valuenow']).toBe(1)
-    await chart.key('End')
-    await chart.refresh([first, second, second + 3600])
-    expect(chart.slider().props['aria-valuenow']).toBe(2)
-    expect(chart.slider().label).toContain('总调用')
-  } finally {
-    chart.unmount()
-  }
+  using chart = renderTrend()
+  await chart.refresh([first - 3600, first, second])
+  expect(chart.slider().props['aria-valuenow']).toBe(1)
+  await chart.key('End')
+  await chart.refresh([first, second, second + 3600])
+  expect(chart.slider().props['aria-valuenow']).toBe(2)
+  expect(chart.slider().label).toContain('总调用')
 })
 
 test('a new response reprojects the same hourly buckets in the current zone without losing selection', () =>
   inTimeZone('America/New_York', async () => {
-    const chart = renderTrend()
-    try {
-      await chart.key('End')
-      expect(chart.labels()).toEqual(['01:00', '01:00'])
-      process.env.TZ = 'UTC'
-      await chart.refresh([first, second])
-      expect(chart.labels()).toEqual(['05:00', '06:00'])
-      expect(chart.slider().props['aria-valuenow']).toBe(2)
-      expect(chart.slider().props['aria-valuetext']).toContain('06:00')
-      expect(chart.slider().label).toContain('06:00')
-    } finally {
-      chart.unmount()
-    }
+    using chart = renderTrend()
+    await chart.key('End')
+    expect(chart.labels()).toEqual(['01:00', '01:00'])
+    process.env.TZ = 'UTC'
+    await chart.refresh([first, second])
+    expect(chart.labels()).toEqual(['05:00', '06:00'])
+    expect(chart.slider().props['aria-valuenow']).toBe(2)
+    expect(chart.slider().props['aria-valuetext']).toContain('06:00')
+    expect(chart.slider().label).toContain('06:00')
   }))
+
+test('a touch tap keeps the tooltip, but scrolling the chart dismisses it', async () => {
+  using chart = renderTrend()
+  const slider = chart.slider()
+  const touch = { pointerType: 'touch', clientX: 75, currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 100 }) } }
+  const dispatch = (name: string) => (slider.props[name] as ((event: typeof touch) => void) | undefined)?.(touch)
+  for (const cancelled of [false, true]) {
+    dispatch('onPointerdown')
+    if (cancelled) dispatch('onPointercancel')
+    dispatch('onPointerleave')
+    await nextTick()
+    expect(slider.props['aria-valuenow']).toBe(2)
+    expect(slider.label.includes('总调用')).toBe(!cancelled)
+  }
+})

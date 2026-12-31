@@ -142,6 +142,7 @@ function move(event: KeyboardEvent) {
         @pointermove="inspect"
         @pointerdown="inspect"
         @pointerleave="leave"
+        @pointercancel="visible = false"
         @focus="visible = true"
         @blur="visible = false"
         @keydown="move"

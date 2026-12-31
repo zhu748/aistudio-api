@@ -65,26 +65,28 @@ func TestHistoryManagementContractFromPython(t *testing.T) {
 	}
 }
 
+func readFixtureLogPage(t *testing.T, h http.Handler, path string) map[string]any {
+	t.Helper()
+	w := historyV2Request(h, path, "log-fixture")
+	var page map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
+		w.Result().Header.Get("Cache-Control") != "no-store" || bytes.Contains(w.Body.Bytes(), []byte("logs.jsonl")) {
+		t.Fatalf("%s: %d %v %s", path, w.Code, w.Header(), w.Body)
+	}
+	return page
+}
+
 func TestLogRoutesReportRingOccupancyAndDefaultCategory(t *testing.T) {
 	srv, _ := newTestServer(t, "log-fixture")
 	h := srv.Handler()
 	logging.Clear()
-	logging.WithContext("INFO", "requests", "req_hist", "models/unit", "a", "chronology")
+	logging.WithContext("WARNING", "requests", "req_hist", "models/unit", "a", "chronology")
 	logging.Info("server", "chronology")
-	get := func(path string) map[string]any {
-		t.Helper()
-		rec := historyV2Request(h, path, "log-fixture")
-		var resp map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != 200 {
-			t.Fatalf("%s: %d %v", path, rec.Code, err)
-		}
-		return resp
-	}
-	result := get("/api/logs?model=unit&search=chronology")
+	result := readFixtureLogPage(t, h, "/api/logs?model=unit&search=chronology")
 	if result["count"] != 1.0 || result["total"].(float64) < 2 {
 		t.Fatalf("ring filter/count: %+v", result)
 	}
-	result = get("/api/logs/history?search=chronology")
+	result = readFixtureLogPage(t, h, "/api/logs/history?search=chronology")
 	if result["total"] != 1.0 || result["dropped"] != 0.0 || result["total_truncated"] != false {
 		t.Fatalf("archive default: %+v", result)
 	}
@@ -92,13 +94,21 @@ func TestLogRoutesReportRingOccupancyAndDefaultCategory(t *testing.T) {
 		t.Fatal("missing legacy logs alias")
 	}
 	delete(result, "logs")
-	slim := get("/api/logs/history?search=chronology&items_only=true")
+	slim := readFixtureLogPage(t, h, "/api/logs/history?search=chronology&items_only=true")
 	if !reflect.DeepEqual(slim, result) {
 		t.Fatalf("items_only must omit only the logs alias: %+v", slim)
 	}
-	result = get("/api/logs/history?category=all&search=chronology")
+	result = readFixtureLogPage(t, h, "/api/logs/history?category=all&search=chronology")
 	if result["total"] != 2.0 {
 		t.Fatalf("all categories: %+v", result)
+	}
+	for _, route := range []string{"/api/logs", "/api/logs/history"} {
+		for level, count := range map[string]float64{"WARN": 1, "fatal": 0} {
+			page := readFixtureLogPage(t, h, route+"?category=all&search=chronology&level="+level)
+			if page["count"] != count {
+				t.Errorf("%s level=%s: count=%v, want %v", route, level, page["count"], count)
+			}
+		}
 	}
 }
 
@@ -157,12 +167,10 @@ func TestLogArchiveSourceAndWriteFailuresFollowSelectedStorage(t *testing.T) {
 	t.Cleanup(logging.StopArchive)
 	check := func(source string, rows, dropped float64) {
 		t.Helper()
-		w := historyV2Request(h, "/api/logs/history?request_id=source-test", "log-fixture")
-		var page map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
-			page["source"] != source || page["dropped"] != dropped || page["total"] != rows ||
+		page := readFixtureLogPage(t, h, "/api/logs/history?request_id=source-test")
+		if page["source"] != source || page["dropped"] != dropped || page["total"] != rows ||
 			page["count"] != rows || page["items"] == nil || !reflect.DeepEqual(page["logs"], page["items"]) {
-			t.Fatalf("want %s, rows=%v, dropped=%v; got %d %s", source, rows, dropped, w.Code, w.Body)
+			t.Fatalf("want %s, rows=%v, dropped=%v; got %v", source, rows, dropped, page)
 		}
 	}
 	if logging.StartArchive(bad) == nil {
@@ -212,18 +220,14 @@ func TestLogArchivePartialReadFollowsAvailableFiles(t *testing.T) {
 	check := func(id string, rows, dropped float64, partial bool) {
 		t.Helper()
 		for _, query := range []string{"", "&items_only=true"} {
-			w := historyV2Request(h, "/api/logs/history?request_id="+id+query, "log-fixture")
-			var page map[string]any
-			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 || bytes.Contains(w.Body.Bytes(), []byte("logs.jsonl")) {
-				t.Fatalf("unexpected archive response: %d %s", w.Code, w.Body)
-			}
+			page := readFixtureLogPage(t, h, "/api/logs/history?request_id="+id+query)
 			flag, present := page["partial"]
 			if page["source"] != "archive" || page["dropped"] != dropped || page["total"] != rows ||
 				page["count"] != rows || present != partial || (present && flag != true) {
-				t.Fatalf("want rows=%v dropped=%v partial=%v, got %s", rows, dropped, partial, w.Body)
+				t.Fatalf("want rows=%v dropped=%v partial=%v, got %v", rows, dropped, partial, page)
 			}
 			if query == "" && !reflect.DeepEqual(page["logs"], page["items"]) || query != "" && page["logs"] != nil {
-				t.Fatalf("unexpected logs alias for %q: %s", query, w.Body)
+				t.Fatalf("unexpected logs alias for %q: %v", query, page)
 			}
 		}
 	}
@@ -277,15 +281,13 @@ func TestRelatedLogsSampleOnlyTheRequestedActiveRun(t *testing.T) {
 	}
 	check := func(query, source string, total float64, running bool) {
 		t.Helper()
-		w := historyV2Request(h, path+query, "log-fixture")
-		var page map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 ||
-			page["source"] != source || page["total"] != total || w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("unexpected log response: %d %v %s", w.Code, w.Header(), w.Body)
+		page := readFixtureLogPage(t, h, path+query)
+		if page["source"] != source || page["total"] != total {
+			t.Fatalf("unexpected log response: %v", page)
 		}
 		value, present := page[marker]
 		if running != present || (present && value != true) {
-			t.Fatalf("running=%t: %s", running, w.Body)
+			t.Fatalf("running=%t: %v", running, page)
 		}
 	}
 	if w := historyV2Request(h, path+"&with_running=bad", "log-fixture"); w.Code != 400 || bytes.Contains(w.Body.Bytes(), []byte(marker)) {
@@ -319,17 +321,13 @@ func TestLogArchivePositionsAreOptionalAndNotCached(t *testing.T) {
 	t.Cleanup(logging.StopArchive)
 	read := func(query string, marked bool) {
 		t.Helper()
-		w := historyV2Request(h, "/api/logs/history?items_only=true&request_id=position-test"+query, "log-fixture")
-		var page map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 || page["count"] != float64(1) || page["logs"] != nil {
-			t.Fatalf("unexpected page %d %s", w.Code, w.Body)
+		page := readFixtureLogPage(t, h, "/api/logs/history?items_only=true&request_id=position-test"+query)
+		if page["count"] != float64(1) || page["logs"] != nil {
+			t.Fatalf("unexpected page: %v", page)
 		}
 		pos, ok := page["positions"].([]any)
-		if ok != marked || (marked && (len(pos) != 1 || pos[0] == "")) || bytes.Contains(w.Body.Bytes(), []byte("logs.jsonl")) {
+		if ok != marked || (marked && (len(pos) != 1 || pos[0] == "")) {
 			t.Fatalf("unexpected position for %q", query)
-		}
-		if w.Result().Header.Get("Cache-Control") != "no-store" {
-			t.Fatal("cacheable log history")
 		}
 	}
 	logging.WithContext("INFO", "requests", "position-test", "", "", "memory only")

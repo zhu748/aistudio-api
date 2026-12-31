@@ -120,6 +120,11 @@ func parseRank(level string, allowAll bool) int32 {
 	return levelRank["INFO"]
 }
 
+// CanonicalLevel returns the minimum runtime severity, defaulting to INFO.
+func CanonicalLevel(level string) string {
+	return levelNames[parseRank(level, false)]
+}
+
 // SetLevel updates the minimum level.
 func SetLevel(level string) {
 	std.minRank.Store(parseRank(level, false))
@@ -690,19 +695,20 @@ func scanArchiveLines(ctx context.Context, r io.Reader, fn func([]byte, int64)) 
 			longLine = append(longLine, line...)
 			continue
 		}
-		if len(longLine) != 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			longLine = append(longLine, line...)
-			line = longLine
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		fn(line, offset)
-		offset += int64(len(line))
-		longLine = longLine[:0]
+		if len(longLine) != 0 {
+			line = append(longLine, line...)
+			longLine = line[:0]
+		}
+		if len(line) != 0 {
+			fn(line, offset)
+			offset += int64(len(line))
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				return ctx.Err()
 			}
 			return err
 		}

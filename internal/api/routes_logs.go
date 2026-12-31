@@ -42,7 +42,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		if !s.validOperationalQuery(w, query) {
 			return
 		}
-		level := cleanRuntimeLogLevel(query.values["level"])
+		level := logging.CanonicalLevel(query.values["level"])
 		entries, cursor := logging.RecentSnapshot(
 			level, limit,
 			query.values["search"],
@@ -69,10 +69,6 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		query := parseOperationalQuery(r)
-		level := query.values["level"]
-		if level == "" {
-			level = "INFO"
-		}
 		page := query.intRange("page", 1, 1, math.MaxInt)
 		pageSize := query.intRange("page_size", 100, 1, 500)
 		search := query.historySearch()
@@ -88,7 +84,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		sampledRunning := withRunning && reqID != "" && s.History != nil && s.History.IsActive(reqID)
 		result, err := logging.QueryArchivePageWithPositions(
 			r.Context(),
-			level,
+			query.values["level"],
 			search,
 			query.values["order"],
 			query.logCategory(),
@@ -149,15 +145,6 @@ func (q *operationalQuery) logCategory() string {
 	return category
 }
 
-func cleanRuntimeLogLevel(raw string) string {
-	switch level := strings.ToUpper(strings.TrimSpace(raw)); level {
-	case "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL":
-		return level
-	default:
-		return "INFO"
-	}
-}
-
 func omitLogPositions(entries []logging.Entry) {
 	for i := range entries {
 		entries[i].RingSeq = 0
@@ -189,7 +176,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if !s.validOperationalQuery(w, query) {
 		return
 	}
-	level := cleanRuntimeLogLevel(query.values["level"])
+	level := logging.CanonicalLevel(query.values["level"])
 	search := query.values["search"]
 	category := query.logCategory()
 	reqID := query.values["request_id"]
@@ -201,11 +188,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
 
-	sendTimeout := s.streamSendTimeout()
-	if sendTimeout <= 0 {
-		sendTimeout = 15 * time.Second
-	}
-	deadline, stop := watchWriteDeadline(r.Context(), w, sendTimeout)
+	deadline, stop := s.watchWriteDeadline(r.Context(), w, 15*time.Second)
 	defer stop()
 	sw := &sseWriter{w: w, managedDeadline: deadline}
 

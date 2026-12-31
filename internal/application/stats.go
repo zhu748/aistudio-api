@@ -78,8 +78,7 @@ func (s *Stats) Load() {
 	// Decode rows individually, in file order as in the Python loader. A
 	// single malformed value must not erase the other models' counters.
 	d := json.NewDecoder(f)
-	start, err := d.Token()
-	if err != nil || start != json.Delim('{') {
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
 		return
 	}
 	sanitized := make(map[string]*ModelStatsItem)
@@ -102,13 +101,12 @@ func (s *Stats) Load() {
 			}
 			return
 		}
-		if row == nil {
-			continue
+		if row != nil {
+			if row.FinishReasons == nil {
+				row.FinishReasons = map[string]int{}
+			}
+			sanitized[key] = row
 		}
-		if row.FinishReasons == nil {
-			row.FinishReasons = map[string]int{}
-		}
-		sanitized[key] = row
 	}
 	if end, err := d.Token(); err != nil || end != json.Delim('}') {
 		return
@@ -128,17 +126,16 @@ func (s *Stats) Snapshot() map[string]ModelStatsItem {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.snapshotLocked()
+	return s.snapshotLocked(true)
 }
 
-func (s *Stats) snapshotLocked() map[string]ModelStatsItem {
+func (s *Stats) snapshotLocked(detachTimestamps bool) map[string]ModelStatsItem {
 	out := make(map[string]ModelStatsItem, len(s.models))
 	for k, v := range s.models {
 		item := *v
 		item.FinishReasons = maps.Clone(v.FinishReasons)
-		if v.LastUsed != nil {
-			lastUsed := *v.LastUsed
-			item.LastUsed = &lastUsed
+		if detachTimestamps && v.LastUsed != nil {
+			item.LastUsed = new(*v.LastUsed)
 		}
 		out[k] = item
 	}
@@ -158,7 +155,7 @@ func (s *Stats) Save() error {
 		s.mu.Unlock()
 		return nil
 	}
-	snapshot := s.snapshotLocked()
+	snapshot := s.snapshotLocked(false) // The writer only reads our immutable timestamps.
 	s.mu.Unlock()
 	if err := s.checkSnapshotFile(); err != nil && !os.IsNotExist(err) {
 		return err
@@ -222,8 +219,7 @@ func (s *Stats) Record(model, result string, usage map[string]any, finishReason 
 	}
 	now := time.Now()
 	if sec := now.Unix(); s.lastStamp == nil || sec != s.lastSecond {
-		stamp := now.In(s.tz).Format(time.DateTime)
-		s.lastStamp, s.lastSecond = &stamp, sec
+		s.lastStamp, s.lastSecond = new(now.In(s.tz).Format(time.DateTime)), sec
 	}
 	item.LastUsed = s.lastStamp
 	s.stateGen++

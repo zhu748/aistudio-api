@@ -284,9 +284,7 @@ func (s *Store) scanMetrics(ctx context.Context, since, until float64, model, ac
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.mu.RLock()
-	db := s.db
-	s.mu.RUnlock()
+	db := s.readDB()
 	if db == nil {
 		return s.emptyMetrics(since, until, 0), nil
 	}

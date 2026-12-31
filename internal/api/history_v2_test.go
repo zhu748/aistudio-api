@@ -315,7 +315,7 @@ func TestPythonPortLogStreamNegotiatesCursorAndNormalizesLevel(t *testing.T) {
 		{"opt-out", "level=unknown&with_cursor=off", "INFO", false, false},
 		{"opt-in", "level=warning&with_cursor=t", "WARNING", true, false},
 		{"positions", "with_cursor=1&snapshot_positions=1", "INFO", true, true},
-		{"no-cursor", "snapshot_positions=1", "INFO", false, false},
+		{"no-cursor", "snapshot_positions=1&level=WaRn", "WARNING", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

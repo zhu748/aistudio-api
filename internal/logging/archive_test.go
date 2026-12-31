@@ -58,19 +58,21 @@ func TestLogArchiveScanClearsOmittedFields(t *testing.T) {
 }
 
 func TestLogArchiveScanStopsOnCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	rows := strings.NewReader("{\"message\":\"first\"}\n{\"message\":\"second\"}\n")
-	var messages []string
-	err := scanArchiveLines(ctx, rows, func(line []byte, _ int64) {
-		var row Entry
-		if decodeArchiveLine(line, &row) {
-			messages = append(messages, row.Message)
-			cancel()
+	for _, tail := range []string{"\n{\"message\":\"second\"}\n", ""} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var messages []string
+		rows := strings.NewReader(`{"message":"first"}` + tail)
+		err := scanArchiveLines(ctx, rows, func(line []byte, _ int64) {
+			var row Entry
+			if decodeArchiveLine(line, &row) {
+				messages = append(messages, row.Message)
+				cancel()
+			}
+		})
+		cancel()
+		if !errors.Is(err, context.Canceled) || !slices.Equal(messages, []string{"first"}) {
+			t.Fatalf("cancelled archive scan: messages=%v err=%v", messages, err)
 		}
-	})
-	if !errors.Is(err, context.Canceled) || len(messages) != 1 || messages[0] != "first" {
-		t.Fatalf("cancelled archive scan: messages=%v err=%v", messages, err)
 	}
 }
 
@@ -176,15 +178,17 @@ func (r cancelArchiveReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestScanArchiveLinesCancelsDuringLongRow(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	reader := strings.NewReader(strings.Repeat("x", 1<<20))
-	err := scanArchiveLines(ctx, cancelArchiveReader{Reader: reader, cancel: cancel}, func([]byte, int64) {
-		t.Fatal("called handler after cancellation during a long row")
-	})
-	if !errors.Is(err, context.Canceled) || reader.Len() != (1<<20)-(64<<10) {
-		t.Fatalf("scan error=%v, %d bytes remained", err, reader.Len())
+func TestScanArchiveLinesCancelsDuringRead(t *testing.T) {
+	for _, size := range []int{3, 1 << 20} {
+		ctx, cancel := context.WithCancel(t.Context())
+		reader := strings.NewReader(strings.Repeat("x", size))
+		err := scanArchiveLines(ctx, cancelArchiveReader{reader, cancel}, func([]byte, int64) {
+			t.Errorf("dispatched %d-byte row after cancellation", size)
+		})
+		cancel()
+		if !errors.Is(err, context.Canceled) || reader.Len() != max(0, size-(64<<10)) {
+			t.Fatalf("size=%d: scan error=%v, %d bytes remained", size, err, reader.Len())
+		}
 	}
 }
 

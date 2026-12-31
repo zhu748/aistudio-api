@@ -176,9 +176,7 @@ func (h *archiveLocators) addFile(ctx context.Context, file *os.File, info os.Fi
 		candidates := 0
 		var entry Entry
 		err := scanArchiveLines(ctx, reader, func(line []byte, offset int64) {
-			if len(line) > 0 {
-				index.canExtend = line[len(line)-1] == '\n'
-			}
+			index.canExtend = line[len(line)-1] == '\n'
 			checkKeyword := filter.search != "" && candidates < denseLimit
 			if (literal != "" || checkKeyword) && bytes.IndexByte(line, '\\') < 0 {
 				if literal != "" && !bytes.Contains(line, []byte(literal)) {

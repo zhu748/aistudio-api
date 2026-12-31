@@ -663,7 +663,11 @@ func (s *Server) serveReport(w http.ResponseWriter, r *http.Request, send func(c
 // watchWriteDeadline bounds each management stream write and interrupts a
 // stalled socket on cancellation. Stop the watcher before ServeHTTP returns.
 // An idle HTTP/2 stream must not be reset when shutdown begins.
-func watchWriteDeadline(ctx context.Context, w http.ResponseWriter, sendTimeout time.Duration) (set func(bool) error, cleanup func()) {
+func (s *Server) watchWriteDeadline(ctx context.Context, w http.ResponseWriter, fallback time.Duration) (set func(bool) error, cleanup func()) {
+	sendTimeout := s.streamSendTimeout()
+	if sendTimeout <= 0 {
+		sendTimeout = fallback
+	}
 	controller := http.NewResponseController(w)
 	requestDeadline, _ := ctx.Deadline()
 
@@ -735,11 +739,7 @@ func (w downloadWriter) Write(p []byte) (int, error) {
 }
 
 func (s *Server) writeDownloadContext(ctx context.Context, w http.ResponseWriter, send func(http.ResponseWriter)) {
-	sendTimeout := s.streamSendTimeout()
-	if sendTimeout <= 0 {
-		sendTimeout = 30 * time.Second
-	}
-	setDeadline, stop := watchWriteDeadline(ctx, w, sendTimeout)
+	setDeadline, stop := s.watchWriteDeadline(ctx, w, 30*time.Second)
 	defer stop()
 	send(downloadWriter{w, setDeadline})
 	// A buffered writer may report a partial transfer only on its final flush.

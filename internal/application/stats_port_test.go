@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+func loadStatsFixture(t *testing.T, s *Stats, raw string) {
+	t.Helper()
+	if err := os.WriteFile(s.path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.Load()
+}
+
 func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "stats.json")
 	const saved = `{
@@ -17,21 +25,15 @@ func TestPythonStatsRestoreKeepsValidRows(t *testing.T) {
 		"broken":{"requests":{}},"partial":{"requests":7,"finish_reasons":{"STOP":[]}}, "nil":null,
 		"missing":{"requests":1}, "last":{"requests":2,"finish_reasons":null}
 	}`
-	if err := os.WriteFile(p, []byte(saved), 0600); err != nil {
-		t.Fatal(err)
-	}
 	active := NewStats(p, true, "UTC")
-	active.Load()
+	loadStatsFixture(t, active, saved)
 	snap := active.Snapshot()
 	if len(snap) != 3 || snap["first"].Requests != 4 || snap["last"].Requests != 2 ||
 		snap["first"].LastUsed == nil || *snap["first"].LastUsed != "2026-12-10 01:02:03" ||
 		snap["missing"].FinishReasons == nil || snap["last"].FinishReasons == nil || snap["last"].LastUsed != nil {
 		t.Errorf("valid Python records not independently restored: %#v", snap)
 	}
-	if err := os.WriteFile(p, []byte(`{"first":{"requests":99},"broken":`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	active.Load()
+	loadStatsFixture(t, active, `{"first":{"requests":99},"broken":`)
 	if got := active.Snapshot()["first"].Requests; got != 4 {
 		t.Fatalf("truncated file replaced previous snapshot: %d", got)
 	}
@@ -53,11 +55,8 @@ func TestStatsReasoningPrefersPresentDetails(t *testing.T) {
 
 func TestPythonStatsOptOutDoesNotReadOldSnapshot(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "stats.json")
-	if err := os.WriteFile(p, []byte(`{"before":{"requests":4}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
 	disabled := NewStats(p, false, "UTC")
-	disabled.Load()
+	loadStatsFixture(t, disabled, `{"before":{"requests":4}}`)
 	if n := len(disabled.Snapshot()); n != 0 {
 		t.Errorf("disabled persistence restored %d models", n)
 	}
@@ -99,17 +98,11 @@ func TestStatsRestoreCapAndRejectCorruptTail(t *testing.T) {
 	var b strings.Builder
 	b.WriteByte('{')
 	for i := range maxTrackedModels + 2 {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, `"m%04d":{"requests":%d}`, i, i+1)
+		fmt.Fprintf(&b, `"m%04d":{"requests":%d},`, i, i+1)
 	}
-	b.WriteString(`,"m0000":{"requests":42}`) // A replacement doesn't consume another model slot.
+	b.WriteString(`"m0000":{"requests":42}`) // A replacement doesn't consume another model slot.
 	for _, suffix := range []string{"", `,"extra":`, `} false`, "}"} {
-		if err := os.WriteFile(path, []byte(b.String()+suffix), 0600); err != nil {
-			t.Fatal(err)
-		}
-		st.Load()
+		loadStatsFixture(t, st, b.String()+suffix)
 		snap := st.Snapshot()
 		if suffix != "}" {
 			if len(snap) != 1 || snap["previous"].Requests != 1 {

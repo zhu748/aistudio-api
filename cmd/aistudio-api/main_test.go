@@ -49,6 +49,9 @@ func TestParseServerPort(t *testing.T) {
 			t.Errorf("parseServerArgs(%v) = %d, %v; want %d", tc.args, got, err, tc.want)
 		}
 	}
+	if _, err := parseServerArgs([]string{"--port=0", "server", "extra"}, io.Discard); err == nil || err.Error() != `unexpected argument "extra"` {
+		t.Errorf("trailing argument: %v", err)
+	}
 	for _, args := range [][]string{{"server", "server"}, {"--port", "-1"}, {"--port", "65536"}} {
 		if _, err := parseServerArgs(args, io.Discard); err == nil {
 			t.Errorf("accepted %v", args)

@@ -312,10 +312,9 @@ func (s *Store) runPeriodicCleanup(initialDelay time.Duration) {
 		case <-s.closeCh:
 			return
 		case <-ticker.C:
-			s.drainCleanup()
 		case <-s.cleanupCh:
-			s.drainCleanup()
 		}
+		s.drainCleanup()
 	}
 }
 
@@ -351,6 +350,13 @@ func initSchema(db *sql.DB) error {
 func (s *Store) lockWrite() { s.writeGate <- struct{}{} }
 
 func (s *Store) unlockWrite() { <-s.writeGate }
+
+// readDB snapshots the handle without holding the store lock during a query.
+func (s *Store) readDB() *sql.DB {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.db
+}
 
 func (s *Store) stopCleanup() {
 	s.closeOnce.Do(func() { close(s.closeCh) })
@@ -858,9 +864,7 @@ func (s *Store) Export(ctx context.Context, dst io.Writer, opts QueryFilters, it
 	if maxBytes <= 0 {
 		maxBytes = 64 << 20
 	}
-	s.mu.RLock()
-	db := s.db
-	s.mu.RUnlock()
+	db := s.readDB()
 	used, err := io.WriteString(dst, prefix)
 	if err != nil {
 		return result, err
@@ -1217,9 +1221,7 @@ func queryPage[T any](ctx context.Context, s *Store, page, pageSize int, filters
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	s.mu.RLock()
-	db := s.db
-	s.mu.RUnlock()
+	db := s.readDB()
 	if db == nil {
 		return []T{}, 0, nil
 	}
@@ -1446,14 +1448,12 @@ var modelKeyOptionsSQL = fmt.Sprintf(optionValuesSQL, "models", "model") + " UNI
 // ModelKeyOptionsContext leaves accounts empty for the dashboard, which
 // uses the live registry instead of the historical account IDs.
 func (s *Store) ModelKeyOptionsContext(ctx context.Context) (map[string]any, error) {
-	s.mu.RLock()
-	db := s.db
+	db := s.readDB()
 	empty := any([]string{}) // Empty choices must encode as [] rather than null.
 	out := map[string]any{
 		"models": empty, "keys": empty, "accounts": empty,
 		"history_days": s.days, "enabled": s.enabled,
 	}
-	s.mu.RUnlock()
 	if err := ctx.Err(); err != nil || db == nil {
 		return out, err
 	}

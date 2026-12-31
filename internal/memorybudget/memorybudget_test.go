@@ -10,6 +10,9 @@ import (
 
 func writeCgroupFile(t *testing.T, path, value string) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -26,9 +29,6 @@ func TestDetectCgroupV2WalksAncestors(t *testing.T) {
 	root := t.TempDir()
 	// Parent slice has 512 MiB limit, child has "max" (unlimited) + 128 MiB current usage.
 	child := filepath.Join(root, "kubepods", "pod123")
-	if err := os.MkdirAll(child, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	writeCgroupFile(t, filepath.Join(root, "kubepods", "memory.max"), "536870912\n")
 	writeCgroupFile(t, filepath.Join(child, "memory.max"), "max\n")
 	writeCgroupFile(t, filepath.Join(child, "memory.current"), "134217728\n")
@@ -50,9 +50,6 @@ func TestDetectCgroupV2WalksAncestors(t *testing.T) {
 func TestDetectCgroupV1HierarchicalAndSubMiBFloor(t *testing.T) {
 	root := t.TempDir()
 	memDir := filepath.Join(root, "memory", "docker", "cid")
-	if err := os.MkdirAll(memDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	// Huge unlimited limit_in_bytes, but tight hierarchical_memory_limit (512 KiB -> floor 1 MiB).
 	writeCgroupFile(t, filepath.Join(memDir, "memory.limit_in_bytes"), "9223372036854771712\n")
 	writeCgroupFile(t, filepath.Join(memDir, "memory.stat"), "cache 1024\nhierarchical_memory_limit 524288\n")
@@ -119,11 +116,7 @@ func TestDetectCgroupPreservesPathSpaces(t *testing.T) {
 	}
 	root := t.TempDir()
 	for group, limit := range map[string]string{"build": "1048576", "build ": "2097152"} {
-		dir := filepath.Join(root, group)
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		writeCgroupFile(t, filepath.Join(dir, "memory.max"), limit)
+		writeCgroupFile(t, filepath.Join(root, group, "memory.max"), limit)
 	}
 	proc := filepath.Join(root, "proc_cgroup")
 	writeCgroupFile(t, proc, "0::/build \n")
