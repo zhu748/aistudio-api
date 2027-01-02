@@ -1,7 +1,7 @@
 github.com/Mag1cFall/fhttp v0.7.3-chrome.2 h1:sDrSr4H2eOzM1XYypReepnyHFX69ns0hrd2DHI65cGE=
 github.com/Mag1cFall/fhttp v0.7.3-chrome.2/go.mod h1:YtyU0RHyZWynztvrPWdppb9Fk8TaAHInEKaUu40Ezu8=
-github.com/bogdanfinn/utls v1.8.2-barnius h1:ypYWUe4gklEgdBYP+cZAfoG/hhVUMG6ot/pmqgbc/Es=
-github.com/bogdanfinn/utls v1.8.2-barnius/go.mod h1:piJQqN3RvYCC1Bvh5kqhaAhJ+DC1i7PRJDfPKiZsiF8=
+github.com/bogdanfinn/utls v1.8.3-barnius h1:u4L/6Y7b8L60/I8sfs5fhFrn/frSljFPLXb0T6hPNts=
+github.com/bogdanfinn/utls v1.8.3-barnius/go.mod h1:piJQqN3RvYCC1Bvh5kqhaAhJ+DC1i7PRJDfPKiZsiF8=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/molecule-man/go-brrr v1.2.0 h1:dOJU45BC3Gc2WXoxAW0rgCAgVuu2gruAOGncfieA0Jw=
