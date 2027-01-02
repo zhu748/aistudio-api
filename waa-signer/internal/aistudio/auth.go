@@ -1,19 +1,18 @@
 package aistudio
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/Mag1cFall/AIStudio2API/internal/atomicwrite"
-	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 // StateCookie 表示 Playwright storage state 中的 Cookie
@@ -29,8 +28,28 @@ type StateCookie struct {
 	PartitionKey string  `json:"partitionKey,omitempty"`
 }
 
-// rotatingCookieNames 是 Google 每次响应都会轮换的 Cookie 名
-var rotatingCookieNames = map[string]bool{"SIDCC": true, "__Secure-1PSIDCC": true, "__Secure-3PSIDCC": true}
+// RotatingCookieNames 是 Google 每次响应都会轮换的 Cookie 名
+var RotatingCookieNames = map[string]bool{"SIDCC": true, "__Secure-1PSIDCC": true, "__Secure-3PSIDCC": true}
+
+// rotatingCookieWriteInterval 是只有轮换 Cookie 变化时磁盘状态的最短写入间隔
+const rotatingCookieWriteInterval = 30 * time.Second
+
+// onlyRotatingCookiesChanged 判断 next 与 previous 是否只在轮换 Cookie 的值与过期时间上不同
+func onlyRotatingCookiesChanged(previous []StateCookie, next []StateCookie) bool {
+	if len(previous) != len(next) {
+		return false
+	}
+	for index, cookie := range next {
+		old := previous[index]
+		if RotatingCookieNames[cookie.Name] {
+			old.Value, old.Expires = cookie.Value, cookie.Expires
+		}
+		if old != cookie {
+			return false
+		}
+	}
+	return true
+}
 
 // StorageItem 表示浏览器本地存储项
 type StorageItem struct {
@@ -49,74 +68,6 @@ type StorageState struct {
 	Cookies []StateCookie   `json:"cookies"`
 	Origins []StorageOrigin `json:"origins"`
 	extra   map[string]json.RawMessage
-}
-
-// AuthSource 记录认证状态的来源
-type AuthSource struct {
-	Browser string `json:"browser"`
-	Root    string `json:"root,omitempty"`
-	Profile string `json:"profile,omitempty"`
-	Email   string `json:"email,omitempty"`
-}
-
-// ChromeOAuthMaterial 保存 Chrome OAuth 续签材料，设备绑定密钥可为空
-type ChromeOAuthMaterial struct {
-	GaiaID            string `json:"gaia_id"`
-	RefreshToken      string `json:"refresh_token"`
-	WrappedBindingKey []byte `json:"wrapped_binding_key,omitempty"`
-}
-
-// AuthExtension 保存 aistudio2api 认证扩展
-type AuthExtension struct {
-	Source AuthSource           `json:"source"`
-	OAuth  *ChromeOAuthMaterial `json:"oauth,omitempty"`
-}
-
-const authExtensionKey = "aistudio2api"
-
-// SetAuthExtension 写入 aistudio2api 认证扩展
-func (s *StorageState) SetAuthExtension(extension AuthExtension) {
-	raw, _ := json.Marshal(extension)
-	if s.extra == nil {
-		s.extra = make(map[string]json.RawMessage)
-	}
-	s.extra[authExtensionKey] = raw
-}
-
-// AuthExtension 返回 aistudio2api 认证扩展
-func (s StorageState) AuthExtension() (AuthExtension, bool, error) {
-	raw, exists := s.extra[authExtensionKey]
-	if !exists {
-		return AuthExtension{}, false, nil
-	}
-	var extension AuthExtension
-	if err := json.Unmarshal(raw, &extension); err != nil {
-		return AuthExtension{}, true, fmt.Errorf("解析认证扩展: %w", err)
-	}
-	return extension, true, nil
-}
-
-// IsolatedLoginRequest 描述独立浏览器登录所需的稳定环境，View 不为空时登录画面显示在管理页登录窗口
-type IsolatedLoginRequest struct {
-	Directory string
-	Proxy     string
-	Locale    string
-	Timezone  string
-	View      *camoufoxnative.LiveView
-}
-
-// IsolatedLoginResult 返回独立浏览器导出的认证状态
-type IsolatedLoginResult struct {
-	StorageState StorageState
-	Email        string
-	VerifiedAt   time.Time
-	DriveError   string
-	CloseError   string
-}
-
-// IsolatedLoginDriver 定义独立浏览器登录
-type IsolatedLoginDriver interface {
-	Login(context.Context, IsolatedLoginRequest) (IsolatedLoginResult, error)
 }
 
 // LoadStorageState 读取并校验 Playwright storage state
@@ -145,7 +96,7 @@ func WriteStorageState(filePath string, state StorageState) error {
 		return fmt.Errorf("编码 storage state: %w", err)
 	}
 	data = append(data, '\n')
-	return atomicwrite.WriteFile(filePath, data, 0o600)
+	return atomicWriteFile(filePath, data, 0o600)
 }
 
 // Validate 校验 storage state 的浏览器字段
@@ -237,36 +188,140 @@ func (s StorageState) CookieValue(name string, targetURL string, now time.Time) 
 	return selected, selectedPath >= 0
 }
 
-// MergeSetCookieHeaders 将响应轮换的 Cookie 合并到 storage state
+// IsAllowedGoogleRPCURL 校验目标 URL 是否为允许注入 SAPISIDHASH 与会话 Cookie 的受信任 HTTPS Google API 端点
+func IsAllowedGoogleRPCURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	return host == "aistudio.google.com" ||
+		host == "accounts.google.com" ||
+		host == "clients6.google.com" ||
+		strings.HasSuffix(host, ".clients6.google.com")
+}
+
+// IsAllowedGoogleResourceURL 校验宿主图片/iframe 加载地址是否属于受信任 HTTPS Google 资源域名白名单
+func IsAllowedGoogleResourceURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	for _, suffix := range []string{"google.com", "gstatic.com", "googleusercontent.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+var multiLabelPublicSuffixes = map[string]bool{
+	"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
+	"com.cn": true, "net.cn": true, "org.cn": true, "gov.cn": true, "edu.cn": true,
+	"co.jp": true, "ne.jp": true, "or.jp": true,
+	"com.au": true, "com.br": true, "com.tw": true, "com.hk": true, "com.sg": true, "co.kr": true,
+}
+
+func isPublicCookieSuffix(domain string) bool {
+	if domain == "" || !strings.Contains(domain, ".") {
+		return true
+	}
+	return multiLabelPublicSuffixes[domain]
+}
+
+func hasExplicitDomainAttribute(rawHeader string) bool {
+	parts := strings.Split(rawHeader, ";")
+	for _, attr := range parts[1:] {
+		k, _, _ := strings.Cut(strings.TrimSpace(attr), "=")
+		if strings.EqualFold(strings.TrimSpace(k), "domain") {
+			return true
+		}
+	}
+	return false
+}
+
+// MergeSetCookieHeaders 按 RFC 6265 域匹配与 __Host-/__Secure- 前缀约束校验后，将响应轮换的 Cookie 合并到 storage state
 func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string, now time.Time) error {
 	source, err := url.Parse(sourceURL)
 	if err != nil || source.Scheme == "" || source.Hostname() == "" {
 		return fmt.Errorf("来源 URL 无效")
 	}
+	sourceHost := strings.ToLower(strings.TrimSuffix(source.Hostname(), "."))
+	isHTTPS := strings.EqualFold(source.Scheme, "https")
+	var errs []error
+
 	for _, header := range headers {
 		response := http.Response{Header: http.Header{"Set-Cookie": []string{header}}}
 		cookies := response.Cookies()
-		if len(cookies) != 1 {
-			// 单条非法不中止整批：Google 偶发的畸形 Set-Cookie 不应让
-			// 其余轮换 Cookie（__Secure-1PSIDTS 等）一并丢失（调用方只记
-			// Warn，原先 return error 会静默跳过后续全部合法条目）。
+		if len(cookies) != 1 || strings.TrimSpace(cookies[0].Name) == "" {
+			errs = append(errs, fmt.Errorf("Set-Cookie 格式无效"))
 			continue
 		}
 		incoming := cookies[0]
-		domain := strings.ToLower(incoming.Domain)
-		if domain == "" {
-			domain = strings.ToLower(source.Hostname())
+		lowerName := strings.ToLower(incoming.Name)
+		rawDomainAttr := strings.TrimSpace(incoming.Domain)
+		explicitDomain := rawDomainAttr != "" || hasExplicitDomainAttribute(header)
+
+		if strings.HasPrefix(lowerName, "__secure-") {
+			if !isHTTPS || !incoming.Secure {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 违反 __Secure- 前缀约束", incoming.Name))
+				continue
+			}
 		}
+		if strings.HasPrefix(lowerName, "__host-") {
+			if !isHTTPS || !incoming.Secure || explicitDomain || incoming.Path != "/" {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 违反 __Host- 前缀约束", incoming.Name))
+				continue
+			}
+		}
+
+		var domain string
+		if rawDomainAttr != "" {
+			normDomain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(rawDomainAttr, "."), "."))
+			if normDomain == "" || strings.ContainsAny(normDomain, " \t\r\n/;") || isPublicCookieSuffix(normDomain) {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 的 Domain 属性无效: %q", incoming.Name, rawDomainAttr))
+				continue
+			}
+			if net.ParseIP(sourceHost) != nil {
+				if sourceHost != normDomain {
+					errs = append(errs, fmt.Errorf("Set-Cookie %s 的 Domain %q 与来源 IP %q 不匹配", incoming.Name, rawDomainAttr, sourceHost))
+					continue
+				}
+			} else if sourceHost != normDomain && !strings.HasSuffix(sourceHost, "."+normDomain) {
+				errs = append(errs, fmt.Errorf("Set-Cookie %s 的 Domain %q 与来源主机 %q 不匹配", incoming.Name, rawDomainAttr, sourceHost))
+				continue
+			}
+			if strings.HasPrefix(rawDomainAttr, ".") {
+				domain = "." + normDomain
+			} else {
+				domain = normDomain
+			}
+		} else {
+			domain = sourceHost
+		}
+
 		cookiePath := incoming.Path
-		if cookiePath == "" {
+		if cookiePath == "" || cookiePath[0] != '/' {
 			cookiePath = defaultCookiePath(source.EscapedPath())
 		}
+
 		index := -1
 		for existingIndex, existing := range s.Cookies {
 			if existing.Name == incoming.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cookiePath && existing.PartitionKey == "" {
 				index = existingIndex
 				break
 			}
+		}
+		if !isHTTPS && index >= 0 && s.Cookies[index].Secure {
+			errs = append(errs, fmt.Errorf("非 HTTPS 来源不得覆盖 Secure Cookie %s", incoming.Name))
+			continue
 		}
 		if index >= 0 {
 			s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
@@ -276,7 +331,7 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 		expires := float64(-1)
 		if incoming.MaxAge > 0 {
-			expires = float64(now.Add(time.Duration(incoming.MaxAge)*time.Second).UnixNano()) / 1e9
+			expires = float64(now.UnixNano())/1e9 + float64(incoming.MaxAge)
 		} else if !incoming.Expires.IsZero() {
 			expires = float64(incoming.Expires.UnixNano()) / 1e9
 		}
@@ -291,7 +346,7 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 			SameSite: sameSiteText(incoming.SameSite),
 		})
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // MarshalJSON 保留 storage state 的扩展根字段
@@ -382,4 +437,39 @@ func sameSiteText(value http.SameSite) string {
 	default:
 		return "Lax"
 	}
+}
+
+func atomicWriteFile(filePath string, data []byte, mode os.FileMode) error {
+	target, err := filepath.Abs(filePath)
+	if err != nil {
+		return fmt.Errorf("解析文件路径: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return fmt.Errorf("创建文件目录: %w", err)
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+"-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时文件: %w", err)
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(mode); err != nil {
+		temporary.Close()
+		return fmt.Errorf("设置文件权限: %w", err)
+	}
+	if _, err := temporary.Write(data); err != nil {
+		temporary.Close()
+		return fmt.Errorf("写入临时文件: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return fmt.Errorf("同步临时文件: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return fmt.Errorf("关闭临时文件: %w", err)
+	}
+	if err := os.Rename(temporaryPath, target); err != nil {
+		return fmt.Errorf("替换文件: %w", err)
+	}
+	return nil
 }

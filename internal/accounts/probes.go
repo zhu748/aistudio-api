@@ -156,7 +156,7 @@ func probeAccountEmailsWithClient(ctx context.Context, client *http.Client, cook
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0")
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 		req.Header.Set("Cookie", cookieHdr)
 		resp, err := client.Do(req)
@@ -285,7 +285,7 @@ func WarmupSession(ctx context.Context, cookies map[string]string, proxy string)
 	if err != nil {
 		return WarmupResult{Alive: true}, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Cookie", cookieHdr)
 	resp, err := client.Do(req)
@@ -333,7 +333,7 @@ func RotateCookies(ctx context.Context, cookies map[string]string, proxy string)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://accounts.google.com")
 	req.Header.Set("Referer", "https://accounts.google.com/RotateCookiesPage")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0")
 	req.Header.Set("Cookie", cookieHdr)
 	resp, err := client.Do(req)
 	if err != nil {

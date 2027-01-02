@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -145,7 +146,8 @@ func parseCookieJSON(text string) (StorageState, error) {
 	}
 	googleOrigins := make([]StorageOrigin, 0, len(origins))
 	for _, origin := range origins {
-		if host, _, _ := strings.Cut(strings.TrimPrefix(origin.Origin, "https://"), "/"); strings.HasPrefix(origin.Origin, "https://") && googleCookieDomain(host) {
+		parsed, err := url.Parse(origin.Origin)
+		if err == nil && strings.EqualFold(parsed.Scheme, "https") && parsed.User == nil && googleCookieDomain(parsed.Hostname()) {
 			googleOrigins = append(googleOrigins, origin)
 		}
 	}

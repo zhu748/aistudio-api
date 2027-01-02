@@ -21,7 +21,7 @@
 - **黏性轮换与配额治理**：支持 `sticky` 和按账号 ID 循环选择的 `round_robin` 等调度策略、按账号等级（Free / Plus / Pro / Ultra / Ultra_20X）的付费模型门控与分模型每日配额、429 短/长冷却、太平洋时间午夜自动重置，以及自动后台 Cookie 轮换与同组兄弟账号同步。
 
 ### 3. 长会话与流式稳定性工程
-- **内置本地 WAA 签名服务（`waa-signer`）**：基于 SpiderMonkey 152 的独立本地签名守护进程，按需自动拉起，无需无头浏览器；亦支持配置远程签名节点与熔断保护。
+- **内置本地 WAA 签名服务（`waa-signer`）**：基于 SpiderMonkey 159 + Firefox 159 宿主的独立本地签名守护进程，按需自动拉起，无需无头浏览器；亦支持配置远程签名节点与熔断保护。
 - **抗截断传输（Anti-Truncation）**：内置增量 JSON 识别器与通道仲裁机制，缓解长文本/代码输出截断问题；支持全局开关、模型变体（`-at` / `-at-stream` / `[防截断]`）以及请求头 `X-Anti-Truncation: 1/0` 按次覆盖。
 - **思维签名回放与全链路追踪**：提供温缓存（模型轮回放 + 续传 token）与冷缓存（磁盘持久化签名证明），自动处理跨协议工具调用签名续链与冲突扣留，并提供 5 阶段 Signature Trace 诊断视图。
 - **断线续传（Request Resume）**：客户端携带 `X-AIStudio-Run-Key: <uuid4>` 时，支持在断线宽限期内通过 `GET /v1/request-resume?after=N&replace=1` 无缝续接未完成的流式生成，或通过 `DELETE` 主动取消。
@@ -245,7 +245,7 @@ curl "http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent?key=Y
 │   └── domain/              # 领域模型与上游错误分类
 ├── web/                     # Vue 3 + TypeScript 管理控制台源码
 ├── static/                  # 编译后的前端静态资源（由主服务直接托管）
-├── waa-signer/              # 原生 WAA 证明签名服务（Go + SpiderMonkey 152）
+├── waa-signer/              # 原生 WAA 证明签名服务（Go + SpiderMonkey 159 / Firefox 159）
 ├── proxybridge/             # TURN/TURNS/SSTP → SOCKS5 代理桥接器（纯 Go）
 ├── defaults/config.yaml     # 分发镜像使用的纯净默认配置模板
 ├── docs/                    # 架构设计、线缆协议、签名链与排障文档

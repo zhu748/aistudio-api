@@ -51,7 +51,7 @@ if [ ! -f "${SIGNER_BIN}" ]; then
     log ""
     log "=================================================================="
     log "【可选推荐】构建本地高性能 WAA 签名服务 (waa-signer):"
-    log "  若需使用本地原生 SpiderMonkey 152 毫秒级签名并脱离外部依赖:"
+    log "  若需使用本地原生 SpiderMonkey 159 毫秒级签名并脱离外部依赖:"
     log "    bash waa-signer/build.sh"
     if is_termux; then
         log "  (Termux 环境可通过 'pkg install -y golang zig' 一键就绪编译器)"

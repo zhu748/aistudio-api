@@ -3,23 +3,26 @@
 基于 [Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API) 核心内核抽离的独立 WAA (Web App Attestation / BotGuard) 证明签名服务。
 
 ## 方案特性
-1. **独立进程与嵌入式运行时**：基于 SpiderMonkey 152 引擎与 Firefox 152 宿主环境，直接执行 BotGuard 挑战，无需启动完整无头浏览器。
-2. **实测性能参考**：
-   - 首次冷启动（加载页面与初始化 VM）：约 5-8 秒
-   - 二次热复用：约 10-30 毫秒
+1. **独立进程与嵌入式运行时**：基于 SpiderMonkey 159 (`v159.0-aistudio2api.4`) 引擎与 Firefox 159 宿主环境（`firefox159.json.gz`、C++ WebIDL 懒加载原型链、共享 `JSContext` 分片池 `shard.go`、按账号固化的鼠标/点击/粘贴行为节奏、Windows 语音清单、可信指针/虚拟时钟/导航时序拟真，以及 Firefox 159 uTLS ClientHello + TLS 会话票据缓存），无需启动完整无头浏览器。
+2. **实测性能与热复用寿命**：
+   - 首次冷启动（加载页面与初始化 VM）：约 5-8 秒（页面启动/目录/follow-up RPC 异步发送，不阻塞首签）
+   - 二次热复用：约 10-30 毫秒（滚动 Cookie 轮换通过 `cookie_match.go` 智能匹配复用热 Worker）
+   - 并发冷启动经 `singleflight` 合并；热 Worker 最长复用 **6 小时**（`maxWorkerAge`），超龄自动回收以防构建号与 `visitId` 老化触发 403
 3. **环境特征匹配**：
    - 提取与当前 VM 会话绑定的 `User-Agent`、`X-AIStudio-Visit-Id`、`X-Goog-Ext-519733851-Bin`、`X-Goog-Api-Key` 等动态头并在响应中返回。
    - 避免外层 HTTP 请求头与 Proof 加密声明的客户端环境不一致导致 403 错误。
 4. **接口支持**：
+   - `GET /health`：返回引擎版本（`spidermonkey-159`）与活跃 Worker 数。
    - `POST /v1/proof/mint`：与 `aistudio-api` 签名客户端接口兼容。
-   - `POST /v1/rpc/send`：使用内部 Firefox 152 uTLS / HTTP2 连接池直接代理发送受保护 RPC。
+   - `POST /v1/rpc/send`：使用内部 Firefox 159 uTLS / HTTP2 连接池直接代理发送受保护 RPC。
+   - `-check`：自检二进制可用性并输出 `{"ok":true,"engine":"spidermonkey-159","mode":"http"}` 后退出。
 ---
 
 ## 跨平台一键编译
 
 ### 前置要求
-- Go 1.27+ (`go version`，与 `go.mod` 一致)
-- C/C++ 编译器：强烈推荐 `zig`（免配置支持静态交叉链接），亦可使用 `clang` 或 `gcc` / `MinGW-w64`
+- Go 1.27+ (`go version`，与 `go.mod` 一致；脚本支持 `GOTOOLCHAIN=auto`)
+- C/C++ 编译器：强烈推荐 `zig` 0.17.1+（免配置支持静态交叉链接，脚本支持自动下载并校验 SHA-256），macOS 亦可使用 Xcode Command Line Tools `clang`
 
 ### 编译命令
 
@@ -28,7 +31,7 @@
 ```bash
 bash build.sh
 ```
-脚本会自动识别 CPU 架构与操作系统（Linux x64/arm64、macOS arm64/amd64），自动拉取对应的官方静态 `spidermonkey-v152.0.4` 依赖，并产出单一无外部依赖的二进制文件 `bin/waa-signer`。
+脚本会自动识别 CPU 架构与操作系统（Linux x64/arm64、macOS arm64/amd64），按 `deps.env` 中固定的官方 SHA-256 拉取并校验对应的静态 `spidermonkey-v159.0-aistudio2api.4` 依赖，产出单一无外部依赖的二进制文件 `bin/waa-signer` 并自动执行 `-check` 自检。
 
 #### Windows (CMD / PowerShell)
 在 `waa-signer\` 目录下直接运行：
@@ -39,8 +42,8 @@ build.bat
 ```powershell
 .\build.ps1
 ```
-脚本会自动完成依赖下载与编译，产出 `bin\waa-signer.exe`。
-> **Windows 编译小贴士**：推荐使用轻量免配置的 Zig 编译器（执行 `winget install zig.zig` 即可一键就绪）。
+脚本会自动完成依赖下载、SHA-256 校验与编译，产出 `bin\waa-signer.exe` 并执行纯净 `PATH` `-check` 自检。
+> **Windows 编译小贴士**：推荐使用轻量免配置的 Zig 编译器（执行 `winget install zig.zig` 或让脚本自动下载 Zig `0.17.1`）。
 
 #### Docker
 本项目主 Dockerfile 已内置多阶段自动编译阶段，直接 `docker build -t aistudio-api .` 即可自动构建并内置 `waa-signer`，容器启动时自动拉起，无需手动操作。
@@ -54,8 +57,9 @@ build.bat
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `-check` | - | `false` | 输出 JSON 自检结果后退出 |
 | `-listen` | `LISTEN_ADDR` / `PORT` | `127.0.0.1:8081` | HTTP 服务监听地址 |
-| `-proxy` | `AISTUDIO_PROXY` / `HTTPS_PROXY` | 自动探测 7890/10808 | 上游代理 URL (HTTP/HTTPS/SOCKS5) |
+| `-proxy` | `AISTUDIO_PROXY` / `HTTPS_PROXY` | 未显式传入时探测常见 HTTP CONNECT 本地代理端口 | 上游代理 URL (HTTP/HTTPS/SOCKS5；支持 `direct`/`none`/`off`) |
 | `-state-dir` | `WAA_STATE_DIR` | 系统临时目录下的 `aistudio_waa_workers` | Worker 指纹与解释器缓存目录 |
 | `-locale` | `WAA_LOCALE` | `en-US` | 浏览器环境语言 |
 | `-timezone` | `AISTUDIO_TIMEZONE` | `America/Los_Angeles` | 浏览器环境时区 |
@@ -80,7 +84,7 @@ nohup ./bin/waa-signer -listen "127.0.0.1:8081" -proxy "http://127.0.0.1:7890" >
 ### 1. 探活 `GET /health`
 ```json
 {
-  "engine": "spidermonkey-152",
+  "engine": "spidermonkey-159",
   "ok": true,
   "status": "ok",
   "workers": 1
@@ -107,7 +111,7 @@ nohup ./bin/waa-signer -listen "127.0.0.1:8081" -proxy "http://127.0.0.1:7890" >
   "digest": "7cf1b1f9ef045379fb27a3177f0dd73f671839da3db441cbaae0cac58145d80f",
   "proof": "!enmleR3NAAY187QsFfNCJe3GmEsUzL87AEABEArZ1OshTDyK2...",
   "headers": {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0",
     "Authorization": "SAPISIDHASH ...",
     "Cookie": "...",
     "X-AIStudio-G1-Tier": "TIER1",
@@ -120,4 +124,4 @@ nohup ./bin/waa-signer -listen "127.0.0.1:8081" -proxy "http://127.0.0.1:7890" >
 ```
 
 ### 3. 原生连接池转发 `POST /v1/rpc/send`
-直接复用底层已建立的 Firefox 152 uTLS / HTTP2 / HTTP3 官方连接池向 Google MakerSuiteService 发送原生请求。
+直接复用底层已建立的 Firefox 159 uTLS / HTTP2 连接池向 Google MakerSuiteService 发送原生请求。

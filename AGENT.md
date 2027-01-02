@@ -10,7 +10,7 @@
 
 - **Gemini 协议实现**：实现 Gemini 官方 `/v1beta/...` 接口规范（包含 thinking、multimodal、image-generation、function calling 等）。
 - **OpenAI / Claude / Responses 兼容层**：在 Gemini 管线之上做双向协议转译（请求→`GeminiRequest`，响应/流→对应协议格式），完整复用账号轮换、重试与抗截断传输，不另建独立链路。
-- **无浏览器 WAA 签名架构**：通过独立 `waa-signer`（嵌入式 SpiderMonkey 152 + Firefox 152 DOM 宿主，仓库 `waa-signer/` 子模块）或兼容的远程证明签名服务生成 `!proof` 令牌，配合 HTTP/2 连接池直连 Google AI Studio。
+- **无浏览器 WAA 签名架构**：通过独立 `waa-signer`（嵌入式 SpiderMonkey 159 + Firefox 159 DOM 宿主，仓库 `waa-signer/` 子模块）或兼容的远程证明签名服务生成 `!proof` 令牌，配合 HTTP/2 连接池直连 Google AI Studio。
 - **代码即事实标准（Code as Ground Truth）**：以通过测试验证的代码为准。当文档与代码逻辑不一致时，以代码为准并同步更新文档。
 - **接口契约优先（Contract over Brittle Mocks）**：测试应对齐公共接口契约，避免耦合私有属性。
 - **协议索引常量化（No Magic Numbers）**：Protobuf-over-JSON 数组下标统一定义为 `internal/wire/spec.go` 中的具名常量。

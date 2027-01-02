@@ -1,182 +1,181 @@
 package waa
 
 import (
-	"bytes"
-	"compress/gzip"
-	cryptorand "crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand/v2"
-	"regexp"
+	neturl "net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
 )
 
+const maxConcurrentHostLoads = 16
+
+func isAllowedHostResourceURL(raw string) bool {
+	parsed, err := neturl.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	for _, suffix := range []string{"google.com", "gstatic.com", "googleusercontent.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 //go:embed dom.js
 var domJavaScript string
 
-//go:embed firefox152.json.gz
+//go:embed firefox159.json.gz
 var firefoxShapeGzip []byte
 
 //go:embed smhost.js
 var smHostJavaScript string
 
+// hostJavaScript 为一个 Realm 安装 Function.prototype.toString、计时器与 Firefox DOM，外层逻辑在分片内仅编译一次
+//
+//go:embed host.js
+var hostJavaScript string
+
 // hostScriptName 是宿主脚本的来源名，SpiderMonkey 按自托管脚本把它们排除在调用栈与调用方定位之外
 const hostScriptName = "self-hosted"
 
-// gunzip 解压内嵌的 gzip 数据
-func gunzip(data []byte) ([]byte, error) {
-	reader, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	return io.ReadAll(reader)
-}
-
-// firefoxShapeJSON 解压内嵌的 Firefox 形状表
-var firefoxShapeJSON = sync.OnceValues(func() (string, error) {
-	data, err := gunzip(firefoxShapeGzip)
-	return string(data), err
-})
-
 // Profile 保存账户指纹与页面状态决定的宿主现场值
 type Profile struct {
-	PageURL      string
-	Locale       string
-	TimeZone     string
-	Window       map[string]any
-	Navigator    map[string]any
-	Screen       map[string]any
-	Document     map[string]any
-	Globals      map[string]any
-	LocalStorage map[string]string
-	HasFocus     bool
+	PageURL string
+	// BaseURI 是顶层页面首个带 href 属性的 base 元素解析后的地址，没有 base 元素时为空
+	BaseURI        string
+	Locale         string
+	TimeZone       string
+	Window         map[string]any
+	Navigator      map[string]any
+	Screen         map[string]any
+	Document       map[string]any
+	Globals        map[string]any
+	LocalStorage   map[string]string
+	SessionStorage map[string]string
+	HasFocus       bool
 	// TrustedTypes 表示页面 CSP 要求脚本注入点使用 Trusted Types
 	TrustedTypes bool
 	// NavigationStart 是页面导航开始的时间，为零时页面时间起点取宿主安装时刻
 	NavigationStart time.Time
+	// Navigation 是顶层页面 PerformanceNavigationTiming 的取值，以导航开始为零点的毫秒数
+	Navigation map[string]any
+	// DOMLoading 是顶层页面旧版 performance.timing.domLoading 相对导航开始的毫秒数
+	DOMLoading int
+	// MediaInputs 是页面未授权时 enumerateDevices 列出的输入设备种类，按 audioinput、videoinput 顺序
+	MediaInputs []string
+	// ColorScheme 是账户持久化的 prefers-color-scheme 配色偏好（"dark" 或 "light"），为空时沿用形状表默认
+	ColorScheme string
+	// FrameRate 是账户持久化的显示器刷新率（Hz），不大于 0 时按 60 Hz
+	FrameRate int
+	// HistoryLength 是顶层页面初始 history.length，不大于 0 时沿用形状表默认 1
+	HistoryLength int
 }
 
-// closureListenerMapPattern 匹配 Closure 事件库在页面载入时以随机数命名的监听表全局名
-var closureListenerMapPattern = regexp.MustCompile(`closure_lm_\d+`)
-
-// frameWindowNames 是 iframe 与顶层页面共享取值的 Window 属性
+// frameWindowNames 是 iframe 与顶层页面共享取值的 Window 属性，其余属性取形状表 iframe 取值
 var frameWindowNames = []string{"outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "devicePixelRatio", "mozInnerScreenX"}
 
-// hostJavaScript 为一个 Realm 安装 Function.prototype.toString、计时器与 Firefox DOM
-const hostJavaScript = `
-(input => {
-  const markNative = input.markNative;
-  const nativeSourceOf = input.nativeSource;
-  const originalFunctionToString = Function.prototype.toString;
-  const nativeFunction = (name, implementation) => {
-    Object.defineProperty(implementation, 'name', { configurable: true, value: name });
-    markNative(implementation, 'function ' + name + '() {\n    [native code]\n}');
-    return implementation;
-  };
-  const functionToString = function toString() {
-    'use strict';
-    const marked = nativeSourceOf(this);
-    if (marked !== undefined) return marked;
-    return originalFunctionToString.call(this);
-  };
-  markNative(functionToString, 'function toString() {\n    [native code]\n}');
-  Function.prototype.toString = functionToString;
-  const timers = input.timers;
-  globalThis.setTimeout = nativeFunction('setTimeout', function setTimeout(callback, delay, ...args) { return timers.setTimeout(callback, delay, ...args); });
-  globalThis.setInterval = nativeFunction('setInterval', function setInterval(callback, delay, ...args) { return timers.setInterval(callback, delay, ...args); });
-  globalThis.clearTimeout = nativeFunction('clearTimeout', function clearTimeout(id) { timers.clear(id); });
-  globalThis.clearInterval = nativeFunction('clearInterval', function clearInterval(id) { timers.clear(id); });
-  let domAPI;
-  let idleCallbackCount = 0;
-  let idleHandle = 0;
-  const idleCallbacks = new Set();
-  globalThis.requestIdleCallback = nativeFunction('requestIdleCallback', function requestIdleCallback(callback, options = {}) {
-    const timeout = options.timeout > 0 ? Math.min(options.timeout, 50) : 0;
-    const requested = input.preciseNow();
-    const timedOut = timeout > 0 && idleCallbackCount++ % 2 === 1;
-    const handle = ++idleHandle;
-    idleCallbacks.add(handle);
-    input.queueTask(timedOut ? timeout : 1, () => {
-      if (!idleCallbacks.delete(handle)) return;
-      const deadline = timedOut ? 0 : timeout > 0 ? requested + timeout : input.preciseNow() + 50;
-      callback(domAPI.idleDeadline(timedOut, () => Math.max(0, Math.min(50, deadline - input.performanceNow()))));
-    });
-    return handle;
-  });
-  globalThis.cancelIdleCallback = nativeFunction('cancelIdleCallback', function cancelIdleCallback(handle) { idleCallbacks.delete(handle); });
-  domAPI = input.installDOM(input.shape, input.profile, {
-    markNative,
-    brands: input.brands,
-    interfaceParents: input.interfaceParents,
-    isA: input.isA,
-    brandCheck: input.brandCheck,
-    exposed: input.exposed,
-    storage: input.storage,
-    realm: input.realm,
-    topRealm: input.topRealm,
-    trust: input.trust,
-    setTimeout: globalThis.setTimeout,
-    clearTimeout: globalThis.clearTimeout,
-    queueTask: input.queueTask,
-    incumbent: input.incumbent,
-    kindOf: input.kindOf,
-    transferBuffer: input.transferBuffer,
-    bufferDetached: input.bufferDetached,
-    throwLocation: input.throwLocation,
-    callListener: input.callListener,
-    digest: input.digest,
-    encodingName: input.encodingName,
-    decodeText: input.decodeText,
-    parseURL: input.parseURL,
-    updateURL: input.updateURL,
-    randomUUID: input.randomUUID,
-    randomBytes: input.randomBytes,
-    templatedObject: input.templatedObject,
-    setTemplateResolver: input.setTemplateResolver,
-    performanceNow: input.performanceNow,
-    timeOrigin: input.timeOrigin,
-    createIframeWindow: input.createIframeWindow,
-    loadImage: input.loadImage,
-    resolveInterface: input.resolveInterface,
-    orderKeys: input.orderKeys,
-  });
-  return domAPI;
-})
-`
-
-// realmHost 是一个 Realm 的全局对象与宿主的任务派发、异常报告、全局键排序函数
+// realmHost 保存 Realm 的全局对象句柄；仅顶层 Realm 持有持久的 dispatch 与 report 句柄
 type realmHost struct {
 	name     string
 	global   mozjs.Handle
 	dispatch mozjs.Handle
 	report   mozjs.Handle
-	order    mozjs.Handle
 }
 
-// agent 保存一个 SpiderMonkey 上下文内各 Realm 共享的宿主数据
+// agent 保存单个账户 VM 的宿主状态，挂靠在所属 waaShard 的共享 JSContext 中运行
+// 可变字段与方法仅在所属分片 OS 线程读写；cx、loop、loadImage、loadFrame 创建后不变，可跨 goroutine 读取
 type agent struct {
-	cx              *mozjs.Context
-	loop            *eventLoop
-	profile         Profile
-	loadImage       func(string) bool
-	pending         *sync.WaitGroup
-	timezone        string
-	navigationStart time.Time
-	depth           int
-	shared          mozjs.Handle
-	track           mozjs.Handle
-	notify          mozjs.Handle
-	array           mozjs.Handle
-	top             *realmHost
-	realms          []*realmHost
+	shard               *waaShard
+	cx                  *mozjs.Context
+	loop                *eventLoop
+	profile             Profile
+	loadImage           func(string) bool
+	loadFrame           func(string) bool
+	loadSem             chan struct{}
+	pending             int
+	settled             []chan struct{}
+	timezone            string
+	locale              string
+	navigationStart     time.Time
+	defaultLastModified string
+	depth               int
+	shared              mozjs.Handle
+	track               mozjs.Handle
+	notify              mozjs.Handle
+	activate            mozjs.Handle
+	mouseInput          mozjs.Handle
+	keyInput            mozjs.Handle
+	warm                mozjs.Handle
+	reporter            mozjs.Handle
+	trusted             mozjs.Handle
+	vmNatives           mozjs.Handle
+	tasks               map[float64]*bool
+	nativeIDs           []uint64
+	top                 *realmHost
+}
+
+// activateVM 在共享分片切换到本 VM 前恢复区域、微任务报告、Trusted Types 与定向中断状态
+func (state *agent) activateVM() {
+	cx := state.cx
+	cx.SetActiveVM(state.loop.vmID)
+	if state.shard.curLocale != state.locale {
+		cx.SetLocale(state.locale)
+		state.shard.curLocale = state.locale
+	}
+	cx.SetMicrotaskReporter(state.reporter)
+	cx.SetTrustedTypes(state.trusted, state.profile.TrustedTypes)
+	cx.SetThrowLocation("", 0, 0)
+}
+
+// close 仅在分片线程调用，停用顶层 Realm 并释放本 VM 的全部根表句柄与原生函数槽位，保留共享 JSContext
+func (state *agent) close() {
+	cx := state.cx
+	if cx == nil {
+		return
+	}
+	if state.top != nil {
+		if state.top.global != 0 {
+			cx.SetNonLive(state.top.global)
+			cx.Release(state.top.global)
+			state.top.global = 0
+		}
+		cx.Release(state.top.dispatch)
+		state.top.dispatch = 0
+		cx.Release(state.top.report)
+		state.top.report = 0
+	}
+	if state.loop != nil {
+		cx.MarkVMClosed(state.loop.vmID)
+	}
+	cx.Release(state.shared)
+	cx.Release(state.track)
+	cx.Release(state.notify)
+	cx.Release(state.activate)
+	cx.Release(state.mouseInput)
+	cx.Release(state.keyInput)
+	cx.Release(state.warm)
+	cx.Release(state.reporter)
+	cx.Release(state.trusted)
+	cx.Release(state.vmNatives)
+	state.shared, state.track, state.notify, state.activate = 0, 0, 0, 0
+	state.mouseInput, state.keyInput, state.warm, state.reporter, state.trusted, state.vmNatives = 0, 0, 0, 0, 0, 0
+	for _, id := range state.nativeIDs {
+		cx.ReleaseNative(id)
+	}
+	state.nativeIDs = nil
+	clear(state.tasks)
 }
 
 // invoke 调用 JS 函数，最外层调用返回后执行微任务检查点
@@ -201,7 +200,7 @@ func (state *agent) evaluate(global mozjs.Handle, source, name string) (mozjs.Va
 	return value, err
 }
 
-// report 把回调抛出的 JS 异常交给所属 Realm 的 reportException
+// report 把回调抛出的 JS 异常交给所属 Realm 的 reportException，并接管释放 thrown.Value 句柄
 func (state *agent) report(realm *realmHost, err error) {
 	var thrown *mozjs.Error
 	if !errors.As(err, &thrown) || thrown.Value == 0 {
@@ -232,30 +231,26 @@ func (state *agent) dispatch(realm *realmHost, id float64, argument mozjs.Value)
 	state.cx.ReleaseValue(value)
 }
 
-// afterTask 在每个任务结束后为 Promise 拒绝派发 unhandledrejection 与 rejectionhandled
-func (state *agent) afterTask() {
-	defer state.cx.ClearKeptObjects()
-	if state.track == 0 {
+// loaded 结束一个页面资源请求，没有进行中的请求时唤醒等待静置的调用方
+func (state *agent) loaded() {
+	state.pending--
+	if state.pending > 0 {
 		return
 	}
+	for _, done := range state.settled {
+		close(done)
+	}
+	state.settled = nil
+}
+
+// afterTask 在每个任务结束后为 Promise 拒绝派发 unhandledrejection 与 rejectionhandled，无待发拒绝时直接清理存活表
+func (state *agent) afterTask() {
 	state.depth++
-	err := state.cx.FlushRejections(state.track)
+	err := state.cx.AfterTask(state.track, state.notify)
 	state.depth--
 	if err != nil {
 		state.release(err)
 	}
-	if value, err := state.invoke(state.notify, 0); err != nil {
-		state.release(err)
-	} else {
-		state.cx.ReleaseValue(value)
-	}
-}
-
-// newArray 在顶层 Realm 中以给定元素新建数组
-func (state *agent) newArray(items ...mozjs.Value) (mozjs.Value, error) {
-	state.depth++
-	defer func() { state.depth-- }()
-	return state.cx.Call(state.array, 0, items...)
 }
 
 // handleOf 取出值的句柄，非对象值返回错误
@@ -270,107 +265,119 @@ func handleOf(value mozjs.Value, err error) (mozjs.Handle, error) {
 }
 
 // installRealm 新建 Realm 全局对象并安装 Firefox 宿主，same 非 0 时与其共用 compartment
+// iframe（name != "top"）不向 Go 侧保留持久句柄，从 DOM 移除后可立即由 GC 回收
 func (state *agent) installRealm(name string, same mozjs.Handle) (*realmHost, error) {
 	cx := state.cx
-	global, err := cx.NewGlobal(same, state.timezone)
+	global, err := cx.NewGlobal(same, state.timezone, state.locale)
 	if err != nil {
 		return nil, fmt.Errorf("新建 WAA %s Realm: %w", name, err)
 	}
-	realm := &realmHost{name: name, global: global}
 	if err := cx.InstallWindowNatives(global); err != nil {
+		cx.Release(global)
 		return nil, err
 	}
-	installDOM, err := handleOf(state.evaluate(global, domJavaScript, hostScriptName))
-	if err != nil {
-		return nil, fmt.Errorf("编译 WAA DOM 宿主: %w", err)
+	installDOM := state.shard.installDOM
+	install := state.shard.installHost
+	build := state.shard.buildHost
+	stateless := state.shard.statelessNatives
+	shardShape := state.shard.shape
+	if state.tasks == nil {
+		state.tasks = map[float64]*bool{}
 	}
-	defer cx.Release(installDOM)
-	install, err := handleOf(state.evaluate(global, hostJavaScript, hostScriptName))
-	if err != nil {
-		return nil, fmt.Errorf("编译 WAA Realm 宿主: %w", err)
-	}
-	defer cx.Release(install)
-	build, err := handleOf(state.evaluate(global, smHostJavaScript, hostScriptName))
-	if err != nil {
-		return nil, fmt.Errorf("编译 WAA 宿主接口: %w", err)
-	}
-	defer cx.Release(build)
-	natives, err := cx.NewObject(global)
-	if err != nil {
-		return nil, err
-	}
-	defer cx.Release(natives)
-	if err := cx.InstallHostNatives(natives); err != nil {
-		return nil, err
-	}
-	for nativeName, native := range state.natives(realm) {
-		fn, err := cx.NewFunction(global, nativeName, native.arity, native.call)
+	if state.vmNatives == 0 {
+		vmObj, err := cx.NewObject(global)
 		if err != nil {
+			cx.Release(global)
 			return nil, err
 		}
-		err = cx.Set(natives, nativeName, mozjs.Object(fn))
-		cx.Release(fn)
-		if err != nil {
-			return nil, err
+		for nativeName, native := range state.statefulNatives() {
+			fn, slot, err := cx.NewFunctionTracked(global, nativeName, native.arity, native.call)
+			if err != nil {
+				cx.Release(vmObj)
+				cx.Release(global)
+				return nil, err
+			}
+			state.nativeIDs = append(state.nativeIDs, slot)
+			err = cx.Set(vmObj, nativeName, mozjs.Object(fn))
+			cx.Release(fn)
+			if err != nil {
+				cx.Release(vmObj)
+				cx.Release(global)
+				return nil, err
+			}
 		}
+		state.vmNatives = vmObj
 	}
 	config, err := cx.NewObject(global)
 	if err != nil {
+		cx.Release(global)
 		return nil, err
 	}
 	defer cx.Release(config)
 	profileJSON, err := json.Marshal(state.realmProfile(name))
 	if err != nil {
+		cx.Release(global)
 		return nil, err
 	}
-	realmStarted := time.Now()
+	realmStarted := state.loop.wall()
 	if name == "top" && !state.navigationStart.IsZero() {
 		realmStarted = state.navigationStart
 	}
 	fields := map[string]mozjs.Value{
 		"realm": mozjs.String(name), "trustedTypes": mozjs.Bool(state.profile.TrustedTypes), "profileJSON": mozjs.String(string(profileJSON)),
-		"timeOrigin": mozjs.Number(float64(realmStarted.UnixMilli())), "started": mozjs.Number(mozjs.Now() - float64(time.Since(realmStarted).Microseconds())/1000),
+		"timeOrigin": mozjs.Number(float64(realmStarted.UnixMilli())), "started": mozjs.Number(mozjs.Clock() - float64(state.loop.wall().Sub(realmStarted).Microseconds())/1000),
 	}
 	if state.shared == 0 {
-		shapeJSON, err := firefoxShapeJSON()
-		if err != nil {
-			return nil, fmt.Errorf("读取 Firefox 形状表: %w", err)
-		}
-		fields["shapeJSON"] = mozjs.String(closureListenerMapPattern.ReplaceAllLiteralString(shapeJSON, "closure_lm_"+strconv.Itoa(rand.IntN(1000000))))
+		closureName := "closure_lm_" + strconv.Itoa(rand.IntN(1000000))
+		fields["closureName"] = mozjs.String(closureName)
 	}
 	for key, value := range fields {
 		if err := cx.Set(config, key, value); err != nil {
+			cx.Release(global)
 			return nil, err
 		}
 	}
-	shared := mozjs.Undefined()
+	sharedVal := mozjs.Undefined()
 	if state.shared != 0 {
-		shared = mozjs.Object(state.shared)
+		sharedVal = mozjs.Object(state.shared)
 	}
-	result, err := handleOf(state.invoke(build, 0, mozjs.Object(natives), mozjs.Object(installDOM), mozjs.Object(install), mozjs.Object(config), shared))
+	resVal, err := state.invoke(build, 0, mozjs.Object(global), mozjs.Object(stateless), mozjs.Object(state.vmNatives), mozjs.Object(installDOM), mozjs.Object(install), mozjs.Object(config), sharedVal, mozjs.Object(shardShape))
 	if err != nil {
+		state.release(err)
+		cx.Release(global)
 		return nil, fmt.Errorf("安装 WAA %s 宿主: %w", name, err)
 	}
-	defer cx.Release(result)
+	defer cx.ReleaseValue(resVal)
+	realm := &realmHost{name: name, global: global}
+	if name != "top" {
+		return realm, nil
+	}
+	if resVal.Kind != mozjs.KindHandle {
+		cx.Release(global)
+		return nil, fmt.Errorf("安装 WAA %s 宿主: %w", name, errors.New("not an object"))
+	}
+	result := resVal.Handle
 	if realm.dispatch, err = handleOf(cx.Get(result, "dispatch")); err != nil {
+		cx.Release(global)
 		return nil, err
 	}
 	if realm.report, err = handleOf(cx.Get(result, "report")); err != nil {
-		return nil, err
-	}
-	if realm.order, err = handleOf(cx.Get(result, "orderGlobal")); err != nil {
+		cx.Release(realm.dispatch)
+		cx.Release(global)
 		return nil, err
 	}
 	if state.shared == 0 {
 		if err := state.installAgent(result); err != nil {
+			cx.Release(realm.dispatch)
+			cx.Release(realm.report)
+			cx.Release(global)
 			return nil, err
 		}
 	}
-	state.realms = append(state.realms, realm)
 	return realm, nil
 }
 
-// installAgent 保存顶层宿主返回的 agent 共享状态、Promise 拒绝回调、微任务异常报告函数与 TrustedScript 登记表
+// installAgent 保存顶层宿主返回的共享状态、交互输入与预热入口、Promise 拒绝及微任务异常回调和 TrustedScript 登记表
 func (state *agent) installAgent(result mozjs.Handle) error {
 	cx := state.cx
 	var err error
@@ -383,25 +390,35 @@ func (state *agent) installAgent(result mozjs.Handle) error {
 	if state.notify, err = handleOf(cx.Get(result, "notify")); err != nil {
 		return err
 	}
-	reporter, err := handleOf(cx.Get(result, "reportMicrotask"))
-	if err != nil {
+	if state.activate, err = handleOf(cx.Get(result, "activate")); err != nil {
 		return err
 	}
-	cx.SetMicrotaskReporter(reporter)
+	if state.mouseInput, err = handleOf(cx.Get(result, "mouseInput")); err != nil {
+		return err
+	}
+	if state.keyInput, err = handleOf(cx.Get(result, "keyInput")); err != nil {
+		return err
+	}
+	if state.warm, err = handleOf(cx.Get(result, "warm")); err != nil {
+		return err
+	}
+	if state.reporter, err = handleOf(cx.Get(result, "reportMicrotask")); err != nil {
+		return err
+	}
+	cx.SetMicrotaskReporter(state.reporter)
 	registry, err := handleOf(cx.Get(state.shared, "registry"))
 	if err != nil {
 		return err
 	}
-	trusted, err := handleOf(cx.Get(registry, "trusted"))
+	state.trusted, err = handleOf(cx.Get(registry, "trusted"))
 	cx.Release(registry)
 	if err != nil {
 		return err
 	}
-	cx.SetTrustedTypes(trusted, state.profile.TrustedTypes)
+	cx.SetTrustedTypes(state.trusted, state.profile.TrustedTypes)
 	return nil
 }
 
-// hostNative 是一个 Go 宿主原生函数与其形参个数
 type hostNative struct {
 	arity int
 	call  mozjs.NativeFunc
@@ -416,8 +433,8 @@ func urlJSON(record map[string]any) mozjs.Value {
 	return mozjs.String(string(data))
 }
 
-// natives 返回 Realm 宿主使用的 Go 原生函数
-func (state *agent) natives(realm *realmHost) map[string]hostNative {
+// statefulNatives 返回单个账户 VM 独占的调度、iframe 创建与网络载入原生函数，供顶层与所有 iframe 共用
+func (state *agent) statefulNatives() map[string]hostNative {
 	natives := map[string]hostNative{
 		"schedule": {2, func(call *mozjs.Call) error {
 			delay, id := call.ArgNumber(0), call.ArgNumber(1)
@@ -425,69 +442,103 @@ func (state *agent) natives(realm *realmHost) map[string]hostNative {
 			if delay != delay || wait < 0 {
 				wait = 0
 			}
-			state.loop.schedule(wait, func() { state.dispatch(realm, id, mozjs.Undefined()) })
+			halted := state.loop.scheduleCancelable(wait, func() {
+				delete(state.tasks, id)
+				state.dispatch(state.top, id, mozjs.Undefined())
+			})
+			state.tasks[id] = halted
 			return nil
 		}},
-		"digest": {2, func(call *mozjs.Call) error {
-			data, _ := call.ArgBytes(1)
-			call.ReturnBytes(digestBytes(call.ArgString(0), data))
-			return nil
-		}},
-		"encodingName": {1, func(call *mozjs.Call) error {
-			call.Return(mozjs.String(encodingName(call.ArgString(0))))
-			return nil
-		}},
-		"decodeText": {3, func(call *mozjs.Call) error {
-			data, _ := call.ArgBytes(1)
-			text, err := decodeText(call.ArgString(0), data, call.Arg(2).Bool)
-			if err != nil {
-				return &mozjs.ThrowError{Type: "TypeError", Message: "TextDecoder.decode: Decoding failed."}
+		"cancel": {1, func(call *mozjs.Call) error {
+			id := call.ArgNumber(0)
+			if halted, ok := state.tasks[id]; ok {
+				delete(state.tasks, id)
+				state.loop.cancel(halted)
 			}
-			call.Return(mozjs.String(text))
 			return nil
 		}},
-		"parseURL": {2, func(call *mozjs.Call) error {
-			var base *string
-			if value := call.Arg(1); value.Kind == mozjs.KindString {
-				base = &value.String
-			}
-			call.Return(urlJSON(parseURL(call.ArgString(0), base)))
-			return nil
-		}},
-		"updateURL": {3, func(call *mozjs.Call) error {
-			call.Return(urlJSON(updateURL(call.ArgString(0), call.ArgString(1), call.ArgString(2))))
-			return nil
-		}},
-		"randomUUID": {0, func(call *mozjs.Call) error {
-			call.Return(mozjs.String(randomUUID()))
-			return nil
-		}},
-		"randomBytes": {1, func(call *mozjs.Call) error {
-			data := make([]byte, max(0, int(call.ArgNumber(0))))
-			_, _ = cryptorand.Read(data)
-			call.ReturnBytes(data)
-			return nil
-		}},
-	}
-	if state.loadImage != nil {
-		natives["loadImage"] = hostNative{2, func(call *mozjs.Call) error {
-			address, id := call.ArgString(0), call.ArgNumber(1)
-			state.pending.Add(1)
-			go func() {
-				defer state.pending.Done()
-				loaded := state.loadImage(address)
-				state.loop.schedule(0, func() { state.dispatch(realm, id, mozjs.Bool(loaded)) })
-			}()
-			return nil
-		}}
-	}
-	if realm.name == "top" {
-		natives["createIframeWindow"] = hostNative{0, func(call *mozjs.Call) error {
+		"createIframeWindow": {0, func(call *mozjs.Call) error {
 			frame, err := state.installRealm("frame", state.top.global)
 			if err != nil {
 				return err
 			}
 			call.Return(mozjs.Object(frame.global))
+			// 立即释放 Go 侧根表句柄，由 DOM/JS 持有，iframe 从 DOM 移除后即可回收
+			state.cx.Release(frame.global)
+			return nil
+		}},
+	}
+	if state.loadSem == nil {
+		state.loadSem = make(chan struct{}, maxConcurrentHostLoads)
+	}
+	if state.loadImage != nil {
+		natives["loadImage"] = hostNative{2, func(call *mozjs.Call) error {
+			address, id := call.ArgString(0), call.ArgNumber(1)
+			if !isAllowedHostResourceURL(address) {
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
+			select {
+			case state.loadSem <- struct{}{}:
+			default:
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
+			state.pending++
+			// 完成回调排在发出时的 VM 时刻加真实网络耗时处
+			issued, started := state.loop.now(), time.Now()
+			go func() {
+				defer func() { <-state.loadSem }()
+				select {
+				case <-state.loop.done:
+					return
+				default:
+				}
+				loaded := state.loadImage(address)
+				state.loop.push(&task{at: issued + milliseconds(time.Since(started)), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(loaded))
+					state.loaded()
+				}})
+			}()
+			return nil
+		}}
+	}
+	if state.loadFrame != nil {
+		natives["loadFrame"] = hostNative{2, func(call *mozjs.Call) error {
+			address, id := call.ArgString(0), call.ArgNumber(1)
+			if !isAllowedHostResourceURL(address) {
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
+			select {
+			case state.loadSem <- struct{}{}:
+			default:
+				state.loop.push(&task{at: state.loop.now(), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(false))
+				}})
+				return nil
+			}
+			state.pending++
+			issued, started := state.loop.now(), time.Now()
+			go func() {
+				defer func() { <-state.loadSem }()
+				select {
+				case <-state.loop.done:
+					return
+				default:
+				}
+				loaded := state.loadFrame(address)
+				state.loop.push(&task{at: issued + milliseconds(time.Since(started)), job: func() {
+					state.dispatch(state.top, id, mozjs.Bool(loaded))
+					state.loaded()
+				}})
+			}()
 			return nil
 		}}
 	}
@@ -505,15 +556,36 @@ func (state *agent) realmProfile(realm string) map[string]any {
 		values["screen"] = profile.Screen
 	}
 	window := map[string]any{}
+	if state.defaultLastModified == "" {
+		loc, _ := time.LoadLocation(state.timezone)
+		at := state.navigationStart
+		if at.IsZero() {
+			at = time.Now()
+		}
+		state.defaultLastModified = at.In(loc).Format("01/02/2006 15:04:05")
+	}
+	lastMod, _ := profile.Document["lastModified"].(string)
+	if lastMod == "" {
+		lastMod = state.defaultLastModified
+	}
 	if realm == "top" {
 		for name, value := range profile.Window {
 			window[name] = value
 		}
-		if len(profile.Document) > 0 {
-			values["document"] = profile.Document
+		document := map[string]any{}
+		for name, value := range profile.Document {
+			document[name] = value
 		}
+		document["lastModified"] = lastMod
+		values["document"] = document
 		if width, ok := profile.Window["innerWidth"]; ok {
 			values["visualViewport"] = map[string]any{"width": width, "height": profile.Window["innerHeight"]}
+		}
+		if len(profile.Navigation) > 0 {
+			values["performance.navigationEntry"] = profile.Navigation
+		}
+		if profile.HistoryLength > 0 {
+			values["history"] = map[string]any{"length": profile.HistoryLength}
 		}
 	} else {
 		for _, name := range frameWindowNames {
@@ -521,17 +593,46 @@ func (state *agent) realmProfile(realm string) map[string]any {
 				window[name] = value
 			}
 		}
-		document := map[string]any{}
-		for _, name := range []string{"cookie", "lastModified"} {
-			if value, ok := profile.Document[name]; ok {
-				document[name] = value
-			}
+		document := map[string]any{"lastModified": lastMod}
+		if value, ok := profile.Document["cookie"]; ok {
+			document["cookie"] = value
 		}
-		if len(document) > 0 {
-			values["document"] = document
+		values["document"] = document
+		// iframe 导航时序按毫秒生成单调递增的站内文档加载阶段
+		reqStart := 2 + rand.IntN(4)
+		respStart := 40 + rand.IntN(140)
+		domInt := respStart + 2 + rand.IntN(6)
+		domDone := domInt + 1 + rand.IntN(4)
+		values["performance.navigationEntry"] = map[string]any{
+			"requestStart":               reqStart,
+			"finalResponseHeadersStart":  respStart,
+			"responseStart":              respStart,
+			"responseEnd":                respStart,
+			"domInteractive":             domInt,
+			"domContentLoadedEventStart": domInt,
+			"domContentLoadedEventEnd":   domInt,
+			"domComplete":                domDone,
+			"loadEventStart":             domDone,
+			"loadEventEnd":               domDone,
+			"duration":                   domDone,
 		}
 	}
-	result := map[string]any{"hasFocus": profile.HasFocus, "window": window, "values": values}
+	// screenLeft 与 screenTop 在 Firefox 中是 screenX 与 screenY 的别名
+	for alias, name := range map[string]string{"screenLeft": "screenX", "screenTop": "screenY"} {
+		if value, ok := profile.Window[name]; ok {
+			window[alias] = value
+		}
+	}
+	result := map[string]any{"hasFocus": profile.HasFocus, "window": window, "values": values, "mediaInputs": append([]string{}, profile.MediaInputs...)}
+	if profile.ColorScheme != "" {
+		result["colorScheme"] = profile.ColorScheme
+	}
+	if profile.FrameRate > 0 {
+		result["frameRate"] = profile.FrameRate
+	}
+	if realm == "top" && len(profile.Navigation) > 0 {
+		result["domLoading"] = profile.DOMLoading
+	}
 	if realm == "top" && len(profile.Globals) > 0 {
 		result["globals"] = profile.Globals
 	}
@@ -542,13 +643,23 @@ func (state *agent) realmProfile(realm string) map[string]any {
 		}
 		result["localStorage"] = localStorage
 	}
+	if len(profile.SessionStorage) > 0 {
+		sessionStorage := make(map[string]any, len(profile.SessionStorage))
+		for key, value := range profile.SessionStorage {
+			sessionStorage[key] = value
+		}
+		result["sessionStorage"] = sessionStorage
+	}
 	if realm == "top" && profile.PageURL != "" {
 		result["location"] = locationProfile(profile.PageURL)
+	}
+	if realm == "top" && profile.BaseURI != "" {
+		result["baseURI"] = profile.BaseURI
 	}
 	return result
 }
 
-// locationProfile 拆分页面地址为 Location 各字段
+// locationProfile 按无显式端口的页面地址拆出 Location 各字段
 func locationProfile(raw string) map[string]any {
 	protocol, rest, _ := strings.Cut(raw, "//")
 	host, path := rest, "/"

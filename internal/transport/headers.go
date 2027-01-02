@@ -177,7 +177,7 @@ func DefaultHeaders(authUser string, tier string) map[string]string {
 		"X-Goog-Ext-519733851-Bin": ext,
 		"Origin":                   "https://aistudio.google.com",
 		"Referer":                  "https://aistudio.google.com/",
-		"User-Agent":               "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0",
+		"User-Agent":               "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0",
 		"Accept":                   "*/*",
 		"Accept-Language":          envOr("AISTUDIO_ACCEPT_LANGUAGE", "zh-CN,zh;q=0.9"),
 		"Sec-Fetch-Site":           "same-site",
