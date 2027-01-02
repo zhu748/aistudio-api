@@ -94,24 +94,64 @@ func cookieHeaderFromMap(cookies map[string]string) string {
 	return strings.Join(parts, "; ")
 }
 
-// ProbeAccountEmail discovers the account email.
-func ProbeAccountEmail(ctx context.Context, cookies map[string]string, authUser, proxy string) (string, error) {
-	authUser = sanitizeAuthUser(authUser)
-	client, cleanup, err := probeClient(proxy, 8*time.Second, true)
-	if err != nil {
-		return "", err
+// AccountWidgetURLFormat and AIStudioNewChatURLFormat are overridable in tests.
+var (
+	AccountWidgetURLFormat   = "https://ogs.google.com/u/%s/widget/account"
+	AIStudioNewChatURLFormat = "https://aistudio.google.com/u/%s/prompts/new_chat"
+)
+
+func extractEmailsFromHTML(body []byte, authUser string) (map[string]string, string) {
+	found := map[string]string{}
+	var fallbackEmail string
+	record := func(au, email string) {
+		if email == "" {
+			return
+		}
+		if au != "" {
+			if _, exists := found[au]; !exists {
+				found[au] = email
+			}
+		}
+		if fallbackEmail == "" {
+			fallbackEmail = email
+		}
 	}
-	defer cleanup()
+	for _, m := range emailDataAU.FindAllSubmatch(body, -1) {
+		if len(m) > 2 {
+			record(string(m[1]), string(m[2]))
+		}
+	}
+	for _, m := range emailAUData.FindAllSubmatch(body, -1) {
+		if len(m) > 2 {
+			record(string(m[2]), string(m[1]))
+		}
+	}
+	if email := found[authUser]; email != "" {
+		return found, email
+	}
+	if m := emailOPEP.FindSubmatch(body); len(m) > 1 {
+		return found, string(m[1])
+	}
+	return found, fallbackEmail
+}
+
+func probeAccountEmailsWithClient(ctx context.Context, client *http.Client, cookies map[string]string, authUser string) (map[string]string, error) {
+	authUser = sanitizeAuthUser(authUser)
 	cookieHdr := transport.CookieHeader(transport.FilterMinimalCookies(cookies, false))
 	if cookieHdr == "" {
 		cookieHdr = cookieHeaderFromMap(cookies)
 	}
 	urls := []string{
-		"https://ogs.google.com/u/" + authUser + "/widget/account",
-		"https://aistudio.google.com/u/" + authUser + "/prompts/new_chat",
+		fmt.Sprintf(AccountWidgetURLFormat, authUser),
+		fmt.Sprintf(AIStudioNewChatURLFormat, authUser),
 	}
+	allFound := map[string]string{}
 	var lastErr error
 	for _, u := range urls {
+		if err := ctx.Err(); err != nil {
+			lastErr = err
+			break
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			continue
@@ -126,35 +166,32 @@ func ProbeAccountEmail(ctx context.Context, cookies map[string]string, authUser,
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		resp.Body.Close()
-		var fallbackEmail string
-		for _, m := range emailDataAU.FindAllSubmatch(body, -1) {
-			if len(m) > 2 {
-				if string(m[1]) == authUser {
-					return string(m[2]), nil
-				}
-				if fallbackEmail == "" {
-					fallbackEmail = string(m[2])
-				}
+		found, selected := extractEmailsFromHTML(body, authUser)
+		for k, v := range found {
+			if allFound[k] == "" {
+				allFound[k] = v
 			}
 		}
-		for _, m := range emailAUData.FindAllSubmatch(body, -1) {
-			if len(m) > 2 {
-				if string(m[2]) == authUser {
-					return string(m[1]), nil
-				}
-				if fallbackEmail == "" {
-					fallbackEmail = string(m[1])
-				}
+		if selected != "" {
+			if allFound[authUser] == "" {
+				allFound[authUser] = selected
 			}
-		}
-		if m := emailOPEP.FindSubmatch(body); len(m) > 1 {
-			return string(m[1]), nil
-		}
-		if fallbackEmail != "" {
-			return fallbackEmail, nil
+			return allFound, nil
 		}
 	}
-	return "", lastErr
+	return allFound, lastErr
+}
+
+// ProbeAccountEmail discovers the account email.
+func ProbeAccountEmail(ctx context.Context, cookies map[string]string, authUser, proxy string) (string, error) {
+	authUser = sanitizeAuthUser(authUser)
+	client, cleanup, err := probeClient(proxy, 8*time.Second, true)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	found, lastErr := probeAccountEmailsWithClient(ctx, client, cookies, authUser)
+	return found[authUser], lastErr
 }
 
 // ProbeAccountTier queries the AI Studio benefit tier.

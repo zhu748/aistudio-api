@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,34 +36,45 @@ func probeHeaders(cookies map[string]string, authUser string) map[string]string 
 	return headers
 }
 
-var probeEmailsFn = probeAccountEmailsMap
-
-// probeAccountEmailsMap resolves emails for the reachable account indexes.
-func probeAccountEmailsMap(ctx context.Context, cookies map[string]string, authUser, proxy string) map[string]string {
-	out := map[string]string{}
-	if email, err := ProbeAccountEmail(ctx, cookies, authUser, proxy); err == nil && email != "" {
-		out[authUser] = email
-	}
-	return out
-}
+// probeEmailsFn is a test hook; when nil, ProbeGoogleAccountsDetailed reuses a
+// single email probing HTTP client across all sub-account indexes.
+var probeEmailsFn func(ctx context.Context, cookies map[string]string, authUser, proxy string) map[string]string
 
 // ProbeGoogleAccountsInfinite walks multi-login indexes (u/0, u/1, ...)
 // downward until probing fails, with hard caps on count, duration and
 // consecutive 403s (IP/quota-level blocks stop the walk).
 func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string, proxy string) []SubAccount {
+	valid, _ := ProbeGoogleAccountsDetailed(ctx, cookies, proxy)
+	return valid
+}
+
+// ProbeGoogleAccountsDetailed walks multi-login indexes (u/0, u/1, ...) and
+// also returns an error if probing stopped early due to cancellation, deadline,
+// proxy initialization failure, or an upstream transport/server failure.
+func ProbeGoogleAccountsDetailed(ctx context.Context, cookies map[string]string, proxy string) ([]SubAccount, error) {
 	if len(cookies) == 0 {
-		return nil
+		return nil, nil
 	}
 	const (
 		maxSubAccounts       = 16
 		probeDeadlineSeconds = 120.0
 	)
-	client, cleanup, err := probeClient(proxy, 10*time.Second, false)
+	client, cleanup, err := probeClient(proxy, 15*time.Second, false)
 	if err != nil {
 		logging.Warning("env_injector", "子账号探活代理初始化失败: %v", err)
-		return nil
+		return nil, err
 	}
 	defer cleanup()
+	var (
+		emailClient  *http.Client
+		emailCleanup func()
+		emailInitErr error
+	)
+	defer func() {
+		if emailCleanup != nil {
+			emailCleanup()
+		}
+	}()
 	var valid []SubAccount
 	emails := map[string]string{}
 	var emailsMu sync.Mutex
@@ -70,22 +82,31 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 	deadline := time.Now().Add(time.Duration(probeDeadlineSeconds) * time.Second)
 
 	for index := 0; index < maxSubAccounts; index++ {
+		if err := ctx.Err(); err != nil {
+			logging.Warning("env_injector", "子账号探活已取消，已探测 %d 个索引后停止: %v", index, err)
+			return valid, err
+		}
 		if time.Now().After(deadline) {
 			logging.Warning("env_injector", "子账号探活达到总时长上限 %.0fs，已探测 %d 个索引后停止", probeDeadlineSeconds, index)
-			break
+			return valid, context.DeadlineExceeded
 		}
 		uIndex := fmt.Sprintf("%d", index)
 		headers := probeHeaders(cookies, uIndex)
-		status, err := postProbe(ctx, client, transport.ListModelsURL, headers)
+		status, err := postProbeWithRetry(ctx, client, transport.ListModelsURL, headers, len(valid) > 0)
 		if err != nil {
-			break
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				logging.Warning("env_injector", "子账号探活 u/%s 期间已取消: %v", uIndex, ctxErr)
+				return valid, ctxErr
+			}
+			logging.Warning("env_injector", "子账号探活 u/%s 请求失败: %v", uIndex, err)
+			return valid, fmt.Errorf("探测 u/%s 失败: %w", uIndex, err)
 		}
 		switch status {
 		case http.StatusForbidden:
 			consecutiveForbidden++
 			if consecutiveForbidden >= 3 {
 				logging.Warning("env_injector", "子账号探活连续 %d 次 HTTP 403（无成功响应），判定为 IP/配额级封锁，停止探测", consecutiveForbidden)
-				return valid
+				return valid, nil
 			}
 			logging.Warning("env_injector", "子账号探活 u/%s 返回 HTTP 403，跳过该槽位不计入有效账号", uIndex)
 			continue
@@ -95,11 +116,40 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 			if t, ok := probeBenefitTier(ctx, client, headers); ok {
 				tier = t
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				logging.Warning("env_injector", "子账号探活 u/%s 等级查询期间已取消: %v", uIndex, ctxErr)
+				return valid, ctxErr
+			}
 			emailsMu.Lock()
 			email := emails[uIndex]
 			emailsMu.Unlock()
 			if email == "" {
-				for k, v := range probeEmailsFn(ctx, cookies, uIndex, proxy) {
+				var found map[string]string
+				if probeEmailsFn != nil {
+					found = probeEmailsFn(ctx, cookies, uIndex, proxy)
+				} else {
+					if emailClient == nil && emailInitErr == nil {
+						emailClient, emailCleanup, emailInitErr = probeClient(proxy, 12*time.Second, true)
+						if emailInitErr != nil {
+							logging.Warning("env_injector", "邮箱探测代理初始化失败: %v", emailInitErr)
+						}
+					}
+					if emailClient != nil {
+						var emailErr error
+						found, emailErr = probeAccountEmailsWithClient(ctx, emailClient, cookies, uIndex)
+						if emailErr != nil && ctx.Err() == nil {
+							logging.Debug("env_injector", "子账号 u/%s 邮箱探测未完成: %v", uIndex, emailErr)
+						}
+					}
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					logging.Warning("env_injector", "子账号探活 u/%s 邮箱查询期间已取消: %v", uIndex, ctxErr)
+					return valid, ctxErr
+				}
+				for k, v := range found {
+					if k == "" || v == "" {
+						continue
+					}
 					emailsMu.Lock()
 					emails[k] = v
 					emailsMu.Unlock()
@@ -113,12 +163,47 @@ func ProbeGoogleAccountsInfinite(ctx context.Context, cookies map[string]string,
 				Name:  "Google Account (u/" + uIndex + ")",
 				Email: email, Tier: tier,
 			})
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			logging.Warning("env_injector", "子账号探活 u/%s 返回异常状态 HTTP %d，停止探测", uIndex, status)
+			return valid, &HTTPStatusError{Op: "子账号 u/" + uIndex + " 探测失败", Status: status}
 		default:
 			// 401 and anything else: this index is not signed in; stop.
-			return valid
+			return valid, nil
 		}
 	}
-	return valid
+	return valid, nil
+}
+
+func waitRetryDelay(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func shouldRetryProbeStatus(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+}
+
+func postProbeWithRetry(ctx context.Context, client *http.Client, url string, headers map[string]string, retryOnTimeout bool) (int, error) {
+	status, err := postProbe(ctx, client, url, headers)
+	if err == nil && !shouldRetryProbeStatus(status) {
+		return status, nil
+	}
+	if ctx.Err() != nil {
+		return status, err
+	}
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && !retryOnTimeout {
+		return status, err
+	}
+	if !waitRetryDelay(ctx, 200*time.Millisecond) {
+		return 0, ctx.Err()
+	}
+	return postProbe(ctx, client, url, headers)
 }
 
 func postProbe(ctx context.Context, client *http.Client, url string, headers map[string]string) (int, error) {
@@ -139,27 +224,36 @@ func postProbe(ctx context.Context, client *http.Client, url string, headers map
 }
 
 func probeBenefitTier(ctx context.Context, client *http.Client, headers map[string]string) (string, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, transport.BenefitTierURL, strings.NewReader("[]"))
-	if err != nil {
-		return "", false
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, transport.BenefitTierURL, strings.NewReader("[]"))
+		if err != nil {
+			return "", false
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if attempt == 0 && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && waitRetryDelay(ctx, 200*time.Millisecond) {
+				continue
+			}
+			return "", false
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			if attempt == 0 && shouldRetryProbeStatus(resp.StatusCode) && waitRetryDelay(ctx, 200*time.Millisecond) {
+				continue
+			}
+			return "", false
+		}
+		tier := transport.ParseBenefitTierResponse(string(body))
+		if tier == "" {
+			return "", false
+		}
+		return tier, true
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	tier := transport.ParseBenefitTierResponse(string(body))
-	if tier == "" {
-		return "", false
-	}
-	return tier, true
+	return "", false
 }
 
 // ProbeEnvSubAccounts probes multi-login sub-accounts for freshly injected

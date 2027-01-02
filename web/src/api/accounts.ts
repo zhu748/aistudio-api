@@ -148,6 +148,7 @@ export const accountsApi = {
     return request<ProbeAndImportResponse>('/api/accounts/probe-import', {
       method: 'POST',
       body: JSON.stringify(req),
+      timeoutMs: 130_000,
     })
   },
   async previewCookieGroup(cookieId: string, signal?: AbortSignal): Promise<unknown> {

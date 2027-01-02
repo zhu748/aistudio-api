@@ -1298,7 +1298,25 @@ func (s *Server) handleProbeImport(w http.ResponseWriter, r *http.Request) {
 	}
 	probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	probed := accounts.ProbeGoogleAccountsInfinite(probeCtx, cookies, probeProxy)
+	probed, probeErr := accounts.ProbeGoogleAccountsDetailed(probeCtx, cookies, probeProxy)
+	if r.Context().Err() != nil {
+		logging.Warning("accounts", "probe-import aborted by client before save (probed=%d): %v", len(probed), r.Context().Err())
+		s.writeJSON(w, 499, map[string]any{"detail": "探测请求已取消，未保存不完整结果"})
+		return
+	}
+	if errors.Is(probeErr, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+		s.writeJSON(w, 504, map[string]any{"detail": "子账号探测超时，未保存不完整结果；请检查代理连通性或重试"})
+		return
+	}
+	if probeErr != nil {
+		detail := logging.RedactText(probeErr.Error())
+		if len(probed) > 0 {
+			s.writeJSON(w, 502, map[string]any{"detail": fmt.Sprintf("子账号探测中途中断（已探测 %d 个），未保存不完整结果：%s", len(probed), detail)})
+			return
+		}
+		s.writeJSON(w, 502, map[string]any{"detail": "子账号探测失败：" + detail})
+		return
+	}
 	if len(probed) == 0 {
 		s.writeJSON(w, 400, map[string]any{"detail": "未探测到有效已登录 Google 账号"})
 		return
